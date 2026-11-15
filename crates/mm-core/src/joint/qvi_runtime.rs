@@ -325,6 +325,11 @@ pub struct Artifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_hash: Option<String>,
     pub model: Model,
+    /// Real-own-order evidence qualification for exact released actions.
+    /// Visible L2 queue estimates and public Shadow candidates cannot fill
+    /// these fields and therefore cannot authorize new risk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_qualifications: Vec<ActionQualification>,
     pub value: qvi::ValueFunction,
     /// The no-new-risk value Ŵ: the same problem solved with only the
     /// actions that add no risk (`Artifact::adds_risk_offline`), with its
@@ -372,11 +377,131 @@ pub struct Artifact {
     #[serde(skip)]
     pub propagation_cache: std::sync::OnceLock<Model>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionQualification {
+    pub mode: usize,
+    pub action_id: String,
+    pub template_sha256: String,
+    pub survival_censoring_sha256: String,
+    pub partial_fill_sha256: String,
+    pub cancel_pending_sha256: String,
+    pub notification_latency_sha256: String,
+    pub mature_price_sha256: String,
+    pub net_wealth_sha256: String,
+    pub valid_from_ns: u64,
+    pub valid_until_ns: u64,
+}
+impl ActionQualification {
+    fn validate(&self) -> Result<()> {
+        let hashes = [
+            &self.template_sha256,
+            &self.survival_censoring_sha256,
+            &self.partial_fill_sha256,
+            &self.cancel_pending_sha256,
+            &self.notification_latency_sha256,
+            &self.mature_price_sha256,
+            &self.net_wealth_sha256,
+        ];
+        if self.action_id.is_empty()
+            || self.valid_from_ns >= self.valid_until_ns
+            || hashes
+                .iter()
+                .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err("invalid real-execution action qualification".into());
+        }
+        Ok(())
+    }
+}
 /// Û with the gate bound it was solved for (see `Artifact::gated_value`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatedValue {
     pub admission_bound: f64,
     pub value: qvi::ValueFunction,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessConclusion {
+    Ready,
+    Unknown { reason: String },
+    Blocked { reason: String },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessDisposition {
+    Ready,
+    EconomicWait,
+    ModelUnavailable,
+    OutOfDomain,
+    AuthorizationDenied,
+    ProtectiveActionRequired,
+}
+impl Default for ReadinessConclusion {
+    fn default() -> Self {
+        Self::Unknown {
+            reason: "not evaluated".into(),
+        }
+    }
+}
+impl ReadinessConclusion {
+    pub fn ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Ready => None,
+            Self::Unknown { reason } | Self::Blocked { reason } => Some(reason),
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessCertificate {
+    pub artifact_hash: String,
+    pub value_hash: String,
+    pub posterior_hash: String,
+    pub fact_watermark_hash: String,
+    pub execution_hash: String,
+    pub resource_hash: String,
+    pub candidate_hash: String,
+    pub terminal_hash: String,
+    pub authorization_hash: String,
+    pub checked_ns: u64,
+    pub expires_ns: u64,
+    pub risk_increasing: bool,
+    pub observation: ReadinessConclusion,
+    pub belief: ReadinessConclusion,
+    pub value: ReadinessConclusion,
+    pub action: ReadinessConclusion,
+    pub authorized: ReadinessConclusion,
+}
+impl ReadinessCertificate {
+    pub fn can_trade(&self) -> bool {
+        !self.risk_increasing
+            || [
+                &self.observation,
+                &self.belief,
+                &self.value,
+                &self.action,
+                &self.authorized,
+            ]
+            .into_iter()
+            .all(ReadinessConclusion::ready)
+    }
+    pub fn refusal(&self) -> String {
+        [
+            ("ObservationReady", &self.observation),
+            ("BeliefReady", &self.belief),
+            ("ValueReady", &self.value),
+            ("ActionSupported", &self.action),
+            ("Authorized", &self.authorized),
+        ]
+        .into_iter()
+        .filter_map(|(name, conclusion)| conclusion.reason().map(|r| format!("{name}: {r}")))
+        .collect::<Vec<_>>()
+        .join("; ")
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
@@ -389,6 +514,35 @@ pub struct Proposal {
     pub expires_ns: u64,
     pub decision: qvi::Decision,
     pub plan: Plan,
+    #[serde(default)]
+    pub readiness: ReadinessCertificate,
+}
+impl Proposal {
+    pub fn readiness_disposition(&self) -> ReadinessDisposition {
+        if !self.readiness.observation.ready()
+            || !self.readiness.belief.ready()
+            || !self.readiness.value.ready()
+        {
+            ReadinessDisposition::ModelUnavailable
+        } else if !self.readiness.action.ready() {
+            ReadinessDisposition::OutOfDomain
+        } else if !self.readiness.authorized.ready() {
+            ReadinessDisposition::AuthorizationDenied
+        } else if !self.plan.commands.is_empty()
+            && self.plan.commands.iter().all(|command| {
+                matches!(
+                    command.action,
+                    super::control::Action::Cancel { .. } | super::control::Action::Reduce { .. }
+                )
+            })
+        {
+            ReadinessDisposition::ProtectiveActionRequired
+        } else if self.plan.commands.is_empty() {
+            ReadinessDisposition::EconomicWait
+        } else {
+            ReadinessDisposition::Ready
+        }
+    }
 }
 pub fn mode_signature(state: &EngineState) -> Result<String> {
     let orders: Vec<_> = state
@@ -453,6 +607,19 @@ impl qvi::InformationModel for Versioned<'_> {
     }
 }
 impl Artifact {
+    pub fn action_qualification(
+        &self,
+        mode: usize,
+        action_id: &str,
+        at_ns: u64,
+    ) -> Option<&ActionQualification> {
+        self.action_qualifications.iter().find(|qualification| {
+            qualification.mode == mode
+                && qualification.action_id == action_id
+                && qualification.valid_from_ns <= at_ns
+                && at_ns < qualification.valid_until_ns
+        })
+    }
     /// The artifact's identity hash (without the ephemeral caches) and its
     /// model's version, computed once.
     pub fn identity(&self) -> Result<(String, String)> {
@@ -603,46 +770,6 @@ impl Artifact {
             &self.observed(state, delivered)?,
         )
     }
-    /// Deterministic causal prior after start, outage or restart: hidden law and
-    /// unobserved coordinates from the release, spent path-risk resources from
-    /// the durable ledger, the released mode matching the authoritative
-    /// execution state (fewest resources first), then the observation contract.
-    pub fn rewarm(
-        &self,
-        state: &EngineState,
-        prior: &qvi::State,
-        delivered: &Delivered,
-    ) -> Result<qvi::State> {
-        let signature = self.execution_signature(state)?;
-        let mode = self
-            .binding
-            .mode_signatures
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| **s == signature)
-            .map(|(i, _)| i)
-            .min_by_key(|i| (self.model.modes.get(*i).map(|m| m.resource_rank), *i))
-            .ok_or("authoritative execution state outside released modes")?;
-        let mut next = qvi::State {
-            mode,
-            coordinates: prior.coordinates.clone(),
-        };
-        if self.model.risk_budgets.len() != state.continuous_resources.len() {
-            return Err("path-risk resource dimension mismatch".into());
-        }
-        for (budget, resource) in self
-            .model
-            .risk_budgets
-            .iter()
-            .zip(&state.continuous_resources)
-        {
-            *next
-                .coordinates
-                .get_mut(budget.axis)
-                .ok_or("path-risk axis outside information state")? = *resource;
-        }
-        self.condition(state, &next, delivered)
-    }
     pub fn check_received(
         &self,
         state: &EngineState,
@@ -673,7 +800,19 @@ impl Artifact {
         delivered: &Delivered,
         now_ns: u64,
     ) -> Result<Proposal> {
-        self.propose_inner(state, delivered, now_ns, false)
+        self.propose_inner(state, delivered, now_ns, false, true)
+    }
+    /// Compute the exact live-account candidate and its action certificate
+    /// without authorizing or applying it. Callers may journal a refused
+    /// assessment for status/runlog, but must use [`Artifact::propose`]
+    /// before committing any command.
+    pub fn assess(
+        &mut self,
+        state: &EngineState,
+        delivered: &Delivered,
+        now_ns: u64,
+    ) -> Result<Proposal> {
+        self.propose_inner(state, delivered, now_ns, false, false)
     }
     /// Evaluate the same released QVI policy for public-data observation.
     /// This yields a diagnostic proposal only; callers must not prepare or
@@ -685,7 +824,7 @@ impl Artifact {
         delivered: &Delivered,
         now_ns: u64,
     ) -> Result<Proposal> {
-        self.propose_inner(state, delivered, now_ns, true)
+        self.propose_inner(state, delivered, now_ns, true, false)
     }
     fn propose_inner(
         &mut self,
@@ -693,7 +832,9 @@ impl Artifact {
         delivered: &Delivered,
         now_ns: u64,
         observation_only: bool,
+        enforce_readiness: bool,
     ) -> Result<Proposal> {
+        state.check_model_available()?;
         if now_ns >= self.expires_ns || (now_ns as f64 / 1e9 - delivered.time).abs() > 1e-9 {
             return Err("expired continuous policy or clock mismatch".into());
         }
@@ -746,16 +887,6 @@ impl Artifact {
         // Admission is identical whatever the decision path.
         let increases_risk = Self::adds_risk(&plan);
         if increases_risk
-            && (self.model.risk_budgets.is_empty()
-                || self.has_unknown_value_error()
-                || self.contract_hash.as_ref()
-                    != Some(&controller::fingerprint(&state.config.contract)?))
-        {
-            return Err(
-                "new risk requires identified value errors and delegated path-risk state".into(),
-            );
-        }
-        if increases_risk
             && !observation_only
             && !state
                 .official_mark
@@ -777,6 +908,21 @@ impl Artifact {
                 .ok_or("account reconciliation missing")?
                 .facts_version
         };
+        let readiness = self.readiness(
+            state,
+            &information,
+            &decision.choice,
+            &plan,
+            &artifact_hash,
+            now_ns,
+            observation_only,
+        )?;
+        if enforce_readiness && increases_risk && !observation_only && !readiness.can_trade() {
+            return Err(format!(
+                "action readiness refused new risk: {}",
+                readiness.refusal()
+            ));
+        }
         Ok(Proposal {
             identity: self.model.identity.clone(),
             artifact_hash,
@@ -787,6 +933,7 @@ impl Artifact {
             expires_ns: self.expires_ns,
             decision,
             plan,
+            readiness,
         })
     }
     /// The plan the named action would send now.
@@ -937,6 +1084,188 @@ impl Artifact {
             )
         })
     }
+    fn readiness(
+        &self,
+        state: &EngineState,
+        information: &qvi::State,
+        choice: &qvi::Choice,
+        plan: &Plan,
+        artifact_hash: &str,
+        now_ns: u64,
+        observation_only: bool,
+    ) -> Result<ReadinessCertificate> {
+        let risk_increasing = Self::adds_risk(plan);
+        let selected = match choice {
+            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => id.as_str(),
+            qvi::Choice::Boundary | qvi::Choice::Terminal => "terminal",
+        };
+        let observation = if state.public_sources.values().any(|s| s.identified_gap()) {
+            ReadinessConclusion::Blocked {
+                reason: "identified public history gap".into(),
+            }
+        } else if !state.authority_faults.is_empty() {
+            ReadinessConclusion::Blocked {
+                reason: "rule or server-clock authority conflict".into(),
+            }
+        } else if risk_increasing
+            && ["/fapi/v1/exchangeInfo", "/fapi/v1/time"]
+                .iter()
+                .any(|source| !state.authority_sources.contains_key(*source))
+        {
+            ReadinessConclusion::Unknown {
+                reason: "rules or server-clock evidence missing".into(),
+            }
+        } else {
+            ReadinessConclusion::Ready
+        };
+        let posterior_prefix = self.model.hidden_states - 1;
+        let hypothesis_memory_valid = self.model.hypotheses.iter().all(|hypothesis| {
+            hypothesis.memory_axes.iter().all(|axis| {
+                axis.checked_sub(posterior_prefix)
+                    .and_then(|feature| self.binding.features.get(feature))
+                    .is_some_and(|feature| matches!(feature, Feature::ObservedMemory { .. }))
+            })
+        });
+        let filtered_current = state.continuous_sources.as_ref().is_some_and(|filtered| {
+            filtered.source_sequences == state.source_sequences
+                && filtered.public_sources == state.public_sources
+        });
+        let belief = if state.model_fault.is_some() || state.model_unavailable.is_some() {
+            ReadinessConclusion::Blocked {
+                reason: "model is faulted or unavailable".into(),
+            }
+        } else if !self.model.joint_parameter_belief_ready() || !hypothesis_memory_valid {
+            ReadinessConclusion::Unknown {
+                reason: "joint b(Z,Theta) support or per-hypothesis memory is not identified"
+                    .into(),
+            }
+        } else if !filtered_current || state.continuous_flow.is_none() {
+            ReadinessConclusion::Unknown {
+                reason: "posterior has not consumed the current causal watermarks".into(),
+            }
+        } else {
+            ReadinessConclusion::Ready
+        };
+        let terminal_time = self
+            .value
+            .slices
+            .first()
+            .ok_or("missing terminal value slice")?
+            .time;
+        let terminal_matches_expiry = terminal_time == self.expires_ns as f64 / 1_000_000_000.0;
+        let complete_errors = self.value.error.total().is_some()
+            && self
+                .restricted_value
+                .as_ref()
+                .and_then(|value| value.error.total())
+                .is_some()
+            && self
+                .gated_value
+                .as_ref()
+                .and_then(|value| value.value.error.total())
+                .is_some();
+        let value = if risk_increasing && self.clock.is_some() {
+            ReadinessConclusion::Blocked {
+                reason: "rolling/receding clock is not a fixed absolute T".into(),
+            }
+        } else if risk_increasing && !terminal_matches_expiry {
+            ReadinessConclusion::Unknown {
+                reason: "released terminal T and authorization expiry are not identical".into(),
+            }
+        } else if risk_increasing && !complete_errors {
+            ReadinessConclusion::Unknown {
+                reason: "candidate, shared wealth, numerical or outside-action error is unknown"
+                    .into(),
+            }
+        } else if risk_increasing && self.model.risk_budgets.is_empty() {
+            ReadinessConclusion::Unknown {
+                reason: "path-risk resources are absent from the same value problem".into(),
+            }
+        } else {
+            ReadinessConclusion::Ready
+        };
+        let structured = self.execution.as_ref().is_some_and(|execution| {
+            execution
+                .catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.structured())
+                && execution.templates.iter().any(|template| {
+                    template.mode == information.mode && template.action_id == selected
+                })
+        });
+        let qualified = self
+            .action_qualification(information.mode, selected, now_ns)
+            .is_some();
+        let action = if risk_increasing && !structured {
+            ReadinessConclusion::Unknown {
+                reason: "candidate lacks calibrated multi-slot execution/FSM support".into(),
+            }
+        } else if risk_increasing && !qualified {
+            ReadinessConclusion::Unknown {
+                reason: "candidate lacks real own-order survival/fill/cancel/latency/mature-price/net-wealth qualification".into(),
+            }
+        } else {
+            ReadinessConclusion::Ready
+        };
+        let authorized = if observation_only {
+            ReadinessConclusion::Unknown {
+                reason: "observation-only evaluation has no send authorization".into(),
+            }
+        } else if risk_increasing
+            && state
+                .config
+                .contract
+                .fee_schedule
+                .as_ref()
+                .is_none_or(|fee| !fee.eligible || fee.maker_fee_millibp != 0)
+        {
+            ReadinessConclusion::Blocked {
+                reason: "actual account Maker fee is not an eligible exact zero".into(),
+            }
+        } else if risk_increasing && !state.requests.budget.ready {
+            ReadinessConclusion::Blocked {
+                reason: "persistent request budget is not ready".into(),
+            }
+        } else if let Err(reason) = state.preview_plan(plan, now_ns, self.expires_ns) {
+            ReadinessConclusion::Blocked { reason }
+        } else {
+            ReadinessConclusion::Ready
+        };
+        Ok(ReadinessCertificate {
+            artifact_hash: artifact_hash.to_owned(),
+            value_hash: controller::fingerprint(&self.value)?,
+            posterior_hash: controller::fingerprint(information)?,
+            fact_watermark_hash: controller::fingerprint(&(
+                &state.source_sequences,
+                &state.public_sources,
+                &state.continuous_sources,
+            ))?,
+            execution_hash: mode_signature(state)?,
+            resource_hash: controller::fingerprint(&(
+                &state.continuous_resources,
+                state.safety.consumed_loss,
+                state.safety.consumed_experiment,
+                state.ledger.position,
+                state.ledger.cash_product_atoms,
+            ))?,
+            candidate_hash: controller::fingerprint(&(choice, plan))?,
+            terminal_hash: controller::fingerprint(&(artifact_hash, terminal_time))?,
+            authorization_hash: controller::fingerprint(&(
+                &state.config.contract,
+                &state.config.mandate,
+                state.health.as_ref().map(|h| h.facts_version),
+                state.requests.budget.version,
+            ))?,
+            checked_ns: now_ns,
+            expires_ns: self.expires_ns,
+            risk_increasing,
+            observation,
+            belief,
+            value,
+            action,
+            authorized,
+        })
+    }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
         self.value.error.unknown_terms()
     }
@@ -945,6 +1274,26 @@ impl Artifact {
     }
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        let mut qualified = std::collections::BTreeSet::new();
+        for qualification in &self.action_qualifications {
+            qualification.validate()?;
+            if !qualified.insert((qualification.mode, &qualification.action_id)) {
+                return Err("duplicate real-execution action qualification".into());
+            }
+            let template = self
+                .execution
+                .as_ref()
+                .and_then(|execution| {
+                    execution.templates.iter().find(|template| {
+                        template.mode == qualification.mode
+                            && template.action_id == qualification.action_id
+                    })
+                })
+                .ok_or("action qualification lacks its execution template")?;
+            if controller::fingerprint(template)? != qualification.template_sha256 {
+                return Err("action qualification names another execution template".into());
+            }
+        }
         if self.model.execution_hash
             != self
                 .execution

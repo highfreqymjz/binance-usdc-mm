@@ -552,6 +552,7 @@ impl crate::ExecutionAdapter for Flaky {
             symbol: options.symbol.clone(),
             connection,
             receive_ns: options.base_ns,
+            wall_time_ns: None,
             kind: kind.into(),
             payload: serde_json::json!({ "reason": reason }),
             raw: None,

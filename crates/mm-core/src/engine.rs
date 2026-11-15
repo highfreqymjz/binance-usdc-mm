@@ -20,7 +20,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 13;
+pub const STATE_VERSION: u32 = 15;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -223,15 +223,27 @@ pub struct SafeExit {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
+    FundingForecast(crate::facts::FundingForecast),
+    AuthorityObservation(crate::input::AuthorityObservation),
+    AuthorityUnavailable {
+        endpoint: String,
+        reason: String,
+        now_ns: u64,
+    },
     OfficialMark(crate::facts::OfficialMark),
     ReferencePrice(crate::facts::OfficialMark),
     PublicTrade(crate::facts::PublicTrade),
+    /// Full late public trade evidence for statistical reconstruction only.
+    HistoricalPublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
     ReplaceObservedModel {
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
         initial: Box<crate::joint::qvi::State>,
         received: Box<Delivered>,
         previous_artifact_hash: String,
+        previous_posterior_hash: String,
+        source_watermarks_hash: String,
+        migration: BeliefMigration,
         evidence_hash: String,
         expected_sequence: u64,
         now_ns: u64,
@@ -241,6 +253,8 @@ pub enum Event {
     /// it cannot reset an active filter or replenish session risk resources.
     ObservedPrior {
         initial: Box<crate::joint::qvi::State>,
+        #[serde(default)]
+        flow_id: String,
         received: Box<Delivered>,
         model_hash: String,
         evidence_hash: String,
@@ -306,9 +320,9 @@ pub enum Event {
     ModelFault {
         reason: String,
     },
-    /// Recoverable loss of model support: drops the posterior and every unsent
-    /// risk-increasing intent. It does not halt; the session rewarms from the
-    /// release under its declared bound.
+    /// Loss of model support: freezes the conditional state, invalidates the
+    /// proposal and abandons unsent new risk. Explicit compatible reconstruction
+    /// is required; waiting or resetting to the release prior cannot recover it.
     ModelUnavailable {
         reason: String,
         now_ns: u64,
@@ -321,6 +335,21 @@ pub enum Event {
     InstallContinuous {
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
         risk_resources: Vec<f64>,
+    },
+    /// Reactivate retained statistics only after the intervening Core history
+    /// has been re-filtered under the same artifact and current execution
+    /// state. The supplied watermarks must cover every committed fact.
+    ReactivateContinuous {
+        artifact_sha256: String,
+        information: Box<crate::joint::qvi::State>,
+        model_time: f64,
+        batch_time: Option<f64>,
+        filtered_sources: Box<FilteredSources>,
+        risk_resources: Vec<f64>,
+        likelihood: Option<LikelihoodRecord>,
+        active_flow: String,
+        execution_signature: String,
+        now_ns: u64,
     },
     ContinuousEvidence {
         flow_id: String,
@@ -342,6 +371,13 @@ pub enum Event {
         log_likelihood: Option<f64>,
     },
     ContinuousDecision {
+        proposal: Box<crate::joint::qvi_runtime::Proposal>,
+        delivered: Delivered,
+    },
+    /// A fully evaluated live-account candidate whose action certificate did
+    /// not authorize submission. It changes no posterior, order or command;
+    /// it only makes the latest refusal auditable in WAL/status/runlog.
+    ContinuousAssessment {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
         delivered: Delivered,
     },
@@ -512,8 +548,22 @@ pub enum Event {
         wall_gap_ns: i64,
     },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeliefMigration {
+    HistoricalRefilter,
+    CertifiedProjection,
+}
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
+/// The exact canonical observation watermarks seen by the last successful
+/// conditional update. Later raw facts may commit even if filtering fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilteredSources {
+    pub core_sequence: u64,
+    pub source_sequences: BTreeMap<String, (u64, String)>,
+    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
+}
 /// Statistical evidence retained at a process boundary. It is deliberately
 /// separate from the active posterior: a restart is not proof of observation
 /// continuity, compatible execution state, elapsed model time or permission.
@@ -524,6 +574,8 @@ pub struct RetainedContinuous {
     pub information: crate::joint::qvi::State,
     pub model_time: f64,
     pub batch_time: Option<f64>,
+    #[serde(default)]
+    pub active_flow: Option<String>,
     pub initialized_ns: Option<u64>,
     pub core_sequence: u64,
     pub clock_ns: u64,
@@ -531,6 +583,8 @@ pub struct RetainedContinuous {
     /// empty or that every observation was already filtered by the model.
     pub source_sequences: BTreeMap<String, (u64, String)>,
     pub source_receive_ns: BTreeMap<String, u64>,
+    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
+    pub filtered_sources: Option<FilteredSources>,
     pub adapter_binding: Option<String>,
     pub execution_signature: Option<String>,
     pub execution_problem: Option<String>,
@@ -540,6 +594,14 @@ pub struct RetainedContinuous {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
+    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
+    #[serde(default)]
+    pub funding_forecast: Option<crate::facts::FundingForecast>,
+    #[serde(default)]
+    pub authority_sources: BTreeMap<String, crate::input::AuthorityObservation>,
+    #[serde(default)]
+    pub authority_faults: BTreeMap<String, String>,
+    #[serde(default)]
     pub reference_price: Option<crate::facts::OfficialMark>,
     #[serde(default)]
     pub official_mark: Option<crate::facts::OfficialMark>,
@@ -547,7 +609,7 @@ pub struct State {
     pub last_service_id: u64,
     #[serde(default)]
     pub model_fault: Option<String>,
-    /// Why the posterior is absent and must be rewarmed; never a halt.
+    /// Why filtering/decisions are unavailable; no elapsed wait clears this.
     #[serde(default)]
     pub model_unavailable: Option<String>,
     /// Durable count of available -> unavailable transitions in this WAL.
@@ -570,9 +632,15 @@ pub struct State {
     pub system_health: Option<crate::health::SystemHealth>,
     pub continuous: Option<crate::joint::qvi_runtime::Artifact>,
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
+    #[serde(default)]
+    pub last_action_assessment: Option<crate::joint::qvi_runtime::Proposal>,
     pub continuous_resources: Vec<f64>,
     pub continuous_state: Option<crate::joint::qvi::State>,
     pub continuous_time: Option<f64>,
+    /// Flow whose survival/arrival law advances the current posterior. This is
+    /// statistical state, not an inference from an ephemeral Proposal.
+    #[serde(default)]
+    pub continuous_flow: Option<String>,
     /// Receive time of the last labelled model batch (or of the prior): the
     /// clock a scheduled batch law counts its batches from. Unlike
     /// `continuous_time`, side evidence and decisions do not move it.
@@ -586,6 +654,8 @@ pub struct State {
     /// no decision reads it).
     #[serde(default)]
     pub continuous_likelihood: Option<LikelihoodRecord>,
+    #[serde(default)]
+    pub continuous_sources: Option<FilteredSources>,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -656,6 +726,10 @@ impl State {
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
         let book = crate::facts::Book::new(*config.contract.units(), config.maximum_book_levels)?;
         Ok(Self {
+            public_sources: BTreeMap::new(),
+            funding_forecast: None,
+            authority_sources: BTreeMap::new(),
+            authority_faults: BTreeMap::new(),
             official_mark: None,
             reference_price: None,
             model_fault: None,
@@ -674,12 +748,15 @@ impl State {
             system_health: None,
             continuous: None,
             last_continuous: None,
+            last_action_assessment: None,
             continuous_resources: Vec::new(),
             continuous_state: None,
             continuous_time: None,
+            continuous_flow: None,
             continuous_batch_time: None,
             retained_continuous: None,
             continuous_likelihood: None,
+            continuous_sources: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -703,6 +780,36 @@ impl State {
         }
         self.clock_ns = now;
         Ok(())
+    }
+    /// Query canonical exchange identity before mutating parser or model state.
+    /// Transport retransmission is not another statistical observation.
+    pub fn public_reconstruction(&self, frame: &crate::input::Frame) -> Result<bool> {
+        for fact in &frame.facts {
+            if let crate::input::Fact::PublicObservation(observation) = fact
+                && let Some(cursor) = self.public_sources.get(&frame.source)
+            {
+                return Ok(cursor.duplicate(observation)? && cursor.reconstructs_depth(observation));
+            }
+        }
+        Ok(false)
+    }
+    pub fn public_duplicate(&self, frame: &crate::input::Frame) -> Result<bool> {
+        frame.validate(self.config.maximum_frame_facts)?;
+        if frame.identity != self.config.contract.identity {
+            return Err("input belongs to another account/product".into());
+        }
+        for fact in &frame.facts {
+            if let crate::input::Fact::PublicObservation(observation) = fact {
+                return self
+                    .public_sources
+                    .get(&frame.source)
+                    .map_or(Ok(false), |cursor| {
+                        Ok(cursor.duplicate(observation)?
+                            && !cursor.reconstructs_depth(observation))
+                    });
+            }
+        }
+        Ok(false)
     }
     fn reconciled(&self, now: u64) -> Result<&AccountHealth> {
         let health = self
@@ -1124,7 +1231,30 @@ impl State {
     /// post or amend at `now_ns`: checked when it is activated, when it is
     /// sent and by the scheduler, which withdraws a prepared quote that
     /// fails either.
+    pub(crate) fn check_model_available(&self) -> Result<()> {
+        if let Some(reason) = self
+            .model_fault
+            .as_ref()
+            .or(self.model_unavailable.as_ref())
+        {
+            return Err(format!("ModelUnavailable: {reason}"));
+        }
+        if self
+            .public_sources
+            .values()
+            .any(|source| source.identified_gap())
+        {
+            return Err("ModelUnavailable: public observation history gap".into());
+        }
+        Ok(())
+    }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+        if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
+            self.check_model_available()?;
+            if !self.authority_faults.is_empty() {
+                return Err("official source unavailable".into());
+            }
+        }
         self.fee_gate(action)?;
         self.price_band_gate(action, now_ns)
     }
@@ -1941,6 +2071,7 @@ impl State {
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_flow = None;
                 self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
@@ -2063,6 +2194,7 @@ impl State {
             }
             Event::ModelFault { reason } => {
                 self.model_fault = Some(reason.clone());
+                self.last_continuous = None;
                 self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
             }
@@ -2070,6 +2202,44 @@ impl State {
                 self.clock(*now_ns)?;
                 if self.continuous.is_none() || self.continuous_state.is_none() {
                     return Err("model outage without an active posterior".into());
+                }
+                if self.retained_continuous.is_none() {
+                    let artifact = self
+                        .continuous
+                        .as_ref()
+                        .ok_or("model outage lacks installed artifact")?;
+                    let information = self
+                        .continuous_state
+                        .as_ref()
+                        .ok_or("model outage lacks active posterior")?;
+                    let model_time = self
+                        .continuous_time
+                        .ok_or("model outage lacks posterior time")?;
+                    let (execution_signature, execution_problem) =
+                        match artifact.execution_signature(self) {
+                            Ok(signature) => (Some(signature), None),
+                            Err(reason) => (None, Some(reason)),
+                        };
+                    self.retained_continuous = Some(RetainedContinuous {
+                        artifact_sha256: crate::joint::controller::fingerprint(artifact)?,
+                        model_version: artifact.value.model_version.clone(),
+                        information: information.clone(),
+                        model_time,
+                        batch_time: self.continuous_batch_time,
+                        active_flow: self.continuous_flow.clone(),
+                        initialized_ns: self.continuous_since_ns,
+                        core_sequence: self.sequence,
+                        clock_ns: self.clock_ns,
+                        source_sequences: self.source_sequences.clone(),
+                        source_receive_ns: self.source_receive_ns.clone(),
+                        public_sources: self.public_sources.clone(),
+                        filtered_sources: self.continuous_sources.clone(),
+                        adapter_binding: self.adapter_binding.clone(),
+                        execution_signature,
+                        execution_problem,
+                        risk_resources: self.continuous_resources.clone(),
+                        likelihood: self.continuous_likelihood.clone(),
+                    });
                 }
                 let unsent: Vec<_> = self
                     .commands
@@ -2102,10 +2272,6 @@ impl State {
                     item.resolved_evidence = Some(reason.clone());
                 }
                 self.activate_ready(*now_ns)?;
-                self.continuous_state = None;
-                self.continuous_time = None;
-                self.continuous_batch_time = None;
-                self.continuous_since_ns = None;
                 self.last_continuous = None;
                 self.model_outages = self
                     .model_outages
@@ -2118,6 +2284,9 @@ impl State {
                 applied_ns,
                 public_transport,
             } => {
+                if self.public_duplicate(frame)? {
+                    return Ok(());
+                }
                 if *applied_ns < self.clock_ns
                     || frame.receive_ns > *applied_ns
                     || frame.continuous.is_some()
@@ -2157,6 +2326,9 @@ impl State {
                 if frame.identity != self.config.contract.identity {
                     return Err("input belongs to another account/product".into());
                 }
+                if self.public_duplicate(frame)? {
+                    return Ok(());
+                }
                 if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
                     if frame.sequence == *sequence && frame.evidence_hash == *hash {
                         return Ok(());
@@ -2171,6 +2343,17 @@ impl State {
                 for fact in &frame.facts {
                     use crate::input::Fact;
                     let event = match fact {
+                        Fact::PublicObservation(observation) => {
+                            self.public_sources
+                                .entry(frame.source.clone())
+                                .or_default()
+                                .observe(observation, frame.receive_ns)?;
+                            continue;
+                        }
+                        Fact::AuthorityObservation(value) => {
+                            Event::AuthorityObservation(value.clone())
+                        }
+                        Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
                         Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
                         Fact::OfficialMark(mark) => {
                             if mark.receive_ns != frame.receive_ns {
@@ -2183,6 +2366,12 @@ impl State {
                                 return Err("public trade frame clock mismatch".into());
                             }
                             Event::PublicTrade(trade.clone())
+                        }
+                        Fact::HistoricalPublicTrade(trade) => {
+                            if trade.receive_ns != frame.receive_ns {
+                                return Err("historical public trade frame clock mismatch".into());
+                            }
+                            Event::HistoricalPublicTrade(trade.clone())
                         }
                         Fact::Ticker(ticker) => {
                             if ticker.receive_ns != frame.receive_ns {
@@ -2236,6 +2425,20 @@ impl State {
                     };
                     self.apply_inner(&event)?;
                 }
+                if self.continuous_state.is_some()
+                    && self.model_unavailable.is_none()
+                    && self
+                        .public_sources
+                        .values()
+                        .any(|source| source.identified_gap())
+                {
+                    self.apply_inner(&Event::ModelUnavailable {
+                        reason:
+                            "identified public history gap; conditional reconstruction required"
+                                .into(),
+                        now_ns: frame.receive_ns,
+                    })?;
+                }
                 if let Some(observation) = &frame.continuous {
                     let update = self.apply_inner(&Event::ContinuousEvidence {
                         flow_id: observation.flow_id.clone(),
@@ -2278,6 +2481,56 @@ impl State {
                 }
                 self.clock(price.receive_ns)?;
                 self.reference_price = Some(price.clone());
+            }
+            Event::AuthorityUnavailable {
+                endpoint,
+                reason,
+                now_ns,
+            } => {
+                if !matches!(endpoint.as_str(), "/fapi/v1/exchangeInfo" | "/fapi/v1/time")
+                    || reason.is_empty()
+                {
+                    return Err("invalid missing official source".into());
+                }
+                self.clock(*now_ns)?;
+                self.authority_sources.remove(endpoint);
+                self.authority_faults
+                    .insert(endpoint.clone(), reason.clone());
+                self.last_continuous = None;
+            }
+            Event::AuthorityObservation(value) => {
+                if !matches!(
+                    value.endpoint.as_str(),
+                    "/fapi/v1/exchangeInfo" | "/fapi/v1/time"
+                ) || value.evidence_hash.len() != 64
+                    || !value.evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    || value.contract_sha256
+                        != crate::joint::controller::fingerprint(&self.config.contract)?
+                    || value
+                        .valid_until_ns
+                        .is_some_and(|until| until <= value.receive_ns)
+                    || value
+                        .clock_offset_ms
+                        .is_some_and(|(lower, upper)| lower > upper)
+                {
+                    return Err("invalid official response identity/validity".into());
+                }
+                self.clock(value.receive_ns)?;
+                self.authority_faults.remove(&value.endpoint);
+                self.authority_sources
+                    .insert(value.endpoint.clone(), value.clone());
+            }
+            Event::FundingForecast(value) => {
+                if value.rate_scale > 18
+                    || value.next_funding_ms == 0
+                    || self.funding_forecast.as_ref().is_some_and(|old| {
+                        value.receive_ns < old.receive_ns || value.event_ms < old.event_ms
+                    })
+                {
+                    return Err("invalid or backward public funding forecast".into());
+                }
+                self.clock(value.receive_ns)?;
+                self.funding_forecast = Some(value.clone());
             }
             Event::OfficialMark(mark) => {
                 if mark.price_atoms <= 0
@@ -2336,6 +2589,14 @@ impl State {
                 // Trade feed evidence only: account health is unaffected.
                 self.last_public_trade = Some(trade.clone());
             }
+            Event::HistoricalPublicTrade(trade) => {
+                self.clock(trade.receive_ns)?;
+                if trade.price <= 0 || trade.quantity <= 0 {
+                    return Err("invalid historical public trade amount".into());
+                }
+                // Kept in the WAL for conditional reconstruction; never
+                // replace the latest causally available market trade.
+            }
             Event::Ticker(ticker) => {
                 self.clock(ticker.receive_ns)?;
                 if self
@@ -2374,6 +2635,12 @@ impl State {
                     return Err("empty book invalidation".into());
                 }
                 self.book.invalid = Some(reason.clone());
+                if self.continuous_state.is_some() && self.model_unavailable.is_none() {
+                    self.apply_inner(&Event::ModelUnavailable {
+                        reason: reason.clone(),
+                        now_ns: self.clock_ns,
+                    })?;
+                }
                 self.health = None;
                 self.safety.health = None;
                 if let Some(h) = &mut self.system_health {
@@ -2385,6 +2652,9 @@ impl State {
                 initial,
                 received,
                 previous_artifact_hash,
+                previous_posterior_hash,
+                source_watermarks_hash,
+                migration: _,
                 evidence_hash,
                 expected_sequence,
                 now_ns,
@@ -2396,9 +2666,21 @@ impl State {
                 self.check_delivered(received, *now_ns)?;
                 artifact.validate()?;
                 let previous = self.continuous.as_ref().ok_or("observed model missing")?;
+                let current_posterior = self
+                    .continuous_state
+                    .as_ref()
+                    .ok_or("observed model posterior missing")?;
+                let current_watermarks = self
+                    .continuous_sources
+                    .as_ref()
+                    .ok_or("observed model filtered watermarks missing")?;
                 if self.continuous_state.is_none()
                     || self.continuous_time != Some(received.time)
                     || previous_artifact_hash != &crate::joint::controller::fingerprint(previous)?
+                    || previous_posterior_hash
+                        != &crate::joint::controller::fingerprint(current_posterior)?
+                    || source_watermarks_hash
+                        != &crate::joint::controller::fingerprint(current_watermarks)?
                     || evidence_hash.len() != 64
                     || !evidence_hash.bytes().all(|v| v.is_ascii_hexdigit())
                     || !artifact
@@ -2456,15 +2738,22 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_sources = Some(FilteredSources {
+                    core_sequence: self.sequence,
+                    source_sequences: self.source_sequences.clone(),
+                    public_sources: self.public_sources.clone(),
+                });
                 self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
                 self.model_unavailable = None;
                 self.halted.remove("model_observation_unsupported");
                 self.last_continuous = None;
+                self.last_action_assessment = None;
             }
             Event::ObservedPrior {
                 initial,
+                flow_id,
                 received,
                 model_hash,
                 evidence_hash,
@@ -2500,6 +2789,25 @@ impl State {
                     .value
                     .value(value_time, initial, &artifact.value.model_version)?;
                 artifact.check_received(self, initial, received)?;
+                let active_flow = if flow_id.is_empty() {
+                    artifact
+                        .model
+                        .modes
+                        .get(initial.mode)
+                        .and_then(|mode| mode.flows.first())
+                        .map(|flow| flow.id.clone())
+                        .ok_or("observed prior mode has no flow")?
+                } else {
+                    flow_id.clone()
+                };
+                if !artifact
+                    .model
+                    .modes
+                    .get(initial.mode)
+                    .is_some_and(|mode| mode.flows.iter().any(|flow| flow.id == active_flow))
+                {
+                    return Err("observed prior names unsupported active flow".into());
+                }
                 for (budget, resource) in artifact
                     .model
                     .risk_budgets
@@ -2512,6 +2820,12 @@ impl State {
                 }
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_flow = Some(active_flow);
+                self.continuous_sources = Some(FilteredSources {
+                    core_sequence: self.sequence,
+                    source_sequences: self.source_sequences.clone(),
+                    public_sources: self.public_sources.clone(),
+                });
                 self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
@@ -2545,9 +2859,118 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_flow = None;
                 self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
+            }
+            Event::ReactivateContinuous {
+                artifact_sha256,
+                information,
+                model_time,
+                batch_time,
+                filtered_sources,
+                risk_resources,
+                likelihood,
+                active_flow,
+                execution_signature,
+                now_ns,
+            } => {
+                self.clock(*now_ns)?;
+                let retained = self
+                    .retained_continuous
+                    .as_ref()
+                    .ok_or("statistical reactivation lacks retained evidence")?;
+                let artifact = self
+                    .continuous
+                    .as_ref()
+                    .ok_or("statistical reactivation lacks installed artifact")?;
+                if self.continuous_state.is_some()
+                    || self.model_fault.is_some()
+                    || artifact_sha256 != &retained.artifact_sha256
+                    || artifact_sha256 != &crate::joint::controller::fingerprint(artifact)?
+                    || retained.model_version != artifact.value.model_version
+                    || retained.adapter_binding != self.adapter_binding
+                    || *now_ns >= artifact.expires_ns
+                {
+                    return Err("statistical reactivation changes model/session identity".into());
+                }
+                if self
+                    .public_sources
+                    .values()
+                    .any(|source| source.identified_gap())
+                    || filtered_sources.core_sequence != self.sequence
+                    || filtered_sources.source_sequences != self.source_sequences
+                    || filtered_sources.public_sources != self.public_sources
+                {
+                    return Err(
+                        "statistical reactivation does not cover current causal facts".into(),
+                    );
+                }
+                if !same_instant(*model_time, *now_ns)
+                    || batch_time.is_some_and(|time| time > *model_time)
+                    || risk_resources.len() != artifact.model.risk_budgets.len()
+                    || risk_resources.len() != retained.risk_resources.len()
+                {
+                    return Err("statistical reactivation clock/resource mismatch".into());
+                }
+                artifact.model.probabilities(information)?;
+                artifact.value.domain.weights(information)?;
+                artifact
+                    .value
+                    .value(*model_time, information, &artifact.value.model_version)?;
+                if !artifact
+                    .model
+                    .modes
+                    .get(information.mode)
+                    .is_some_and(|mode| mode.flows.iter().any(|flow| flow.id == *active_flow))
+                {
+                    return Err("statistical reactivation names unsupported active flow".into());
+                }
+                for ((resource, old), budget) in risk_resources
+                    .iter()
+                    .zip(&retained.risk_resources)
+                    .zip(&artifact.model.risk_budgets)
+                {
+                    if !resource.is_finite()
+                        || *resource < budget.minimum
+                        || *resource > *old
+                        || information.coordinates[budget.axis] != *resource
+                    {
+                        return Err("statistical reactivation replenishes or misstates risk".into());
+                    }
+                }
+                if artifact.execution_signature(self)? != *execution_signature {
+                    return Err("statistical reactivation execution state mismatch".into());
+                }
+                let exposed = self.ledger.position != 0
+                    || self.orders.values().any(|order| !order.order.terminal)
+                    || self.commands.values().any(|intent| {
+                        matches!(
+                            intent.status,
+                            CommandStatus::Attempted | CommandStatus::Unknown
+                        )
+                    });
+                if exposed
+                    && (!self.position_confirmed
+                        || self
+                            .recovery
+                            .as_ref()
+                            .is_none_or(|report| !report.issues.is_empty()))
+                {
+                    return Err("statistical reactivation precedes execution reconciliation".into());
+                }
+                self.continuous_state = Some((**information).clone());
+                self.continuous_time = Some(*model_time);
+                self.continuous_flow = Some(active_flow.clone());
+                self.continuous_batch_time = *batch_time;
+                self.continuous_sources = Some((**filtered_sources).clone());
+                self.continuous_resources = risk_resources.clone();
+                self.continuous_likelihood = likelihood.clone();
+                self.continuous_since_ns = retained.initialized_ns;
+                self.retained_continuous = None;
+                self.model_unavailable = None;
+                self.last_continuous = None;
             }
             Event::ContinuousEvidence {
                 flow_id,
@@ -2557,6 +2980,7 @@ impl State {
                 now_ns,
                 ..
             } => {
+                self.check_model_available()?;
                 let now = match now_ns {
                     Some(now) => *now,
                     None => seconds_ns(received.time)?,
@@ -2574,22 +2998,8 @@ impl State {
                 if received.time <= start {
                     return Err("duplicate or backward continuous evidence".into());
                 }
-                if let Some(last) = &self.last_continuous
-                    && let crate::joint::qvi::Choice::Wait(id) = &last.decision.choice
-                    && id != flow_id
-                {
+                if self.continuous_flow.as_deref() != Some(flow_id.as_str()) {
                     return Err("observation is conditioned on a different active flow".into());
-                }
-                // After an intervention nothing but its commands was done:
-                // the law until the next decision is the released baseline.
-                if let Some(last) = &self.last_continuous
-                    && let crate::joint::qvi::Choice::Intervene(_) = &last.decision.choice
-                    && flow_id != &artifact.baseline_action
-                {
-                    return Err(
-                        "after an intervention the observation is conditioned on the baseline flow"
-                            .into(),
-                    );
                 }
                 // A scheduled batch law counts labelled batches: its clock is
                 // the last batch receipt, not the last evidence or decision,
@@ -2645,6 +3055,12 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(received.time);
+                self.continuous_flow = Some(flow_id.clone());
+                self.continuous_sources = Some(FilteredSources {
+                    core_sequence: self.sequence,
+                    source_sequences: self.source_sequences.clone(),
+                    public_sources: self.public_sources.clone(),
+                });
                 self.continuous_batch_time = batch_time;
                 let (batches, cumulative) = self
                     .continuous_likelihood
@@ -2714,7 +3130,39 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(delivered.time);
+                self.continuous_flow = Some(match &proposal.decision.choice {
+                    crate::joint::qvi::Choice::Wait(id) => id.clone(),
+                    crate::joint::qvi::Choice::Intervene(_) => artifact.baseline_action.clone(),
+                    crate::joint::qvi::Choice::Boundary | crate::joint::qvi::Choice::Terminal => {
+                        return Err("resolved decision cannot leave an active flow".into());
+                    }
+                });
                 self.last_continuous = Some((**proposal).clone());
+                self.last_action_assessment = Some((**proposal).clone());
+            }
+            Event::ContinuousAssessment {
+                proposal,
+                delivered,
+            } => {
+                if proposal.engine_sequence != self.sequence {
+                    return Err("parallel controller or stale readiness assessment".into());
+                }
+                let state_snapshot = self.clone();
+                let artifact = self
+                    .continuous
+                    .as_mut()
+                    .ok_or("continuous value artifact missing")?;
+                let expected = artifact.assess(&state_snapshot, delivered, proposal.now_ns)?;
+                if crate::joint::controller::fingerprint(&expected)?
+                    != crate::joint::controller::fingerprint(proposal.as_ref())?
+                {
+                    return Err("continuous readiness certificate mismatch".into());
+                }
+                if proposal.readiness.can_trade() {
+                    return Err("authorized proposal cannot be recorded as a refusal".into());
+                }
+                self.check_delivered(delivered, proposal.now_ns)?;
+                self.last_action_assessment = Some((**proposal).clone());
             }
             Event::DeadmanRequested { now_ns } => {
                 self.clock(*now_ns)?;
@@ -3260,6 +3708,12 @@ impl State {
                 self.position_confirmed = false;
             }
             Event::ClockDiscontinuity { .. } => {
+                if self.continuous_state.is_some() {
+                    self.model_unavailable = Some(
+                        "physical time discontinuity requires conditional reconstruction".into(),
+                    );
+                    self.last_continuous = None;
+                }
                 self.health = None;
                 self.safety.health = None;
                 self.position_confirmed = false;
@@ -3318,11 +3772,14 @@ impl State {
                         information: information.clone(),
                         model_time: time,
                         batch_time: self.continuous_batch_time,
+                        active_flow: self.continuous_flow.clone(),
                         initialized_ns: self.continuous_since_ns,
                         core_sequence: self.sequence,
                         clock_ns: self.clock_ns,
                         source_sequences: self.source_sequences.clone(),
                         source_receive_ns: self.source_receive_ns.clone(),
+                        public_sources: self.public_sources.clone(),
+                        filtered_sources: self.continuous_sources.clone(),
                         adapter_binding: self.adapter_binding.clone(),
                         execution_signature,
                         execution_problem,
@@ -3378,8 +3835,10 @@ impl State {
                     );
                 }
                 self.last_continuous = None;
+                self.continuous_sources = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
+                self.continuous_flow = None;
                 self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.health = None;
@@ -4197,6 +4656,46 @@ impl Engine {
     pub fn state(&self) -> &State {
         &self.state
     }
+    /// Durably read and deterministically replay the Core journal, visiting
+    /// every event after `sequence` with the exact state immediately before
+    /// and after it. Statistical recovery uses this instead of treating the
+    /// current snapshot as proof that intervening observations were consumed.
+    /// If archived records make a full replay impossible, recovery fails
+    /// closed; callers may restore the archive and retry.
+    pub fn visit_history_after<F>(&mut self, sequence: u64, mut visit: F) -> Result<State>
+    where
+        F: FnMut(u64, &State, &Event, &State) -> Result<()>,
+    {
+        self.journal.commit()?;
+        if let Some(gap) = crate::journal::gap(&self.path)? {
+            return Err(format!(
+                "statistical history unavailable: {}",
+                gap.describe(&self.path)
+            ));
+        }
+        let mut reader = Journal::reader(&self.path, self.journal.maximum_record_bytes())?;
+        let mut replay = Replay::scratch();
+        let mut base = None;
+        for row in reader.by_ref() {
+            let row = row?;
+            let before = replay.state.clone();
+            let event = unwire(replay.state.as_ref(), &row.payload)?;
+            replay.visit(&row)?;
+            let after = replay
+                .state
+                .as_ref()
+                .ok_or("core journal missing initialization")?;
+            if row.sequence == sequence {
+                base = Some(after.clone());
+            } else if row.sequence > sequence {
+                let before = before
+                    .as_ref()
+                    .ok_or("history visit begins before initialization")?;
+                visit(row.sequence, before, &event, after)?;
+            }
+        }
+        base.ok_or_else(|| format!("statistical base record {sequence} not retained"))
+    }
     /// Enable (Some) or disable (None) group commit. While enabled, the
     /// records `deferrable` admits are not fsynced one by one; they become
     /// durable with the next durable record, `commit_pending`, or a bound in `group`.
@@ -4246,8 +4745,10 @@ impl Engine {
                     self.journal_class(event) == Class::Routine
                 }
                 Event::OfficialMark(_)
+                | Event::FundingForecast(_)
                 | Event::ReferencePrice(_)
                 | Event::PublicTrade(_)
+                | Event::HistoricalPublicTrade(_)
                 | Event::Ticker(_)
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
@@ -4280,9 +4781,12 @@ impl Engine {
                 && frame.facts.iter().all(|fact| {
                     matches!(
                         fact,
-                        Fact::OfficialMark(_)
+                        Fact::PublicObservation(_)
+                            | Fact::FundingForecast(_)
+                            | Fact::OfficialMark(_)
                             | Fact::ReferencePrice(_)
                             | Fact::PublicTrade(_)
+                            | Fact::HistoricalPublicTrade(_)
                             | Fact::Ticker(_)
                             | Fact::BookSnapshot(_)
                             | Fact::BookDelta(_)
@@ -4303,15 +4807,19 @@ impl Engine {
             }
             Event::ContinuousDecision { .. }
             | Event::InstallContinuous { .. }
+            | Event::ReactivateContinuous { .. }
             | Event::ReplaceObservedModel { .. }
             | Event::ObservedPrior { .. } => Class::Risk,
+            Event::ContinuousAssessment { .. } => Class::Routine,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
             }
             Event::OfficialMark(_)
+            | Event::FundingForecast(_)
             | Event::ReferencePrice(_)
             | Event::PublicTrade(_)
+            | Event::HistoricalPublicTrade(_)
             | Event::Ticker(_)
             | Event::BookSnapshot(_)
             | Event::BookDelta(_)
@@ -4423,6 +4931,32 @@ impl Engine {
             delivered,
         })?;
         Ok(proposal)
+    }
+    /// Evaluate the exact live-account candidate and action certificate
+    /// without applying it. A refused result can be journaled with
+    /// [`Engine::record_continuous_assessment`].
+    pub fn assess_continuous(
+        &mut self,
+        delivered: &Delivered,
+        now_ns: u64,
+    ) -> Result<crate::joint::qvi_runtime::Proposal> {
+        self.state.check_delivered(delivered, now_ns)?;
+        let state = self.state.clone();
+        self.state
+            .continuous
+            .as_mut()
+            .ok_or("continuous value artifact missing")?
+            .assess(&state, delivered, now_ns)
+    }
+    pub fn record_continuous_assessment(
+        &mut self,
+        proposal: crate::joint::qvi_runtime::Proposal,
+        delivered: Delivered,
+    ) -> Result<u64> {
+        self.apply(Event::ContinuousAssessment {
+            proposal: Box::new(proposal),
+            delivered,
+        })
     }
     /// Compute a released-policy proposal from the current public information
     /// state without applying an action or touching command/order state.
@@ -5184,7 +5718,7 @@ mod wire_tests {
     #[test]
     fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v13.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v15.ckpt"))
                 .unwrap();
         // A fixed in-flight FSM boundary, not a fabricated venue outcome.
         state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;
@@ -5192,6 +5726,31 @@ mod wire_tests {
         order.terminal = false;
         order.filled = 0;
         order.pending = Pending::Place;
+        // Separate committed-fact and successfully-filtered watermarks.
+        state.continuous_sources = Some(FilteredSources {
+            core_sequence: state.sequence.saturating_sub(1),
+            source_sequences: state.source_sequences.clone(),
+            public_sources: state.public_sources.clone(),
+        });
+        let filtered = serde_json::to_value(&state.continuous_sources).unwrap();
+        let conditional = serde_json::to_value(&state.continuous_state).unwrap();
+        let time_before = state.continuous_time;
+        state
+            .apply_inner(&Event::BookInvalid {
+                reason: "fixed missing-evidence boundary".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&state.continuous_state).unwrap(),
+            conditional
+        );
+        assert_eq!(state.continuous_time, time_before);
+        assert!(
+            state
+                .check_model_available()
+                .unwrap_err()
+                .contains("ModelUnavailable")
+        );
         let posterior = serde_json::to_value(state.continuous_state.as_ref().unwrap()).unwrap();
         let artifact =
             crate::joint::controller::fingerprint(state.continuous.as_ref().unwrap()).unwrap();
@@ -5218,6 +5777,11 @@ mod wire_tests {
         assert_eq!(retained.batch_time, batch);
         assert_eq!(retained.source_sequences, sources);
         assert_eq!(retained.source_receive_ns, receive);
+        assert_eq!(
+            serde_json::to_value(&retained.filtered_sources).unwrap(),
+            filtered
+        );
+        assert!(state.continuous_sources.is_none());
         assert_eq!(retained.risk_resources, resources);
         assert_eq!(state.continuous_resources, resources);
         assert_eq!(serde_json::to_value(&state.ledger).unwrap(), ledger);
@@ -5254,6 +5818,7 @@ mod wire_tests {
         let reason = state
             .apply_inner(&Event::ObservedPrior {
                 initial: Box::new(initial),
+                flow_id: "baseline".into(),
                 received: Box::new(received),
                 model_hash: "a".repeat(64),
                 evidence_hash: "b".repeat(64),
@@ -5313,7 +5878,13 @@ mod wire_tests {
         assert_eq!(text.matches("receive_ns").count(), 2, "{text}");
         assert!(same(&unwire(Some(&state), &compact).unwrap(), &event));
         // Without a state there is no identity to restore.
-        assert!(unwire(None, &wire(Some(&state), &event).unwrap()).is_err());
+        assert!(
+            unwire(
+                None,
+                &wire(Some(&state), &applied(frame(&state, 1_000, 1_000))).unwrap()
+            )
+            .is_err()
+        );
     }
 }
 

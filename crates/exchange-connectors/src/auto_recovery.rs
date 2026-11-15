@@ -467,7 +467,7 @@ impl Recovery {
         if !matches!(self.stage, Stage::Commit | Stage::Done) {
             loop {
                 let before = std::mem::discriminant(&self.stage);
-                self.read_stage(engine, binding, io)?;
+                self.read_stage(engine, session, binding, io)?;
                 if std::mem::discriminant(&self.stage) == before
                     || matches!(self.stage, Stage::Commit)
                 {
@@ -667,7 +667,7 @@ impl Recovery {
                         source: CHECKPOINT_SOURCE.into(),
                         sequence: self.end_ms,
                         receive_ns: now,
-                        wall_time_ns: now,
+                        wall_time_ns: 0,
                         exchange_time_ns: None,
                         evidence_hash: crate::hash(
                             serde_json::to_string(&(
@@ -720,6 +720,7 @@ impl Recovery {
     fn read_stage(
         &mut self,
         engine: &mut Engine,
+        session: &mut Session,
         binding: &Binding,
         io: &mut impl Io,
     ) -> Result<()> {
@@ -758,6 +759,14 @@ impl Recovery {
                         binding,
                         &r.body,
                         engine.state().config.maximum_orders,
+                    )?;
+                    session.official_at(
+                        engine,
+                        "/fapi/v1/exchangeInfo",
+                        &r.body,
+                        io.now_ns()?.max(engine.state().clock_ns),
+                        None,
+                        None,
                     )?;
                     self.hashes.push(crate::hash(&r.body));
                     at += 1;

@@ -26,6 +26,8 @@ pub struct Session {
     last_private_transport_ns: u64,
     #[serde(default)]
     last_public_transport_ns: u64,
+    #[serde(default)]
+    last_public_connection: Option<u32>,
     market: MarketAdapter,
     fills: FillRegistry,
     #[serde(default)]
@@ -79,6 +81,7 @@ pub struct TappedBatch {
     /// None when the batch content could not be quantized.
     pub content: Option<mm_core::observation::Content>,
     pub apply_ns: u64,
+    pub causal_gap: Option<String>,
 }
 /// Halt of a Binance MARGIN_CALL. Not cleared by reconciliation.
 pub const MARGIN_CALL_HALT: &str = "margin_call";
@@ -119,18 +122,12 @@ impl Session {
             *binding.contract.units(),
             engine.state().config.maximum_book_levels,
         )?;
-        market.seed_sequence(
-            engine
-                .state()
-                .source_sequences
-                .get("public_book")
-                .map_or(0, |x| x.0),
-            engine.state().book.epoch,
-        );
+        market.seed_sources(engine.state())?;
         Ok(Self {
             binding,
             last_private_transport_ns: 0,
             last_public_transport_ns: 0,
+            last_public_connection: None,
             market,
             fills: FillRegistry::default(),
             model: None,
@@ -410,6 +407,7 @@ impl Session {
             return Ok(());
         };
         if engine.state().model_fault.is_some() {
+            *self.shadow_proposal.borrow_mut() = None;
             return Ok(());
         }
         // A persisted posterior is evidence, not an authorization to reuse
@@ -432,12 +430,38 @@ impl Session {
                 Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
             };
         }
-        if config.recovery.is_none()
-            && let Some(reason) = engine.state().model_unavailable.clone()
+        if engine.state().continuous_state.is_some()
+            && engine
+                .state()
+                .public_sources
+                .values()
+                .any(|s| s.identified_gap())
+            && engine.state().model_unavailable.is_none()
         {
-            // No released recovery contract: an outage stays latched.
-            engine.apply(Event::ModelFault { reason })?;
-            return Ok(());
+            engine.apply(Event::ModelUnavailable {
+                reason: "identified public history gap; conditional reconstruction required".into(),
+                now_ns,
+            })?;
+        }
+        if engine.state().model_unavailable.is_some() {
+            *self.shadow_proposal.borrow_mut() = None;
+            let recoverable = engine.state().retained_continuous.is_some()
+                && engine.state().authority_faults.is_empty()
+                && !engine
+                    .state()
+                    .public_sources
+                    .values()
+                    .any(|source| source.identified_gap());
+            if !(recoverable && self.reactivate_retained(engine, now_ns)?) {
+                // Missing causal history is not a fresh prior. A verified
+                // reconstruction must reactivate the retained posterior
+                // before normal filtering.
+                return if self.decision_shadow {
+                    Ok(())
+                } else {
+                    Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+                };
+            }
         }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
@@ -448,6 +472,12 @@ impl Session {
                 None => engine.state().book.invalid.is_none(),
             };
         if !inputs {
+            if engine.state().continuous_state.is_some() {
+                engine.apply(Event::ModelUnavailable {
+                    reason: "required observations missing: gap is not survival evidence".into(),
+                    now_ns,
+                })?;
+            }
             // Without them the model cannot be confirmed usable: a resting
             // quote is withdrawn whatever the model's own state.
             return if self.decision_shadow {
@@ -469,13 +499,10 @@ impl Session {
                 .as_ref()
                 .ok_or("fixed model absent")?;
             if engine.state().continuous_state.is_none() {
-                let initial = if config.recovery.is_some() {
-                    artifact.rewarm(engine.state(), &config.initial, &received)?
-                } else {
-                    artifact.condition(engine.state(), &config.initial, &received)?
-                };
+                let initial = artifact.condition(engine.state(), &config.initial, &received)?;
                 engine.apply(Event::ObservedPrior {
                     initial: Box::new(initial),
+                    flow_id: config.initial_flow.clone(),
                     model_hash: mm_core::joint::controller::fingerprint(&artifact.model)?,
                     evidence_hash: config.prior_evidence_hash.clone(),
                     received: Box::new(received.clone()),
@@ -530,7 +557,7 @@ impl Session {
                 .ok_or("command id overflow")?;
             // A scheduler that cannot plan (e.g. halted with a pending order) is
             // not model evidence; the driver surfaces it on its own call.
-            if Self::warm(engine, config, now_ns)
+            if engine.state().authority_faults.is_empty()
                 && (self.decision_shadow
                     || matches!(
                         engine.next_work(now_ns, id),
@@ -541,38 +568,33 @@ impl Session {
                     *self.shadow_proposal.borrow_mut() =
                         Some(engine.observe_continuous(received, now_ns)?);
                 } else {
-                    engine.decide_continuous(received, now_ns)?;
+                    let assessment = engine.assess_continuous(&received, now_ns)?;
+                    if assessment.readiness.can_trade() {
+                        engine.decide_continuous(received, now_ns)?;
+                    } else {
+                        engine.record_continuous_assessment(assessment, received)?;
+                        Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                    }
                 }
             }
             Ok(())
         })();
-        if let Err(reason) = result {
-            match &config.recovery {
-                None => {
-                    engine.apply(Event::ModelFault { reason })?;
-                }
-                // Already unavailable: retried on later evidence, nothing to record.
-                Some(_) if engine.state().continuous_state.is_none() => {}
-                Some(policy) if engine.state().model_outages >= policy.maximum_rewarms => {
-                    engine.apply(Event::ModelFault {
-                        reason: format!("model outage bound exhausted: {reason}"),
-                    })?;
-                }
-                Some(_) => {
-                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
-                }
+        if !engine.state().authority_faults.is_empty() {
+            *self.shadow_proposal.borrow_mut() = None;
+            if !self.decision_shadow {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
             }
         }
-        if !self.decision_shadow
-            && let Some(policy) = &config.recovery
-            && !Self::warm(engine, config, now_ns)
-        {
-            Self::cancel_resting(engine, policy.cancel_ttl_ns, now_ns)?;
+        if let Err(reason) = result {
+            // Unsupported observations must retain the conditional state and
+            // stop decisions; never replace it with an unconditional prior.
+            engine.apply(Event::ModelFault { reason })?;
+            if !self.decision_shadow {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+            }
         }
         Ok(())
     }
-    /// Lifetime of a withdrawal cancel: the released one, else the health TTL
-    /// (a legacy release has no recovery contract to state it).
     fn cancel_ttl_ns(engine: &Engine, config: &ModelIngress) -> Result<u64> {
         match &config.recovery {
             Some(policy) => Ok(policy.cancel_ttl_ns),
@@ -584,17 +606,6 @@ impl Session {
                 .checked_mul(1_000_000)
                 .ok_or_else(|| "health ttl overflow".into()),
         }
-    }
-    /// The posterior exists and has filtered for the released warm-up time.
-    fn warm(engine: &Engine, config: &ModelIngress, now_ns: u64) -> bool {
-        let Some(policy) = &config.recovery else {
-            return true;
-        };
-        engine
-            .state()
-            .continuous_since_ns
-            .and_then(|t| t.checked_add(policy.warmup_ns))
-            .is_some_and(|t| now_ns >= t)
     }
     /// While the model cannot decide, or cannot be confirmed usable, resting
     /// quotes are withdrawn through the cancel lane: cancels only, never a
@@ -714,11 +725,15 @@ impl Session {
         apply_ns: u64,
         public_transport: bool,
     ) -> Result<u64> {
-        let repeated = engine
-            .state()
-            .source_sequences
-            .get(&frame.source)
-            .is_some_and(|(seq, hash)| *seq == frame.sequence && *hash == frame.evidence_hash);
+        let repeated = engine.state().public_duplicate(&frame)?
+            || engine
+                .state()
+                .source_sequences
+                .get(&frame.source)
+                .is_some_and(|(seq, hash)| *seq == frame.sequence && *hash == frame.evidence_hash);
+        if repeated {
+            return Ok(engine.state().sequence);
+        }
         // Content is read from the canonical state before the batch: the
         // book its trades hit and the queue its fills came from.
         // A batch whose content cannot be quantized still reaches the core;
@@ -746,11 +761,23 @@ impl Session {
                 (signature, Some(content))
             })
             .unwrap_or_else(|e| (format!("unquantized:{e}"), None));
+        let metadata_only = engine.state().public_reconstruction(&frame)?
+            || frame.facts.iter().all(|f| {
+                matches!(
+                    f,
+                    mm_core::input::Fact::PublicObservation(_)
+                        | mm_core::input::Fact::AuthorityObservation(_)
+                )
+            });
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
             public_transport,
         })?;
+        if metadata_only {
+            self.refresh_health(engine, apply_ns)?;
+            return Ok(sequence);
+        }
         if !repeated {
             #[cfg(feature = "offline-tools")]
             if let Some(tap) = &mut self.tap {
@@ -758,6 +785,12 @@ impl Session {
                     signature: signature.clone(),
                     content: _content,
                     apply_ns,
+                    causal_gap: engine
+                        .state()
+                        .public_sources
+                        .iter()
+                        .find(|(_, cursor)| cursor.identified_gap())
+                        .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap)),
                 });
             }
             self.refresh_health(engine, apply_ns)?;
@@ -765,6 +798,67 @@ impl Session {
             self.refresh_health(engine, apply_ns)?;
         }
         Ok(sequence)
+    }
+    /// Commit a validated public rules response or measured server clock.
+    /// Neither is a stochastic trade/mark observation or proof of permission.
+    pub fn official_at(
+        &mut self,
+        engine: &mut Engine,
+        endpoint: &str,
+        raw: &[u8],
+        receive_ns: u64,
+        wall_time_ns: Option<u64>,
+        clock_offset_ms: Option<(i64, i64)>,
+    ) -> Result<u64> {
+        if endpoint == "/fapi/v1/exchangeInfo" {
+            if let Err(reason) = crate::instrument::validate_orders(
+                &self.binding,
+                raw,
+                engine.state().config.maximum_orders,
+            ) {
+                engine.apply(Event::Trip {
+                    reason: "exchange_rules_changed".into(),
+                })?;
+                return Err(reason);
+            }
+        } else if endpoint != "/fapi/v1/time" || clock_offset_ms.is_none() {
+            return Err("unsupported or unmeasured official response".into());
+        }
+        let source = format!("official{endpoint}");
+        let sequence = engine
+            .state()
+            .source_sequences
+            .get(&source)
+            .map_or(Ok(1), |(s, _)| {
+                s.checked_add(1).ok_or("official source sequence overflow")
+            })?;
+        let evidence_hash = crate::hash(raw);
+        let observation = mm_core::input::AuthorityObservation {
+            endpoint: endpoint.into(),
+            evidence_hash: evidence_hash.clone(),
+            contract_sha256: mm_core::joint::controller::fingerprint(&self.binding.contract)?,
+            receive_ns,
+            wall_time_ns,
+            valid_until_ns: None,
+            clock_offset_ms,
+        };
+        self.canonical(
+            engine,
+            Frame {
+                run_id: self.binding.deployment.clone(),
+                identity: self.binding.contract.identity.clone(),
+                source,
+                sequence,
+                receive_ns,
+                wall_time_ns: wall_time_ns.unwrap_or(0),
+                exchange_time_ns: None,
+                evidence_hash,
+                facts: vec![mm_core::input::Fact::AuthorityObservation(observation)],
+                delivered: None,
+                continuous: None,
+            },
+            receive_ns.max(engine.state().clock_ns),
+        )
     }
     pub fn public(
         &mut self,
@@ -781,23 +875,170 @@ impl Session {
         receive_ns: u64,
         apply_ns: u64,
     ) -> Result<Option<u64>> {
+        self.public_provenance_at(engine, raw, receive_ns, apply_ns, None, None)
+    }
+    pub fn public_provenance_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+        connection: Option<u32>,
+        wall_time_ns: Option<u64>,
+    ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
+        // Check exchange identity before touching parser cursors. Re-delivery
+        // after a restart is evidence of transport, not a second market event.
+        if let Ok(observation) = self.market.observation(raw) {
+            match engine
+                .state()
+                .public_sources
+                .get(observation.stream.source())
+                .map_or(Ok(false), |cursor| -> Result<bool> {
+                    Ok(cursor.duplicate(&observation)? && !cursor.reconstructs_depth(&observation))
+                }) {
+                Ok(true) => return Ok(None),
+                Err(reason) => {
+                    engine.apply(Event::ModelFault {
+                        reason: reason.clone(),
+                    })?;
+                    return Err(reason);
+                }
+                Ok(false) => {}
+            }
+        }
+        if let Some(connection) = connection {
+            if self
+                .last_public_connection
+                .is_some_and(|old| connection < old)
+            {
+                engine.apply(Event::ModelFault {
+                    reason: "backward public connection".into(),
+                })?;
+                return Err("backward public connection".into());
+            }
+            if self
+                .last_public_connection
+                .is_some_and(|old| connection != old)
+            {
+                self.disconnect_public(engine, "public connection epoch changed")?;
+            }
+            self.last_public_connection = Some(connection);
+        }
+        if let Ok(mut observation) = self.market.observation(raw)
+            && observation.stream == mm_core::input::PublicStream::AggregateTrade
+            && engine
+                .state()
+                .public_sources
+                .get(observation.stream.source())
+                .and_then(|cursor| cursor.native_sequence)
+                .zip(observation.native_sequence)
+                .is_some_and(|(high, id)| id < high)
+        {
+            // Late missing public evidence is not replayed into today's BBO,
+            // trade or past policy. Preserve the complete observed trade so a
+            // verified conditional reconstruction has price/quantity/side,
+            // not only an identity hash.
+            let mut historical_facts = self.market.decode_historical_trade(raw, receive_ns)?;
+            observation.historical = true;
+            observation.connection = connection;
+            observation.environment = connection.map(|_| {
+                match self.binding.environment {
+                    crate::Environment::Live => "live",
+                    crate::Environment::Demo => "demo",
+                }
+                .into()
+            });
+            let source = observation.stream.source().to_owned();
+            let sequence = engine
+                .state()
+                .source_sequences
+                .get(&source)
+                .map_or(Ok(1), |(s, _)| {
+                    s.checked_add(1).ok_or("public source sequence overflow")
+                })?;
+            let exchange_time_ns = observation
+                .transaction_ms
+                .or(observation.event_ms)
+                .map(|ms| {
+                    ms.checked_mul(1_000_000)
+                        .ok_or("exchange timestamp overflow")
+                })
+                .transpose()?;
+            let frame = Frame {
+                run_id: self.binding.deployment.clone(),
+                identity: self.binding.contract.identity.clone(),
+                source,
+                sequence,
+                receive_ns,
+                wall_time_ns: wall_time_ns.unwrap_or(0),
+                exchange_time_ns,
+                evidence_hash: crate::hash(raw),
+                facts: {
+                    let mut facts = vec![mm_core::input::Fact::PublicObservation(observation)];
+                    facts.append(&mut historical_facts);
+                    facts
+                },
+                delivered: None,
+                continuous: None,
+            };
+            let result = self.apply_frame(engine, frame, apply_ns, false);
+            if let Err(reason) = &result {
+                engine.apply(Event::ModelFault {
+                    reason: reason.clone(),
+                })?;
+            } else if engine.state().continuous_state.is_some()
+                && engine.state().model_unavailable.is_none()
+            {
+                engine.apply(Event::ModelUnavailable {
+                    reason: "late historical evidence requires conditional reconstruction".into(),
+                    now_ns: apply_ns,
+                })?;
+            }
+            return result.map(Some);
+        }
         let mut next = self.market.clone();
+        next.sync_sequences(engine.state());
+        let mut facts_committed = false;
         // Any frame on the public connection proves it alive at `receive_ns`;
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
         let committed = (|| {
-            let Some(frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)? else {
+            let Some(mut frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)?
+            else {
                 self.refresh_health(engine, apply_ns)?;
                 return Ok(None);
             };
+            frame.wall_time_ns = wall_time_ns.unwrap_or(0);
+            for fact in &mut frame.facts {
+                if let mm_core::input::Fact::PublicObservation(observation) = fact {
+                    observation.connection = connection;
+                    observation.environment = connection.map(|_| {
+                        match self.binding.environment {
+                            crate::Environment::Live => "live",
+                            crate::Environment::Demo => "demo",
+                        }
+                        .into()
+                    });
+                }
+            }
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when statistical observations are not supported. Do not
             // attach a placeholder ContinuousObservation without Delivered.
             // Commit adapter cursors only after the core accepts the frame.
             let kernel_health = self.kernel_health;
-            self.apply_frame(engine, frame, apply_ns, kernel_health)
-                .map(Some)
+            let (source, sequence, hash) = (
+                frame.source.clone(),
+                frame.sequence,
+                frame.evidence_hash.clone(),
+            );
+            let result = self.apply_frame(engine, frame, apply_ns, kernel_health);
+            facts_committed = engine
+                .state()
+                .source_sequences
+                .get(&source)
+                .is_some_and(|(seq, h)| *seq == sequence && *h == hash);
+            result.map(Some)
         })();
         match committed {
             // A frame without facts leaves the book unchanged but may still
@@ -807,7 +1048,16 @@ impl Session {
                 Ok(sequence)
             }
             Err(reason) => {
-                self.last_public_transport_ns = previous;
+                if facts_committed {
+                    self.market = next;
+                } else {
+                    self.last_public_transport_ns = previous;
+                }
+                // A rejected source event cannot leave a previously usable
+                // model quoting through an unidentified gap or conflict.
+                engine.apply(Event::ModelFault {
+                    reason: format!("public evidence rejected: {reason}"),
+                })?;
                 Err(reason)
             }
         }
@@ -822,8 +1072,18 @@ impl Session {
         receive_ns: u64,
         apply_ns: u64,
     ) -> Result<u64> {
+        self.private_provenance_at(engine, raw, receive_ns, apply_ns, None)
+    }
+    pub fn private_provenance_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+        wall_time_ns: Option<u64>,
+    ) -> Result<u64> {
         self.binding.check_state(engine.state())?;
-        let result = self.private_inner(engine, raw, receive_ns, apply_ns);
+        let result = self.private_inner(engine, raw, receive_ns, apply_ns, wall_time_ns);
         if result.is_err() {
             engine.apply(Event::Trip {
                 reason: "private_evidence_invalid".into(),
@@ -837,6 +1097,7 @@ impl Session {
         raw: &[u8],
         receive_ns: u64,
         apply_ns: u64,
+        wall_time_ns: Option<u64>,
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
         let evidence = private::decode(&self.binding, raw)?;
@@ -891,14 +1152,33 @@ impl Session {
             source,
             sequence,
             receive_ns,
-            wall_time_ns: receive_ns,
-            exchange_time_ns: None,
+            wall_time_ns: wall_time_ns.unwrap_or(0),
+            exchange_time_ns: v["T"]
+                .as_u64()
+                .or(v["E"].as_u64())
+                .map(|ms| {
+                    ms.checked_mul(1_000_000)
+                        .ok_or("private exchange timestamp overflow")
+                })
+                .transpose()?,
             evidence_hash: evidence.evidence_hash.clone(),
             facts,
             delivered: None,
             continuous: None,
         };
-        let mut seq = next.canonical(engine, frame, apply_ns)?;
+        let source = frame.source.clone();
+        let evidence_hash = frame.evidence_hash.clone();
+        let result = next.canonical(engine, frame, apply_ns);
+        let committed = engine
+            .state()
+            .source_sequences
+            .get(&source)
+            .is_some_and(|(s, h)| *s == sequence && *h == evidence_hash);
+        if committed {
+            next.last_private_transport_ns = receive_ns;
+            *self = next.clone();
+        }
+        let mut seq = result?;
         if let Some((command_id, total, filled)) =
             correlated_cancelled_amendment(&self.binding, engine, &evidence)?
         {
@@ -937,7 +1217,13 @@ impl Session {
             reason: reason.into(),
         })?;
         self.last_public_transport_ns = 0;
-        self.market.disconnect();
+        self.market.disconnect()?;
+        if engine.state().continuous_state.is_some() && engine.state().model_unavailable.is_none() {
+            engine.apply(Event::ModelUnavailable {
+                reason: reason.into(),
+                now_ns: engine.state().clock_ns,
+            })?;
+        }
         Ok(())
     }
     pub fn transport_deadlines(&self, ttl_ns: u64) -> Option<(u64, u64)> {
@@ -980,7 +1266,7 @@ impl Session {
                 source: source.into(),
                 sequence,
                 receive_ns: now_ns,
-                wall_time_ns: now_ns,
+                wall_time_ns: 0,
                 exchange_time_ns: None,
                 evidence_hash,
                 facts: vec![],
@@ -1022,7 +1308,7 @@ impl Session {
             source: source.into(),
             sequence,
             receive_ns: now_ns,
-            wall_time_ns: now_ns,
+            wall_time_ns: 0,
             exchange_time_ns: None,
             evidence_hash: evidence.evidence_hash.clone(),
             facts,
@@ -1110,6 +1396,290 @@ impl Session {
         }
         halts
     }
+    /// Rebuild the retained information state from the exact Core journal
+    /// suffix and reactivate it only when that suffix contains no unresolved
+    /// causal gap. This is a deterministic recovery path, not a time-based
+    /// rewarm and not a reset to the release prior.
+    fn reactivate_retained(&self, engine: &mut Engine, now_ns: u64) -> Result<bool> {
+        let Some(retained) = engine.state().retained_continuous.clone() else {
+            return Ok(false);
+        };
+        let Some(config) = self.model.clone() else {
+            return Ok(false);
+        };
+        let Some(filtered) = retained.filtered_sources.clone() else {
+            return Ok(false);
+        };
+        if engine
+            .state()
+            .public_sources
+            .values()
+            .any(|source| source.identified_gap())
+        {
+            return Ok(false);
+        }
+        let artifact = engine
+            .state()
+            .continuous
+            .clone()
+            .ok_or("retained statistics lack installed artifact")?;
+        if mm_core::joint::controller::fingerprint(&artifact)? != retained.artifact_sha256 {
+            return Err("retained statistics belong to another artifact".into());
+        }
+        let base_record = filtered
+            .core_sequence
+            .checked_add(1)
+            .ok_or("filtered Core watermark overflow")?;
+        let mut information = retained.information.clone();
+        let mut model_time = retained.model_time;
+        let mut batch_time = retained.batch_time;
+        let mut active_flow = retained
+            .active_flow
+            .clone()
+            .unwrap_or_else(|| config.initial_flow.clone());
+        let mut likelihood = retained.likelihood.clone();
+        let mut risk_resources = retained.risk_resources.clone();
+        let mut reconstruction_unsupported = false;
+
+        let base = engine.visit_history_after(base_record, |sequence, before, event, after| {
+            if matches!(
+                event,
+                Event::ContractChanged { .. }
+                    | Event::InstallContinuous { .. }
+                    | Event::ReplaceObservedModel { .. }
+            ) {
+                return Err("statistical recovery crosses a model/contract replacement".into());
+            }
+            if matches!(event, Event::Restart) {
+                let before_state = before
+                    .continuous_state
+                    .as_ref()
+                    .ok_or("restart boundary lost active statistical state")?;
+                if mm_core::joint::controller::fingerprint(before_state)?
+                    != mm_core::joint::controller::fingerprint(&retained.information)?
+                    || before.continuous_time != Some(retained.model_time)
+                    || before.continuous_flow != retained.active_flow
+                {
+                    return Err("retained snapshot differs from its Core restart boundary".into());
+                }
+                return Ok(());
+            }
+            if let Event::ContinuousDecision { .. } = event {
+                information = after
+                    .continuous_state
+                    .clone()
+                    .ok_or("recorded decision lost continuous state")?;
+                model_time = after
+                    .continuous_time
+                    .ok_or("recorded decision lost continuous time")?;
+                active_flow = after
+                    .continuous_flow
+                    .clone()
+                    .ok_or("recorded decision lost active flow")?;
+                risk_resources = after.continuous_resources.clone();
+                return Ok(());
+            }
+            if reconstruction_unsupported {
+                return Ok(());
+            }
+            let (frame, applied_ns) = match event {
+                Event::EvidenceApplied {
+                    frame, applied_ns, ..
+                } => (frame.as_ref(), *applied_ns),
+                Event::EvidenceFrame(frame) => (frame.as_ref(), frame.receive_ns),
+                _ => return Ok(()),
+            };
+            let gap_identified = !before
+                .public_sources
+                .get(&frame.source)
+                .is_some_and(|source| source.identified_gap())
+                && after
+                    .public_sources
+                    .get(&frame.source)
+                    .is_some_and(|source| source.identified_gap());
+            let metadata_only = !gap_identified
+                && (before.public_reconstruction(frame)?
+                    || frame.facts.iter().all(|fact| {
+                        matches!(
+                            fact,
+                            mm_core::input::Fact::PublicObservation(_)
+                                | mm_core::input::Fact::AuthorityObservation(_)
+                        )
+                    }));
+            if metadata_only {
+                return Ok(());
+            }
+            let mut content = mm_core::observation::content(before, &frame.facts)?;
+            if gap_identified {
+                // Gap discovery is a causal observation at the time Core
+                // learns it. It is not a trade at a fabricated historical
+                // time, and it must have its own released observation law.
+                content.kinds = format!("public_gap:{}", frame.source);
+                content.trades = [None, None];
+                content.fills = [None, None];
+                content.imbalance = None;
+                content.queue = [None, None];
+                content.queue_unknown = [false, false];
+                content.external_deviation_ticks = None;
+            } else if frame.source.starts_with("private/") {
+                content.kinds = if content.kinds.is_empty() {
+                    frame.source.clone()
+                } else {
+                    format!("{}+{}", frame.source, content.kinds)
+                };
+            }
+            let signature = config.observation_schema.signature(&content);
+            let Some(base_label) = config.batch_labels.get(&signature).cloned() else {
+                // The exact evidence remains in the journal. A release that
+                // does not identify this delayed/gap-conditioned observation
+                // cannot safely reconstruct the posterior, so remain frozen.
+                reconstruction_unsupported = true;
+                return Ok(());
+            };
+            let received = contracts::delivered(
+                after,
+                applied_ns,
+                &config.support,
+                config.maximum_market_age_ns,
+            )?;
+            if received.time <= model_time {
+                return Err(format!(
+                    "recovery batch {sequence} does not advance model time"
+                ));
+            }
+            let mut conditioned = after.clone();
+            conditioned.continuous_state = Some(information.clone());
+            conditioned.continuous_time = Some(model_time);
+            conditioned.continuous_flow = Some(active_flow.clone());
+            let label = artifact.observation_label(&conditioned, base_label.as_deref())?;
+            let scheduled = artifact
+                .model
+                .modes
+                .get(information.mode)
+                .and_then(|mode| mode.flows.iter().find(|flow| flow.id == active_flow))
+                .is_some_and(|flow| flow.scheduled.is_some());
+            let (next, log_likelihood) = match (scheduled, label.as_deref()) {
+                (true, None) => (information.clone(), 0.0),
+                (true, Some(label)) => artifact.propagation_model().receive(
+                    &information,
+                    &active_flow,
+                    batch_time.ok_or("scheduled recovery lacks batch clock")?,
+                    received.time,
+                    Some(label),
+                    &config.support.propagation(),
+                )?,
+                (false, label) => artifact.propagation_model().receive(
+                    &information,
+                    &active_flow,
+                    model_time,
+                    received.time,
+                    label,
+                    &config.support.propagation(),
+                )?,
+            };
+            if !log_likelihood.is_finite() {
+                return Err("nonfinite recovered evidence likelihood".into());
+            }
+            let next = artifact.condition(&conditioned, &next, &received)?;
+            artifact.value.domain.weights(&next)?;
+            artifact.check_received(&conditioned, &next, &received)?;
+            information = next;
+            model_time = received.time;
+            if label.is_some() {
+                batch_time = Some(received.time);
+            }
+            risk_resources = artifact
+                .model
+                .risk_budgets
+                .iter()
+                .map(|budget| information.coordinates[budget.axis])
+                .collect();
+            let (batches, cumulative) = likelihood
+                .as_ref()
+                .map_or((0, 0.0), |record| (record.batches, record.cumulative));
+            likelihood = Some(mm_core::engine::LikelihoodRecord {
+                time: received.time,
+                flow_id: active_flow.clone(),
+                label,
+                log_likelihood,
+                batches: batches
+                    .checked_add(1)
+                    .ok_or("recovery batch counter overflow")?,
+                cumulative: cumulative + log_likelihood,
+            });
+            Ok(())
+        })?;
+
+        if base.continuous_time != Some(retained.model_time)
+            || base.continuous_flow != retained.active_flow
+            || base.continuous_state.as_ref().is_none_or(|state| {
+                mm_core::joint::controller::fingerprint(state).ok()
+                    != mm_core::joint::controller::fingerprint(&retained.information).ok()
+            })
+            || reconstruction_unsupported
+        {
+            return Ok(false);
+        }
+
+        let current = engine.state();
+        let received = contracts::delivered(
+            current,
+            now_ns,
+            &config.support,
+            config.maximum_market_age_ns,
+        )?;
+        if received.time < model_time {
+            return Err("recovery target precedes retained model time".into());
+        }
+        let mut conditioned = current.clone();
+        conditioned.continuous_state = Some(information.clone());
+        conditioned.continuous_time = Some(model_time);
+        conditioned.continuous_flow = Some(active_flow.clone());
+        if received.time > model_time {
+            let (next, log_likelihood) = artifact.propagation_model().receive(
+                &information,
+                &active_flow,
+                model_time,
+                received.time,
+                None,
+                &config.support.propagation(),
+            )?;
+            if !log_likelihood.is_finite() {
+                return Err("nonfinite recovery survival likelihood".into());
+            }
+            information = next;
+            model_time = received.time;
+        }
+        information = artifact.condition(&conditioned, &information, &received)?;
+        artifact.value.domain.weights(&information)?;
+        artifact.check_received(&conditioned, &information, &received)?;
+        risk_resources = artifact
+            .model
+            .risk_budgets
+            .iter()
+            .map(|budget| information.coordinates[budget.axis])
+            .collect();
+        let execution_signature = artifact.execution_signature(current)?;
+        let filtered_sources = mm_core::engine::FilteredSources {
+            core_sequence: current.sequence,
+            source_sequences: current.source_sequences.clone(),
+            public_sources: current.public_sources.clone(),
+        };
+        engine.apply(Event::ReactivateContinuous {
+            artifact_sha256: retained.artifact_sha256,
+            information: Box::new(information),
+            model_time,
+            batch_time,
+            filtered_sources: Box::new(filtered_sources),
+            risk_resources,
+            likelihood,
+            active_flow,
+            execution_signature,
+            now_ns,
+        })?;
+        Ok(true)
+    }
+
     pub fn recover(
         &self,
         engine: &mut Engine,
@@ -1117,6 +1687,7 @@ impl Session {
         orders: &[crate::private::Order],
     ) -> Result<mm_core::recovery::Report> {
         let snapshot = crate::reconcile::snapshot(&self.binding, engine.state(), coverage, orders)?;
+        let completed_ns = snapshot.completed_ns;
         self.binding.bind_engine(engine)?;
         engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
         let report = engine
@@ -1133,6 +1704,7 @@ impl Session {
                     })?;
                 }
             }
+            self.reactivate_retained(engine, completed_ns)?;
         }
         Ok(report)
     }

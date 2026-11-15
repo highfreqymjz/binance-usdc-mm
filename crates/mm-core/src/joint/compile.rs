@@ -153,6 +153,11 @@ pub struct Program {
     pub calibration_version: String,
     pub dimension: usize,
     pub hidden_states: usize,
+    /// Joint latent/parameter hypotheses represented by the posterior simplex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hypotheses: Vec<super::belief_qvi::HiddenHypothesis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_qualifications: Vec<qvi_runtime::ActionQualification>,
     pub modes: Vec<ModeSpec>,
     pub risk_budgets: Vec<RiskBudget>,
     pub memory: Vec<MemoryAttachment>,
@@ -873,6 +878,7 @@ impl Program {
             calibration_version: self.calibration_version.clone(),
             dimension: self.dimension,
             hidden_states: self.hidden_states,
+            hypotheses: self.hypotheses.clone(),
             risk_budgets: self.risk_budgets.clone(),
             // From the feature types of the binding, not from the release.
             truncated_axes: qvi_runtime::truncated_axes(&self.binding, self.hidden_states),
@@ -1421,6 +1427,75 @@ impl Program {
         }
         self.check_adverse_selection_coverage()?;
         let mut compiled = self.compile()?;
+        if compiled.artifact.can_add_risk()? {
+            if !compiled.artifact.model.joint_parameter_belief_ready() {
+                return Err(
+                    "risk-capable release requires an explicit joint b(Z,Theta) hypothesis set"
+                        .into(),
+                );
+            }
+            if !compiled
+                .artifact
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.catalog.as_ref())
+                .is_some_and(super::parametric::Catalog::structured)
+            {
+                return Err(
+                    "risk-capable release requires calibrated structured execution modes".into(),
+                );
+            }
+            if self.clock.is_some() {
+                return Err(
+                    "risk-capable release requires a fixed absolute terminal T, not a rolling clock"
+                        .into(),
+                );
+            }
+            let qualification_time = self
+                .expires_ns
+                .checked_sub(1)
+                .ok_or("risk-capable release has zero authorization expiry")?;
+            for (mode_index, mode) in compiled.artifact.model.modes.iter().enumerate() {
+                for action_id in mode
+                    .flows
+                    .iter()
+                    .map(|flow| flow.id.as_str())
+                    .chain(mode.interventions.iter().map(|action| action.id.as_str()))
+                {
+                    if compiled.artifact.adds_risk_offline(mode_index, action_id)? {
+                        let Some(qualification) = compiled.artifact.action_qualification(
+                            mode_index,
+                            action_id,
+                            qualification_time,
+                        ) else {
+                            return Err(format!(
+                                "risk action {mode_index}:{action_id} lacks real own-order execution qualification through T"
+                            ));
+                        };
+                        if qualification.valid_from_ns as f64 / 1_000_000_000.0
+                            > self.numerical.start
+                        {
+                            return Err(format!(
+                                "risk action {mode_index}:{action_id} qualification does not cover the value window start"
+                            ));
+                        }
+                    }
+                }
+            }
+            let terminal = compiled
+                .artifact
+                .value
+                .slices
+                .first()
+                .ok_or("risk-capable release has no terminal value slice")?
+                .time;
+            if terminal != self.expires_ns as f64 / 1_000_000_000.0 {
+                return Err(
+                    "risk-capable release terminal value slice must equal its absolute authorization expiry"
+                        .into(),
+                );
+            }
+        }
         let simple = |e: &Estimate| -> Estimate {
             match e {
                 Estimate::Computed { .. } | Estimate::Perturbation { .. } => Estimate::Unknown {
@@ -1796,6 +1871,7 @@ impl Program {
                 .map(super::controller::fingerprint)
                 .transpose()?,
             model,
+            action_qualifications: self.action_qualifications.clone(),
             value,
             restricted_value: None,
             gated_value: None,

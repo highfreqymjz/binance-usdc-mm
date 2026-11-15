@@ -55,6 +55,8 @@ pub struct Record {
     pub symbol: String,
     pub connection: u32,
     pub receive_ns: u64,
+    #[serde(default)]
+    pub wall_time_ns: Option<u64>,
     pub kind: String,
     pub payload: serde_json::Value,
     #[serde(default)]
@@ -125,6 +127,10 @@ impl Default for Tuning {
 /// without waiting. Socket readiness waits stay real.
 pub trait Clock: Sync {
     fn now(&self) -> Instant;
+    /// Actual reception wall clock; absent when the source did not capture it.
+    fn wall_time_ns(&self) -> Option<u64> {
+        None
+    }
     /// Waits about `duration` (the worker re-checks its stop flag between
     /// waits of at most 100 ms).
     fn wait(&self, duration: Duration);
@@ -132,6 +138,12 @@ pub trait Clock: Sync {
 /// The process's monotonic clock.
 pub struct SystemClock;
 impl Clock for SystemClock {
+    fn wall_time_ns(&self) -> Option<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+    }
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -179,7 +191,7 @@ fn now_ms() -> Result<u64> {
 /// Binance listen keys), the account credentials from the environment for
 /// a private session, and the direct WebSocket dialer. The only place a
 /// stream session reads credentials.
-pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
+pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
     let tuning = options.tuning;
     let client = Client::new(
         options.venue,
@@ -192,6 +204,62 @@ pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Resu
     } else {
         None
     };
+    if !options.private {
+        // Public identity/clock evidence is collected without credentials and
+        // through the same request broker as the depth snapshot.
+        for (kind, query) in [
+            ("exchange_rules", Query::Instruments),
+            ("server_time", Query::ServerTime),
+        ] {
+            let ticket =
+                crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
+            let sent_ms = now_ms()?;
+            let result = client.query(query, &options.symbol, None, sent_ms, None);
+            let received_ms = now_ms()?;
+            let receive_ns = options
+                .base_ns
+                .checked_add(
+                    u64::try_from(options.origin.elapsed().as_nanos())
+                        .map_err(|_| "stream clock overflow")?,
+                )
+                .ok_or("stream clock overflow")?;
+            let wall_time_ns = SystemClock.wall_time_ns();
+            crate::broker::finish(
+                ticket,
+                result.as_ref().is_ok_and(|r| r.complete),
+                result.as_ref().ok().map(|r| r.status),
+                result.as_ref().ok().and_then(|r| r.retry_after_seconds),
+            );
+            let (kind, payload, raw) = match result {
+                Ok(response) if response.complete && response.status == 200 => (
+                    kind,
+                    serde_json::json!({"sent_ms":sent_ms,"received_ms":received_ms}),
+                    Some(
+                        String::from_utf8(response.body)
+                            .map_err(|_| "official response is not UTF-8")?,
+                    ),
+                ),
+                result => (
+                    "official_unavailable",
+                    serde_json::json!({
+                        "source":kind,"reason":match result { Ok(r)=>format!("HTTP {} complete={}",r.status,r.complete), Err(e)=>e }
+                    }),
+                    None,
+                ),
+            };
+            callback(Record {
+                venue: options.venue,
+                environment: options.environment,
+                symbol: options.symbol.clone(),
+                connection: 0,
+                receive_ns,
+                wall_time_ns,
+                kind: kind.into(),
+                payload,
+                raw,
+            })?;
+        }
+    }
     run_with_clock(
         options,
         tuning,
@@ -318,6 +386,7 @@ pub fn run_with_clock(
     let started = options.origin;
     let cli = &options;
     let last_ns = Cell::new(0u64);
+    let receive_wall_ns = Cell::new(None);
     // Strictly increasing so same-instant frames keep their wire order.
     let clock = || -> Result<u64> {
         let now = cli
@@ -333,6 +402,7 @@ pub fn run_with_clock(
                 .checked_add(1)
                 .ok_or("stream clock overflow")?,
         );
+        receive_wall_ns.set(time.wall_time_ns());
         last_ns.set(ns);
         Ok(ns)
     };
@@ -348,6 +418,7 @@ pub fn run_with_clock(
             symbol: cli.symbol.clone(),
             connection,
             receive_ns,
+            wall_time_ns: receive_wall_ns.get(),
             kind: if kind == "disconnect" && private {
                 "private_disconnect"
             } else {

@@ -164,6 +164,40 @@ impl ClockCheck {
             Ok(offset) => offset,
             Err(reason) => return self.fail(engine, reason).map(Some),
         };
+        let source = "official/fapi/v1/time";
+        let sequence = engine
+            .state()
+            .source_sequences
+            .get(source)
+            .map_or(Ok(1), |(s, _)| {
+                s.checked_add(1).ok_or("clock source sequence overflow")
+            })?;
+        let state = engine.state();
+        let evidence_hash = crate::hash(&response.body);
+        let receive_ns = state.clock_ns;
+        let wall_time_ns = measured.received_ms.checked_mul(1_000_000);
+        let observation = mm_core::input::AuthorityObservation {
+            endpoint: "/fapi/v1/time".into(),
+            evidence_hash: evidence_hash.clone(),
+            contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
+            receive_ns,
+            wall_time_ns,
+            valid_until_ns: None,
+            clock_offset_ms: Some(offset),
+        };
+        engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            run_id: state.config.contract.identity.account.clone(),
+            identity: state.config.contract.identity.clone(),
+            source: source.into(),
+            sequence,
+            receive_ns,
+            wall_time_ns: wall_time_ns.unwrap_or(0),
+            exchange_time_ns: None,
+            evidence_hash,
+            facts: vec![mm_core::input::Fact::AuthorityObservation(observation)],
+            continuous: None,
+            delivered: None,
+        })))?;
         self.failures = 0;
         match crate::rest::check_binance_clock(offset, self.uncertainty_ms) {
             Ok(()) => Ok(Some(Outcome::Within(offset))),
@@ -171,6 +205,11 @@ impl ClockCheck {
         }
     }
     fn fail(&mut self, engine: &mut Engine, reason: String) -> Result<Outcome> {
+        engine.apply(Event::AuthorityUnavailable {
+            endpoint: "/fapi/v1/time".into(),
+            reason: reason.clone(),
+            now_ns: engine.state().clock_ns,
+        })?;
         self.failures = self.failures.saturating_add(1);
         if self.failures >= MAXIMUM_CLOCK_CHECK_FAILURES {
             return self.trip(
