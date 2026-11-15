@@ -552,6 +552,7 @@ pub fn batch_signature(facts: &[Fact]) -> String {
             Some(match f {
                 Fact::PublicObservation(_) => return None,
                 Fact::FundingForecast(_) => "funding_forecast",
+                Fact::AuthorityObservation(_) => return None,
                 Fact::OfficialMark(_) => "mark",
                 Fact::ReferencePrice(_) => "reference",
                 Fact::PublicTrade(_) => "trade",
@@ -622,7 +623,9 @@ pub struct ModelRecovery {
 ///   it was built from; the source of every error term must follow from
 ///   them (audit A: a computed term rewritten as declared is refused), and a
 ///   release can be rebuilt and compared. Error inputs may be unknown.
-pub const RELEASE_SCHEMA_VERSION: u32 = 2;
+/// - 3: no elapsed/statistical rewarm admission; recovery policy carries
+///   protection only. Old reset/wait releases require explicit rebuilding.
+pub const RELEASE_SCHEMA_VERSION: u32 = 3;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {

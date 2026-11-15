@@ -14,6 +14,10 @@ pub struct Status {
     #[serde(default)]
     pub model_outages: u64,
     pub unknown_model_errors: Vec<String>,
+    pub authority_faults: std::collections::BTreeMap<String, String>,
+    pub authority_sources: std::collections::BTreeMap<String, crate::input::AuthorityObservation>,
+    pub missing_public_sources: Vec<String>,
+    pub missing_authority_sources: Vec<String>,
     pub public_sources: std::collections::BTreeMap<String, crate::input::PublicCursor>,
     pub funding_forecast: Option<crate::facts::FundingForecast>,
     pub official_mark: Option<crate::facts::OfficialMark>,
@@ -78,6 +82,23 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                     .collect()
             },
         ),
+        authority_faults: state.authority_faults.clone(),
+        authority_sources: state.authority_sources.clone(),
+        missing_public_sources: [
+            "public/depth",
+            "public/aggTrade",
+            "public/bookTicker",
+            "public/markPrice",
+        ]
+        .into_iter()
+        .filter(|source| !state.public_sources.contains_key(*source))
+        .map(str::to_owned)
+        .collect(),
+        missing_authority_sources: ["/fapi/v1/exchangeInfo", "/fapi/v1/time"]
+            .into_iter()
+            .filter(|source| !state.authority_sources.contains_key(*source))
+            .map(str::to_owned)
+            .collect(),
         public_sources: state.public_sources.clone(),
         funding_forecast: state.funding_forecast.clone(),
         official_mark: state.official_mark.clone(),
@@ -109,7 +130,11 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .count(),
         book_epoch: state.book.epoch,
         book_sequence: state.book.sequence,
-        book_valid: state.book.invalid.is_none(),
+        book_valid: state.book.invalid.is_none()
+            && state
+                .public_sources
+                .get("public/depth")
+                .is_none_or(|cursor| cursor.gap.is_none()),
         public_age_ns: now_ns.saturating_sub(state.book.receive_ns),
         health_remaining_ns: state
             .health

@@ -260,6 +260,8 @@ impl MarketAdapter {
             stream,
             epoch: self.ingress_epoch,
             connection: None,
+            environment: None,
+            historical: false,
             event_id,
             native_sequence,
             native_parent: parent,

@@ -603,46 +603,6 @@ impl Artifact {
             &self.observed(state, delivered)?,
         )
     }
-    /// Deterministic causal prior after start, outage or restart: hidden law and
-    /// unobserved coordinates from the release, spent path-risk resources from
-    /// the durable ledger, the released mode matching the authoritative
-    /// execution state (fewest resources first), then the observation contract.
-    pub fn rewarm(
-        &self,
-        state: &EngineState,
-        prior: &qvi::State,
-        delivered: &Delivered,
-    ) -> Result<qvi::State> {
-        let signature = self.execution_signature(state)?;
-        let mode = self
-            .binding
-            .mode_signatures
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| **s == signature)
-            .map(|(i, _)| i)
-            .min_by_key(|i| (self.model.modes.get(*i).map(|m| m.resource_rank), *i))
-            .ok_or("authoritative execution state outside released modes")?;
-        let mut next = qvi::State {
-            mode,
-            coordinates: prior.coordinates.clone(),
-        };
-        if self.model.risk_budgets.len() != state.continuous_resources.len() {
-            return Err("path-risk resource dimension mismatch".into());
-        }
-        for (budget, resource) in self
-            .model
-            .risk_budgets
-            .iter()
-            .zip(&state.continuous_resources)
-        {
-            *next
-                .coordinates
-                .get_mut(budget.axis)
-                .ok_or("path-risk axis outside information state")? = *resource;
-        }
-        self.condition(state, &next, delivered)
-    }
     pub fn check_received(
         &self,
         state: &EngineState,
@@ -694,6 +654,7 @@ impl Artifact {
         now_ns: u64,
         observation_only: bool,
     ) -> Result<Proposal> {
+        state.check_model_available()?;
         if now_ns >= self.expires_ns || (now_ns as f64 / 1e9 - delivered.time).abs() > 1e-9 {
             return Err("expired continuous policy or clock mismatch".into());
         }

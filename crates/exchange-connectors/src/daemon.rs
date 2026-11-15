@@ -802,7 +802,7 @@ pub struct Report {
     pub core_sequence: u64,
     pub position: i64,
     pub halted: Vec<String>,
-    /// `ModelReady <artifact hash>`, `ModelUnavailable: <why>` or
+    /// `ModelConfigured <artifact hash>`, `ModelUnavailable: <why>` or
     /// `ModelFault: <why>` at exit.
     pub model: String,
 }
@@ -1430,7 +1430,10 @@ pub(crate) fn run_stoppable(
     // Shadow without a release is public read-only collection: the model
     // is reported unavailable, never replaced by another decision path.
     let model_status = match &config.model_release {
-        Some(release) => format!("ModelReady {}", release.artifact_hash),
+        Some(release) => format!(
+            "ModelConfigured {}; readiness requires current facts and action certificates",
+            release.artifact_hash
+        ),
         None => "ModelUnavailable: no ModelRelease configured".to_string(),
     };
     let (runlog, runlog_guard) = crate::runlog::open(
@@ -2151,6 +2154,53 @@ pub(crate) fn run_stoppable(
                                 .map(|_| ()),
                             "disconnect" => session.disconnect(&mut engine, false),
                             "private_disconnect" => session.disconnect(&mut engine, true),
+                            "exchange_rules" => (|| {
+                                session
+                                    .official_at(
+                                        &mut engine,
+                                        "/fapi/v1/exchangeInfo",
+                                        raw.ok_or("rules response without raw evidence")?,
+                                        record.receive_ns,
+                                        record.wall_time_ns,
+                                        None,
+                                    )
+                                    .map(|_| ())
+                            })(),
+                            "server_time" => (|| {
+                                let body = raw.ok_or("clock response without raw evidence")?;
+                                let sent = record.payload["sent_ms"]
+                                    .as_u64()
+                                    .ok_or("missing clock send time")?;
+                                let received = record.payload["received_ms"]
+                                    .as_u64()
+                                    .ok_or("missing clock receive time")?;
+                                let offset =
+                                    crate::rest::binance_clock_offset(sent, received, body)?;
+                                session
+                                    .official_at(
+                                        &mut engine,
+                                        "/fapi/v1/time",
+                                        body,
+                                        record.receive_ns,
+                                        record.wall_time_ns,
+                                        Some(offset),
+                                    )
+                                    .map(|_| ())
+                            })(),
+                            "official_unavailable" => engine
+                                .apply(Event::AuthorityUnavailable {
+                                    endpoint: match record.payload["source"].as_str() {
+                                        Some("exchange_rules") => "/fapi/v1/exchangeInfo",
+                                        _ => "/fapi/v1/time",
+                                    }
+                                    .into(),
+                                    reason: record.payload["reason"]
+                                        .as_str()
+                                        .unwrap_or("official source unavailable")
+                                        .into(),
+                                    now_ns: now,
+                                })
+                                .map(|_| ()),
                             "public" => {
                                 if let Some(raw) = raw {
                                     session
@@ -2179,7 +2229,13 @@ pub(crate) fn run_stoppable(
                             "private" => {
                                 if let Some(raw) = raw {
                                     session
-                                        .private_at(&mut engine, raw, record.receive_ns, now)
+                                        .private_provenance_at(
+                                            &mut engine,
+                                            raw,
+                                            record.receive_ns,
+                                            now,
+                                            record.wall_time_ns,
+                                        )
                                         .map(|_| ())
                                 } else {
                                     Err("private raw evidence missing".into())
@@ -2188,7 +2244,7 @@ pub(crate) fn run_stoppable(
                             _ => Err("unknown stream record kind".into()),
                         };
                         latency.record_since(Stage::SessionApply, applying);
-                        if record.kind == "public"
+                        if matches!(record.kind.as_str(), "public" | "public_heartbeat")
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
                         {
@@ -2489,7 +2545,10 @@ pub(crate) fn run_stoppable(
             halted: engine.state().halted.iter().cloned().collect(),
             model: match &engine.state().model_fault {
                 Some(fault) => format!("ModelFault: {fault}"),
-                None => model_status.clone(),
+                None => match &engine.state().model_unavailable {
+                    Some(reason) => format!("ModelUnavailable: {reason}"),
+                    None => model_status.clone(),
+                },
             },
         })
     })();
@@ -2678,6 +2737,32 @@ fn commit(journal: &EvidenceLog, engine: &mut Engine) -> Result<()> {
 /// apply time, so the gate admits no risk on it; the backlog itself is bounded
 /// by the execution delivery deadline and the bounded ingress queue.
 pub fn public_resubscribe_required(state: &mm_core::engine::State, receive_ns: u64) -> bool {
+    // Snapshot delivery and its first buffered delta are separate records.
+    // Neither quoting nor declaring a broken connection is justified in between.
+    if state.book.invalid.is_none()
+        && let Some(cursor) = state.public_sources.get("public/depth")
+        && matches!(
+            cursor.gap,
+            Some(
+                mm_core::input::PublicGap::SnapshotAwaitingBridge
+                    | mm_core::input::PublicGap::DepthReconstructing
+            )
+        )
+        && state
+            .config
+            .safety_policy
+            .health_ttl_ms
+            .checked_mul(1_000_000)
+            .and_then(|ttl| {
+                cursor
+                    .reconstruction_started_ns
+                    .unwrap_or(state.book.receive_ns)
+                    .checked_add(ttl)
+            })
+            .is_some_and(|deadline| receive_ns < deadline)
+    {
+        return false;
+    }
     state.book.invalid.is_some()
         || state
             .system_health

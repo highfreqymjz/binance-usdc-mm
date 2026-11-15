@@ -224,6 +224,12 @@ pub struct SafeExit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     FundingForecast(crate::facts::FundingForecast),
+    AuthorityObservation(crate::input::AuthorityObservation),
+    AuthorityUnavailable {
+        endpoint: String,
+        reason: String,
+        now_ns: u64,
+    },
     OfficialMark(crate::facts::OfficialMark),
     ReferencePrice(crate::facts::OfficialMark),
     PublicTrade(crate::facts::PublicTrade),
@@ -307,9 +313,9 @@ pub enum Event {
     ModelFault {
         reason: String,
     },
-    /// Recoverable loss of model support: drops the posterior and every unsent
-    /// risk-increasing intent. It does not halt; the session rewarms from the
-    /// release under its declared bound.
+    /// Loss of model support: freezes the conditional state, invalidates the
+    /// proposal and abandons unsent new risk. Explicit compatible reconstruction
+    /// is required; waiting or resetting to the release prior cannot recover it.
     ModelUnavailable {
         reason: String,
         now_ns: u64,
@@ -515,12 +521,49 @@ pub enum Event {
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
+/// The exact canonical observation watermarks seen by the last successful
+/// conditional update. Later raw facts may commit even if filtering fails.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilteredSources {
+    pub core_sequence: u64,
+    pub source_sequences: BTreeMap<String, (u64, String)>,
+    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
+}
+/// Statistical evidence retained at a process boundary. It is deliberately
+/// separate from the active posterior: a restart is not proof of observation
+/// continuity, compatible execution state, elapsed model time or permission.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetainedContinuous {
+    pub artifact_sha256: String,
+    pub model_version: String,
+    pub information: crate::joint::qvi::State,
+    pub model_time: f64,
+    pub batch_time: Option<f64>,
+    pub initialized_ns: Option<u64>,
+    pub core_sequence: u64,
+    pub clock_ns: u64,
+    /// Core observation watermarks, not a claim that a missing interval was
+    /// empty or that every observation was already filtered by the model.
+    pub source_sequences: BTreeMap<String, (u64, String)>,
+    pub source_receive_ns: BTreeMap<String, u64>,
+    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
+    pub filtered_sources: Option<FilteredSources>,
+    pub adapter_binding: Option<String>,
+    pub execution_signature: Option<String>,
+    pub execution_problem: Option<String>,
+    pub risk_resources: Vec<f64>,
+    pub likelihood: Option<LikelihoodRecord>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
     pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
     #[serde(default)]
     pub funding_forecast: Option<crate::facts::FundingForecast>,
+    #[serde(default)]
+    pub authority_sources: BTreeMap<String, crate::input::AuthorityObservation>,
+    #[serde(default)]
+    pub authority_faults: BTreeMap<String, String>,
     #[serde(default)]
     pub reference_price: Option<crate::facts::OfficialMark>,
     #[serde(default)]
@@ -529,7 +572,7 @@ pub struct State {
     pub last_service_id: u64,
     #[serde(default)]
     pub model_fault: Option<String>,
-    /// Why the posterior is absent and must be rewarmed; never a halt.
+    /// Why filtering/decisions are unavailable; no elapsed wait clears this.
     #[serde(default)]
     pub model_unavailable: Option<String>,
     /// Durable count of available -> unavailable transitions in this WAL.
@@ -559,11 +602,17 @@ pub struct State {
     /// clock a scheduled batch law counts its batches from. Unlike
     /// `continuous_time`, side evidence and decisions do not move it.
     pub continuous_batch_time: Option<f64>,
+    /// Inactive evidence from before a restart; never an input to a decision
+    /// until a separately verified causal recovery has activated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_continuous: Option<RetainedContinuous>,
     /// Log-likelihood record of the last continuous evidence and the
     /// running total over this journal (audit and online misfit monitor;
     /// no decision reads it).
     #[serde(default)]
     pub continuous_likelihood: Option<LikelihoodRecord>,
+    #[serde(default)]
+    pub continuous_sources: Option<FilteredSources>,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -636,6 +685,8 @@ impl State {
         Ok(Self {
             public_sources: BTreeMap::new(),
             funding_forecast: None,
+            authority_sources: BTreeMap::new(),
+            authority_faults: BTreeMap::new(),
             official_mark: None,
             reference_price: None,
             model_fault: None,
@@ -658,7 +709,9 @@ impl State {
             continuous_state: None,
             continuous_time: None,
             continuous_batch_time: None,
+            retained_continuous: None,
             continuous_likelihood: None,
+            continuous_sources: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -685,6 +738,16 @@ impl State {
     }
     /// Query canonical exchange identity before mutating parser or model state.
     /// Transport retransmission is not another statistical observation.
+    pub fn public_reconstruction(&self, frame: &crate::input::Frame) -> Result<bool> {
+        for fact in &frame.facts {
+            if let crate::input::Fact::PublicObservation(observation) = fact
+                && let Some(cursor) = self.public_sources.get(&frame.source)
+            {
+                return Ok(cursor.duplicate(observation)? && cursor.reconstructs_depth(observation));
+            }
+        }
+        Ok(false)
+    }
     pub fn public_duplicate(&self, frame: &crate::input::Frame) -> Result<bool> {
         frame.validate(self.config.maximum_frame_facts)?;
         if frame.identity != self.config.contract.identity {
@@ -695,7 +758,10 @@ impl State {
                 return self
                     .public_sources
                     .get(&frame.source)
-                    .map_or(Ok(false), |cursor| cursor.duplicate(observation));
+                    .map_or(Ok(false), |cursor| {
+                        Ok(cursor.duplicate(observation)?
+                            && !cursor.reconstructs_depth(observation))
+                    });
             }
         }
         Ok(false)
@@ -1120,7 +1186,30 @@ impl State {
     /// post or amend at `now_ns`: checked when it is activated, when it is
     /// sent and by the scheduler, which withdraws a prepared quote that
     /// fails either.
+    pub(crate) fn check_model_available(&self) -> Result<()> {
+        if let Some(reason) = self
+            .model_fault
+            .as_ref()
+            .or(self.model_unavailable.as_ref())
+        {
+            return Err(format!("ModelUnavailable: {reason}"));
+        }
+        if self
+            .public_sources
+            .values()
+            .any(|source| source.identified_gap())
+        {
+            return Err("ModelUnavailable: public observation history gap".into());
+        }
+        Ok(())
+    }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+        if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
+            self.check_model_available()?;
+            if !self.authority_faults.is_empty() {
+                return Err("official source unavailable".into());
+            }
+        }
         self.fee_gate(action)?;
         self.price_band_gate(action, now_ns)
     }
@@ -2059,6 +2148,7 @@ impl State {
             }
             Event::ModelFault { reason } => {
                 self.model_fault = Some(reason.clone());
+                self.last_continuous = None;
                 self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
             }
@@ -2176,6 +2266,9 @@ impl State {
                                 .observe(observation, frame.receive_ns)?;
                             continue;
                         }
+                        Fact::AuthorityObservation(value) => {
+                            Event::AuthorityObservation(value.clone())
+                        }
                         Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
                         Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
                         Fact::OfficialMark(mark) => {
@@ -2242,6 +2335,20 @@ impl State {
                     };
                     self.apply_inner(&event)?;
                 }
+                if self.continuous_state.is_some()
+                    && self.model_unavailable.is_none()
+                    && self
+                        .public_sources
+                        .values()
+                        .any(|source| source.identified_gap())
+                {
+                    self.apply_inner(&Event::ModelUnavailable {
+                        reason:
+                            "identified public history gap; conditional reconstruction required"
+                                .into(),
+                        now_ns: frame.receive_ns,
+                    })?;
+                }
                 if let Some(observation) = &frame.continuous {
                     let update = self.apply_inner(&Event::ContinuousEvidence {
                         flow_id: observation.flow_id.clone(),
@@ -2284,6 +2391,44 @@ impl State {
                 }
                 self.clock(price.receive_ns)?;
                 self.reference_price = Some(price.clone());
+            }
+            Event::AuthorityUnavailable {
+                endpoint,
+                reason,
+                now_ns,
+            } => {
+                if !matches!(endpoint.as_str(), "/fapi/v1/exchangeInfo" | "/fapi/v1/time")
+                    || reason.is_empty()
+                {
+                    return Err("invalid missing official source".into());
+                }
+                self.clock(*now_ns)?;
+                self.authority_sources.remove(endpoint);
+                self.authority_faults
+                    .insert(endpoint.clone(), reason.clone());
+                self.last_continuous = None;
+            }
+            Event::AuthorityObservation(value) => {
+                if !matches!(
+                    value.endpoint.as_str(),
+                    "/fapi/v1/exchangeInfo" | "/fapi/v1/time"
+                ) || value.evidence_hash.len() != 64
+                    || !value.evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    || value.contract_sha256
+                        != crate::joint::controller::fingerprint(&self.config.contract)?
+                    || value
+                        .valid_until_ns
+                        .is_some_and(|until| until <= value.receive_ns)
+                    || value
+                        .clock_offset_ms
+                        .is_some_and(|(lower, upper)| lower > upper)
+                {
+                    return Err("invalid official response identity/validity".into());
+                }
+                self.clock(value.receive_ns)?;
+                self.authority_faults.remove(&value.endpoint);
+                self.authority_sources
+                    .insert(value.endpoint.clone(), value.clone());
             }
             Event::FundingForecast(value) => {
                 if value.rate_scale > 18
@@ -2392,6 +2537,12 @@ impl State {
                     return Err("empty book invalidation".into());
                 }
                 self.book.invalid = Some(reason.clone());
+                if self.continuous_state.is_some() && self.model_unavailable.is_none() {
+                    self.apply_inner(&Event::ModelUnavailable {
+                        reason: reason.clone(),
+                        now_ns: self.clock_ns,
+                    })?;
+                }
                 self.health = None;
                 self.safety.health = None;
                 if let Some(h) = &mut self.system_health {
@@ -2474,6 +2625,11 @@ impl State {
                 self.continuous = Some((**artifact).clone());
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_sources = Some(FilteredSources {
+                    core_sequence: self.sequence,
+                    source_sequences: self.source_sequences.clone(),
+                    public_sources: self.public_sources.clone(),
+                });
                 self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
@@ -2491,10 +2647,14 @@ impl State {
                 self.clock(*now_ns)?;
                 if self.continuous_state.is_some()
                     || self.last_continuous.is_some()
+                    || self.retained_continuous.is_some()
                     || evidence_hash.len() != 64
                     || !evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
                 {
-                    return Err("invalid or repeated observed local prior".into());
+                    return Err(
+                        "invalid/repeated observed prior or retained statistics require verified recovery"
+                            .into(),
+                    );
                 }
                 self.check_delivered(received, *now_ns)?;
                 let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
@@ -2526,6 +2686,11 @@ impl State {
                 }
                 self.continuous_state = Some((**initial).clone());
                 self.continuous_time = Some(received.time);
+                self.continuous_sources = Some(FilteredSources {
+                    core_sequence: self.sequence,
+                    source_sequences: self.source_sequences.clone(),
+                    public_sources: self.public_sources.clone(),
+                });
                 self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
                 self.model_fault = None;
@@ -2571,6 +2736,7 @@ impl State {
                 now_ns,
                 ..
             } => {
+                self.check_model_available()?;
                 let now = match now_ns {
                     Some(now) => *now,
                     None => seconds_ns(received.time)?,
@@ -2659,6 +2825,11 @@ impl State {
                     .collect();
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(received.time);
+                self.continuous_sources = Some(FilteredSources {
+                    core_sequence: self.sequence,
+                    source_sequences: self.source_sequences.clone(),
+                    public_sources: self.public_sources.clone(),
+                });
                 self.continuous_batch_time = batch_time;
                 let (batches, cumulative) = self
                     .continuous_likelihood
@@ -3274,6 +3445,12 @@ impl State {
                 self.position_confirmed = false;
             }
             Event::ClockDiscontinuity { .. } => {
+                if self.continuous_state.is_some() {
+                    self.model_unavailable = Some(
+                        "physical time discontinuity requires conditional reconstruction".into(),
+                    );
+                    self.last_continuous = None;
+                }
                 self.health = None;
                 self.safety.health = None;
                 self.position_confirmed = false;
@@ -3312,6 +3489,40 @@ impl State {
                 }
             }
             Event::Restart => {
+                // Preserve the last committed statistical state before the
+                // command FSM is changed (Attempted -> UNKNOWN, unsent ->
+                // Abandoned). Its old execution mode must not be activated
+                // against that new authoritative order state by default.
+                if let (Some(artifact), Some(information), Some(time)) = (
+                    &self.continuous,
+                    &self.continuous_state,
+                    self.continuous_time,
+                ) {
+                    let (execution_signature, execution_problem) =
+                        match artifact.execution_signature(self) {
+                            Ok(signature) => (Some(signature), None),
+                            Err(reason) => (None, Some(reason)),
+                        };
+                    self.retained_continuous = Some(RetainedContinuous {
+                        artifact_sha256: crate::joint::controller::fingerprint(artifact)?,
+                        model_version: artifact.value.model_version.clone(),
+                        information: information.clone(),
+                        model_time: time,
+                        batch_time: self.continuous_batch_time,
+                        initialized_ns: self.continuous_since_ns,
+                        core_sequence: self.sequence,
+                        clock_ns: self.clock_ns,
+                        source_sequences: self.source_sequences.clone(),
+                        source_receive_ns: self.source_receive_ns.clone(),
+                        public_sources: self.public_sources.clone(),
+                        filtered_sources: self.continuous_sources.clone(),
+                        adapter_binding: self.adapter_binding.clone(),
+                        execution_signature,
+                        execution_problem,
+                        risk_resources: self.continuous_resources.clone(),
+                        likelihood: self.continuous_likelihood.clone(),
+                    });
+                }
                 let command_ids: Vec<_> = self.commands.keys().copied().collect();
                 for id in command_ids {
                     let intent = self
@@ -3350,13 +3561,17 @@ impl State {
                 self.requests.budget.after_restart();
                 self.recovery = None;
                 self.safety.restart();
-                // Retain release identity, spent risk resources and outage count.
-                // The posterior is not durable state: the session rewarms it from
-                // the release prior under that release's recovery contract.
+                // Retain release identity, spent resources, outage count and
+                // the inactive statistical checkpoint. Fresh facts and a
+                // verified continuity/migration proof are still required.
                 if self.continuous.is_some() && self.model_fault.is_none() {
-                    self.model_unavailable = Some("restart requires posterior rewarm".into());
+                    self.model_unavailable = Some(
+                        "restart requires verified statistical continuity and execution reconciliation"
+                            .into(),
+                    );
                 }
                 self.last_continuous = None;
+                self.continuous_sources = None;
                 self.continuous_state = None;
                 self.continuous_time = None;
                 self.continuous_batch_time = None;
@@ -4225,6 +4440,7 @@ impl Engine {
                     self.journal_class(event) == Class::Routine
                 }
                 Event::OfficialMark(_)
+                | Event::FundingForecast(_)
                 | Event::ReferencePrice(_)
                 | Event::PublicTrade(_)
                 | Event::Ticker(_)
@@ -4259,7 +4475,9 @@ impl Engine {
                 && frame.facts.iter().all(|fact| {
                     matches!(
                         fact,
-                        Fact::OfficialMark(_)
+                        Fact::PublicObservation(_)
+                            | Fact::FundingForecast(_)
+                            | Fact::OfficialMark(_)
                             | Fact::ReferencePrice(_)
                             | Fact::PublicTrade(_)
                             | Fact::Ticker(_)
@@ -4289,6 +4507,7 @@ impl Engine {
                 Class::Routine
             }
             Event::OfficialMark(_)
+            | Event::FundingForecast(_)
             | Event::ReferencePrice(_)
             | Event::PublicTrade(_)
             | Event::Ticker(_)
@@ -5161,6 +5380,138 @@ mod wire_tests {
     }
 
     #[test]
+    fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
+        let (_, mut state) =
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v14.ckpt"))
+                .unwrap();
+        // A fixed in-flight FSM boundary, not a fabricated venue outcome.
+        state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;
+        let order = &mut state.orders.get_mut(&1).unwrap().order;
+        order.terminal = false;
+        order.filled = 0;
+        order.pending = Pending::Place;
+        // Separate committed-fact and successfully-filtered watermarks.
+        state.continuous_sources = Some(FilteredSources {
+            core_sequence: state.sequence.saturating_sub(1),
+            source_sequences: state.source_sequences.clone(),
+            public_sources: state.public_sources.clone(),
+        });
+        let filtered = serde_json::to_value(&state.continuous_sources).unwrap();
+        let conditional = serde_json::to_value(&state.continuous_state).unwrap();
+        let time_before = state.continuous_time;
+        state
+            .apply_inner(&Event::BookInvalid {
+                reason: "fixed missing-evidence boundary".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&state.continuous_state).unwrap(),
+            conditional
+        );
+        assert_eq!(state.continuous_time, time_before);
+        assert!(
+            state
+                .check_model_available()
+                .unwrap_err()
+                .contains("ModelUnavailable")
+        );
+        let posterior = serde_json::to_value(state.continuous_state.as_ref().unwrap()).unwrap();
+        let artifact =
+            crate::joint::controller::fingerprint(state.continuous.as_ref().unwrap()).unwrap();
+        let resources = state.continuous_resources.clone();
+        let sources = state.source_sequences.clone();
+        let receive = state.source_receive_ns.clone();
+        let ledger = serde_json::to_value(&state.ledger).unwrap();
+        let (sequence, clock, time, batch) = (
+            state.sequence,
+            state.clock_ns,
+            state.continuous_time,
+            state.continuous_batch_time,
+        );
+        state.apply_inner(&Event::Restart).unwrap();
+        let retained = state.retained_continuous.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(&retained.information).unwrap(),
+            posterior
+        );
+        assert_eq!(retained.artifact_sha256, artifact);
+        assert_eq!(retained.core_sequence, sequence);
+        assert_eq!(retained.clock_ns, clock);
+        assert_eq!(Some(retained.model_time), time);
+        assert_eq!(retained.batch_time, batch);
+        assert_eq!(retained.source_sequences, sources);
+        assert_eq!(retained.source_receive_ns, receive);
+        assert_eq!(
+            serde_json::to_value(&retained.filtered_sources).unwrap(),
+            filtered
+        );
+        assert!(state.continuous_sources.is_none());
+        assert_eq!(retained.risk_resources, resources);
+        assert_eq!(state.continuous_resources, resources);
+        assert_eq!(serde_json::to_value(&state.ledger).unwrap(), ledger);
+        assert_eq!(state.clock_ns, clock);
+        assert!(state.continuous_state.is_none());
+        assert!(state.last_continuous.is_none());
+        assert!(state.health.is_none());
+        assert!(!state.position_confirmed);
+        assert!(state.model_unavailable.is_some());
+        assert!(state.halted.contains("reconciliation_required"));
+        assert_eq!(state.commands[&1].status, CommandStatus::Unknown);
+        assert_eq!(state.orders[&1].order.pending, Pending::UnknownPlace);
+
+        let initial = state
+            .retained_continuous
+            .as_ref()
+            .unwrap()
+            .information
+            .clone();
+        let received = Delivered {
+            time: 0.0,
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            reference: 0.0,
+            inventory: 0,
+            cash: 0.0,
+            remaining: BTreeMap::new(),
+            acknowledged: BTreeSet::new(),
+            cumulative_fills: BTreeMap::new(),
+            order_generations: BTreeMap::new(),
+            terminal_orders: BTreeSet::new(),
+            market_source_time: 0.0,
+        };
+        let reason = state
+            .apply_inner(&Event::ObservedPrior {
+                initial: Box::new(initial),
+                received: Box::new(received),
+                model_hash: "a".repeat(64),
+                evidence_hash: "b".repeat(64),
+                now_ns: clock,
+            })
+            .unwrap_err();
+        assert!(
+            reason.contains("retained statistics require verified recovery"),
+            "{reason}"
+        );
+        assert!(state.continuous_state.is_none());
+
+        let retained = serde_json::to_value(&state.retained_continuous).unwrap();
+        // Repeated restarts must not replace the evidence with an empty prior.
+        state.apply_inner(&Event::Restart).unwrap();
+        assert_eq!(
+            serde_json::to_value(&state.retained_continuous).unwrap(),
+            retained
+        );
+        let bytes = crate::checkpoint::encode(&state, state.sequence, [7; 32]).unwrap();
+        let (_, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded.retained_continuous).unwrap(),
+            retained
+        );
+        assert!(decoded.continuous_state.is_none());
+        assert!(decoded.health.is_none());
+    }
+
+    #[test]
     fn v2_frames_leave_out_what_the_state_or_frame_already_says() {
         let state = state();
         let event = applied(frame(&state, 1_000, 1_000));
@@ -5190,7 +5541,13 @@ mod wire_tests {
         assert_eq!(text.matches("receive_ns").count(), 2, "{text}");
         assert!(same(&unwire(Some(&state), &compact).unwrap(), &event));
         // Without a state there is no identity to restore.
-        assert!(unwire(None, &wire(Some(&state), &event).unwrap()).is_err());
+        assert!(
+            unwire(
+                None,
+                &wire(Some(&state), &applied(frame(&state, 1_000, 1_000))).unwrap()
+            )
+            .is_err()
+        );
     }
 }
 

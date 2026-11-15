@@ -36,7 +36,11 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 
 最终设计 §9.7–9.9 不允许用“启动/重连后等满 warmup_ns”证明统计成熟。应分别核验实际观察、联合信念/缺失历史价值误差、当前 M/T/g 的价值域、具体动作支持和真实权限；没有来源与适用界则明确 Unknown，仅阻断受影响新增风险，继续保护取消/核账。故障次数不代替故障解除；行情/账户新鲜度、保护 deadline 和退出时限仍保留。
 
-重启应保留可核验的模型/β身份、后验与每个参数假设的 Hawkes 记忆、交付/标签成熟水位、真实订单/资金/已用资源和原绝对 T/g。兼容时恢复并补消费真实遗漏观察；不能把停机无记录当作无消息生存。模型/表示/β/时钟不兼容或缺口影响未知时先安全拒绝，再重过滤/显式重建，不默默丢掉统计状态。权限、私有健康、发送租约/deadman 与旧 Proposal 不从 checkpoint 自动恢复。当前 `ModelRecovery` 固定时间门及 `Restart` 清空后验仍是必须改造的实现缺口，本段不是已部署证据。
+重启应保留可核验的模型/β身份、后验与每个参数假设的 Hawkes 记忆、交付/标签成熟水位、真实订单/资金/已用资源和原绝对 T/g。兼容时恢复并补消费真实遗漏观察；不能把停机无记录当作无消息生存。模型/表示/β/时钟不兼容或缺口影响未知时先安全拒绝，再重过滤/显式重建，不默默丢掉统计状态。权限、私有健康、发送租约/deadman 与旧 Proposal 不从 checkpoint 自动恢复。本分支已删除固定统计等待/次数准入和先验重置；重启快照单独保留且不激活。完整重过滤/已核验迁移/重新激活仍未实现，保持 ModelUnavailable。本段不是已部署证据。
+
+输入格式为 State schema 14 / Release schema 3。旧 checkpoint 或携带 warmup_ns/maximum_rewarms 的发布合同须明确拒绝，不可手改版本号继续使用；保留全部旧 WAL/制品与真实资金证据，另行按相容历史重建。Frame.wall_time_ns=0 表示来源未记录墙钟，不可用于计算交易所到本机延迟。status 的 public_sources/gap/history_incomplete、missing_public_sources 与 missing_authority_sources 明示缺失；None 有效期并非永久合格。
+
+#115 保持开发分支，不直接 merge、不运行自动重载/安装脚本。通用 export-training → build-release → verify-release 能力保留，但文件可重建、分量留出评分或数值检查不代替完整动作域、联合参数/执行/财富资格、固定 T/g 与真实权限。统一完整 Shadow 验收前不部署此分支。
 
 ## 绝对经济时钟、模型迁移和零新单原因（最终要求；当前入口未必实现）
 
@@ -90,6 +94,8 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 **当前** `deploy/bin/mm-install.sh` 只安装单 Shadow launcher/unit（`mm-shadow-run` / `mm-shadow@`）、`exchange-connectors` 与 `exchange-offline`；它还不是最终生产安装器。仍待完成：受限 Real 主服务、fenced watchdog、不可变发布/回滚。旧文件/服务删除前必须先处理现有 WAL/订单与真实账户归属。
 
 ## 最小人工验收记录
+
+统计恢复开发分支使用 State schema13，重启保存非激活统计快照而不授予新单权限。旧schema checkpoint拒绝启动时不能删除证据/直接创建新WAL来假装订单或仓位为零；只有在独立核对真实订单/账户/未决命令与保护归属后，才按明确升级方案处理。历史WAL若含旧版“Restart后自动ObservedPrior”的语义，不得假定可在新版无差别重放；必须显式核验并在不兼容时拒绝，保留原始证据。当前尚无获准的统计快照激活/时钟与缺口迁移入口，所以含模型的重启继续ModelUnavailable；不要用等待时长或重新写prior绕过。完整系统验收前不部署该分支。
 
 不跑 GitHub CI、不新增大型测试系统。每个关键变更在目标 Linux 上按影响范围留下 **真实执行过的** 记录：提交 SHA、模型/配置 SHA、主机/内核/CPU、时间、实际 Binance 公开或获授权私有事实、命令、接收/决策/发送延迟、账务/UNKNOWN 与 Cancel/Watchdog 结果、人工权限与未验证项。数学证明、历史模拟或代码浏览不等于实网状态机已核验。
 

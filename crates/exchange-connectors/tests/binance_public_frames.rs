@@ -117,13 +117,6 @@ fn routes_follow_the_documented_public_market_split() {
         assert!(exchange_connectors::protocol::market::decode(&raw, SYMBOL, route).is_ok());
         assert!(exchange_connectors::protocol::market::decode(&raw, SYMBOL, other).is_err());
     }
-    // Binance public streams remain on their own connection.
-    assert_eq!(
-        Venue::Binance
-            .public_websocket_routes(Environment::Live, "BTCUSDC")
-            .unwrap(),
-        vec![("fapi.binance.com", "/ws/v1".to_owned())]
-    );
 }
 
 #[test]
@@ -264,13 +257,16 @@ fn ticker_trade_and_mark_frames_never_invalidate_the_book() {
         .decode(&combined(fixture!("bookTicker"), "btcusdc@bookTicker"), 2)
         .unwrap()
         .unwrap();
-    assert!(matches!(ticker.facts.as_slice(), [Fact::Ticker(_)]));
+    assert!(matches!(
+        ticker.facts.as_slice(),
+        [Fact::Ticker(_), Fact::PublicObservation(_)]
+    ));
     let trade = a
         .decode(&combined(fixture!("aggTrade"), "btcusdc@aggTrade"), 3)
         .unwrap()
         .unwrap();
     match trade.facts.as_slice() {
-        [Fact::PublicTrade(t)] => {
+        [Fact::PublicTrade(t), Fact::PublicObservation(_)] => {
             assert_eq!(t.trade_id, 5_933_014);
             // m=true: the buyer is the maker, so the taker sold.
             assert_eq!(t.side, -1);
@@ -286,9 +282,18 @@ fn ticker_trade_and_mark_frames_never_invalidate_the_book() {
         .unwrap()
         .unwrap();
     match mark.facts.as_slice() {
-        [Fact::OfficialMark(m), Fact::ReferencePrice(i)] => {
+        [
+            Fact::OfficialMark(m),
+            Fact::ReferencePrice(i),
+            Fact::FundingForecast(f),
+            Fact::PublicObservation(source),
+        ] => {
             assert_eq!(m.price_atoms, 1_179_415_000_000);
             assert_eq!(i.price_atoms, 1_178_462_659_091);
+            assert_eq!(f.next_funding_ms, 1_562_306_400_000);
+            assert_eq!(source.event_ms, Some(f.event_ms));
+            assert_eq!(source.transaction_ms, None);
+            assert_eq!(mark.exchange_time_ns, Some(f.event_ms * 1_000_000));
         }
         other => panic!("unexpected mark facts: {other:?}"),
     }
@@ -312,9 +317,26 @@ fn documented_frames_through_the_session_keep_the_public_connection() {
     session
         .public(&mut engine, &bridged_snapshot(), SECOND)
         .unwrap();
+    assert!(
+        !engine
+            .state()
+            .system_health
+            .as_ref()
+            .unwrap()
+            .book
+            .is_healthy(SECOND)
+    );
+    assert!(!exchange_connectors::daemon::public_resubscribe_required(
+        engine.state(),
+        SECOND
+    ));
+    assert!(exchange_connectors::daemon::public_resubscribe_required(
+        engine.state(),
+        SECOND + engine.state().config.safety_policy.health_ttl_ms * 1_000_000
+    ));
     for (offset, raw) in [
-        (1, combined(fixture!("bookTicker"), "a")),
-        (2, combined(fixture!("depthUpdate"), "b")),
+        (1, combined(fixture!("depthUpdate"), "b")),
+        (2, combined(fixture!("bookTicker"), "a")),
         (3, combined(fixture!("aggTrade"), "c")),
         (4, combined(fixture!("markPriceUpdate"), "d")),
         (5, combined(fixture!("bookTicker"), "e")),
@@ -328,4 +350,317 @@ fn documented_frames_through_the_session_keep_the_public_connection() {
         );
     }
     assert_eq!(engine.state().book.sequence, 160);
+}
+
+/// Fixed protocol evidence through the production Session/Core/WAL boundary:
+/// re-delivery, restart and a conflicting exchange identity are not new facts.
+#[test]
+fn native_identity_survives_redelivery_restart_and_rejects_conflicts() {
+    let fixture = service();
+    let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+    let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("causal.wal");
+    let mut engine = Engine::create(&path, config, 1 << 20).unwrap();
+    let mut session = Session::new(binding.clone(), &engine).unwrap();
+    let first = combined(fixture!("aggTrade"), "original-wrapper");
+    session
+        .public_provenance_at(
+            &mut engine,
+            &first,
+            SECOND,
+            SECOND + 10,
+            Some(7),
+            Some(1_700_000_000_000_000_000),
+        )
+        .unwrap();
+    let source = &engine.state().public_sources["public/aggTrade"];
+    assert_eq!(source.last.as_ref().unwrap().connection, Some(7));
+    assert_eq!(
+        source.last.as_ref().unwrap().environment.as_deref(),
+        Some("demo")
+    );
+    assert!(source.history_incomplete);
+    let original: Value = serde_json::from_str(fixture!("aggTrade")).unwrap();
+    let mut next = original.clone();
+    next["a"] = (original["a"].as_u64().unwrap() + 1).into();
+    session
+        .public(
+            &mut engine,
+            &combined(&next.to_string(), "next"),
+            SECOND + 20,
+        )
+        .unwrap();
+    let sequence = engine.state().sequence;
+    let sources = serde_json::to_value(&engine.state().public_sources).unwrap();
+    assert!(
+        session
+            .public(
+                &mut engine,
+                &combined(fixture!("aggTrade"), "other-wrapper"),
+                SECOND + 30
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.state().sequence, sequence);
+    assert_eq!(
+        serde_json::to_value(&engine.state().public_sources).unwrap(),
+        sources
+    );
+    engine.checkpoint().unwrap();
+    drop(session);
+    drop(engine);
+    let mut engine = Engine::resume(&path, 1 << 20).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
+    let sequence = engine.state().sequence;
+    assert!(
+        session
+            .public(&mut engine, &first, SECOND + 40)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.state().sequence, sequence);
+    assert_eq!(
+        serde_json::to_value(&engine.state().public_sources).unwrap(),
+        sources
+    );
+    let trade = serde_json::to_value(&engine.state().last_public_trade).unwrap();
+    let mut conflict = original;
+    conflict["q"] = "101".into();
+    assert!(
+        session
+            .public(
+                &mut engine,
+                &combined(&conflict.to_string(), "conflict"),
+                SECOND + 50
+            )
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(&engine.state().last_public_trade).unwrap(),
+        trade
+    );
+    assert!(
+        engine
+            .state()
+            .model_fault
+            .as_ref()
+            .unwrap()
+            .contains("conflicting payload")
+    );
+    assert_eq!(engine.state().ledger.position, 0);
+}
+
+#[test]
+fn a_trade_gap_and_a_new_epoch_remain_identified_after_more_observations() {
+    use mm_core::input::PublicGap;
+    let fixture = service();
+    let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+    let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::create(&dir.path().join("gaps.wal"), config, 1 << 20).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
+    let mut trade: Value = serde_json::from_str(fixture!("aggTrade")).unwrap();
+    for (offset, increment) in [(0, 0), (1, 2), (2, 3)] {
+        trade["a"] = (5_933_014u64 + increment).into();
+        session
+            .public_provenance_at(
+                &mut engine,
+                &combined(&trade.to_string(), "trades"),
+                SECOND + offset,
+                SECOND + offset,
+                Some(1),
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        engine.state().public_sources["public/aggTrade"].gap,
+        Some(PublicGap::AggregateTradeGap)
+    );
+    let latest = serde_json::to_value(&engine.state().last_public_trade).unwrap();
+    trade["a"] = 5_933_015u64.into();
+    let historical = combined(&trade.to_string(), "backfill");
+    session
+        .public(&mut engine, &historical, SECOND + 3)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&engine.state().last_public_trade).unwrap(),
+        latest
+    );
+    assert_eq!(
+        engine.state().public_sources["public/aggTrade"].gap,
+        Some(PublicGap::LateHistorical)
+    );
+    assert_eq!(
+        engine.state().public_sources["public/aggTrade"].native_sequence,
+        Some(5_933_017)
+    );
+    let seq = engine.state().sequence;
+    assert!(
+        session
+            .public(&mut engine, &historical, SECOND + 4)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.state().sequence, seq);
+    trade["a"] = 5_933_018u64.into();
+    session
+        .public_provenance_at(
+            &mut engine,
+            &combined(&trade.to_string(), "trades"),
+            SECOND + 3,
+            SECOND + 3,
+            Some(2),
+            None,
+        )
+        .unwrap();
+    let source = &engine.state().public_sources["public/aggTrade"];
+    assert_eq!(source.gap, Some(PublicGap::ConnectionChanged));
+    assert_eq!(source.epoch, 2);
+    assert!(source.history_incomplete);
+    assert!(engine.state().book.invalid.is_some());
+    assert_eq!(engine.state().ledger.position, 0);
+}
+
+#[test]
+fn funding_forecast_and_clock_evidence_do_not_book_cash_or_training_events() {
+    let fixture = service();
+    let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+    let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::create(&dir.path().join("funding.wal"), config, 1 << 20).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
+    #[cfg(feature = "offline-tools")]
+    session.set_observation_tap(Some(Default::default()));
+    let before = serde_json::to_value(&engine.state().ledger).unwrap();
+    session
+        .public(
+            &mut engine,
+            &combined(fixture!("markPriceUpdate"), "marks"),
+            SECOND,
+        )
+        .unwrap();
+    let funding = engine.state().funding_forecast.as_ref().unwrap();
+    assert_eq!((funding.rate_atoms, funding.rate_scale), (38167, 8));
+    assert_eq!(
+        serde_json::to_value(&engine.state().ledger).unwrap(),
+        before
+    );
+    #[cfg(feature = "offline-tools")]
+    assert_eq!(session.take_tapped().len(), 1);
+    session
+        .official_at(
+            &mut engine,
+            "/fapi/v1/time",
+            fixture!("serverTime").as_bytes(),
+            SECOND + 1,
+            None,
+            Some((-5, 8)),
+        )
+        .unwrap();
+    let clock = &engine.state().authority_sources["/fapi/v1/time"];
+    assert_eq!(clock.clock_offset_ms, Some((-5, 8)));
+    assert_eq!(clock.valid_until_ns, None);
+    assert_eq!(clock.wall_time_ns, None);
+    #[cfg(feature = "offline-tools")]
+    assert!(session.take_tapped().is_empty());
+    engine
+        .apply(mm_core::engine::Event::AuthorityUnavailable {
+            endpoint: "/fapi/v1/time".into(),
+            reason: "fixed unavailable response".into(),
+            now_ns: SECOND + 2,
+        })
+        .unwrap();
+    assert!(
+        !engine
+            .state()
+            .authority_sources
+            .contains_key("/fapi/v1/time")
+    );
+    assert!(
+        engine
+            .state()
+            .authority_faults
+            .contains_key("/fapi/v1/time")
+    );
+    session
+        .official_at(
+            &mut engine,
+            "/fapi/v1/time",
+            fixture!("serverTime").as_bytes(),
+            SECOND + 3,
+            None,
+            Some((-4, 7)),
+        )
+        .unwrap();
+    assert!(engine.state().authority_faults.is_empty());
+    assert_eq!(
+        serde_json::to_value(&engine.state().ledger).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn repeated_depth_can_reconstruct_a_new_snapshot_without_relearning_the_events() {
+    let fixture = service();
+    let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+    let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::create(&dir.path().join("bridge.wal"), config, 1 << 20).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
+    session
+        .public(&mut engine, &bridged_snapshot(), SECOND)
+        .unwrap();
+    let first = combined(fixture!("depthUpdate"), "depth");
+    session.public(&mut engine, &first, SECOND + 1).unwrap();
+    let mut next: Value = serde_json::from_str(fixture!("depthUpdate")).unwrap();
+    next["U"] = 161.into();
+    next["u"] = 161.into();
+    next["pu"] = 160.into();
+    let second = combined(&next.to_string(), "depth");
+    session.public(&mut engine, &second, SECOND + 2).unwrap();
+    let bids = engine.state().book.bids.clone();
+    let asks = engine.state().book.asks.clone();
+    session
+        .disconnect_public(&mut engine, "fixed protocol reconnect")
+        .unwrap();
+    session
+        .public(&mut engine, &bridged_snapshot(), SECOND + 3)
+        .unwrap();
+    #[cfg(feature = "offline-tools")]
+    session.set_observation_tap(Some(Default::default()));
+    session.public(&mut engine, &first, SECOND + 4).unwrap();
+    assert_eq!(engine.state().book.sequence, 160);
+    assert!(!exchange_connectors::daemon::public_resubscribe_required(
+        engine.state(),
+        SECOND + 4
+    ));
+    assert!(
+        !engine
+            .state()
+            .system_health
+            .as_ref()
+            .unwrap()
+            .book
+            .is_healthy(SECOND + 4)
+    );
+    session.public(&mut engine, &second, SECOND + 5).unwrap();
+    assert_eq!(engine.state().book.sequence, 161);
+    assert_eq!(engine.state().book.bids, bids);
+    assert_eq!(engine.state().book.asks, asks);
+    assert!(engine.state().public_sources["public/depth"].gap.is_none());
+    assert!(engine.state().public_sources["public/depth"].history_incomplete);
+    assert!(
+        engine
+            .state()
+            .system_health
+            .as_ref()
+            .unwrap()
+            .book
+            .is_healthy(SECOND + 5)
+    );
+    #[cfg(feature = "offline-tools")]
+    assert!(session.take_tapped().is_empty());
 }

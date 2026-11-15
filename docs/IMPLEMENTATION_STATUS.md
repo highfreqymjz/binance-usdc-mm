@@ -48,11 +48,32 @@
 
 最终设计 §9.7–9.9 已补充用户确认的按动作 Readiness、未知历史价值误差、联合参数/β记忆一致性、版本兼容统计状态恢复及同模型内无需重发 Release。绝对 T/g、真实资金授权和所有安全边界不变。
 
-当前 main 仍由 `session::warm` 比较 `continuous_since_ns + warmup_ns`；`Event::Restart` 清空 continuous_state/time/batch_time/since。不能称这两处已实现动态 Readiness 或兼容后验恢复。正常后验更新不等于完整 Θ 学习，公共行情也不提供真实自身订单标签。后续实现必须绑定代码 SHA，并分别核验未决订单/UNKNOWN、交付水位、缺失历史与时钟，不以删除等待字段或保留几个数值冒充完整恢复。
+本分支已删除 `session::warm`、`ModelRecovery.warmup_ns/maximum_rewarms` 和 `Artifact::rewarm` 的先验重置入口。缺口、物理时间断裂及不相容恢复不靠等待解除；保护性取消/核账不受统计等待门约束。删除等待门不是完整 Readiness、联合 Θ 学习或价值资格的证明。
 
 清理审计基准 main@e6a6795：两 crate 源目录共59,363物理行（含内嵌单测/注释/空行），独立Rust测试5,473行，Rust共64,836行；受Git跟踪的文本70,339行，不含二进制/构建产物/Git历史。对比 aac3794 文本111,542行，净减41,203行。`mm-sim`、venue_double、重复Shadow、旧Replay/Oracle/CI已移除；#91包含的固定特征/结构硬门/模式上限和真实学习/恢复/发布闭环仍未闭合，不能以代码量下降判完成。
 
 ## 证据声明
+
+开发分支 `fix/54-statistical-restart-20261115` 已实现重启前的非激活统计快照：保存模型/制品身份、后验坐标（含模型内记忆）、模型时间、Core 来源水位、似然和风险余额；重启后仍清空活动后验/旧 Proposal/私有健康，Attempted 仍变为 UNKNOWN，仍需核账。保留的 Core 来源水位不自动证明模型已消费每条消息，更不证明停机期间没有事件。Session 与 Core 的旧先验重置入口不能绕过此待验证恢复。退出报告如实显示 ModelUnavailable。
+
+本分支整合上述统计快照，并区分 Core 已提交水位与最后成功条件更新的 `continuous_sources`。两套水位与原模型制品身份一起保留；β、mark scale、事件通道继续由 #116 的 `MemoryBasis` 和完整模型指纹约束。**尚未实现因果缺口重过滤、已核验执行模式/时钟迁移及统计快照重新激活**；不能把旧坐标重绑到新 β，不能称联合后验恢复或 Readiness 完成。State schema 升至14、Release schema 升至3，固定 checkpoint 相应更新，旧版本不静默解码。未部署、未访问账户或执行订单。
+
+## 真实数据与模型身份底座：本分支边界
+
+基于 `main@7356b56`（已含 #116/#117 的 MemoryBasis 与非激活统计快照）。#115 未合并，自动构建/安装脚本未运行；这不是完整系统的 Linux Shadow 验收，也不关闭 #108/#55/#96。
+
+| 边界 | 已实现 | 支持范围及未知 |
+|---|---|---|
+| 公开来源 | depth、aggTrade、bookTicker、mark 分源；epoch、原生 ID/parent/U、E/T 语义、receive、连接、raw/规范化 hash 入 Core | 完整 L2 仍是聚合深度，不识别自身队列或撮合生效时间 |
+| 时钟 | 取单调 receive 时采真实 wall；未记录则 Unknown（Frame 的 0）；mark T 仅作 nextFunding；server time 保存 offset 区间 | 不由时间戳推出 20ms 生效延迟；Unknown 不填 receive |
+| 规则 | 生产公共 worker 经原 broker 查询 exchangeInfo/time，原始响应进 evidence WAL；Session 验规则后统一 Frame 入 Core；账户恢复的规则读取和周期 clock 也保留身份 | 未提供未来有效期则 None，不声称永久有效；实际账户/手续费仍受原权限与核账合同约束 |
+| 幂等与补收 | 每源持久化至多256个原生 ID/hash；重复不重复学习；冲突锁模型；近期遗漏 aggTrade 记为历史引用，不改当前 trade 或过去策略 | 窗口外旧事件无法识别时明确拒绝，要求重建；不声称任意长历史已恢复 |
+| 盘口重建 | 快照先验证 U≤snapshot≤u，再验证 pu；重复旧深度可重建新快照，但不重复计入模型；重建前不报价，沿用协议 deadline | 修复当前盘口不等于补齐 Hawkes 历史，history_incomplete 不靠新数据或等待消失 |
+| 提交/过滤 | Core 已提交后不回滚解析/成交去重游标；成功过滤才移动模型水位；缺口不当作无消息生存，模型不可用时拒绝直接 Core 决策/过滤及新风险 | 历史重过滤、联合参数学习、按动作价值/统计/授权证书仍是完整交付的未完成合同 |
+
+Funding 预测精确保存 atoms/scale、E 与下次结算时间，不写现金、不产生自身 Fill。来源元数据、规则/clock 响应、重复/历史引用及重复深度重建不冒充额外随机市场事件。启动只报告 `ModelConfigured`，不提前报告 `ModelReady`。
+
+定向核查覆盖官方协议 fixture、重复/冲突、近期补收、重启/checkpoint、深度重建不重复学习、Funding 非现金、协议等待截止和源缺口，并保留 Core safe_exit、WAL/journal 与 Hawkes MemoryBasis 核查。目标 Linux 全链路运行/尾延迟、真实账户资格为 **NotVerified**；按用户要求，完整系统统一验收前不部署。
 
 目前**没有证明完整 ModelRelease 已经用真实联合市场/自有执行样本校准、Shadow 连续运行达到目标尾延迟、Real 能在所有故障下核验清除残单、净收益经过真实账户验证**。真正的运行结果必须附代码 SHA、模型身份、目标服务器和账户允许范围，按实际证据更新本页，不能用文档提交代替。
 

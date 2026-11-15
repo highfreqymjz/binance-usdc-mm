@@ -11,9 +11,9 @@
 //! mapped by `batch_labels`. A batch that passes becomes one
 //! [`Received`] record carrying the feature values the live kernel would
 //! condition on ([`observed_values`]); the first one is the sequence's
-//! prior. A batch the live session would refuse ends the sequence (as a
-//! released recovery contract would: the next good batch rewarms a new
-//! prior); the reason is counted.
+//! prior. Missing/rejected evidence ends the estimation sequence; the next
+//! sequence has an explicitly separate initial condition. This segmentation
+//! does not claim a live posterior can recover or that missing history is empty.
 //!
 //! What the replay cannot reproduce, stated rather than approximated:
 //! - Clock: the service hands the model its apply time (receive time plus
@@ -223,6 +223,7 @@ impl Exporter {
             wall_time_ns,
         ) {
             count(&mut self.refused, &reason);
+            self.end(&format!("rejected public evidence: {reason}"));
         }
         self.observe(receive_ns)
     }
@@ -250,9 +251,15 @@ impl Exporter {
     pub fn disconnect(&mut self) -> Result<()> {
         self.session.disconnect(&mut self.engine, false)
     }
-    /// The process stopped: a live restart begins a new prior.
-    pub fn restart(&mut self, reason: &str) {
+    /// A new recorded process/observation epoch; no missing interval is
+    /// exported as silence and no live recovery qualification is inferred.
+    pub fn restart(&mut self, reason: &str) -> Result<()> {
         self.end(reason);
+        self.session.disconnect_public(&mut self.engine, reason)?;
+        let tap = self.session.set_observation_tap(None);
+        self.session = Session::new(self.session.binding.clone(), &self.engine)?;
+        self.session.set_observation_tap(tap);
+        Ok(())
     }
     fn end(&mut self, reason: &str) {
         count(&mut self.breaks, reason);
@@ -276,6 +283,9 @@ impl Exporter {
     }
     /// The session's model-ingestion gates, in its order.
     fn accept(&mut self, batch: &crate::session::TappedBatch, now_ns: u64) -> Result<()> {
+        if let Some(reason) = &batch.causal_gap {
+            return Err(format!("causal history gap: {reason}"));
+        }
         let state = self.engine.state();
         let inputs = state.reference_price.is_some()
             && state.official_mark.is_some()
@@ -285,7 +295,7 @@ impl Exporter {
             };
         if !inputs {
             // Online: nothing is filtered, the posterior waits.
-            count(&mut self.breaks, "skipped_market_inputs_unavailable");
+            self.end("market_inputs_unavailable");
             return Ok(());
         }
         self.spec.support.check(state)?;
@@ -524,7 +534,9 @@ pub fn replay_binance(
                 exporter.disconnect()?;
                 count(&mut exporter.breaks, "public_disconnect");
             }
-            Record::MarketGap { reason, .. } => exporter.restart(&format!("market_gap_{reason}")),
+            Record::MarketGap { reason, .. } => {
+                exporter.restart(&format!("market_gap_{reason}"))?
+            }
         }
     }
     Ok(reader.report)
@@ -565,7 +577,7 @@ pub fn replay_evidence_wal(
             let record = record?;
             let payload = &record.payload;
             if payload.get("Stopped").is_some() {
-                exporter.restart("service_stopped");
+                exporter.restart("service_stopped")?;
                 continue;
             }
             let Some(input) = payload.get("Input") else {
@@ -573,7 +585,10 @@ pub fn replay_evidence_wal(
             };
             let input: crate::stream::Record =
                 serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
-            if input.symbol != instrument {
+            if input.symbol != instrument
+                || input.venue != exporter.session.binding.venue
+                || input.environment != exporter.session.binding.environment
+            {
                 return Err("evidence record of another instrument than the export binding".into());
             }
             match input.kind.as_str() {
@@ -593,6 +608,55 @@ pub fn replay_evidence_wal(
                             input.wall_time_ns,
                         )?;
                     }
+                }
+                "exchange_rules" | "server_time" => {
+                    let body = input
+                        .raw
+                        .as_deref()
+                        .ok_or("official record missing raw evidence")?
+                        .as_bytes();
+                    let (endpoint, offset) = if input.kind == "exchange_rules" {
+                        ("/fapi/v1/exchangeInfo", None)
+                    } else {
+                        let sent = input.payload["sent_ms"]
+                            .as_u64()
+                            .ok_or("missing clock send time")?;
+                        let received = input.payload["received_ms"]
+                            .as_u64()
+                            .ok_or("missing clock receive time")?;
+                        (
+                            "/fapi/v1/time",
+                            Some(crate::rest::binance_clock_offset(sent, received, body)?),
+                        )
+                    };
+                    exporter.clock(input.receive_ns)?;
+                    if let Err(reason) = exporter.session.official_at(
+                        &mut exporter.engine,
+                        endpoint,
+                        body,
+                        input.receive_ns,
+                        input.wall_time_ns,
+                        offset,
+                    ) {
+                        count(&mut exporter.refused, &reason);
+                    }
+                }
+                "official_unavailable" => {
+                    exporter.clock(input.receive_ns)?;
+                    exporter
+                        .engine
+                        .apply(mm_core::engine::Event::AuthorityUnavailable {
+                            endpoint: match input.payload["source"].as_str() {
+                                Some("exchange_rules") => "/fapi/v1/exchangeInfo",
+                                _ => "/fapi/v1/time",
+                            }
+                            .into(),
+                            reason: input.payload["reason"]
+                                .as_str()
+                                .unwrap_or("official source unavailable")
+                                .into(),
+                            now_ns: input.receive_ns.max(exporter.engine.state().clock_ns),
+                        })?;
                 }
                 "public_heartbeat" => exporter.heartbeat(input.receive_ns)?,
                 "disconnect" => exporter.disconnect()?,
