@@ -1,6 +1,6 @@
 # Binance USDC 永续做市系统
 
-最终目标：**一个 `mm-core`、一个 `exchange-connectors`、Shadow Run 和 Real Run 两种模式**。首版只实现 Binance USDⓈ-M 单个 USDC 永续交易对。目标是同一联合模型在合法、风险及真实净经济约束内主动争取高成交量；不保证盈利。
+最终目标：**一个 `mm-core`、一个 `exchange-connectors`、Shadow Run 和 Real Run 两种模式**。唯一目标产品为 Binance USDⓈ-M 独立单账户/USDC 永续交易对实例；全部能力**一次性交付，不设第一版/第二版**。模型在资本/尾损/学习预算约束下只优化**期望可清算净财富**，真实成交量仅为 KPI；不保证盈利。
 
 **文档权威：**[最终设计](docs/FINAL_SYSTEM_DESIGN.md) → [当前实施状态](docs/IMPLEMENTATION_STATUS.md) → [运行手册](docs/OPERATIONS.md) → [部署说明](deploy/README.md) → [协作规则](AGENTS.md)。任务以[总控 #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)为唯一主线。
 
@@ -11,9 +11,10 @@ Binance public/private/REST + real API fees, rules, budgets, account
         |
 exchange-connectors: network, timestamps, protocol, true account evidence
         |
-mm-core: canonical facts / book / QR-Hawkes / Bayesian / joint QVI
+mm-core: complete observable L2 / joint b(Z,Theta) / QR-Hawkes / net-wealth Bellman-QVI
          joint adaptive layers: price, quantity, number, TTL, cancel/replace
-         risk / wealth / WAL / orders FSM / latency / incidents
+         real own-order survival/partial fill learning + model/value atomic releases
+         risk / executable wealth / WAL / orders FSM / latency / incidents
         |
         +-- Shadow Run: real evidence and no-send candidate decisions
         |
@@ -24,10 +25,10 @@ mm-core: canonical facts / book / QR-Hawkes / Bayesian / joint QVI
 ### 必须遵守
 
 1. **所有 Binance 能权威提供的动态事实都从真实 API 获取**，包括账户实际费率、合约过滤器、资金费、限额、真实资金/仓位和所有已知订单；数据有来源/有效期，不拿示例值补全未知项。
-2. 统一 QVI 实时决定双方挂单的层数、每层价/量、计划寿命/复核点和管理动作；在有安全及保守净经济资格时积极追求真实成交量。无固定 TTL/spread fallback、RL、生产在线训练或自动模型晋级。
+2. 唯一净财富 Semi-Markov Bellman/QVI 联合决定全部双侧层数/价/量、Keep/Cancel/Amend、库存和下一复核；成交量仅为 KPI。QR-Hawkes 保留为真实市场模型，未知执行 Z 与未知规律 Θ 使用联合信念，所有真实可得多档信息不能固定压成八维。真实自身订单（含未成交删失/部分成交/费用/成熟后价格）持续更新模型；非热构建匹配继续价值后在同结构预授权范围内受控原子发布。无固定 TTL/spread/单手降级或第二策略。
 3. Shadow 必须技术上无下单能力；Real 必须用户单独批准资金、风险、交易产品、保护与退出政策，不能因模型通过而自动开单。
 4. 发生卡死或关停时停止新增、触发交易所 deadman / watchdog / Cancel All / 核对订单，必要时经许可 reduceOnly。**撤单请求不是零活动订单确认，零挂单也不是零仓位**。
-5. 普通全量 Debug 默认保留 60 秒并有容量上限；真实 WAL 和异常证据独立保留，逐阶段测量 Receive→Proposal/Send/ACK。首轮 P99.9 目标 5ms / 10ms，**尚未实测**。
+5. 普通全量 Debug 默认保留 60 秒并有容量上限；真实 WAL 和异常证据独立保留，逐阶段测量 Receive→Proposal/Send/ACK。完整系统 P99.9 目标 5ms / 10ms，**尚未实测**。
 6. 本地开发、兼容 Linux 环境构建不可变二进制、目标机 Shadow、独立授权 Real；不建立 CI、第二测试平台、策略 Replay、虚拟交易或假成交盈利框架。
 
 ## 当前代码与目标的区别
@@ -37,7 +38,7 @@ workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venu
 - `shadow` 没有 `model_release_file` 时只读采集真实公开行情，runlog 和退出报告写 `ModelUnavailable`；有合格 Release 时记录 no-send QVI 候选。部署只有一个 `mm-shadow-run` / `mm-shadow@`。
 - 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：`export-training` → `calibrate-release` → `build-release` → `verify-release`。
 
-**仍未完成**：从真实数据自动生成完整联合 Release 的标准链（目前需手写 `ReleaseBuild` 模板）、Real 的目标账户验收、60 秒滚动日志与 incident 报告、全链路延迟实测。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+**仍未完成**：真实长期自身订单学习、联合 b(Z,Θ) 和持续模型/继续价值一致发布、真实多 lot 多档模式支持（现有数值目录上限）、从真实数据自动生成完整联合 Release 的标准链（目前需手写 `ReleaseBuild` 模板）、Real 的目标账户验收、60 秒滚动日志与 incident 报告、全链路延迟实测。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
 
 ## 公开只读示例
 
