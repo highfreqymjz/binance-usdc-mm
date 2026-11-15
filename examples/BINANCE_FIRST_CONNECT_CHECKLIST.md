@@ -1,6 +1,6 @@
 # Binance USDⓈ-M 首次连接与动态事实验收
 
-本清单是[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) §2–3、§9、§13–15 在目标 Linux 主机上的**真实事实检查**。不授予真实交易权限，不是新测试框架，不使用假订单/假账户/PnL。首版一个 USDC 线性永续交易对；`BTCUSDC` 仅为命令示例。
+本清单是[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) §2–3、§9、§13–15 在目标 Linux 主机上的**真实事实检查**。不授予真实交易权限，不是新测试框架，不使用假订单/假账户/PnL。目标是独立单交易对 USDC 线性永续实例，最终产品不分期交付；`BTCUSDC` 仅为命令示例。
 
 ## 0. 身份与环境
 
@@ -33,13 +33,15 @@ $BIN --venue binance --environment live --symbol BTCUSDC capture --seconds 60 --
 
 ## 2. 只读账户事实（必须另获合法账户读取授权）
 
-- [ ] `commissionRate` 实际 `makerCommissionRate/takerCommissionRate`，记录获取及有效期；**Maker 必须严格为零才可能满足首版 Real 准入**。不能假定历史宣传、测试夹具或静态配置费率。
+- [ ] `commissionRate` 实际 `makerCommissionRate/takerCommissionRate`，记录获取及有效期；**Maker 必须严格为零才可能满足当前唯一产品的 Real 新增风险准入**。不能假定历史宣传、测试夹具或静态配置费率。
 - [ ] 账户 One-way、Single-Asset、Isolated、Auto-Add-Margin、杠杆和实际 bracket；与风险委托/交易能力合同一致。
 - [ ] 账户/逐仓余额、实际已持有仓位、Margin、Funding/Income、实际费用资产；不同真实账务字段不能重复叠加。
 - [ ] 全部普通、适用 Algo/条件活动订单与历史成交；缺失/分页/私有流延迟保留 Unknown，不能用空响应假定零仓位。
 - [ ] 私有流能按当前 Binance 实际协议订阅、续期、接收、恢复；缺口触发新风险关闭和受控对账。
 - [ ] 权限、请求预算/IP/账户订单计数/量化规则从真实范围确定；普通请求不得侵占撤单、查询和 dead-man 的保护余量。
 - [ ] 无账户写权限时不得探测 `countdownCancelAll`、真实下单、撤单、改单或减仓。只读检查不证明这些写操作可用。
+- [ ] 未来经用户批准 Real 时，委托需声明**绝对截止 T、终端处置 g、方向/持仓时间、已存在和在途订单共同可达敞口及独立学习损失预算**；正常新风险必须合法 Post-only Maker，主动交易只用于已批准减险或退出。
+- [ ] 市场/Hawkes 与通知延迟的某一留出评分不能替代自身订单未成交/部分 Fill/主动取消删失、Fill 条件价格与全体库存/财富/资金风险的实际动作资格；不允许用 Shadow 报价触达冒充真实 Fill。
 
 ## 3. Real 与故障保护独立验收（此处不授权）
 
