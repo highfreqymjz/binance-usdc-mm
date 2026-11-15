@@ -3226,7 +3226,5 @@ fn e2e_group_commit_writes_find_their_evidence_and_attempt_on_disk_unverified_li
     assert!(finished.assert_evidence_before_send() >= 2);
 }
 
-#[path = "driver_e2e_bench.rs"]
-mod bench;
 #[path = "driver_e2e_kill_tests.rs"]
 mod kill;

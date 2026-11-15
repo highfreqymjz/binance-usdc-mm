@@ -13,7 +13,7 @@
 | Release 与参数校准 | `mm-sim-replay export-training` 可从真实录制/WAL 导出观察；`calibrate-release` 按用户明确提供的 `Plan` + `Dataset` 执行；`exchange-offline build-release/verify-release` 为独立构建/验证入口 | **serve/shadow 启动时没有自动训练、没有后台 24/7 校准、没有首轮校准成功即自动发布或启动交易**。缺少标准的真实数据到完整联合 Release 的闭环 |
 | 真实交易与恢复 | Binance 执行入口、命令 FSM、WAL/fencing、账户/私有事件处理和 watchdog 的代码已经存在；执行需要发布包和私有证据 | 未完成目标账户上的真实费用/最小名义/撤改部分成交、UNKNOWN/WAL/恢复、看门狗及紧急退出验收；任何资金使用必须单独授权 |
 | 模拟回测清理 | 旧 synthetic market generation、虚拟 L2/L3 撮合、策略 runner、公开数据假设成交与模拟 PnL 计算主线已从当前活动源码移除 | 包名 `mm-sim` 和少数 `replay`/training_export 入口仍存在，它们现在是离线工具；数学 Oracle 与确定性故障向量仍必要，不能作为虚假交易收益 |
-| 构建与运维 | Cargo workspace、独立 offline-tools feature、部署模板；GitHub CI/Dependabot 已从本次清理分支移除 | 所有构建、故障/数值检查和 Shadow 运行改由操作者在目标 Linux 服务器手动执行并留证；本次未运行测试，也无完整模型或实盘收入证据 |
+| 构建与运维 | Cargo workspace、独立 offline-tools feature、两个 Shadow 部署模板；GitHub CI/Dependabot 和独立 mm-census 常驻部署已从本次清理分支移除 | 所有构建、故障/数值检查和 Shadow 运行改由操作者在目标 Linux 服务器手动执行并留证；本次未运行测试，也无完整模型或实盘收入证据 |
 
 ## 固定开发边界
 
