@@ -663,7 +663,8 @@ fn estimate_model_errors(
     let refined_nodes = refined
         .size()
         .map_err(|e| format!("interpolation error estimate: {e}"))?;
-    let fine = solve_on(&refined, options)?;
+    // Error re-solves only compare values: no per-node policy is kept.
+    let fine = qvi::values_only(|| solve_on(&refined, options))?;
     let (observed, compared) = change(&fine, &refined.nodes()?, "interpolation")?;
     let interpolation = ErrorTerm {
         money: richardson * observed,
@@ -684,7 +685,7 @@ fn estimate_model_errors(
         .maximum_steps
         .checked_mul(2)
         .ok_or("halved time step capacity overflow")?;
-    let finer = solve_on(base, &halved)?;
+    let finer = qvi::values_only(|| solve_on(base, &halved))?;
     let (observed, compared) = change(&finer, &base_points, "time discretization")?;
     let time_discretization = ErrorTerm {
         money: richardson * observed,
@@ -726,7 +727,7 @@ fn estimate_model_errors(
         }
         wide.size()
             .map_err(|e| format!("state truncation error estimate: {e}"))?;
-        let widened = solve_on(&wide, options)?;
+        let widened = qvi::values_only(|| solve_on(&wide, options))?;
         let (observed, compared) = change(&widened, &base_points, "state truncation")?;
         ErrorTerm {
             money: TRUNCATION_FACTOR * observed + exit_money,
@@ -1566,7 +1567,8 @@ impl Program {
             .maximum_steps
             .checked_mul(2)
             .ok_or("doubled horizon capacity overflow")?;
-        let longer = qvi::solve(&compiled.artifact.model, &self.domain, &long, None)?;
+        let longer =
+            qvi::values_only(|| qvi::solve(&compiled.artifact.model, &self.domain, &long, None))?;
         let (change, compared, scale) =
             Self::window_change(&compiled.artifact.value, &longer, "horizon doubling")?;
         Ok(qvi::ErrorTerm {
@@ -1631,12 +1633,8 @@ impl Program {
                     path.weight = times(&path.weight, &constant(factor));
                 }
             }
-            let other = moved.compile()?;
-            let (c, _, s) = Self::window_change(
-                &compiled.artifact.value,
-                &other.artifact.value,
-                "statistical",
-            )?;
+            let other = qvi::values_only(|| moved.solved_value())?.1;
+            let (c, _, s) = Self::window_change(&compiled.artifact.value, &other, "statistical")?;
             group = group.max(c);
             scale = scale.max(s);
         }
@@ -1663,12 +1661,9 @@ impl Program {
                         }
                     }
                 }
-                let other = moved.compile()?;
-                let (c, _, s) = Self::window_change(
-                    &compiled.artifact.value,
-                    &other.artifact.value,
-                    "statistical",
-                )?;
+                let other = qvi::values_only(|| moved.solved_value())?.1;
+                let (c, _, s) =
+                    Self::window_change(&compiled.artifact.value, &other, "statistical")?;
                 group = group.max(c);
                 scale = scale.max(s);
             }

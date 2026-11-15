@@ -7,9 +7,9 @@
  "maximum_review_seconds": 0.2,
  "expires_ns": 2592000000000000,
  "holdout_fraction": 0.3,
- "edge_points": 4,
- "memory_points": 3,
- "maximum_nodes": 2000000,
+ "edge_points": 3,
+ "memory_points": 2,
+ "maximum_nodes": 200000,
  "displacement_seconds": 5.0,
  "latency": {
   "local_seconds": 0.000262,
