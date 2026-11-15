@@ -85,6 +85,8 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 
 ## 最小人工验收记录
 
+统计恢复开发分支使用 State schema13，重启保存非激活统计快照而不授予新单权限。旧schema checkpoint拒绝启动时不能删除证据/直接创建新WAL来假装订单或仓位为零；只有在独立核对真实订单/账户/未决命令与保护归属后，才按明确升级方案处理。历史WAL若含旧版“Restart后自动ObservedPrior”的语义，不得假定可在新版无差别重放；必须显式核验并在不兼容时拒绝，保留原始证据。当前尚无获准的统计快照激活/时钟与缺口迁移入口，所以含模型的重启继续ModelUnavailable；不要用等待时长或重新写prior绕过。完整系统验收前不部署该分支。
+
 不跑 GitHub CI、不新增大型测试系统。每个关键变更在目标 Linux 上按影响范围留下 **真实执行过的** 记录：提交 SHA、模型/配置 SHA、主机/内核/CPU、时间、实际 Binance 公开或获授权私有事实、命令、接收/决策/发送延迟、账务/UNKNOWN 与 Cancel/Watchdog 结果、人工权限与未验证项。数学证明、历史模拟或代码浏览不等于实网状态机已核验。
 
 对于故障语义，只核对确实可能损失资金的最小必要项：快照缺口、事实/费用不确定、撤单期间成交、ACK/UNKNOWN、部分成交、WAL 前后断电、fencing 接管、失联时交易所 dead-man 与最终活动订单核对。无法证明则让 Real 维持禁止新增状态，不用真钱赌未知行为。

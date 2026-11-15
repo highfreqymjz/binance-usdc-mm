@@ -412,6 +412,18 @@ impl Session {
         if engine.state().model_fault.is_some() {
             return Ok(());
         }
+        // A persisted posterior is evidence, not an authorization to reuse
+        // old time/queue/parameters or to throw it away and wait a fixed
+        // period from the prior. Keep collecting authoritative facts and
+        // protect orders while verified recovery is unavailable.
+        if engine.state().retained_continuous.is_some() && engine.state().continuous_state.is_none()
+        {
+            return if self.decision_shadow {
+                Ok(())
+            } else {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+            };
+        }
         if self.fee_schedule_expired.is_some() {
             // No decision and no rewarm; resting quotes are withdrawn.
             return if self.decision_shadow {

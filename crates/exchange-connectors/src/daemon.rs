@@ -2482,7 +2482,10 @@ pub(crate) fn run_stoppable(
             halted: engine.state().halted.iter().cloned().collect(),
             model: match &engine.state().model_fault {
                 Some(fault) => format!("ModelFault: {fault}"),
-                None => model_status.clone(),
+                None => match &engine.state().model_unavailable {
+                    Some(reason) => format!("ModelUnavailable: {reason}"),
+                    None => model_status.clone(),
+                },
             },
         })
     })();
