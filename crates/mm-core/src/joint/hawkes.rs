@@ -290,14 +290,44 @@ pub fn validate_ensemble(models: &[Parameters], margin: f64, iterations: usize) 
     }
     Ok(stability_certificate(&dominating, margin, iterations)?.0)
 }
+/// The parts of a Hawkes law that define the meaning of its accumulated
+/// memory. Changing an intensity coefficient does not change h, but changing
+/// beta, event-channel order or g(q)'s scale requires causal reconstruction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryBasis {
+    pub beta: Vec<f64>,
+    pub channels: Vec<(EventKind, f64)>,
+}
+impl MemoryBasis {
+    fn of(p: &Parameters) -> Self {
+        Self {
+            beta: p.beta.clone(),
+            channels: p.channels.iter().map(|c| (c.kind, c.mark_scale)).collect(),
+        }
+    }
+    fn matches(&self, p: &Parameters) -> bool {
+        self.beta == p.beta
+            && self.channels.len() == p.channels.len()
+            && self
+                .channels
+                .iter()
+                .zip(&p.channels)
+                .all(|((kind, scale), c)| *kind == c.kind && *scale == c.mark_scale)
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
     pub time: f64,
     pub h: Vec<Vec<f64>>,
+    /// Required on restoration; dimension equality alone is not compatibility.
+    pub basis: MemoryBasis,
 }
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
         if !self.time.is_finite()
+            || !self.basis.matches(p)
+            || p.beta.is_empty()
+            || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
             || self.h.len() != p.channels.len()
             || self
                 .h
@@ -309,23 +339,23 @@ impl Memory {
         Ok(())
     }
     pub fn empty(p: &Parameters, time: f64) -> Result<Self> {
-        if !time.is_finite() {
-            return Err("invalid memory origin".into());
-        }
-        Ok(Self {
+        Self::from_state(p, time, vec![vec![0.0; p.beta.len()]; p.channels.len()])
+    }
+    /// Bind coordinates to the already validated model that produced them.
+    /// A checkpoint must deserialize its existing basis and validate it;
+    /// calling this constructor with a new beta is not a migration proof.
+    pub fn from_state(p: &Parameters, time: f64, h: Vec<Vec<f64>>) -> Result<Self> {
+        let memory = Self {
             time,
-            h: vec![vec![0.0; p.beta.len()]; p.channels.len()],
-        })
+            h,
+            basis: MemoryBasis::of(p),
+        };
+        memory.validate(p)?;
+        Ok(memory)
     }
     pub fn advance(&mut self, p: &Parameters, time: f64) -> Result<()> {
-        if !time.is_finite()
-            || time < self.time
-            || self.h.len() != p.channels.len()
-            || self
-                .h
-                .iter()
-                .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
-        {
+        self.validate(p)?;
+        if !time.is_finite() || time < self.time {
             return Err("invalid memory/time or kernel version".into());
         }
         for row in &mut self.h {
@@ -335,6 +365,52 @@ impl Memory {
         }
         self.time = time;
         Ok(())
+    }
+    /// Bound the effect of a declared initial memory error after the same
+    /// subsequent observed events under the same basis. This is an intensity
+    /// error only, not a value-error certificate or permission to trade.
+    pub fn history_rate_error(
+        &self,
+        p: &Parameters,
+        initial_error: &[Vec<f64>],
+        end: f64,
+    ) -> Result<Vec<f64>> {
+        self.validate(p)?;
+        if !end.is_finite()
+            || end < self.time
+            || initial_error.len() != self.h.len()
+            || initial_error.iter().any(|row| {
+                row.len() != p.beta.len() || row.iter().any(|x| !x.is_finite() || *x < 0.0)
+            })
+            || p.excitation.len() != p.channels.len()
+            || p.excitation.iter().any(|row| {
+                row.len() != p.channels.len()
+                    || row.iter().any(|a| {
+                        a.len() != p.beta.len() || a.iter().any(|x| !x.is_finite() || *x < 0.0)
+                    })
+            })
+        {
+            return Err("unknown or incompatible Hawkes history-error bound".into());
+        }
+        let dt = end - self.time;
+        p.excitation
+            .iter()
+            .map(|row| {
+                let mut bound = 0.0;
+                for (a, error) in row.iter().zip(initial_error) {
+                    for ((a, error), beta) in a.iter().zip(error).zip(&p.beta) {
+                        // Decay before multiplying: a finite interval must not
+                        // overflow merely because a * error alone would.
+                        bound += a * (error * (-beta * dt).exp());
+                    }
+                }
+                if bound.is_finite() {
+                    Ok(bound)
+                } else {
+                    Err("Hawkes history-error bound overflow".into())
+                }
+            })
+            .collect()
     }
     pub fn rates(&self, p: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
         self.validate(p)?;
@@ -700,6 +776,60 @@ pub(crate) mod tests {
             features_after: vec![1.0],
             mark_context_after: None,
         }
+    }
+
+    #[test]
+    fn restored_memory_refuses_a_different_decay_or_mark_basis() {
+        let p = single(1.0, 0.4, 2.0, 1.0);
+        let mut memory = Memory::empty(&p, 3.0).unwrap();
+        memory.excite(&p, 0, &unit(3.0).mark).unwrap();
+        let encoded = serde_json::to_vec(&memory).unwrap();
+        let restored: Memory = serde_json::from_slice(&encoded).unwrap();
+        restored.validate(&p).unwrap();
+        assert_eq!(restored.h, memory.h);
+
+        for changed in [single(1.0, 0.4, 0.5, 1.0), single(1.0, 0.4, 2.0, 4.0)] {
+            let mut copy = restored.clone();
+            assert!(copy.advance(&changed, 4.0).is_err());
+            assert_eq!(copy.h, restored.h);
+            assert_eq!(copy.time, restored.time);
+            assert!(copy.rates(&changed, &[1.0]).is_err());
+        }
+        let mut changed = p.clone();
+        changed.channels[0].kind = EventKind::ConsumeAsk;
+        assert!(restored.validate(&changed).is_err());
+
+        // A missing basis cannot be silently attributed to the current beta.
+        let mut old = serde_json::to_value(&memory).unwrap();
+        old.as_object_mut().unwrap().remove("basis");
+        assert!(serde_json::from_value::<Memory>(old).is_err());
+    }
+
+    #[test]
+    fn missing_history_bound_matches_the_same_events_under_one_basis() {
+        let p = single(1.0, 0.4, 2.0, 1.0);
+        let mut known = Memory::from_state(&p, 0.0, vec![vec![1.5]]).unwrap();
+        let mut reset = Memory::empty(&p, 0.0).unwrap();
+        let origin = reset.clone();
+        for time in [0.2, 0.6, 1.0] {
+            known.advance(&p, time).unwrap();
+            reset.advance(&p, time).unwrap();
+            known.excite(&p, 0, &unit(time).mark).unwrap();
+            reset.excite(&p, 0, &unit(time).mark).unwrap();
+            let bound = origin.history_rate_error(&p, &[vec![1.5]], time).unwrap()[0];
+            let exact = 0.4 * 1.5 * (-2.0 * time).exp();
+            let actual =
+                (known.rates(&p, &[1.0]).unwrap()[0] - reset.rates(&p, &[1.0]).unwrap()[0]).abs();
+            assert!((bound - exact).abs() < 1e-14);
+            assert!((actual - bound).abs() < 1e-14);
+        }
+        assert!(
+            origin
+                .history_rate_error(&p, &[vec![f64::INFINITY]], 1.0)
+                .is_err()
+        );
+        assert!(origin.history_rate_error(&p, &[], 1.0).is_err());
+        assert!(origin.history_rate_error(&p, &[vec![1.5]], -1.0).is_err());
     }
 
     /// Two events recorded at the same instant. The intensity is predictable
