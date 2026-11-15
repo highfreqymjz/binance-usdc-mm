@@ -19,17 +19,6 @@ use std::{
     time::{Duration, Instant},
 };
 const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
-/// On-disk record format of one journal (see the module documentation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format {
-    V2,
-}
-impl Format {
-    /// Bytes before the first frame of segment 0.
-    fn head(self) -> u64 {
-        SEGMENT_HEADER
-    }
-}
 /// Length prefix plus checksum.
 const FRAMING: u64 = 36;
 #[derive(Debug, Deserialize)]
@@ -66,7 +55,6 @@ struct WireV2<'a, T: Serialize> {
 }
 /// Encode the one current journal record format.
 fn encode<T: Serialize>(
-    _format: Format,
     sequence: u64,
     previous: [u8; 32],
     payload: &T,
@@ -159,14 +147,13 @@ fn check_capacity(max_record: usize) -> Result<()> {
 /// Decide whether a short final frame is a prefix of the record this chain
 /// would have written next. `partial` is everything after the length prefix.
 fn check_torn(
-    format: Format,
     partial: &[u8],
     length: usize,
     sequence: u64,
     previous: [u8; 32],
 ) -> Result<()> {
     // Field order is fixed by the format, so the head of the next frame is known.
-    let mut expected = encode(format, sequence, previous, &serde_json::Value::Null)?;
+    let mut expected = encode(sequence, previous, &serde_json::Value::Null)?;
     expected.truncate(expected.len() - b"null}".len());
     let body = &partial[..partial.len().min(length)];
     let shared = body.len().min(expected.len());
@@ -431,7 +418,6 @@ pub struct FileHeader {
 pub struct FileReader {
     file: std::io::BufReader<File>,
     header: FileHeader,
-    format: Format,
     max_record: usize,
     offset: u64,
     end: u64,
@@ -444,13 +430,13 @@ impl FileReader {
     /// `format` is the journal's (from its segment 0); a continuation
     /// segment does not name it. It is used only to vet an incomplete final
     /// frame.
-    pub fn open(path: &Path, max_record: usize, _format: Option<Format>) -> Result<Self> {
+    pub fn open(path: &Path, max_record: usize) -> Result<Self> {
         check_capacity(max_record)?;
         let mut file = File::open(path).map_err(err)?;
         let end = file.metadata().map_err(err)?.len();
         let mut magic = [0; 8];
         file.read_exact(&mut magic).map_err(err)?;
-        let (format, header, offset) = if &magic == MAGIC_V2 || &magic == SEGMENT_MAGIC {
+        let (header, offset) = if &magic == MAGIC_V2 || &magic == SEGMENT_MAGIC {
             if end < SEGMENT_HEADER {
                 return Err("journal header missing".into());
             }
@@ -458,7 +444,6 @@ impl FileReader {
             file.read_exact(&mut rest).map_err(err)?;
             let first_file = &magic == MAGIC_V2;
             (
-                Format::V2,
                 FileHeader {
                     first_file,
                     first_sequence: u64::from_le_bytes(rest[..8].try_into().map_err(err)?),
@@ -472,7 +457,6 @@ impl FileReader {
         Ok(Self {
             file: std::io::BufReader::with_capacity(1 << 20, file),
             header,
-            format,
             max_record,
             offset,
             end,
@@ -484,9 +468,6 @@ impl FileReader {
     }
     pub fn header(&self) -> FileHeader {
         self.header
-    }
-    pub fn format(&self) -> Format {
-        self.format
     }
     /// Next sequence and last frame hash after the records read so far.
     pub fn head(&self) -> (u64, [u8; 32]) {
@@ -519,7 +500,7 @@ impl FileReader {
         if remaining < frame {
             let mut partial = vec![0; (remaining - 4) as usize];
             self.file.read_exact(&mut partial).map_err(err)?;
-            check_torn(self.format, &partial, n, self.next, self.hash)?;
+            check_torn(&partial, n, self.next, self.hash)?;
             self.torn = Some((self.offset, remaining));
             return Ok(None);
         }
@@ -559,7 +540,6 @@ impl Iterator for FileReader {
 /// Sequential validator over the retained segments, each with a length
 /// snapshot taken when it is opened.
 struct Scan {
-    format: Format,
     /// First sequence of the open segment.
     first: u64,
     segments: Vec<(u64, PathBuf)>,
@@ -595,7 +575,7 @@ impl Scan {
         let end = file.metadata().map_err(err)?.len();
         let mut magic = [0; 8];
         file.read_exact(&mut magic).map_err(err)?;
-        let (format, next, hash) = if &magic == MAGIC_V2 {
+        let (next, hash) = if &magic == MAGIC_V2 {
             if end < SEGMENT_HEADER {
                 return Err("journal header missing".into());
             }
@@ -603,19 +583,18 @@ impl Scan {
             file.read_exact(&mut header).map_err(err)?;
             // A damaged start or hash fails the chain check of the first frame.
             let start = u64::from_le_bytes(header[..8].try_into().map_err(err)?);
-            (Format::V2, start, header[8..].try_into().map_err(err)?)
+            (start, header[8..].try_into().map_err(err)?)
         } else {
             return Err("journal schema mismatch".into());
         };
         Ok(Self {
-            format,
             first: next,
             segments,
             current: 0,
             writable,
             file,
             max_record,
-            offset: format.head(),
+            offset: SEGMENT_HEADER,
             end,
             sealed: Vec::new(),
             next,
@@ -700,7 +679,7 @@ impl Scan {
         if remaining < frame {
             let mut partial = vec![0; (remaining - 4) as usize];
             self.file.read_exact(&mut partial).map_err(err)?;
-            check_torn(self.format, &partial, n, self.next, self.hash)?;
+            check_torn(&partial, n, self.next, self.hash)?;
             return Ok(Step::Torn);
         }
         let mut bytes = vec![0; n];
@@ -821,9 +800,6 @@ impl RecordReader {
     pub fn head(&self) -> (u64, [u8; 32]) {
         (self.scan.next, self.scan.hash)
     }
-    pub fn format(&self) -> Format {
-        self.scan.format
-    }
 }
 impl Iterator for RecordReader {
     type Item = Result<Record>;
@@ -880,7 +856,6 @@ impl Default for GroupCommit {
 /// `Journal::set_barrier`.
 pub type Barrier = Box<dyn FnMut() -> Result<()> + Send>;
 pub struct Journal {
-    format: Format,
     file: Box<dyn DurableWrite>,
     /// Logical chain head, including pending (not yet durable) records.
     next: u64,
@@ -994,7 +969,6 @@ fn remove_stale_segment_temporaries(path: &Path) -> Result<()> {
 }
 /// Where a new journal's chain starts.
 struct Start {
-    format: Format,
     next: u64,
     hash: [u8; 32],
 }
@@ -1010,7 +984,6 @@ impl Journal {
         Self::segmented_writer(
             file,
             Start {
-                format: Format::V2,
                 next,
                 hash,
             },
@@ -1023,7 +996,7 @@ impl Journal {
     }
     fn segmented_writer(
         file: Box<dyn DurableWrite>,
-        Start { format, next, hash }: Start,
+        Start { next, hash }: Start,
         max_record: usize,
         path: PathBuf,
         anchor: Option<File>,
@@ -1032,7 +1005,6 @@ impl Journal {
     ) -> Self {
         let bytes = sealed.iter().map(|s| s.bytes).sum::<u64>() + active_bytes;
         Self {
-            format,
             file,
             next,
             hash,
@@ -1100,7 +1072,6 @@ impl Journal {
         Ok(Self::segmented_writer(
             Box::new(file),
             Start {
-                format: Format::V2,
                 next,
                 hash: previous,
             },
@@ -1110,10 +1081,6 @@ impl Journal {
             (0, SEGMENT_HEADER, next),
             Vec::new(),
         ))
-    }
-    /// Record format of this journal.
-    pub fn format(&self) -> Format {
-        self.format
     }
     /// Logical chain head: the next sequence and the hash of the last record
     /// accepted (pending ones included).
@@ -1335,7 +1302,7 @@ impl Journal {
     }
     fn rotation_due(&self, frame: u64) -> bool {
         let header = if self.active == 0 {
-            self.format.head()
+            SEGMENT_HEADER
         } else {
             SEGMENT_HEADER
         };
@@ -1499,7 +1466,7 @@ impl Journal {
         }
         let payload = serde_json::to_value(event).map_err(err)?;
         let sequence = self.next;
-        let bytes = encode(self.format, sequence, self.hash, &payload)?;
+        let bytes = encode(sequence, self.hash, &payload)?;
         if bytes.len() > self.max_record {
             return Err("record capacity exceeded".into());
         }
@@ -1606,7 +1573,6 @@ impl Journal {
             Self::segmented_writer(
                 Box::new(scan.file),
                 Start {
-                    format: scan.format,
                     next: scan.next,
                     hash: scan.hash,
                 },
@@ -2160,7 +2126,7 @@ pub mod fault_tests {
     #[test]
     fn every_partial_wal_write_and_sync_failure_poison_the_writer() {
         let event = serde_json::json!({"intent":"fixture"});
-        let bytes = encode(Format::V2, 1, [0; 32], &event).unwrap();
+        let bytes = encode(1, [0; 32], &event).unwrap();
         let frame_len = 4 + bytes.len() + 32;
         for cut in 0..=frame_len {
             let mut journal = Journal::writer(
@@ -2208,7 +2174,6 @@ pub(crate) mod format_tests {
         let mut journal = Journal::create(&path, MAX).unwrap();
         journal.append(&"a").unwrap();
         journal.append(&"b").unwrap();
-        assert_eq!(journal.format(), Format::V2);
         drop(journal);
         assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC_V2);
         let rows = bodies(&path, 48);
