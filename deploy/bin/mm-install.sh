@@ -107,7 +107,7 @@ for f in binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
-for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md RUNTIME_BOUNDARIES.md; do
+for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md; do
   put 0644 "$repo/docs/$f" "$prefix/share/docs/$f"
 done
 mkdir_if_missing 0755 "$unit_dir"

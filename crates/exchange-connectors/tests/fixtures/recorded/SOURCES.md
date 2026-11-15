@@ -1,3 +1,5 @@
+**Real-data excerpt provenance, not a Replay strategy interface.** This source ledger records actual captured public messages. It does not prove private own-order fills, queue position, actual fees or profitability. Preserve any necessary evidence identity during [final-design](../../../../../docs/FINAL_SYSTEM_DESIGN.md) §17 migration; remove duplicated fixtures only after source references have been transferred.
+
 # Recorded public messages (real, excerpted)
 
 Lines copied unchanged, in recorded order, from `tools/market-census/record_l2.py`

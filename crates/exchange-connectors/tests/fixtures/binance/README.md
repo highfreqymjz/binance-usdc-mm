@@ -1,3 +1,7 @@
+**Historical protocol-fixture provenance only.** The files listed below are official documentation examples, not live Binance account/market facts, model-calibration observations, order results, or Real admission evidence. Under [the final design](../../../../../docs/FINAL_SYSTEM_DESIGN.md) §14/§17, obsolete synthetic/test-only fixtures are candidates for deletion when their code callers are removed. Retain this provenance until then; do not create a new simulation/test platform.
+
+---
+
 Binance USDⓈ-M Futures examples taken from the official documentation
 (legacy docs pages, retrieved 2026-11-11). The values are the documentation's
 own sample values; only the `// ...` field comments were removed so the files
