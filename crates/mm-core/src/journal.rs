@@ -964,6 +964,10 @@ struct Start {
     hash: [u8; 32],
 }
 impl Journal {
+    pub(crate) fn maximum_record_bytes(&self) -> usize {
+        self.max_record
+    }
+
     #[cfg(test)]
     fn writer(
         file: Box<dyn DurableWrite>,

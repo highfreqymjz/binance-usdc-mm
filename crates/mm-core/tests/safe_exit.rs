@@ -478,8 +478,8 @@ const RECORD: usize = 1_000_000;
 // ---- State structure version -----------------------------------------------
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 14;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v14.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 15;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v15.ckpt");
 /// A checkpoint of the exercised fixture (orders, commands, ledger,
 /// posterior, request accounting) written by a binary of
 /// `STATE_FIXTURE_VERSION`. It must decode as long as `STATE_VERSION` is

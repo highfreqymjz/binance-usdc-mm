@@ -211,6 +211,11 @@ pub enum Reason {
     ArchivePruneFailed,
     /// A no-send QVI candidate evaluated from the currently visible evidence.
     DecisionShadowEvaluated,
+    ActionEconomicWait,
+    ActionModelUnavailable,
+    ActionOutOfDomain,
+    ActionAuthorizationDenied,
+    ActionProtectiveRequired,
     // Added with the emergency exit before a fatal stop.
     StopExitSettled,
     StopExitTimedOut,
@@ -442,6 +447,17 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ArchivePruned, "archive_pruned"),
     (Reason::ArchivePruneFailed, "archive_prune_failed"),
     (Reason::DecisionShadowEvaluated, "decision_shadow_evaluated"),
+    (Reason::ActionEconomicWait, "action_economic_wait"),
+    (Reason::ActionModelUnavailable, "action_model_unavailable"),
+    (Reason::ActionOutOfDomain, "action_out_of_domain"),
+    (
+        Reason::ActionAuthorizationDenied,
+        "action_authorization_denied",
+    ),
+    (
+        Reason::ActionProtectiveRequired,
+        "action_protective_required",
+    ),
     (Reason::StopExitSettled, "stop_exit_settled"),
     (Reason::StopExitTimedOut, "stop_exit_timed_out"),
     (Reason::StopExitFailed, "stop_exit_failed"),
@@ -649,7 +665,17 @@ impl Event {
         self
     }
     pub fn diagnostic(mut self, value: serde_json::Value) -> Self {
-        if self.category == Category::Model && self.reason == Reason::DecisionShadowEvaluated {
+        if self.category == Category::Model
+            && matches!(
+                self.reason,
+                Reason::DecisionShadowEvaluated
+                    | Reason::ActionEconomicWait
+                    | Reason::ActionModelUnavailable
+                    | Reason::ActionOutOfDomain
+                    | Reason::ActionAuthorizationDenied
+                    | Reason::ActionProtectiveRequired
+            )
+        {
             let bounded =
                 serde_json::to_vec(&value).is_ok_and(|encoded| encoded.len() <= 16 * 1024);
             if bounded {
@@ -1392,6 +1418,7 @@ pub struct Watch {
     book_invalid: Option<String>,
     feeds: [Option<mm_core::health::FeedStatus>; 6],
     gate: Option<Reason>,
+    action_readiness_ns: Option<u64>,
     recovery: Option<(u64, usize)>,
 }
 fn gate_of(state: &mm_core::engine::State, now_ns: u64) -> (Reason, Option<&str>) {
@@ -1518,6 +1545,40 @@ impl Watch {
             }
             log.emit(event);
             self.gate = Some(gate);
+        }
+        if let Some(proposal) = &state.last_action_assessment
+            && self.action_readiness_ns != Some(proposal.readiness.checked_ns)
+        {
+            use mm_core::joint::qvi_runtime::ReadinessDisposition as D;
+            let disposition = proposal.readiness_disposition();
+            let reason = match disposition {
+                D::Ready => None,
+                D::EconomicWait => Some(Reason::ActionEconomicWait),
+                D::ModelUnavailable => Some(Reason::ActionModelUnavailable),
+                D::OutOfDomain => Some(Reason::ActionOutOfDomain),
+                D::AuthorizationDenied => Some(Reason::ActionAuthorizationDenied),
+                D::ProtectiveActionRequired => Some(Reason::ActionProtectiveRequired),
+            };
+            if let Some(reason) = reason {
+                let refusal = proposal.readiness.refusal();
+                let detail = if refusal.is_empty() {
+                    format!("{:?}", disposition)
+                } else {
+                    refusal
+                };
+                log.emit(
+                    Event::new(Category::Model, reason)
+                        .wal_seq(seq)
+                        .hash(&proposal.artifact_hash)
+                        .detail(&detail)
+                        .diagnostic(serde_json::json!({
+                            "disposition": disposition,
+                            "choice": format!("{:?}", proposal.decision.choice),
+                            "readiness": proposal.readiness,
+                        })),
+                );
+            }
+            self.action_readiness_ns = Some(proposal.readiness.checked_ns);
         }
         let recovery = state
             .recovery

@@ -19,6 +19,10 @@ pub enum Fact {
     OfficialMark(facts::OfficialMark),
     ReferencePrice(facts::OfficialMark),
     PublicTrade(facts::PublicTrade),
+    /// A late aggregate trade retained with its full observed mark for
+    /// conditional statistical reconstruction. It never mutates the current
+    /// market view or a decision that was already made.
+    HistoricalPublicTrade(facts::PublicTrade),
     Ticker(facts::Ticker),
     BookSnapshot(facts::Snapshot),
     BookDelta(facts::Delta),
@@ -142,10 +146,12 @@ impl PublicObservation {
         }
         if self.historical
             && (self.stream != PublicStream::AggregateTrade
-                || frame
-                    .facts
-                    .iter()
-                    .any(|f| !matches!(f, Fact::PublicObservation(_))))
+                || frame.facts.iter().any(|f| {
+                    !matches!(
+                        f,
+                        Fact::PublicObservation(_) | Fact::HistoricalPublicTrade(_)
+                    )
+                }))
         {
             return Err("historical reference cannot mutate current market facts".into());
         }
@@ -153,7 +159,10 @@ impl PublicObservation {
             Fact::PublicObservation(_) | Fact::BookInvalid(_) => true,
             Fact::BookSnapshot(_) => self.stream == PublicStream::DepthSnapshot,
             Fact::BookDelta(_) => self.stream == PublicStream::DepthDelta,
-            Fact::PublicTrade(_) => self.stream == PublicStream::AggregateTrade,
+            Fact::PublicTrade(_) => self.stream == PublicStream::AggregateTrade && !self.historical,
+            Fact::HistoricalPublicTrade(_) => {
+                self.stream == PublicStream::AggregateTrade && self.historical
+            }
             Fact::Ticker(_) => self.stream == PublicStream::BookTicker,
             Fact::OfficialMark(_) | Fact::ReferencePrice(_) | Fact::FundingForecast(_) => {
                 self.stream == PublicStream::Mark
@@ -179,7 +188,7 @@ impl PublicObservation {
 }
 /// Bounded replay identity for the canonical facts, persisted with Core state.
 /// A rejected duplicate/conflict never becomes a new model observation.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicCursor {
     pub epoch: u64,
     /// A fresh snapshot can repair current depth without identifying the past.
@@ -190,6 +199,10 @@ pub struct PublicCursor {
     pub reconstruction_started_ns: Option<u64>,
     pub last: Option<PublicObservation>,
     pub gap: Option<PublicGap>,
+    /// Exact recent native ids known to be missing. A wider gap cannot be
+    /// certified from the retained identity window and needs external history.
+    #[serde(default)]
+    pub missing_native_sequences: std::collections::BTreeSet<u64>,
     pub recent: std::collections::BTreeMap<String, String>,
     pub order: std::collections::VecDeque<String>,
 }
@@ -251,16 +264,11 @@ impl PublicCursor {
             return Err("backward public source epoch/availability time".into());
         }
         if observation.historical
-            && !self
+            && !observation
                 .native_sequence
-                .zip(observation.native_sequence)
-                .is_some_and(|(high, id)| {
-                    id < high && id >= high.saturating_sub(PUBLIC_IDENTITY_WINDOW as u64 - 1)
-                })
+                .is_some_and(|id| self.missing_native_sequences.contains(&id))
         {
-            return Err(
-                "historical identity outside retained support; reconstruction required".into(),
-            );
+            return Err("historical event is not an identified retained gap".into());
         }
         if !observation.historical
             && observation.stream != PublicStream::DepthSnapshot
@@ -273,18 +281,33 @@ impl PublicCursor {
             return Err("old exchange event outside retained identity window".into());
         }
         if observation.stream == PublicStream::AggregateTrade
-            && self
-                .native_sequence
-                .zip(observation.native_sequence)
-                .is_some_and(|(old, new)| old.checked_add(1) != Some(new))
+            && !observation.historical
+            && let Some((old, new)) = self.native_sequence.zip(observation.native_sequence)
+            && old.checked_add(1) != Some(new)
         {
+            let first = old.checked_add(1).ok_or("aggregate trade id overflow")?;
+            let missing = new.saturating_sub(first);
+            if missing == 0 || missing as usize >= PUBLIC_IDENTITY_WINDOW {
+                self.missing_native_sequences.clear();
+                self.history_incomplete = true;
+            } else {
+                self.missing_native_sequences.extend(first..new);
+            }
             self.gap = Some(PublicGap::AggregateTradeGap);
         }
         if self.epoch == 0 {
             self.history_incomplete = true;
             self.gap = Some(PublicGap::InitialHistory);
         }
-        if self.epoch != 0 && observation.epoch != self.epoch {
+        if self.epoch != 0
+            && observation.epoch != self.epoch
+            && self.gap.is_none()
+            && !(observation.stream == PublicStream::AggregateTrade
+                && self
+                    .native_sequence
+                    .zip(observation.native_sequence)
+                    .is_some_and(|(old, new)| old.checked_add(1) == Some(new)))
+        {
             self.gap = Some(PublicGap::ConnectionChanged);
         }
         if observation.stream == PublicStream::DepthSnapshot {
@@ -338,7 +361,15 @@ impl PublicCursor {
         self.epoch = observation.epoch;
         self.last_receive_ns = receive_ns;
         if observation.historical {
-            self.gap = Some(PublicGap::LateHistorical);
+            let id = observation
+                .native_sequence
+                .ok_or("historical aggregate trade lacks native id")?;
+            self.missing_native_sequences.remove(&id);
+            self.gap = if self.missing_native_sequences.is_empty() {
+                None
+            } else {
+                Some(PublicGap::LateHistorical)
+            };
         } else {
             self.native_sequence = observation.native_sequence.or(self.native_sequence);
         }
@@ -424,7 +455,9 @@ impl Frame {
             Fact::OfficialMark(value) | Fact::ReferencePrice(value) => {
                 value.receive_ns != self.receive_ns
             }
-            Fact::PublicTrade(value) => value.receive_ns != self.receive_ns,
+            Fact::PublicTrade(value) | Fact::HistoricalPublicTrade(value) => {
+                value.receive_ns != self.receive_ns
+            }
             Fact::Ticker(value) => value.receive_ns != self.receive_ns,
             Fact::FundingForecast(value) => value.receive_ns != self.receive_ns,
             Fact::AuthorityObservation(value) => {

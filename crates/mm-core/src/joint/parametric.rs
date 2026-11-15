@@ -149,8 +149,9 @@ pub const EXECUTION_LABEL_SEPARATOR: &str = "=>";
 pub fn execution_label(base: &str, destination: &str) -> String {
     format!("{base}{EXECUTION_LABEL_SEPARATOR}{destination}")
 }
-/// Most modes a catalog may enumerate.
-pub const MAXIMUM_CATALOG_MODES: usize = 4096;
+/// Legacy Cartesian catalogs are retained only for old offline fixtures.
+/// Production catalogs declare calibrated reachable modes explicitly.
+pub const MAXIMUM_LEGACY_CATALOG_MODES: usize = 4096;
 /// Generator of the finite execution mode set.
 ///
 /// Each entry in `sides` is one ordered logical slot. Repeating a side
@@ -177,30 +178,43 @@ pub struct Catalog {
     pub order_lots: Vec<i64>,
     pub minimum_inventory_lots: i64,
     pub maximum_inventory_lots: i64,
+    /// Calibrated reachable execution states; avoids materializing the
+    /// full Cartesian product of every layer and command status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structured_modes: Vec<CatalogState>,
 }
 /// Kind of an unresolved command in an execution mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CommandKind {
     Post,
     Cancel,
+    Amend,
+    Reduce,
 }
 impl CommandKind {
     fn name(self) -> &'static str {
         match self {
             CommandKind::Post => "post",
             CommandKind::Cancel => "cancel",
+            CommandKind::Amend => "amend",
+            CommandKind::Reduce => "reduce",
         }
     }
 }
 /// Pending command of an active order in an execution mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderPending {
     Resting,
     Place(CommandStatus),
     Cancel(CommandStatus),
+    Amend {
+        status: CommandStatus,
+        new_total_lots: i64,
+    },
+    Reduce(CommandStatus),
 }
 /// Execution state of one side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SideState {
     Empty,
     /// No active order, and an unresolved command whose order already
@@ -210,7 +224,15 @@ pub enum SideState {
         total_lots: i64,
         filled_lots: i64,
         pending: OrderPending,
+        #[serde(default)]
+        reduce_only: bool,
     },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogState {
+    pub inventory_lots: i64,
+    pub sides: Vec<(i8, SideState)>,
 }
 impl SideState {
     fn command(&self) -> Option<(CommandKind, CommandStatus)> {
@@ -229,6 +251,14 @@ impl SideState {
                 pending: OrderPending::Cancel(status),
                 ..
             } => Some((CommandKind::Cancel, *status)),
+            SideState::Order {
+                pending: OrderPending::Amend { status, .. },
+                ..
+            } => Some((CommandKind::Amend, *status)),
+            SideState::Order {
+                pending: OrderPending::Reduce(status),
+                ..
+            } => Some((CommandKind::Reduce, *status)),
         }
     }
     fn name(&self) -> String {
@@ -241,13 +271,20 @@ impl SideState {
                 total_lots,
                 filled_lots,
                 pending,
+                reduce_only,
             } => {
                 let pending = match pending {
                     OrderPending::Resting => "resting".into(),
                     OrderPending::Place(s) => format!("place-{}", status_name(s)),
                     OrderPending::Cancel(s) => format!("cancel-{}", status_name(s)),
+                    OrderPending::Amend {
+                        status,
+                        new_total_lots,
+                    } => format!("amend-{new_total_lots}-{}", status_name(status)),
+                    OrderPending::Reduce(s) => format!("reduce-{}", status_name(s)),
                 };
-                format!("{filled_lots}/{total_lots}-{pending}")
+                let role = if *reduce_only { "reduce" } else { "maker" };
+                format!("{filled_lots}/{total_lots}-{role}-{pending}")
             }
         }
     }
@@ -287,6 +324,9 @@ fn encode(
     super::controller::fingerprint(&(inventory, slots, pending))
 }
 impl Catalog {
+    pub fn structured(&self) -> bool {
+        !self.structured_modes.is_empty()
+    }
     fn canonical_slots(&self, sides: &[(i8, SideState)]) -> Vec<(i8, SideState)> {
         let mut canonical = sides.to_vec();
         for side in [-1, 1] {
@@ -321,6 +361,7 @@ impl Catalog {
                 total_lots,
                 filled_lots: 0,
                 pending: OrderPending::Place(Prepared),
+                reduce_only: false,
             });
             for filled_lots in 0..total_lots {
                 for pending in [
@@ -334,6 +375,7 @@ impl Catalog {
                         total_lots,
                         filled_lots,
                         pending,
+                        reduce_only: false,
                     });
                 }
             }
@@ -379,6 +421,7 @@ impl Catalog {
                 total_lots,
                 filled_lots,
                 pending: p,
+                reduce_only,
             } = state
             {
                 // Active orders are ranked by their relative order identity;
@@ -388,9 +431,18 @@ impl Catalog {
                 *rank += 1;
                 let p = match p {
                     OrderPending::Resting => crate::orders::Pending::None,
-                    OrderPending::Place(_) => crate::orders::Pending::Place,
+                    OrderPending::Place(_) | OrderPending::Reduce(_) => {
+                        crate::orders::Pending::Place
+                    }
                     OrderPending::Cancel(CommandStatus::Waiting) => crate::orders::Pending::None,
                     OrderPending::Cancel(_) => crate::orders::Pending::Cancel,
+                    OrderPending::Amend {
+                        status: CommandStatus::Waiting,
+                        ..
+                    } => crate::orders::Pending::None,
+                    OrderPending::Amend { new_total_lots, .. } => crate::orders::Pending::Amend {
+                        new_total: atoms(*new_total_lots)?,
+                    },
                 };
                 slots.push((
                     i64::from(*side),
@@ -398,7 +450,7 @@ impl Catalog {
                     atoms(*total_lots)?,
                     atoms(*filled_lots)?,
                     p,
-                    false,
+                    *reduce_only,
                 ));
             }
         }
@@ -431,6 +483,64 @@ impl Catalog {
         if lot <= 0 {
             return Err("invalid catalog lot".into());
         }
+        if !self.structured_modes.is_empty() {
+            let mut modes = Vec::with_capacity(self.structured_modes.len());
+            let mut seen = std::collections::BTreeSet::new();
+            for declared in &self.structured_modes {
+                if declared.inventory_lots < self.minimum_inventory_lots
+                    || declared.inventory_lots > self.maximum_inventory_lots
+                    || declared.sides.len() != self.sides.len()
+                    || declared
+                        .sides
+                        .iter()
+                        .zip(&self.sides)
+                        .any(|((side, state), expected)| {
+                            side != expected
+                                || matches!(
+                                    state,
+                                    SideState::Order {
+                                        total_lots,
+                                        filled_lots,
+                                        pending:
+                                            OrderPending::Amend {
+                                                new_total_lots,
+                                                ..
+                                            },
+                                        ..
+                                    } if !self.order_lots.contains(total_lots)
+                                        || *filled_lots < 0
+                                        || *filled_lots >= *total_lots
+                                        || !self.order_lots.contains(new_total_lots)
+                                        || *new_total_lots <= *filled_lots
+                                )
+                                || matches!(
+                                    state,
+                                    SideState::Order {
+                                        total_lots,
+                                        filled_lots,
+                                        ..
+                                    } if !self.order_lots.contains(total_lots)
+                                        || *filled_lots < 0
+                                        || *filled_lots >= *total_lots
+                                )
+                        })
+                {
+                    return Err("invalid structured execution catalog mode".into());
+                }
+                let sides = self.canonical_slots(&declared.sides);
+                let signature = self.signature(lot, declared.inventory_lots, &sides)?;
+                if !seen.insert(signature.clone()) {
+                    return Err("duplicate structured execution catalog mode".into());
+                }
+                modes.push(CatalogMode {
+                    name: Self::name(declared.inventory_lots, &sides),
+                    signature,
+                    inventory_lots: declared.inventory_lots,
+                    sides,
+                });
+            }
+            return Ok(modes);
+        }
         // Bound the Cartesian product before allocating per-fill amendment
         // states. A valid but oversized catalog must fail closed in bounded
         // time and memory.
@@ -453,9 +563,10 @@ impl Catalog {
         let count = inventory_modes
             .checked_mul(slot_modes)
             .ok_or("execution mode count overflow")?;
-        if count > MAXIMUM_CATALOG_MODES as u128 {
+        if count > MAXIMUM_LEGACY_CATALOG_MODES as u128 {
             return Err(format!(
-                "execution mode catalog of {count} modes exceeds {MAXIMUM_CATALOG_MODES}"
+                "legacy Cartesian execution catalog of {count} modes exceeds \
+                 {MAXIMUM_LEGACY_CATALOG_MODES}; declare calibrated structured_modes"
             ));
         }
         let states = self.side_states();
@@ -542,6 +653,7 @@ impl Catalog {
                         total_lots: *lots,
                         filled_lots: 0,
                         pending: OrderPending::Place(CommandStatus::Prepared),
+                        reduce_only: false,
                     };
                 }
                 TemplateAction::Cancel { slot } => {
@@ -564,11 +676,13 @@ impl Catalog {
                             total_lots,
                             filled_lots,
                             pending: OrderPending::Resting,
+                            reduce_only,
                         } => {
                             *state = SideState::Order {
                                 total_lots: *total_lots,
                                 filled_lots: *filled_lots,
                                 pending: OrderPending::Cancel(CommandStatus::Prepared),
+                                reduce_only: *reduce_only,
                             };
                         }
                         _ => {
@@ -579,10 +693,126 @@ impl Catalog {
                         }
                     }
                 }
-                TemplateAction::Amend { .. } | TemplateAction::Reduce { .. } => {
-                    return Err(
-                        "the execution catalog does not support amend or reduce templates".into(),
-                    );
+                TemplateAction::Amend {
+                    slot, total_lots, ..
+                } => {
+                    if !self.order_lots.contains(total_lots) {
+                        return Err("amend total outside the execution catalog".into());
+                    }
+                    let target = sides
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (side, state))| {
+                            *side == slot.side && matches!(state, SideState::Order { .. })
+                        })
+                        .nth(slot.index)
+                        .map(|(index, _)| index)
+                        .ok_or("amend template side outside the execution catalog")?;
+                    let (old_total, filled, reduce_only) = match sides[target].1 {
+                        SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending: OrderPending::Resting,
+                            reduce_only,
+                        } if total_lots > filled_lots && total_lots >= 0 => {
+                            (total_lots, filled_lots, reduce_only)
+                        }
+                        _ => {
+                            return Err(
+                                "amend template in a mode without a resting order on its slot"
+                                    .into(),
+                            );
+                        }
+                    };
+                    if *total_lots <= filled {
+                        return Err("amend total does not exceed confirmed fills".into());
+                    }
+                    let remaining = sides
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (side, _))| *side == slot.side)
+                        .try_fold(
+                            *total_lots - filled,
+                            |sum, (index, (_, other))| match other {
+                                SideState::Order {
+                                    total_lots,
+                                    filled_lots,
+                                    ..
+                                } if index != target => {
+                                    sum.checked_add(total_lots - filled_lots).ok_or_else(|| {
+                                        "catalog outstanding quantity overflow".to_string()
+                                    })
+                                }
+                                _ => Ok(sum),
+                            },
+                        )?;
+                    let reach = mode
+                        .inventory_lots
+                        .checked_add(i64::from(slot.side) * remaining)
+                        .ok_or("catalog inventory overflow")?;
+                    if (slot.side > 0 && reach > self.maximum_inventory_lots)
+                        || (slot.side < 0 && reach < self.minimum_inventory_lots)
+                    {
+                        return Err("amended same-side orders could fill beyond the execution catalog inventory".into());
+                    }
+                    if reduce_only
+                        && (i64::from(slot.side) * mode.inventory_lots >= 0
+                            || remaining > mode.inventory_lots.abs()
+                            || sides.iter().any(|(side, state)| {
+                                *side == -slot.side && matches!(state, SideState::Order { .. })
+                            }))
+                    {
+                        return Err(
+                            "amended reduce-only order can exceed confirmed inventory".into()
+                        );
+                    }
+                    sides[target].1 = SideState::Order {
+                        total_lots: old_total,
+                        filled_lots: filled,
+                        pending: OrderPending::Amend {
+                            status: CommandStatus::Prepared,
+                            new_total_lots: *total_lots,
+                        },
+                        reduce_only,
+                    };
+                }
+                TemplateAction::Reduce { side, lots, .. } => {
+                    if !self.order_lots.contains(lots)
+                        || i64::from(*side) * mode.inventory_lots >= 0
+                        || sides.iter().any(|(other, state)| {
+                            *other == -*side && matches!(state, SideState::Order { .. })
+                        })
+                    {
+                        return Err("reduce template is outside confirmed inventory support".into());
+                    }
+                    let remaining = sides.iter().filter(|(s, _)| s == side).try_fold(
+                        *lots,
+                        |sum, (_, state)| match state {
+                            SideState::Order {
+                                total_lots,
+                                filled_lots,
+                                ..
+                            } => sum
+                                .checked_add(total_lots - filled_lots)
+                                .ok_or_else(|| "catalog outstanding quantity overflow".to_string()),
+                            _ => Ok(sum),
+                        },
+                    )?;
+                    if remaining > mode.inventory_lots.abs() {
+                        return Err("reduce template can cross confirmed inventory".into());
+                    }
+                    let state = sides
+                        .iter_mut()
+                        .filter(|(s, _)| s == side)
+                        .map(|(_, state)| state)
+                        .find(|state| **state == SideState::Empty)
+                        .ok_or("reduce template has no empty slot on its side")?;
+                    *state = SideState::Order {
+                        total_lots: *lots,
+                        filled_lots: 0,
+                        pending: OrderPending::Reduce(CommandStatus::Prepared),
+                        reduce_only: true,
+                    };
                 }
             }
         }
@@ -1134,6 +1364,7 @@ mod tests {
                 order_lots: vec![2],
                 minimum_inventory_lots: -2,
                 maximum_inventory_lots: 2,
+                structured_modes: vec![],
             }),
         }
     }

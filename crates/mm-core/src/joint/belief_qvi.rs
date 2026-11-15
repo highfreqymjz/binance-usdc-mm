@@ -298,6 +298,36 @@ pub struct RiskBudget {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HiddenHypothesis {
+    pub id: String,
+    pub parameter_sha256: String,
+    pub memory_basis_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_axes: Vec<usize>,
+    pub support_sha256: String,
+}
+impl HiddenHypothesis {
+    fn validate(&self, dimension: usize, posterior_prefix: usize) -> Result<()> {
+        let hash = |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut axes = self.memory_axes.clone();
+        axes.sort_unstable();
+        axes.dedup();
+        if self.id.trim().is_empty()
+            || !hash(&self.parameter_sha256)
+            || !hash(&self.memory_basis_sha256)
+            || !hash(&self.support_sha256)
+            || axes.len() != self.memory_axes.len()
+            || axes
+                .iter()
+                .any(|axis| *axis < posterior_prefix || *axis >= dimension)
+        {
+            return Err("invalid joint hidden/parameter hypothesis".into());
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_hash: Option<String>,
@@ -306,6 +336,10 @@ pub struct Model {
     pub observation_version: String,
     pub calibration_version: String,
     pub hidden_states: usize,
+    /// One entry per posterior mass. Empty is observation-only/legacy and
+    /// cannot qualify a risk-increasing action as BeliefReady.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hypotheses: Vec<HiddenHypothesis>,
     /// First hidden_states-1 coordinates are p_i; the last mass is 1−Σp_i.
     pub dimension: usize,
     pub modes: Vec<Mode>,
@@ -340,6 +374,14 @@ fn store_posterior(destination: &mut State, masses: &[f64]) -> Result<()> {
     qvi::project_posterior_prefix(prefix)
 }
 impl Model {
+    pub fn joint_parameter_belief_ready(&self) -> bool {
+        self.hypotheses.len() == self.hidden_states
+            && !self.hypotheses.is_empty()
+            && self
+                .hypotheses
+                .iter()
+                .all(|h| h.validate(self.dimension, self.hidden_states - 1).is_ok())
+    }
     pub fn validate(&self) -> Result<()> {
         self.identity.validate()?;
         if self.hidden_states == 0
@@ -354,6 +396,18 @@ impl Model {
             .any(|s| s.is_empty())
         {
             return Err("incomplete continuous belief model".into());
+        }
+        if !self.hypotheses.is_empty() {
+            if self.hypotheses.len() != self.hidden_states {
+                return Err("joint hypothesis count differs from posterior masses".into());
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            for hypothesis in &self.hypotheses {
+                hypothesis.validate(self.dimension, self.hidden_states - 1)?;
+                if !ids.insert(&hypothesis.id) {
+                    return Err("duplicate joint hidden/parameter hypothesis".into());
+                }
+            }
         }
         let mut risk_axes = std::collections::BTreeSet::new();
         for budget in &self.risk_budgets {
@@ -1379,6 +1433,7 @@ mod simplex_rounding_tests {
             observation_version: "o".into(),
             calibration_version: "c".into(),
             hidden_states: 3,
+            hypotheses: vec![],
             dimension: d,
             modes: vec![Mode {
                 resource_rank: 1,

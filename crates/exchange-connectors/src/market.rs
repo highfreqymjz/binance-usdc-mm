@@ -79,6 +79,27 @@ impl MarketAdapter {
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
+
+    /// Decode a late aggregate trade without mutating the adapter's live book
+    /// or current-market cursors. The fact is reconstruction evidence only.
+    pub(crate) fn decode_historical_trade(&self, raw: &[u8], receive_ns: u64) -> Result<Vec<Fact>> {
+        let wrapper: Value = serde_json::from_slice(raw).map_err(|_| "invalid public JSON")?;
+        let v = wrapper.get("data").unwrap_or(&wrapper);
+        if v.get("e").and_then(Value::as_str) != Some("aggTrade") {
+            return Err("historical public evidence is not an aggregate trade".into());
+        }
+        let trade = crate::protocol::AggTrade::parse(raw)?;
+        if trade.symbol != self.identity.instrument {
+            return Err("foreign Binance aggregate trade".into());
+        }
+        Ok(vec![Fact::HistoricalPublicTrade(PublicTrade {
+            trade_id: trade.id,
+            side: if trade.buyer_is_maker { -1 } else { 1 },
+            price: trade.price_atoms(self.book.units.price_decimals)?,
+            quantity: trade.quantity_atoms(self.book.units.quantity_decimals)?,
+            receive_ns,
+        })])
+    }
     pub fn disconnect(&mut self) -> Result<()> {
         self.book.invalid = Some("connection_lost_snapshot_required".into());
         self.ingress_epoch = self

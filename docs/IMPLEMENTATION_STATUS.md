@@ -9,8 +9,8 @@
 | Cargo workspace | 只有 `mm-core`、`exchange-connectors` 两个 crate；`mm-sim` 已删除，必要的导出/校准迁入 `exchange-offline` | — |
 | 公开 Binance | 协议/WS/REST、Snapshot/Delta、部分账户查询、Session、Canonical Book、WAL 和 Recorder | 所有能够通过 Binance 官方 API 获取的动态规则/费用/资金/订单/低频事实没有完成统一的来源/有效性/缺失处置准入 |
 | Shadow 现状 | 唯一 `shadow` 模式 + 唯一 `mm-shadow-run`/`mm-shadow@`：无 Release 时只读采集，runlog 与退出报告写 `ModelUnavailable`；有 SHA 绑定 Release 时 no-send QVI 候选写 runlog；`real`为 Real 入口 | 完整联合 Release 缺真实校准及误差证据，所以目前只能以 `ModelUnavailable` 只读运行；60 秒滚动日志未做 |
-| QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、价值函数与库存/资金/风险代码已有重要结构 | 真实可识别的联合标记、动作条件执行-价格-财富核、完整继续价值、**唯一可清算净财富**目标、完整多档输入、联合 b(Z,Θ) 与真实自身执行学习、模型/价值一致原子更新，以及每层价量/层数/订单存活联合控制尚未实证验收 |
-| 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口） | 仍需手写完整 `ReleaseBuild` 模板；真实订单未成交生存/删失、部分成交/成熟价格标签→联合参数后验→匹配净财富 continue value→受控原子发布的完整闭环尚未实现。公开 L2 无法提供未下单的自有 Fill/queue 标签 |
+| QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、显式联合参数假设、固定 T 价值、按动作 Readiness、结构化多层执行目录与库存/资金/风险代码已有接口 | 真实可识别的参数假设权重、动作条件执行-价格-财富核和完整继续价值仍须用实际自身订单证据校准；源码接口完成不等于目标 Linux 或 Real 实证验收 |
+| 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口）；风险 Release 构建硬拒绝缺少联合假设、结构化动作、固定 T、历史观测律及逐动作真实执行资格的模板 | 仍需从实际订单未成交生存/策略性删失、部分成交、CancelPending、通知延迟、成熟价格与净财富数据生成这些证据 hash 和匹配 continue value；公开 L2 无法提供未下单的自有 Fill/queue 标签 |
 | Real 执行 | 真实 Binance 下单接口、账户/私有流、命令 FSM、WAL/fencing、watchdog 与部分恢复代码 | 实际账户手续费、限制、真实自有成交/取消竞态、Deadman、全面 Cancel All/条件订单、UNKNOWN、重启、独立保护与残余仓位退出未获端到端验收 |
 | 延迟和日志 | 原始证据和运行日志/WAL、目标主机部署脚手架 | 全阶段 receive→proposal→send/ACK 计时、P99/P99.9、60 秒滚动 Debug、独立 Incident Bundle/自动误差归因未完成 |
 | 部署 | 单 Shadow launcher/unit；`mm-install.sh` 只装 `exchange-connectors`、`exchange-offline` 与脚本；`mm-mkconfig.py` 可写入标明为运维假设的 Shadow 费率表 | 受权 Real、不可变版本包、独立 watchdog 安装升级闭环未完成 |
@@ -48,7 +48,7 @@
 
 最终设计 §9.7–9.9 已补充用户确认的按动作 Readiness、未知历史价值误差、联合参数/β记忆一致性、版本兼容统计状态恢复及同模型内无需重发 Release。绝对 T/g、真实资金授权和所有安全边界不变。
 
-本分支已删除 `session::warm`、`ModelRecovery.warmup_ns/maximum_rewarms` 和 `Artifact::rewarm` 的先验重置入口。缺口、物理时间断裂及不相容恢复不靠等待解除；保护性取消/核账不受统计等待门约束。删除等待门不是完整 Readiness、联合 Θ 学习或价值资格的证明。
+本分支已删除 `session::warm`、`ModelRecovery.warmup_ns/maximum_rewarms` 和 `Artifact::rewarm` 的先验重置入口。缺口、物理时间断裂及不相容恢复不靠等待解除；保护性取消/核账不受统计等待门约束。每个候选记录 Observation/Belief/Value/Action/Authorized 证书及 `EconomicWait / ModelUnavailable / OutOfDomain / AuthorizationDenied / ProtectiveActionRequired` 分类；风险动作缺任一项即不提交，但不误记为 ModelFault。
 
 清理审计基准 main@e6a6795：两 crate 源目录共59,363物理行（含内嵌单测/注释/空行），独立Rust测试5,473行，Rust共64,836行；受Git跟踪的文本70,339行，不含二进制/构建产物/Git历史。对比 aac3794 文本111,542行，净减41,203行。`mm-sim`、venue_double、重复Shadow、旧Replay/Oracle/CI已移除；#91包含的固定特征/结构硬门/模式上限和真实学习/恢复/发布闭环仍未闭合，不能以代码量下降判完成。
 
@@ -56,7 +56,7 @@
 
 开发分支 `fix/54-statistical-restart-20261115` 已实现重启前的非激活统计快照：保存模型/制品身份、后验坐标（含模型内记忆）、模型时间、Core 来源水位、似然和风险余额；重启后仍清空活动后验/旧 Proposal/私有健康，Attempted 仍变为 UNKNOWN，仍需核账。保留的 Core 来源水位不自动证明模型已消费每条消息，更不证明停机期间没有事件。Session 与 Core 的旧先验重置入口不能绕过此待验证恢复。退出报告如实显示 ModelUnavailable。
 
-本分支整合上述统计快照，并区分 Core 已提交水位与最后成功条件更新的 `continuous_sources`。两套水位与原模型制品身份一起保留；β、mark scale、事件通道继续由 #116 的 `MemoryBasis` 和完整模型指纹约束。**尚未实现因果缺口重过滤、已核验执行模式/时钟迁移及统计快照重新激活**；不能把旧坐标重绑到新 β，不能称联合后验恢复或 Readiness 完成。State schema 升至14、Release schema 升至3，固定 checkpoint 相应更新，旧版本不静默解码。未部署、未访问账户或执行订单。
+本分支整合统计快照，并区分 Core 已提交水位与最后成功条件更新的 `continuous_sources`。两套水位与原模型制品身份一起保留；β、mark scale、事件通道由 `MemoryBasis`、逐参数假设证据 hash 和完整模型指纹约束。缺口识别及迟到历史成交具有独立发布观测律；在支持范围内按 journal 的本机可用顺序完整重滤并核对当前执行签名、风险余额和水位后重新激活，不支持则继续冻结且不重置先验。模型换版必须原子绑定旧制品、旧后验、已消费水位及明确的历史重滤/认证投影证据。State schema 为15、Release schema 为3，固定 checkpoint 相应更新，旧版本不静默解码。未部署、未访问账户或执行订单。
 
 ## 真实数据与模型身份底座：本分支边界
 
@@ -69,7 +69,7 @@
 | 规则 | 生产公共 worker 经原 broker 查询 exchangeInfo/time，原始响应进 evidence WAL；Session 验规则后统一 Frame 入 Core；账户恢复的规则读取和周期 clock 也保留身份 | 未提供未来有效期则 None，不声称永久有效；实际账户/手续费仍受原权限与核账合同约束 |
 | 幂等与补收 | 每源持久化至多256个原生 ID/hash；重复不重复学习；冲突锁模型；近期遗漏 aggTrade 记为历史引用，不改当前 trade 或过去策略 | 窗口外旧事件无法识别时明确拒绝，要求重建；不声称任意长历史已恢复 |
 | 盘口重建 | 快照先验证 U≤snapshot≤u，再验证 pu；重复旧深度可重建新快照，但不重复计入模型；重建前不报价，沿用协议 deadline | 修复当前盘口不等于补齐 Hawkes 历史，history_incomplete 不靠新数据或等待消失 |
-| 提交/过滤 | Core 已提交后不回滚解析/成交去重游标；成功过滤才移动模型水位；缺口不当作无消息生存，模型不可用时拒绝直接 Core 决策/过滤及新风险 | 历史重过滤、联合参数学习、按动作价值/统计/授权证书仍是完整交付的未完成合同 |
+| 提交/过滤 | Core 已提交后不回滚解析/成交去重游标；成功过滤才移动模型水位；缺口不当作无消息生存；补收后仅在 Release 明确支持缺口/历史成交观测律时重滤；每次候选记录后验/水位/价值/动作/授权证书 | 真实参数权重与自身订单资格仍须由实际数据生成，源码资格合同不能替代运行证据 |
 
 Funding 预测精确保存 atoms/scale、E 与下次结算时间，不写现金、不产生自身 Fill。来源元数据、规则/clock 响应、重复/历史引用及重复深度重建不冒充额外随机市场事件。启动只报告 `ModelConfigured`，不提前报告 `ModelReady`。
 

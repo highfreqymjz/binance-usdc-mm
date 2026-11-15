@@ -453,7 +453,7 @@ fn native_identity_survives_redelivery_restart_and_rejects_conflicts() {
 }
 
 #[test]
-fn a_trade_gap_and_a_new_epoch_remain_identified_after_more_observations() {
+fn a_trade_gap_closes_only_after_backfill_and_a_new_missing_id_reopens_it() {
     use mm_core::input::PublicGap;
     let fixture = service();
     let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
@@ -489,9 +489,11 @@ fn a_trade_gap_and_a_new_epoch_remain_identified_after_more_observations() {
         serde_json::to_value(&engine.state().last_public_trade).unwrap(),
         latest
     );
-    assert_eq!(
-        engine.state().public_sources["public/aggTrade"].gap,
-        Some(PublicGap::LateHistorical)
+    assert_eq!(engine.state().public_sources["public/aggTrade"].gap, None);
+    assert!(
+        engine.state().public_sources["public/aggTrade"]
+            .missing_native_sequences
+            .is_empty()
     );
     assert_eq!(
         engine.state().public_sources["public/aggTrade"].native_sequence,
@@ -505,7 +507,7 @@ fn a_trade_gap_and_a_new_epoch_remain_identified_after_more_observations() {
             .is_none()
     );
     assert_eq!(engine.state().sequence, seq);
-    trade["a"] = 5_933_018u64.into();
+    trade["a"] = 5_933_019u64.into();
     session
         .public_provenance_at(
             &mut engine,
@@ -517,7 +519,15 @@ fn a_trade_gap_and_a_new_epoch_remain_identified_after_more_observations() {
         )
         .unwrap();
     let source = &engine.state().public_sources["public/aggTrade"];
-    assert_eq!(source.gap, Some(PublicGap::ConnectionChanged));
+    assert_eq!(source.gap, Some(PublicGap::AggregateTradeGap));
+    assert_eq!(
+        source
+            .missing_native_sequences
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![5_933_018]
+    );
     assert_eq!(source.epoch, 2);
     assert!(source.history_incomplete);
     assert!(engine.state().book.invalid.is_some());

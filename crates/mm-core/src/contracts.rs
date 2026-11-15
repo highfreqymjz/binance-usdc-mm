@@ -556,6 +556,7 @@ pub fn batch_signature(facts: &[Fact]) -> String {
                 Fact::OfficialMark(_) => "mark",
                 Fact::ReferencePrice(_) => "reference",
                 Fact::PublicTrade(_) => "trade",
+                Fact::HistoricalPublicTrade(_) => "historical_trade",
                 Fact::Ticker(_) => "ticker",
                 Fact::BookSnapshot(_) => "book_snapshot",
                 Fact::BookDelta(_) => "book_delta",
@@ -673,6 +674,8 @@ impl ModelRelease {
         if fingerprint(&model)? != fingerprint(&artifact.model)?
             || fingerprint(&program.binding)? != fingerprint(&artifact.binding)?
             || fingerprint(&program.execution)? != fingerprint(&artifact.execution)?
+            || fingerprint(&program.action_qualifications)?
+                != fingerprint(&artifact.action_qualifications)?
             || fingerprint(&program.domain)? != fingerprint(&artifact.value.domain)?
             || program.baseline_action != artifact.baseline_action
             || program.expires_ns != artifact.expires_ns
@@ -812,6 +815,35 @@ impl ModelRelease {
             }
         }
         self.observation_schema.validate()?;
+        if self.artifact.can_add_risk()? {
+            let released = |kind: &str| {
+                self.batch_labels.iter().any(|(signature, label)| {
+                    label.is_some() && crate::observation::kinds(signature) == kind
+                })
+            };
+            for source in [
+                "public/depth",
+                "public/aggTrade",
+                "public/bookTicker",
+                "public/markPrice",
+            ] {
+                if !released(&format!("public_gap:{source}")) {
+                    return Err(format!(
+                        "risk-capable release lacks the gap-observation law for {source}"
+                    ));
+                }
+            }
+            if !self.batch_labels.iter().any(|(signature, label)| {
+                label.is_some()
+                    && crate::observation::kinds(signature)
+                        .split('+')
+                        .any(|kind| kind == "historical_trade")
+            }) {
+                return Err(
+                    "risk-capable release lacks a delayed historical-trade observation law".into(),
+                );
+            }
+        }
         for (signature, label) in &self.batch_labels {
             if label.is_none()
                 && !crate::observation::kinds(signature)

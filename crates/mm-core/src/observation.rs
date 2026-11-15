@@ -125,7 +125,7 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
     let mut fills: [Option<Flow>; 2] = [None, None];
     for fact in facts {
         match fact {
-            Fact::PublicTrade(t) => {
+            Fact::PublicTrade(t) | Fact::HistoricalPublicTrade(t) => {
                 let i = side_index(i64::from(t.side))?;
                 let position = match (i, best_bid, best_ask) {
                     (0, _, Some((ask, _))) => Some(match t.price.cmp(&ask) {

@@ -32,13 +32,13 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 
 离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些**当前命令**不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实自身订单反馈到完整联合后验与原子模型/净财富价值发布尚未实现。最终必须实现，不作为下一阶段可选功能。
 
-## 按动作 Readiness 与统计状态恢复（最终要求；旧代码迁移未完成）
+## 按动作 Readiness 与统计状态恢复
 
 最终设计 §9.7–9.9 不允许用“启动/重连后等满 warmup_ns”证明统计成熟。应分别核验实际观察、联合信念/缺失历史价值误差、当前 M/T/g 的价值域、具体动作支持和真实权限；没有来源与适用界则明确 Unknown，仅阻断受影响新增风险，继续保护取消/核账。故障次数不代替故障解除；行情/账户新鲜度、保护 deadline 和退出时限仍保留。
 
 重启应保留可核验的模型/β身份、后验与每个参数假设的 Hawkes 记忆、交付/标签成熟水位、真实订单/资金/已用资源和原绝对 T/g。兼容时恢复并补消费真实遗漏观察；不能把停机无记录当作无消息生存。模型/表示/β/时钟不兼容或缺口影响未知时先安全拒绝，再重过滤/显式重建，不默默丢掉统计状态。权限、私有健康、发送租约/deadman 与旧 Proposal 不从 checkpoint 自动恢复。本分支已删除固定统计等待/次数准入和先验重置；重启快照单独保留且不激活。完整重过滤/已核验迁移/重新激活仍未实现，保持 ModelUnavailable。本段不是已部署证据。
 
-输入格式为 State schema 14 / Release schema 3。旧 checkpoint 或携带 warmup_ns/maximum_rewarms 的发布合同须明确拒绝，不可手改版本号继续使用；保留全部旧 WAL/制品与真实资金证据，另行按相容历史重建。Frame.wall_time_ns=0 表示来源未记录墙钟，不可用于计算交易所到本机延迟。status 的 public_sources/gap/history_incomplete、missing_public_sources 与 missing_authority_sources 明示缺失；None 有效期并非永久合格。
+输入格式为 State schema 15 / Release schema 3。旧 checkpoint 或携带 warmup_ns/maximum_rewarms 的发布合同须明确拒绝，不可手改版本号继续使用；保留全部旧 WAL/制品与真实资金证据，另行按相容历史重建。Frame.wall_time_ns=0 表示来源未记录墙钟，不可用于计算交易所到本机延迟。status 的 public_sources/gap/history_incomplete、missing_public_sources、missing_authority_sources、last_action_readiness 与 readiness_disposition 明示缺失和最近一次候选结论；None 有效期并非永久合格。
 
 #115 保持开发分支，不直接 merge、不运行自动重载/安装脚本。通用 export-training → build-release → verify-release 能力保留，但文件可重建、分量留出评分或数值检查不代替完整动作域、联合参数/执行/财富资格、固定 T/g 与真实权限。统一完整 Shadow 验收前不部署此分支。
 
@@ -48,6 +48,9 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 - **数值时钟**：QVI 数值窗口 H 不能重新授予经营时间。每次决策记录 T−t；若计算窗口在 T 前截断，须接回同一 T/g 的合格继续价值。现有 `Clock.decision_time` 的重新映射语义仍未在固定终点下验收。
 - **后验与版本**：真实 Fill、未成交、CancelPending、行情和延迟在同一 M 内移动 b 并读取已覆盖 `V^M(t,X,b,r)`；改变观测/漂移律、后验 schema、T/g/风险或适用域才生成新模型合同。新版本须重过滤可追溯历史或可靠映射全部活动/UNKNOWN 订单后验；迁移失败冻结受影响新风险，继续保护/对账。模型回滚不能回滚账户、WAL 或已消费预算。
 - **资格**：QR-Hawkes/通知延迟等单分量留出通过不代表真实多层订单的部分成交、条件价格、共同仓位和可清算财富可信；动作必须按价格/量/时段/持仓/延迟/支持范围分别准入。
+- **真实自身订单资格**：风险动作的 Release 必须逐动作绑定实际订单存活/策略性删失、部分成交、CancelPending、通知延迟、成熟价格和可清算净财富证据 hash，并覆盖绝对 T。公开 L2 队列上界和 Shadow 候选不能填充这些资格。
+- **历史重建**：缺口识别和迟到历史成交是本机实际收到时刻的不同观测；Release 必须分别发布其观测律。支持时按 Core journal 可用顺序重滤，不支持时保留统计快照并维持 ModelUnavailable，绝不重置先验。
+- **固定期限**：能新增风险的 Release 必须 `clock=None`，值函数终端切片与授权 `expires_ns` 完全相同；滚动/递推时钟只能用于不具新增风险资格的研究制品。
 - **无新单原因与候选误差**：区分 `EconomicWait`、`ModelUnavailable/DecisionUnidentified`、`OutOfDomain/ComputeDeadline`、`AuthorizationDenied`、`ProtectiveActionRequired`；候选内部数值/排序误差与候选外 scope gap 分开记录，缺外界时不称全局最优。已存在危险挂单必须优先执行风险职责而非默认 Wait。
 
 ## 真实执行、故障撤单与恢复

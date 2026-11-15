@@ -45,6 +45,8 @@ pub struct Status {
     pub continuous_time: Option<f64>,
     pub risk_resources: Vec<f64>,
     pub supported_value_nodes: Option<usize>,
+    pub last_action_readiness: Option<crate::joint::qvi_runtime::ReadinessCertificate>,
+    pub readiness_disposition: Option<crate::joint::qvi_runtime::ReadinessDisposition>,
 }
 pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
     if now_ns < state.clock_ns {
@@ -159,5 +161,13 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .as_ref()
             .and_then(|a| a.value.slices.last())
             .map(|s| s.supported.iter().filter(|v| **v).count()),
+        last_action_readiness: state
+            .last_action_assessment
+            .as_ref()
+            .map(|proposal| proposal.readiness.clone()),
+        readiness_disposition: state
+            .last_action_assessment
+            .as_ref()
+            .map(|proposal| proposal.readiness_disposition()),
     })
 }
