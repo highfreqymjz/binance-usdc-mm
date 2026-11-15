@@ -1,6 +1,6 @@
 # 运行手册：当前可执行入口与最终生产要求
 
-**目标规范**：[FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §2、§9、§12–17。**代码状态**：[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。首版仅 Binance USDⓈ-M 单市场，产品运行模式只有 **Shadow Run** 与 **Real Run**。Recorder、Capture、Query、Stop、Watchdog、预热和显式发布是辅助职责，不另成策略模式。
+**目标规范**：[FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §2、§9、§12–17。**代码状态**：[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。唯一目标产品为 Binance USDⓈ-M 独立单交易对实例，所有能力一次性交付，产品运行模式只有 **Shadow Run** 与 **Real Run**。Recorder、Capture、Query、Stop、Watchdog、预热和显式发布是辅助职责，不另成策略模式。
 
 ## 当前真实只读命令（不是正式 Real）
 
@@ -20,17 +20,17 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 - 启动从 Binance 真实 `exchangeInfo`、Server Time 等获取产品/合约状态、Tick、Step、交易能力和请求限额；公开 WS/REST 使用 Depth Snapshot + Delta、BBO、aggTrade、mark/index/reference、Funding及必要的实际源。严格依数据有效期和缺口合同处理。
 - **获授权账户**分别从实际 API 查询 `commissionRate`、账户/逐仓/持仓、保证金/杠杆档位、真实全部活动订单（含适用条件/Algo）、User Trades、Income/Funding、私有事件/当前限额。不能用示例费用、初始化现金或旧规则假装当前账户事实。
 - Real 首单之前，实际 Maker 费率必须严格为零，产品/账户/地区资格、模型 Release、风险委托、可达库存、WAL/fencing、可用保护预算、独立 watchdog 和已生效的交易所 dead-man 都须核验；关键事实未知或过期禁止新风险。
-- `examples/` JSON 是**当前接口的合成工程夹具**，不能改一个 `trade=true` 或执行开关当作真实交易配置。交易所事实由 Connector 动态查询，风险委托来自用户明确授权，参数来自校准过的冻结 Release。
+- `examples/` JSON 是**当前接口的合成工程夹具**，不能改一个 `trade=true` 或执行开关当作真实交易配置。交易所事实由 Connector 动态查询，风险委托来自用户明确授权，参数来自真实校准与持续更新的版本一致联合模型；**当前代码**仍可能只接受旧式冻结 Release，不能以该现状覆盖最终设计。
 - 凭据只通过有严格文件权限的 `BINANCE_API_KEY`/`BINANCE_API_SECRET` 或明确允许的凭据引用；不写入代码、Git、日志/incident，也不得赋予提现或转账权限。受限地区/451/403 直接锁定，不切 host 绕过。
 
-## Shadow 预热及冻结模型
+## Shadow 预热、真实订单反馈与受控模型持续更新
 
 1. Bootstrap：获取规则、时钟、市场有效性，构造原始来源与 canonical 事实。
 2. Warmup：真实行情维持 L2、Hawkes 记忆、联合后验、观测年龄与因果时间推进。
 3. 没有合格 Release 时只做无发送采集及非热路径的真实样本统计/显式构建；短预热不足以证明 Hawkes/自有执行核已识别，不允许模板数值填充。需要长期训练证据时独立保留可溯源样本，**不要把 60 秒 Debug 环当成模型数据集**。
-4. Release 包绑定样本/参数、联合财富与成交量控制核、继续价值、风险/动作支持、误差及 hash；经过明确的审核发布后加载。Real 重启**只加载批准的冻结模型**，不后台训练或自动晋级。
+4. 最终 Release 绑定真实事件/自身订单生存与删失、联合 b(Z,Θ)、动作条件市场/部分 Fill/价格/可清算净财富核、**唯一净财富 continue value**、风险/学习授权、支持域/误差及哈希。Real 的后验和参数可从真实订单持续学习，但非热路径必须与 continue value 一起校准、构建并受控原子发布；同结构自动晋级只限既有明确授权范围，不能新参数配旧 QVI 或扩大资金权限。**目前已部署的旧 CLI/Release 不等于已实现这一完整目标。**
 
-离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些步骤不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实数据自动生成完整联合模型尚未实现。
+离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些**当前命令**不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实自身订单反馈到完整联合后验与原子模型/净财富价值发布尚未实现。最终必须实现，不作为下一阶段可选功能。
 
 ## 真实执行、故障撤单与恢复
 
@@ -54,7 +54,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 | Incident Bundle | 自动冻结模型预测残差、支持外、订单竞态、WS 缺口、尾延迟、WAL/磁盘/预算错误的事前/事后窗口及可疑层级 |
 | 性能 | 目标 Receive→Proposal P99.9 ≤5ms；Receive→Admitted Send P99.9 ≤10ms，**均未证实已达标**；还需 ACK/私有/核账、WAL、模型分阶段直方图 |
 
-事故报告保存 `incident_id`、实际证据、模型/代码/规则/账户身份、第一处分歧、预测/观测与错误/风险边界；报告的怀疑原因不等于已修复，禁止自动更改策略和参数。所有日志必须去除密钥、签名 URL 和账户隐私。
+事故报告保存 `incident_id`、实际证据、模型/代码/规则/账户身份、第一处分歧、预测/观测与错误/风险边界；报告的怀疑原因不等于已修复，**不能单凭事故触发改参**；真实长期学习可按最终 §9 的前瞻校准与模型/价值一致性受控发布。长期自身订单暴露/删失/成熟标签独立于 60 秒 Debug 和恢复 WAL 保留。所有日志必须去除密钥、签名 URL 和账户隐私。
 
 ## Linux 构建、安装、升级
 
