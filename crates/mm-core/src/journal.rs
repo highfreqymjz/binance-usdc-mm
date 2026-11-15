@@ -1289,13 +1289,9 @@ impl Journal {
         self.fsyncs
     }
     fn rotation_due(&self, frame: u64) -> bool {
-        let header = if self.active == 0 {
-            SEGMENT_HEADER
-        } else {
-            SEGMENT_HEADER
-        };
-        self.segment_bytes
-            .is_some_and(|limit| self.active_bytes > header && self.active_bytes + frame > limit)
+        self.segment_bytes.is_some_and(|limit| {
+            self.active_bytes > SEGMENT_HEADER && self.active_bytes + frame > limit
+        })
     }
     /// Bound the complete file, including header and record framing. Existing
     /// history is never truncated to meet a new limit.
