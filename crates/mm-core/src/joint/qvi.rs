@@ -836,6 +836,18 @@ pub fn values_only<T>(f: impl FnOnce() -> T) -> T {
     VALUES_ONLY.with(|c| c.set(previous));
     result
 }
+/// Runs a re-solve `f` whose value is compared with `reference`: values
+/// only ([`values_only`]), and with any retention bound raised to the
+/// reference's latest slice, so a re-solve on a different time grid still
+/// brackets every time the comparison reads.
+pub fn compared_with<T>(reference: &ValueFunction, f: impl FnOnce() -> T) -> T {
+    let latest = reference.slices.first().map(|s| s.time);
+    let until = match (retention(), latest) {
+        (Some(until), Some(latest)) => Some(until.max(latest)),
+        (until, _) => until,
+    };
+    with_retention(until, || values_only(f))
+}
 #[cfg(any(feature = "offline-model-tools", test))]
 fn kept_policy(policy: Vec<Choice>) -> Vec<Choice> {
     if VALUES_ONLY.with(|c| c.get()) {
