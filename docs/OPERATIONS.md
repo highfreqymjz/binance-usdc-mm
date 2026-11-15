@@ -1,6 +1,6 @@
 # 运行手册：当前可执行入口与最终生产要求
 
-**目标规范**：[FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §2、§9、§12–17。**代码状态**：[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。唯一目标产品为 Binance USDⓈ-M 独立单交易对实例，所有能力一次性交付，产品运行模式只有 **Shadow Run** 与 **Real Run**。Recorder、Capture、Query、Stop、Watchdog、预热和显式发布是辅助职责，不另成策略模式。
+**目标规范**：[FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §2、§9、§12–17。**代码状态**：[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。唯一目标产品为 Binance USDⓈ-M 独立单交易对实例；正常新增风险限合法 Post-only/Maker，被动经营至用户声明的绝对期限 T，到期按 g 撤单/核账/库存处置；所有能力一次性交付，产品运行模式只有 **Shadow Run** 与 **Real Run**。Recorder、Capture、Query、Stop、Watchdog、预热和显式发布是辅助职责，不另成策略模式。
 
 ## 当前真实只读命令（不是正式 Real）
 
@@ -20,7 +20,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 - 启动从 Binance 真实 `exchangeInfo`、Server Time 等获取产品/合约状态、Tick、Step、交易能力和请求限额；公开 WS/REST 使用 Depth Snapshot + Delta、BBO、aggTrade、mark/index/reference、Funding及必要的实际源。严格依数据有效期和缺口合同处理。
 - **获授权账户**分别从实际 API 查询 `commissionRate`、账户/逐仓/持仓、保证金/杠杆档位、真实全部活动订单（含适用条件/Algo）、User Trades、Income/Funding、私有事件/当前限额。不能用示例费用、初始化现金或旧规则假装当前账户事实。
 - Real 首单之前，实际 Maker 费率必须严格为零，产品/账户/地区资格、模型 Release、风险委托、可达库存、WAL/fencing、可用保护预算、独立 watchdog 和已生效的交易所 dead-man 都须核验；关键事实未知或过期禁止新风险。
-- `examples/` JSON 是**当前接口的合成工程夹具**，不能改一个 `trade=true` 或执行开关当作真实交易配置。交易所事实由 Connector 动态查询，风险委托来自用户明确授权，参数来自真实校准与持续更新的版本一致联合模型；**当前代码**仍可能只接受旧式冻结 Release，不能以该现状覆盖最终设计。
+- `examples/` JSON 是**当前接口的合成工程夹具**，不能改一个 `trade=true` 或执行开关当作真实交易配置。交易所事实由 Connector 动态查询，风险委托（含 T/g、方向敞口、持仓时限及识别预算）来自用户明确授权；固定 M 内真实订单持续更新后验 b 而无需逐笔重发 Release；模型语义/支持域变更时发布相容价值并迁移未决订单后验；**当前代码**仍可能只接受旧式冻结 Release，不能以该现状覆盖最终设计。
 - 凭据只通过有严格文件权限的 `BINANCE_API_KEY`/`BINANCE_API_SECRET` 或明确允许的凭据引用；不写入代码、Git、日志/incident，也不得赋予提现或转账权限。受限地区/451/403 直接锁定，不切 host 绕过。
 
 ## Shadow 预热、真实订单反馈与受控模型持续更新
@@ -28,9 +28,17 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 1. Bootstrap：获取规则、时钟、市场有效性，构造原始来源与 canonical 事实。
 2. Warmup：真实行情维持 L2、Hawkes 记忆、联合后验、观测年龄与因果时间推进。
 3. 没有合格 Release 时只做无发送采集及非热路径的真实样本统计/显式构建；短预热不足以证明 Hawkes/自有执行核已识别，不允许模板数值填充。需要长期训练证据时独立保留可溯源样本，**不要把 60 秒 Debug 环当成模型数据集**。
-4. 最终 Release 绑定真实事件/自身订单生存与删失、联合 b(Z,Θ)、动作条件市场/部分 Fill/价格/可清算净财富核、**唯一净财富 continue value**、风险/学习授权、支持域/误差及哈希。Real 的后验和参数可从真实订单持续学习，但非热路径必须与 continue value 一起校准、构建并受控原子发布；同结构自动晋级只限既有明确授权范围，不能新参数配旧 QVI 或扩大资金权限。**目前已部署的旧 CLI/Release 不等于已实现这一完整目标。**
+4. 最终 Release 固定模型合同 M（观测/执行/价格/漂移核、后验表示、动作支持、绝对 T/g、风险/学习资源）与作用于真实联合 b(Z,Θ) 的**唯一净财富 continue value**及其作用域/误差。**正常收到 Fill、未成交或私有消息只更新 b、账户和 r，在同一 V^M 内继续决策，不逐笔重发 Release。** 模型语义、估值支持、后验表示、T/g 或资金委托变化时，非热先取得前瞻证据、相容价值/误差、未决订单后验迁移与风险准入，再依授权原子发布；真实订单/WAL/现金与已用预算不回退。**当前旧 CLI/Release 不证明已实现这套机制。**
 
 离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些**当前命令**不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实自身订单反馈到完整联合后验与原子模型/净财富价值发布尚未实现。最终必须实现，不作为下一阶段可选功能。
+
+## 绝对经济时钟、模型迁移和零新单原因（最终要求；当前入口未必实现）
+
+- **T/g**：用户 RiskMandate 声明本次经营的绝对截止 T、撤单/核账/库存清算及失败/延迟分支 g。T 后不得正常新增 Maker 风险；终端资金、未知订单与费用确认可以晚于 T。没有 g 的清算合同，不得用滚动期限代替。
+- **数值时钟**：QVI 数值窗口 H 不能重新授予经营时间。每次决策记录 T−t；若计算窗口在 T 前截断，须接回同一 T/g 的合格继续价值。现有 `Clock.decision_time` 的重新映射语义仍未在固定终点下验收。
+- **后验与版本**：真实 Fill、未成交、CancelPending、行情和延迟在同一 M 内移动 b 并读取已覆盖 `V^M(t,X,b,r)`；改变观测/漂移律、后验 schema、T/g/风险或适用域才生成新模型合同。新版本须重过滤可追溯历史或可靠映射全部活动/UNKNOWN 订单后验；迁移失败冻结受影响新风险，继续保护/对账。模型回滚不能回滚账户、WAL 或已消费预算。
+- **资格**：QR-Hawkes/通知延迟等单分量留出通过不代表真实多层订单的部分成交、条件价格、共同仓位和可清算财富可信；动作必须按价格/量/时段/持仓/延迟/支持范围分别准入。
+- **无新单原因与候选误差**：区分 `EconomicWait`、`ModelUnavailable/DecisionUnidentified`、`OutOfDomain/ComputeDeadline`、`AuthorizationDenied`、`ProtectiveActionRequired`；候选内部数值/排序误差与候选外 scope gap 分开记录，缺外界时不称全局最优。已存在危险挂单必须优先执行风险职责而非默认 Wait。
 
 ## 真实执行、故障撤单与恢复
 
