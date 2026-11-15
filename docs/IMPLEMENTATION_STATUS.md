@@ -35,7 +35,7 @@
 | P4 | 独立保护/自动撤单、真实订单与账务恢复、分段延迟、60 秒日志/异常分析 | §12–15 |
 | P5 | 可重现 Linux 发布、目标机真正 Shadow、用户授权 Real、真实经济/容量证据 | §14–16 |
 
-**唯一总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)**；已有非冲突工作：[#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96) 联合模型、[#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55) 因果观测、[#57](https://github.com/highfreqymjz/binance-usdc-mm/issues/57) QVI、[#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) 执行恢复、[#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58) 真实账户/运维、[#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91) 旧清理。旧 Issue 中任何“保留 simulator、Oracle、CI、模拟 Fill”的要求被最终设计覆盖，不得作为有效完成判据。
+**唯一总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)**。新增明确 owner 的目标工作：[#108](https://github.com/highfreqymjz/binance-usdc-mm/issues/108) Binance 动态 ExchangeFacts、[#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109) 单一 Shadow/预热、[#110](https://github.com/highfreqymjz/binance-usdc-mm/issues/110) 受约束成交量/每层自适应 TTL、[#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111) 延迟/60 秒日志/异常留证、[#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) Linux 不可变部署/保护与升级。已有非冲突工作：[#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96) 联合模型、[#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55) 因果观测、[#57](https://github.com/highfreqymjz/binance-usdc-mm/issues/57) QVI、[#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) 执行恢复、[#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58) 真实账户/运维、[#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91) 旧清理。旧 Issue 中任何“保留 simulator、Oracle、CI、模拟 Fill”的要求被最终设计覆盖，不得作为有效完成判据。
 
 ## 证据声明
 
