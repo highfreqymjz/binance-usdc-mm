@@ -1,9 +1,8 @@
-# 币安公开行情录制
+# 币安真实公开行情录制（无模拟成交）
 
-在允许连接币安的采集主机运行。REST 普查用于筛选产品，逐事件录制用于盘口重建、模型诊断和历史回放。从本目录执行，显式指定产品、数据源和输出目录。
+在允许连接币安的采集主机运行。仅保留原始逐事件录制与独立盘口连续性质量检查，用于真实模型校准；不再维护 REST 普查、假设排队成交、收益筛选或第二套策略回测。从本目录执行，显式指定产品、数据源和输出目录。
 
 ```sh
-python3 collect.py --symbols BTCUSDC --hours 1 --out ./data/census
 python3 record_l2.py --bn BTCUSDC --duration 1h --out ./data/l2
 python3 l2book.py report ./data/l2
 ```

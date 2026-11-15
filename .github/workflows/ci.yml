@@ -77,9 +77,9 @@ jobs:
         with:
           persist-credentials: false
       # Standard library only: the runner's own python3 and bash are enough. Never touches the network.
-      - name: market-census unit tests
+      - name: Real-feed recorder syntax smoke
         working-directory: tools/market-census
-        run: python3 -m unittest discover -s tests -v
+        run: python3 -m py_compile record_l2.py l2book.py
       - name: deploy unit tests
         run: python3 -m unittest discover -s deploy/tests -v
       - name: deploy shell syntax

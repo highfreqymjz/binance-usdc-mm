@@ -47,7 +47,7 @@ removed.
 | `core-kernel` binary | `mm-core/src/bin/core-kernel.rs`; requires `mm-core/offline-model-tools`, normalized-frame/WAL command-line harness | KEEP_OFFLINE |
 | `mm-core::joint::{fitting,observed_training,observable,smdp,job}` and QVI solve/release build APIs | gated by `offline-model-tools`; no live connector caller | KEEP_OFFLINE |
 | `mm-sim-replay` binary | Recorded observation export and model calibration; `offline-replay` feature | OPT_IN_OFFLINE |
-| `tools/market-census/l2book.py` | Standalone recording quality/rebuild tool used by `record_l2.py` and `replay_check.py` | KEEP_OFFLINE |
+| `tools/market-census/{record_l2.py,l2book.py}` | Real public raw-data recorder, exchange timestamps, and independent L2 continuity/quality checks | KEEP_OFFLINE |
 
 Rust recorded-data processing has no second replay book or hypothetical
 execution model. Binance recordings use the shared connector reader and
@@ -65,7 +65,8 @@ offline calculations and do not model queue position or own fills.
 ## Independent validation implementations
 
 `tools/market-census/l2book.py` remains a Python recording-quality and book
-rebuild tool used by `record_l2.py` and `replay_check.py`. Rust recorded-data
+rebuild tool; the real-data recorder also uses its exchange-time parser. No
+public-data hypothetical order/fill estimator is retained. Rust recorded-data
 export consumes the shared `binance_recording::Reader` and production
 `MarketAdapter` through Session; it has no hypothetical order or queue model.
 Golden coverage for the shared Binance recording path is in
@@ -96,13 +97,9 @@ acceptance remain open work.
 
 ## Source-size accounting
 
-At committed source state `b51915d`, across `crates/`, `scripts/`, `tools/`,
-and `deploy/`, the source tree contains 205 `.rs`, `.py`, `.sh`, and `.toml`
-files with 104,146 physical lines (98,500 Rust lines). Within this count,
-`crates/mm-sim` has 13 Rust files and 5,103 lines; its `src/` has 9 files and
-4,276 lines. Counts include committed tests and fixtures, comments, and blank
-lines; they exclude Markdown, JSON/YAML, lockfiles, build output, and Git
-metadata. They describe physical source size, not executable code size.
+Historical source-size snapshots are not maintained: use the current Git tree
+and PR diff as evidence of code removed. A smaller tree does not by itself
+establish a valid calibrated Release or safe trading.
 
 `cargo tree -p exchange-connectors -e normal --no-default-features` and
 `cargo metadata --no-deps --offline` confirm that the default connector does
