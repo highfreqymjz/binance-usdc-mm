@@ -54,11 +54,7 @@ struct WireV2<'a, T: Serialize> {
     payload: &'a T,
 }
 /// Encode the one current journal record format.
-fn encode<T: Serialize>(
-    sequence: u64,
-    previous: [u8; 32],
-    payload: &T,
-) -> Result<Vec<u8>> {
+fn encode<T: Serialize>(sequence: u64, previous: [u8; 32], payload: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(&WireV2 {
         sequence,
         previous_hash: &hex(&previous),
@@ -146,12 +142,7 @@ fn check_capacity(max_record: usize) -> Result<()> {
 }
 /// Decide whether a short final frame is a prefix of the record this chain
 /// would have written next. `partial` is everything after the length prefix.
-fn check_torn(
-    partial: &[u8],
-    length: usize,
-    sequence: u64,
-    previous: [u8; 32],
-) -> Result<()> {
+fn check_torn(partial: &[u8], length: usize, sequence: u64, previous: [u8; 32]) -> Result<()> {
     // Field order is fixed by the format, so the head of the next frame is known.
     let mut expected = encode(sequence, previous, &serde_json::Value::Null)?;
     expected.truncate(expected.len() - b"null}".len());
@@ -983,10 +974,7 @@ impl Journal {
     ) -> Self {
         Self::segmented_writer(
             file,
-            Start {
-                next,
-                hash,
-            },
+            Start { next, hash },
             max_record,
             PathBuf::new(),
             None,
