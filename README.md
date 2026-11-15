@@ -40,9 +40,9 @@ workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venu
 - `shadow` 没有 `model_release_file` 时只读采集真实公开行情，runlog 和退出报告写 `ModelUnavailable`；有合格 Release 时记录 no-send QVI 候选。部署只有一个 `mm-shadow-run` / `mm-shadow@`。
 - 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：`export-training` → `calibrate-release` → `build-release` → `verify-release`。
 
-**仍未完成**：真实长期自身订单学习、联合 b(Z,Θ) 和持续模型/继续价值一致发布、真实多 lot 多档模式支持（现有数值目录上限）、从真实数据自动生成完整联合 Release 的标准链（目前需手写 `ReleaseBuild` 模板）、固定 T/g 的 Bellman 与 Clock 匹配、Maker 被动经营/方向持仓授权与自身动作覆盖、Real 的目标账户验收、60 秒滚动日志与 incident 报告、全链路延迟实测。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+**已完成的代码合同**：State schema 15 的因果恢复、显式联合参数假设、结构化多层/多数量目录（旧 4096 上限只保留在非生产 legacy 枚举）、固定绝对 T、历史缺口重滤，以及 Observation/Belief/Value/Action/Authorized 的逐动作 Readiness 已进入 `main`。构建器和 Session 使用同一份 `ModelRelease::validate`，不再以隐藏态数量、`HawkesMark` 或 `Queue` 形状充当统计资格。
 
-**实施注意：**草稿 PR #115 针对结构硬门的修改尚未合并到 main；单分量留出分数不能证明完整多档自身执行的经济/风险资格。详情见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+**仍未完成**：从真实公开/私有证据自动生成完整联合 Release 和逐动作统计资格、真实长期自身订单学习与持续模型/继续价值一致发布、完整联合执行—价格—库存—财富核的现场校准、Maker 被动经营/学习订单的独立资金授权、Real 目标账户与 watchdog 服务器验收、incident 报告和全链路延迟实测。草稿 PR #115 的单槽、固定延迟和旧预热方向不作为生产实现；单分量留出分数也不能证明自身执行的收益或尾部风险。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
 
 ## 公开只读示例
 
