@@ -390,9 +390,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             let started = std::time::Instant::now();
             if *structural_only {
-                release.validate()?;
+                release.admit()?;
             } else {
                 release.verify_rebuild()?;
+                release.admit()?;
             }
             write_json(
                 &mut std::io::stdout().lock(),

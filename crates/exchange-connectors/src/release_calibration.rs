@@ -706,8 +706,82 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         &report_sha256[..16]
     );
     build.program.calibration_version = report.calibration_version.clone();
+    build.qualifications = qualifications(&report)?;
     build.prior_evidence_hash = dataset_sha256;
     Ok((build, report))
+}
+
+/// The release's component qualifications (final design §9.4), from the
+/// held-out part of this calibration's own fits: every fitted component
+/// with a held-out log-likelihood, against its declared baseline where the
+/// fit has one (Hawkes: the Poisson rates; a delay hazard: its prior; the
+/// observed program: the template). Mean-reverting fits report held-out
+/// coverage, not a likelihood, and are not listed. A component that scores
+/// worse than its baseline fails the calibration here, before a release
+/// is built. Public data cannot qualify own-order execution; that is the
+/// per-action qualification, which this calibration never writes.
+fn qualifications(report: &Report) -> Result<Vec<mm_core::contracts::ComponentQualification>> {
+    use mm_core::contracts::ComponentQualification;
+    let split_time = report
+        .split_time
+        .ok_or("calibration has no train/held-out split; no component can qualify")?;
+    let mut out = Vec::new();
+    let mut push = |component: String,
+                    samples: usize,
+                    score: Option<f64>,
+                    baseline: Option<(&str, Option<f64>)>| {
+        if let (true, Some(score)) = (samples > 0, score) {
+            let (baseline, baseline_log_likelihood) = match baseline {
+                Some((name, Some(value))) => (Some(name.to_string()), Some(value)),
+                _ => (None, None),
+            };
+            out.push(ComponentQualification {
+                component,
+                dataset_sha256: report.dataset_sha256.clone(),
+                split_time,
+                holdout_samples: samples as u64,
+                holdout_log_likelihood: score,
+                baseline,
+                baseline_log_likelihood,
+            });
+        }
+    };
+    for (feature, fit) in &report.diffusion {
+        push(
+            format!("market:diffusion:{feature}"),
+            fit.holdout_increments,
+            fit.holdout_log_likelihood,
+            None,
+        );
+    }
+    if let Some(fit) = &report.hawkes {
+        push(
+            "market:hawkes".into(),
+            fit.holdout_events,
+            fit.holdout_log_likelihood,
+            Some(("poisson", fit.holdout_poisson_log_likelihood)),
+        );
+    }
+    for (id, fit) in &report.latency {
+        push(
+            format!("delivery:latency:{id}"),
+            fit.holdout_samples,
+            fit.holdout_log_likelihood,
+            Some(("prior", fit.holdout_prior_log_likelihood)),
+        );
+    }
+    if let Some(fit) = &report.observed {
+        push(
+            "market:observed_program".into(),
+            fit.holdout_records,
+            fit.holdout_log_likelihood,
+            Some(("template", fit.holdout_template_log_likelihood)),
+        );
+    }
+    for q in &out {
+        q.admit(&report.dataset_sha256)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
