@@ -1389,6 +1389,10 @@ impl Program {
     /// never implied for a release.
     #[cfg(feature = "offline-model-tools")]
     pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
+        qvi::with_retention(self.release_window(), || self.compile_release_window(estimation))
+    }
+    #[cfg(feature = "offline-model-tools")]
+    fn compile_release_window(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
         let observed = self.binding.features.iter().any(|f| {
             !matches!(
                 f,
@@ -1509,6 +1513,10 @@ impl Program {
     /// evidence is these re-solves; computed, never typed in.
     #[cfg(feature = "offline-model-tools")]
     pub fn resolve_change(&self, base: &Compiled, variants: &[Program], what: &str) -> Result<f64> {
+        qvi::with_retention(self.release_window(), || self.resolve_change_window(base, variants, what))
+    }
+    #[cfg(feature = "offline-model-tools")]
+    fn resolve_change_window(&self, base: &Compiled, variants: &[Program], what: &str) -> Result<f64> {
         if variants.is_empty() {
             return Err(format!("{what}: no variant to re-solve"));
         }
@@ -1670,10 +1678,24 @@ impl Program {
             },
         })
     }
+    /// End of the released decision window of a receding-horizon program:
+    /// the decision time plus the review bound. Solves keep only the slices
+    /// up to it (`qvi::with_retention`).
+    #[cfg(feature = "offline-model-tools")]
+    fn release_window(&self) -> Option<f64> {
+        self.clock
+            .as_ref()
+            .map(|c| c.decision_time + self.maximum_review_seconds)
+    }
     /// Compile with every error term unknown (an offline artifact that cannot
     /// add risk). Releases go through [`Program::compile_release`].
     #[cfg(feature = "offline-model-tools")]
     pub fn compile(&self) -> Result<Compiled> {
+        let window = qvi::retention().or(self.release_window());
+        qvi::with_retention(window, || self.compile_window())
+    }
+    #[cfg(feature = "offline-model-tools")]
+    fn compile_window(&self) -> Result<Compiled> {
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }

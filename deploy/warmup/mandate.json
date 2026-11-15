@@ -1,11 +1,27 @@
 {
-  "order_lots": 1, "maximum_inventory_lots": 1,
-  "horizon_seconds": 10.0, "time_step_seconds": 0.01, "maximum_steps": 200000, "maximum_review_seconds": 1.0,
-  "expires_ns": 2592000000000000,
-  "holdout_fraction": 0.3, "edge_points": 5, "memory_points": 3, "maximum_nodes": 2000000,
-  "displacement_seconds": 5.0,
-  "latency": {"local_seconds": 0.000262, "send_seconds": 0.0012, "receipt_seconds": 0.0024, "floor_seconds": 0.02,
-              "evidence_sha256": "f85d8d464b414b90dbb43bdc18437798e71f7d3157f27ed970d91349a53eee63",
-              "description": "Tokyo server to fapi.binance.com: median TCP connect 2.44 ms over 40 samples (rtt.txt); local session apply p50 0.26 ms (runlog); venue acceptance not identified, floor 20 ms"},
-  "recovery": {"warmup_ns": 60000000000, "maximum_rewarms": 1000, "cancel_ttl_ns": 5000000000}
+ "order_lots": 1,
+ "maximum_inventory_lots": 1,
+ "horizon_seconds": 10.0,
+ "time_step_seconds": 0.01,
+ "maximum_steps": 200000,
+ "maximum_review_seconds": 0.2,
+ "expires_ns": 2592000000000000,
+ "holdout_fraction": 0.3,
+ "edge_points": 4,
+ "memory_points": 3,
+ "maximum_nodes": 2000000,
+ "displacement_seconds": 5.0,
+ "latency": {
+  "local_seconds": 0.000262,
+  "send_seconds": 0.0012,
+  "receipt_seconds": 0.0024,
+  "floor_seconds": 0.02,
+  "evidence_sha256": "f85d8d464b414b90dbb43bdc18437798e71f7d3157f27ed970d91349a53eee63",
+  "description": "Tokyo server to fapi.binance.com: median TCP connect 2.44 ms over 40 samples (rtt.txt); local session apply p50 0.26 ms (runlog); venue acceptance not identified, floor 20 ms"
+ },
+ "recovery": {
+  "warmup_ns": 60000000000,
+  "maximum_rewarms": 1000,
+  "cancel_ttl_ns": 5000000000
+ }
 }

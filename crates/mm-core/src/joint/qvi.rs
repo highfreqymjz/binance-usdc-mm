@@ -817,7 +817,35 @@ fn finite(x: f64) -> Result<f64> {
         Err("HJB-QVI arithmetic overflow".into())
     }
 }
+thread_local! {
+    static RETAIN_UNTIL: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+/// Runs `f` with the solver keeping only the slices a caller will read:
+/// every slice at or before `until`, and the one slice just after it (the
+/// time bracket for interpolation). Slices beyond are still solved (they are
+/// the previous step of the next one) but not kept, so memory follows the
+/// released window, not the horizon. `None` keeps every slice.
+pub fn with_retention<T>(until: Option<f64>, f: impl FnOnce() -> T) -> T {
+    let previous = RETAIN_UNTIL.with(|c| c.replace(until));
+    let result = f();
+    RETAIN_UNTIL.with(|c| c.set(previous));
+    result
+}
+/// The current retention bound (see [`with_retention`]).
+pub fn retention() -> Option<f64> {
+    RETAIN_UNTIL.with(|c| c.get())
+}
+#[cfg(any(feature = "offline-model-tools", test))]
+fn retain_before_push(slices: &mut Vec<Slice>, time: f64) {
+    if let Some(until) = retention()
+        && time > until
+        && slices.last().is_some_and(|s| s.time > until)
+    {
+        slices.pop();
+    }
+}
 /// One node's time-independent generator (see `InformationModel::time_homogeneous`).
+#[cfg(any(feature = "offline-model-tools", test))]
 #[derive(Default)]
 struct CachedNode {
     boundary: Option<f64>,
@@ -1683,6 +1711,7 @@ pub fn solve(
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
+            retain_before_push(&mut output.slices, end_time);
             output.slices.push(Slice {
                 time: end_time,
                 value: terminal,
@@ -1945,6 +1974,7 @@ pub fn solve(
             }
             time = at;
             if (time - start_time).abs() < f64::EPSILON {
+                retain_before_push(&mut output.slices, time);
                 output.slices.push(Slice {
                     time,
                     value: values,
