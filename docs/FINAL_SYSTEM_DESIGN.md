@@ -545,17 +545,11 @@ Connector 对每个输入保存原始证据引用、连接/序列 epoch、socket
 
 正常数据循环缓存允许有限断电损失；涉及发单和恢复的关键 WAL 不能因此丢失。Incident 触发不能只在 RAM 中冻结，必须在可用持久介质及时封口；若磁盘/写入能力失效，则阻断新增风险，并让独立保护机制继续接管。Sensitive key、签名请求、个人数据和账户密钥永不写入普通日志。日志每层均有容量、轮转、保留及存储耗尽的强制语义。
 
-### 15.5 模型自诊断和异常归因
+### 15.5 真实前瞻评分、持续学习和事故归因
 
-模型在真实结果可得后计算**前瞻预测误差**而不是只比较同一数据拟合值；至少覆盖：
+全部模型评分必须保存**决策前真实可得信息、冻结预测、动作与模型/后验/继续价值版本**，再对实际成熟观测评估市场 marks、无消息 survival、部分 Fill/取消条件右删失、Fill 条件后续价格、同路径账户财富和资金/尾部风险。真实结果进入联合后验和非热连续学习；**事故分类或某个单一统计阈值不能直接当作发布新参数的许可**。新参数只有通过 §9 的前瞻资格、模型/价值/风险/动作域一致性和持久身份，才可原子激活；历史订单、风险预算及已落账事实不可改写。
 
-- **数据异常**：序列缺口、book 跨价/覆盖错误、流停止、时钟/规则过期和错误源。
-- **统计异常**：`I_t = -log P(Y_t | F_(t-))`（在声明的合法观测尺度上）、无消息 survival、联合 marks/队列预测偏差、支持外质量；阈值由发布分布、误报成本和证据量确定，不设通用魔法 0.3。
-- **数值与决策异常**：后验概率/归一化非法、CTMC 截断/插值误差升高、候选动作价值界交叠导致排序不明、时钟/期限失效。
-- **执行和账务异常**：UNKNOWN、成交发生在 CancelPending、迟到/重复 ACK、私有/REST 不一致、费用结算缺口、残单、WAL/fencing/deadman 失效。
-- **性能异常**：各阶段 P99/P99.9 超限、过期 proposal、队列积压、磁盘/CPU/网络瓶颈、保护 deadline miss。
-
-对每一事故形成结构化 `incident_id, severity, trigger, code/model/config/fact identity, before/after evidence, measured_vs_expected, suspected_layer, unknowns, safe_action, repair_hint`。自动聚类相同原因、保留显著大误差与失败边界，直接报告“在哪一层开始失真”；报告 **suspected** 不得冒充已确认根因，禁止自动改生产策略/发布新参数或用事后结果回写原决策。
+异常必须区分：行情/账户时钟或来源缺口、后验不合法/模型错设或漂移、动作排序误差或动作支持外、ORDER_UNKNOWN/CancelPending Fill、费用/Funding/清算账务分歧、WAL/保护/独立 watchdog、延迟/CPU/磁盘，以及长期自有真实学习证据未完成/标签未成熟。结构化事故至少包括 `incident_id,severity,trigger,source/fact/model/posterior/value/risk IDs,before/after,predicted_vs_observed,latency,unknowns,suspected_layer,safe_action,repair_hint`。原因未核实不得标为已确认；异常留证、学习更新、交易安全与发布授权各有独立责任。
 
 ### 15.6 真实部署与版本化升级
 
@@ -586,28 +580,44 @@ Connector 对每个输入保存原始证据引用、连接/序列 epoch、socket
 
 `Boot → Recovering → ReadOnly/ShadowReady → ModelReady → RealAuthorized → Stopping → StoppedClean/Unclean`。任何旧授权、私有健康、租约、deadman 成功状态都不得跨进程重启继承；必须查询交易所。重叠 REST 与私有流避免非原子快照丢事件。未知订单/外部交易/重复程序活动使独占假设失效并冻结。退出等待有上限；超过期限不报 clean，保留 watchdog 和交易所撤单倒计时保护。
 
-### 15.8 计算调度和证据隔离
+### 15.8 完整在线后验与非热学习/求解的调度
 
-网络 I/O、低频 REST、完整日志落盘、报告、模型发布构建不持有事实提交锁，也不能阻塞私有消息或保护 deadline。生产 QVI 是 bounded Fast Path，参数估计/全域值求解只能发生在 Shadow 预热发布阶段，不能偷塞进 Real 事件循环。缓存加速只能引用不可变模型与当前事实版本；所有有界队列溢出必须明确标记源失效/处理未知，不能静默丢弃账户或订单事实。
+行情/私有消息的热路径只做真实事实原子提交、Hawkes 记忆及 `b(Z,\Theta)` 的合法增量更新、同一已发布联合核/净财富 continue value 上的有限整组订单动作比较、安全准入与 durable-before-send，不阻塞保护 Deadline。统计学习使用成熟真实订单、未成交/主动撤单的正确删失、账户费用/后续价格/漂移证据，非热更新参数/模型并重新求解或有误差界增量更新 continue value；同一两个 crate 内执行，不引入第三策略/录制器/交易环境。
 
-## 16. 唯一实施顺序和验收判据
+参数、后验 schema、值函数、支持域、风险/学习授权和来源一并原子发布后才能影响新增风险；**不能**新参数配旧 QVI，更不能静默扩大探索预算。学习证据独立于短期 60 秒 Debug、持久 WAL 和 Incident，真实自身订单生命周期/成熟标签不可因日志轮换而丢失。缓存/模型版本变更不阻塞真实私有成交和紧急撤险。
 
-**不要为每个阶段添加新的运行模式、crate、测试目录或研究模块。** 所有工作按同一条从真实 API 到真实交易的垂直主线完成。目标规范不意味着已完成，关闭项目问题必须附当前 main 和目标服务器上实际支持的证据。
+## 16. 一次性完整实现与统一验收：无阶段性产品
 
-| 顺序 | 交付内容 | 完成定义 |
-|---|---|---|
-| **P0 收敛** | 删除 `mm-sim`、历史/模拟/回测入口及无用依赖；只剩 Core 与 Connector | workspace、命令、文档、部署均无残余模拟器引用；WAL 恢复功能未被破坏 |
-| **P1 真实事实** | Binance 最新产品/账户/费用/规则/预算/公共与私有数据合同 | 无动态硬编码；缺失/过期与真实权限错误 fail closed |
-| **P2 完整模型** | 联合 Hawkes/Belief/执行和财富核、受控预热、冻结 ModelRelease、QVI 继续价值 | 真正 Shadow 产生有界联合订单候选或明确 ModelUnavailable；不可识别项不伪称通过 |
-| **P3 自适应做市** | 双侧联合层数、价格、数量、TTL、撤改单、库存与高成交量约束 | 输出单一 Proposal，能够解释每层 Keep/Cancel/Replace 与价值/风险/延迟 |
-| **P4 生产安全与观测** | 全部订单停机撤销、独立 watchdog、WAL/账务、60 秒日志、异常报告、全链路耗时 | 真实接口和目标服务器核验，未完成时阻断 Real |
-| **P5 部署及真实经济** | Linux 不可变产物、目标机 Shadow、用户授权 Real、账户净财富与容量 | 能安全安装/升级/恢复；真实经济结论只来自真实成交/费用/退出 |
+**所有能力必须作为一个完整交付在当前 main 上实现，不存在“先做第一版、第二版再补模型”“先只允许一手/冻结参数/单薄盘口特征”的阶段性完成标准。** Issue 是可并行认领的代码责任划分，而非 P0–P5 产品分期；可以按真实共享接口/资金安全安排提交与集成先后，但**最终系统必须全部通过共同验收才是完成**，不能独立将某项 Issue 完成声明为可投产。
 
-数学已知定理不重复建立工程 Oracle；项目特有的新数学条件与误差证明用 Mathematica 工作簿及可审阅推导，映射到冻结模型字段。实施检查只覆盖真正可能损失资金的协议、数学数值、订单安全和性能边界，人工在目标 Linux 上按改动范围执行；**禁止恢复 CI、每提交全量检查、模拟盈利回归或第二套执行状态机**。
+| 唯一责任 Issue | 同一次完整交付必须具备的能力 |
+|---|---|
+| **#91** | 仅两 crate、清理 `mm-sim`/旧 Replay/Paper/CI/冗余，保留并归并真正的模型持续学习/完整发布/真实 WAL 恢复 |
+| **#108** | 真实 Binance 动态规则/实际 Maker 费率/账户与全部可得多档盘口/成交/时间/低频来源，附源和有效性 |
+| **#55** | 单一 Raw→Canonical 完整市场与自身订单事件→同一联合观察/后验入口，不压缩所需盘口深度 |
+| **#96** | QR-Marked Hawkes + 可选局部隐藏 Queue/Execution + `b(Z,\Theta)`，动作条件市场/部分 Fill/价格/账户联合核，真实生存/删失反馈、前瞻资格、新参数与 continue value 的受控原子发布 |
+| **#110** | 单一净财富 Semi-Markov Bellman/QVI，联合整个多档/多量/双侧订单、最优存活/撤改/减仓、学习信息价值、完整风险/数值误差，解决目录模式爆炸而非降级一手 |
+| **#109** | 唯一真实实时 no-send Shadow 主进程、完整市场学习与候选/`ModelUnavailable`，不造自有真实成交 |
+| **#54** | 真实 Binance 执行/WAL/部分成交/UNKNOWN/Funding/账户闭环、deadman/独立 watchdog/CancelAll/真实撤险与恢复 |
+| **#111** | 60 秒 Debug、不可覆盖的关键 WAL、长期真实订单训练/删失/成熟标签、事故证据和全链路阶段延迟 |
+| **#112** | 不可变 Linux 构建、同版本模型/后验/continue value 原子发布、单 Shadow/授权 Real/Watchdog、停机升级与回滚 |
+| **#56** | Mathematica 项目关键理论证明与真实 Linux 协议/账务/风控/模型误差/尾延迟必要人工验收，不建 CI/模拟器 |
+| **#58** | 真实 Maker=0 与 Funding/费用/退出/净财富归因、可清算期限、真实成交量仅作 KPI、独立学习资金风险账务 |
+| **#107** | 所有上述代码、实测及文档一次性完整一致性关闭 |
 
-三个独立结论必须分开报告：`EngineeringOperational`（工程/恢复/安全）、`ModelSupported`（已校准联合模型/误差及动作域）、`EconomicPositive`（真实账户费用后的统计证据）。首次 Shadow 不代表任何 Real 授权；小资金真实样本不代表已验证高成交量规模。
+**全局 Definition of Done（全部为必需）：**
 
-实施权威：本规范定义唯一目标；[实施状态](IMPLEMENTATION_STATUS.md) 只跟踪代码已完成/未完成，[运行手册](OPERATIONS.md) 只写当前可执行命令及目标操作边界，[部署说明](../deploy/README.md) 和[示例说明](../examples/README.md) 不得覆盖目标规范；[AGENTS.md](../AGENTS.md) 约束贡献者。任务以 [唯一总控 Issue #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 和其 P0–P5 子任务实施，不允许旧 Issue/PR 的模拟、CI、三 crate 或另一套经济目标重新成为交付依据。
+1. workspace 只有 `mm-core` 与 `exchange-connectors`，只有 Shadow Run 和 Real Run；无旧仿真策略/Replay/Paper PnL/CI/双状态机；只有一套真实 Canonical、经济价值及资金/订单核心。
+2. 每项真实可得市场/账户信息保留因果来源与完整多档基础；模型可选择经证明充分或带可量化预测损失的条件表示，不接受一套固定八维盘口作为全系统瓶颈。
+3. 一条共享 Hawkes/市场+自身生存/隐藏执行+价格+资金/路径风险的联合 K；对 `Z,Θ` 的联合后验、未成交/部分成交/撤单/通知与同路径财富严格可解释，禁重复似然/账务计数。准入不强制隐藏数≥2/HawkesMark/Queue，但绝不放行未校准空模型。
+4. **真实自身订单学习闭环**：冻结前瞻预测→真实观察/删失/费用/成熟价格→联合统计/参数更新→与同一净财富 continue value/误差/风险相容的自动受控原子发布。Shadow 公开数据不能顶替真实自身 Fill。
+5. 一个净财富 Bellman/QVI 同时选双侧完整订单价量、层数、Keep/Cancel/Amend/Replace、复核/减险，考虑所有可达库存/资金/风险/学习预算；没有独立 `Q_V`、成交量/TTL/数量控制器；真实多 lot 及部分成交不会因 4096 模式上限而被删除。
+6. 真实有期限授权的普通订单与**明确单独授权**的风险受限真实学习订单严格区分；没有资金许可就不能产生真实订单；模型或误差不支持的新增风险 fail closed。
+7. durable-before-send、真实订单/费用/Funding/仓位/UNKNOWN、独立 deadman+watchdog、CancelAll/适用条件单和真正核账、交易所不可达 `Unclean`；真实学习证据不会被 60 秒 Debug 覆盖。
+8. 与服务器 ABI 匹配的不可变 Linux 版本、一个硬 no-send Shadow、经单独许可的 Real、完整阶段耗时与安全/模型资格；Receive→Proposal P99.9≤5ms 和 Receive→Authorized Send P99.9≤10ms **仅是需实测的性能目标**，不可宣称已通过。
+9. `EngineeringOperational`、`ModelSupported` 与 `EconomicPositive` 分别报告；代码完成/ModelRelease 发布不证明真实净盈利，不能编造经济结果。每项验收附最新 code/model/source/风险授权身份、目标机真实事实与明确 `NotVerified`。
+
+总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 与其全部未关闭子 Issue 使用上述同一合同；历史 P0–P5 标题只作遗留索引，不表示允许阶段性实施。本文是唯一数学/经济/产品架构权威，[实施状态](IMPLEMENTATION_STATUS.md)、[运行手册](OPERATIONS.md)、[AGENTS.md](../AGENTS.md) 不得覆盖。
 
 ## 17. 迁移与唯一所有权合同
 
@@ -644,20 +654,18 @@ Real:
 - 任何协议/序列/账户/时间/模型/费用/磁盘/权限错误显式成 typed failure；UNKNOWN 不变成成功/拒绝猜测。失败不回滚已经真实发生的账户与成交事实。
 - 共享队列有界，单写者事实可复算；诊断和数据过期不能改变安全结论，版本 hash 不包含命中率或调试计数。
 
-### 17.4 必删内容及迁移门
+### 17.4 必删旧模块与必须保留的新能力
 
-| 清理对象 | 最终状态 | 执行注意 |
-|---|---|---|
-| `crates/mm-sim/`、`mm-sim-replay`、历史与执行回放命令 | DELETE | 先从当前调用图移走真正需要的 Release/校准字段；不保留兼容 CLI 空壳 |
-| Synthetic Market、Virtual Venue、Paper Fill/PnL、历史策略收益回测 | DELETE | 不得通过改名为“诊断”重新引入 |
-| 独立 numerical Oracle、随机/枚举市场演示、独立 Fault Harness | DELETE | Mathematica 保留新数学命题的独立论证；Core 保留必要不变量与实际故障安全检查 |
-| 多个旧 `runner/strategy/orderbook` 镜像 | DELETE/MERGE | 只有唯一 Core/Connector 代码有写状态权 |
-| 旧 `calibrate-release`/`build-release` 独立入口 | MERGE | 迁移为 Shadow 预热及显式发布的非热流程，不在 Real 自动训练 |
-| 旧 Recorder 或采集脚本 | MERGE/DELETE | 已在 Shadow 数据入口完成同等真实采集后删除重复工具 |
-| 旧研究数据、fixture 与过期配置 | DELETE | 不删除交易恢复仍引用的 WAL/schema、实际账务及必须处理的 UNKNOWN |
-| 必需代码内核、关键安全检测 | KEEP | 对动态事实、时间、风险、账务和发送行为负责 |
-
-不得先删除 WAL 恢复读取后才发现真实活跃订单无法核对。删除前核对当前 main 的代码调用、功能 owner、真实账户事实依赖；只迁移最终目标真正需要的部分，避免为兼容旧测试无限增加适配层。
+| 对象 | 最终唯一状态 |
+|---|---|
+| `mm-sim`、策略 Historical Replay、Synthetic Venue、Paper Fill/PnL、独立 Oracle/Fault Harness、CI | 删除；真实 WAL 恢复、必要安全不变量与 Mathematica 理论研究保留 |
+| Recorder/Decision Shadow 双服务、重复 Book/FSM/账务/模型控制器 | 合并为一个 Shadow 和 Real 共用的唯一 Core，删除兼容空壳 |
+| 旧离线 `calibrate-release` / `build-release`、独立 `account-economics` | 将真实统计估计、长期自身订单样本/删失/成熟标签、受控参数后验与 continue value 同步发布、真实净财富报告迁移到两个现有 crate 的非热/运维职责 |
+| 固定八维 `market.features()` 作为所有模型唯一条件输入 | 取消强制性；完整真实 L2 多档及历史进入共同观察基础，特定模型压缩须有资格 |
+| `hidden_states>=2`、强制 `HawkesMark/Nonlinear::Queue` 验收 | 换成真实 joint kernel、前瞻预测校准、动作覆盖、参数/数值/风险误差和 ModelRelease+继续价值一致性准入；空模型仍不合格 |
+| 每侧一槽、1 lot、4096 模式上限作为最终功能限制 | 更改状态/求解表示，合法真实多 lot/多层/部分成交及共享资金和风险不可丢失 |
+| `Q_V/A_V/U_volume`、成交量主目标、冻结参数永不更新规则 | 删除；成交量仅作 KPI，真实学习与配套净财富继续价值是系统核心 |
+| 真正订单/私有成交、长期训练证据、真实费用/Funding、WAL/UNKNOWN、deadman/watchdog/CancelAll | 唯一 owner，**必须保留且真实验收**，不因清理代码而删去学习闭环与保护能力 |
 
 ### 17.5 文件、部署与文档的关闭条件
 
@@ -696,35 +704,34 @@ Real:
 
 ## 19. 生产计算算法与精简技术栈
 
-### 19.1 只为真实做市保留计算
+### 19.1 只为完整真实做市保留计算
 
-- Rust：`mm-core` + `exchange-connectors`。沿用已验证的 `mio::Poll`、TLS/WebSocket/REST、精确整数 atoms、单写者、WAL 和有界工作队列；无需为“现代化”引入另一个通用 async runtime。
-- QR-Hawkes：在收到当前可观测联合事件后更新指数记忆与条件强度；无消息也必须推进 survival。
-- Bayesian：小型局部稀疏联合隐藏状态的前向滤波（数值稳定归一化）；不能按均值独立恢复自己 queue/fill。
-- QVI：有限时间共同财富核，Shadow 预热时构建/加载合格继续价值，Real 热路径只对有界联合候选做配对 Action Advantage 与风险/置信决策，不实时求解整个 PDE，也不自动训练模型。
-- 执行：原子事实、真实请求、双轴状态机、资金/订单可达暴露、独立保护；所有必要依赖在 durable 后发送。
-- Mathematica：仅承担项目尚待证明的数学命题与误差界的独立证明/可视化，不构成第二个生产模型或独立 Rust 验证模块。
+- Rust 只有 `mm-core` + `exchange-connectors`；单写者、精确整数 atoms、真正 Binance 网络/账户、真实 WAL/FSM/保护和有界调度。没有独立交易策略运行平台、模拟器或 CI。
+- **保留 QR-Marked Hawkes**，对真实可观察市场多档条件及事件记忆更新；市场模型预测是否足够准确靠真实前瞻证据证明，不强制把所有维度压成固定特征向量。
+- **保留必要的联合 Bayesian Belief**，用 `b(Z,\Theta)` 处理真实 Queue/Execution 未知和可学习参数；少量有限假设只是经覆盖/误差认证的参数表示，不强制全部乘入物理订单 FSM 状态目录。
+- **仅一个净财富 Semi-Markov Bellman/QVI**，包含行情/私有事件时复核、完整双侧价量/层数/保留/撤改/授权减仓、学习信息价值、库存/账户终端和跨时段风险；无独立 `Q_V` 或 TTL/数量/库存投票器。
+- 热路径只做增量因果状态/后验与同版本价值下的有界联合候选和风险准入；非热统计学习、成熟标签、校准、模型/价值重求和原子发布同属完整生产系统，绝非“预热后永远禁止学习”。
+- Mathematica 只分析项目关键联合后验、Bellman/约束与数值误差命题，不替代真实账户/服务器验收。
 
-### 19.2 联合滤波与决策的数值合同
+### 19.2 联合过滤、财富动作与数值完整性
 
-指数 Hawkes 记忆按因果时间单调递推。CTMC Uniformization 只在适用的局部生成矩阵和合法近似下使用：
+指数 Hawkes 使用 §5.1 已统一的核归一化及可见信息时钟；局部 CTMC 的 uniformization 在生成矩阵固定/分段合法和已具尾部误差资格时可用：
 \[
-P(\Delta t)=e^{-\nu\Delta t}\sum_{n=0}^{\infty}(\nu\Delta t)^n R^n/n!,\qquad \nu\geq\max_i(-Q_{ii}).
+P(\Delta t)=e^{-\nu\Delta t}\sum_{n=0}^\infty(\nu\Delta t)^n R^n/n!,\qquad \nu\geq\max_i(-Q_{ii}).
 \]
-若参数/市场特征在区间内变化，需合法分段、增广状态或误差界，不能误把固定矩阵指数当真实非平稳核。周期批次观测只使用完整批次联合核，不重复计算 CTMC 生存项；非法归一化、零支持和未知误差都阻断新增风险。
+周期批次 joint law 不重复乘连续生存；非法归一化/零 likelihood/状态和参数作用域外全部显式失败。一个真实 Fill/价格变化只能按同一核计入一次，后验/账户/markout 不重复获益。
 
-动作评价使用同一信息、终点、费用、路径风险与联合转移核，分别对**真实净财富**与**真实成交名义额**计算条件继续价值及配对动作差：
-\[
-A_W(S,a)=Q_W(S,a)-Q_W(S,\mathrm{Keep}),\qquad
-A_V(S,a)=Q_V(S,a)-Q_V(S,\mathrm{Keep}).
-\]
-为避免高成交量驱动负价值行为，§10 的受约束排序必须先满足风险、合法性和有资格的保守财富条件，之后比较成交量继续价值及财富价值，并分别跟踪误差。`Keep` 不一定安全，因此还需与合法 `Wait/Cancel/NoNewRisk` 的约束比较。候选的价格、数量、层数、下一复核和撤改策略联合选择。误差证书只适用于其证明的动作/状态支持域，没覆盖真实数据错设时不可自动称为收益保证。相对 Keep 更优也不自动意味着绝对净盈利。
+唯一经济动作评价为 `Q_W(S,a)=E_b[-c^{op}+U_W(t+\tau,X',b')\mid S,a]` 与 `A_W(S,a,a_0)=Q_W(S,a)-Q_W(S,a_0)`。只按同一资金/风险/终端/联合学习后验选合法完整订单组合，真实成交名义额只作 KPI，不保留 `Q_V`、成交流与财富双 QVI。数值求解 gap、压缩/动作域 gap、参数统计和结构错设、未识别/尾风险分别声明；误差可能翻转动作排序时 `DecisionUnidentified`，不能宣称保证盈利。
+
+新核/参数后验只能连同匹配 continue value 或已证明的有界增量修正一起激活；不能用旧价值表配新参数或削减真实部分成交状态。全参数后验和订单 FSM 的笛卡尔展开若超过容量，应使用保留依赖的结构化表示与误差管理，不得以只支持一手宣称完整实现。
 
 ### 19.3 热路径优化方向
 
 复用预计算的稀疏转移结构与模型参数、原子/定长容器、已分配的工作区和公共候选积分；不在每个行情事件 clone 全模型、对所有数据反复 hash、构造巨大矩阵或做无界全组合搜索。数值界、状态压缩与候选搜索范围独立记录。先以 §12 真实服务器阶段耗时定位瓶颈，再决定具体容器、解析器或 CPU 优化；不为理论极限性能引入 DPDK/GPU/microservice。
 
-### 19.4 依赖、日志及实施门槛
+noop
+
+
 
 生产不可依赖 `mm-sim`、数据仓库、Mathematica、仿真求解器或回测库。Shadow 预热所需统计估计、继续价值构建函数可以作为明确的非热目标/能力与 Core 共存，打包时不能占用 Real 决策资源。`Criterion/proptest/loom/数值 Oracle` 等不再是必须维护的独立项目模块或上线证据替身；必要的实现安全不变量仍应在目标服务器直接验证。
 
