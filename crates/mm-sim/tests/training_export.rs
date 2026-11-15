@@ -2,10 +2,7 @@
 //! feature values the live session hands the model (audit A2). Synthetic
 //! model, documentation-shaped Binance messages and made-up quantities;
 //! not verified against a live venue.
-use exchange_connectors::{
-    execution::Binding,
-    session::Session,
-};
+use exchange_connectors::{execution::Binding, session::Session};
 use mm_core::{
     contracts::{ReleaseBuild, SupportDomain},
     engine::{Config, Engine},
