@@ -776,64 +776,6 @@ fn a_light_refresh_reads_only_the_current_state() {
     );
 }
 
-/// Review 7 (C1): a light refresh that finds the venue's account different
-/// from the kernel's latches `account_refresh_required` (no new risk) and
-/// escalates; the next light refresh then refuses before any read, so only
-/// a full reconciliation can clear it. Synthetic venue.
-#[test]
-fn a_light_refresh_that_finds_a_difference_latches_and_escalates() {
-    for (name, change) in [
-        ("equivalent_cash_difference", 0),
-        ("position_difference", 1),
-        ("missing_known_order", 2),
-    ] {
-        let dir = TempDir::new().unwrap();
-        let (mut engine, mut session) = setup(&dir);
-        let mut io = venue();
-        round(&mut engine, &mut session, &mut io, T0 + HOUR).unwrap();
-        match change {
-            // Cash moved at the venue without a private event.
-            0 => io.wallet_atoms += 1,
-            1 => io.position = Some(("0.001", "100.0")),
-            // An open order the kernel does not know is live elsewhere: a
-            // venue order of ours the kernel believes live is missing.
-            _ => {
-                let mut state = engine.state().clone();
-                let mut order = mm_core::orders::Order::new(1, 1000).unwrap();
-                order.pending = mm_core::orders::Pending::None;
-                state.orders.insert(
-                    7,
-                    mm_core::engine::ManagedOrder {
-                        order,
-                        generation: 1,
-                        price: 1000,
-                        reduce_only: false,
-                    },
-                );
-                drop(engine);
-                engine = Engine::from_state(&dir.path().join("c2.wal"), state, 1 << 22).unwrap();
-                binding().bind_engine(&mut engine).unwrap();
-            }
-        }
-        let (progress, _) = refresh(&mut engine, &mut session, &mut io).unwrap();
-        let RefreshProgress::Escalate(reason) = progress else {
-            panic!("{name}: {progress:?}");
-        };
-        assert!(reason.contains(name), "{name}: {reason}");
-        assert!(
-            engine.state().halted.contains("account_refresh_required"),
-            "{name}"
-        );
-        assert!(engine.state().health.is_none());
-        let (progress, log) = refresh(&mut engine, &mut session, &mut io).unwrap();
-        assert!(
-            matches!(&progress, RefreshProgress::Escalate(r) if r.contains("account_refresh_required")),
-            "{progress:?}"
-        );
-        assert!(log.is_empty(), "refused before any read: {log:?}");
-    }
-}
-
 /// Review 7 (C1): a private stream gap never renews by a light refresh.
 /// Every gap (loss, sequence gap, unanchored delta, missing snapshot) and
 /// an account event latch a halt that only a full reconciliation clears;

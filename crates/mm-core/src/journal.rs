@@ -1040,7 +1040,7 @@ struct Start {
     hash: [u8; 32],
 }
 impl Journal {
-    #[cfg(any(test, feature = "fault-injection"))]
+    #[cfg(test)]
     fn writer(
         file: Box<dyn DurableWrite>,
         next: u64,
@@ -2157,7 +2157,7 @@ mod segment_tests {
     }
 }
 
-#[cfg(any(test, feature = "fault-injection"))]
+#[cfg(test)]
 pub mod fault_tests {
     use super::*;
     struct FaultSink {

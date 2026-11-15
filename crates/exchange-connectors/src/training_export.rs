@@ -262,11 +262,7 @@ impl Exporter {
         Ok(())
     }
     /// The session's model-ingestion gates, in its order.
-    fn accept(
-        &mut self,
-        batch: &crate::session::TappedBatch,
-        now_ns: u64,
-    ) -> Result<()> {
+    fn accept(&mut self, batch: &crate::session::TappedBatch, now_ns: u64) -> Result<()> {
         let state = self.engine.state();
         let inputs = state.reference_price.is_some()
             && state.official_mark.is_some()
@@ -335,8 +331,7 @@ impl Exporter {
         inputs: Vec<Input>,
     ) -> Result<Dataset> {
         self.end("end_of_recording");
-        let spec_sha256 =
-            crate::hash(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
+        let spec_sha256 = crate::hash(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
         Ok(Dataset {
             format: FORMAT.into(),
             source_kind: source_kind.into(),

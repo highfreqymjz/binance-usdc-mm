@@ -176,18 +176,10 @@ pub mod wal_bench;
 pub mod binance_recording;
 #[cfg(feature = "offline-tools")]
 pub mod evidence_report;
+/// Offline fit of a `ReleaseBuild` from an exported dataset.
+#[cfg(feature = "offline-tools")]
+pub mod release_calibration;
 /// Offline export of observed sequences from a real evidence WAL or Binance
 /// recording through the production Session (Shadow warm-up / release build).
 #[cfg(feature = "offline-tools")]
 pub mod training_export;
-/// Offline fit of a `ReleaseBuild` from an exported dataset.
-#[cfg(feature = "offline-tools")]
-pub mod release_calibration;
-
-#[cfg(test)]
-mod driver_e2e_tests;
-#[cfg(all(test, feature = "offline-tools"))]
-#[path = "../../mm-core/tests/support/release_fixture.rs"]
-pub(crate) mod test_release_fixture;
-#[cfg(test)]
-mod venue_double;

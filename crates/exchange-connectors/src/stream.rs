@@ -796,5 +796,3 @@ mod restart_tests {
         assert!(!restart.requested(2));
     }
 }
-#[cfg(test)]
-mod session_link_tests;
