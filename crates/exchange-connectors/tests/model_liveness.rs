@@ -2,10 +2,10 @@
 //! recoverable unavailability, rewarm and restart. Synthetic loopback only.
 use exchange_connectors::{
     execution::Binding,
-    mm_core::contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     session::Session,
 };
 use mm_core::{
+    contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     engine::{AccountHealth, Config, Engine, Event},
     joint::{
         control::{Action, Command},

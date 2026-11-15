@@ -6,7 +6,6 @@
 BNReplay follows actual depth snapshots/deltas and invalidates on feed gaps.
 It never invents own orders, queue priority, fills or trading profit.
 """
-import bisect
 import collections
 import decimal
 import glob

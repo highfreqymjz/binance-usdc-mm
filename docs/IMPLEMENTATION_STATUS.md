@@ -12,8 +12,8 @@
 | 数学内核 | QR-Hawkes、局部联合队列/执行 Bayesian、财富、QVI/继续价值、误差门与离线编译/有限数值工具的结构和部分代码 | 未交付完整可识别的联合核、实际执行隐藏状态校准、动作条件财富模型、全误差证书和独立数学证明。数学模块存在不等于计算链完整 |
 | Release 与参数校准 | `mm-sim-replay export-training` 可从真实录制/WAL 导出观察；`calibrate-release` 按用户明确提供的 `Plan` + `Dataset` 执行；`exchange-offline build-release/verify-release` 为独立构建/验证入口 | **serve/shadow 启动时没有自动训练、没有后台 24/7 校准、没有首轮校准成功即自动发布或启动交易**。缺少标准的真实数据到完整联合 Release 的闭环 |
 | 真实交易与恢复 | Binance 执行入口、命令 FSM、WAL/fencing、账户/私有事件处理和 watchdog 的代码已经存在；执行需要发布包和私有证据 | 未完成目标账户上的真实费用/最小名义/撤改部分成交、UNKNOWN/WAL/恢复、看门狗及紧急退出验收；任何资金使用必须单独授权 |
-| 模拟回测清理 | 旧 synthetic market generation、虚拟 L2/L3 撮合、策略 runner、公开数据假设成交与模拟 PnL 计算主线已从当前活动源码移除 | 本轮 cleanup PR 已提出删除 `mm-sim::oracle` 假设报价器、`mm-sim::stats` 路径收益样本统计、对应测试、假设日收益脚本与重复 `market_replay` 示例；`mm-core/tests/solver_oracle.rs` 等独立数学正确性工具保留。已合并前这些路径仍存在于 main |
-| CI 与运维 | Cargo workspace、独立 offline-tools feature、部署模板及 GitHub Actions | 2026-11-14 近期 Actions 含失败与取消，未有此 SHA 的完整绿色发布门；没有独立证明、最新全套测试结果或实盘收入证据 |
+| 模拟回测清理 | 旧 synthetic market generation、虚拟 L2/L3 撮合、策略 runner、公开数据假设成交与模拟 PnL 计算主线已从当前活动源码移除 | **PR #105 分支已实际删除**旧假设报价器、随机路径 PnL 统计、公开 L2 推断自有 Queue/Fill/Edge 的 Python 分析、重复 Replay/REST 普查/`mm-census` 服务、`BMMWAL01` 兼容读写及旧 checkpoint 夹具；保留真实行情原始采集与独立数值/订单故障检验。**main 尚未合并清理 PR，不视为生产已部署** |
+| CI 与运维 | Cargo workspace、独立 offline-tools feature、部署模板及 GitHub Actions | 只以本次 PR 最新 HEAD 的完整 fmt/Clippy/workspace regression/部署检查及非作者审核为准。早期 CI 不通过和中间提交取消不意味着最新 SHA 已通过；未有独立数学证明、真账户交易验收或盈利证据 |
 
 ## 固定开发边界
 

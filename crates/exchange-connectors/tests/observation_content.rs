@@ -4,10 +4,10 @@
 //! against a live venue.
 use exchange_connectors::{
     execution::Binding,
-    mm_core::contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     session::Session,
 };
 use mm_core::{
+    contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     engine::{Config, Engine},
     joint::{compile::Program, qvi::State as InformationState, qvi_runtime::mode_signature},
     observation::Schema,

@@ -1,10 +1,10 @@
 //! End-to-end synthetic released model ingestion; no sockets or credentials.
 use exchange_connectors::{
     execution::Binding,
-    mm_core::contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     session::Session,
 };
 use mm_core::{
+    contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     engine::{AccountHealth, Config, Engine, Event},
     joint::{
         compile::Program, controller::fingerprint, qvi::State as InformationState,
