@@ -9,8 +9,8 @@
 | Cargo workspace | 只有 `mm-core`、`exchange-connectors` 两个 crate；`mm-sim` 已删除，必要的导出/校准迁入 `exchange-offline` | — |
 | 公开 Binance | 协议/WS/REST、Snapshot/Delta、部分账户查询、Session、Canonical Book、WAL 和 Recorder | 所有能够通过 Binance 官方 API 获取的动态规则/费用/资金/订单/低频事实没有完成统一的来源/有效性/缺失处置准入 |
 | Shadow 现状 | 唯一 `shadow` 模式 + 唯一 `mm-shadow-run`/`mm-shadow@`：无 Release 时只读采集，runlog 与退出报告写 `ModelUnavailable`；有 SHA 绑定 Release 时 no-send QVI 候选写 runlog；`real`为 Real 入口 | 完整联合 Release 缺真实校准及误差证据，所以目前只能以 `ModelUnavailable` 只读运行；60 秒滚动日志未做 |
-| QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、价值函数与库存/资金/风险代码已有重要结构 | 真实可识别的联合标记、动作条件执行-价格-财富核、完整继续价值、受约束高成交量目标，以及每层价格/数量/层数/TTL 自适应闭环尚未实证验收 |
-| 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口） | 仍需手写完整 `ReleaseBuild` 模板，从真实数据生成完整联合模型的标准链未实现；公开 L2 无法提供未下单的自有 Fill/queue 标签 |
+| QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、价值函数与库存/资金/风险代码已有重要结构 | 真实可识别的联合标记、动作条件执行-价格-财富核、完整继续价值、**唯一可清算净财富**目标、完整多档输入、联合 b(Z,Θ) 与真实自身执行学习、模型/价值一致原子更新，以及每层价量/层数/订单存活联合控制尚未实证验收 |
+| 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口） | 仍需手写完整 `ReleaseBuild` 模板；真实订单未成交生存/删失、部分成交/成熟价格标签→联合参数后验→匹配净财富 continue value→受控原子发布的完整闭环尚未实现。公开 L2 无法提供未下单的自有 Fill/queue 标签 |
 | Real 执行 | 真实 Binance 下单接口、账户/私有流、命令 FSM、WAL/fencing、watchdog 与部分恢复代码 | 实际账户手续费、限制、真实自有成交/取消竞态、Deadman、全面 Cancel All/条件订单、UNKNOWN、重启、独立保护与残余仓位退出未获端到端验收 |
 | 延迟和日志 | 原始证据和运行日志/WAL、目标主机部署脚手架 | 全阶段 receive→proposal→send/ACK 计时、P99/P99.9、60 秒滚动 Debug、独立 Incident Bundle/自动误差归因未完成 |
 | 部署 | 单 Shadow launcher/unit；`mm-install.sh` 只装 `exchange-connectors`、`exchange-offline` 与脚本；`mm-mkconfig.py` 可写入标明为运维假设的 Shadow 费率表 | 受权 Real、不可变版本包、独立 watchdog 安装升级闭环未完成 |
@@ -24,18 +24,17 @@
 - **Maker 费率必须由实际账户查询且为零**；不能用 Binance 宣传、fixtures、默认数值替代。其他动态 Binance 数据依 §2 获取。
 - 用户未批准资金/风险/退出方案前，任何 GitHub issue、PR、Shadow 结果不允许真实下单。
 
-## 唯一交付顺序
+## 同次完整交付的责任与未完成项（不是分阶段版本）
 
-| 优先级 | 目标 | 主要设计条款 |
-|---|---|---|
-| P0 | 仅两 crate、两种模式，删除模拟器/独立回放，统一 Shadow 与部署入口 | §1、§14、§17 |
-| P1 | Binance 动态权威事实、真实信息流、完整因果观测 | §2–3、§9 |
-| P2 | 真实模型预热/冻结发布、QR-Hawkes/Belief/QVI 完整联合核 | §4–9 |
-| P3 | 高质量成交量目标、联合自适应层数/价格/数量/TTL、风险准入 | §7、§10–13 |
-| P4 | 独立保护/自动撤单、真实订单与账务恢复、分段延迟、60 秒日志/异常分析 | §12–15 |
-| P5 | 可重现 Linux 发布、目标机真正 Shadow、用户授权 Real、真实经济/容量证据 | §14–16 |
+**一次性最终目标由 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 管理，所有活跃子 Issue 必须与最终 §16 同时通过验收，不允许先上线固定模型/高成交量/单手或虚拟策略作为替代。** 当前已存在的代码与服务器实验仅证明其实际覆盖的行为，不能按先前 P0–P5 递进把部分子系统称为已交付产品。
 
-**唯一总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)**。新增明确 owner 的目标工作：[#108](https://github.com/highfreqymjz/binance-usdc-mm/issues/108) Binance 动态 ExchangeFacts、[#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109) 单一 Shadow/预热、[#110](https://github.com/highfreqymjz/binance-usdc-mm/issues/110) 受约束成交量/每层自适应 TTL、[#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111) 延迟/60 秒日志/异常留证、[#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) Linux 不可变部署/保护与升级。已有非冲突工作：[#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96) 联合模型、[#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55) 因果观测、[#57](https://github.com/highfreqymjz/binance-usdc-mm/issues/57) QVI、[#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) 执行恢复、[#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58) 真实账户/运维、[#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91) 旧清理。旧 Issue 中任何“保留 simulator、Oracle、CI、模拟 Fill”的要求被最终设计覆盖，不得作为有效完成判据。
+- [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91)：确认旧模拟/第三 crate 清理及生产学习/恢复功能唯一 owner。
+- [#108](https://github.com/highfreqymjz/binance-usdc-mm/issues/108) + [#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55)：真实 Binance 完整可得多档/账户/费用、因果观察和全量输入。
+- [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)：Hawkes 保留、真实自身成交/未成交删失、联合 Z/Θ 后验、前瞻资格和匹配 continue value 原子更新。
+- [#110](https://github.com/highfreqymjz/binance-usdc-mm/issues/110)：唯一净财富 Semi-Markov Bellman/QVI，完整多档/多量/层数/TTL/库存联合动作与 4096 模式爆炸修正。
+- [#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109)：唯一真实 no-send Shadow 与 ModelUnavailable。
+- [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) + [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111)：真实执行/FSM/WAL/Watchdog/全面撤险，长期真实订单学习样本、60 秒 Debug 与事故/延迟。
+- [#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) + [#56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) + [#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58)：完整 Linux 发布与模型版本安全、数学/真实协议验收、实际净财富与学习资金账务。
 
 ## 证据声明
 
