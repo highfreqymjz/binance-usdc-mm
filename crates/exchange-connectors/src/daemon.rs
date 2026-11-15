@@ -5493,4 +5493,3 @@ mod operator_halt_clear_tests {
         assert_eq!(halted(&config), before);
     }
 }
-

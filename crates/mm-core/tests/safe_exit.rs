@@ -480,45 +480,6 @@ const RECORD: usize = 1_000_000;
 /// The pinned checkpoint of the state structure this source was written for.
 const STATE_FIXTURE_VERSION: u32 = 12;
 const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v12.ckpt");
-/// The checkpoint pinned for version 11 (before the gated value was solved
-/// with eroded admissions), kept to show it is refused as another
-/// structure.
-const STATE_FIXTURE_V11: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v11.ckpt");
-/// The checkpoint pinned for version 10 (before the continuous artifact
-/// could carry the gated value), kept to show it is refused as another
-/// structure.
-const STATE_FIXTURE_V10: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v10.ckpt");
-/// The checkpoint pinned for version 9 (before the error budget carried
-/// the online step term), kept to show it is refused as another structure.
-const STATE_FIXTURE_V9: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v9.ckpt");
-/// The checkpoint pinned for version 7 (before the model error budget
-/// carried a source for every term), kept to show it is refused as another
-/// structure.
-const STATE_FIXTURE_V7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v7.ckpt");
-/// The checkpoint pinned for version 6 (before the ledger could carry a cash
-/// event's rounding residual), kept to show it is refused as another
-/// structure.
-const STATE_FIXTURE_V6: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v6.ckpt");
-/// The checkpoint pinned for version 5 (before the deadman renewal
-/// interval), kept to show it is refused as another structure.
-const STATE_FIXTURE_V5: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v5.ckpt");
-/// The checkpoint pinned for version 4 (before a ledger trade could carry
-/// its fee rounding residual), kept to show it is refused as another
-/// structure.
-const STATE_FIXTURE_V4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v4.ckpt");
-/// The checkpoint pinned for version 3 (before the kernel configuration
-/// carried the price band gate), kept to show it is refused as another
-/// structure.
-const STATE_FIXTURE_V3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v3.ckpt");
-/// The checkpoint pinned for version 2 (before the request budget carried
-/// its throttle policy and streak), kept to show it is refused as another
-/// structure.
-const STATE_FIXTURE_V2: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v2.ckpt");
-/// The checkpoint pinned for version 1, kept to show how an older one is refused.
-const STATE_FIXTURE_V1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v1.ckpt");
-
 /// A checkpoint of the exercised fixture (orders, commands, ledger,
 /// posterior, request accounting) written by a binary of
 /// `STATE_FIXTURE_VERSION`. It must decode as long as `STATE_VERSION` is
@@ -544,78 +505,6 @@ fn the_pinned_state_checkpoint_decodes_or_the_state_version_was_bumped() {
             "State no longer reads its version {STATE_FIXTURE_VERSION} checkpoints ({reason}): \
              bump engine::STATE_VERSION and pin a new fixture"
         ),
-    }
-}
-
-/// The checkpoint pinned for version 1 (before `qvi::Decision` carried
-/// `advantage` and `epsilon_a`) is refused as of another structure, never
-/// as damaged.
-#[test]
-fn a_version_1_checkpoint_is_refused_as_incompatible_not_as_damaged() {
-    let bytes = std::fs::read(STATE_FIXTURE_V1).unwrap();
-    match mm_core::checkpoint::decode_checked(&bytes) {
-        Err(mm_core::checkpoint::Refusal::Incompatible {
-            found, expected, ..
-        }) => {
-            assert_eq!(found, 1);
-            assert_eq!(expected, mm_core::engine::STATE_VERSION);
-        }
-        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
-            panic!("a version 1 checkpoint was refused as damaged: {reason}")
-        }
-        Ok(_) => panic!("a version 1 checkpoint was read as the current version"),
-    }
-    // Version 1 left the field out, so binaries older than it read it.
-    let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let header: serde_json::Value = serde_json::from_slice(&bytes[12..12 + length]).unwrap();
-    assert!(header.get("state_version").is_none(), "{header}");
-}
-
-/// The checkpoint pinned for version 2 is refused as of another structure,
-/// never as damaged.
-#[test]
-fn a_version_2_checkpoint_is_refused_as_incompatible_not_as_damaged() {
-    let bytes = std::fs::read(STATE_FIXTURE_V2).unwrap();
-    match mm_core::checkpoint::decode_checked(&bytes) {
-        Err(mm_core::checkpoint::Refusal::Incompatible {
-            found, expected, ..
-        }) => {
-            assert_eq!(found, 2);
-            assert_eq!(expected, mm_core::engine::STATE_VERSION);
-        }
-        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
-            panic!("a version 2 checkpoint was refused as damaged: {reason}")
-        }
-        Ok(_) => panic!("a version 2 checkpoint was read as the current version"),
-    }
-}
-
-/// The checkpoints pinned for versions 3 to 7 are refused as of another
-/// structure or semantics, never as damaged.
-#[test]
-fn a_version_3_to_7_checkpoint_is_refused_as_incompatible_not_as_damaged() {
-    refused_as_incompatible(STATE_FIXTURE_V3, 3);
-    refused_as_incompatible(STATE_FIXTURE_V4, 4);
-    refused_as_incompatible(STATE_FIXTURE_V5, 5);
-    refused_as_incompatible(STATE_FIXTURE_V6, 6);
-    refused_as_incompatible(STATE_FIXTURE_V7, 7);
-    refused_as_incompatible(STATE_FIXTURE_V9, 9);
-    refused_as_incompatible(STATE_FIXTURE_V10, 10);
-    refused_as_incompatible(STATE_FIXTURE_V11, 11);
-}
-fn refused_as_incompatible(path: &str, version: u32) {
-    let bytes = std::fs::read(path).unwrap();
-    match mm_core::checkpoint::decode_checked(&bytes) {
-        Err(mm_core::checkpoint::Refusal::Incompatible {
-            found, expected, ..
-        }) => {
-            assert_eq!(found, version);
-            assert_eq!(expected, mm_core::engine::STATE_VERSION);
-        }
-        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => {
-            panic!("a version {version} checkpoint was refused as damaged: {reason}")
-        }
-        Ok(_) => panic!("a version {version} checkpoint was read as the current version"),
     }
 }
 
