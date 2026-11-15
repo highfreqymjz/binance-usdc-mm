@@ -1,6 +1,6 @@
 # Binance USDC 永续做市系统：统一内核设计规范
 
-更新于 2026-11-14（双 crate / 双模式精简版本）。本文规定目标行为与验收条件；当前代码实现状态另见[实施状态](IMPLEMENTATION_STATUS.md)。
+更新于 2026-11-14（一次性交付的完整 Bayes-adaptive 联合控制设计；双 crate / 双模式）。本文规定目标行为与验收条件；当前代码实现状态另见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 本文是活动项目唯一的架构、数学、风险、经济计量和交付规范，整体替代此前内容，不再采用“后续补充章节覆盖旧章节”的规则。实现进度及复核范围见[实施状态](IMPLEMENTATION_STATUS.md)。
 
@@ -90,7 +90,7 @@ Shadow 的 Proposal 仅是候选：不可写成 `Sent/Pending/Fill`，不可合�
 - **Observable market facts**：带真实覆盖/交付语义的公共 L2、trade、mark、reference、Funding。WS 增量及时使用，必要 snapshot 重新同步；不从净深度变化伪造 L3 撤单/新增标签。
 - **Estimated latent state**：自有队列位置、生效时间、未来 fill、动作条件价格和尾部，仅可在模型中形成后验与误差界，**不是 API 事实**。
 - **Mandate/configuration**：资本授权、保护资产、尾损预算、会话截止、运行区域、签名权限、CPU/磁盘限额和无损数值容差是用户与实现约束，不能“从交易所推导”。
-- **Frozen model parameters**：Hawkes/观测/执行估计值与继续价值由合格数据及预热发布链产生，有版本/支持域/失效条件；不是 Binance 直接返回的事实，也不允许无根据硬编码。
+- **Learned joint law / model posterior**：Hawkes/执行/价格/延迟参数及其联合后验、continue value 由真实可识别数据持续更新并按同一核/误差/权限受控原子发布；不是 Binance API 真值，不允许硬编码参数。
 
 按来源需要配置刷新策略，不能任意设置“每 30 秒查询手续费”来代替到期合同。行情高频流使用异步接收，慢规则/账户查询在启动与必要时刷新。必要事实缺失、超时、资格不符或地理/权限拒绝时保持无新增风险；不尝试绕过交易所限制。
 
@@ -124,7 +124,7 @@ REST、WebSocket、订单计数、账户量化限制按真正共享范围分别�
 
 ### 3.3 Observable Belief-State Contract（观测信念状态合同）
 
-在真实增广过程受控 Markov、观测机制因果且包含交付队列/年龄、先验及模型给定、策略仅适应 F^local 时，完整条件分布是控制的充分信息状态。[R5] 这不证明有限粒子、少数矩或任何当前代码字段充分。静态未知参数也须进入后验；压缩/估计误差另行计量。
+在真实增广过程受控 Markov、观测机制因果且包含交付队列/年龄、先验及模型给定、策略仅适应 F^local 时，完整条件分布是控制的充分信息状态。[R5] 这不证明有限粒子、少数矩或任何当前代码字段充分。未知规律与其允许的动态演化也须进入联合后验；压缩/估计/漂移误差另行计量。
 
 合同输入为当前已知 z、联合 b、剩余资源和合法动作；输出为等待时间、实际收到的观测、下一已知状态与后验以及积分后的经济奖励联合 law。未观测的真实库存/队列/生效状态只在条件积分和抽象数学论证中作为隐变量，不能注入在线已知状态。模型中的真实成交收益不是本机已知收益；不得用尚未收到的成交、强平或隐含奖励更新在线后验。无通知的生存似然也必须更新，且考虑通知可能仍在途中。
 
@@ -410,7 +410,7 @@ e_{\rm break-even}=10^4 C_{\rm op}/V_{\rm all}
 
 容量必须估计 `V(N)`、边际 `e(N)`、未平仓订单总敞口、连续同向成交后尾损、Maker share、退出深度及请求负载。更多层数或更短 TTL 可能提高交易机会，也可能损害排队价值、增大逆向选择、触发量化规则。只在实际账户订单/成交与时间外证据支持域内扩张，未识别经济参数保留 unknown。
 
-经济停止/限制条件包括：实际 maker 费率不再为零、费用/资金规则失效、净成交优势无法可信证明、退出容量不足、连续亏损触及委托、请求/延迟资源不足或安全保护无法保证。不存在保证盈利、保证成交量或固定的月收益率。
+经济停止/限制条件包括：实际 maker 费率不再为零、费用/资金规则失效、普通经济订单的净价值资格不足（独立授权且可控的真实学习订单按 §9.5 另行准入）、退出容量不足、连续亏损触及委托、请求/延迟资源不足或安全保护无法保证。不存在保证盈利、保证成交量或固定的月收益率。
 
 ## 12. 实时控制、订单 TTL 与阶段延迟预算
 
@@ -446,7 +446,7 @@ e_{\rm break-even}=10^4 C_{\rm op}/V_{\rm all}
 
 ### 12.4 性能目标与降级
 
-| 指标 | **第一轮目标（尚非实测）** |
+| 指标 | **最终系统性能目标（尚非实测）** |
 |---|---|
 | Receive → Proposal，P99.9 | ≤5ms |
 | Receive → authorized send，P99.9 | ≤10ms |
@@ -648,7 +648,7 @@ Real:
 
 ### 17.3 数据/权限/失败接口
 
-- `RawReceive → CanonicalFrame → JointObservation → BeliefState → Proposal → Admission/NoSend → DurableIntent → Sent/Unknown → PrivateFact/REST → Ledger` 为唯一路径；ModelRelease 的身份与语义 hash 随全过程绑定。
+- `RawReceive → CanonicalFrame → JointObservation → b(Z,Θ) → Joint Net-Wealth Proposal → Admission/NoSend → DurableIntent → Sent/Unknown → PrivateFact/REST → Ledger → Real-Outcome Learning → consistent Model/Posterior/Continue-Value Release` 为唯一闭环；模型/事实/资金/权限身份随全过程绑定。
 - Core 输入可包含真实 WS、REST 与定时推进，但不能读取未来数据、未经验证来源、虚构私有 fills。Connector 不插手经济价值比较；Core 不发起签名 HTTP。
 - Shadow 使用没有真实发送能力的 `ExecutionCapability::Disabled`，即使配置错误或程序误调用也必须无法创建风险订单。Real 的单一临界发送门再次核验所有权限及最新状态。
 - 任何协议/序列/账户/时间/模型/费用/磁盘/权限错误显式成 typed failure；UNKNOWN 不变成成功/拒绝猜测。失败不回滚已经真实发生的账户与成交事实。
@@ -733,7 +733,7 @@ noop
 
 
 
-生产不可依赖 `mm-sim`、数据仓库、Mathematica、仿真求解器或回测库。Shadow 预热所需统计估计、继续价值构建函数可以作为明确的非热目标/能力与 Core 共存，打包时不能占用 Real 决策资源。`Criterion/proptest/loom/数值 Oracle` 等不再是必须维护的独立项目模块或上线证据替身；必要的实现安全不变量仍应在目标服务器直接验证。
+生产不可依赖 `mm-sim`、数据仓库、Mathematica、仿真求解器或回测库。真实市场预热、长期自身订单统计/删失和成熟标签、持续参数更新、联合 posterior 与净财富 continue value 的重建/原子发布必须作为两个 crate 的完整生产功能；非热计算不得占用 Real 的行情/私有消息/紧急保护预算。`Criterion/proptest/loom/数值 Oracle` 等不再是必须维护的独立项目模块或上线证据替身；必要的实现安全不变量仍应在目标服务器直接验证。
 
-第一轮目标：Receive→Proposal P99.9 ≤5ms、Receive→Authorized Send P99.9 ≤10ms；关键安全期限错过、无记录订单丢失、静默私有消息缺口为不可接受。所有指标需真实服务器实测，不能以人工事件生成器的结果宣布达标。
+完整系统性能目标：Receive→Proposal P99.9 ≤5ms、Receive→Authorized Send P99.9 ≤10ms；关键安全期限错过、无记录订单丢失、静默私有消息缺口为不可接受。所有指标需真实服务器实测，不能以人工事件生成器的结果宣布达标。
 
