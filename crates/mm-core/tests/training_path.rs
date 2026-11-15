@@ -108,7 +108,7 @@ fn offline_per_batch_log_likelihood_equals_the_live_kernel() {
     let mut engine = Engine::create(&dir.path().join("wal"), config(), 1 << 22).unwrap();
     let artifact = program(&engine).compile().unwrap().artifact;
     let model = artifact.model.clone();
-    let rules = artifact.observation_rules();
+    let rules = artifact.observation_rules().to_vec();
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![]).unwrap();
     // Released prior before conditioning; the reference coordinate is a
@@ -172,7 +172,7 @@ fn offline_per_batch_log_likelihood_equals_the_live_kernel() {
         initial: template,
         start: 1.0,
         received,
-        observation: rules.to_vec(),
+        observation: rules,
         initial_features,
     };
     let offline = score(&model, std::slice::from_ref(&sequence), &options(), 100).unwrap();
