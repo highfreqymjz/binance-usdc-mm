@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and install the PUBLIC READ-ONLY shadow and census tools.
+# Build and install the PUBLIC READ-ONLY shadow and operator tools.
 #
 # usage: deploy/bin/mm-install.sh [--dry-run] [--no-build] [--prefix /opt/mm]
 #          [--unit-dir /etc/systemd/system] [--config-dir /etc/mm] [--state-root /var/lib/mm]
@@ -7,8 +7,8 @@
 #
 # 1. build the default live binary and the explicitly feature-gated offline operator
 #    binary (skipped with --no-build; never as root);
-# 2. installs the live binary, offline operator binary, wrappers and tools, examples, census
-#    collector and the two systemd units (paths rewritten to the options above);
+# 2. installs the live/offline binaries, wrappers, real-feed recorder, examples,
+#    and the two Shadow systemd units (paths rewritten to these options);
 # 3. creates the state and config directories when missing.
 # It never runs systemctl enable/start/restart, never deletes anything, never
 # overwrites a file in the config or state directories; it prints the next steps.
@@ -103,7 +103,7 @@ if ! id -u "$user" >/dev/null 2>&1; then
 fi
 
 mkdir_if_missing 0755 "$prefix"
-for d in bin share share/examples share/deploy share/docs census census/venues; do
+for d in bin share share/examples share/deploy share/docs share/recorder; do
   mkdir_if_missing 0755 "$prefix/$d"
 done
 put 0755 "$bin" "$prefix/bin/exchange-connectors"
@@ -119,17 +119,14 @@ put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
 for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md RUNTIME_BOUNDARIES.md; do
   put 0644 "$repo/docs/$f" "$prefix/share/docs/$f"
 done
-for f in "$repo"/tools/market-census/{collect,record_l2,l2book}.py "$repo"/tools/market-census/README.md; do
-  put 0644 "$f" "$prefix/census/$(basename "$f")"
-done
-for f in "$repo"/tools/market-census/venues/{__init__,base,common,binance_usdm}.py; do
-  put 0644 "$f" "$prefix/census/venues/$(basename "$f")"
+for f in "$repo"/tools/market-census/{record_l2,l2book}.py "$repo"/tools/market-census/README.md; do
+  put 0644 "$f" "$prefix/share/recorder/$(basename "$f")"
 done
 
 mkdir_if_missing 0755 "$unit_dir"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for unit in mm-shadow@.service mm-decision-shadow@.service mm-census.service; do
+for unit in mm-shadow@.service mm-decision-shadow@.service; do
   sed -e "s#/opt/mm#$prefix#g" -e "s#/var/lib/mm#$state_root#g" -e "s#/etc/mm#$config_dir#g" \
     -e "s#^User=mm\$#User=$user#" -e "s#^Group=mm\$#Group=$user#" \
     "$repo/deploy/systemd/$unit" >"$tmp/$unit"
@@ -138,20 +135,13 @@ done
 
 mkdir_if_missing 0755 "$config_dir"
 mkdir_if_missing 0750 "$state_root" owned
-mkdir_if_missing 0750 "$state_root/census" owned
-for example in shadow census; do
-  target_file=$config_dir/$example.env.example
-  if [[ -e $target_file ]]; then
-    echo "mm-install: keeping existing $target_file"
-    continue
-  fi
-  if [[ $example == shadow ]]; then
-    printf '# Copy to %s/<instance>.env, e.g. binance-BTCUSDC.env\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# TAIL_POLICY=repair-torn   (only for one start after a torn WAL tail; remove afterwards)\n' "$config_dir" >"$tmp/$example"
-  else
-    printf '# Copy to %s/census.env\nCENSUS_HOURS=120\nCENSUS_SYMBOLS=BTCUSDC\n' "$config_dir" >"$tmp/$example"
-  fi
-  put 0644 "$tmp/$example" "$target_file"
-done
+target_file=$config_dir/shadow.env.example
+if [[ -e $target_file ]]; then
+  echo "mm-install: keeping existing $target_file"
+else
+  printf '# Copy to %s/<instance>.env, e.g. binance-BTCUSDC.env\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# TAIL_POLICY=repair-torn   (only after verifying the torn WAL tail)\n' "$config_dir" >"$tmp/shadow"
+  put 0644 "$tmp/shadow" "$target_file"
+fi
 
 version=$tmp/VERSION
 {
@@ -173,7 +163,7 @@ if command -v systemctl >/dev/null 2>&1; then
     echo "mm-install: running instances keep the old binary until restarted:"
     echo "$running" | sed 's/^/  /'
     echo "  Before restarting them read the upgrade section of $prefix/share/examples/README.md"
-    echo "  (a state version change needs wal-checkpoint first)."
+    echo "  Breaking schema: reconcile exchange orders/positions before a fresh WAL epoch."
   fi
 fi
 
@@ -192,6 +182,4 @@ Installed under $prefix (nothing was enabled or started). Next steps:
   sudo systemctl enable --now mm-shadow@binance-BTCUSDC
   # Decision Shadow is separate and requires an accepted, hash-bound ModelRelease:
   # sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC-decision
-  # census:
-  sudo systemctl enable --now mm-census
 EOF

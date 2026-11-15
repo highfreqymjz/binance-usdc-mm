@@ -57,12 +57,12 @@ Decision Shadow 仅将真实公开事件送入 `mm-core`，记录 no-send QVI Pr
 - `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
 - `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。
 - `mm-report.py`：整理运行状态与证据报告；不把合成或公开成交当账户收益。
-- `mm-census`：Binance 公开 REST 普查采集；`/etc/mm/census.env` 只配置 `CENSUS_HOURS` 和逗号分隔的 `CENSUS_SYMBOLS`，模型研究工具按需离线运行。
+- `share/recorder/`：只保留真实 Binance 公共行情录制 `record_l2.py` 与独立 L2 质量检查 `l2book.py`；不安装第二个 `mm-census` 服务或假设做市收益工具。
 
 ## 升级与数据
 
 部署包内的首次连接清单和配置说明在 `share/examples/`，运行手册、实施状态和最终设计在 `share/docs/`。
 
-先停止对应实例、保留原始配置与 WAL、记录旧新版本和 hash，再按 [运行手册](../docs/OPERATIONS.md) 处理状态版本和恢复。日志保留、轮换及空间预算必须按目标主机测量。不得清空 WAL 来绕过恢复失败。
+先停止对应实例并核对真实交易所活动订单/仓位。破坏性 schema 发布不得复用旧 WAL；旧持久化文件只读留作事故证据，风险安全接管后按 [运行手册](../docs/OPERATIONS.md) 启用全新 WAL epoch。日志保留、轮换及空间预算必须按目标主机测量。不得清空 WAL 来绕过恢复失败。
 
 私有对账、实际费率、主服务与独立 watchdog 的配置/安装/接管/退出/回滚是尚待完成的交付，见 [实施状态](../docs/IMPLEMENTATION_STATUS.md)。

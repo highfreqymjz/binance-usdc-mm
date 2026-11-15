@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Pre-launch checks of a server for the public shadow and census, one PASS/FAIL
+# Pre-launch checks of a server for public shadow, one PASS/FAIL
 # line each; exit 1 if any check fails.
 #
 # usage: mm-preflight.sh [--bin BIN] [--offline-bin BIN] [--repo DIR] [--state-root /var/lib/mm]
-#          [--instances 1] [--gb-per-instance 70] [--census-gb 2]
+#          [--instances 1] [--gb-per-instance 70]
 #          [--bench-records 100000] [--require-records-per-s 6400] [--skip-smoke]
 #          [--user mm] [--prefix /opt/mm]
 #
@@ -14,12 +14,12 @@
 #
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
-#   disk       free space under --state-root >= instances x gb-per-instance + census-gb
+#   disk       free space under --state-root >= instances x gb-per-instance
 #              (70 GB: one historical public instance at the example's in-place budgets and
 #              archive caps, see deploy/README.md)
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
-#   python3    >= 3.9 (census, mm-mkconfig, mm-report, the wrappers)
+#   python3    >= 3.9 (mm-mkconfig, mm-report, the wrappers)
 #   smoke      scripts/smoke.sh BIN OFFLINE_BIN in --repo (offline; build the mm-sim
 #              account-economics binary so it sits beside BIN)
 #   wal-bench  exchange-offline wal-bench on --state-root, the disk the WALs will use; it must
@@ -34,7 +34,6 @@ offline_bin_explicit=0
 state_root=/var/lib/mm
 instances=1
 gb_per_instance=70
-census_gb=2
 bench_records=100000
 require_rate=6400
 skip_smoke=0
@@ -48,7 +47,6 @@ while (($#)); do
     --state-root) state_root=$2; shift ;;
     --instances) instances=$2; shift ;;
     --gb-per-instance) gb_per_instance=$2; shift ;;
-    --census-gb) census_gb=$2; shift ;;
     --bench-records) bench_records=$2; shift ;;
     --require-records-per-s) require_rate=$2; shift ;;
     --skip-smoke) skip_smoke=1 ;;
@@ -101,16 +99,16 @@ else
 fi
 
 # disk
-need_gb=$((instances * gb_per_instance + census_gb))
+need_gb=$((instances * gb_per_instance))
 probe=$state_root
 while [[ ! -d $probe && $probe != / ]]; do probe=$(dirname "$probe"); done
 free_kb=$(df -Pk "$probe" 2>/dev/null | awk 'NR == 2 { print $4 }')
 if [[ -n $free_kb ]]; then
   free_gb=$((free_kb / 1024 / 1024))
   if ((free_gb >= need_gb)); then
-    pass disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance + $census_gb)"
+    pass disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance)"
   else
-    fail disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance + $census_gb)"
+    fail disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance)"
   fi
 else
   fail disk "cannot read free space of $probe"

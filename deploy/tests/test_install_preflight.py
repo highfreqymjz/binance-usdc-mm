@@ -59,8 +59,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         d = self.dirs
         for f in ("bin/exchange-connectors", "bin/exchange-offline", "bin/mm-shadow-run", "bin/mm-decision-shadow-run", "bin/mm-shadow-stop", "bin/mm-mkconfig.py",
-                  "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/binance-shadow.json", "share/deploy/README.md", "census/collect.py",
-                  "census/venues/binance_usdm.py", "share/VERSION"):
+                  "bin/mm-report.py", "bin/mm-preflight.sh", "share/examples/binance-shadow.json", "share/deploy/README.md", "share/recorder/record_l2.py",
+                  "share/recorder/l2book.py", "share/VERSION"):
             self.assertTrue(os.path.isfile(os.path.join(d["prefix"], f)), f)
         with open(os.path.join(d["units"], "mm-shadow@.service")) as f:
             unit = f.read()
@@ -73,12 +73,7 @@ class InstallTest(unittest.TestCase):
             decision_unit = f.read()
         self.assertIn("ExecStart=%s/bin/mm-decision-shadow-run %%i" % d["prefix"], decision_unit)
         self.assertIn("ReadWritePaths=%s/%%i" % d["state"], decision_unit)
-        with open(os.path.join(d["units"], "mm-census.service")) as f:
-            census_unit = f.read()
-        self.assertIn("collect.py --symbols ${CENSUS_SYMBOLS} --hours ${CENSUS_HOURS} --out %s/census" % d["state"], census_unit)
-        self.assertNotIn("--venue", census_unit)
-        self.assertNotIn("%i", census_unit)
-        self.assertTrue(os.path.isdir(os.path.join(d["state"], "census")))
+        self.assertFalse(os.path.exists(os.path.join(d["units"], "mm-census.service")))
         # The operator's files and data are never touched by a second install.
         env = os.path.join(d["etc"], "shadow.env.example")
         with open(env, "w") as f:
@@ -129,7 +124,7 @@ EOF
     def preflight(self, *extra):
         env = {"PATH": self.path + os.pathsep + os.environ["PATH"]}
         return subprocess.run(["bash", PREFLIGHT, "--bin", self.bin, "--offline-bin", self.offline_bin, "--state-root", self.state, "--skip-smoke",
-                               "--gb-per-instance", "0", "--census-gb", "0", *extra],
+                               "--gb-per-instance", "0", *extra],
                               env=env, capture_output=True, text=True)
 
     def test_all_checks_pass(self):
