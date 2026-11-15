@@ -20,7 +20,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 12;
+pub const STATE_VERSION: u32 = 14;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -223,6 +223,7 @@ pub struct SafeExit {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
+    FundingForecast(crate::facts::FundingForecast),
     OfficialMark(crate::facts::OfficialMark),
     ReferencePrice(crate::facts::OfficialMark),
     PublicTrade(crate::facts::PublicTrade),
@@ -517,6 +518,10 @@ pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
+    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
+    #[serde(default)]
+    pub funding_forecast: Option<crate::facts::FundingForecast>,
+    #[serde(default)]
     pub reference_price: Option<crate::facts::OfficialMark>,
     #[serde(default)]
     pub official_mark: Option<crate::facts::OfficialMark>,
@@ -629,6 +634,8 @@ impl State {
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
         let book = crate::facts::Book::new(*config.contract.units(), config.maximum_book_levels)?;
         Ok(Self {
+            public_sources: BTreeMap::new(),
+            funding_forecast: None,
             official_mark: None,
             reference_price: None,
             model_fault: None,
@@ -675,6 +682,23 @@ impl State {
         }
         self.clock_ns = now;
         Ok(())
+    }
+    /// Query canonical exchange identity before mutating parser or model state.
+    /// Transport retransmission is not another statistical observation.
+    pub fn public_duplicate(&self, frame: &crate::input::Frame) -> Result<bool> {
+        frame.validate(self.config.maximum_frame_facts)?;
+        if frame.identity != self.config.contract.identity {
+            return Err("input belongs to another account/product".into());
+        }
+        for fact in &frame.facts {
+            if let crate::input::Fact::PublicObservation(observation) = fact {
+                return self
+                    .public_sources
+                    .get(&frame.source)
+                    .map_or(Ok(false), |cursor| cursor.duplicate(observation));
+            }
+        }
+        Ok(false)
     }
     fn reconciled(&self, now: u64) -> Result<&AccountHealth> {
         let health = self
@@ -2074,10 +2098,6 @@ impl State {
                     item.resolved_evidence = Some(reason.clone());
                 }
                 self.activate_ready(*now_ns)?;
-                self.continuous_state = None;
-                self.continuous_time = None;
-                self.continuous_batch_time = None;
-                self.continuous_since_ns = None;
                 self.last_continuous = None;
                 self.model_outages = self
                     .model_outages
@@ -2090,6 +2110,9 @@ impl State {
                 applied_ns,
                 public_transport,
             } => {
+                if self.public_duplicate(frame)? {
+                    return Ok(());
+                }
                 if *applied_ns < self.clock_ns
                     || frame.receive_ns > *applied_ns
                     || frame.continuous.is_some()
@@ -2129,6 +2152,9 @@ impl State {
                 if frame.identity != self.config.contract.identity {
                     return Err("input belongs to another account/product".into());
                 }
+                if self.public_duplicate(frame)? {
+                    return Ok(());
+                }
                 if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
                     if frame.sequence == *sequence && frame.evidence_hash == *hash {
                         return Ok(());
@@ -2143,6 +2169,14 @@ impl State {
                 for fact in &frame.facts {
                     use crate::input::Fact;
                     let event = match fact {
+                        Fact::PublicObservation(observation) => {
+                            self.public_sources
+                                .entry(frame.source.clone())
+                                .or_default()
+                                .observe(observation, frame.receive_ns)?;
+                            continue;
+                        }
+                        Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
                         Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
                         Fact::OfficialMark(mark) => {
                             if mark.receive_ns != frame.receive_ns {
@@ -2250,6 +2284,18 @@ impl State {
                 }
                 self.clock(price.receive_ns)?;
                 self.reference_price = Some(price.clone());
+            }
+            Event::FundingForecast(value) => {
+                if value.rate_scale > 18
+                    || value.next_funding_ms == 0
+                    || self.funding_forecast.as_ref().is_some_and(|old| {
+                        value.receive_ns < old.receive_ns || value.event_ms < old.event_ms
+                    })
+                {
+                    return Err("invalid or backward public funding forecast".into());
+                }
+                self.clock(value.receive_ns)?;
+                self.funding_forecast = Some(value.clone());
             }
             Event::OfficialMark(mark) => {
                 if mark.price_atoms <= 0

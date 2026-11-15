@@ -55,6 +55,8 @@ pub struct Record {
     pub symbol: String,
     pub connection: u32,
     pub receive_ns: u64,
+    #[serde(default)]
+    pub wall_time_ns: Option<u64>,
     pub kind: String,
     pub payload: serde_json::Value,
     #[serde(default)]
@@ -125,6 +127,10 @@ impl Default for Tuning {
 /// without waiting. Socket readiness waits stay real.
 pub trait Clock: Sync {
     fn now(&self) -> Instant;
+    /// Actual reception wall clock; absent when the source did not capture it.
+    fn wall_time_ns(&self) -> Option<u64> {
+        None
+    }
     /// Waits about `duration` (the worker re-checks its stop flag between
     /// waits of at most 100 ms).
     fn wait(&self, duration: Duration);
@@ -132,6 +138,12 @@ pub trait Clock: Sync {
 /// The process's monotonic clock.
 pub struct SystemClock;
 impl Clock for SystemClock {
+    fn wall_time_ns(&self) -> Option<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+    }
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -348,6 +360,7 @@ pub fn run_with_clock(
             symbol: cli.symbol.clone(),
             connection,
             receive_ns,
+            wall_time_ns: time.wall_time_ns(),
             kind: if kind == "disconnect" && private {
                 "private_disconnect"
             } else {

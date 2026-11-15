@@ -2154,7 +2154,14 @@ pub(crate) fn run_stoppable(
                             "public" => {
                                 if let Some(raw) = raw {
                                     session
-                                        .public_at(&mut engine, raw, record.receive_ns, now)
+                                        .public_provenance_at(
+                                            &mut engine,
+                                            raw,
+                                            record.receive_ns,
+                                            now,
+                                            Some(record.connection),
+                                            record.wall_time_ns,
+                                        )
                                         .map(|_| ())
                                 } else {
                                     Ok(())
@@ -3372,6 +3379,7 @@ mod public_restart_tests {
                     symbol: options.symbol.clone(),
                     connection,
                     receive_ns,
+                    wall_time_ns: None,
                     kind: kind.into(),
                     payload: serde_json::json!({}),
                     raw,
@@ -4638,6 +4646,7 @@ mod overload_tests {
                     symbol: options.symbol.clone(),
                     connection,
                     receive_ns,
+                    wall_time_ns: None,
                     kind: kind.into(),
                     payload: serde_json::json!({}),
                     raw,

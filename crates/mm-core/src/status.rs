@@ -14,6 +14,8 @@ pub struct Status {
     #[serde(default)]
     pub model_outages: u64,
     pub unknown_model_errors: Vec<String>,
+    pub public_sources: std::collections::BTreeMap<String, crate::input::PublicCursor>,
+    pub funding_forecast: Option<crate::facts::FundingForecast>,
     pub official_mark: Option<crate::facts::OfficialMark>,
     pub sequence: u64,
     pub clock_ns: u64,
@@ -76,6 +78,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                     .collect()
             },
         ),
+        public_sources: state.public_sources.clone(),
+        funding_forecast: state.funding_forecast.clone(),
         official_mark: state.official_mark.clone(),
         sequence: state.sequence,
         clock_ns: state.clock_ns,

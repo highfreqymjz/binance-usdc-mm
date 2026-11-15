@@ -548,21 +548,25 @@ impl SupportDomain {
 pub fn batch_signature(facts: &[Fact]) -> String {
     let mut names: Vec<&str> = facts
         .iter()
-        .map(|f| match f {
-            Fact::OfficialMark(_) => "mark",
-            Fact::ReferencePrice(_) => "reference",
-            Fact::PublicTrade(_) => "trade",
-            Fact::Ticker(_) => "ticker",
-            Fact::BookSnapshot(_) => "book_snapshot",
-            Fact::BookDelta(_) => "book_delta",
-            Fact::BookInvalid(_) => "book_invalid",
-            Fact::Fill { .. } => "fill",
-            Fact::Receipt(_) => "receipt",
-            Fact::Cash { .. } => "cash",
-            Fact::Health(_) => "health",
-            Fact::SystemHealth(_) => "system_health",
-            Fact::RequestCounters { .. } => "request_counters",
-            Fact::Deadman { .. } => "deadman",
+        .filter_map(|f| {
+            Some(match f {
+                Fact::PublicObservation(_) => return None,
+                Fact::FundingForecast(_) => "funding_forecast",
+                Fact::OfficialMark(_) => "mark",
+                Fact::ReferencePrice(_) => "reference",
+                Fact::PublicTrade(_) => "trade",
+                Fact::Ticker(_) => "ticker",
+                Fact::BookSnapshot(_) => "book_snapshot",
+                Fact::BookDelta(_) => "book_delta",
+                Fact::BookInvalid(_) => "book_invalid",
+                Fact::Fill { .. } => "fill",
+                Fact::Receipt(_) => "receipt",
+                Fact::Cash { .. } => "cash",
+                Fact::Health(_) => "health",
+                Fact::SystemHealth(_) => "system_health",
+                Fact::RequestCounters { .. } => "request_counters",
+                Fact::Deadman { .. } => "deadman",
+            })
         })
         .collect();
     names.sort_unstable();
@@ -603,15 +607,11 @@ pub struct ModelRelease {
     /// Missing schema is not a release and cannot silently use fact-type tags.
     pub observation_schema: crate::observation::Schema,
 }
-/// Released rewarm contract. Every prior (start, outage, restart) is followed by
-/// `warmup_ns` of filtering without decisions; resting orders are cancelled
-/// while the model cannot decide.
+/// Protection while the model cannot decide. Recovery requires compatible
+/// posterior/history evidence; elapsed waiting and outage counts grant nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRecovery {
-    pub warmup_ns: u64,
-    /// Outages allowed per WAL; the next one latches ModelFault.
-    pub maximum_rewarms: u64,
     /// Lifetime of cancel intents prepared while the model cannot decide.
     pub cancel_ttl_ns: u64,
 }
@@ -786,10 +786,7 @@ impl ModelRelease {
                 .all(|b| b.is_ascii_hexdigit())
             || self.batch_labels.is_empty()
             || self.initial_flow.is_empty()
-            || self
-                .recovery
-                .as_ref()
-                .is_some_and(|r| r.warmup_ns == 0 || r.maximum_rewarms == 0 || r.cancel_ttl_ns == 0)
+            || self.recovery.as_ref().is_some_and(|r| r.cancel_ttl_ns == 0)
         {
             return Err("incomplete or incompatible fixed model release".into());
         }

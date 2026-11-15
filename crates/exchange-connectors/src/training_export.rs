@@ -204,11 +204,24 @@ impl Exporter {
     }
     /// One raw public message, applied at its receive time.
     pub fn public(&mut self, raw: &[u8], receive_ns: u64) -> Result<()> {
+        self.public_provenance(raw, receive_ns, None, None)
+    }
+    fn public_provenance(
+        &mut self,
+        raw: &[u8],
+        receive_ns: u64,
+        connection: Option<u32>,
+        wall_time_ns: Option<u64>,
+    ) -> Result<()> {
         self.clock(receive_ns)?;
-        if let Err(reason) = self
-            .session
-            .public_at(&mut self.engine, raw, receive_ns, receive_ns)
-        {
+        if let Err(reason) = self.session.public_provenance_at(
+            &mut self.engine,
+            raw,
+            receive_ns,
+            receive_ns,
+            connection,
+            wall_time_ns,
+        ) {
             count(&mut self.refused, &reason);
         }
         self.observe(receive_ns)
@@ -566,11 +579,18 @@ pub fn replay_evidence_wal(
             match input.kind.as_str() {
                 "public" => {
                     if let Some(raw) = &input.raw {
-                        exporter.public(raw.as_bytes(), input.receive_ns)?;
+                        exporter.public_provenance(
+                            raw.as_bytes(),
+                            input.receive_ns,
+                            Some(input.connection),
+                            input.wall_time_ns,
+                        )?;
                     } else {
-                        exporter.public(
+                        exporter.public_provenance(
                             &serde_json::to_vec(&input.payload).map_err(|e| e.to_string())?,
                             input.receive_ns,
+                            Some(input.connection),
+                            input.wall_time_ns,
                         )?;
                     }
                 }

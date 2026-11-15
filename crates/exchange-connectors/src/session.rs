@@ -119,14 +119,7 @@ impl Session {
             *binding.contract.units(),
             engine.state().config.maximum_book_levels,
         )?;
-        market.seed_sequence(
-            engine
-                .state()
-                .source_sequences
-                .get("public_book")
-                .map_or(0, |x| x.0),
-            engine.state().book.epoch,
-        );
+        market.seed_sources(engine.state())?;
         Ok(Self {
             binding,
             last_private_transport_ns: 0,
@@ -420,12 +413,14 @@ impl Session {
                 Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
             };
         }
-        if config.recovery.is_none()
-            && let Some(reason) = engine.state().model_unavailable.clone()
-        {
-            // No released recovery contract: an outage stays latched.
-            engine.apply(Event::ModelFault { reason })?;
-            return Ok(());
+        if engine.state().model_unavailable.is_some() {
+            // Missing causal history is not a fresh prior. A verified migration
+            // must reactivate the retained posterior before normal filtering.
+            return if self.decision_shadow {
+                Ok(())
+            } else {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+            };
         }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
@@ -457,11 +452,7 @@ impl Session {
                 .as_ref()
                 .ok_or("fixed model absent")?;
             if engine.state().continuous_state.is_none() {
-                let initial = if config.recovery.is_some() {
-                    artifact.rewarm(engine.state(), &config.initial, &received)?
-                } else {
-                    artifact.condition(engine.state(), &config.initial, &received)?
-                };
+                let initial = artifact.condition(engine.state(), &config.initial, &received)?;
                 engine.apply(Event::ObservedPrior {
                     initial: Box::new(initial),
                     model_hash: mm_core::joint::controller::fingerprint(&artifact.model)?,
@@ -518,12 +509,11 @@ impl Session {
                 .ok_or("command id overflow")?;
             // A scheduler that cannot plan (e.g. halted with a pending order) is
             // not model evidence; the driver surfaces it on its own call.
-            if Self::warm(engine, config, now_ns)
-                && (self.decision_shadow
-                    || matches!(
-                        engine.next_work(now_ns, id),
-                        Ok(Work::DecideContinuous { .. })
-                    ))
+            if self.decision_shadow
+                || matches!(
+                    engine.next_work(now_ns, id),
+                    Ok(Work::DecideContinuous { .. })
+                )
             {
                 if self.decision_shadow {
                     *self.shadow_proposal.borrow_mut() =
@@ -535,32 +525,15 @@ impl Session {
             Ok(())
         })();
         if let Err(reason) = result {
-            match &config.recovery {
-                None => {
-                    engine.apply(Event::ModelFault { reason })?;
-                }
-                // Already unavailable: retried on later evidence, nothing to record.
-                Some(_) if engine.state().continuous_state.is_none() => {}
-                Some(policy) if engine.state().model_outages >= policy.maximum_rewarms => {
-                    engine.apply(Event::ModelFault {
-                        reason: format!("model outage bound exhausted: {reason}"),
-                    })?;
-                }
-                Some(_) => {
-                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
-                }
+            // Unsupported observations must retain the conditional state and
+            // stop decisions; never replace it with an unconditional prior.
+            engine.apply(Event::ModelFault { reason })?;
+            if !self.decision_shadow {
+                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
             }
-        }
-        if !self.decision_shadow
-            && let Some(policy) = &config.recovery
-            && !Self::warm(engine, config, now_ns)
-        {
-            Self::cancel_resting(engine, policy.cancel_ttl_ns, now_ns)?;
         }
         Ok(())
     }
-    /// Lifetime of a withdrawal cancel: the released one, else the health TTL
-    /// (a legacy release has no recovery contract to state it).
     fn cancel_ttl_ns(engine: &Engine, config: &ModelIngress) -> Result<u64> {
         match &config.recovery {
             Some(policy) => Ok(policy.cancel_ttl_ns),
@@ -572,17 +545,6 @@ impl Session {
                 .checked_mul(1_000_000)
                 .ok_or_else(|| "health ttl overflow".into()),
         }
-    }
-    /// The posterior exists and has filtered for the released warm-up time.
-    fn warm(engine: &Engine, config: &ModelIngress, now_ns: u64) -> bool {
-        let Some(policy) = &config.recovery else {
-            return true;
-        };
-        engine
-            .state()
-            .continuous_since_ns
-            .and_then(|t| t.checked_add(policy.warmup_ns))
-            .is_some_and(|t| now_ns >= t)
     }
     /// While the model cannot decide, or cannot be confirmed usable, resting
     /// quotes are withdrawn through the cancel lane: cancels only, never a
@@ -702,11 +664,15 @@ impl Session {
         apply_ns: u64,
         public_transport: bool,
     ) -> Result<u64> {
-        let repeated = engine
-            .state()
-            .source_sequences
-            .get(&frame.source)
-            .is_some_and(|(seq, hash)| *seq == frame.sequence && *hash == frame.evidence_hash);
+        let repeated = engine.state().public_duplicate(&frame)?
+            || engine
+                .state()
+                .source_sequences
+                .get(&frame.source)
+                .is_some_and(|(seq, hash)| *seq == frame.sequence && *hash == frame.evidence_hash);
+        if repeated {
+            return Ok(engine.state().sequence);
+        }
         // Content is read from the canonical state before the batch: the
         // book its trades hit and the queue its fills came from.
         // A batch whose content cannot be quantized still reaches the core;
@@ -734,11 +700,19 @@ impl Session {
                 (signature, Some(content))
             })
             .unwrap_or_else(|e| (format!("unquantized:{e}"), None));
+        let metadata_only = frame
+            .facts
+            .iter()
+            .all(|f| matches!(f, mm_core::input::Fact::PublicObservation(_)));
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
             public_transport,
         })?;
+        if metadata_only {
+            self.refresh_health(engine, apply_ns)?;
+            return Ok(sequence);
+        }
         if !repeated {
             #[cfg(feature = "offline-tools")]
             if let Some(tap) = &mut self.tap {
@@ -769,23 +743,72 @@ impl Session {
         receive_ns: u64,
         apply_ns: u64,
     ) -> Result<Option<u64>> {
+        self.public_provenance_at(engine, raw, receive_ns, apply_ns, None, None)
+    }
+    pub fn public_provenance_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+        connection: Option<u32>,
+        wall_time_ns: Option<u64>,
+    ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
+        // Check exchange identity before touching parser cursors. Re-delivery
+        // after a restart is evidence of transport, not a second market event.
+        if let Ok(observation) = self.market.observation(raw) {
+            match engine
+                .state()
+                .public_sources
+                .get(observation.stream.source())
+                .map_or(Ok(false), |cursor| cursor.duplicate(&observation))
+            {
+                Ok(true) => return Ok(None),
+                Err(reason) => {
+                    engine.apply(Event::ModelFault {
+                        reason: reason.clone(),
+                    })?;
+                    return Err(reason);
+                }
+                Ok(false) => {}
+            }
+        }
         let mut next = self.market.clone();
+        next.sync_sequences(engine.state());
+        let mut facts_committed = false;
         // Any frame on the public connection proves it alive at `receive_ns`;
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
         let committed = (|| {
-            let Some(frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)? else {
+            let Some(mut frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)?
+            else {
                 self.refresh_health(engine, apply_ns)?;
                 return Ok(None);
             };
+            frame.wall_time_ns = wall_time_ns.unwrap_or(0);
+            for fact in &mut frame.facts {
+                if let mm_core::input::Fact::PublicObservation(observation) = fact {
+                    observation.connection = connection;
+                }
+            }
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when statistical observations are not supported. Do not
             // attach a placeholder ContinuousObservation without Delivered.
             // Commit adapter cursors only after the core accepts the frame.
             let kernel_health = self.kernel_health;
-            self.apply_frame(engine, frame, apply_ns, kernel_health)
-                .map(Some)
+            let (source, sequence, hash) = (
+                frame.source.clone(),
+                frame.sequence,
+                frame.evidence_hash.clone(),
+            );
+            let result = self.apply_frame(engine, frame, apply_ns, kernel_health);
+            facts_committed = engine
+                .state()
+                .source_sequences
+                .get(&source)
+                .is_some_and(|(seq, h)| *seq == sequence && *h == hash);
+            result.map(Some)
         })();
         match committed {
             // A frame without facts leaves the book unchanged but may still
@@ -795,7 +818,16 @@ impl Session {
                 Ok(sequence)
             }
             Err(reason) => {
-                self.last_public_transport_ns = previous;
+                if facts_committed {
+                    self.market = next;
+                } else {
+                    self.last_public_transport_ns = previous;
+                }
+                // A rejected source event cannot leave a previously usable
+                // model quoting through an unidentified gap or conflict.
+                engine.apply(Event::ModelFault {
+                    reason: format!("public evidence rejected: {reason}"),
+                })?;
                 Err(reason)
             }
         }
@@ -886,7 +918,19 @@ impl Session {
             delivered: None,
             continuous: None,
         };
-        let mut seq = next.canonical(engine, frame, apply_ns)?;
+        let source = frame.source.clone();
+        let evidence_hash = frame.evidence_hash.clone();
+        let result = next.canonical(engine, frame, apply_ns);
+        let committed = engine
+            .state()
+            .source_sequences
+            .get(&source)
+            .is_some_and(|(s, h)| *s == sequence && *h == evidence_hash);
+        if committed {
+            next.last_private_transport_ns = receive_ns;
+            *self = next.clone();
+        }
+        let mut seq = result?;
         if let Some((command_id, total, filled)) =
             correlated_cancelled_amendment(&self.binding, engine, &evidence)?
         {
@@ -925,7 +969,7 @@ impl Session {
             reason: reason.into(),
         })?;
         self.last_public_transport_ns = 0;
-        self.market.disconnect();
+        self.market.disconnect()?;
         Ok(())
     }
     pub fn transport_deadlines(&self, ttl_ns: u64) -> Option<(u64, u64)> {

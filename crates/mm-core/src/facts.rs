@@ -3,6 +3,16 @@
 use crate::{Result, Units};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+/// Public market funding forecast, never a settled account cash flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingForecast {
+    pub rate_atoms: i128,
+    pub rate_scale: u8,
+    pub next_funding_ms: u64,
+    pub event_ms: u64,
+    pub receive_ns: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficialMark {

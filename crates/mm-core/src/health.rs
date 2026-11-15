@@ -184,6 +184,12 @@ pub fn public(
 ) -> crate::Result<(FeedHealth, FeedHealth, FeedHealth)> {
     let book = if let Some(reason) = &state.book.invalid {
         FeedHealth::invalid(reason.clone())
+    } else if let Some(reason) = state
+        .public_sources
+        .get("public/depth")
+        .and_then(|s| s.gap.as_ref())
+    {
+        FeedHealth::invalid(reason.clone())
     } else {
         // A valid book stays current while the connection that carries it is
         // proven alive: a quiet market is not a stale book.
