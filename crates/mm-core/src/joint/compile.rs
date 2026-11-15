@@ -456,8 +456,9 @@ fn value_change(
                     largest = largest.max(d);
                     compared += 1;
                 }
-                (Err(a), Err(b)) if a.contains("value support") && b.contains("value support") => {}
-                (Err(e), _) | (_, Err(e)) if e.contains("value support") => {
+                (Err(a), Err(b))
+                    if qvi::outside_value_support(&a) && qvi::outside_value_support(&b) => {}
+                (Err(e), _) | (_, Err(e)) if qvi::outside_value_support(&e) => {
                     return Err(format!(
                         "value support differs at t={} mode {} {:?}: {e}",
                         slice.time, point.mode, point.coordinates

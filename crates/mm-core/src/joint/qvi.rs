@@ -8,6 +8,22 @@ use serde::{Deserialize, Serialize};
 
 /// Error of an interpolation at a finite state outside the mesh range.
 pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";
+/// Error of a value lookup at a time outside the released slices.
+pub const TIME_OUTSIDE_SUPPORT: &str = "time outside value support";
+/// Error of a value lookup at a state the released risk resources exclude.
+pub const RISK_OUTSIDE_SUPPORT: &str = "state outside risk-feasible value support";
+/// Error of a time interpolation between slices one of which is unsupported.
+pub const CROSSES_UNSUPPORTED: &str = "time interpolation crosses infeasible value support";
+/// Whether `error` says only that a finite (time, state) lies outside the
+/// value's support: the value there is unknown, which callers may treat as
+/// unsupported. Exact classification of the four support errors; every
+/// other error (a non-finite state included) is a fault.
+pub fn outside_value_support(error: &str) -> bool {
+    matches!(
+        error,
+        OUTSIDE_SUPPORT | TIME_OUTSIDE_SUPPORT | RISK_OUTSIDE_SUPPORT | CROSSES_UNSUPPORTED
+    )
+}
 /// Error of an interpolation at a NaN or infinite coordinate: a numerical
 /// fault, never an action that is merely unavailable.
 pub const NON_FINITE_STATE: &str = "non-finite continuous state";
@@ -116,15 +132,18 @@ pub trait InformationModel {
     fn exit_value(&self, _time: f64, _state: &State) -> Result<Option<f64>> {
         Ok(None)
     }
-    /// Whether an intervention with a finite outcome outside the mesh is
-    /// unavailable at that node (true) or fails the solve (false). Dropping
-    /// an action can only lower a value, so it is allowed where a lower
-    /// value is the conservative side (the full and gated values). The
-    /// no-new-risk baseline Ŵ ([`Restricted`]) must not be underestimated,
-    /// or the gate `Q - Ŵ` would admit too much: there it fails, and the
-    /// mesh has to be widened.
-    fn drops_off_mesh_interventions(&self) -> bool {
-        true
+    /// Whether intervention `action` at `state`, with a finite outcome
+    /// outside the mesh, is unavailable at that node (true; counted in
+    /// `ValueFunction::off_mesh_exclusions`) or fails the solve (false).
+    /// Dropping an action can only lower a value, so it is allowed where a
+    /// lower value is the conservative side. The no-new-risk baseline Ŵ
+    /// ([`Restricted`]) must not be underestimated, or the gate `Q - Ŵ`
+    /// would admit too much: there it always fails, and the mesh has to be
+    /// widened. The gated value Û ([`Gated`]) may drop only risk-increasing
+    /// actions, so its action set keeps every action of Ŵ wherever Ŵ is
+    /// solved (inclusion A_0 ⊆ A_U, needed for Û ≥ Ŵ).
+    fn drops_off_mesh_interventions(&self, _state: &State, _action: &str) -> Result<bool> {
+        Ok(true)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +453,15 @@ pub struct ValueFunction {
     pub slices: Vec<Slice>,
     pub largest_exit_rate: f64,
     pub error: ErrorBudget,
+    /// Interventions left out of this value because a finite outcome fell
+    /// off the mesh (counted per solve step, node and action). Each is an
+    /// action-domain gap with no known bound: a value with any is not
+    /// certified for admitting new risk (`ReadinessCertificate::value`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub off_mesh_exclusions: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 impl Domain {
     pub fn size(&self) -> Result<usize> {
@@ -1576,6 +1604,7 @@ pub fn solve(
         slices: Vec::new(),
         largest_exit_rate: 0.0,
         error: ErrorBudget::unknown(),
+        off_mesh_exclusions: 0,
     };
 
     let mut times: Vec<f64> = match fixed_times {
@@ -1924,7 +1953,6 @@ pub fn solve(
                     }
                 }
             }
-            let drops_off_mesh = model.drops_off_mesh_interventions();
             for &i in &closure_order {
                 if boundaries[i].is_some() || !model.viable(at, &states[i], false)? {
                     continue;
@@ -1955,13 +1983,21 @@ pub fn solve(
                         // no-new-risk baseline) the mesh is too small.
                         let stencil = match domain.weights_on_valid_mesh(&destination) {
                             Ok(stencil) => stencil,
-                            Err(error) if error == OUTSIDE_SUPPORT && !drops_off_mesh => {
+                            Err(error)
+                                if error == OUTSIDE_SUPPORT
+                                    && !model.drops_off_mesh_interventions(
+                                        &states[i],
+                                        &intervention.id,
+                                    )? =>
+                            {
                                 return Err(format!(
-                                    "intervention {} leaves the value mesh in the no-new-risk problem; widen the mesh",
+                                    "intervention {} leaves the value mesh where it may not be dropped (no-new-risk action); widen the mesh",
                                     intervention.id
                                 ));
                             }
                             Err(error) if error == OUTSIDE_SUPPORT => {
+                                output.off_mesh_exclusions =
+                                    output.off_mesh_exclusions.saturating_add(1);
                                 mass += probability;
                                 supported_outcomes = false;
                                 continue;
@@ -2027,7 +2063,7 @@ impl ValueFunction {
         let last = self.slices.last().ok_or("empty value function")?;
         let clock_tolerance = 8.0 * f64::EPSILON * time.abs().max(first.time.abs()).max(1.0);
         if time > first.time + clock_tolerance || time < last.time - clock_tolerance {
-            return Err("time outside value support".into());
+            return Err(TIME_OUTSIDE_SUPPORT.into());
         }
         // Slice times strictly decrease: the slices within the clock
         // tolerance form one run, and the first of them (in slice order) is
@@ -2042,7 +2078,7 @@ impl ValueFunction {
             .find(|s| (time - s.time).abs() <= clock_tolerance)
         {
             if !self_support(&self.domain, state, &slice.supported)? {
-                return Err("state outside risk-feasible value support".into());
+                return Err(RISK_OUTSIDE_SUPPORT.into());
             }
             return self.domain.interpolate(state, &slice.value);
         }
@@ -2053,7 +2089,7 @@ impl ValueFunction {
                 if !self_support(&self.domain, state, &pair[0].supported)?
                     || !self_support(&self.domain, state, &pair[1].supported)?
                 {
-                    return Err("time interpolation crosses infeasible value support".into());
+                    return Err(CROSSES_UNSUPPORTED.into());
                 }
                 let w = (time - pair[1].time) / (pair[0].time - pair[1].time);
                 return finite(
@@ -2144,7 +2180,7 @@ impl ValueFunction {
             }
             match self.value(future, destination, version) {
                 Ok(next) => value += probability * (reward + next),
-                Err(e) if e.contains("value support") => supported = false,
+                Err(e) if outside_value_support(&e) => supported = false,
                 Err(e) => return Err(e),
             }
         }
@@ -2222,7 +2258,7 @@ impl ValueFunction {
         let supported = |value: Result<f64>| -> Result<Option<f64>> {
             match value {
                 Ok(v) => Ok(Some(v)),
-                Err(error) if error.contains("value support") => Ok(None),
+                Err(error) if outside_value_support(&error) => Ok(None),
                 Err(error) => Err(error),
             }
         };
@@ -2347,7 +2383,7 @@ impl ValueFunction {
                 }
                 match self.value(time, state, &version) {
                     Ok(_) => {}
-                    Err(error) if error.contains("value support") => continue,
+                    Err(error) if outside_value_support(&error) => continue,
                     Err(error) => return Err(error),
                 }
                 let coarse = self.hold_values(model, &version, time, state, until, false)?;
@@ -2432,7 +2468,7 @@ impl ValueFunction {
                 }
                 match self.value(time, &destination, version) {
                     Ok(next) => candidate += probability * (reward + next),
-                    Err(error) if error.contains("value support") => supported = false,
+                    Err(error) if outside_value_support(&error) => supported = false,
                     Err(error) => return Err(error),
                 }
             }
@@ -2546,7 +2582,7 @@ impl ValueFunction {
         let restricted = match gate.restricted {
             Some((w, bound)) => match w.value(time, state, &version) {
                 Ok(v) => Some((w, finite(v)?, bound)),
-                Err(error) if error.contains("value support") => None,
+                Err(error) if outside_value_support(&error) => None,
                 Err(error) => return Err(error),
             },
             None => None,
@@ -2724,7 +2760,7 @@ impl ValueFunction {
             let start = self.slices.last().ok_or("empty QVI value")?.time;
             let at = match table.value(time, state, &version) {
                 Ok(v) => Some(finite(v)?),
-                Err(error) if error.contains("value support") => None,
+                Err(error) if outside_value_support(&error) => None,
                 Err(error) => return Err(error),
             };
             if let Some(at) = at
@@ -2833,8 +2869,8 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     fn version(&self) -> Result<String> {
         self.model.version()
     }
-    fn drops_off_mesh_interventions(&self) -> bool {
-        false
+    fn drops_off_mesh_interventions(&self, _state: &State, _action: &str) -> Result<bool> {
+        Ok(false)
     }
     fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
         self.model.viable(time, state, terminal)
@@ -3066,13 +3102,13 @@ fn gate_margins(
     }
     let w = match restricted.value(time, state, version) {
         Ok(w) => finite(w)?,
-        Err(error) if error.contains("value support") => return Ok(margins),
+        Err(error) if outside_value_support(&error) => return Ok(margins),
         Err(error) => return Err(error),
     };
     let batches = model.batches(time, state)?;
     let candidates = match value.candidates(model, version, time, state, dt, review, &batches) {
         Ok(c) => c,
-        Err(error) if error.contains("value support") => return Ok(margins),
+        Err(error) if outside_value_support(&error) => return Ok(margins),
         Err(error) => return Err(error),
     };
     for (choice, q, _, supported) in candidates {
@@ -3312,7 +3348,7 @@ impl<'a, M: InformationModel> Gated<'a, M> {
             Ok(points)
         }) {
             Ok(points) => points,
-            Err(error) if unsupported_operator(&error) || error.contains("value support") => {
+            Err(error) if unsupported_operator(&error) || outside_value_support(&error) => {
                 return Ok(Default::default());
             }
             Err(error) => return Err(error),
@@ -3363,6 +3399,9 @@ impl<'a, M: InformationModel> Gated<'a, M> {
 impl<M: InformationModel> InformationModel for Gated<'_, M> {
     fn version(&self) -> Result<String> {
         Ok(self.version.clone())
+    }
+    fn drops_off_mesh_interventions(&self, state: &State, action: &str) -> Result<bool> {
+        (self.increases_risk)(state, action)
     }
     fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
         self.model.viable(time, state, terminal)
@@ -3565,8 +3604,8 @@ pub fn largest_value_change(
                     largest = largest.max(finite((a - b).abs())?);
                     compared += 1;
                 }
-                (Err(a), Err(b)) if a.contains("value support") && b.contains("value support") => {}
-                (Err(e), _) | (_, Err(e)) if e.contains("value support") => return Ok(None),
+                (Err(a), Err(b)) if outside_value_support(&a) && outside_value_support(&b) => {}
+                (Err(e), _) | (_, Err(e)) if outside_value_support(&e) => return Ok(None),
                 (Err(e), _) | (_, Err(e)) => return Err(e),
             }
         }
@@ -3579,7 +3618,7 @@ fn unsupported_operator(error: &str) -> bool {
         error,
         "outward drift at unresolved truncation boundary"
             | "outward generator at unresolved truncation boundary"
-            | "continuous state outside value support"
+            | OUTSIDE_SUPPORT
             | "interpolation outside posterior simplex"
     )
 }
