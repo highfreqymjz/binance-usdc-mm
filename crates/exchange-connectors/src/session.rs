@@ -384,15 +384,6 @@ impl Session {
                     .state()
                     .continuous_time
                     .ok_or("posterior time absent")?;
-                if received.time <= last {
-                    if signature.is_some() {
-                        return Err(format!(
-                            "multiple model batches share a physical timestamp: signature={signature:?}, received={}, previous={last}",
-                            received.time
-                        ));
-                    }
-                    return Ok(());
-                }
                 let base = match signature {
                     Some(s) => config
                         .batch_labels
@@ -408,6 +399,30 @@ impl Session {
                 // baseline after an intervention, not the initial flow).
                 let label = artifact.observation_label(engine.state(), base.as_deref())?;
                 let flow_id = artifact.evidence_flow(engine.state(), &config.initial_flow);
+                let scheduled = artifact
+                    .model
+                    .modes
+                    .get(
+                        engine
+                            .state()
+                            .continuous_state
+                            .as_ref()
+                            .ok_or("posterior absent")?
+                            .mode,
+                    )
+                    .and_then(|mode| mode.flows.iter().find(|flow| flow.id == flow_id))
+                    .is_some_and(|flow| flow.scheduled.is_some());
+                // Equal model times: a zero-time conditional update for an
+                // event, nothing for a zero interval without one
+                // (`belief_qvi::evidence_step`); never a fault of the feed.
+                if !mm_core::joint::belief_qvi::evidence_step(
+                    last,
+                    received.time,
+                    label.as_deref(),
+                    scheduled,
+                )? {
+                    return Ok(());
+                }
                 engine.apply(Event::ContinuousEvidence {
                     flow_id,
                     label,
@@ -1413,11 +1428,6 @@ impl Session {
                 &config.support,
                 config.maximum_market_age_ns,
             )?;
-            if received.time <= model_time {
-                return Err(format!(
-                    "recovery batch {sequence} does not advance model time"
-                ));
-            }
             let mut conditioned = after.clone();
             conditioned.continuous_state = Some(information.clone());
             conditioned.continuous_time = Some(model_time);
@@ -1429,6 +1439,17 @@ impl Session {
                 .get(information.mode)
                 .and_then(|mode| mode.flows.iter().find(|flow| flow.id == active_flow))
                 .is_some_and(|flow| flow.scheduled.is_some());
+            // The live filter's rule, so recovery reproduces it exactly.
+            if !mm_core::joint::belief_qvi::evidence_step(
+                model_time,
+                received.time,
+                label.as_deref(),
+                scheduled,
+            )
+            .map_err(|e| format!("recovery batch {sequence}: {e}"))?
+            {
+                return Ok(());
+            }
             let (next, log_likelihood) = match (scheduled, label.as_deref()) {
                 (true, None) => (information.clone(), 0.0),
                 (true, Some(label)) => artifact.propagation_model().receive(

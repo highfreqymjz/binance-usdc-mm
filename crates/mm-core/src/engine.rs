@@ -3001,9 +3001,6 @@ impl State {
                 let start = self
                     .continuous_time
                     .ok_or("continuous filter clock missing")?;
-                if received.time <= start {
-                    return Err("duplicate or backward continuous evidence".into());
-                }
                 if self.continuous_flow.as_deref() != Some(flow_id.as_str()) {
                     return Err("observation is conditioned on a different active flow".into());
                 }
@@ -3016,6 +3013,14 @@ impl State {
                     .get(initial.mode)
                     .and_then(|m| m.flows.iter().find(|f| &f.id == flow_id))
                     .is_some_and(|f| f.scheduled.is_some());
+                if !crate::joint::belief_qvi::evidence_step(
+                    start,
+                    received.time,
+                    label.as_deref(),
+                    scheduled,
+                )? {
+                    return Err("zero-length evidence interval without an event".into());
+                }
                 let (next, log_likelihood) = match (scheduled, label.as_deref()) {
                     (true, None) => (initial.clone(), 0.0),
                     (true, Some(label)) => {
