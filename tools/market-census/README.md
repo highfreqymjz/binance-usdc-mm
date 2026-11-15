@@ -1,22 +1,7 @@
-# 币安公开行情录制
+# Legacy market-census（待合并后删除）
 
-在允许连接币安的采集主机运行。REST 普查用于筛选产品，逐事件录制用于盘口重建、模型诊断和历史回放。从本目录执行，显式指定产品、数据源和输出目录。
+本目录是旧的 Binance 公开行情独立录制/重建工具，**不是最终系统的第三条数据流、运行模式或模型校准服务**。最终架构要求真实行情只能通过 `exchange-connectors` 的唯一接入和 `mm-core` 的 Canonical Facts/联合观测进入 Shadow/Real，见 [最终设计](../../docs/FINAL_SYSTEM_DESIGN.md) §2、§9、§17。
 
-```sh
-python3 collect.py --symbols BTCUSDC --hours 1 --out ./data/census
-python3 record_l2.py --bn BTCUSDC --duration 1h --out ./data/l2
-python3 l2book.py report ./data/l2
-```
+当前目录仍可能有历史真实记录的读取、数据缺口诊断等有用功能；代码清理前先核对实际调用者与可替换的 Connector 接入，防止丢失证据和真实统计标注。随后删除重复 Python 采集器、旧 `l2book` Replay/离线报表及此 README，不创建一个新的持久数据平台。**本页不再建议启动第二个常驻采集进程**，也不把公开 L2 推断为自有队列/订单成交或策略盈利。
 
-### Binance USDⓈ-M 来源（`bn` 和 `bm`）
-
-默认录制 BTCUSDC；用 `--bn BTCUSDC,ETHUSDC` 或 `--bn default`（BTCUSDC、ETHUSDC、SOLUSDC、XRPUSDC、BNBUSDC、DOGEUSDC、BTCUSDT、ETHUSDT）开启。**这台 Mac 访问 Binance 返回 451，不要在这里运行**；只在允许连接 Binance 的服务器上用。不带密钥。
-
-- WebSocket 分两条连接，记成两个来源：`bn` 连 `wss://fstream.binance.com/public/stream`，每个品种订阅 `@depth@100ms`、`@bookTicker`；`bm` 连 `wss://fstream.binance.com/market/stream`，订阅 `@aggTrade`、`@markPrice@1s`。各发一条 `SUBSCRIBE`，期望 1 个确认（`{"result":null,"id":1}`）；其他回复记为 `sub_error`。`bm` 检查每个品种的 aggTrade id `a` 逐条加 1，跳号写 `gap`（`kind=agg_trade_id`）。
-- 连续性：每条 `depthUpdate` 的 `pu` 必须等于同品种上一条的 `u`，否则写 `gap`（`kind=depth_pu`），并请求新快照。重连后从头计算。
-- REST 深度快照（`/fapi/v1/depth?limit=1000`）由一个后台线程取：每条连接第一条增量之后、每次缺口之后，以及每 `snap_every_s`（默认 900 秒）一次。成功时写 `snapshot` 标记，带品种 `s`、取回时刻 `sw`/`sm` 和原文 `body`；失败写 `snapshot_failed`，30 秒后重试。
-- 交易所时间：`data.E`（毫秒），用于接收延迟；`depthUpdate`、`aggTrade` 参与延迟重连判断。
-
-`l2book.BNReplay` 按官方文档“How to manage a local order book correctly”重建盘口：盘口无效期间的增量先缓存；`snapshot` 标记（lastUpdateId = L）载入盘口后，丢掉 u < L 的增量，第一条处理的增量必须 U ≤ L ≤ u，否则记 `bridge` 并等下一个快照；之后每条 `pu` 必须等于上一条 `u`，否则记 `gap`；数量是绝对值，0 删除该价位。盘口有效时到达的周期快照不用于重建，只作为 `check` 事件：若最后处理的 u 恰好等于它的 L，就逐档比较。`connect`/`disconnect`/`clock_jump` 让所有盘口失效。
-
-为什么分两条连接：2026-11-13 的服务器样本 `bn-20261113-03-r1794538881`（5.2 分钟，8 个品种）是用旧版在 `wss://fstream.binance.com/stream` 上一条连接订阅全部四种流录的，订阅得到了确认，但样本里只有 `depthUpdate` 和 `bookTicker`，**没有一条 `aggTrade` 或 `markPriceUpdate`**。官方文档的盘口流页面只列出 `/public` 路由；仓库生产代码（`crates/exchange-connectors/src/lib.rs` 的 `public_websocket_routes`）按文档把 aggTrade 和 markPrice 放在 `/market`。改成两条连接后**还没有在实网上验证**，第一次在服务器上运行时先确认 `bm` 文件里确实有这两类消息。盘口用 `BNReplay(iter_records(root, "bn"))` 重建；成交和 mark 在 `bm` 文件里。
+原始历史样本的来源证明如仍被真实数据校准所引用，应在唯一证据链中迁移/存档，不能简单删掉尚未核销的样本。当前交付差距见 [实施状态](../../docs/IMPLEMENTATION_STATUS.md)，任务由 [总控 #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 管理。
