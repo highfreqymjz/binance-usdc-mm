@@ -1,42 +1,47 @@
 # Binance USDC 永续做市系统
 
-生产目标：Binance USDⓈ-M、单个 USDC 永续交易对，一个做市主进程；无人值守真实资金还需要独立 watchdog。唯一规范是 [最终设计](docs/FINAL_SYSTEM_DESIGN.md)。
+最终目标：**一个 `mm-core`、一个 `exchange-connectors`、Shadow Run 和 Real Run 两种模式**。首版只实现 Binance USDⓈ-M 单个 USDC 永续交易对。目标是同一联合模型在合法、风险及真实净经济约束内主动争取高成交量；不保证盈利。
 
-## 当前边界
+**文档权威：**[最终设计](docs/FINAL_SYSTEM_DESIGN.md) → [当前实施状态](docs/IMPLEMENTATION_STATUS.md) → [运行手册](docs/OPERATIONS.md) → [部署说明](deploy/README.md) → [协作规则](AGENTS.md)。任务以[总控 #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)为唯一主线。
 
-目标生产路径：币安 adapter 将原生消息转换为 canonical 事实 → 观测与联合后验 → 固定继续价值下的有限动作比较 → Proposal → 风控、WAL、预算和 fencing → 执行 → 账户账务。
+## 最终架构
 
-已存在共享内核、币安协议实现、观测反应器、发布工具、恢复和保护路径。服务器脚本 `mm-shadow-run` 仍以 `serve` 运行公开 Recorder，不加载模型，也不是 Decision Shadow。独立 `exchange-connectors shadow` 命令要求有效的哈希校验 ModelRelease，硬性禁止私有流、执行配置及控制 socket，并在同一 Core 上记录不发送的 QVI 候选；它不会生成订单状态。标准完整联合模型发布包、真实服务器连续运行和因果延迟/支持域验收尚未完成；不能把候选日志记作真实成交或盈利证据。完整订单生命周期 Replay、Binance 实网和经济验收也未完成；具体缺口只维护在 [实施状态](docs/IMPLEMENTATION_STATUS.md)。live `exchange-connectors`、feature-gated `exchange-offline` 和 opt-in `mm-sim-replay` 的边界见[运行边界图](docs/RUNTIME_BOUNDARIES.md)。不将合成示例或模拟 PnL 视为真实市场或盈利证据。
-
-模型诊断只读消费实时行情或真实录制事件，比较预测与随后可见的结果。录制事件经 Binance decoder、Session 和 Engine 复核当时可见状态；仅公开录制无法重建私有订单生命周期或账户事实。
-
-## 当前工作区
-
-| 目录 | 保留职责 |
-|---|---|
-| `crates/exchange-connectors` | 主程序、协议适配、Session、调度、持久发送门、恢复和 watchdog |
-| `crates/mm-core` | 唯一事实内核、精确账务、订单状态机、风控、WAL、联合模型和 QVI |
-| `crates/mm-sim` | 显式启用的录制数据导出、校准和数值 Oracle；不包含合成市场、虚拟成交或假设队列估计 |
-| `tools/market-census` | 仅按需的历史数据质量与研究工具；不安装独立常驻服务，不是第三运行模式 |
-| `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
-| `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
-
-生产不运行训练、全域求解或策略晋级作业。`core-model`、`core-kernel`、`mm-sim-replay` 和 `account-economics` 是离线工具，不是并行实盘策略入口。旧的固定价差/库存敏感 runner、合成市场、虚拟 Venue、配对模拟收益以及从公开行情推断自有成交的队列/markout估计已从源码移除；独立账务、统计和有限时域 Oracle 只用于离线数值检查，不产生策略盈利证据。
-
-`mm-sim-replay calibrate-release` 只接受通用 `release_calibration::Plan`；Plan 可声明 diffusion、mean-reverting/OU、Hawkes、延迟和观测似然拟合目标。它不读取假设队列成交，也不从公开行情生成 adverse-selection 校准值；发布模板中已有的 adverse-selection 参数不会被本命令拟合，不能声称已获真实自有成交数据支持。显式要求拟合但数据无法识别的目标会使校准失败；未声明的参数仍沿用模板值，不能视为已校准。旧 quote-edge 构造器仅留在 `offline-tools + test` 的执行管线夹具，不进入普通库或生产 CLI。正式模型发布仍由 `exchange-offline build-release` 生成、由 `exchange-offline verify-release` 校验并可重建制品。设计 §16.3 要求的完整联合模型、动作条件财富/转移核、继续价值误差证据及时间外验证尚未全部接通或由目标数据证明，当前制品不得据此标为生产完成。
-
-## 公开只读入口
-
-```sh
-cargo run -p exchange-connectors -- --venue binance --environment live --symbol BTCUSDC query instruments
-cargo run -p exchange-connectors -- --venue binance --symbol BTCUSDC serve --config examples/binance-service.json
+```text
+Binance public/private/REST + real API fees, rules, budgets, account
+        |
+exchange-connectors: network, timestamps, protocol, true account evidence
+        |
+mm-core: canonical facts / book / QR-Hawkes / Bayesian / joint QVI
+         joint adaptive layers: price, quantity, number, TTL, cancel/replace
+         risk / wealth / WAL / orders FSM / latency / incidents
+        |
+        +-- Shadow Run: real evidence and no-send candidate decisions
+        |
+        +-- Real Run: separately authorized real orders -> private fills/ledger
+                 + independent watchdog / deadman / cancel all / reconcile
 ```
 
-BTCUSDC 是示例，不是最终选币结果。服务示例使用合成规则、交易能力关闭，不能改一个开关直接实盘。公开工具不需要账户凭据。
+### 必须遵守
 
-## 使用入口
+1. **所有 Binance 能权威提供的动态事实都从真实 API 获取**，包括账户实际费率、合约过滤器、资金费、限额、真实资金/仓位和所有已知订单；数据有来源/有效期，不拿示例值补全未知项。
+2. 统一 QVI 实时决定双方挂单的层数、每层价/量、计划寿命/复核点和管理动作；在有安全及保守净经济资格时积极追求真实成交量。无固定 TTL/spread fallback、RL、生产在线训练或自动模型晋级。
+3. Shadow 必须技术上无下单能力；Real 必须用户单独批准资金、风险、交易产品、保护与退出政策，不能因模型通过而自动开单。
+4. 发生卡死或关停时停止新增、触发交易所 deadman / watchdog / Cancel All / 核对订单，必要时经许可 reduceOnly。**撤单请求不是零活动订单确认，零挂单也不是零仓位**。
+5. 普通全量 Debug 默认保留 60 秒并有容量上限；真实 WAL 和异常证据独立保留，逐阶段测量 Receive→Proposal/Send/ACK。首轮 P99.9 目标 5ms / 10ms，**尚未实测**。
+6. 本地开发、兼容 Linux 环境构建不可变二进制、目标机 Shadow、独立授权 Real；不建立 CI、第二测试平台、策略 Replay、虚拟交易或假成交盈利框架。
 
-- [最终设计](docs/FINAL_SYSTEM_DESIGN.md)规定目标行为、模型和交付条件。[实施状态](docs/IMPLEMENTATION_STATUS.md)列出当前已有能力及阻断项。
-- [运行手册](docs/OPERATIONS.md)包含连接命令、配置、启停恢复和执行故障验收矩阵。[配置示例](examples/README.md)、[首次连接清单](examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)和[公开采集部署](deploy/README.md)随部署工具分发。
-- [行情录制](tools/market-census/README.md)和[离线工具](crates/mm-sim/README.md)说明各自工具的实际输入输出。
-- 任务认领、提交和审核规则见[协作要求](AGENTS.md)。
+## 当前代码与目标的区别
+
+**当前 `Cargo.toml` 仍含 `crates/mm-sim`，并非已经完成两个 crate 的迁移。** 现有 `exchange-connectors serve` 使用公开配置时仅是 Recorder（录制/事实处理），不是完整 QVI Shadow。另有 `shadow` CLI，要求合格、经 SHA 绑定的 ModelRelease 才能进行完整候选诊断；当前未证实存在已校准完整的联合发布包。目标服务器上的实际 Maker 资格、执行恢复/撤单、模型后验和经济有效性也尚未完成端到端验收。
+
+旧 `mm-sim`、`mm-sim-replay`、离线 Oracle、重复采集/部署与旧模拟夹具都是 §17 规定的**待清理过渡物**，不再是允许的最终架构。已经存在的订单 WAL/恢复读取、真实私有事实和风控禁止随之删除。当前状态详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+
+## 当前只读示例（仅用于理解接口）
+
+```sh
+cargo build --locked --release -p exchange-connectors
+target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC query instruments
+target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC serve --config examples/binance-service.json
+```
+
+`BTCUSDC` 仅是示例；`examples/` 配置包含合成值、默认关闭交易能力，不能改个开关就作真实订单配置。真正的 Shadow/Real 部署、动态 API 初始化、模型准入和停止恢复必须按最终设计实现并在真实目标环境验收。
