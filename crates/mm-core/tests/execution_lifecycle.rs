@@ -290,7 +290,7 @@ fn each_batch_log_likelihood_is_written_to_the_journal() {
     assert!((record.cumulative - expected.iter().sum::<f64>()).abs() < 1e-6);
     // Offline: the journal alone gives the per-batch series.
     let reader =
-        mm_core::journal::FileReader::open(&core.dir.path().join("wal"), 1 << 24, None).unwrap();
+        mm_core::journal::FileReader::open(&core.dir.path().join("wal"), 1 << 24).unwrap();
     let series: Vec<f64> = reader
         .map(|r| r.unwrap().payload)
         .filter_map(|p| p.get("ContinuousEvidence")?.get("log_likelihood")?.as_f64())
