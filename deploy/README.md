@@ -1,67 +1,40 @@
-# Binance 公开只读采集部署
+# Binance 生产部署：目标架构与当前安装器的差距
 
-这里部署 Binance 公开行情 Recorder；不交付私有账户、真实订单权限或实盘 watchdog。独立 `exchange-connectors shadow` 是 no-send QVI 入口，必须显式提供完整有效的 ModelRelease。`mm-decision-shadow@` 提供该入口的独立 systemd 部署包装；它不生成或校准模型，也不把 Recorder 冒充 Decision Shadow。标准完整联合模型发布包和目标主机验收仍未完成。
+本页按照[最终设计 §15–17](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标。**当前 `deploy/` 仍是公开 Recorder/Decision Shadow 的双安装脚手架，不能当已验收的 Real 生产安装器**；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
 
-`mm-shadow-run` 要求 `private=false`，没有 execution、control_socket 或任何模型发布配置，交易能力关闭；它只是 Recorder。`mm-decision-shadow-run` 则要求 `private=false`、无 execution/control socket、所有交易能力关闭，并要求 hash 绑定的 `model_release_file` 位于该实例目录；启动器与 `shadow` 进程分别校验安全边界，服务端再校验 release 内容及完整性。release 缺失、哈希不符或模型结构不完整时启动失败。Recorder 与 Decision Shadow 应使用不同实例目录和 WAL。合约规则示例必须根据 Binance 实际 exchangeInfo 生成；不能直接启用账户或交易。
+## 最终部署合同
 
-## 安装
+- **Linux Release Build**：本地开发；在与目标服务器 CPU/ABI 一致的 Linux 构建环境使用锁定 Rust toolchain / Cargo.lock / Release profile 产生不可变二进制。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
+- **双 crate、双运行模式**：最终只安装 `mm-core` 嵌入的 `exchange-connectors` 主二进制。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三策略。
+- **不可变 Release**：二进制 SHA、代码提交、配置 schema、模型/继续价值 SHA、风险委托、Binance 最新规则/费率身份与权限共同构成发布 manifest；交易所事实必须在启动时重新从 API 获取，不因 manifest 就认定永久有效。
+- **部署目录**：`/opt/mm/releases/<sha>/`、`/opt/mm/current`、`/etc/mm/`、`/var/lib/mm/model/`、`/var/lib/mm/state/`、`/var/lib/mm/logs/{rolling,incidents,reports}`；凭据最小权限，不入 Git 或日志。
+- **保护**：Real 首单前启用 Binance 交易所 `countdownCancelAll`，独立 watchdog 已可接管/Cancel All/查询；停止后必须核验普通及适用条件/Algo 订单和真实仓位。`Clean` 只有真实核账才可声明，无法联系交易所则保留 `Unclean`。
+- **日志**：正常完整 Debug 默认 60 秒（可 30–60 秒）有界循环；关键交易 WAL 与异常前后证据独立留存。分段记录 Receive→Proposal→Send/ACK、因果和交易所时间，真实 P99.9 目标不是当前实测。
+- **升级**：先 Freeze 新风险→撤单/核账→核验剩余仓位/UNKNOWN、模型和 WAL 兼容→上传不可变版本→目标机 Shadow→单独人工授权 Real。软件回滚不会撤销真实订单。
+- **不运行 CI/模拟场**：Linux 服务器上的真实 Shadow 和必要安全/性能检查按风险人工执行；没有 GitHub Actions、策略 Replay、虚拟订单或盈利回测。
 
-需要 Linux、systemd、Rust（MSRV 1.94）、C 工具链、Python 3.9+ 和 chrony。普通用户构建，独立服务用户运行；安装脚本不会启动服务，也不覆盖已有账户配置或数据。
+## 当前安装器实际行为（不是最终验收）
+
+当前 `deploy/bin/mm-install.sh` 仍会安装：
+
+- `exchange-connectors`，以及独立 `exchange-offline`；
+- `mm-shadow-run` + `mm-shadow@.service`（只读 Recorder、使用 `serve`）；
+- `mm-decision-shadow-run` + `mm-decision-shadow@.service`（要求 SHA 绑定的完整 Release，使用 `shadow`）；
+- `mm-sim` 包提供的旧 `account-economics` 二进制。
+
+**当前没有经核验的完整联合 Release，也没有已经完整交付的 Real + watchdog 安装/接管链。** 因此不能因为安装成功便声称拥有完整 QVI Shadow，更不能开启真实资金。旧安装器下一步应在总控 #107 的部署子任务中完成精简、迁移和删除；当前文档不凭空描述不存在的 CLI/服务名称。
+
+### 目前可执行的只读源码构建/查询
 
 ```sh
 cargo build --locked --release -p exchange-connectors
-cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline
-cargo build --locked --release -p mm-sim --bin account-economics
-sudo useradd --system --home-dir /var/lib/mm --shell /usr/sbin/nologin mm
-sudo deploy/bin/mm-install.sh --no-build
-sudo systemctl daemon-reload
+target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC query instruments
 ```
 
-安装器提供 `--dry-run`、`--prefix`、`--unit-dir`、`--config-dir`、`--state-root`、`--user`、`--target-dir`。安装 live `exchange-connectors` 与离线运维 `exchange-offline` 二进制、Shadow 包装脚本、Binance 示例及两个 Shadow systemd 模板，并记录提交与二进制 hash。独立 `mm-census` 常驻服务已退出默认部署；`tools/market-census` 仅作为仓库内按需离线研究工具，不与 Shadow 并行部署。
+`BTCUSDC` 为命令示例。必须在账户/区域允许访问 Binance 的主机运行；451/403 是阻断，不得改域名绕过。合约/额度/手续费均以真实 API 为准，而非 `examples/` 的合成值。
 
-## 首次 Binance 公开连接
+首次公开连接、账户只读核验参考[首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)。配置信息见[示例目录说明](../examples/README.md)。如果需要运行当前现有两个 Shadow 脚本，先检查脚本和[运行手册](../docs/OPERATIONS.md)，明确 Recorder 与 Decision Shadow 的真实差异，不要让它们复用同一 WAL 或把公开数据候选写成已发订单。
 
-先完成 [Binance 首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md) 的公开只读部分，记录实际结果。
+## 最终部署交付完成条件
 
-BTCUSDC 仅作路径示例；单交易对最终选择及规则必须明确记录。
-
-```sh
-sudo -u mm mkdir -m 0750 /var/lib/mm/binance-BTCUSDC
-sudo -u mm /opt/mm/bin/exchange-connectors --venue binance --environment live --symbol BTCUSDC \
-  query instruments --state-dir /var/lib/mm/binance-BTCUSDC > /tmp/binance-instruments.json
-sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC \
-  --instruments /tmp/binance-instruments.json \
-  --example /opt/mm/share/examples/binance-shadow.json --out /var/lib/mm/binance-BTCUSDC
-```
-
-`mm-mkconfig` 从原生合约规则精确生成 tick/lot/乘数/数量和预算维度；拒绝非 USDC 永续、错误状态或不能精确表示的规则。保留输入规则文件的 hash。已有配置默认拒绝覆盖；规则变更后不得强行沿用身份不一致的 WAL。
-
-在 `/etc/mm/binance-BTCUSDC.env` 设置 `VENUE=binance`、`SYMBOL=BTCUSDC`、`ENVIRONMENT=live`。确认规则、时钟、空间、留存和首次连接证据后，才可由操作者启用 `mm-shadow@binance-BTCUSDC`。
-
-## 启动 Core Decision Shadow
-
-Decision Shadow 需要经过真实数据校准、`build-release` / `verify-release` 校验并审查的完整联合 `ModelRelease`。仓库当前没有可作为生产模型的标准完整 release；在此发布链完成前，下面的服务会因缺少/不合格模型拒绝启动。不得使用合成 fixture、模拟或回测输出替代这项前置条件。
-
-准备独立实例，例如 `/var/lib/mm/binance-BTCUSDC-decision`，并为其单独创建 `/etc/mm/binance-BTCUSDC-decision.env`。以公开 Recorder 配置为基础生成该实例的 config，确认 WAL/stop 路径全部指向此新目录，并在 `model_release_file` 中填写该目录内 release 的绝对路径、文件 SHA-256 和字节上限；删除 `model_release`、`execution`、`control_socket`，保持 `private=false` 与所有交易能力关闭。先对 release 执行 `exchange-offline verify-release`，再启动独立 unit：
-
-```sh
-sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC-decision
-```
-
-Decision Shadow 仅将真实公开事件送入 `mm-core`，记录 no-send QVI Proposal；它不创建订单生命周期，也不授权真实发送。持续运行、日志延迟/完整性及目标主机资源仍须单独验收。两种服务不能共用 WAL 或运行目录。
-
-## 运维工具
-
-`exchange-connectors` 是 live 服务和只读查询入口。证据报告、WAL 检查/基准及发布制品校验由独立 `exchange-offline` 提供；该二进制以 `--no-default-features` 构建，不包含订单发送入口。录制观察导出与离线校准由 `mm-sim-replay` 提供，按需构建运行，不由部署包安装；它不包含假设撮合或完整订单生命周期 Replay，也不是在线 QVI Decision Shadow。只读账户经济评价工具 `account-economics` 归 `mm-sim` 包构建，由安装器作为离线运维工具安装。手动运行连接器离线命令时使用 `--venue binance --symbol <symbol>` 前缀。systemd 服务始终指向 live 二进制。
-
-- `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
-- `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。
-- `mm-report.py`：整理运行状态与证据报告；不把合成或公开成交当账户收益。
-
-## 升级与数据
-
-部署包内的首次连接清单和配置说明在 `share/examples/`，运行手册、实施状态和最终设计在 `share/docs/`。
-
-先停止对应实例、保留原始配置与 WAL、记录旧新版本和 hash，再按 [运行手册](../docs/OPERATIONS.md) 处理状态版本和恢复。日志保留、轮换及空间预算必须按目标主机测量。不得清空 WAL 来绕过恢复失败。
-
-私有对账、实际费率、主服务与独立 watchdog 的配置/安装/接管/退出/回滚是尚待完成的交付，见 [实施状态](../docs/IMPLEMENTATION_STATUS.md)。
+`mm-install.sh` 或其唯一替代物不再编译/安装 `mm-sim`、第二套 Shadow、过时的 `RUNTIME_BOUNDARIES` 统计报告和其他研究工具；能安装不可变二进制、单 Shadow、受权 Real 与受限 watchdog，能安全停止/恢复/回滚，能输出实际延迟、资金和事故状态。**直到代码和目标服务器都满足，部署状态仍是 NotVerified。**
