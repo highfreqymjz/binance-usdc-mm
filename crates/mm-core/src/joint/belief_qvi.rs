@@ -123,9 +123,10 @@ impl Affine {
                     {
                         return Err("Hawkes coordinate map dimension mismatch".into());
                     }
-                    let memory = super::hawkes::Memory {
-                        time: 0.0,
-                        h: memory_axes
+                    let memory = super::hawkes::Memory::from_state(
+                        parameters,
+                        0.0,
+                        memory_axes
                             .iter()
                             .map(|r| {
                                 r.iter()
@@ -137,7 +138,7 @@ impl Affine {
                                     .collect()
                             })
                             .collect::<Result<_>>()?,
-                    };
+                    )?;
                     let features = features
                         .iter()
                         .map(|f| f.at(x))

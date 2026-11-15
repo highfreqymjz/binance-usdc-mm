@@ -598,10 +598,7 @@ pub fn build_from_model(
             continue;
         }
         let h = value(&idx);
-        let current = Memory {
-            time: memory.time,
-            h: h.clone(),
-        };
+        let current = Memory::from_state(p, memory.time, h.clone())?;
         let mut variance = 0.0;
         // Decay transitions.
         for j in 0..channels {
@@ -839,10 +836,7 @@ mod tests {
                 },
             }],
         };
-        let memory = Memory {
-            time: 0.0,
-            h: vec![vec![6.0]],
-        };
+        let memory = Memory::from_state(&p, 0.0, vec![vec![6.0]]).unwrap();
         let grid = MemoryGrid {
             levels: vec![vec![(0..=80).map(|i| i as f64 * 0.5).collect()]],
         };
