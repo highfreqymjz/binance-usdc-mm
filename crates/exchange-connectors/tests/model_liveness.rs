@@ -1,9 +1,6 @@
 //! Released-model liveness under real-looking market motion: support contract,
 //! recoverable unavailability, rewarm and restart. Synthetic loopback only.
-use exchange_connectors::{
-    execution::Binding,
-    session::Session,
-};
+use exchange_connectors::{execution::Binding, session::Session};
 use mm_core::{
     contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     engine::{AccountHealth, Config, Engine, Event},

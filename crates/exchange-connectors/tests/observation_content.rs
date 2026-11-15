@@ -2,10 +2,7 @@
 //! model, documentation-shaped Binance messages and made-up quantities: it
 //! shows the information path, not a calibrated law, and is not verified
 //! against a live venue.
-use exchange_connectors::{
-    execution::Binding,
-    session::Session,
-};
+use exchange_connectors::{execution::Binding, session::Session};
 use mm_core::{
     contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     engine::{Config, Engine},

@@ -1,8 +1,5 @@
 //! End-to-end synthetic released model ingestion; no sockets or credentials.
-use exchange_connectors::{
-    execution::Binding,
-    session::Session,
-};
+use exchange_connectors::{execution::Binding, session::Session};
 use mm_core::{
     contracts::{ModelRelease, ReleaseBuild, SupportDomain},
     engine::{AccountHealth, Config, Engine, Event},
