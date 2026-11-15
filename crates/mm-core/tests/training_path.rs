@@ -172,7 +172,7 @@ fn offline_per_batch_log_likelihood_equals_the_live_kernel() {
         initial: template,
         start: 1.0,
         received,
-        observation: rules,
+        observation: rules.to_vec(),
         initial_features,
     };
     let offline = score(&model, std::slice::from_ref(&sequence), &options(), 100).unwrap();
@@ -189,20 +189,20 @@ fn offline_per_batch_log_likelihood_equals_the_live_kernel() {
             .unwrap()
             .coordinates
     );
-    // The legacy path (no features) scores a different likelihood: the
-    // reference never reaches it.
-    let mut legacy = sequence;
-    legacy.initial_features.clear();
-    legacy.observation.clear();
-    legacy.initial.coordinates[1] = 100.0;
-    for r in &mut legacy.received {
+    // A deliberately unconditioned mathematical counterexample scores a
+    // different likelihood; it is not a released production fallback.
+    let mut unconditioned = sequence;
+    unconditioned.initial_features.clear();
+    unconditioned.observation.clear();
+    unconditioned.initial.coordinates[1] = 100.0;
+    for r in &mut unconditioned.received {
         r.features.clear();
     }
-    let legacy = score(&model, &[legacy], &options(), 100).unwrap();
+    let unconditioned = score(&model, &[unconditioned], &options(), 100).unwrap();
     assert!(
-        (legacy.log_likelihood - offline.log_likelihood).abs() > 1e-6,
-        "legacy {} vs conditioned {}",
-        legacy.log_likelihood,
+        (unconditioned.log_likelihood - offline.log_likelihood).abs() > 1e-6,
+        "unconditioned {} vs conditioned {}",
+        unconditioned.log_likelihood,
         offline.log_likelihood
     );
 }
