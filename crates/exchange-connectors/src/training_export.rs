@@ -30,7 +30,7 @@
 //! Synthetic and replayed data are not production evidence: a dataset says
 //! what the recorded public feed looked like, not that any order would
 //! have been filled.
-use exchange_connectors::{
+use crate::{
     Result,
     execution::Binding,
     session::{ObservationTap, Session},
@@ -264,7 +264,7 @@ impl Exporter {
     /// The session's model-ingestion gates, in its order.
     fn accept(
         &mut self,
-        batch: &exchange_connectors::session::TappedBatch,
+        batch: &crate::session::TappedBatch,
         now_ns: u64,
     ) -> Result<()> {
         let state = self.engine.state();
@@ -336,7 +336,7 @@ impl Exporter {
     ) -> Result<Dataset> {
         self.end("end_of_recording");
         let spec_sha256 =
-            exchange_connectors::hash(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
+            crate::hash(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
         Ok(Dataset {
             format: FORMAT.into(),
             source_kind: source_kind.into(),
@@ -484,7 +484,7 @@ pub fn replay_l2(
 }
 
 /// Replays a Binance USD-M recording (the `bn` and `bnm` source files of
-/// one recorder run, decompressed) through [`exchange_connectors::binance_recording`]:
+/// one recorder run, decompressed) through [`crate::binance_recording`]:
 /// merged by receive clock, one symbol, depth held until a REST snapshot
 /// (production snapshot discipline), every message verbatim into the
 /// session. A `/public` disconnect is a session disconnect; missed trades
@@ -496,8 +496,8 @@ pub fn replay_binance(
     market: impl std::io::BufRead,
     symbol: &str,
     maximum_records: Option<u64>,
-) -> Result<exchange_connectors::binance_recording::ReaderReport> {
-    use exchange_connectors::binance_recording::{Reader, Record};
+) -> Result<crate::binance_recording::ReaderReport> {
+    use crate::binance_recording::{Reader, Record};
     let mut reader = Reader::new(public, market, symbol);
     loop {
         if maximum_records.is_some_and(|m| exporter.replayed >= m) {
@@ -533,7 +533,7 @@ pub fn replay_evidence_wal(
 ) -> Result<Vec<Input>> {
     let mut inputs = Vec::new();
     let mut format = None;
-    let segments = exchange_connectors::evidence_report::segments(wal)?;
+    let segments = crate::evidence_report::segments(wal)?;
     let last = segments.len().saturating_sub(1);
     let instrument = exporter
         .session
@@ -547,7 +547,7 @@ pub fn replay_evidence_wal(
         inputs.push(Input {
             path: path.display().to_string(),
             bytes: bytes.len() as u64,
-            sha256: exchange_connectors::hash(&bytes),
+            sha256: crate::hash(&bytes),
         });
         let mut reader = mm_core::journal::FileReader::open(&path, maximum_record_bytes, format)?;
         format = Some(reader.format());
@@ -565,7 +565,7 @@ pub fn replay_evidence_wal(
             let Some(input) = payload.get("Input") else {
                 continue;
             };
-            let input: exchange_connectors::stream::Record =
+            let input: crate::stream::Record =
                 serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
             if input.symbol != instrument {
                 return Err("evidence record of another instrument than the export binding".into());

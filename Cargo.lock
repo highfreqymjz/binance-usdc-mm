@@ -661,19 +661,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mm-sim"
-version = "0.1.0"
-dependencies = [
- "clap",
- "exchange-connectors",
- "mm-core",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

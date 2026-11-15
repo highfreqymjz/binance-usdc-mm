@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/exchange-connectors", "crates/mm-core", "crates/mm-sim"]
+members = ["crates/exchange-connectors", "crates/mm-core"]
 default-members = ["crates/exchange-connectors"]
 
 [profile.release]

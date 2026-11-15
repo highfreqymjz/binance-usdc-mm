@@ -17,7 +17,7 @@
 //! mismatch is refused, since the records would then not be what the
 //! released model reads.
 use crate::training_export::{Annotation, Dataset};
-use exchange_connectors::Result;
+use crate::Result;
 use mm_core::{
     contracts::ReleaseBuild,
     joint::{
@@ -263,7 +263,7 @@ fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
     let t = &plan.template;
     let s = &dataset.spec;
     let same =
-        |a: &dyn exchange_connectors::Json, b: &dyn exchange_connectors::Json| a.json() == b.json();
+        |a: &dyn crate::Json, b: &dyn crate::Json| a.json() == b.json();
     if !same(&t.program.binding.features, &s.features)
         || !same(&t.program.binding.observation, &s.observation)
         || !same(&t.observation_schema, &s.schema)
@@ -485,9 +485,9 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
             return Err("latency calibration ids must be non-empty and unique".into());
         }
     }
-    let dataset_sha256 = exchange_connectors::hash(dataset_bytes);
+    let dataset_sha256 = crate::hash(dataset_bytes);
     let plan_sha256 =
-        exchange_connectors::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
+        crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let mut build = plan.template.clone();
     let offset = build.program.hidden_states - 1;
     // One time split for every fit and every statistic of this
@@ -694,7 +694,7 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         caveats,
     };
     let report_sha256 =
-        exchange_connectors::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+        crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     // fit-v3: the timestamp resolution is the decade times the common
     // divisor of the record times, so a non-decimal clock (4 ms) is no
     // longer read as the finer decade (`timestamp_resolution`).
