@@ -8,7 +8,6 @@ pub mod adapter;
 pub mod adapters;
 pub mod alerts;
 pub mod auth;
-pub mod capability;
 pub mod execution;
 pub mod fees;
 pub mod instrument;
@@ -166,8 +165,6 @@ pub mod binance_request_load;
 pub mod watchdog;
 
 pub mod broker;
-
-pub mod observation_bridge;
 
 #[cfg(feature = "offline-tools")]
 pub mod wal_bench;

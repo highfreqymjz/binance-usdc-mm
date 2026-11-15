@@ -570,18 +570,10 @@ impl Artifact {
             &name,
         )))
     }
-    /// The observation rule of every bound feature, the legacy default
-    /// (exact prediction) filled in where the binding states none.
-    pub fn observation_rules(&self) -> Vec<FeatureObservation> {
-        (0..self.binding.features.len())
-            .map(|i| {
-                self.binding
-                    .observation
-                    .get(i)
-                    .cloned()
-                    .unwrap_or(FeatureObservation::Predicted { tolerance: 0.0 })
-            })
-            .collect()
+    /// Explicit observation rules for every bound feature; never infer a
+    /// legacy zero-tolerance prediction when the release omits a rule.
+    pub fn observation_rules(&self) -> &[FeatureObservation] {
+        &self.binding.observation
     }
     /// Received value of every bound feature; None for unobserved resources.
     /// The offline exporter records exactly these values with each batch.
@@ -606,7 +598,7 @@ impl Artifact {
     ) -> Result<qvi::State> {
         condition_values(
             &self.model,
-            &self.observation_rules(),
+            self.observation_rules(),
             information,
             &self.observed(state, delivered)?,
         )
@@ -1049,9 +1041,7 @@ impl Artifact {
         {
             return Err("invalid continuous value artifact support".into());
         }
-        if !self.binding.observation.is_empty()
-            && self.binding.observation.len() != self.binding.features.len()
-        {
+        if self.binding.observation.len() != self.binding.features.len() {
             return Err("feature observation contract dimension mismatch".into());
         }
         if let Some(clock) = &self.clock {

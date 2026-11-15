@@ -599,11 +599,9 @@ pub struct ModelRelease {
     /// Absent: any outage, including restart, latches ModelFault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
-    /// Quantization of batch content (audit A5). Absent: `batch_labels` is
-    /// keyed by the legacy fact-type signature; present: by the quantized
-    /// signature of [`crate::observation::Schema::signature`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observation_schema: Option<crate::observation::Schema>,
+    /// Required content quantization for current released observation law.
+    /// Missing schema is not a release and cannot silently use fact-type tags.
+    pub observation_schema: crate::observation::Schema,
 }
 /// Released rewarm contract. Every prior (start, outage, restart) is followed by
 /// `warmup_ns` of filtering without decisions; resting orders are cancelled
@@ -813,9 +811,7 @@ impl ModelRelease {
                 return Err("release initial path-risk resource mismatch".into());
             }
         }
-        if let Some(schema) = &self.observation_schema {
-            schema.validate()?;
-        }
+        self.observation_schema.validate()?;
         for (signature, label) in &self.batch_labels {
             if label.is_none()
                 && !crate::observation::kinds(signature)
@@ -866,9 +862,8 @@ pub struct ReleaseBuild {
     pub recovery: Option<ModelRecovery>,
     /// Error budget inputs; every term of the released budget must be known.
     pub errors: crate::joint::compile::ErrorEstimation,
-    /// See [`ModelRelease::observation_schema`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observation_schema: Option<crate::observation::Schema>,
+    /// Required observation quantization; no legacy default.
+    pub observation_schema: crate::observation::Schema,
 }
 impl ReleaseBuild {
     #[cfg(feature = "offline-model-tools")]

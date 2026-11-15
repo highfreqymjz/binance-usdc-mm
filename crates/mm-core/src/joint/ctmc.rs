@@ -723,33 +723,6 @@ pub fn build_from_model(
     })
 }
 
-/// Scalar-cap compatibility wrapper; all channels use the same canonical compiler.
-#[allow(clippy::too_many_arguments)]
-pub fn build_kernel(
-    initial: &Market,
-    p: &Parameters,
-    memory: &Memory,
-    cancel: &Cancellation,
-    quantity_limit: i64,
-    grid: &MemoryGrid,
-    budget: &Budget,
-    reward: impl FnMut(&Market, &FrozenEvent, &Market) -> Result<f64>,
-) -> Result<SparseGenerator> {
-    if quantity_limit <= 0 || quantity_limit as u128 > budget.events as u128 {
-        return Err("invalid CTMC mark integration budget".into());
-    }
-    build_from_model(
-        initial,
-        p,
-        memory,
-        cancel,
-        &vec![quantity_limit; p.channels.len()],
-        grid,
-        budget,
-        reward,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

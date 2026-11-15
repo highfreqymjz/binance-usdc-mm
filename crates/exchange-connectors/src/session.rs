@@ -5,15 +5,16 @@ use crate::{
     auth::Credentials,
     execution::{Binding, DispatchOptions},
     market::MarketAdapter,
-    observation_bridge::{self, ModelRecovery, ModelRelease, SupportDomain},
     private::{self, FillRegistry},
     rest::Client,
 };
 use mm_core::{
+    contracts::{self, ModelRecovery, ModelRelease, SupportDomain},
     engine::{CommandStatus, Engine, Event, Receipt, Work},
     handoff::{MonotonicClock, Outcome},
     input::Frame,
     joint::control::Action,
+    observation,
     orders::Pending,
 };
 use serde::{Deserialize, Serialize};
@@ -103,8 +104,7 @@ struct ModelIngress {
     maximum_market_age_ns: u64,
     #[serde(default)]
     recovery: Option<ModelRecovery>,
-    #[serde(default)]
-    observation_schema: Option<mm_core::observation::Schema>,
+    observation_schema: mm_core::observation::Schema,
 }
 
 impl Session {
@@ -445,7 +445,7 @@ impl Session {
             };
         }
         let result = (|| -> Result<()> {
-            let received = observation_bridge::delivered(
+            let received = contracts::delivered(
                 engine.state(),
                 now_ns,
                 &config.support,
@@ -643,18 +643,15 @@ impl Session {
     }
     /// Released signature of a batch of `facts` arriving on `before`
     /// (`kinds` overrides the fact-type part, for a receipt the session
-    /// derives itself). The legacy fact-type signature without a model or
-    /// observation schema.
+    /// derives itself). Without a model, public evidence is tagged by event kind for discovery;
+    /// this is not a fallback allowed in a released trading model.
     fn signature(
         &self,
         before: &mm_core::engine::State,
         facts: &[mm_core::input::Fact],
         kinds: Option<&str>,
     ) -> Result<String> {
-        let schema = self
-            .model
-            .as_ref()
-            .and_then(|m| m.observation_schema.as_ref());
+        let schema = self.model.as_ref().map(|m| &m.observation_schema);
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
         match schema {
@@ -663,7 +660,7 @@ impl Session {
                 // optionally overridden by `kinds` (e.g. a receipt derives its
                 // own label). No content needs to be computed.
                 match kinds {
-                    None => observation_bridge::batch_signature(before, facts, None),
+                    None => Ok(mm_core::contracts::batch_signature(facts)),
                     Some(k) => Ok(k.to_owned()),
                 }
             }
@@ -718,13 +715,10 @@ impl Session {
         // names are part of the event kind because account/order user-stream
         // events can carry no canonical market or fill facts; they must not
         // collapse to the same empty signature.
-        let schema = self
-            .model
-            .as_ref()
-            .and_then(|m| m.observation_schema.as_ref());
+        let schema = self.model.as_ref().map(|m| &m.observation_schema);
         #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().and_then(|t| t.schema.as_ref()));
-        let (signature, _content) = observation_bridge::content(engine.state(), &frame.facts)
+        let (signature, _content) = observation::content(engine.state(), &frame.facts)
             .map(|mut content| {
                 if frame.source.starts_with("private/") {
                     content.kinds = if content.kinds.is_empty() {

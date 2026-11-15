@@ -7,8 +7,8 @@
 //!
 //! `BMMCKP01 | u32 LE header length | header JSON | state JSON | SHA-256 of all before`
 //!
-//! The header names `engine::STATE_VERSION`, the structure of the state it
-//! holds (absent: version 1). A checkpoint of another structure version is
+//! The header requires `engine::STATE_VERSION`, the structure of the state it
+//! holds. A checkpoint of another structure version is
 //! refused as incompatible, never read: resuming then needs a full replay
 //! (or a checkpoint written by a binary of this version).
 //!
@@ -57,21 +57,9 @@ pub struct Header {
     /// The field is never deserialized (a configuration cannot claim
     /// readiness), so the checkpoint carries it beside the state.
     pub requests_ready: [bool; 2],
-    /// `engine::STATE_VERSION` of the stored state. Left out at version 1,
-    /// so version 1 checkpoints stay readable by binaries that predate it.
-    #[serde(
-        default = "first_state_version",
-        skip_serializing_if = "is_first_state_version"
-    )]
+    /// Required current state schema; no absent-field legacy decoding.
     pub state_version: u32,
 }
-fn first_state_version() -> u32 {
-    1
-}
-fn is_first_state_version(version: &u32) -> bool {
-    *version == 1
-}
-
 /// Why a checkpoint cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {

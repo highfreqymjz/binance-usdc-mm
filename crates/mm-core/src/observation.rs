@@ -1,6 +1,6 @@
 //! Quantized content of one received batch (audit A5).
 //!
-//! The legacy batch signature ([`crate::contracts::batch_signature`]) names
+//! The fact-kind batch signature ([`crate::contracts::batch_signature`]) names
 //! only the fact types a batch carried ("book_delta+trade"), so two batches
 //! of the same types but very different size reach the model as the same
 //! observation. A released [`Schema`] adds the quantized content of the
@@ -85,7 +85,7 @@ pub struct Queue {
 /// Unquantized content: what a training record keeps besides its label.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Content {
-    /// The legacy fact-type signature.
+    /// Fact-kind prefix of the observation signature.
     pub kinds: String,
     /// Index 0 buy aggressor, 1 sell aggressor.
     pub trades: [Option<Flow>; 2],
@@ -372,11 +372,6 @@ pub fn batch_with_content(
         Some(schema) => schema.signature(&content),
     };
     Ok((signature, content))
-}
-
-/// 已发布批次签名（保留向后兼容）：等价于 `batch_with_content(...).0`。
-pub fn batch_signature(before: &State, facts: &[Fact], schema: Option<&Schema>) -> Result<String> {
-    Ok(batch_with_content(before, facts, schema)?.0)
 }
 
 /// The fact-type part of a (possibly quantized) signature.

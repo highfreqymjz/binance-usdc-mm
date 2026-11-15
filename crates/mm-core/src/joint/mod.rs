@@ -4,16 +4,11 @@
 pub mod adverse_selection;
 pub mod control;
 pub mod ctmc;
-pub mod evidence;
 pub mod hawkes;
 pub mod latency;
 pub mod market;
 pub mod mpc;
 pub mod numeric;
-#[cfg(any(feature = "offline-model-tools", test))]
-pub mod observable;
-#[cfg(any(feature = "offline-model-tools", test))]
-pub mod smdp;
 pub mod statistics;
 
 use crate::Result;
@@ -62,8 +57,5 @@ pub mod observed_training;
 
 #[cfg(any(feature = "offline-model-tools", test))]
 pub mod fitting;
-
-#[cfg(any(feature = "offline-model-tools", test))]
-pub mod job;
 
 pub mod parametric;
