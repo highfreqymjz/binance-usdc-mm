@@ -1,6 +1,6 @@
 # Binance 生产部署：目标架构与当前安装器的差距
 
-本页按照[最终设计 §15–17](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标。**当前 `deploy/` 仍是公开 Recorder/Decision Shadow 的双安装脚手架，不能当已验收的 Real 生产安装器**；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
+本页按照[最终设计 §15–17](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标。**当前 `deploy/` 只安装一套 Shadow（单 launcher / 单 unit），还不是已验收的 Real 生产安装器**；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
 
 ## 最终部署合同
 
@@ -15,26 +15,36 @@
 
 ## 当前安装器实际行为（不是最终验收）
 
-当前 `deploy/bin/mm-install.sh` 仍会安装：
+`deploy/bin/mm-install.sh --no-build --target-dir DIR`（二进制在 `DIR/release/`）安装：
 
-- `exchange-connectors`，以及独立 `exchange-offline`；
-- `mm-shadow-run` + `mm-shadow@.service`（只读 Recorder、使用 `serve`）；
-- `mm-decision-shadow-run` + `mm-decision-shadow@.service`（要求 SHA 绑定的完整 Release，使用 `shadow`）；
-- `mm-sim` 包提供的旧 `account-economics` 二进制。
+- `exchange-connectors`（live）与 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）；
+- 唯一 `mm-shadow-run` + `mm-shadow@.service`：运行 `shadow`。没有 `model_release_file` 时只读采集并在 runlog / 退出报告写 `ModelUnavailable`；有 SHA 绑定的 Release 时记录 no-send QVI 候选。启动器拒绝 private、execution、control_socket、内联 `model_release`、非 false 的交易能力、缺 runlog；
+- `mm-mkconfig.py`、`mm-preflight.sh`、`mm-report.py`、`mm-shadow-stop`。
 
-**当前没有经核验的完整联合 Release，也没有已经完整交付的 Real + watchdog 安装/接管链。** 因此不能因为安装成功便声称拥有完整 QVI Shadow，更不能开启真实资金。旧安装器下一步应在总控 #107 的部署子任务中完成精简、迁移和删除；当前文档不凭空描述不存在的 CLI/服务名称。
+不再安装 `mm-sim`/`account-economics`、第二套 Shadow 或 `RUNTIME_BOUNDARIES.md`。**当前没有经核验的完整联合 Release，也没有已经完整交付的 Real + watchdog 安装/接管链**；安装成功不等于完整 QVI Shadow，更不能开启真实资金。
 
-### 目前可执行的只读源码构建/查询
+### 当前 Shadow 安装步骤
+
+在 macOS 用 `cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu -p exchange-connectors`（及 `--no-default-features --features offline-tools --bin exchange-offline`）或在兼容 Linux 构建环境产出二进制，上传到服务器后：
 
 ```sh
-cargo build --locked --release -p exchange-connectors
-target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC query instruments
+sudo useradd --system --home-dir /var/lib/mm --shell /usr/sbin/nologin mm
+sudo deploy/bin/mm-install.sh --no-build --target-dir <DIR>
+sudo systemctl daemon-reload
+sudo deploy/bin/mm-preflight.sh --bin /opt/mm/bin/exchange-connectors --offline-bin /opt/mm/bin/exchange-offline --gb-per-instance 30
+sudo -u mm mkdir -m 0750 /var/lib/mm/binance-SOLUSDC
+sudo -u mm /opt/mm/bin/exchange-connectors --venue binance --environment live --symbol SOLUSDC \
+  query instruments --state-dir /var/lib/mm/binance-SOLUSDC > /tmp/instruments.json
+sudo -u mm /opt/mm/bin/mm-mkconfig.py --venue binance --symbol SOLUSDC --instruments /tmp/instruments.json \
+  --example /opt/mm/share/examples/binance-shadow.json --out /var/lib/mm/binance-SOLUSDC
+printf 'VENUE=binance\nSYMBOL=SOLUSDC\nENVIRONMENT=live\n' | sudo tee /etc/mm/binance-SOLUSDC.env
+sudo systemctl enable --now mm-shadow@binance-SOLUSDC
 ```
 
-`BTCUSDC` 为命令示例。必须在账户/区域允许访问 Binance 的主机运行；451/403 是阻断，不得改域名绕过。合约/额度/手续费均以真实 API 为准，而非 `examples/` 的合成值。
+交易对是示例。必须在账户/区域允许访问 Binance 的主机运行；451/403 是阻断，不得改域名绕过。合约/额度以真实 `exchangeInfo` 为准。手续费：默认 `fee_schedule=null`；带模型成交的 Release 需要同一合约费率表时，用 `mm-mkconfig.py --maker-fee-millibp N --taker-fee-millibp N` 写入，费率表 `source` 标明"运维声明的 Shadow 假设，不是账户费率"；Real 必须改用账户 `commissionRate`。
 
-首次公开连接、账户只读核验参考[首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)。配置信息见[示例目录说明](../examples/README.md)。如果需要运行当前现有两个 Shadow 脚本，先检查脚本和[运行手册](../docs/OPERATIONS.md)，明确 Recorder 与 Decision Shadow 的真实差异，不要让它们复用同一 WAL 或把公开数据候选写成已发订单。
+加入模型：`exchange-offline export-training` → `calibrate-release` → `build-release` → `verify-release`，release 放进实例目录，`config.json` 写 `model_release_file {path, sha256, maximum_bytes}`，重启 unit。首次连接和账户只读核验见[首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)。
 
 ## 最终部署交付完成条件
 
-`mm-install.sh` 或其唯一替代物不再编译/安装 `mm-sim`、第二套 Shadow、过时的 `RUNTIME_BOUNDARIES` 统计报告和其他研究工具；能安装不可变二进制、单 Shadow、受权 Real 与受限 watchdog，能安全停止/恢复/回滚，能输出实际延迟、资金和事故状态。**直到代码和目标服务器都满足，部署状态仍是 NotVerified。**
+`mm-install.sh` 或其唯一替代物（已不再安装 `mm-sim`、第二套 Shadow 和 `RUNTIME_BOUNDARIES`）还需要：能安装不可变二进制、单 Shadow、受权 Real 与受限 watchdog，能安全停止/恢复/回滚，能输出实际延迟、资金和事故状态。**直到代码和目标服务器都满足，部署状态仍是 NotVerified。**

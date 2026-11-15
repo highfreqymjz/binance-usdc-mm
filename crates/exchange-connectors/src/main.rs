@@ -63,6 +63,42 @@ enum Mode {
         #[arg(long)]
         structural_only: bool,
     },
+    /// Offline: fit declared release parameters from a compatible exported
+    /// dataset (`release_calibration::Plan` + `export-training` Dataset).
+    /// Writes a `ReleaseBuild` (`--output`) and a fit report (`--report`);
+    /// never authenticates or sends.
+    #[cfg(feature = "offline-tools")]
+    CalibrateRelease {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+    },
+    /// Offline: run a real evidence WAL or a Binance recording through the
+    /// production Session and export observed feature sequences.
+    #[cfg(feature = "offline-tools")]
+    ExportTraining {
+        #[arg(long)]
+        service: PathBuf,
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long, conflicts_with = "l2", required_unless_present = "l2")]
+        evidence_wal: Option<PathBuf>,
+        #[arg(long)]
+        l2: Option<PathBuf>,
+        #[arg(long, requires = "l2")]
+        market: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        scratch: PathBuf,
+        #[arg(long)]
+        maximum_records: Option<u64>,
+    },
     /// Independently fence and recover a failed owner into separate emergency WALs.
     Watchdog {
         #[arg(long)]
@@ -86,8 +122,9 @@ enum Mode {
         #[arg(long)]
         input: Option<PathBuf>,
     },
-    /// Run the single-writer public/private evidence service until stop-file.
-    Serve {
+    /// Real Run: the single-writer public/private evidence and execution
+    /// service until stop-file.
+    Real {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -98,8 +135,9 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
-    /// Run a fixed released policy on public Binance data; never submits or
-    /// creates order lifecycle state, even when a candidate plan is nonempty.
+    /// Shadow Run on public Binance data; never submits or creates order
+    /// lifecycle state. With a ModelRelease it logs no-send QVI candidates;
+    /// without one it collects read-only and reports ModelUnavailable.
     Shadow {
         #[arg(long)]
         config: PathBuf,
@@ -303,6 +341,8 @@ fn run() -> Result<()> {
         &cli.command,
         Mode::BuildRelease { .. }
             | Mode::VerifyRelease { .. }
+            | Mode::CalibrateRelease { .. }
+            | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
             | Mode::EvidenceReport { .. }
@@ -319,6 +359,8 @@ pub fn run_offline() -> Result<()> {
         &cli.command,
         Mode::BuildRelease { .. }
             | Mode::VerifyRelease { .. }
+            | Mode::CalibrateRelease { .. }
+            | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
             | Mode::EvidenceReport { .. }
@@ -360,6 +402,51 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "unknown_error_terms": release.artifact.unknown_value_errors()}),
             )
         }
+        #[cfg(feature = "offline-tools")]
+        Mode::CalibrateRelease {
+            plan,
+            dataset,
+            output,
+            report,
+        } => {
+            use exchange_connectors::release_calibration;
+            let plan: release_calibration::Plan =
+                serde_json::from_slice(&read_bounded(plan, cli.maximum_bytes)?)
+                    .map_err(|e| format!("{}: {e}", plan.display()))?;
+            let dataset = read_bounded(dataset, cli.maximum_bytes)?;
+            let (build, fitted) = release_calibration::calibrate(&plan, &dataset)?;
+            write_new_json(output, &build)?;
+            write_new_json(report, &fitted)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "calibration_version": fitted.calibration_version,
+                    "dataset_sha256": fitted.dataset_sha256,
+                    "no_data": fitted.no_data,
+                }),
+            )
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::ExportTraining {
+            service,
+            spec,
+            evidence_wal,
+            l2,
+            market,
+            output,
+            scratch,
+            maximum_records,
+        } => export_training(
+            &cli,
+            service,
+            spec,
+            evidence_wal.as_ref(),
+            l2.as_ref(),
+            market.as_ref(),
+            output,
+            scratch,
+            *maximum_records,
+        ),
         Mode::Watchdog {
             config,
             emergency_wal,
@@ -409,7 +496,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let reply = exchange_connectors::control::request(socket, &request, cli.maximum_bytes)?;
             write_json(&mut std::io::stdout().lock(), &reply)
         }
-        Mode::Serve {
+        Mode::Real {
             config,
             resume,
             tail_policy,
@@ -664,6 +751,103 @@ fn run_cli(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+#[cfg(feature = "offline-tools")]
+fn write_new_json(path: &PathBuf, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    let mut file = create(path)?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
+}
+#[cfg(feature = "offline-tools")]
+#[allow(clippy::too_many_arguments)]
+fn export_training(
+    cli: &Cli,
+    service_path: &PathBuf,
+    spec: &PathBuf,
+    evidence_wal: Option<&PathBuf>,
+    l2: Option<&PathBuf>,
+    market: Option<&PathBuf>,
+    output: &PathBuf,
+    scratch: &PathBuf,
+    maximum_records: Option<u64>,
+) -> Result<()> {
+    use exchange_connectors::{
+        execution::Binding,
+        training_export::{self, Hashed},
+    };
+    use std::io::{BufReader, Read};
+    let value: serde_json::Value =
+        serde_json::from_slice(&read_bounded(service_path, cli.maximum_bytes)?)
+            .map_err(|e| format!("{}: {e}", service_path.display()))?;
+    let binding: Binding =
+        serde_json::from_value(value["binding"].clone()).map_err(|e| e.to_string())?;
+    let symbol = binding.contract.identity.instrument.clone();
+    if binding.venue != cli.venue || symbol != cli.symbol {
+        return Err("export-training CLI/service identity mismatch".into());
+    }
+    let core: mm_core::engine::Config =
+        serde_json::from_value(value["core"].clone()).map_err(|e| e.to_string())?;
+    let spec: training_export::Spec =
+        serde_json::from_slice(&read_bounded(spec, cli.maximum_bytes)?)
+            .map_err(|e| format!("{}: {e}", spec.display()))?;
+    let mut exporter = training_export::Exporter::new(binding, core, spec, scratch)?;
+    let (kind, inputs) = if let Some(wal) = evidence_wal {
+        let inputs = training_export::replay_evidence_wal(
+            &mut exporter,
+            wal,
+            cli.maximum_bytes,
+            maximum_records,
+        )?;
+        ("evidence_wal", inputs)
+    } else {
+        let l2 = l2.ok_or("--l2 or --evidence-wal required")?;
+        let market = market.ok_or("a Binance recording needs --market")?;
+        let public_input: Box<dyn Read> = if l2.as_os_str() == "-" {
+            Box::new(std::io::stdin())
+        } else {
+            Box::new(std::fs::File::open(l2).map_err(|e| format!("{}: {e}", l2.display()))?)
+        };
+        let mut public = Hashed::new(public_input);
+        let mut other = Hashed::new(
+            std::fs::File::open(market).map_err(|e| format!("{}: {e}", market.display()))?,
+        );
+        let replay = training_export::replay_binance(
+            &mut exporter,
+            BufReader::with_capacity(1 << 20, &mut public),
+            BufReader::with_capacity(1 << 20, &mut other),
+            &symbol,
+            maximum_records,
+        )?;
+        eprintln!(
+            "{}",
+            serde_json::to_string(&replay).map_err(|e| e.to_string())?
+        );
+        (
+            "binance_l2_recording",
+            vec![
+                public.finish(&l2.display().to_string()),
+                other.finish(&market.display().to_string()),
+            ],
+        )
+    };
+    let dataset = exporter.finish(kind, &symbol, inputs)?;
+    let bytes = serde_json::to_vec(&dataset).map_err(|e| e.to_string())?;
+    let mut file = create(output)?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    write_json(
+        &mut std::io::stdout().lock(),
+        &serde_json::json!({
+            "dataset_sha256": exchange_connectors::hash(&bytes),
+            "bytes": bytes.len(),
+            "sequences": dataset.sequences.len(),
+            "records": dataset.sequences.iter().map(|s| s.received.len()).sum::<usize>(),
+            "signatures": dataset.signatures,
+            "breaks": dataset.breaks,
+            "refused": dataset.refused,
+        }),
+    )
 }
 fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bool) -> Result<()> {
     if seconds == 0 {

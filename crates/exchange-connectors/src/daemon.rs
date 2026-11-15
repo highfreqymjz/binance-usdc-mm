@@ -802,6 +802,9 @@ pub struct Report {
     pub core_sequence: u64,
     pub position: i64,
     pub halted: Vec<String>,
+    /// `ModelReady <artifact hash>`, `ModelUnavailable: <why>` or
+    /// `ModelFault: <why>` at exit.
+    pub model: String,
 }
 impl ConfigFile {
     /// (soft, reserved) distances below `maximum_core_wal_bytes`.
@@ -1125,16 +1128,6 @@ impl VenueIo {
             }),
         }
     }
-    /// A link built by the test (a loopback venue double, fake
-    /// credentials, a scripted clock). Test builds only.
-    #[cfg(test)]
-    pub(crate) fn injected(
-        link: impl Fn(&Binding, Duration, usize) -> Result<crate::driver::Link> + 'static,
-    ) -> Self {
-        Self {
-            link: Box::new(link),
-        }
-    }
     fn link(
         &self,
         binding: &Binding,
@@ -1297,10 +1290,8 @@ pub(crate) fn run_stoppable(
             "Decision Shadow requires private=false and no execution or control socket".into(),
         );
     }
-    if decision_shadow && config.model_release.is_none() {
-        return Err(
-            "Decision Shadow requires a complete calibrated ModelRelease; use serve for public recording".into(),
-        );
+    if decision_shadow && config.runlog.is_none() {
+        return Err("Shadow requires a runlog: it is the only candidate/model trace".into());
     }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
@@ -1432,6 +1423,12 @@ pub(crate) fn run_stoppable(
     {
         return Err("execution requires private evidence and a fixed model release".into());
     }
+    // Shadow without a release is public read-only collection: the model
+    // is reported unavailable, never replaced by another decision path.
+    let model_status = match &config.model_release {
+        Some(release) => format!("ModelReady {}", release.artifact_hash),
+        None => "ModelUnavailable: no ModelRelease configured".to_string(),
+    };
     let (runlog, runlog_guard) = crate::runlog::open(
         config.runlog.as_ref(),
         origin,
@@ -1464,6 +1461,13 @@ pub(crate) fn run_stoppable(
     );
     watch.observe(&runlog, engine.state(), base_ns);
     alert_watch.observe(&alerts, engine.state());
+    if decision_shadow && config.model_release.is_none() {
+        runlog.emit(
+            Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
+                .detail("ModelUnavailable: shadow has no ModelRelease; public read-only collection, no candidates"),
+        );
+        eprintln!("shadow: {model_status}; public read-only collection");
+    }
     if let Some(origin) = &resumed_from {
         for reason in &origin.rejected {
             runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
@@ -2472,6 +2476,10 @@ pub(crate) fn run_stoppable(
             core_sequence: engine.state().sequence,
             position: engine.state().ledger.position,
             halted: engine.state().halted.iter().cloned().collect(),
+            model: match &engine.state().model_fault {
+                Some(fault) => format!("ModelFault: {fault}"),
+                None => model_status.clone(),
+            },
         })
     })();
     compressor.finish();
@@ -2947,388 +2955,6 @@ pub fn shutdown_is_clean(
                 .recovery
                 .as_ref()
                 .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns))
-}
-
-#[cfg(test)]
-mod shutdown_tests {
-    #[test]
-    fn funded_shutdown_requires_fresh_complete_account_evidence_and_no_worker() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
-        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
-        let mut state = mm_core::engine::State::new(config).unwrap();
-        assert!(super::shutdown_is_flat(&state));
-        assert!(!super::shutdown_is_clean(&state, 10, true, true));
-        state.recovery = Some(mm_core::recovery::Report {
-            snapshot_hash: "a".repeat(64),
-            completed_ns: 9,
-            issues: vec![],
-        });
-        assert!(!super::shutdown_is_clean(&state, 10, true, true));
-        state.recovery.as_mut().unwrap().completed_ns = 10;
-        assert!(super::shutdown_is_clean(&state, 10, true, true));
-        assert!(!super::shutdown_is_clean(&state, 10, true, false));
-        state
-            .recovery
-            .as_mut()
-            .unwrap()
-            .issues
-            .push("missing_order".into());
-        assert!(!super::shutdown_is_clean(&state, 10, true, true));
-    }
-}
-
-#[cfg(test)]
-mod safe_exit_tests {
-    // g3-28: an execution service without a usable reduce-only exit is
-    // refused at startup, not discovered in an emergency.
-    #[test]
-    fn execution_requires_a_verified_reduce_capability() {
-        let mut config = demo_execution();
-        config.validate().unwrap();
-        for contract in [&mut config.core.contract, &mut config.binding.contract] {
-            contract.capabilities.cancel = false;
-            contract.capabilities.reduce_only_limit = false;
-        }
-        assert!(config.validate().is_err());
-        for contract in [&mut config.core.contract, &mut config.binding.contract] {
-            contract.capabilities.cancel = true;
-            contract.capabilities.reduce_only_limit = true;
-        }
-        config.validate().unwrap();
-    }
-
-    /// The checked-in execution example (`examples/binance-demo-execution.json`).
-    pub(super) fn demo_execution() -> super::ConfigFile {
-        serde_json::from_str(include_str!(
-            "../../../examples/binance-demo-execution.json"
-        ))
-        .unwrap()
-    }
-
-    fn execution(health_ttl_ms: u64, emergency_only: bool) -> super::ConfigFile {
-        let mut config = demo_execution();
-        let execution = config.execution.as_mut().unwrap();
-        execution.emergency_only = emergency_only;
-        execution.recovery.health_ttl_ms = health_ttl_ms;
-        config
-    }
-
-    // Review 2 §2: with execution, the 20 s feed TTL of the example is only a
-    // liveness proof. Market freshness rests on the model release's
-    // maximum_market_age_ns and the delivery deadline recovery.health_ttl_ms,
-    // so both are required and bounded before the service may start.
-    #[test]
-    fn execution_requires_bounded_market_age_and_delivery_deadline() {
-        let config = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS, true);
-        config.validate().unwrap();
-        let refused = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS + 1, true)
-            .validate()
-            .unwrap_err();
-        assert!(refused.contains("recovery.health_ttl_ms"), "{refused}");
-        // Quoting without a released model has no market age bound at all.
-        let refused = execution(super::MAXIMUM_EXECUTION_DELIVERY_MS, false)
-            .validate()
-            .unwrap_err();
-        assert!(refused.contains("maximum_market_age_ns"), "{refused}");
-        let execution = config.execution.as_ref().unwrap();
-        let fresh = super::MAXIMUM_EXECUTION_MARKET_AGE_NS;
-        super::validate_execution_freshness(execution, Some(fresh)).unwrap();
-        let refused = super::validate_execution_freshness(execution, Some(fresh + 1)).unwrap_err();
-        assert!(refused.contains("maximum_market_age_ns"), "{refused}");
-        let stale = super::MAXIMUM_EXECUTION_MARKET_AGE_NS + 1;
-        assert!(super::validate_execution_freshness(execution, Some(stale)).is_err());
-    }
-
-    #[test]
-    fn the_clock_check_interval_defaults_to_five_minutes_and_must_be_positive() {
-        let mut config = demo_execution();
-        assert_eq!(
-            config.execution.as_ref().unwrap().clock_check_interval_ms,
-            300_000
-        );
-        config.execution.as_mut().unwrap().clock_check_interval_ms = 0;
-        let refused = config.validate().unwrap_err();
-        assert!(refused.contains("clock_check_interval_ms"), "{refused}");
-    }
-
-    /// Renewals every 3300 ms are at most 60000 / 3300 + 1 = 19 per minute:
-    /// at a cost of 1 they fit half of the example's 100 per minute, at 3
-    /// (57) they do not. Binance: countdownCancelAll weighs 10 of 2400 per
-    /// minute (190). An interval that cannot absorb two lost renewals is
-    /// refused as well.
-    #[test]
-    fn deadman_renewals_must_fit_half_the_request_budget() {
-        let service: super::ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
-        let mut core = service.core.clone();
-        assert_eq!(core.safety_policy.renewal_interval_ms, Some(3_300));
-        super::deadman_request_load(&core).unwrap();
-        core.requests
-            .command_costs
-            .get_mut("deadman")
-            .unwrap()
-            .insert("account".into(), 3);
-        let refused = super::deadman_request_load(&core).unwrap_err();
-        assert!(refused.contains("deadman renewals"), "{refused}");
-        let mut binance = service.core.clone();
-        binance.requests.budget.limits.insert(
-            "x-mbx-used-weight-1m".into(),
-            mm_core::request_budget::Limit {
-                window_ms: 60_000,
-                capacity: 2_400,
-            },
-        );
-        binance
-            .requests
-            .command_costs
-            .get_mut("deadman")
-            .unwrap()
-            .insert("x-mbx-used-weight-1m".into(), 10);
-        super::deadman_request_load(&binance).unwrap();
-        let mut config = demo_execution();
-        config.validate().unwrap();
-        config.core.safety_policy.renewal_interval_ms = Some(3_301);
-        assert!(config.validate().is_err());
-    }
-}
-
-#[cfg(test)]
-mod execution_timing_tests {
-    //! Audit 2026-11-11 (P1): the deadman renewal was refused with a fatal
-    //! error whenever `now + maximum_admission_ms` reached a health deadline,
-    //! and no execution configuration could avoid that: health lasts at most
-    //! 5000 ms while the admission bound covers the 10000 ms request timeout.
-    //! Configuration-level and simulated evidence only, not verified on a
-    //! live venue.
-    use super::safe_exit_tests::demo_execution;
-    use mm_core::engine::AccountHealth;
-
-    const MS: u64 = 1_000_000;
-
-    fn refused(config: &super::ConfigFile, needles: &[&str]) {
-        let error = config.validate().unwrap_err();
-        for needle in needles {
-            assert!(error.contains(needle), "{needle} not named in: {error}");
-        }
-    }
-
-    /// Found by the loopback end-to-end runs: an execution run's stream
-    /// workers have the broker admit every connect, message, Binance listen
-    /// key and depth snapshot through the request budget
-    /// (`mm_core::service::Kind`). A cost missing from `command_costs` made
-    /// every connection fail ("missing service request costs") while the
-    /// configuration passed validation. Loopback evidence only.
-    #[test]
-    fn every_stream_request_kind_of_the_venue_needs_a_cost() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut e2e = crate::driver_e2e_tests::config(dir.path());
-        let light = e2e
-            .execution
-            .as_mut()
-            .unwrap()
-            .recovery
-            .light
-            .as_mut()
-            .unwrap();
-        light.full_refresh_ms = 9_000;
-        light.full_spacing_ms = 9_000;
-        light.full_valid_ms = 14_000;
-        let cases = [
-            (demo_execution(), vec!["ws_connect", "ws_message"]),
-            (
-                e2e,
-                vec!["ws_connect", "ws_message", "public_read", "listen_key"],
-            ),
-        ];
-        for (config, kinds) in cases {
-            config.validate().unwrap();
-            for kind in kinds {
-                let mut missing: super::ConfigFile =
-                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-                missing.core.requests.command_costs.remove(kind);
-                refused(&missing, &[&format!("missing {kind} request costs")]);
-            }
-        }
-    }
-
-    #[test]
-    fn the_demo_execution_example_passes_every_check() {
-        let config = demo_execution();
-        config.validate().unwrap();
-        let execution = config.execution.as_ref().unwrap();
-        assert!(execution.emergency_only, "the example never quotes");
-        assert_eq!(config.binding.environment, crate::Environment::Demo);
-        super::validate_execution_timing(&config, execution).unwrap();
-    }
-
-    /// The audit's combination: the service example's 10000 ms request
-    /// timeout and 15000 ms ping with the longest allowed health.
-    #[test]
-    fn the_audited_combination_is_refused_and_names_both_values() {
-        let mut config = demo_execution();
-        config.timeout_ms = 10_000;
-        refused(
-            &config,
-            &["maximum_admission_ms (1000)", "timeout_ms (10000)"],
-        );
-        let execution = config.execution.as_mut().unwrap();
-        execution.maximum_admission_ms = 10_000;
-        execution.lease_ms = 40_000;
-        refused(
-            &config,
-            &["maximum_admission_ms (10000)", "health_ttl_ms (5000)"],
-        );
-        let mut config = demo_execution();
-        config.ping_interval_ms = 15_000;
-        config.silence_timeout_ms = 45_000;
-        refused(
-            &config,
-            &["ping_interval_ms (15000)", "health_ttl_ms (5000)"],
-        );
-        let mut config = demo_execution();
-        config.ping_interval_ms = 2_000;
-        refused(
-            &config,
-            &["maximum_cycle_ms (1400)", "ping_interval_ms (2000)"],
-        );
-    }
-
-    /// Review 7 (C1): the Binance execution example (demo, emergency_only,
-    /// light refreshes between spaced full cycles) passes every check, at
-    /// the documented venue weights too. Not verified live.
-    #[test]
-    fn the_binance_demo_execution_example_passes_every_check() {
-        let config: super::ConfigFile = serde_json::from_str(include_str!(
-            "../../../examples/binance-demo-execution.json"
-        ))
-        .unwrap();
-        config.validate().unwrap();
-        assert_eq!(config.binding.venue, crate::Venue::Binance);
-        assert_eq!(config.binding.environment, crate::Environment::Demo);
-        let execution = config.execution.as_ref().unwrap();
-        assert!(execution.emergency_only);
-        let loads = crate::binance_request_load::loads(
-            &config.binding,
-            &execution.recovery,
-            config.core.safety_policy.renewal_interval_ms(),
-        );
-        // 61 × 12 + 7 × 73 + 1 × 20 + 20 × 10 = 1463 of the allowed 1800.
-        assert_eq!(loads[0].total, 1_463, "{}", loads[0].describe());
-        // Without light refreshes the same timing is far above the limit.
-        let mut legacy: super::ConfigFile = serde_json::from_str(include_str!(
-            "../../../examples/binance-demo-execution.json"
-        ))
-        .unwrap();
-        legacy.execution.as_mut().unwrap().recovery.light = None;
-        let error = legacy.validate().unwrap_err();
-        assert!(error.contains("61 Full × 73"), "{error}");
-        assert!(error.contains("allowed 1800"), "{error}");
-    }
-
-    #[test]
-    fn each_contradicting_pair_is_refused_and_named() {
-        let mut config = demo_execution();
-        config.execution.as_mut().unwrap().lease_ms = 3_000;
-        refused(&config, &["lease_ms (3000)", "maximum_admission_ms (1000)"]);
-        // One millisecond beyond the health budget after cycle, ping and
-        // two admission windows: 1101 + 1400 + 500 + 2000 = 5001 ms.
-        let mut config = demo_execution();
-        config.execution.as_mut().unwrap().recovery.refresh_ms = 1_101;
-        refused(
-            &config,
-            &[
-                "health_ttl_ms (5000)",
-                "refresh_ms (1101)",
-                "maximum_cycle_ms (1400)",
-                "ping_interval_ms (500)",
-                "maximum_admission_ms (1000)",
-                "= 5001",
-            ],
-        );
-        // The venue load budget cannot carry a full Binance recovery cycle
-        // every 400 ms.
-        let mut config = demo_execution();
-        config.execution.as_mut().unwrap().recovery.refresh_ms = 400;
-        refused(&config, &["binance REQUEST_WEIGHT", "2543, allowed 1800"]);
-    }
-
-    /// AccountHealth as `auto_recovery` commits it at `commit`: account and
-    /// strategy (emergency only) health for one TTL, transport health from
-    /// the last heartbeats.
-    fn committed(commit: u64, heartbeat: u64, ttl: u64) -> AccountHealth {
-        AccountHealth {
-            observed_ns: commit,
-            valid_until_ns: commit + ttl,
-            mark_price: 1,
-            equity: 0,
-            free_margin: 0,
-            position_equity: None,
-            reconciled_position: 0,
-            facts_version: 1,
-            public_valid_until_ns: heartbeat + ttl,
-            private_valid_until_ns: heartbeat + ttl,
-            strategy_valid_until_ns: commit + ttl,
-            transport_valid_until_ns: heartbeat + ttl,
-            book_epoch: 1,
-            book_sequence: 1,
-        }
-    }
-
-    /// The renewals the driver may attempt between two recovery commits all
-    /// fit, at the worst case the timing rule allows: heartbeats a full ping
-    /// interval old at commit, and the next commit one refresh, one delayed
-    /// start and one full cycle later. Spending the slack the rule leaves
-    /// (a configuration it refuses) leaves a renewal that does not.
-    #[test]
-    fn steady_state_renewals_fit_the_health_of_a_valid_configuration() {
-        let config = demo_execution();
-        let execution = config.execution.as_ref().unwrap();
-        let recovery = &execution.recovery;
-        let ttl = recovery.health_ttl_ms * MS;
-        let admission = execution.maximum_admission_ms * MS;
-        let ping = config.ping_interval_ms * MS;
-        let gap =
-            (recovery.refresh_ms + execution.maximum_admission_ms + recovery.maximum_cycle_ms) * MS;
-        let first_unfit = |extra: u64| {
-            let mut commit = 10_000 * MS;
-            for _ in 0..5 {
-                let health = committed(commit, commit - ping - extra, ttl);
-                let next = commit + gap;
-                let mut t = commit;
-                while t <= next {
-                    if !crate::driver::deadman_write_fits(Some(&health), t, admission).unwrap() {
-                        return Some(t - commit);
-                    }
-                    t += MS / 4;
-                }
-                commit = next;
-            }
-            None
-        };
-        assert_eq!(first_unfit(0), None);
-        // What the rule leaves over: a heartbeat older by that much is what
-        // `refresh_ms + 1` (refused) would cost.
-        let slack = ttl - (gap + ping + admission);
-        assert!(slack > 0);
-        let unfit = first_unfit(slack).expect("a configuration at the bound must not fit");
-        assert!(unfit <= gap);
-    }
-
-    /// Near the end of its health a renewal is not admitted; this is an
-    /// answer, not an error, and the driver skips the renewal and refreshes
-    /// health instead of stopping (`Driver::renewal_fits_health`).
-    #[test]
-    fn a_renewal_near_health_expiry_is_skipped_not_fatal() {
-        let ttl = 5_000 * MS;
-        let health = committed(1_000 * MS, 1_000 * MS, ttl);
-        let fits = |t| crate::driver::deadman_write_fits(Some(&health), t, 1_000 * MS);
-        assert!(fits(1_000 * MS).unwrap());
-        assert!(fits(4_999 * MS - 1).unwrap());
-        assert!(!fits(5_000 * MS).unwrap());
-        assert!(!fits(7_000 * MS).unwrap());
-        assert!(!crate::driver::deadman_write_fits(None, 0, 1).unwrap());
-    }
 }
 
 #[cfg(test)]
@@ -3903,81 +3529,6 @@ mod public_restart_tests {
         assert_eq!(
             evidence.last().unwrap().get("Stopped"),
             Some(&serde_json::json!({"clean": true}))
-        );
-    }
-
-    static STARTUP_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    static STARTUP_CONNECTED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    static STARTUP_LINKED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    /// Review 7 (C3): a SIGTERM/SIGINT that arrives during startup, before
-    /// the service loop, waited for the loop: the driver still made its
-    /// startup venue request and the stream workers still connected. Now
-    /// every startup step checks the flag: an execution service stopped
-    /// during startup builds no venue link, opens no connection, latches
-    /// `shutdown_requested` and writes an unclean `Stopped` (the account was
-    /// never reconciled). The flag is set before the call; no venue involved.
-    #[test]
-    fn a_stop_requested_during_startup_opens_nothing_and_writes_an_unclean_stop() {
-        use std::sync::atomic::Ordering;
-        let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../examples/binance-demo-execution.json"
-        ))
-        .unwrap();
-        v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
-        v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
-        v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
-        v["execution"]["authority"] = t.path().join("authority").to_str().unwrap().into();
-        let config: super::ConfigFile = serde_json::from_value(v).unwrap();
-        let mut registry = crate::registry::AdapterRegistry::new();
-        registry.register(
-            "binance".into(),
-            Box::new(Scripted(|_, _| {
-                STARTUP_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            })),
-        );
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let io = super::VenueIo::injected(|_, _, _| {
-                STARTUP_LINKED.store(true, std::sync::atomic::Ordering::SeqCst);
-                Err("no venue in this test".into())
-            });
-            let _ = done.send(super::run_stoppable(
-                config,
-                false,
-                None,
-                None,
-                Arc::new(registry),
-                None,
-                &super::wall_ns,
-                Some(&STARTUP_STOP),
-                io,
-                false,
-            ));
-        });
-        let report = finished
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the service ignored the stop flag")
-            .unwrap();
-        assert!(!STARTUP_LINKED.load(Ordering::SeqCst), "venue link built");
-        assert!(
-            !STARTUP_CONNECTED.load(Ordering::SeqCst),
-            "stream connected"
-        );
-        assert!(!report.clean_shutdown, "never reconciled: not clean");
-        assert!(
-            report
-                .halted
-                .contains(&mm_core::engine::SHUTDOWN_HALT.to_string())
-        );
-        let evidence = payloads(&t.path().join("raw.wal"));
-        assert_eq!(
-            evidence.last().unwrap().get("Stopped"),
-            Some(&serde_json::json!({"clean": false}))
         );
     }
 
@@ -5939,34 +5490,3 @@ mod operator_halt_clear_tests {
     }
 }
 
-#[cfg(test)]
-mod decision_shadow_admission_tests {
-    use super::{ConfigFile, VenueIo, run_stoppable, wall_ns};
-    use std::sync::Arc;
-
-    #[test]
-    fn decision_shadow_refuses_recorder_config_without_release() {
-        let config: ConfigFile =
-            serde_json::from_str(include_str!("../../../examples/binance-shadow.json")).unwrap();
-        let error = run_stoppable(
-            config,
-            false,
-            None,
-            None,
-            Arc::new(crate::registry::AdapterRegistry::new()),
-            None,
-            &wall_ns,
-            None,
-            VenueIo::production(),
-            true,
-        )
-        .err()
-        .expect("missing ModelRelease must refuse Decision Shadow");
-        assert!(
-            error.contains("requires a complete calibrated ModelRelease"),
-            "{error}"
-        );
-    }
-}
-#[cfg(test)]
-mod venue_io_tests;

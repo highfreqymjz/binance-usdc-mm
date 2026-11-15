@@ -10,10 +10,10 @@ BIN=target/release/exchange-connectors
 
 $BIN --venue binance --environment live --symbol BTCUSDC query instruments --state-dir /tmp/mm-public
 $BIN --venue binance --environment live --symbol BTCUSDC capture --seconds 5 --output /tmp/mm-public.ndjson --state-dir /tmp/mm-public
-$BIN --venue binance --environment live --symbol BTCUSDC serve --config examples/binance-service.json
+$BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkconfig 生成的 config.json>
 ```
 
-以上 `BTCUSDC` 仅是语法示例，产品/账户权限/可访问地区须另行确认。`serve` 加公开示例当前执行的是 **Recorder**，不是有完整模型的 Decision Shadow。`shadow --config /absolute/path/config.json` 是已有 no-send 决策入口，但要求配置携带 SHA256 绑定的合格 `model_release_file`；缺失时当前代码**会拒绝启动**，不是无条件进入完整 Shadow。最终应将只读采集与有模型的决策收敛为一个 Shadow：模型缺失时继续真实事实采集并显示 `ModelUnavailable`，不启用简化交易策略。
+以上 `BTCUSDC` 仅是语法示例，产品/账户权限/可访问地区须另行确认。`shadow` 是唯一 Shadow 入口：没有 `model_release_file` 时只读采集真实公开事实，runlog 与退出报告（`model` 字段）写 `ModelUnavailable`，不产生候选也不启用简化策略；有 SHA256 绑定的合格 Release 时记录 no-send QVI 候选。`shadow` 必须配置 runlog，并拒绝 private、execution 与 control socket。`real`是 Real 服务入口，需要单独授权。
 
 ## API 权威数据与配置
 
@@ -30,7 +30,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC serve --config examples
 3. 没有合格 Release 时只做无发送采集及非热路径的真实样本统计/显式构建；短预热不足以证明 Hawkes/自有执行核已识别，不允许模板数值填充。需要长期训练证据时独立保留可溯源样本，**不要把 60 秒 Debug 环当成模型数据集**。
 4. Release 包绑定样本/参数、联合财富与成交量控制核、继续价值、风险/动作支持、误差及 hash；经过明确的审核发布后加载。Real 重启**只加载批准的冻结模型**，不后台训练或自动晋级。
 
-目前代码仍含 `mm-sim-replay` 与 `exchange-offline build-release/verify-release` 的旧独立校准/发布工具；这些只是未清理的**过渡实现**，目标将必要能力收敛到两 crate 的 Shadow 非热预热/显式发布流程。不能把旧工具输出自动提升为可交易 Release。
+离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些步骤不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实数据自动生成完整联合模型尚未实现。
 
 ## 真实执行、故障撤单与恢复
 
@@ -73,7 +73,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC serve --config examples
 /var/lib/mm/logs/reports/            metrics and true-account reports
 ```
 
-**当前** `deploy/bin/mm-install.sh` 仍会安装 Recorder 与 Decision Shadow 两套 unit/launcher，并依赖过渡的 `mm-sim` 经济二进制；它不是最终生产安装器。迁移任务应收敛为单 Shadow launcher/unit、受限 Real 主服务、fenced watchdog、不可变发布/回滚及清理旧二进制/服务。旧文件/服务删除前必须先处理现有 WAL/订单与真实账户归属。
+**当前** `deploy/bin/mm-install.sh` 只安装单 Shadow launcher/unit（`mm-shadow-run` / `mm-shadow@`）、`exchange-connectors` 与 `exchange-offline`；它还不是最终生产安装器。仍待完成：受限 Real 主服务、fenced watchdog、不可变发布/回滚。旧文件/服务删除前必须先处理现有 WAL/订单与真实账户归属。
 
 ## 最小人工验收记录
 

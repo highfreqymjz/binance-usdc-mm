@@ -3,87 +3,21 @@
 use exchange_connectors::{
     Environment, Venue,
     execution::Binding,
-    registry::{AdapterRegistry, default_registry},
+    registry::default_registry,
     rest::{Client, Query},
-    stream::{Options, Record, Restart, Tuning},
 };
-mod support;
 use mm_core::{
     engine::{Config, State},
     joint::control::{Action, Command},
     joint::market::OrderKey,
 };
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant},
-};
-use support::synthetic_adapter::{SyntheticAdapter, SyntheticConfig};
-fn options() -> Options {
-    Options {
-        broker: None,
-        gate: None,
-        venue: Venue::Binance,
-        environment: Environment::Demo,
-        symbol: "BTCUSDC".into(),
-        timeout_ms: 10,
-        maximum_bytes: 4096,
-        duration: None,
-        reconnects: 0,
-        private: false,
-        origin: Instant::now(),
-        base_ns: 1,
-        restart: Restart::new(),
-        overload: Restart::new(),
-        stop: Arc::new(AtomicBool::new(false)),
-        tuning: Tuning::default(),
-    }
-}
-fn record() -> Record {
-    Record {
-        venue: Venue::Binance,
-        environment: Environment::Demo,
-        symbol: "BTCUSDC".into(),
-        connection: 1,
-        receive_ns: 1,
-        kind: "public".into(),
-        payload: serde_json::json!({"feed":"heartbeat"}),
-        raw: Some("{}".into()),
-    }
-}
+use std::time::Duration;
 fn binding() -> (Binding, State) {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
     let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
     let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     (binding, State::new(config).unwrap())
-}
-#[test]
-fn fixture_adapter_uses_the_registry_worker_entry_without_network_fallback() {
-    let mut registry = default_registry();
-    registry.register(
-        "synthetic-fixture".into(),
-        Box::new(SyntheticAdapter::new(SyntheticConfig {
-            records: vec![record()],
-            failure: None,
-        })),
-    );
-    let mut received = vec![];
-    registry
-        .run_stream("synthetic-fixture", options(), &mut |r| {
-            received.push(r);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].receive_ns, 1);
-    assert!(
-        registry
-            .run_stream("unknown", options(), &mut |_| panic!(
-                "unknown key emitted a fact"
-            ))
-            .is_err()
-    );
-    assert!(registry.get("binance").is_some());
 }
 
 #[test]
@@ -123,38 +57,6 @@ fn unsupported_venue_identity_is_rejected_before_configuration_side_effects() {
             "unexpected side effect: {path}"
         );
     }
-}
-#[test]
-fn fixture_backpressure_fault_and_identity_are_not_silently_dropped() {
-    let mut registry = AdapterRegistry::new();
-    registry.register(
-        "synthetic-fixture".into(),
-        Box::new(SyntheticAdapter::new(SyntheticConfig {
-            records: vec![record()],
-            failure: Some("source exhausted".into()),
-        })),
-    );
-    assert_eq!(
-        registry
-            .run_stream("synthetic-fixture", options(), &mut |_| Err(
-                "queue full".into()
-            ))
-            .unwrap_err(),
-        "queue full"
-    );
-    assert_eq!(
-        registry
-            .run_stream("synthetic-fixture", options(), &mut |_| Ok(()))
-            .unwrap_err(),
-        "source exhausted"
-    );
-    let mut wrong = options();
-    wrong.environment = Environment::Live;
-    assert!(
-        registry
-            .run_stream("synthetic-fixture", wrong, &mut |_| panic!("foreign facts"))
-            .is_err()
-    );
 }
 #[test]
 fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
@@ -294,118 +196,4 @@ fn active_snapshot_retains_partial_fill_and_rejects_unknown_scope() {
     assert!(
         exchange_connectors::reconcile::open_orders(&binding, br#"{"unexpected":true}"#).is_err()
     );
-}
-
-#[test]
-fn synthetic_adapter_rejects_all_venue_mutation_and_network() {
-    use exchange_connectors::registry::AdapterRegistry;
-    use exchange_connectors::rest::Query;
-    use mm_core::joint::control::{Action, Command};
-    use mm_core::joint::market::OrderKey;
-
-    let mut registry = AdapterRegistry::new();
-    registry.register(
-        "synthetic-fixture".into(),
-        Box::new(SyntheticAdapter::new(SyntheticConfig {
-            records: vec![],
-            failure: None,
-        })),
-    );
-    let registry = &registry;
-    let (mut binding, mut state) = binding();
-    binding.contract.capabilities.post_only = true;
-    state.config.contract = binding.contract.clone();
-    let adapter = registry.get("synthetic-fixture").unwrap();
-
-    // prepare (order write) must always be rejected by the fixture adapter.
-    let command = Command {
-        id: 1,
-        after_ack: vec![],
-        action: Action::Post {
-            key: OrderKey {
-                id: 1,
-                generation: 0,
-            },
-            side: 1,
-            price: 10,
-            lots: 3,
-        },
-    };
-    assert!(
-        adapter.prepare(&binding, &state, &command).is_err(),
-        "synthetic adapter must not prepare venue writes"
-    );
-
-    // query_request must always be rejected by the fixture adapter.
-    let client = Client::new(
-        Venue::Binance,
-        Environment::Demo,
-        Duration::from_millis(10),
-        4096,
-    )
-    .unwrap();
-    assert!(
-        adapter
-            .query_request(&binding, &client, Query::Book, None)
-            .is_err(),
-        "synthetic adapter must not prepare network queries"
-    );
-
-    // capabilities are all zero: no venue trading authority.
-    let caps = adapter.capabilities(&binding).unwrap();
-    assert!(!caps.post_only);
-    assert!(!caps.cancel);
-    assert!(!caps.amend_loses_priority);
-    assert!(!caps.reduce_only_limit);
-    assert!(!caps.reduce_only_market);
-}
-
-#[test]
-fn synthetic_adapter_fault_propagates_and_is_not_silently_dropped() {
-    use exchange_connectors::registry::AdapterRegistry;
-    use exchange_connectors::stream::{Options, Record, Restart, Tuning};
-    use std::sync::{Arc, atomic::AtomicBool};
-    use std::time::Instant;
-
-    let record = Record {
-        venue: Venue::Binance,
-        environment: Environment::Demo,
-        symbol: "BTCUSDC".into(),
-        connection: 1,
-        receive_ns: 1,
-        kind: "public".into(),
-        payload: serde_json::json!({"feed":"heartbeat"}),
-        raw: Some("{}".into()),
-    };
-
-    let mut registry = AdapterRegistry::new();
-    registry.register(
-        "synthetic-fixture".into(),
-        Box::new(SyntheticAdapter::new(SyntheticConfig {
-            records: vec![record.clone()],
-            failure: Some("simulated source fault".into()),
-        })),
-    );
-    let options = Options {
-        broker: None,
-        gate: None,
-        venue: Venue::Binance,
-        environment: Environment::Demo,
-        symbol: "BTCUSDC".into(),
-        timeout_ms: 10,
-        maximum_bytes: 4096,
-        duration: None,
-        reconnects: 0,
-        private: false,
-        origin: Instant::now(),
-        base_ns: 1,
-        restart: Restart::new(),
-        overload: Restart::new(),
-        stop: Arc::new(AtomicBool::new(false)),
-        tuning: Tuning::default(),
-    };
-    let err = registry
-        .run_stream("synthetic-fixture", options, &mut |_| Ok(()))
-        .unwrap_err();
-    assert_eq!(err, "simulated source fault");
 }

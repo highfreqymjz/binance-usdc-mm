@@ -67,13 +67,11 @@ mkdir_if_missing() { # mode dir [owned by the service user]
 
 bin=$target/release/exchange-connectors
 offline_bin=$target/release/exchange-offline
-economics_bin=$target/release/account-economics
 if ((build)); then
   if [[ $EUID -eq 0 ]] && ((!dry)); then
     echo "mm-install: not building as root. Build as your user first:" >&2
     echo "  cargo build --locked --release -p exchange-connectors" >&2
     echo "  cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline" >&2
-    echo "  cargo build --locked --release -p mm-sim --bin account-economics" >&2
     echo "then: sudo $0 --no-build" >&2
     exit 1
   fi
@@ -81,8 +79,6 @@ if ((build)); then
     --manifest-path "$repo/Cargo.toml"
   run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p exchange-connectors \
     --no-default-features --features offline-tools --bin exchange-offline --manifest-path "$repo/Cargo.toml"
-  run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p mm-sim \
-    --bin account-economics --manifest-path "$repo/Cargo.toml"
 fi
 if ((!dry)) && [[ ! -x $bin ]]; then
   echo "mm-install: $bin is missing; build it first (or pass --target-dir)" >&2
@@ -90,10 +86,6 @@ if ((!dry)) && [[ ! -x $bin ]]; then
 fi
 if ((!dry)) && [[ ! -x $offline_bin ]]; then
   echo "mm-install: $offline_bin is missing; build it with --no-default-features --features offline-tools --bin exchange-offline" >&2
-  exit 1
-fi
-if ((!dry)) && [[ ! -x $economics_bin ]]; then
-  echo "mm-install: $economics_bin is missing; build it with -p mm-sim --bin account-economics" >&2
   exit 1
 fi
 if ! id -u "$user" >/dev/null 2>&1; then
@@ -108,21 +100,20 @@ for d in bin share share/examples share/deploy share/docs; do
 done
 put 0755 "$bin" "$prefix/bin/exchange-connectors"
 put 0755 "$offline_bin" "$prefix/bin/exchange-offline"
-put 0755 "$economics_bin" "$prefix/bin/account-economics"
-for f in mm-shadow-run mm-decision-shadow-run mm-shadow-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
+for f in mm-shadow-run mm-shadow-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
   put 0755 "$repo/deploy/bin/$f" "$prefix/bin/$f"
 done
 for f in binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
-for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md RUNTIME_BOUNDARIES.md; do
+for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md; do
   put 0644 "$repo/docs/$f" "$prefix/share/docs/$f"
 done
 mkdir_if_missing 0755 "$unit_dir"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for unit in mm-shadow@.service mm-decision-shadow@.service; do
+for unit in mm-shadow@.service; do
   sed -e "s#/opt/mm#$prefix#g" -e "s#/var/lib/mm#$state_root#g" -e "s#/etc/mm#$config_dir#g" \
     -e "s#^User=mm\$#User=$user#" -e "s#^Group=mm\$#Group=$user#" \
     "$repo/deploy/systemd/$unit" >"$tmp/$unit"
@@ -176,6 +167,8 @@ Installed under $prefix (nothing was enabled or started). Next steps:
     --example $prefix/share/examples/binance-shadow.json --out $state_root/binance-BTCUSDC
   sudo cp $config_dir/shadow.env.example $config_dir/binance-BTCUSDC.env
   sudo systemctl enable --now mm-shadow@binance-BTCUSDC
-  # Decision Shadow is separate and requires an accepted, hash-bound ModelRelease:
-  # sudo systemctl enable --now mm-decision-shadow@binance-BTCUSDC-decision
+  # Without model_release_file the shadow collects read-only and reports
+  # ModelUnavailable. To log no-send QVI candidates, put a verified release in
+  # $state_root/binance-BTCUSDC and set model_release_file {path, sha256,
+  # maximum_bytes} in its config.json, then restart the unit.
 EOF

@@ -38,7 +38,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 tempfile = "3"
 # Generate TLS certificates for connector transport tests.
 rcgen = "0.14"
-mm-core = { path = "../mm-core", features = ["fault-injection", "offline-model-tools"] }
+mm-core = { path = "../mm-core", features = ["offline-model-tools"] }
 
 [[test]]
 name = "evidence_report"

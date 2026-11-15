@@ -146,13 +146,6 @@ impl ClockProbe {
             wall_ms: std::sync::Arc::new(crate::rest::system_wall_ms),
         }
     }
-    /// A scripted wall clock (test builds only).
-    #[cfg(test)]
-    pub(crate) fn scripted(wall_ms: impl Fn() -> Result<u64> + Send + Sync + 'static) -> Self {
-        Self {
-            wall_ms: std::sync::Arc::new(wall_ms),
-        }
-    }
     pub(crate) fn wall_ms(&self) -> Result<u64> {
         (self.wall_ms)()
     }
@@ -1778,5 +1771,3 @@ mod backoff_tests {
         assert!(backoff.ready(now + 400 * MS));
     }
 }
-#[cfg(test)]
-mod link_tests;

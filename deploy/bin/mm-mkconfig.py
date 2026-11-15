@@ -3,6 +3,7 @@
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL --instruments FILE
                       --example examples/<venue>-shadow.json --out DIR [--replace]
+                      [--maker-fee-millibp N --taker-fee-millibp N]
 
 FILE is what `exchange-connectors --venue binance --environment live --symbol S query
 instruments` printed (the {"status","payload",...} envelope) or the bare Binance
@@ -20,8 +21,13 @@ exactly from Binance rules, the same way the service checks them
            of the x-mbx-* budget dimensions.
 Refused: the contract is absent, listed twice, not trading, or a value is not an
 exact decimal on the grid. Refused as well, before and after: anything that is not a
-public shadow (private, execution, control_socket, model_release, fee_schedule, or any
+public shadow (private, execution, control_socket, inline model_release, or any
 order capability). WAL, stop file, runlog and alerts paths are placed under DIR.
+Fees: without the two fee options fee_schedule stays null. With them a fee
+schedule is written whose source says it is an operator-declared Shadow
+assumption, not an account rate: Shadow sends nothing, and a model release
+with fills needs the same contract (and fee schedule) as the service. Real Run
+must use the account's GET /fapi/v1/commissionRate instead.
 Standard library only; reads files, never the network.
 """
 import argparse
@@ -200,8 +206,6 @@ def public_only(c, where):
         caps = contract.get("capabilities") or {}
         if any(v is not False for v in caps.values()) or not caps:
             problems.append("%s.contract.capabilities are not all false" % name)
-        if contract.get("fee_schedule") is not None:
-            problems.append("%s.contract.fee_schedule is set" % name)
     if problems:
         raise Refused("%s is not a public read-only shadow config: %s" % (where, "; ".join(problems)))
 
@@ -214,7 +218,11 @@ def main(argv=None):
     ap.add_argument("--example", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
+    ap.add_argument("--maker-fee-millibp", type=int, help="declared maker fee, 1/1000 bp (with --taker-fee-millibp)")
+    ap.add_argument("--taker-fee-millibp", type=int, help="declared taker fee, 1/1000 bp (with --maker-fee-millibp)")
     a = ap.parse_args(argv)
+    if (a.maker_fee_millibp is None) != (a.taker_fee_millibp is None):
+        ap.error("--maker-fee-millibp and --taker-fee-millibp go together")
     try:
         raw, body = load(a.instruments)
         body = unwrap(body, a.venue)
@@ -253,6 +261,25 @@ def main(argv=None):
                 contract.pop("price_band", None)
             else:
                 contract["price_band"] = dict(band)
+        for contract in (c["binding"]["contract"], c["core"]["contract"]):
+            if a.maker_fee_millibp is None:
+                contract["fee_schedule"] = None
+            else:
+                contract["fee_schedule"] = {
+                    "venue": a.venue,
+                    "instrument": a.symbol,
+                    "account": contract["identity"].get("account", "shadow"),
+                    "source": "operator-declared Shadow assumption (maker %d, taker %d millibp); not an account rate; "
+                              "Real Run requires the account's GET /fapi/v1/commissionRate" % (a.maker_fee_millibp, a.taker_fee_millibp),
+                    "version": 1,
+                    "effective_ms": 1,
+                    "expires_ms": None,
+                    "maker_fee_millibp": a.maker_fee_millibp,
+                    "taker_fee_millibp": a.taker_fee_millibp,
+                    "fee_currency": "USDC",
+                    "eligible": True,
+                    "rounding_scale": 8,
+                }
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, os.path.basename(a.instruments), digest)
         notes = []

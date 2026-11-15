@@ -1,15 +1,16 @@
-# PUBLIC READ-ONLY shadow service: public market data only.
-# The config must have private=false and no execution, control_socket or
-# model_release (mm-shadow-run refuses anything else), so this unit reads no
-# credentials and cannot send an order. It is not for any deployment that
-# needs an account; do not adapt it for one.
+# Shadow Run: public market data only, no-send. The config must have
+# private=false and no execution or control_socket (mm-shadow-run and the
+# service refuse anything else), so this unit reads no credentials and cannot
+# send an order. An optional hash-bound model_release_file turns on no-send QVI
+# candidates; without it the service reports ModelUnavailable. It is not for
+# any deployment that needs an account; do not adapt it for one.
 #
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-shadow@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/config.json
 # with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/binance-BTCUSDC.env.
 # See deploy/README.md.
 [Unit]
-Description=Public read-only market shadow %i (no account, no orders)
+Description=Shadow Run %i (public data, no account, no orders)
 Documentation=file:///opt/mm/share/deploy/README.md
 Wants=network-online.target time-sync.target
 After=network-online.target time-sync.target

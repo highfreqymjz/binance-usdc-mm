@@ -74,9 +74,6 @@ the real venue.
   - TRADE_LITE.json: Event-Trade-Lite. The trailing comma after `"i"`
     removed (syntax only).
   - MARGIN_CALL.json: Event-Margin-Call.
-  - ACCOUNT_CONFIG_UPDATE_leverage.json, ACCOUNT_CONFIG_UPDATE_multi_assets.json:
-    the two payloads of
-    Event-Account-Configuration-Update-previous-Leverage-Update.
   - CONDITIONAL_ORDER_TRIGGER_REJECT.json: Event-Conditional-Order-Trigger-Reject.
     The trailing comma after `"r"` removed (syntax only).
   - STRATEGY_UPDATE.json: Event-STRATEGY-UPDATE.
@@ -98,33 +95,9 @@ the real venue.
   published, including `DELIVERED_SETTELMENT`). The page defines the names
   only, not their meaning.
 
-Loopback venue double templates added 2026-11-12, read through
-`https://developers.binance.com/legacy-docs/derivatives/usds-margined-futures/...`
-(same paths as below). Only `// ...` comments were removed; no value changed.
-The double (`src/venue_double/binance.rs`, test builds only) substitutes
-ids, quantities, prices, times, the symbol and the margin asset per request.
-Documentation samples, NOT live traffic; not verified against the real venue.
-
-Further uses by the double (added 2026-11-12, no new fixture file):
-TRADE_LITE.json and MARGIN_CALL.json are its event templates, with the same
-substitutions (MARGIN_CALL also gets position side BOTH and margin type
-ISOLATED, as the binding requires). Self-made, not documentation examples:
-the zero TRANSFER rows that pad an income page to the requested `limit`
-(income.json's TRANSFER example with `income` "0.00000000" and synthetic
-`tranId`s), and the `X-MBX-ORDER-COUNT-10S` values the double reports in
-one fault test (the header name is documented, the values are not).
+REST examples read through
+`https://developers.binance.com/legacy-docs/derivatives/usds-margined-futures/...`:
 
 - listenKey.json: user-data-streams/Start-User-Data-Stream.
-- listenKeyKeepalive.json: user-data-streams/Keepalive-User-Data-Stream.
-- cancelOrder.json: trade/rest-api/Cancel-Order.
-- modifyOrder.json: trade/rest-api/Modify-Order.
-- queryOrder.json: trade/rest-api/Query-Order.
-- openOrders.json: trade/rest-api/Current-All-Open-Orders.
-- premiumIndex.json: the single-symbol example of market-data/rest-api/Mark-Price.
 - error.json: the error payload example at the top of error-code
   (`{"code":-1121,"msg":"Invalid symbol."}`).
-- errorMessages.json: not one example but a list of message strings, each
-  copied as published: -1000, -1003 (its first variant, `%s` left as
-  published), -1021, -1022, -1125, -2013, -5022 from error-code; -2011 is the quoted "Unknown order sent" of its row; -1008 is
-  the HTTP 503 variant quoted in general-info ("Request throttled by
-  system-level protection. ..."). The live messages may differ.

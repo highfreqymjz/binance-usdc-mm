@@ -1264,51 +1264,6 @@ mod tests {
         assert!(price(0, 0).at(&information(vec![1e300])).is_err());
     }
 
-    /// A one-mode program with bound BestBid and MarkPrice axes, a post
-    /// intervention and one joint wealth fill for it.
-    fn program() -> Program {
-        let mut program: Program = serde_json::from_str(include_str!(
-            "../../../../examples/observed-local-model.json"
-        ))
-        .unwrap();
-        program.binding.features = vec![Feature::BestBid, Feature::MarkPrice];
-        let reset = program.modes[0].flows[0].observations[0].reset.clone();
-        let wealth = program.modes[0].flows[0].wealth_rate[0].clone();
-        program.modes[0]
-            .interventions
-            .push(super::super::belief_qvi::InterventionSpec {
-                id: "post".into(),
-                plan: Plan::default(),
-                reset,
-                wealth,
-            });
-        program.joint_wealth = vec![super::super::compile::JointWealthAttachment {
-            mode: 0,
-            flow: "keep".into(),
-            label: "public_batch".into(),
-            wealth: super::super::wealth::LinearWealth {
-                tick_lot_value: 1.0,
-                mark_axis: 2,
-                inventory: vec![vec![0, 1]],
-            },
-            paths: vec![super::super::compile::LocalPath {
-                source: 0,
-                destination: 1,
-                weight: program.modes[0].flows[0].wealth_rate[0].clone(),
-                fills: vec![super::super::wealth::FillLeg {
-                    liquidity: None,
-                    price_axis: Some(1),
-                    fee_rate: None,
-                    side: 1,
-                    lots: 1,
-                    price_ticks: -1.0,
-                    fee: 0.0,
-                }],
-                settled_cash: 0.0,
-            }],
-        }];
-        program
-    }
     fn link() -> WealthLink {
         WealthLink {
             mode: 0,
@@ -1338,83 +1293,6 @@ mod tests {
             templates,
             catalog: None,
         }
-    }
-    #[test]
-    fn validate_binds_every_economic_template_to_its_wealth_fill() {
-        let program = program();
-        with(vec![post_template(1, 1, -1, 1)])
-            .validate(&program)
-            .unwrap();
-        let refused = |execution: Execution| execution.validate(&program).unwrap_err();
-        // No finite domain.
-        assert!(refused(Execution::default()).contains("finite"));
-        // Duplicate template.
-        assert!(refused(with(vec![post_template(1, 1, -1, 1); 2])).contains("duplicate"));
-        // Absent action.
-        let mut absent = post_template(1, 1, -1, 1);
-        absent.action_id = "missing".into();
-        assert!(refused(with(vec![absent])).contains("absent"));
-        // The fill must agree on side, lots and price.
-        for (side, axis, offset, lots) in [(-1, 1, -1, 1), (1, 1, -1, 2), (1, 1, 0, 1)] {
-            assert!(
-                refused(with(vec![post_template(side, axis, offset, lots)])).contains("disagree")
-            );
-        }
-        // The price binds an authoritative tick coordinate.
-        assert!(refused(with(vec![post_template(1, 2, -1, 1)])).contains("authoritative"));
-        // An economic command needs its fill; a cancel may not invent one.
-        let mut bare = post_template(1, 1, -1, 1);
-        bare.commands[0].wealth_links.clear();
-        assert!(refused(with(vec![bare])).contains("self-financing"));
-        let cancel = |index, links| Template {
-            mode: 0,
-            action_id: "post".into(),
-            commands: vec![TemplateCommand {
-                action: TemplateAction::Cancel {
-                    slot: Slot { side: 1, index },
-                },
-                wealth_links: links,
-            }],
-        };
-        assert!(refused(with(vec![cancel(0, vec![link()])])).contains("invent"));
-        assert!(refused(with(vec![cancel(1, vec![])])).contains("cancel slot"));
-        // The action must not also keep an absolute plan.
-        let mut absolute = program.clone();
-        absolute.modes[0].interventions[0].plan = Plan {
-            commands: vec![super::super::control::Command {
-                id: 1,
-                after_ack: vec![],
-                action: post(1),
-            }],
-        };
-        assert!(
-            with(vec![post_template(1, 1, -1, 1)])
-                .validate(&absolute)
-                .unwrap_err()
-                .contains("absolute")
-        );
-    }
-    #[test]
-    fn an_amend_template_names_a_slot_inside_the_domain() {
-        let program = program();
-        let amend = |index| Template {
-            mode: 0,
-            action_id: "post".into(),
-            commands: vec![TemplateCommand {
-                action: TemplateAction::Amend {
-                    slot: Slot { side: 1, index },
-                    price: Price {
-                        axis: 1,
-                        offset_ticks: -1,
-                    },
-                    total_lots: 1,
-                },
-                wealth_links: vec![link()],
-            }],
-        };
-        with(vec![amend(0)]).validate(&program).unwrap();
-        let refused = with(vec![amend(1)]).validate(&program).unwrap_err();
-        assert!(refused.contains("slot"), "{refused}");
     }
     #[test]
     fn signature_ignores_identities_and_prices_and_bounds_active_slots() {

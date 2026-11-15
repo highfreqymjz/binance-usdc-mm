@@ -32,16 +32,19 @@ mm-core: canonical facts / book / QR-Hawkes / Bayesian / joint QVI
 
 ## 当前代码与目标的区别
 
-**当前 `Cargo.toml` 仍含 `crates/mm-sim`，并非已经完成两个 crate 的迁移。** 现有 `exchange-connectors serve` 使用公开配置时仅是 Recorder（录制/事实处理），不是完整 QVI Shadow。另有 `shadow` CLI，要求合格、经 SHA 绑定的 ModelRelease 才能进行完整候选诊断；当前未证实存在已校准完整的联合发布包。目标服务器上的实际 Maker 资格、执行恢复/撤单、模型后验和经济有效性也尚未完成端到端验收。
+workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venue、数值 Oracle、合成 fixture 和重复的 Python 采集已删除。运行模式是 `shadow` 与 `real`：
 
-旧 `mm-sim`、`mm-sim-replay`、离线 Oracle、重复采集/部署与旧模拟夹具都是 §17 规定的**待清理过渡物**，不再是允许的最终架构。已经存在的订单 WAL/恢复读取、真实私有事实和风控禁止随之删除。当前状态详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+- `shadow` 没有 `model_release_file` 时只读采集真实公开行情，runlog 和退出报告写 `ModelUnavailable`；有合格 Release 时记录 no-send QVI 候选。部署只有一个 `mm-shadow-run` / `mm-shadow@`。
+- 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：`export-training` → `calibrate-release` → `build-release` → `verify-release`。
 
-## 当前只读示例（仅用于理解接口）
+**仍未完成**：从真实数据自动生成完整联合 Release 的标准链（目前需手写 `ReleaseBuild` 模板）、Real 的目标账户验收、60 秒滚动日志与 incident 报告、全链路延迟实测。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+
+## 公开只读示例
 
 ```sh
 cargo build --locked --release -p exchange-connectors
-target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC query instruments
-target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC serve --config examples/binance-service.json
+target/release/exchange-connectors --venue binance --environment live --symbol SOLUSDC query instruments
+target/release/exchange-connectors --venue binance --environment live --symbol SOLUSDC shadow --config <mm-mkconfig 生成的 config.json>
 ```
 
-`BTCUSDC` 仅是示例；`examples/` 配置包含合成值、默认关闭交易能力，不能改个开关就作真实订单配置。真正的 Shadow/Real 部署、动态 API 初始化、模型准入和停止恢复必须按最终设计实现并在真实目标环境验收。
+配置由 `deploy/bin/mm-mkconfig.py` 从 Binance 实际 exchangeInfo 生成；`examples/` 中的配置含合成值、交易能力关闭，不能改个开关就作真实订单配置。

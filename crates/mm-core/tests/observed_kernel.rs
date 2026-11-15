@@ -720,14 +720,6 @@ fn scheduled_batch_rejects_missing_support_and_double_physical_updates() {
 }
 
 #[test]
-fn checked_in_observed_program_compiles_without_structural_market_bridge() {
-    let program: Program =
-        serde_json::from_str(include_str!("../../../examples/observed-local-model.json")).unwrap();
-    assert!(program.calibration_version.starts_with("synthetic"));
-    program.compile().unwrap().artifact.validate().unwrap();
-}
-
-#[test]
 fn observed_fitting_supports_scheduled_categories_without_arrival_density() {
     use mm_core::joint::{
         numeric::FitOptions,
@@ -971,70 +963,6 @@ fn local_economics_compiler_checks_fill_conservation_and_official_mark_units() {
 }
 
 #[test]
-fn model_tool_builds_diagnostic_and_refuses_overwrite_or_oversized_input() {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("core-model-tool-{}-{stamp}", std::process::id()));
-    std::fs::create_dir(&directory).unwrap();
-    let program = directory.join("program.json");
-    let artifact = directory.join("artifact.json");
-    std::fs::write(
-        &program,
-        include_bytes!("../../../examples/observed-local-model.json"),
-    )
-    .unwrap();
-    let run = |mode: &str, input: &std::path::Path, output: &std::path::Path, limit: &str| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_core-model"))
-            .args([
-                mode,
-                input.to_str().unwrap(),
-                output.to_str().unwrap(),
-                limit,
-            ])
-            .output()
-            .unwrap()
-    };
-    let result = run("compile-diagnostic", &program, &artifact, "1000000");
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let original = std::fs::read(&artifact).unwrap();
-    let diagnostic: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    assert_eq!(diagnostic["purpose"], "diagnostic_only");
-    assert_eq!(diagnostic["publishable"], false);
-    let compiled: mm_core::joint::compile::Compiled =
-        serde_json::from_value(diagnostic["compiled"].clone()).unwrap();
-    compiled.artifact.validate().unwrap();
-    assert!(
-        !run("compile-diagnostic", &program, &artifact, "1000000")
-            .status
-            .success()
-    );
-    assert_eq!(std::fs::read(&artifact).unwrap(), original);
-    let refused = directory.join("oversized.json");
-    assert!(
-        !run("compile-diagnostic", &program, &refused, "16")
-            .status
-            .success()
-    );
-    assert!(!refused.exists());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&artifact).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
 fn dynamic_execution_price_and_proportional_fee_obey_self_financing_identity() {
     use mm_core::joint::wealth::{FillLeg, LinearWealth};
     let wealth = LinearWealth {
@@ -1061,29 +989,6 @@ fn dynamic_execution_price_and_proportional_fee_obey_self_financing_identity() {
         .unwrap();
     assert!((reward.at(&[100., 98.]).unwrap() - 1.92).abs() < 1e-12);
     assert!((reward.at(&[200., 198.]).unwrap() - 0.92).abs() < 1e-12);
-}
-
-#[test]
-fn inhibitory_queue_feedback_is_fitted_without_allowing_negative_event_intensity() {
-    use mm_core::joint::observed_training::{self, Constraint, Request};
-    let value: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/fit-observed-local.json")).unwrap();
-    let mut request: Request =
-        serde_json::from_value(value["fit_observed"]["request"].clone()).unwrap();
-    let kernel = &mut request.initial.modes[0].flows[0].observations[0].kernel[0][0];
-    kernel.intercept = 3.;
-    kernel.coefficients[0] = -0.5;
-    request.data[0].initial.coordinates[0] = 1.;
-    request.parameters[0].coefficient = Some(0);
-    request.parameters[0].constraint = Constraint::Signed;
-    let fitted = observed_training::fit(&request).unwrap();
-    let kernel = &fitted.model.modes[0].flows[0].observations[0].kernel[0][0];
-    assert!((kernel.coefficients[0] + 1.4).abs() < 1e-4);
-    assert!((kernel.at(&[1.]).unwrap() - 1.6).abs() < 1e-4);
-    let mut duplicate = request.parameters[0].clone();
-    duplicate.constraint = Constraint::Nonnegative;
-    request.parameters.push(duplicate);
-    assert!(observed_training::fit(&request).is_err());
 }
 
 /// One hidden state, scheduled labels public/empty/rare with kernel weights

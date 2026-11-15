@@ -6,16 +6,13 @@
 
 | 文件 | 当前用途 | 最终处理 |
 |---|---|---|
-| `binance-shadow.json` | 无私有/发送权限的公开只读采集脚手架；旧 `serve` 只得到 Recorder | **合并**进唯一 Shadow；缺模型报告 `ModelUnavailable` |
+| `binance-shadow.json` | `mm-mkconfig.py` 的模板：唯一 Shadow，无私有/发送权限；缺模型报告 `ModelUnavailable` | 已合并进唯一 Shadow |
 | `binance-service.json` | 公开服务与 schema 演示，含合成数字和关闭的交易能力 | **移除重复内容**；不得变为真实资金模板 |
 | `binance-connection.json` | Binance 连接/协议入口样例 | 仅保留真正用于唯一 Connector 的配置字段 |
 | `binance-demo-execution.json` | 合成 demo 应急/配置夹具，**不代表受权 Real** | 完成真实产品/账户能力与保护配置后清理 |
 | `control-status-request.json` | 只读控制消息示例 | 可保留并由唯一运维入口提供 |
-| `observed-local-model.json`、`fit-observed-local.json` | 无真实校准数据的模型示例 | **删除**；不能充当生产 Release |
-| `finite-belief.json`、`observable-smdp.json` | 独立数值参考/Oracle 示例 | **删除**；不作为产品验收依据 |
-| `account-economics-synthetic.json` | 合成经济输入 | **删除**；经济报告只能基于真实账户账务 |
 
-**这些文件当前仍实际存在**，上表写的是后续清理目标；本轮是文档合同更新，不能声称对应 Rust/JSON 已删除。真实模型须在 Shadow 非热预热中使用真实观察、明确来源与支持域，构建经审核的 ModelRelease；生产 Real 不自动拟合、不读取合成费率/延迟/成交假设。
+`observed-local-model.json`、`fit-observed-local.json`、`finite-belief.json`、`observable-smdp.json`、`account-economics-synthetic.json` 已删除；上表其余行是现存文件及后续清理目标。真实模型须在 Shadow 非热预热中使用真实观察、明确来源与支持域，构建经审核的 ModelRelease；生产 Real 不自动拟合、不读取合成费率/延迟/成交假设。
 
 ## Binance 权威输入优先
 
@@ -28,10 +25,10 @@ RiskMandate（允许的资本、损失、退出等）是人为声明，ModelRele
 ```sh
 cargo build --locked --release -p exchange-connectors
 target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC query instruments
-target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC serve --config examples/binance-service.json
+target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkconfig 生成的 config.json>
 ```
 
-`BTCUSDC` 只是命令示例。`serve` 使用只读示例时只是 Recorder；`shadow` 要求 SHA 绑定的有效完整 ModelRelease，当前并无可证明已校准完整的发布包。任何示例配置不因拥有合法 JSON schema 或能编译就取得真实交易许可。
+`BTCUSDC` 只是命令示例。`shadow` 无 `model_release_file` 时只读采集并报告 `ModelUnavailable`；有 SHA 绑定的完整 ModelRelease 才记录 no-send 候选，当前并无可证明已校准完整的发布包。任何示例配置不因拥有合法 JSON schema 或能编译就取得真实交易许可。
 
 ## 风险与停止
 

@@ -1,20 +1,20 @@
 # 实施状态：目标与当前 main 的真实差距
 
-本页以 **2026-11-14/15 GitHub 最新 main 的源码树和文件阅读**为依据重写，**未运行服务器、未编译、未连接真实账户或发送真实订单**。此处所有“已存在”仅指源码结构/入口存在；不能自动提升为可用、已校准、已实测、可盈利。唯一最终目标是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。
+本页依据 2026-11-15 分支 `feat/107-one-shadow` 的源码与东京服务器上的实际 Shadow 运行（见文末）；**未连接真实账户、未发送任何订单**。此处所有“已存在”仅指源码结构/入口存在；不能自动提升为可用、已校准、已实测、可盈利。唯一最终目标是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。
 
 ## 目前仍存在的代码及缺口
 
 | 系统边界 | 代码已存在 | 相对最终设计尚未完成 |
 |---|---|---|
-| Cargo workspace | `mm-core`、`exchange-connectors`、**`mm-sim`** 三个 crate | 目标只允许前两者；`mm-sim` 及所有 CLI/依赖/研究测试应迁移必要功能后删除 |
+| Cargo workspace | 只有 `mm-core`、`exchange-connectors` 两个 crate；`mm-sim` 已删除，必要的导出/校准迁入 `exchange-offline` | — |
 | 公开 Binance | 协议/WS/REST、Snapshot/Delta、部分账户查询、Session、Canonical Book、WAL 和 Recorder | 所有能够通过 Binance 官方 API 获取的动态规则/费用/资金/订单/低频事实没有完成统一的来源/有效性/缺失处置准入 |
-| Shadow 现状 | `exchange-connectors shadow` 有版本绑定且无发送能力的候选入口；`serve` 在公开配置下是 Recorder | **Recorder ≠ 决策 Shadow**；两个 Shadow 包装器和 systemd unit 待合并；完整联合 Release 缺真实校准及误差证据；目标“缺模型只读预热”尚未完工 |
+| Shadow 现状 | 唯一 `shadow` 模式 + 唯一 `mm-shadow-run`/`mm-shadow@`：无 Release 时只读采集，runlog 与退出报告写 `ModelUnavailable`；有 SHA 绑定 Release 时 no-send QVI 候选写 runlog；`real`为 Real 入口 | 完整联合 Release 缺真实校准及误差证据，所以目前只能以 `ModelUnavailable` 只读运行；60 秒滚动日志未做 |
 | QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、价值函数与库存/资金/风险代码已有重要结构 | 真实可识别的联合标记、动作条件执行-价格-财富核、完整继续价值、受约束高成交量目标，以及每层价格/数量/层数/TTL 自适应闭环尚未实证验收 |
-| 参数及模型发布 | 现有 `mm-sim-replay calibrate-release`、`exchange-offline build-release/verify-release` 等碎片 | 需要收敛到 Shadow 预热的唯一真实数据识别与显式模型 Release；公开 L2 无法提供未下单的自有 Fill/queue 标签 |
+| 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口） | 仍需手写完整 `ReleaseBuild` 模板，从真实数据生成完整联合模型的标准链未实现；公开 L2 无法提供未下单的自有 Fill/queue 标签 |
 | Real 执行 | 真实 Binance 下单接口、账户/私有流、命令 FSM、WAL/fencing、watchdog 与部分恢复代码 | 实际账户手续费、限制、真实自有成交/取消竞态、Deadman、全面 Cancel All/条件订单、UNKNOWN、重启、独立保护与残余仓位退出未获端到端验收 |
 | 延迟和日志 | 原始证据和运行日志/WAL、目标主机部署脚手架 | 全阶段 receive→proposal→send/ACK 计时、P99/P99.9、60 秒滚动 Debug、独立 Incident Bundle/自动误差归因未完成 |
-| 部署 | `deploy/bin/mm-shadow-run` 与 `mm-decision-shadow-run`、两套 systemd、离线工具安装 | 没有已验收的单 Shadow/受权 Real、不可变版本包与独立 watchdog 安装升级闭环；现安装器仍安装 `mm-sim account-economics` |
-| 代码清理 | CI/workflow 当前已删除，旧部分策略模拟已清理 | `mm-sim`、Replay/Oracle/故障虚拟执行、`venue_double`、重复研究/CLI/测试文件、部分 `tools/market-census` 与过期示例仍有遗留 |
+| 部署 | 单 Shadow launcher/unit；`mm-install.sh` 只装 `exchange-connectors`、`exchange-offline` 与脚本；`mm-mkconfig.py` 可写入标明为运维假设的 Shadow 费率表 | 受权 Real、不可变版本包、独立 watchdog 安装升级闭环未完成 |
+| 代码清理 | 已删除 `mm-sim`、`venue_double`、虚拟执行 E2E/kill 测试、合成 Release fixture 及其测试、数值 Oracle 测试、`core-kernel`/`core-model`、合成示例、`scripts/`、`deploy/tests/`、`tools/market-census`、`RUNTIME_BOUNDARIES.md` | 剩余旧测试与 `examples/binance-service.json` 等合成夹具按 §17 继续清理 |
 
 ## 不得使用的验收替代品
 
@@ -40,3 +40,11 @@
 ## 证据声明
 
 目前**没有证明完整 ModelRelease 已经用真实联合市场/自有执行样本校准、Shadow 连续运行达到目标尾延迟、Real 能在所有故障下核验清除残单、净收益经过真实账户验证**。真正的运行结果必须附代码 SHA、模型身份、目标服务器和账户允许范围，按实际证据更新本页，不能用文档提交代替。
+
+## 目标服务器实测（2026-11-15，东京 Lightsail，2 核 / 1.9 GB）
+
+- 安装：`mm-install.sh --no-build`；`mm-preflight.sh` 全部 PASS（chrony 偏移 2 µs；wal-bench 19 034 records/s，commit p99 10.4 ms）。
+- 实例 `binance-SOLUSDC`：配置由真实 `exchangeInfo`（sha256 `8707139a…`）生成；`mm-shadow@binance-SOLUSDC` 运行 `shadow`，无 Release，runlog `gate_blocked_model_unavailable`，退出报告 `"model":"ModelUnavailable: no ModelRelease configured"`、`failures: 0`、`clean_shutdown: true`。
+- 发现并修复：公开流每 45–55 s 误判"book snapshot timeout"断线重连（Binance 快照走 REST，`book_ready` 却只认旧 Kraken 格式的 WS 帧）。修复后 5 分钟内单连接、无重连。启动时偶发一次 `snapshot bridge missing`（REST 快照落后于 WS 流），重连后恢复。
+- 本机内核处理延迟（runlog `latency_session_apply`，10 s 窗口）：p50 0.13 ms、p99 4.2 ms；这不是 Receive→Proposal 全链路，没有模型时也没有 Proposal。
+- 存储：约 10 GB/天；配置上限约 36 GB（archive 32 GiB + 在位 WAL 2+2 GiB + runlog 256 MiB）。
