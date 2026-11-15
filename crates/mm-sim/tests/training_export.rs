@@ -4,10 +4,10 @@
 //! not verified against a live venue.
 use exchange_connectors::{
     execution::Binding,
-    observation_bridge::{ReleaseBuild, SupportDomain},
     session::Session,
 };
 use mm_core::{
+    contracts::{ReleaseBuild, SupportDomain},
     engine::{Config, Engine},
     joint::{
         compile::Program,

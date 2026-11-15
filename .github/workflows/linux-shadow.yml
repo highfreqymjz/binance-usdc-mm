@@ -2,8 +2,8 @@ name: Linux shadow smoke
 
 # Runs the deploy kit the way deploy/README.md says, on a real Linux host with
 # real systemd: install, pre-launch checks, config from the venue's own contract
-# rules, a few minutes of the public read-only shadow service and of the census
-# collector under their units, a clean stop, a resume, and the result bundle.
+# rules, a few minutes of the public read-only shadow service, a clean stop,
+# a resume, and the result bundle.
 #
 # Public market data only (fapi.binance.com). No credentials exist in this
 # job; the unit and its wrapper refuse any config that is not public read-only.
@@ -68,7 +68,7 @@ jobs:
         run: |
           # The runner's disk is far smaller than a server's: check a 4 GB instance.
           sudo deploy/bin/mm-preflight.sh --state-root /var/lib/mm --instances 1 \
-            --gb-per-instance 4 --census-gb 1 2>&1 | tee /tmp/preflight.txt
+            --gb-per-instance 4 2>&1 | tee /tmp/preflight.txt
 
       - name: Config from the venue's own contract rules
         run: |
@@ -83,9 +83,9 @@ jobs:
       - name: Verify the unit files
         run: |
           systemd --version | head -1
-          sudo systemd-analyze verify --recursive-errors=no "mm-shadow@$INSTANCE.service" mm-census.service 2>&1 | tee /tmp/unit-verify.txt
+          sudo systemd-analyze verify --recursive-errors=no "mm-shadow@$INSTANCE.service" 2>&1 | tee /tmp/unit-verify.txt
           # Any complaint about our own units fails the job.
-          if grep -E "mm-shadow@|mm-census\.service" /tmp/unit-verify.txt; then
+          if grep -E "mm-shadow@" /tmp/unit-verify.txt; then
             echo "::error::systemd-analyze verify complains about the kit's units"
             exit 1
           fi
@@ -118,19 +118,6 @@ jobs:
           sudo journalctl -u "$unit" --no-pager > /tmp/shadow-journal.txt
           grep -q "resuming" /tmp/shadow-journal.txt
 
-      - name: Census collector under systemd
-        run: |
-          printf 'CENSUS_HOURS=1\nCENSUS_SYMBOLS=%s\n' "$SYMBOL" | sudo tee /etc/mm/census.env
-          sudo systemctl start mm-census
-          sleep 75
-          systemctl is-active mm-census
-          sudo systemctl stop mm-census
-          systemctl show mm-census -p Result -p ExecMainStatus | tee /tmp/census-run.txt
-          grep -qx "Result=success" /tmp/census-run.txt
-          sudo journalctl -u mm-census --no-pager > /tmp/census-journal.txt
-          sudo find /var/lib/mm/census -type f | sort | tee /tmp/census-files.txt
-          grep -q "state.json" /tmp/census-files.txt
-
       - name: Report and checks
         run: |
           sudo -u mm /opt/mm/bin/mm-report.py "/var/lib/mm/$INSTANCE" \
@@ -150,11 +137,11 @@ jobs:
       - name: What systemd saw (on failure)
         if: failure()
         run: |
-          for unit in "mm-shadow@$INSTANCE" mm-census; do
+          for unit in "mm-shadow@$INSTANCE"; do
             systemctl status "$unit" --no-pager -l || true
             sudo journalctl -u "$unit" --no-pager -n 200 || true
           done
-          sudo ls -la "/var/lib/mm/$INSTANCE" /var/lib/mm/census || true
+          sudo ls -la "/var/lib/mm/$INSTANCE" || true
           sudo tail -n 20 "/var/lib/mm/$INSTANCE/alerts.jsonl" || true
 
       - name: Keep the result bundle
@@ -170,5 +157,4 @@ jobs:
             /tmp/unit-verify.txt
             /tmp/install-dry-run.txt
             /tmp/shadow-journal.txt
-            /tmp/census-journal.txt
-            /tmp/census-files.txt
+
