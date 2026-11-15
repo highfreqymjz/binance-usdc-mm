@@ -488,6 +488,11 @@ impl Domain {
     /// Positive multilinear interpolation. No extrapolation or clipping.
     pub fn weights(&self, state: &State) -> Result<Vec<(usize, f64)>> {
         self.size()?;
+        self.weights_on_valid_mesh(state)
+    }
+    /// [`Self::weights`] on a mesh already accepted by [`Self::size`] (the
+    /// solver checks its immutable domain once instead of at every lookup).
+    fn weights_on_valid_mesh(&self, state: &State) -> Result<Vec<(usize, f64)>> {
         if state.mode >= self.modes || state.coordinates.len() != self.axes.len() {
             return Err("continuous state dimension mismatch".into());
         }
@@ -857,6 +862,8 @@ struct Row {
     rate: f64,
     reward: f64,
     destinations: Vec<(f64, State)>,
+    /// Interpolation stencil of each destination, in the same order.
+    stencils: Vec<Vec<(usize, f64)>>,
     /// Moves out of the mesh through a truncated end (rate, destination):
     /// valued with the model's exit value, never interpolated.
     exits: Vec<(f64, State)>,
@@ -1152,11 +1159,16 @@ fn row(
     if destinations.len() + exits.len() > capacity {
         return Err("generator stencil capacity exceeded".into());
     }
+    let stencils = destinations
+        .iter()
+        .map(|(_, s)| domain.weights(s))
+        .collect::<Result<_>>()?;
     Ok(Row {
         id: flow.id,
         rate: finite(rate)?,
         reward: finite(reward)?,
         destinations,
+        stencils,
         exits,
     })
 }
@@ -1791,6 +1803,9 @@ pub fn solve(
 
             let previous_slice_ref = previous_slice.as_ref().ok_or("missing terminal slice")?;
             let previous = &previous_slice_ref.value;
+            if previous.len() != n || previous_slice_ref.supported.len() != n {
+                return Err("value mesh dimension mismatch".into());
+            }
             let mut values = vec![f64::NEG_INFINITY; n];
             let mut supported = vec![false; n];
             let mut policy = vec![Choice::Boundary; n];
@@ -1869,17 +1884,20 @@ pub fn solve(
                     continue;
                 }
                 for row in all[i] {
-                    if !previous_slice_ref.supported[i]
-                        || row.destinations.iter().any(|(_, s)| {
-                            self_support(domain, s, &previous_slice_ref.supported)
-                                .is_ok_and(|valid| !valid)
-                        })
+                    let prior = &previous_slice_ref.supported;
+                    if !prior[i]
+                        || row
+                            .stencils
+                            .iter()
+                            .any(|stencil| stencil.iter().any(|(j, _)| !prior[*j]))
                     {
                         continue;
                     }
                     let mut value = (1.0 - dt * row.rate) * previous[i] + dt * row.reward;
-                    for (rate, destination) in &row.destinations {
-                        value += dt * rate * domain.interpolate(destination, previous)?;
+                    for ((rate, _), stencil) in row.destinations.iter().zip(&row.stencils) {
+                        value += dt
+                            * rate
+                            * finite(stencil.iter().map(|(j, w)| previous[*j] * w).sum())?;
                     }
                     // Exits through a truncated end carry the model's exit
                     // value at the step's earlier end (the coefficient time).
@@ -1936,7 +1954,7 @@ pub fn solve(
                         if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
                             return Err("invalid intervention outcome".into());
                         }
-                        let stencil = domain.weights(&destination)?;
+                        let stencil = domain.weights_on_valid_mesh(&destination)?;
                         if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
                             return Err(
                                 "instantaneous control cycle or missing resource-state augmentation"
@@ -1944,12 +1962,12 @@ pub fn solve(
                             );
                         }
                         mass += probability;
-                        if !self_support(domain, &destination, &supported)? {
+                        if stencil.iter().any(|(j, _)| !supported[*j]) {
                             supported_outcomes = false;
                             continue;
                         }
-                        value +=
-                            probability * (reward + domain.interpolate(&destination, &values)?);
+                        let continuation: f64 = stencil.iter().map(|(j, w)| values[*j] * w).sum();
+                        value += probability * (reward + finite(continuation)?);
                     }
                     if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
                         return Err("intervention law is not normalized".into());

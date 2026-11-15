@@ -1389,7 +1389,9 @@ impl Program {
     /// never implied for a release.
     #[cfg(feature = "offline-model-tools")]
     pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
-        qvi::with_retention(self.release_window(), || self.compile_release_window(estimation))
+        qvi::with_retention(self.release_window(), || {
+            self.compile_release_window(estimation)
+        })
     }
     #[cfg(feature = "offline-model-tools")]
     fn compile_release_window(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
@@ -1513,10 +1515,17 @@ impl Program {
     /// evidence is these re-solves; computed, never typed in.
     #[cfg(feature = "offline-model-tools")]
     pub fn resolve_change(&self, base: &Compiled, variants: &[Program], what: &str) -> Result<f64> {
-        qvi::with_retention(self.release_window(), || self.resolve_change_window(base, variants, what))
+        qvi::with_retention(self.release_window(), || {
+            self.resolve_change_window(base, variants, what)
+        })
     }
     #[cfg(feature = "offline-model-tools")]
-    fn resolve_change_window(&self, base: &Compiled, variants: &[Program], what: &str) -> Result<f64> {
+    fn resolve_change_window(
+        &self,
+        base: &Compiled,
+        variants: &[Program],
+        what: &str,
+    ) -> Result<f64> {
         if variants.is_empty() {
             return Err(format!("{what}: no variant to re-solve"));
         }
