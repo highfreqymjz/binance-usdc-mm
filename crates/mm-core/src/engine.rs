@@ -4473,8 +4473,7 @@ impl Engine {
                 }
             };
             let sequence = checkpoint.header.sequence;
-            // The format is the journal's own; a mismatch fails the replay.
-                let mut replay = Replay::from(checkpoint)?;
+            let mut replay = Replay::from(checkpoint)?;
             let attempt = Journal::resume_with_policy(path, max_record, policy, |record| {
                 replay.visit(record).map(|_| ())
             });
@@ -4932,10 +4931,7 @@ impl Engine {
                 crate::checkpoint::write_with(destination, sequence, &bytes, &mut |_| Ok(()))?;
                 (Replay::from(checkpoint)?, journal)
             }
-            None => (
-                Replay::scratch(),
-                Journal::create(destination, max_record)?,
-            ),
+            None => (Replay::scratch(), Journal::create(destination, max_record)?),
         };
         replay.target = true;
         let mut sink = Some(journal);
@@ -5153,18 +5149,9 @@ mod wire_tests {
         let text = compact.to_string();
         assert!(text.contains("identity") && text.contains("wall_time_ns"));
         assert_eq!(text.matches("receive_ns").count(), 2, "{text}");
-        assert!(same(
-            &unwire(Some(&state), &compact).unwrap(),
-            &event
-        ));
+        assert!(same(&unwire(Some(&state), &compact).unwrap(), &event));
         // Without a state there is no identity to restore.
-        assert!(
-            unwire(
-                None,
-                &wire(Some(&state), &event).unwrap()
-            )
-            .is_err()
-        );
+        assert!(unwire(None, &wire(Some(&state), &event).unwrap()).is_err());
     }
 }
 
