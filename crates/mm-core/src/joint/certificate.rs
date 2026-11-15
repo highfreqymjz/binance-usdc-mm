@@ -35,7 +35,9 @@ impl Bound {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("bound lacks inspectable evidence identity".into());
         }
-        Ok(!matches!(self.basis, Basis::Empirical { .. }))
+        // A content hash identifies supplied material; it does not verify an
+        // analytic argument or exhaustive proof. No verifier is implemented.
+        Ok(false)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,7 +96,7 @@ impl Contract {
                 Some(bound) => {
                     if !bound.rigorous()? {
                         rigorous = false;
-                        missing.push(format!("{name}:empirical_only"));
+                        missing.push(format!("{name}:proof_not_independently_verified"));
                     }
                     Ok(bound.money)
                 }

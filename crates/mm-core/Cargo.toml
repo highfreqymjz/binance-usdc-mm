@@ -26,3 +26,8 @@ required-features = ["offline-model-tools"]
 name = "core-kernel"
 path = "src/bin/core-kernel.rs"
 required-features = ["offline-model-tools"]
+
+[[test]]
+name = "safe_exit"
+path = "tests/safe_exit.rs"
+required-features = ["fault-injection"]

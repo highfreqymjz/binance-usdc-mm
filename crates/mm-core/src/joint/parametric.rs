@@ -162,11 +162,12 @@ pub const MAXIMUM_CATALOG_MODES: usize = 4096;
 /// reconciliation; its state is outside the catalog, so the model reports
 /// it as unsupported and adds no risk.
 ///
-/// Per slot and order total `T` lots the states include: empty; an unresolved
-/// command whose order already completed; an order placed and not yet sent
-/// (`f = 0`); placed and sent, resting, or with a waiting/prepared/attempted
-/// cancel for every filled quantity `0 <= f < T`. Unknown commands remain
-/// outside the supported catalog.
+/// Per slot and order total `T` lots the states include: empty; unresolved
+/// completed commands; every placement/cancel state; and every amendment
+/// target with the old total, fill count, and command status retained. Reduce
+/// templates remain unsupported until their pending quantity is represented
+/// in the mode signature. Exchange-unknown commands remain outside the
+/// supported catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
@@ -175,6 +176,10 @@ pub struct Catalog {
     pub sides: Vec<i8>,
     /// Order totals a template may post, in lots.
     pub order_lots: Vec<i64>,
+    /// Include in-flight amend states only when the released action set uses
+    /// Amend. This keeps unrelated catalog state spaces small.
+    #[serde(default)]
+    pub amend: bool,
     pub minimum_inventory_lots: i64,
     pub maximum_inventory_lots: i64,
 }
@@ -183,12 +188,14 @@ pub struct Catalog {
 pub enum CommandKind {
     Post,
     Cancel,
+    Amend,
 }
 impl CommandKind {
     fn name(self) -> &'static str {
         match self {
             CommandKind::Post => "post",
             CommandKind::Cancel => "cancel",
+            CommandKind::Amend => "amend",
         }
     }
 }
@@ -198,6 +205,10 @@ pub enum OrderPending {
     Resting,
     Place(CommandStatus),
     Cancel(CommandStatus),
+    Amend {
+        status: CommandStatus,
+        new_total_lots: i64,
+    },
 }
 /// Execution state of one side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +240,10 @@ impl SideState {
                 pending: OrderPending::Cancel(status),
                 ..
             } => Some((CommandKind::Cancel, *status)),
+            SideState::Order {
+                pending: OrderPending::Amend { status, .. },
+                ..
+            } => Some((CommandKind::Amend, *status)),
         }
     }
     fn name(&self) -> String {
@@ -246,6 +261,10 @@ impl SideState {
                     OrderPending::Resting => "resting".into(),
                     OrderPending::Place(s) => format!("place-{}", status_name(s)),
                     OrderPending::Cancel(s) => format!("cancel-{}", status_name(s)),
+                    OrderPending::Amend {
+                        status,
+                        new_total_lots,
+                    } => format!("amend-{}/to-{new_total_lots}", status_name(status)),
                 };
                 format!("{filled_lots}/{total_lots}-{pending}")
             }
@@ -316,6 +335,13 @@ impl Catalog {
             SideState::Orphan(CommandKind::Cancel, Prepared),
             SideState::Orphan(CommandKind::Cancel, Attempted),
         ];
+        if self.amend {
+            states.extend([
+                SideState::Orphan(CommandKind::Amend, CommandStatus::Waiting),
+                SideState::Orphan(CommandKind::Amend, Prepared),
+                SideState::Orphan(CommandKind::Amend, Attempted),
+            ]);
+        }
         for &total_lots in &self.order_lots {
             states.push(SideState::Order {
                 total_lots,
@@ -335,6 +361,26 @@ impl Catalog {
                         filled_lots,
                         pending,
                     });
+                }
+            }
+            if self.amend {
+                for &new_total_lots in &self.order_lots {
+                    for filled_lots in 0..total_lots.min(new_total_lots) {
+                        for status in [
+                            CommandStatus::Waiting,
+                            CommandStatus::Prepared,
+                            CommandStatus::Attempted,
+                        ] {
+                            states.push(SideState::Order {
+                                total_lots,
+                                filled_lots,
+                                pending: OrderPending::Amend {
+                                    status,
+                                    new_total_lots,
+                                },
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -391,6 +437,9 @@ impl Catalog {
                     OrderPending::Place(_) => crate::orders::Pending::Place,
                     OrderPending::Cancel(CommandStatus::Waiting) => crate::orders::Pending::None,
                     OrderPending::Cancel(_) => crate::orders::Pending::Cancel,
+                    OrderPending::Amend { new_total_lots, .. } => crate::orders::Pending::Amend {
+                        new_total: *new_total_lots,
+                    },
                 };
                 slots.push((
                     i64::from(*side),
@@ -434,10 +483,20 @@ impl Catalog {
         // Bound the Cartesian product before allocating per-fill amendment
         // states. A valid but oversized catalog must fail closed in bounded
         // time and memory.
-        let mut side_state_count = 6u128; // empty plus five orphan command states
+        let mut side_state_count = if self.amend { 9u128 } else { 6u128 };
         for &total in &self.order_lots {
+            let mut slot_states = 1u128
+                .checked_add(5 * total as u128)
+                .ok_or("execution slot mode count overflow")?;
+            if self.amend {
+                for &new_total in &self.order_lots {
+                    slot_states = slot_states
+                        .checked_add(3 * total.min(new_total) as u128)
+                        .ok_or("execution slot mode count overflow")?;
+                }
+            }
             side_state_count = side_state_count
-                .checked_add(1 + 5 * total as u128)
+                .checked_add(slot_states)
                 .ok_or("execution slot mode count overflow")?;
         }
         let inventory_modes =
@@ -579,10 +638,58 @@ impl Catalog {
                         }
                     }
                 }
-                TemplateAction::Amend { .. } | TemplateAction::Reduce { .. } => {
-                    return Err(
-                        "the execution catalog does not support amend or reduce templates".into(),
-                    );
+                TemplateAction::Amend {
+                    slot, total_lots, ..
+                } => {
+                    if !self.amend {
+                        return Err(
+                            "amend template requires amend states in the execution catalog".into(),
+                        );
+                    }
+                    if !self.order_lots.contains(total_lots) {
+                        return Err("amend template lots outside the execution catalog".into());
+                    }
+                    let mut rank = 0usize;
+                    let state = sides
+                        .iter_mut()
+                        .filter(|(s, _)| *s == slot.side)
+                        .find_map(|(_, state)| {
+                            if matches!(state, SideState::Order { .. }) {
+                                let selected = rank == slot.index;
+                                rank += 1;
+                                selected.then_some(state)
+                            } else {
+                                None
+                            }
+                        })
+                        .ok_or("amend template side outside the execution catalog")?;
+                    match state {
+                        SideState::Order {
+                            total_lots: current_total_lots,
+                            filled_lots,
+                            pending: OrderPending::Resting,
+                        } if *total_lots > *filled_lots => {
+                            let current_total_lots = *current_total_lots;
+                            let filled_lots = *filled_lots;
+                            *state = SideState::Order {
+                                total_lots: current_total_lots,
+                                filled_lots,
+                                pending: OrderPending::Amend {
+                                    status: CommandStatus::Prepared,
+                                    new_total_lots: *total_lots,
+                                },
+                            };
+                        }
+                        _ => {
+                            return Err(
+                                "amend template in a mode without a resting order on its slot"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                TemplateAction::Reduce { .. } => {
+                    return Err("the execution catalog does not support reduce templates".into());
                 }
             }
         }
@@ -1132,6 +1239,7 @@ mod tests {
             catalog: Some(Catalog {
                 sides,
                 order_lots: vec![2],
+                amend: false,
                 minimum_inventory_lots: -2,
                 maximum_inventory_lots: 2,
             }),

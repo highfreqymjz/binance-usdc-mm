@@ -8,6 +8,7 @@ use crate::{
 };
 use mm_core::{
     engine::{CheckpointPolicy, Config, Engine, Event, WAL_BUDGET_HALT},
+    handoff::MonotonicClock,
     journal::{ArchiveLimit, Class, GroupCommit, Journal, TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,10 @@ pub struct ConfigFile {
     pub control_socket: Option<PathBuf>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
+    /// Explicit local command target. This mode never constructs a REST client
+    /// or credentials; outputs are dispatched to the registered local target.
+    #[serde(default)]
+    pub local_execution: Option<LocalExecutionConfig>,
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
@@ -128,6 +133,152 @@ pub struct ConfigFile {
     /// (`ArchiveCompression`). None (default): off.
     #[serde(default)]
     pub archive_compression: Option<ArchiveCompression>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalExecutionConfig {
+    pub authority: PathBuf,
+    pub owner: String,
+    pub clock_epoch: String,
+    pub lease_ms: u64,
+    pub maximum_admission_ms: u64,
+}
+
+struct LocalRuntime {
+    config: LocalExecutionConfig,
+    authority: mm_core::fencing::Authority,
+    term: u64,
+    clock: crate::driver::Clock,
+    last_renew: Instant,
+    maximum_response_bytes: usize,
+    account_initialized: bool,
+}
+
+impl LocalRuntime {
+    fn start(
+        config: LocalExecutionConfig,
+        origin: Instant,
+        base_ns: u64,
+        maximum_record_bytes: usize,
+    ) -> Result<Self> {
+        let authority = if config.authority.exists() {
+            mm_core::fencing::Authority::open(&config.authority, maximum_record_bytes)?
+        } else {
+            mm_core::fencing::Authority::create(
+                &config.authority,
+                config.clock_epoch.clone(),
+                maximum_record_bytes,
+            )?
+        };
+        let mut clock = crate::driver::Clock {
+            origin,
+            base_ns,
+            epoch: config.clock_epoch.clone(),
+        };
+        let term = authority
+            .acquire(
+                &config.owner,
+                &clock.fencing_sample()?,
+                config
+                    .lease_ms
+                    .checked_mul(1_000_000)
+                    .ok_or("local lease overflow")?,
+            )?
+            .term;
+        Ok(Self {
+            config,
+            authority,
+            term,
+            clock,
+            last_renew: Instant::now(),
+            maximum_response_bytes: maximum_record_bytes,
+            account_initialized: false,
+        })
+    }
+
+    fn renew_if_due(&mut self) -> Result<()> {
+        if self.last_renew.elapsed().as_millis() < u128::from(self.config.lease_ms / 3) {
+            return Ok(());
+        }
+        self.authority.renew(
+            &self.config.owner,
+            self.term,
+            &self.clock.fencing_sample()?,
+            self.config
+                .lease_ms
+                .checked_mul(1_000_000)
+                .ok_or("local lease overflow")?,
+        )?;
+        self.last_renew = Instant::now();
+        Ok(())
+    }
+
+    fn initialize_account(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        now_ns: u64,
+    ) -> Result<()> {
+        if self.account_initialized {
+            return Ok(());
+        }
+        if engine.state().book.sequence == 0
+            || engine.state().book.invalid.is_some()
+            || engine.state().official_mark.is_none()
+        {
+            return Ok(());
+        }
+        // Local execution has no venue account endpoint. Bind its one-time
+        // bootstrap to the Core's current local ledger as explicit local
+        // evidence; this is never accepted on the Binance private stream.
+        let ledger = &engine.state().ledger;
+        let seed = Record {
+            venue: session.binding.venue,
+            environment: session.binding.environment,
+            symbol: session.binding.contract.identity.instrument.clone(),
+            connection: 0,
+            receive_ns: now_ns,
+            kind: "local_account".into(),
+            payload: serde_json::json!({
+                "source": "local_core_genesis",
+                "position": ledger.position,
+                "cash_product_atoms": ledger.cash_product_atoms,
+                "fee_residual": ledger.fee_residual(),
+            }),
+            raw: None,
+        };
+        session.reconcile_local_account(engine, &seed, now_ns)?;
+        self.account_initialized = true;
+        Ok(())
+    }
+
+    fn options<'a>(
+        config: &'a LocalExecutionConfig,
+        authority: &'a mm_core::fencing::Authority,
+        term: u64,
+        maximum_response_bytes: usize,
+        wall_ms: u64,
+    ) -> Result<crate::execution::DispatchOptions<'a>> {
+        let upper_ms = wall_ms
+            .checked_add(config.maximum_admission_ms)
+            .ok_or("local accounting time overflow")?;
+        Ok(crate::execution::DispatchOptions {
+            accounting_time: mm_core::request_budget::TimeRange {
+                lower_ms: wall_ms,
+                upper_ms,
+            },
+            maximum_admission_ns: config
+                .maximum_admission_ms
+                .checked_mul(1_000_000)
+                .ok_or("local admission bound overflow")?,
+            maximum_response_bytes,
+            authority,
+            owner: &config.owner,
+            term,
+            timestamp_ms: wall_ms,
+        })
+    }
 }
 /// Offline compression of archived WAL segments by a local command, run as
 /// argv (absolute program path first, no shell, only `PATH` in its
@@ -761,7 +912,10 @@ impl EvidenceLog {
     /// parsed payload is dropped when the raw frame is kept, since it is
     /// `serde_json::from_str(raw)` by construction.
     fn input(&self, record: &Record, deferred: bool) -> Result<u64> {
-        let compact = matches!(record.kind.as_str(), "public" | "private") && record.raw.is_some();
+        let compact = matches!(
+            record.kind.as_str(),
+            "public" | "private" | "local_public" | "local_private"
+        ) && record.raw.is_some();
         let stored = Evidence::Input(Record {
             payload: if compact {
                 serde_json::Value::Null
@@ -902,6 +1056,24 @@ impl ConfigFile {
             .is_some_and(|e| e.clock_check_interval_ms == 0)
         {
             return Err("execution.clock_check_interval_ms must be positive".into());
+        }
+        if let Some(local) = &self.local_execution {
+            if self.execution.is_some()
+                || self.private
+                || self.control_socket.is_some()
+                || self.model_release.is_none()
+                || local.owner.is_empty()
+                || local.clock_epoch.is_empty()
+                || local.maximum_admission_ms == 0
+                || local.lease_ms
+                    <= local
+                        .maximum_admission_ms
+                        .checked_mul(3)
+                        .ok_or("local lease bound overflow")?
+            {
+                return Err("invalid local execution target or unsafe mixed-mode config".into());
+            }
+            self.core.contract.validate_safe_exit()?;
         }
         if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
             return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
@@ -1072,6 +1244,57 @@ pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Resu
 /// from private feeds, command sockets and venue execution before startup.
 pub fn run_shadow(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
     run_claimed(config, resume, duration, None, true)
+}
+
+/// Run the same no-send Decision Shadow event loop with a caller-selected
+/// market input/output Adapter registry. Used for recorded-source ingress;
+/// all Shadow admission checks remain in `run_stoppable`.
+pub fn run_shadow_with_adapters(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    registry: Arc<crate::registry::AdapterRegistry>,
+) -> Result<Report> {
+    crate::signals::install()?;
+    run_stoppable(
+        config,
+        resume,
+        duration,
+        None,
+        registry,
+        None,
+        &wall_ns,
+        Some(crate::signals::requested()),
+        VenueIo::production(),
+        true,
+    )
+}
+
+/// Run the ordinary Session/Core service with an explicitly configured local
+/// execution target and caller-selected input/output adapters. The local
+/// target never constructs venue credentials or a REST client.
+pub fn run_local_with_adapters(
+    config: ConfigFile,
+    resume: bool,
+    duration: Option<Duration>,
+    registry: Arc<crate::registry::AdapterRegistry>,
+) -> Result<Report> {
+    if config.local_execution.is_none() {
+        return Err("local execution configuration is required".into());
+    }
+    crate::signals::install()?;
+    run_stoppable(
+        config,
+        resume,
+        duration,
+        None,
+        registry,
+        None,
+        &wall_ns,
+        Some(crate::signals::requested()),
+        VenueIo::production(),
+        false,
+    )
 }
 pub(crate) fn run_claimed(
     config: ConfigFile,
@@ -1290,8 +1513,18 @@ pub(crate) fn run_stoppable(
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
+    if config.local_execution.is_some()
+        && !registry
+            .output(config.binding.venue.name())?
+            .supports_local_execution()
+    {
+        return Err("local execution mode requires a registered local output target".into());
+    }
     if decision_shadow
-        && (config.private || config.execution.is_some() || config.control_socket.is_some())
+        && (config.private
+            || config.execution.is_some()
+            || config.local_execution.is_some()
+            || config.control_socket.is_some())
     {
         return Err(
             "Decision Shadow requires private=false and no execution or control socket".into(),
@@ -1425,6 +1658,11 @@ pub(crate) fn run_stoppable(
         .clock_ns
         .checked_add(1)
         .ok_or("clock overflow")?;
+    let mut local_runtime = config
+        .local_execution
+        .clone()
+        .map(|local| LocalRuntime::start(local, origin, base_ns, config.maximum_record_bytes))
+        .transpose()?;
     if config
         .execution
         .as_ref()
@@ -1441,6 +1679,10 @@ pub(crate) fn run_stoppable(
             ("resume", i128::from(resume)),
             ("private", i128::from(config.private)),
             ("execution", i128::from(config.execution.is_some())),
+            (
+                "local_execution",
+                i128::from(config.local_execution.is_some()),
+            ),
         ],
     );
     if resume {
@@ -1556,6 +1798,7 @@ pub(crate) fn run_stoppable(
                 config.maximum_record_bytes,
                 config.core.safety_policy.delivery_budget_ms,
                 claimed,
+                registry.clone(),
                 link,
             )
         })
@@ -1579,6 +1822,7 @@ pub(crate) fn run_stoppable(
     };
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
+    let local_tx = tx.clone();
     let mut workers = Vec::new();
     let restart_public = stream::Restart::default();
     let restart_private = stream::Restart::default();
@@ -1622,8 +1866,8 @@ pub(crate) fn run_stoppable(
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
             let result = registry
-                .get(options.venue.name())
-                .ok_or("venue adapter not registered".into())
+                .input(options.venue.name())
+                .ok_or("input adapter not registered".into())
                 .and_then(|adapter| {
                     adapter.run_stream(options, &mut |mut r| {
                         // The service reads public and private frames from
@@ -1666,6 +1910,7 @@ pub(crate) fn run_stoppable(
     let mut records = 0u64;
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
+    let mut input_source_ended = false;
     let mut clean_shutdown = false;
     let mut shutdown_started_ns = None;
     let mut buffered = None;
@@ -1780,7 +2025,8 @@ pub(crate) fn run_stoppable(
                 && (startup_interrupted
                     || config.stop_file.exists()
                     || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst))
-                    || duration.is_some_and(|d| origin.elapsed() >= d))
+                    || duration.is_some_and(|d| origin.elapsed() >= d)
+                    || input_source_ended)
             {
                 shutdown_started_ns = Some(
                     base_ns
@@ -1995,8 +2241,11 @@ pub(crate) fn run_stoppable(
                     }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
+                let private_record = received.as_ref().is_ok_and(|record| {
+                    record.kind.starts_with("private") || record.kind.starts_with("local_private")
+                });
                 if let Ok(record) = &received {
-                    let latest = if record.kind.starts_with("private") {
+                    let latest = if private_record {
                         &mut private_connection
                     } else {
                         &mut public_connection
@@ -2006,7 +2255,7 @@ pub(crate) fn run_stoppable(
                 // The shed connection's queued records are dropped unjournaled:
                 // they never entered the service. Private records are kept.
                 if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
+                    && !private_record
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
@@ -2014,9 +2263,7 @@ pub(crate) fn run_stoppable(
                     continue;
                 }
                 // A successor's record: the shed backlog is behind it.
-                if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
-                {
+                if !private_record && received.is_ok() {
                     note_overload(&runlog, &mut overload_pending, overload_dropped);
                 }
                 // A core WAL at its safety reserve can no longer record public
@@ -2024,7 +2271,7 @@ pub(crate) fn run_stoppable(
                 // Resubscribing cannot help, and journaling unusable records
                 // would spend the evidence budget private records need.
                 if let Ok(record) = &received
-                    && !record.kind.starts_with("private")
+                    && !private_record
                     && (public_stopped || engine.routine_headroom_exhausted())
                 {
                     if !public_stopped {
@@ -2082,9 +2329,7 @@ pub(crate) fn run_stoppable(
                         latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
-                        if !record.kind.starts_with("private")
-                            && now.saturating_sub(record.receive_ns) > backlog_ns
-                        {
+                        if !private_record && now.saturating_sub(record.receive_ns) > backlog_ns {
                             overload_public.request(record.connection);
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
@@ -2095,7 +2340,7 @@ pub(crate) fn run_stoppable(
                             continue;
                         }
                         if let Some(execution) = &config.execution
-                            && record.kind.starts_with("private")
+                            && private_record
                             && now.saturating_sub(record.receive_ns)
                                 > execution
                                     .recovery
@@ -2135,12 +2380,25 @@ pub(crate) fn run_stoppable(
                         let raw = record.raw.as_deref().map(str::as_bytes);
                         let applying = Instant::now();
                         let applied = match record.kind.as_str() {
-                            "private_ready" | "private_heartbeat" => session
-                                .transport_at(&mut engine, true, record.receive_ns, now)
-                                .map(|_| ()),
+                            "source_end" => {
+                                input_source_ended = true;
+                                Ok(())
+                            }
+                            "private_ready" | "private_heartbeat" | "local_private_ready" => {
+                                session
+                                    .transport_at(&mut engine, true, record.receive_ns, now)
+                                    .map(|_| ())
+                            }
                             "public_heartbeat" => session
                                 .transport_at(&mut engine, false, record.receive_ns, now)
                                 .map(|_| ()),
+                            "public_gap" => session.public_source_gap(
+                                &mut engine,
+                                record.payload["recorded_market_gap"]
+                                    .as_str()
+                                    .unwrap_or("unspecified recorded source gap"),
+                                now,
+                            ),
                             "disconnect" => session.disconnect(&mut engine, false),
                             "private_disconnect" => session.disconnect(&mut engine, true),
                             "public" => {
@@ -2161,6 +2419,15 @@ pub(crate) fn run_stoppable(
                                 }
                                 session.canonical(&mut engine, frame, now).map(|_| ())
                             }
+                            "local_public" => {
+                                if let Some(raw) = raw {
+                                    session
+                                        .public_at(&mut engine, raw, record.receive_ns, now)
+                                        .map(|_| ())
+                                } else {
+                                    Err("local public raw evidence missing".into())
+                                }
+                            }
                             "private" => {
                                 if let Some(raw) = raw {
                                     session
@@ -2168,6 +2435,15 @@ pub(crate) fn run_stoppable(
                                         .map(|_| ())
                                 } else {
                                     Err("private raw evidence missing".into())
+                                }
+                            }
+                            "local_private" => {
+                                if let Some(raw) = raw {
+                                    session
+                                        .local_private_at(&mut engine, raw, record.receive_ns, now)
+                                        .map(|_| ())
+                                } else {
+                                    Err("local private raw evidence missing".into())
                                 }
                             }
                             _ => Err("unknown stream record kind".into()),
@@ -2197,14 +2473,24 @@ pub(crate) fn run_stoppable(
                         // at its end, and every send's durable attempt commits
                         // all before it, raw evidence first (`bind_evidence`).
                         if let Err(reason) = applied {
-                            let private = record.kind.starts_with("private");
+                            let private = record.kind.starts_with("private")
+                                || record.kind.starts_with("local_private");
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ApplyFailed)
                                     .stream(private)
                                     .epoch(record.connection.into())
                                     .detail(&reason),
                             );
-                            if record.kind == "private" {
+                            failures += 1;
+                            append_fault(
+                                &journal,
+                                &alerts,
+                                Evidence::Fault {
+                                    private,
+                                    reason: reason.clone(),
+                                },
+                            )?;
+                            if record.kind == "private" || record.kind == "local_private" {
                                 restart_private.request(record.connection);
                                 runlog.emit(
                                     Log::new(
@@ -2214,16 +2500,12 @@ pub(crate) fn run_stoppable(
                                     .stream(true)
                                     .epoch(record.connection.into()),
                                 );
+                            } else {
+                                return Err(format!(
+                                    "public evidence apply failed; stopping service: {reason}"
+                                )
+                                .into());
                             }
-                            failures += 1;
-                            append_fault(
-                                &journal,
-                                &alerts,
-                                Evidence::Fault {
-                                    private: record.kind.starts_with("private"),
-                                    reason,
-                                },
-                            )?;
                         }
                     }
                     Err((private, reason)) => {
@@ -2324,6 +2606,9 @@ pub(crate) fn run_stoppable(
                         .map_err(|_| "reactor clock overflow")?,
                 )
                 .ok_or("reactor clock overflow")?;
+            if let Some(local) = &mut local_runtime {
+                local.initialize_account(&mut engine, &mut session, now)?;
+            }
             // The fee gate's schedule is valid by the wall clock, which the
             // kernel cannot see: checked every turn, latched for the run.
             if let Some(reason) = fee_schedule_lapse(&config.binding, wall_now / 1_000_000)
@@ -2391,28 +2676,64 @@ pub(crate) fn run_stoppable(
                 failures += 1;
                 return Err("scheduler driver lost authority or failed; service stopped".into());
             }
+            let local_tick = if let Some(local) = &mut local_runtime {
+                local.renew_if_due()?;
+                let tx = local_tx.clone();
+                Some(session.step_local(
+                    &mut engine,
+                    &registry,
+                    LocalRuntime::options(
+                        &local.config,
+                        &local.authority,
+                        local.term,
+                        local.maximum_response_bytes,
+                        wall_now / 1_000_000,
+                    )?,
+                    &mut local.clock,
+                    config.maximum_batch_records,
+                    move |record| match tx.try_send(Ok(record)) {
+                        Ok(()) => Ok(()),
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            Err("local feedback ingress is full".into())
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            Err("local feedback ingress is closed".into())
+                        }
+                    },
+                ))
+            } else {
+                None
+            };
+            if let Some(Ok(step)) = &local_tick {
+                crate::runlog::note_step(&runlog, step, engine.state());
+            }
+            if let Some(Err(reason)) = local_tick {
+                runlog.emit(
+                    Log::new(Category::Trip, Reason::HaltDriverFailure)
+                        .wal_seq(engine.state().sequence)
+                        .detail(&reason),
+                );
+                engine.apply(Event::Trip {
+                    reason: "local_execution_failure".into(),
+                })?;
+                append_fault(
+                    &journal,
+                    &alerts,
+                    Evidence::Fault {
+                        private: true,
+                        reason,
+                    },
+                )?;
+                failures += 1;
+                return Err("local execution scheduler failed; service stopped".into());
+            }
             if driver.as_ref().is_some_and(|d| d.bootstrapped()) {
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
             if let Some(proposal) = session.take_shadow_proposal() {
-                let choice = format!("{:?}", proposal.decision.choice);
-                let diagnostic = serde_json::json!({
-                    "artifact_hash": proposal.artifact_hash,
-                    "engine_sequence": proposal.engine_sequence,
-                    "information_sequence": proposal.information_sequence,
-                    "account_version": proposal.account_version,
-                    "evaluated_ns": proposal.now_ns,
-                    "expires_ns": proposal.expires_ns,
-                    "choice": choice,
-                    "value": proposal.decision.value,
-                    "continuation_value": proposal.decision.continuation_value,
-                    "advantage": proposal.decision.advantage,
-                    "epsilon_a": proposal.decision.epsilon_a,
-                    "residual": proposal.decision.residual,
-                    "candidate_plan": proposal.plan,
-                    "send_authorized": false,
-                });
+                let output_adapter = registry.output(config.binding.venue.name())?;
+                let diagnostic = output_adapter.shadow_diagnostic(&proposal)?;
                 runlog.emit(
                     Log::new(Category::Model, Reason::DecisionShadowEvaluated)
                         .wal_seq(engine.state().sequence)
@@ -3119,6 +3440,7 @@ mod execution_timing_tests {
     /// (`mm_core::service::Kind`). A cost missing from `command_costs` made
     /// every connection fail ("missing service request costs") while the
     /// configuration passed validation. Loopback evidence only.
+    #[cfg(all(feature = "live-orders", feature = "offline-tools"))]
     #[test]
     fn every_stream_request_kind_of_the_venue_needs_a_cost() {
         let dir = tempfile::tempdir().unwrap();

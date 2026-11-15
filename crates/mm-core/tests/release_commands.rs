@@ -78,6 +78,7 @@ fn a_release_that_can_post_without_the_execution_catalog_is_refused() {
             coordinates: vec![0.5],
         },
         prior_evidence_hash: "a".repeat(64),
+        calibration_evidence: None,
         risk_resources: vec![],
         support: SupportDomain {
             maximum_spread_ticks: 1_000_000,

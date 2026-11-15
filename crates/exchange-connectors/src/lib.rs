@@ -19,7 +19,7 @@ pub mod private;
 pub mod registry;
 pub mod rest;
 pub mod runlog;
-pub use adapter::ExecutionAdapter;
+pub use adapter::{ExecutionAdapter, InputAdapter, OutputAdapter};
 pub mod protocol;
 pub use mm_core::rules::{LimitRules, PriceBand};
 pub use mm_core::{Result, Units, atoms, wide_atoms};
@@ -177,7 +177,7 @@ pub mod binance_recording;
 #[cfg(feature = "offline-tools")]
 pub mod evidence_report;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "live-orders", feature = "offline-tools"))]
 mod driver_e2e_tests;
 #[cfg(all(test, feature = "offline-tools"))]
 #[path = "../../mm-core/tests/support/release_fixture.rs"]

@@ -283,6 +283,12 @@ impl Session {
             );
         }
 
+        if release.calibration_evidence.is_none() {
+            return Err(
+                "refusing incomplete release: real-recording calibration evidence manifest is absent".into(),
+            );
+        }
+
         Ok(())
     }
 
@@ -821,7 +827,26 @@ impl Session {
         apply_ns: u64,
     ) -> Result<u64> {
         self.binding.check_state(engine.state())?;
-        let result = self.private_inner(engine, raw, receive_ns, apply_ns);
+        let result = self.private_inner(engine, raw, receive_ns, apply_ns, false);
+        if result.is_err() {
+            engine.apply(Event::Trip {
+                reason: "private_evidence_invalid".into(),
+            })?;
+        }
+        result
+    }
+    /// Apply a virtual private event from the explicitly local execution
+    /// target. It uses the exact venue decoder and Core facts reducer, while
+    /// keeping its source identity under `local_private/*` in the WAL.
+    pub fn local_private_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+    ) -> Result<u64> {
+        self.binding.check_state(engine.state())?;
+        let result = self.private_inner(engine, raw, receive_ns, apply_ns, true);
         if result.is_err() {
             engine.apply(Event::Trip {
                 reason: "private_evidence_invalid".into(),
@@ -835,12 +860,17 @@ impl Session {
         raw: &[u8],
         receive_ns: u64,
         apply_ns: u64,
+        local: bool,
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
         let evidence = private::decode(&self.binding, raw)?;
         let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
         let source = v["e"].as_str().ok_or("missing private event")?;
-        let source = format!("private/{}", source.trim_end_matches("_snapshot"));
+        let source = format!(
+            "{}{}",
+            if local { "local_private/" } else { "private/" },
+            source.trim_end_matches("_snapshot")
+        );
         let mut next = self.clone();
         let (facts, external) = next.fills.facts(&self.binding, engine.state(), &evidence)?;
         let event = v["e"].as_str();
@@ -854,7 +884,7 @@ impl Session {
         // Commit the risk lock before this private frame can advance the
         // model. Otherwise a stale account health snapshot could authorize a
         // decision in between observing the event and applying its halt.
-        if requires_account_refresh {
+        if requires_account_refresh && !local {
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
@@ -1074,6 +1104,33 @@ impl Session {
         }
         Ok(true)
     }
+    /// A source reported missing public market events. The gap is not
+    /// fabricated into a trade; an active posterior is invalidated and
+    /// risk-increasing/resting intents are withdrawn under the release policy.
+    pub fn public_source_gap(
+        &mut self,
+        engine: &mut Engine,
+        reason: &str,
+        now_ns: u64,
+    ) -> Result<()> {
+        self.binding.bind_engine(engine)?;
+        let Some(config) = self.model.as_ref() else {
+            return Ok(());
+        };
+        if engine.state().model_fault.is_some() || engine.state().continuous_state.is_none() {
+            return Ok(());
+        }
+        engine.apply(Event::ModelUnavailable {
+            reason: format!("public market source gap: {reason}"),
+            now_ns,
+        })?;
+        if config.recovery.is_none() {
+            engine.apply(Event::ModelFault {
+                reason: format!("public market source gap without recovery contract: {reason}"),
+            })?;
+        }
+        Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+    }
     /// See `expire_fee_schedule`.
     pub fn fee_schedule_expired(&self) -> Option<&str> {
         self.fee_schedule_expired.as_deref()
@@ -1137,6 +1194,175 @@ impl Session {
             }
         }
         Ok(report)
+    }
+
+    /// Reconcile the explicit local account against the Core ledger and
+    /// managed-order state. This path is available only to the local runtime;
+    /// it is not exchange evidence and cannot authorize a live output route.
+    pub(crate) fn reconcile_local_account(
+        &mut self,
+        engine: &mut Engine,
+        seed: &crate::stream::Record,
+        apply_ns: u64,
+    ) -> Result<()> {
+        self.binding.bind_engine(engine)?;
+        if seed.kind != "local_account"
+            || seed.venue != self.binding.venue
+            || seed.environment != self.binding.environment
+            || seed.symbol != self.binding.contract.identity.instrument
+            || seed.receive_ns > apply_ns
+        {
+            return Err("invalid local account seed identity/time".into());
+        }
+        let receive_ns = seed.receive_ns;
+        let state = engine.state();
+        if state.book.invalid.is_some()
+            || state.book.epoch == 0
+            || state.book.sequence == 0
+            || state.official_mark.is_none()
+        {
+            return Err("local account requires a valid canonical book and mark".into());
+        }
+        let source = "local_private/ACCOUNT_SNAPSHOT".to_owned();
+        let sequence = state.source_sequences.get(&source).map_or(Ok(1), |s| {
+            s.0.checked_add(1).ok_or("local account sequence overflow")
+        })?;
+        let evidence_hash = crate::hash(
+            serde_json::to_vec(&(
+                "local_account_snapshot",
+                &self.binding.deployment,
+                engine.state().sequence,
+                &seed.payload,
+            ))
+            .map_err(|e| e.to_string())?
+            .as_slice(),
+        );
+        engine.apply(Event::EvidenceApplied {
+            frame: Box::new(Frame {
+                run_id: self.binding.deployment.clone(),
+                identity: self.binding.contract.identity.clone(),
+                source: source.clone(),
+                sequence,
+                receive_ns,
+                wall_time_ns: receive_ns,
+                exchange_time_ns: None,
+                evidence_hash: evidence_hash.clone(),
+                facts: vec![],
+                delivered: None,
+                continuous: None,
+            }),
+            applied_ns: apply_ns,
+            public_transport: false,
+        })?;
+        let state = engine.state();
+        let orders = state
+            .orders
+            .iter()
+            .map(|(&id, managed)| mm_core::recovery::OrderFact {
+                id,
+                generation: managed.generation,
+                side: managed.order.side,
+                total: managed.order.total,
+                filled: managed.order.filled,
+                terminal: managed.order.terminal,
+            })
+            .collect();
+        let residual_unit = 10i128
+            .checked_pow(u32::from(
+                mm_core::RESIDUAL_DECIMALS - self.binding.contract.money_decimals,
+            ))
+            .ok_or("local cash residual scale overflow")?;
+        let residual = state
+            .ledger
+            .fee_residual()
+            .checked_abs()
+            .ok_or("local cash residual overflow")?;
+        let equivalent_cash_tolerance = residual
+            .checked_add(residual_unit - 1)
+            .ok_or("local cash tolerance overflow")?
+            / residual_unit;
+        let snapshot = mm_core::recovery::Snapshot {
+            identity: self.binding.contract.identity.clone(),
+            started_ns: receive_ns,
+            completed_ns: apply_ns,
+            private_watermarks: [(source, sequence)].into_iter().collect(),
+            complete_orders: true,
+            complete_fills: true,
+            complete_cash: true,
+            position: state.ledger.position,
+            equivalent_cash: state.ledger.cash_product_atoms,
+            equivalent_cash_tolerance,
+            money_decimals: self.binding.contract.money_decimals,
+            orders,
+            evidence_hash,
+        };
+        engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
+        let report = engine
+            .state()
+            .recovery
+            .clone()
+            .ok_or("local account recovery report missing")?;
+        if !report.issues.is_empty() {
+            return Err(format!("local account reconciliation failed: {:?}", report.issues).into());
+        }
+        for reason in self.reconcile_clears() {
+            if engine.state().halted.contains(reason) {
+                engine.apply(Event::ClearTrip {
+                    reason: reason.into(),
+                    reconciliation_hash: report.snapshot_hash.clone(),
+                })?;
+            }
+        }
+        self.last_private_transport_ns = receive_ns;
+        let state = engine.state();
+        let ttl = state
+            .config
+            .safety_policy
+            .health_ttl_ms
+            .checked_mul(1_000_000)
+            .ok_or("local health TTL overflow")?;
+        let valid_until_ns = apply_ns
+            .checked_add(ttl)
+            .ok_or("local health expiry overflow")?;
+        let mark_price = state
+            .official_mark
+            .as_ref()
+            .ok_or("local account mark disappeared")?
+            .price_atoms;
+        let equity = state
+            .ledger
+            .trading_wealth(mark_price, self.binding.contract.money_decimals)?;
+        let notional = self.binding.contract.notional(
+            mark_price,
+            state
+                .ledger
+                .position
+                .checked_abs()
+                .ok_or("local position overflow")?,
+        )?;
+        let free_margin = equity
+            .saturating_sub(self.binding.contract.required_margin(notional)?)
+            .max(0);
+        engine.apply(Event::Health(mm_core::engine::AccountHealth {
+            observed_ns: apply_ns,
+            valid_until_ns,
+            mark_price,
+            equity: equity.max(0),
+            free_margin,
+            position_equity: None,
+            reconciled_position: state.ledger.position,
+            facts_version: state
+                .sequence
+                .checked_add(1)
+                .ok_or("local facts version overflow")?,
+            public_valid_until_ns: valid_until_ns,
+            private_valid_until_ns: valid_until_ns,
+            strategy_valid_until_ns: valid_until_ns,
+            transport_valid_until_ns: valid_until_ns,
+            book_epoch: state.book.epoch,
+            book_sequence: state.book.sequence,
+        }))?;
+        self.refresh_health(engine, apply_ns)
     }
     /// Confirm an order from a query begun after the durable attempt. The
     /// query-start time proves causal freshness; the separate receive time is
@@ -1232,6 +1458,7 @@ impl Session {
     pub fn step(
         &self,
         engine: &mut Engine,
+        adapters: &crate::registry::AdapterRegistry,
         client: &Client,
         credentials: &Credentials,
         options: DispatchOptions<'_>,
@@ -1266,6 +1493,7 @@ impl Session {
                     engine,
                     &self.binding,
                     command_id,
+                    adapters,
                     client,
                     credentials,
                     options,
@@ -1296,6 +1524,89 @@ impl Session {
                     clock,
                 )?;
                 Ok(Step::Progress)
+            }
+            Work::ExpireUnsent { at_ns } => {
+                engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
+                Ok(Step::Progress)
+            }
+            Work::Withdraw { command_id } => {
+                engine.apply(Event::WithdrawUnsent {
+                    command_id,
+                    now_ns: now,
+                })?;
+                Ok(Step::Progress)
+            }
+            Work::Emergency { ref plan, ref exit } if !plan.commands.is_empty() => {
+                let lifetime = options
+                    .maximum_admission_ns
+                    .checked_mul(3)
+                    .ok_or("emergency lifetime overflow")?;
+                engine.apply(Event::SafeExit {
+                    exit: exit.clone(),
+                    plan: plan.clone(),
+                    now_ns: now,
+                    expires_ns: now
+                        .checked_add(lifetime)
+                        .ok_or("emergency deadline overflow")?,
+                })?;
+                Ok(Step::Progress)
+            }
+            Work::FinishSession => {
+                engine.apply(Event::CompleteSession)?;
+                Ok(Step::Progress)
+            }
+            other => Ok(Step::NeedsEvidence(other)),
+        }
+    }
+
+    /// Execute one Core command through the explicitly local output route.
+    /// Local feedback is submitted to the daemon's bounded ingress queue and
+    /// later applied by this same Session/Core reducer.
+    pub fn step_local(
+        &self,
+        engine: &mut Engine,
+        adapters: &crate::registry::AdapterRegistry,
+        options: DispatchOptions<'_>,
+        clock: &mut impl MonotonicClock,
+        maximum_feedback_records: usize,
+        enqueue_feedback: impl FnMut(crate::stream::Record) -> Result<()>,
+    ) -> Result<Step> {
+        self.binding.bind_engine(engine)?;
+        let now = clock.now_ns()?;
+        let next_id = engine
+            .state()
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        let safety_command = engine
+            .state()
+            .commands
+            .keys()
+            .copied()
+            .find(|id| engine.state().safety_sendable(*id, now));
+        let work = if let Some(command_id) = safety_command {
+            Work::Submit { command_id }
+        } else {
+            engine.next_work(now, next_id)?
+        };
+        match work {
+            Work::Submit { command_id } => {
+                let outcome = crate::execution::dispatch_local(
+                    engine,
+                    &self.binding,
+                    command_id,
+                    adapters,
+                    options,
+                    clock,
+                    maximum_feedback_records,
+                    |_| {},
+                    enqueue_feedback,
+                )?;
+                Ok(Step::Sent(outcome.outcome))
             }
             Work::ExpireUnsent { at_ns } => {
                 engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
@@ -1593,7 +1904,7 @@ mod reconcile_clear_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "live-orders"))]
 mod binance_private_event_tests {
     //! Every documented Binance user-data event, from the official examples
     //! (tests/fixtures/binance/README.md), through `Session::private`.

@@ -203,8 +203,8 @@ pub struct MarkQuantity {
     pub label: String,
     pub status: String,
     pub records: u64,
-    /// Mean traded lots of the label's records on the channel's side: the
-    /// excitation mark written into the program.
+    /// Exact lots only when every training record for the label agrees;
+    /// zero when unavailable or ambiguous.
     pub quantity: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +212,13 @@ pub struct Report {
     pub dataset_sha256: String,
     pub plan_sha256: String,
     pub calibration_version: String,
+    /// Dataset lineage copied into the report so a release reviewer can see
+    /// which kind of recorded evidence and which source bytes were fitted.
+    pub source_kind: String,
+    pub source_files: Vec<SourceFile>,
+    pub replayed_records: u64,
+    pub accepted_observations: usize,
+    pub source_caveats: Vec<String>,
     /// Model time (s) of the one train/held-out split every fit used.
     #[serde(default)]
     pub split_time: Option<f64>,
@@ -225,6 +232,11 @@ pub struct Report {
     /// Every parameter kept at the template value for lack of data.
     pub no_data: Vec<String>,
     pub caveats: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceFile {
+    pub bytes: u64,
+    pub sha256: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgramFitSummary {
@@ -271,6 +283,10 @@ fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
         || !same(&t.support, &s.support)
         || t.initial_flow != s.initial_flow
         || t.maximum_market_age_ns != s.maximum_market_age_ns
+        || t.program
+            .contract
+            .as_ref()
+            .is_none_or(|contract| contract.identity.instrument != dataset.symbol)
     {
         return Err(
             "dataset was exported under another observation contract than the release template"
@@ -337,6 +353,22 @@ pub fn hawkes_request(
     dataset: &Dataset,
     holdout_fraction: f64,
 ) -> Result<HawkesRequest> {
+    if h.channels.iter().any(|c| {
+        !matches!(
+            (c.kind, c.aggressor_side),
+            (EventKind::ConsumeAsk, 1) | (EventKind::ConsumeBid, -1)
+        )
+    }) {
+        return Err("public trade calibration only supports buy-aggressor ConsumeAsk and sell-aggressor ConsumeBid proxies".into());
+    }
+    for (i, channel) in h.channels.iter().enumerate() {
+        if h.channels[..i]
+            .iter()
+            .any(|previous| previous.aggressor_side == channel.aggressor_side)
+        {
+            return Err("public trade calibration cannot distinguish multiple Hawkes channels for one aggressor side".into());
+        }
+    }
     let times: Vec<f64> = dataset
         .sequences
         .iter()
@@ -385,11 +417,10 @@ fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<Even
         })
         .collect()
 }
-/// Mean actual lots of the records of each received-mark label, on the
-/// side of its channel (audit A5: excitation by the observed mark, not a
-/// compile-time constant). Only records ending at or before `until` count
-/// (the calibration's training part: held-out records must not shape the
-/// model they are scored on).
+/// Exact lots for each received-mark label, on the side of its channel.
+/// Ambiguous labels are rejected by the caller instead of substituting a
+/// mean for the online event mark. Only training records ending at/before
+/// `until` count.
 pub fn label_mark_quantities(
     dataset: &Dataset,
     marks: &[(String, usize)],
@@ -403,6 +434,8 @@ pub fn label_mark_quantities(
                 .get(*channel)
                 .map_or(0, |c| if c.aggressor_side > 0 { 0 } else { 1 });
             let mut total = 0i64;
+            let mut first = None;
+            let mut varying = false;
             let mut n = 0u64;
             for (s, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
                 for (r, Annotation { content, .. }) in s.received.iter().zip(notes) {
@@ -411,6 +444,10 @@ pub fn label_mark_quantities(
                         && let Some(t) = content.as_ref().and_then(|c| c.trades[side].as_ref())
                     {
                         total += t.lots;
+                        if first.is_some_and(|lots| lots != t.lots) {
+                            varying = true;
+                        }
+                        first.get_or_insert(t.lots);
                         n += 1;
                     }
                 }
@@ -419,15 +456,17 @@ pub fn label_mark_quantities(
                 label: label.clone(),
                 status: if n == 0 {
                     fitting::NO_DATA
+                } else if varying {
+                    "ambiguous_mark"
                 } else {
                     fitting::FITTED
                 }
                 .into(),
                 records: n,
-                quantity: if n == 0 {
+                quantity: if n == 0 || varying {
                     0
                 } else {
-                    ((total as f64 / n as f64).round() as i64).max(1)
+                    first.unwrap_or_else(|| ((total as f64 / n as f64).round() as i64).max(1))
                 },
             }
         })
@@ -477,6 +516,15 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
+    }
+    if dataset.annotations.len() != dataset.sequences.len()
+        || dataset
+            .annotations
+            .iter()
+            .zip(&dataset.sequences)
+            .any(|(annotations, sequence)| annotations.len() != sequence.received.len())
+    {
+        return Err("training dataset annotations do not align with received observations".into());
     }
     check_contract(plan, &dataset)?;
     let mut latency_ids = std::collections::BTreeSet::new();
@@ -619,6 +667,11 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         for (entry, q) in attachment.received_marks.iter_mut().zip(&hawkes_marks) {
             if q.status == fitting::NO_DATA {
                 no_data.push(format!("excitation mark of label {}", q.label));
+            } else if q.status != fitting::FITTED {
+                return Err(format!(
+                    "Hawkes observation label {} contains different event quantities; runtime mark is unavailable",
+                    q.label
+                ));
             } else {
                 entry.2.quantity = q.quantity;
             }
@@ -628,6 +681,12 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
 
     let mut latency = Vec::new();
     for l in &plan.latency {
+        if !l.samples.is_empty() {
+            return Err(format!(
+                "delay hazard {} samples are embedded in the plan, not derived from the frozen dataset; event-lifecycle calibration is unavailable",
+                l.name
+            ));
+        }
         let fit = fitting::fit_latency(&LatencyRequest {
             prior: l.prior.clone(),
             samples: l.samples.clone(),
@@ -684,6 +743,22 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         dataset_sha256: dataset_sha256.clone(),
         plan_sha256,
         calibration_version: String::new(),
+        source_kind: dataset.source_kind.clone(),
+        source_files: dataset
+            .inputs
+            .iter()
+            .map(|input| SourceFile {
+                bytes: input.bytes,
+                sha256: input.sha256.clone(),
+            })
+            .collect(),
+        replayed_records: dataset.replayed,
+        accepted_observations: dataset
+            .sequences
+            .iter()
+            .map(|sequence| sequence.received.len())
+            .sum(),
+        source_caveats: dataset.caveats.clone(),
         diffusion,
         mean_reverting,
         hawkes,
@@ -695,6 +770,11 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     };
     let report_sha256 =
         exchange_connectors::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+    // fit-v5: the report carries source lineage and Release error terms now
+    // encode Unknown versus Empirical provenance explicitly.
+    // fit-v4: the report now carries the dataset source kind, source-file
+    // hashes, replay/accepted record counts and source caveats, all covered by
+    // the report hash bound into this identity.
     // fit-v3: the timestamp resolution is the decade times the common
     // divisor of the record times, so a non-decimal clock (4 ms) is no
     // longer read as the finer decade (`timestamp_resolution`).
@@ -703,14 +783,63 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     // it (HawkesPlan.execution_latency_seconds, HawkesFit.tie_imputation).
     // fit-v1 fits had neither.
     report.calibration_version = format!(
-        "fit-v3:dataset={}:plan={}:report={}",
+        "fit-v5:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]
     );
     build.program.calibration_version = report.calibration_version.clone();
     build.prior_evidence_hash = dataset_sha256;
+    if matches!(
+        dataset.source_kind.as_str(),
+        "evidence_wal" | "binance_l2_recording"
+    ) {
+        build.calibration_evidence = Some(mm_core::contracts::CalibrationEvidence {
+            source_kind: dataset.source_kind,
+            dataset_sha256: report.dataset_sha256.clone(),
+            plan_sha256: report.plan_sha256.clone(),
+            report_sha256,
+            source_files: report
+                .source_files
+                .iter()
+                .map(|source| mm_core::contracts::CalibrationSource {
+                    bytes: source.bytes,
+                    sha256: source.sha256.clone(),
+                })
+                .collect(),
+            replayed_records: report.replayed_records,
+            accepted_observations: report
+                .accepted_observations
+                .try_into()
+                .map_err(|_| "accepted observation count exceeds u64")?,
+        });
+    } else {
+        build.calibration_evidence = None;
+    }
     Ok((build, report))
+}
+
+/// Re-run the declared calibration from the frozen plan and dataset and
+/// require byte-stable structured outputs. The calibration report and build
+/// are sidecars to the ModelRelease; their hashes are bound into its identity.
+pub fn verify_calibration(
+    plan: &Plan,
+    dataset_bytes: &[u8],
+    expected_build: &ReleaseBuild,
+    expected_report: &Report,
+) -> Result<()> {
+    let (build, report) = calibrate(plan, dataset_bytes)?;
+    let build = serde_json::to_value(build).map_err(|e| e.to_string())?;
+    let report = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    let expected_build = serde_json::to_value(expected_build).map_err(|e| e.to_string())?;
+    let expected_report = serde_json::to_value(expected_report).map_err(|e| e.to_string())?;
+    if build != expected_build {
+        return Err("calibration rebuild differs from the frozen ReleaseBuild".into());
+    }
+    if report != expected_report {
+        return Err("calibration rebuild differs from the frozen report".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

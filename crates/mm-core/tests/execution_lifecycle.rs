@@ -424,4 +424,12 @@ fn a_release_built_on_the_release_path_decides_through_a_whole_order_life() {
     let record = core.engine.state().continuous_likelihood.as_ref().unwrap();
     assert_eq!(record.batches, 11, "{record:?}");
     assert!(record.cumulative.is_finite());
+
+    // Read-only Core WAL replay must re-apply the exact decision, Prepare,
+    // Attempt, ACK, partial/full fills, repost and cancel sequence and reach
+    // the same state digest as the live Engine.
+    let replay = Engine::verify_offline(&core.dir.path().join("wal"), 1 << 24, true).unwrap();
+    assert!(replay.consistent, "{replay:?}");
+    assert!(replay.full_replay.is_some(), "{replay:?}");
+    assert_eq!(replay.instrument.as_deref(), Some("BTCUSDC"));
 }

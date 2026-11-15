@@ -1,5 +1,7 @@
 //! Binance registration. Socket lifecycle, encoding, admission and reconciliation
 //! remain in their single shared implementations; no second wire sender exists.
+#[cfg(feature = "live-orders")]
+use crate::rest::Response;
 use crate::{
     Result,
     adapter::{self, ExecutionAdapter},
@@ -48,5 +50,22 @@ impl ExecutionAdapter for BinanceAdapter {
             reduce_only_limit: true,
             reduce_only_market: true,
         })
+    }
+
+    #[cfg(feature = "live-orders")]
+    fn transmit(
+        &self,
+        client: &Client,
+        credentials: &crate::auth::Credentials,
+        request: &WireRequest,
+        timestamp_ms: u64,
+    ) -> Result<Response> {
+        client.request(
+            &request.method,
+            &request.path,
+            &request.parameters,
+            Some(credentials),
+            timestamp_ms,
+        )
     }
 }

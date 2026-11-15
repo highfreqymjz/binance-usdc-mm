@@ -206,6 +206,7 @@ pub fn query(
     engine: &mut Engine,
     binding: &Binding,
     id: u64,
+    adapters: &crate::registry::AdapterRegistry,
     query: crate::rest::Query,
     client_id: Option<&str>,
     client: &Client,
@@ -213,10 +214,7 @@ pub fn query(
     options: DispatchOptions<'_>,
     clock: &mut impl MonotonicClock,
 ) -> Result<Response> {
-    let registry = crate::registry::default_registry();
-    let adapter = registry
-        .get(binding.venue.name())
-        .ok_or("no query adapter for bound venue")?;
+    let adapter = adapters.output(binding.venue.name())?;
     let (wire, private) = adapter.query_request(binding, client, query, client_id)?;
     let response = dispatch_service(
         engine,

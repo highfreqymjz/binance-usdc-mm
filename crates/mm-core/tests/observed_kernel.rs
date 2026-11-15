@@ -819,6 +819,7 @@ fn unknown_value_error_is_preserved_and_invalid_claims_are_rejected() {
     let declared = |money: f64, hash: &str| {
         Some(ErrorTerm {
             money,
+            claim: mm_core::joint::qvi::ErrorClaim::Unknown,
             source: ErrorSource::Declared {
                 evidence_sha256: hash.into(),
                 description: "test-only".into(),
@@ -842,6 +843,7 @@ fn unknown_value_error_is_preserved_and_invalid_claims_are_rejected() {
     // A computed estimate may not claim less than factor * measured change.
     artifact.value.error.statistical = Some(ErrorTerm {
         money: 0.1,
+        claim: mm_core::joint::qvi::ErrorClaim::Empirical,
         source: ErrorSource::GridRefinement {
             nodes: 3,
             refined_nodes: 5,

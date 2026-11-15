@@ -75,6 +75,7 @@ pub fn catalog() -> Catalog {
     Catalog {
         sides: vec![1],
         order_lots: vec![ORDER_LOTS],
+        amend: false,
         minimum_inventory_lots: 0,
         maximum_inventory_lots: 4,
     }
@@ -121,6 +122,22 @@ pub fn successors(mode: &CatalogMode) -> Vec<(i64, SideState)> {
             filled_lots,
             pending: OrderPending::Cancel(Attempted),
         }),
+        SideState::Order {
+            total_lots,
+            filled_lots,
+            pending:
+                OrderPending::Amend {
+                    new_total_lots,
+                    status: Prepared,
+                },
+        } => Some(SideState::Order {
+            total_lots,
+            filled_lots,
+            pending: OrderPending::Amend {
+                new_total_lots,
+                status: Attempted,
+            },
+        }),
         _ => None,
     };
     let mut next = step(mode);
@@ -136,7 +153,7 @@ pub fn successors(mode: &CatalogMode) -> Vec<(i64, SideState)> {
     next
 }
 fn step(mode: &CatalogMode) -> Vec<(i64, SideState)> {
-    use CommandKind::{Cancel, Post};
+    use CommandKind::{Amend, Cancel, Post};
     use mm_core::engine::CommandStatus::{Attempted, Prepared};
     let inventory = mode.inventory_lots;
     let mut next = Vec::new();
@@ -159,6 +176,7 @@ fn step(mode: &CatalogMode) -> Vec<(i64, SideState)> {
     match bid(mode) {
         SideState::Empty => {}
         SideState::Orphan(Post, _) => next.push((inventory, SideState::Empty)),
+        SideState::Orphan(Amend, _) => next.push((inventory, SideState::Empty)),
         SideState::Orphan(Cancel, Prepared) => {
             next.push((inventory, SideState::Orphan(Cancel, Attempted)));
             next.push((inventory, SideState::Empty));
@@ -213,6 +231,62 @@ fn step(mode: &CatalogMode) -> Vec<(i64, SideState)> {
                         pending,
                         SideState::Orphan(Cancel, status),
                     ));
+                }
+                OrderPending::Amend {
+                    status,
+                    new_total_lots,
+                } => {
+                    if status == Prepared {
+                        next.push((
+                            inventory,
+                            order(
+                                filled_lots,
+                                OrderPending::Amend {
+                                    status: Attempted,
+                                    new_total_lots,
+                                },
+                            ),
+                        ));
+                    }
+                    if filled_lots < new_total_lots {
+                        next.push((
+                            inventory,
+                            SideState::Order {
+                                total_lots: new_total_lots,
+                                filled_lots,
+                                pending: OrderPending::Resting,
+                            },
+                        ));
+                    } else if filled_lots == new_total_lots {
+                        next.push((inventory, SideState::Empty));
+                    }
+                    if filled_lots < total_lots {
+                        next.push((
+                            inventory,
+                            SideState::Order {
+                                total_lots,
+                                filled_lots,
+                                pending: OrderPending::Resting,
+                            },
+                        ));
+                    } else if filled_lots == total_lots {
+                        next.push((inventory, SideState::Empty));
+                    }
+                    let possible_total = total_lots.max(new_total_lots);
+                    for k in 1..=possible_total - filled_lots {
+                        let state = if filled_lots + k < possible_total {
+                            order(
+                                filled_lots + k,
+                                OrderPending::Amend {
+                                    status,
+                                    new_total_lots,
+                                },
+                            )
+                        } else {
+                            SideState::Orphan(Amend, status)
+                        };
+                        next.push((inventory + k, state));
+                    }
                 }
             }
         }
@@ -324,12 +398,17 @@ pub fn program(config: &Config) -> Program {
                     }],
                 });
             }
-            observations.push(MarkedObservation {
-                label,
-                kernel: vec![vec![c(if complete { 0.0 } else { 0.2 })]],
-                wealth: vec![vec![c(0.0)]],
-                reset: identity(destination),
-            });
+            if !observations
+                .iter()
+                .any(|existing: &MarkedObservation| existing.label == label)
+            {
+                observations.push(MarkedObservation {
+                    label,
+                    kernel: vec![vec![c(if complete { 0.0 } else { 0.2 })]],
+                    wealth: vec![vec![c(0.0)]],
+                    reset: identity(destination),
+                });
+            }
         }
         let mut interventions = Vec::new();
         let state = bid(mode);
@@ -548,6 +627,7 @@ pub fn build(program: Program) -> mm_core::Result<ModelRelease> {
             coordinates: vec![198.0, 0.0, 201.0, 1.0],
         },
         prior_evidence_hash: "a".repeat(64),
+        calibration_evidence: None,
         risk_resources: vec![1.0],
         support: support(),
         batch_labels: BTreeMap::from([

@@ -471,14 +471,10 @@ impl Artifact {
         Ok(self.identity_cache.get_or_init(|| computed).clone())
     }
     /// The model the kernel propagates the information state with between
-    /// two evidence batches: the released model with the diffusion of every
-    /// `Conditioned` feature's axis set to zero. Between receipts a
-    /// conditioned coordinate follows the model's own (drift) propagation,
-    /// which is never compared with the receipt and is replaced by it, so
-    /// its variance shapes the value function but not the filter, and the
-    /// propagation refuses a diffusion without an observed path. Variance
-    /// on any other axis is kept (and refused there, as before). The
-    /// likelihood does not read the variance.
+    /// two evidence batches. `validate` currently requires conditioned
+    /// feature diffusion to be zero because no path-likelihood contract is
+    /// represented in a Release. The zeroing remains defensive for older or
+    /// manually assembled artifacts; predicted feature dynamics are kept.
     pub fn propagation_model(&self) -> &Model {
         self.propagation_cache.get_or_init(|| {
             let mut model = self.model.clone();
@@ -824,11 +820,11 @@ impl Artifact {
     /// baseline action, the value budget total and the restricted value
     /// with its budget total.
     pub fn gate<'a>(&'a self, increases_risk: &'a dyn Fn(&str) -> Result<bool>) -> qvi::Gate<'a> {
-        let value_bound = self.value.error.total();
+        let value_bound = self.value.error.proven_total();
         let restricted = self
             .restricted_value
             .as_ref()
-            .and_then(|w| w.error.total().map(|b| (w, b)));
+            .and_then(|w| w.error.proven_total().map(|b| (w, b)));
         qvi::Gate {
             baseline: &self.baseline_action,
             value_bound,
@@ -839,7 +835,9 @@ impl Artifact {
             gated: self.gated_bound().and_then(|bound| {
                 self.gated_value
                     .as_ref()
-                    .filter(|u| u.admission_bound == bound && u.value.error.total().is_some())
+                    .filter(|u| {
+                        u.admission_bound == bound && u.value.error.proven_total().is_some()
+                    })
                     .map(|u| &u.value)
             }),
             increases_risk,
@@ -847,6 +845,9 @@ impl Artifact {
     }
     /// B_V + B_W, the gate bound, when both budgets are known.
     fn gated_bound(&self) -> Option<f64> {
+        // Offline construction may publish an empirical gated continuation
+        // for diagnostics. `gate()` admits it only when every component is
+        // proven, so this estimated solve cannot authorize production risk.
         let w = self.restricted_value.as_ref()?.error.total()?;
         let paired = self.value.error.total()? + w;
         paired.is_finite().then_some(paired)
@@ -953,6 +954,33 @@ impl Artifact {
     }
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        let offset = self.model.hidden_states - 1;
+        for (feature, rule) in self.observation_rules().iter().enumerate() {
+            if *rule != FeatureObservation::Conditioned {
+                continue;
+            }
+            let axis = offset + feature;
+            for (mode_index, mode) in self.model.modes.iter().enumerate() {
+                for flow in &mode.flows {
+                    let variance = flow
+                        .variance
+                        .get(axis)
+                        .ok_or("conditioned feature diffusion axis is absent")?;
+                    if variance.intercept != 0.0
+                        || variance
+                            .coefficients
+                            .iter()
+                            .any(|coefficient| *coefficient != 0.0)
+                        || !variance.nonlinear.is_empty()
+                    {
+                        return Err(format!(
+                            "conditioned feature axis {} has stochastic dynamics in mode {} flow {}; an observed-path likelihood is required before diffusion can enter the value model",
+                            feature, mode_index, flow.id
+                        ));
+                    }
+                }
+            }
+        }
         if self.model.execution_hash
             != self
                 .execution
@@ -1026,6 +1054,21 @@ impl Artifact {
         }
         if self.model.truncated_axes != truncated_axes(&self.binding, self.model.hidden_states) {
             return Err("truncated axes differ from the binding's feature types".into());
+        }
+        let budgets = std::iter::once(&self.value.error)
+            .chain(self.restricted_value.iter().map(|value| &value.error))
+            .chain(self.gated_value.iter().map(|value| &value.value.error));
+        for budget in budgets {
+            if budget
+                .state_truncation
+                .as_ref()
+                .is_some_and(|term| term.claim == qvi::ErrorClaim::Proven)
+                && !self.model.truncated_axes.is_empty()
+            {
+                return Err(
+                    "state truncation cannot be Proven while the model has truncated axes".into(),
+                );
+            }
         }
         if self.value.model_version != self.model.version()?
             || self.binding.mode_signatures.len() != self.model.modes.len()

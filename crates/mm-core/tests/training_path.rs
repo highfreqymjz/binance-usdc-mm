@@ -103,6 +103,20 @@ fn options() -> Propagation {
 }
 
 #[test]
+fn conditioned_feature_diffusion_is_rejected_without_an_observed_path_likelihood() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::create(&dir.path().join("wal"), config(), 1 << 22).unwrap();
+    let mut program = program(&engine);
+    program.modes[0].flows[0].variance[1].intercept = 0.25;
+    let artifact = program.compile().unwrap().artifact;
+    let error = artifact.validate().unwrap_err();
+    assert!(
+        error.contains("conditioned feature axis 0 has stochastic dynamics"),
+        "{error}"
+    );
+}
+
+#[test]
 fn offline_per_batch_log_likelihood_equals_the_live_kernel() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&dir.path().join("wal"), config(), 1 << 22).unwrap();

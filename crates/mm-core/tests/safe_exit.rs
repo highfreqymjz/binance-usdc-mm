@@ -1,6 +1,6 @@
-//! Safe-exit channel regressions driven through the production engine path:
-//! every order below is created by the QVI controller decision, admitted with
-//! `take_command`, and resolved by receipt/fill events.
+//! Safe-exit and order-FSM regressions driven through the production engine
+//! reducer. A feature-gated fault event injects bounded test commands;
+//! synthetic QVI output never authorizes risk-increasing actions.
 use mm_core::{
     engine::{AccountHealth, CommandStatus, Config, Engine, Event, Receipt},
     joint::{
@@ -16,31 +16,6 @@ use mm_core::{
     request_budget::{CounterSnapshot, TimeRange},
 };
 use std::collections::BTreeMap;
-
-/// A test-only error budget: every term declared as `money`, with a
-/// description that says so. Not an estimate of anything.
-fn test_only_error_budget(money: f64) -> mm_core::joint::qvi::ErrorBudget {
-    let term = || {
-        Some(mm_core::joint::qvi::ErrorTerm {
-            money,
-            source: mm_core::joint::qvi::ErrorSource::Declared {
-                evidence_sha256: fingerprint(&"test-only synthetic error budget").unwrap(),
-                description: "test-only: declared for a synthetic safe-exit release".into(),
-            },
-        })
-    };
-    mm_core::joint::qvi::ErrorBudget {
-        interpolation: term(),
-        time_discretization: term(),
-        state_truncation: term(),
-        action_restriction: term(),
-        belief_compression: term(),
-        statistical: term(),
-        structural: term(),
-        event_tail: term(),
-        online_step: term(),
-    }
-}
 
 const MS: u64 = 1_000_000;
 const TIME: TimeRange = TimeRange {
@@ -182,9 +157,11 @@ impl Drop for Fixture {
     }
 }
 
-/// Reconciled, healthy, deadman-armed engine whose controller has just
-/// decided a one-lot post-only bid (command 1, order 1) at tick 99, the touch
-/// of a 495/505 book (2 ticks wide).
+/// Reconciled, healthy, deadman-armed engine with a one-lot post-only bid
+/// intent (command 1, order 1) at tick 99, the touch of a 495/505 book.
+/// This helper exercises the Core execution FSM and its independent send
+/// gates. It deliberately does not use a synthetic QVI Release to authorize
+/// new risk.
 fn decided(name: &str, config: Config) -> Fixture {
     decided_at_mark(name, config, None)
 }
@@ -324,18 +301,7 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
             nonlinear: vec![],
         },
     });
-    let mut artifact = program.compile().unwrap().artifact;
-    artifact.value.error = test_only_error_budget(1e-6);
-    // The no-new-risk value the gate compares posts with, same budget.
-    if let Some(restricted) = artifact.restricted_value.as_mut() {
-        restricted.error = test_only_error_budget(1e-6);
-    }
-    // The gated value for these budgets (as the release solves it).
-    artifact.gated_value = artifact.solve_gated(&program.numerical).unwrap();
-    // Û gets the same test-only budget of its own (unknown, no new risk).
-    if let Some(gated) = artifact.gated_value.as_mut() {
-        gated.value.error = test_only_error_budget(1e-6);
-    }
+    let artifact = program.compile().unwrap().artifact;
     let model_hash = fingerprint(&artifact.model).unwrap();
     engine.install_continuous(artifact, vec![1.]).unwrap();
     let delivered = Delivered {
@@ -364,8 +330,27 @@ fn decided_at_mark(name: &str, config: Config, mark: Option<i64>) -> Fixture {
             now_ns: 0,
         })
         .unwrap();
-    let proposal = engine.decide_continuous(delivered, 0).unwrap();
-    assert_eq!(proposal.plan.commands.len(), 1);
+    engine
+        .fault_prepare(
+            Plan {
+                commands: vec![Command {
+                    id: 1,
+                    after_ack: vec![],
+                    action: Action::Post {
+                        key: OrderKey {
+                            id: 1,
+                            generation: 1,
+                        },
+                        side: 1,
+                        price: 99,
+                        lots: 1,
+                    },
+                }],
+            },
+            0,
+            60 * MS,
+        )
+        .unwrap();
     Fixture { engine, directory }
 }
 /// As `posted`, with the bid admitted for sending.
@@ -2340,8 +2325,8 @@ fn with_header(bytes: &[u8], key: &str, value: serde_json::Value) -> Vec<u8> {
 }
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 12;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v12.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 13;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v13.ckpt");
 /// The checkpoint pinned for version 11 (before the gated value was solved
 /// with eroded admissions), kept to show it is refused as another
 /// structure.
@@ -2381,20 +2366,30 @@ const STATE_FIXTURE_V2: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtu
 /// The checkpoint pinned for version 1, kept to show how an older one is refused.
 const STATE_FIXTURE_V1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v1.ckpt");
 
-/// Writes the pinned checkpoint of the exercised fixture. Run it only when
-/// `STATE_VERSION` is bumped, as `state-v<N>.ckpt` for the new version
-/// (`STATE_FIXTURE` and `STATE_FIXTURE_VERSION` then name it).
+/// Writes a minimal pinned checkpoint. The fixture checks the state schema,
+/// not whether a synthetic QVI certificate can authorize an order. Run it
+/// only when `STATE_VERSION` is bumped.
 #[test]
 #[ignore]
 fn write_state_fixture() {
-    let mut f = exercised("ckpt-fixture");
-    let report = f.engine.checkpoint().unwrap();
+    let directory = std::env::temp_dir().join(format!(
+        "safe-exit-checkpoint-fixture-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut engine =
+        Engine::create(&directory.join("state.wal"), config(false, true), RECORD).unwrap();
+    let report = engine.checkpoint().unwrap();
     std::fs::copy(&report.path, STATE_FIXTURE).unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A checkpoint of the exercised fixture (orders, commands, ledger,
-/// posterior, request accounting) written by a binary of
-/// `STATE_FIXTURE_VERSION`. It must decode as long as `STATE_VERSION` is
+/// A minimal checkpoint written by a binary of `STATE_FIXTURE_VERSION`. It
+/// must decode as long as `STATE_VERSION` is
 /// that version: a change to what `State` serializes makes the round-trip
 /// check fail here, and then `STATE_VERSION` must be bumped (old checkpoints
 /// are then refused as incompatible, with a clear error, instead of as

@@ -178,7 +178,21 @@ pub struct ErrorBudget {
 #[serde(deny_unknown_fields)]
 pub struct ErrorTerm {
     pub money: f64,
+    /// Explicit epistemic status carried in a Release. A digest establishes
+    /// identity, not truth. Numerical rebuilds remain Empirical; declared
+    /// claims remain Unknown. Proven is accepted only for the exact zero
+    /// truncation case established structurally by the model domain.
+    #[serde(default)]
+    pub claim: ErrorClaim,
     pub source: ErrorSource,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorClaim {
+    #[default]
+    Unknown,
+    Empirical,
+    Proven,
 }
 /// How an [`ErrorTerm`] was obtained. Every variant can be re-checked from
 /// the release inputs.
@@ -236,6 +250,12 @@ pub enum ErrorSource {
         evidence_sha256: String,
         description: String,
     },
+    /// A non-grid numerical sensitivity that can be exactly rebuilt from the
+    /// ReleaseBuild, but is not a mathematical supremum.
+    EmpiricalRebuild {
+        evidence_sha256: String,
+        description: String,
+    },
 }
 impl ErrorTerm {
     pub fn validate(&self) -> Result<()> {
@@ -259,7 +279,7 @@ impl ErrorTerm {
         let measured = |compared: usize, change: f64, factor: f64, empty: bool| -> Result<()> {
             measured_plus(compared, change, factor, empty, 0.0)
         };
-        match &self.source {
+        let source_claim = match &self.source {
             ErrorSource::GridRefinement {
                 nodes,
                 refined_nodes,
@@ -270,7 +290,8 @@ impl ErrorTerm {
                 if refined_nodes <= nodes {
                     return Err("grid refinement did not refine the mesh".into());
                 }
-                measured(*compared_points, *observed_change, *factor, false)
+                measured(*compared_points, *observed_change, *factor, false)?;
+                ErrorClaim::Empirical
             }
             ErrorSource::TimeStepHalving {
                 time_step,
@@ -282,7 +303,8 @@ impl ErrorTerm {
                 if !time_step.is_finite() || *time_step <= 0.0 || !cfl.is_finite() || *cfl <= 0.0 {
                     return Err("invalid halved time step".into());
                 }
-                measured(*compared_points, *observed_change, *factor, false)
+                measured(*compared_points, *observed_change, *factor, false)?;
+                ErrorClaim::Empirical
             }
             ErrorSource::OnlineStepHalving {
                 maximum_review_seconds,
@@ -293,7 +315,8 @@ impl ErrorTerm {
                 if !maximum_review_seconds.is_finite() || *maximum_review_seconds <= 0.0 {
                     return Err("invalid online review bound".into());
                 }
-                measured(*compared_points, *observed_change, *factor, false)
+                measured(*compared_points, *observed_change, *factor, false)?;
+                ErrorClaim::Empirical
             }
             ErrorSource::TruncationExtension {
                 extended_axes,
@@ -311,7 +334,17 @@ impl ErrorTerm {
                     *factor,
                     extended_axes.is_empty(),
                     exit.as_ref().map_or(0.0, |e| e.amplitude * e.probability),
-                )
+                )?;
+                if extended_axes.is_empty()
+                    && *compared_points == 0
+                    && *observed_change == 0.0
+                    && exit.is_none()
+                    && self.money == 0.0
+                {
+                    ErrorClaim::Proven
+                } else {
+                    ErrorClaim::Empirical
+                }
             }
             ErrorSource::Declared {
                 evidence_sha256,
@@ -327,9 +360,32 @@ impl ErrorTerm {
                             .into(),
                     );
                 }
-                Ok(())
+                ErrorClaim::Unknown
             }
+            ErrorSource::EmpiricalRebuild {
+                evidence_sha256,
+                description,
+            } => {
+                if self.money <= 0.0
+                    || evidence_sha256.len() != 64
+                    || !evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    || description.trim().is_empty()
+                {
+                    return Err(
+                        "empirical rebuild estimate needs a positive amount, source hash and description"
+                            .into(),
+                    );
+                }
+                ErrorClaim::Empirical
+            }
+        };
+        if self.claim != source_claim {
+            return Err(format!(
+                "error claim {:?} conflicts with its evidence source; expected {:?}",
+                self.claim, source_claim
+            ));
         }
+        Ok(())
     }
 }
 impl ErrorBudget {
@@ -363,16 +419,45 @@ impl ErrorBudget {
     pub fn unknown_terms(&self) -> Vec<&'static str> {
         self.terms()
             .into_iter()
-            .filter_map(|(name, term)| term.is_none().then_some(name))
+            .filter_map(|(name, term)| {
+                term.as_ref()
+                    .is_none_or(|term| term.claim == ErrorClaim::Unknown)
+                    .then_some(name)
+            })
             .collect()
     }
-    /// Known terms must be valid; unknown terms are allowed (they block new
-    /// risk at decision time instead).
+    /// Sources must be structurally valid. Unknown/empirical items are
+    /// diagnostic only; only a complete Proven budget may authorize new risk.
     pub fn validate(&self) -> Result<()> {
         for (name, term) in self.terms() {
             if let Some(term) = term {
                 term.validate()
                     .map_err(|e| format!("invalid error certificate: {name}: {e}"))?;
+                let source_allowed = match name {
+                    "interpolation" => matches!(&term.source, ErrorSource::GridRefinement { .. }),
+                    "time_discretization" => {
+                        matches!(&term.source, ErrorSource::TimeStepHalving { .. })
+                    }
+                    "state_truncation" => {
+                        matches!(&term.source, ErrorSource::TruncationExtension { .. })
+                    }
+                    "online_step" => {
+                        matches!(&term.source, ErrorSource::OnlineStepHalving { .. })
+                    }
+                    "action_restriction" | "belief_compression" | "statistical" | "structural"
+                    | "event_tail" => {
+                        matches!(
+                            &term.source,
+                            ErrorSource::Declared { .. } | ErrorSource::EmpiricalRebuild { .. }
+                        ) && term.claim != ErrorClaim::Proven
+                    }
+                    _ => false,
+                };
+                if !source_allowed {
+                    return Err(format!(
+                        "invalid error certificate: {name}: source cannot certify this error category"
+                    ));
+                }
             }
         }
         Ok(())
@@ -394,12 +479,31 @@ impl ErrorBudget {
             _ => true,
         }
     }
-    /// Sum of all terms: a bound on the error of one action value Q, or None
-    /// when any term is unknown.
+    /// Sum of declared/measured non-Unknown terms for diagnostics and offline
+    /// comparisons. This is not an admission certificate: it may contain
+    /// empirical terms. Use `proven_total` for risk admission.
     pub fn total(&self) -> Option<f64> {
         let mut total = 0.0;
         for (_, term) in self.terms() {
-            total += term.as_ref()?.money;
+            let term = term.as_ref()?;
+            if term.claim == ErrorClaim::Unknown {
+                return None;
+            }
+            total += term.money;
+        }
+        total.is_finite().then_some(total)
+    }
+    /// Error budget admissible for a proof-backed risk-increasing action.
+    /// Empirical estimates remain useful diagnostics but cannot be promoted
+    /// into a proven supremum without an independent validation contract.
+    pub fn proven_total(&self) -> Option<f64> {
+        let mut total = 0.0;
+        for (_, term) in self.terms() {
+            let term = term.as_ref()?;
+            if term.claim != ErrorClaim::Proven {
+                return None;
+            }
+            total += term.money;
         }
         total.is_finite().then_some(total)
     }
@@ -1427,11 +1531,10 @@ fn validate_fixed_times(times: &[f64], options: &Options) -> Result<Vec<f64>> {
     if times.iter().any(|time| !time.is_finite()) {
         return Err("fixed solve times must be finite".into());
     }
-    let mut sorted = times.to_vec();
-    sorted.sort_by(|a, b| b.total_cmp(a));
-    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err("fixed solve times must not contain duplicates".into());
+    if times.windows(2).any(|pair| pair[0] <= pair[1]) {
+        return Err("fixed solve times must be strictly decreasing without duplicates".into());
     }
+    let sorted = times.to_vec();
     if sorted.is_empty() || sorted[0] > options.end {
         return Err("fixed solve times must not exceed options.end".into());
     }
@@ -3444,13 +3547,18 @@ mod tests {
     }
 
     #[test]
-    fn fixed_times_reject_non_finite_and_duplicate_values_without_panicking() {
+    fn fixed_times_reject_non_finite_duplicate_and_unordered_values_without_panicking() {
         let options = fixed_time_options();
-        for times in [&[f64::NAN][..], &[f64::INFINITY][..], &[1.0, 1.0][..]] {
+        for times in [
+            &[f64::NAN][..],
+            &[f64::INFINITY][..],
+            &[1.0, 1.0][..],
+            &[0.0, 2.0, 1.0][..],
+        ] {
             assert!(validate_fixed_times(times, &options).is_err());
         }
         assert_eq!(
-            validate_fixed_times(&[0.0, 2.0, 1.0], &options).unwrap(),
+            validate_fixed_times(&[2.0, 1.0, 0.0], &options).unwrap(),
             vec![2.0, 1.0, 0.0]
         );
     }
@@ -3761,6 +3869,11 @@ mod tests {
     fn certify_synthetic_value(value: &mut ValueFunction) {
         let term = || ErrorTerm {
             money: 1e-12,
+            // The hand-authored bounds below exercise the numerical gate,
+            // not a production admission certificate. Keep them explicitly
+            // empirical so the gated continuation can be evaluated while
+            // the production Release gate still rejects them for new risk.
+            claim: ErrorClaim::Empirical,
             source: ErrorSource::Declared {
                 evidence_sha256: "e".repeat(64),
                 description: "test-only synthetic QVI certificate".into(),

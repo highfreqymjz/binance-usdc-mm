@@ -14,7 +14,7 @@ pub trait MonotonicClock {
 pub trait Sender {
     /// Must not retry. Return evidence without treating HTTP/socket ACK as an
     /// account/order-state confirmation.
-    fn send_once(&mut self, command: &Command) -> Result<Response>;
+    fn send_once(&mut self, command: &Command, authorized_ns: u64) -> Result<Response>;
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
@@ -123,7 +123,7 @@ pub fn dispatch(
             });
         }
     };
-    match sender.send_once(&command) {
+    match sender.send_once(&command, after) {
         Ok(response)
             if response.payload.len() <= maximum_response_bytes
                 && response.evidence_hash.len() == 64

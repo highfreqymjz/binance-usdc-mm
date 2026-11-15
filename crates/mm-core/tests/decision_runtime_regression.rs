@@ -230,9 +230,15 @@ fn nonzero_tail_error_is_included_in_rigorous_certificate() {
         maximum_stages: Some(1),
     };
     let certificate = contract.certificate().unwrap();
-    assert!(certificate.rigorous);
-    assert_eq!(certificate.value_error, Some(110.));
-    assert_eq!(certificate.lifted_policy_regret, Some(238.));
+    assert!(!certificate.rigorous);
+    assert_eq!(certificate.value_error, None);
+    assert_eq!(certificate.lifted_policy_regret, None);
+    assert!(
+        certificate
+            .missing
+            .iter()
+            .any(|m| m.contains("proof_not_independently_verified"))
+    );
     let mut unknown = contract;
     unknown.event_tail = None;
     assert!(!unknown.certificate().unwrap().rigorous);

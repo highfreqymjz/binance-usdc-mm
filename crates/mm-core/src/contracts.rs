@@ -588,6 +588,11 @@ pub struct ModelRelease {
     pub artifact_hash: String,
     pub initial: qvi::State,
     pub prior_evidence_hash: String,
+    /// Evidence identity emitted by the real-recording calibration path.
+    /// Older/manual/offline builds may omit it, but production Session
+    /// admission rejects such releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_evidence: Option<CalibrationEvidence>,
     pub risk_resources: Vec<f64>,
     pub support: SupportDomain,
     /// Each supported complete batch signature maps to a label in the released
@@ -617,6 +622,64 @@ pub struct ModelRecovery {
     /// Lifetime of cancel intents prepared while the model cannot decide.
     pub cancel_ttl_ns: u64,
 }
+
+/// Compact lineage carried into a production model artifact. This binds the
+/// real-recording calibration identity and source digests without embedding
+/// the raw market capture or the full offline report in the release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationEvidence {
+    pub source_kind: String,
+    pub dataset_sha256: String,
+    pub plan_sha256: String,
+    pub report_sha256: String,
+    pub source_files: Vec<CalibrationSource>,
+    pub replayed_records: u64,
+    pub accepted_observations: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationSource {
+    pub bytes: u64,
+    pub sha256: String,
+}
+impl CalibrationEvidence {
+    fn validate(&self, prior_evidence_hash: &str, calibration_version: &str) -> Result<()> {
+        let hash = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        };
+        if !matches!(
+            self.source_kind.as_str(),
+            "evidence_wal" | "binance_l2_recording"
+        ) || !hash(&self.dataset_sha256)
+            || self.dataset_sha256 != prior_evidence_hash
+            || !hash(&self.plan_sha256)
+            || !hash(&self.report_sha256)
+            || self.source_files.is_empty()
+            || self
+                .source_files
+                .iter()
+                .any(|source| source.bytes == 0 || !hash(&source.sha256))
+            || self.replayed_records == 0
+            || self.accepted_observations == 0
+        {
+            return Err("invalid real-recording calibration evidence manifest".into());
+        }
+        let expected = format!(
+            "fit-v5:dataset={}:plan={}:report={}",
+            &self.dataset_sha256[..16],
+            &self.plan_sha256[..16],
+            &self.report_sha256[..16]
+        );
+        if calibration_version != expected {
+            return Err("calibration identity does not match its evidence manifest".into());
+        }
+        Ok(())
+    }
+}
 /// Version of the [`ModelRelease`] format.
 ///
 /// - 1: the artifact with its error budget, as built.
@@ -624,7 +687,11 @@ pub struct ModelRecovery {
 ///   it was built from; the source of every error term must follow from
 ///   them (audit A: a computed term rewritten as declared is refused), and a
 ///   release can be rebuilt and compared. Error inputs may be unknown.
-pub const RELEASE_SCHEMA_VERSION: u32 = 2;
+/// - 3: carries the optional real-recording calibration evidence manifest;
+///   production admission requires it.
+/// - 4: error terms carry an explicit epistemic claim and computed empirical
+///   rebuild estimates are distinct from unsubstantiated declarations.
+pub const RELEASE_SCHEMA_VERSION: u32 = 4;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -632,6 +699,7 @@ impl ModelRelease {
             program: self.program.clone(),
             initial: self.initial.clone(),
             prior_evidence_hash: self.prior_evidence_hash.clone(),
+            calibration_evidence: self.calibration_evidence.clone(),
             risk_resources: self.risk_resources.clone(),
             support: self.support.clone(),
             batch_labels: self.batch_labels.clone(),
@@ -795,6 +863,9 @@ impl ModelRelease {
         {
             return Err("incomplete or incompatible fixed model release".into());
         }
+        if let Some(evidence) = &self.calibration_evidence {
+            evidence.validate(&self.prior_evidence_hash, &self.program.calibration_version)?;
+        }
         self.artifact.model.probabilities(&self.initial)?;
         self.artifact.value.domain.weights(&self.initial)?;
         if self.risk_resources.len() != self.artifact.model.risk_budgets.len() {
@@ -857,6 +928,8 @@ pub struct ReleaseBuild {
     pub program: Program,
     pub initial: qvi::State,
     pub prior_evidence_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_evidence: Option<CalibrationEvidence>,
     pub risk_resources: Vec<f64>,
     pub support: SupportDomain,
     pub batch_labels: BTreeMap<String, Option<String>>,
@@ -900,6 +973,7 @@ impl ReleaseBuild {
             artifact,
             initial: self.initial,
             prior_evidence_hash: self.prior_evidence_hash,
+            calibration_evidence: self.calibration_evidence,
             risk_resources: self.risk_resources,
             support: self.support,
             batch_labels: self.batch_labels,

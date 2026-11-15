@@ -94,7 +94,10 @@ pub const WAL_BUDGET_HALT: &str = "wal_budget";
 ///   the centre of every cell around a node (`qvi::Gated`), so a Û solved
 ///   before counts on admissions the online margin test refuses inside a
 ///   cell.
-pub const STATE_VERSION: u32 = 12;
+/// - 13: `continuous_error_used` durably accumulates positive Bellman review
+///   residuals and survives outage/rewarm; only a newly installed continuous
+///   session resets it.
+pub const STATE_VERSION: u32 = 13;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -225,6 +228,10 @@ pub enum CommandStatus {
     Attempted,
     Unknown,
     Confirmed,
+    /// Resolved by an explicitly local execution target; never exchange proof.
+    LocallyResolved,
+    /// Rejected by an explicitly local execution target; never exchange proof.
+    LocallyRejected,
     DefinitivelyRejected,
     Reconciled,
     Rejected,
@@ -441,6 +448,14 @@ pub enum Event {
         now_ns: u64,
         expires_ns: u64,
     },
+    /// Test-only durable injection of a prepared command for reducer/FSM
+    /// fault tests. This event does not exist in production feature builds.
+    #[cfg(feature = "fault-injection")]
+    FaultPrepare {
+        plan: Plan,
+        now_ns: u64,
+        expires_ns: u64,
+    },
     Attempt {
         command_id: u64,
         now_ns: u64,
@@ -508,6 +523,9 @@ pub enum Event {
         command_id: u64,
     },
     Receipt(Receipt),
+    /// A receipt from the local execution target. Kept separate from venue
+    /// receipts so local fills cannot be presented as exchange evidence.
+    LocalReceipt(Receipt),
     /// Venue evidence that an order with no command pending reached a final
     /// state: a deadman cancel, liquidation, administrative cancel, expiry,
     /// or a side effect of a command already resolved as rejected. Its
@@ -633,6 +651,10 @@ pub struct State {
     /// no decision reads it).
     #[serde(default)]
     pub continuous_likelihood: Option<LikelihoodRecord>,
+    /// Session-level sum of positive QVI Bellman review residuals. This is a
+    /// persistent risk resource: outages and posterior rewarm do not reset it.
+    #[serde(default)]
+    pub continuous_error_used: f64,
     pub safety: crate::safety::Safety,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
@@ -726,6 +748,7 @@ impl State {
             continuous_time: None,
             continuous_batch_time: None,
             continuous_likelihood: None,
+            continuous_error_used: 0.0,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -1109,9 +1132,12 @@ impl State {
                 continue;
             }
             if !intent.command.after_ack.iter().all(|d| {
-                self.commands
-                    .get(d)
-                    .is_some_and(|i| i.status == CommandStatus::Confirmed)
+                self.commands.get(d).is_some_and(|i| {
+                    matches!(
+                        i.status,
+                        CommandStatus::Confirmed | CommandStatus::LocallyResolved
+                    )
+                })
             }) {
                 continue;
             }
@@ -1604,7 +1630,11 @@ impl State {
             && self.commands.values().all(|c| {
                 matches!(
                     c.status,
-                    CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+                    CommandStatus::Confirmed
+                        | CommandStatus::LocallyResolved
+                        | CommandStatus::LocallyRejected
+                        | CommandStatus::Rejected
+                        | CommandStatus::Abandoned
                 )
             })
     }
@@ -1929,6 +1959,8 @@ impl State {
                                 CommandStatus::Attempted
                                     | CommandStatus::Unknown
                                     | CommandStatus::Confirmed
+                                    | CommandStatus::LocallyResolved
+                                    | CommandStatus::LocallyRejected
                             )
                         }))
                 {
@@ -1989,6 +2021,7 @@ impl State {
                 self.continuous_time = None;
                 self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
+                self.continuous_error_used = 0.0;
                 self.model_unavailable = None;
                 self.recovery = None;
                 self.position_confirmed = false;
@@ -2091,6 +2124,8 @@ impl State {
                                 CommandStatus::Attempted
                                     | CommandStatus::Unknown
                                     | CommandStatus::Confirmed
+                                    | CommandStatus::LocallyResolved
+                                    | CommandStatus::LocallyRejected
                                     | CommandStatus::Rejected
                             )
                     })
@@ -2585,6 +2620,11 @@ impl State {
                 }
                 self.continuous_resources = risk_resources.clone();
                 self.continuous = Some((**artifact).clone());
+                // The residual budget belongs to this installed release and
+                // session. It survives WAL/checkpoint recovery, but a newly
+                // installed release starts with a fresh, explicitly bounded
+                // budget after the prior session has been safely retired.
+                self.continuous_error_used = 0.0;
                 self.continuous_state = None;
                 self.continuous_time = None;
                 self.continuous_batch_time = None;
@@ -2727,6 +2767,38 @@ impl State {
                     return Err("continuous decision did not advance physical time".into());
                 }
                 self.check_delivered(delivered, proposal.now_ns)?;
+                if let Some(residual) = expected.decision.residual {
+                    if !residual.is_finite() {
+                        return Err("session QVI residual is not finite".into());
+                    }
+                    let charge = residual.max(0.0);
+                    if charge > 0.0 {
+                        let artifact = self
+                            .continuous
+                            .as_ref()
+                            .ok_or("continuous value artifact missing")?;
+                        let value_error = artifact
+                            .value
+                            .error
+                            .proven_total()
+                            .ok_or("session QVI error budget is unknown")?;
+                        let restricted_error = artifact
+                            .restricted_value
+                            .as_ref()
+                            .and_then(|value| value.error.proven_total())
+                            .ok_or("session restricted QVI error budget is unknown")?;
+                        let session_bound = value_error + restricted_error;
+                        let accumulated = self.continuous_error_used + charge;
+                        let slack = 64.0 * f64::EPSILON * session_bound.abs().max(1.0);
+                        if !session_bound.is_finite()
+                            || !accumulated.is_finite()
+                            || accumulated > session_bound + slack
+                        {
+                            return Err("session QVI positive residual budget exhausted".into());
+                        }
+                        self.continuous_error_used = accumulated;
+                    }
+                }
                 self.prepare(&proposal.plan, proposal.now_ns, proposal.expires_ns)?;
                 let artifact = self
                     .continuous
@@ -2854,6 +2926,12 @@ impl State {
                 }
                 self.prepare(plan, *now_ns, *expires_ns)?;
             }
+            #[cfg(feature = "fault-injection")]
+            Event::FaultPrepare {
+                plan,
+                now_ns,
+                expires_ns,
+            } => self.prepare(plan, *now_ns, *expires_ns)?,
             Event::SafeExit {
                 exit,
                 plan,
@@ -2997,6 +3075,8 @@ impl State {
                         !matches!(
                             i.status,
                             CommandStatus::Confirmed
+                                | CommandStatus::LocallyResolved
+                                | CommandStatus::LocallyRejected
                                 | CommandStatus::Rejected
                                 | CommandStatus::Abandoned
                         )
@@ -3114,7 +3194,8 @@ impl State {
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
-            Event::Receipt(receipt) => {
+            Event::Receipt(receipt) | Event::LocalReceipt(receipt) => {
+                let local = matches!(event, Event::LocalReceipt(_));
                 let intent = self
                     .commands
                     .get(&receipt.command_id)
@@ -3123,10 +3204,13 @@ impl State {
                 if intent.receipt.as_ref() == Some(receipt) {
                     return Ok(());
                 }
-                if !matches!(
-                    intent.status,
-                    CommandStatus::Attempted | CommandStatus::Unknown
-                ) || receipt.evidence.trim().is_empty()
+                if (local && !receipt.evidence.starts_with("local:"))
+                    || (!local && receipt.evidence.starts_with("local:"))
+                    || !matches!(
+                        intent.status,
+                        CommandStatus::Attempted | CommandStatus::Unknown
+                    )
+                    || receipt.evidence.trim().is_empty()
                 {
                     return Err("receipt lacks attempt or authoritative evidence".into());
                 }
@@ -3184,7 +3268,11 @@ impl State {
                     .commands
                     .get_mut(&receipt.command_id)
                     .ok_or("missing receipt command")?;
-                item.status = if receipt.accepted {
+                item.status = if local && receipt.accepted {
+                    CommandStatus::LocallyResolved
+                } else if local {
+                    CommandStatus::LocallyRejected
+                } else if receipt.accepted {
                     CommandStatus::Confirmed
                 } else {
                     CommandStatus::Rejected
@@ -3201,7 +3289,9 @@ impl State {
                         .request_serial
                         .ok_or("missing receipt request serial")?,
                 )?;
-                self.health = None;
+                if !local {
+                    self.health = None;
+                }
                 self.activate_ready(self.clock_ns)?;
             }
             Event::OrderClosed {
@@ -4341,6 +4431,17 @@ impl Engine {
             })?;
         }
         self.commit(event)
+    }
+    /// Injects a bounded plan into the production reducer for deterministic
+    /// FSM/failure tests. It is available only with the explicit
+    /// `fault-injection` feature and is excluded from production builds.
+    #[cfg(feature = "fault-injection")]
+    pub fn fault_prepare(&mut self, plan: Plan, now_ns: u64, expires_ns: u64) -> Result<u64> {
+        self.apply(Event::FaultPrepare {
+            plan,
+            now_ns,
+            expires_ns,
+        })
     }
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();

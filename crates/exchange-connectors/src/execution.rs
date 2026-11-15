@@ -232,6 +232,7 @@ fn order_fields(
 }
 #[cfg(feature = "live-orders")]
 struct Sender<'a> {
+    adapter: &'a dyn crate::adapter::OutputAdapter,
     client: &'a Client,
     credentials: &'a Credentials,
     command_hash: String,
@@ -241,17 +242,13 @@ struct Sender<'a> {
 }
 #[cfg(feature = "live-orders")]
 impl handoff::Sender for Sender<'_> {
-    fn send_once(&mut self, command: &Command) -> Result<handoff::Response> {
+    fn send_once(&mut self, command: &Command, _authorized_ns: u64) -> Result<handoff::Response> {
         if fingerprint(command)? != self.command_hash {
             return Err("durable command changed".into());
         }
-        let response = self.client.request(
-            &self.wire.method,
-            &self.wire.path,
-            &self.wire.parameters,
-            Some(self.credentials),
-            self.timestamp_ms,
-        )?;
+        let response =
+            self.adapter
+                .transmit(self.client, self.credentials, &self.wire, self.timestamp_ms)?;
         let payload = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         let complete = response.complete;
         self.response = Some(response);
@@ -278,6 +275,7 @@ pub fn dispatch(
     engine: &mut Engine,
     binding: &Binding,
     id: u64,
+    adapters: &crate::registry::AdapterRegistry,
     client: &Client,
     credentials: &Credentials,
     options: DispatchOptions<'_>,
@@ -287,6 +285,7 @@ pub fn dispatch(
         engine,
         binding,
         id,
+        adapters,
         client,
         credentials,
         options,
@@ -305,6 +304,7 @@ pub(crate) fn dispatch_with_observer(
     engine: &mut Engine,
     binding: &Binding,
     id: u64,
+    adapters: &crate::registry::AdapterRegistry,
     client: &Client,
     credentials: &Credentials,
     options: DispatchOptions<'_>,
@@ -349,14 +349,12 @@ pub(crate) fn dispatch_with_observer(
         .get(&id)
         .ok_or("missing durable command")?
         .command;
-    let registry = crate::registry::default_registry();
-    let adapter = registry
-        .get(binding.venue.name())
-        .ok_or("no execution adapter for bound venue")?;
+    let adapter = adapters.output(binding.venue.name())?;
     let adapter_capabilities = adapter.capabilities(binding)?;
     ensure_capabilities(binding, &adapter_capabilities)?;
     let wire = adapter.prepare(binding, engine.state(), command)?;
     let mut sender = Sender {
+        adapter,
         client,
         credentials,
         command_hash: fingerprint(command)?,
@@ -402,12 +400,22 @@ pub fn dispatch(
     engine: &mut Engine,
     binding: &Binding,
     id: u64,
+    adapters: &crate::registry::AdapterRegistry,
     client: &Client,
     credentials: &Credentials,
     options: DispatchOptions<'_>,
     clock: &mut impl MonotonicClock,
 ) -> Result<handoff::Outcome> {
-    let _ = (engine, binding, id, client, credentials, options, clock);
+    let _ = (
+        engine,
+        binding,
+        id,
+        adapters,
+        client,
+        credentials,
+        options,
+        clock,
+    );
     Err("live order transport is disabled in this build".into())
 }
 
@@ -417,6 +425,7 @@ pub(crate) fn dispatch_with_observer(
     engine: &mut Engine,
     binding: &Binding,
     id: u64,
+    adapters: &crate::registry::AdapterRegistry,
     client: &Client,
     credentials: &Credentials,
     options: DispatchOptions<'_>,
@@ -424,10 +433,18 @@ pub(crate) fn dispatch_with_observer(
     before_receipt: impl FnMut(&Engine),
 ) -> Result<handoff::Outcome> {
     let _ = before_receipt;
-    dispatch(engine, binding, id, client, credentials, options, clock)
+    dispatch(
+        engine,
+        binding,
+        id,
+        adapters,
+        client,
+        credentials,
+        options,
+        clock,
+    )
 }
 
-#[cfg(feature = "live-orders")]
 fn ensure_capabilities(
     binding: &Binding,
     supported: &mm_core::contracts::Capabilities,
@@ -541,6 +558,163 @@ pub(crate) fn settle(
         })
         .err()
 }
+
+/// Result of a locally calculated command handoff. The command still passes
+/// through Core's durable Attempt/TransportEvidence/Receipt lifecycle; any
+/// virtual venue records are returned for re-entry through InputAdapter.
+pub struct LocalDispatchOutcome {
+    pub outcome: handoff::Outcome,
+    pub feedback_records: usize,
+}
+
+struct LocalSender<'a> {
+    adapter: &'a dyn crate::adapter::OutputAdapter,
+    binding: &'a Binding,
+    state: State,
+    maximum_feedback_records: usize,
+    result: Option<crate::adapter::LocalExecutionOutput>,
+}
+
+impl handoff::Sender for LocalSender<'_> {
+    fn send_once(&mut self, command: &Command, authorized_ns: u64) -> Result<handoff::Response> {
+        let intent = self
+            .state
+            .commands
+            .get(&command.id)
+            .ok_or("local target received a non-durable command")?;
+        if fingerprint(&intent.command)? != fingerprint(command)? {
+            return Err("local target received a changed or non-durable command".into());
+        }
+        let result = self.adapter.execute_local(
+            self.binding,
+            &self.state,
+            command,
+            &self.adapter.prepare(self.binding, &self.state, command)?,
+            authorized_ns,
+        )?;
+        if result.feedback.len() > self.maximum_feedback_records {
+            return Err("local target exceeded bounded feedback records".into());
+        }
+        for record in &result.feedback {
+            if record.venue != self.binding.venue
+                || record.environment != self.binding.environment
+                || record.symbol != self.binding.contract.identity.instrument
+                || record.receive_ns < authorized_ns
+                || !matches!(record.kind.as_str(), "local_public" | "local_private")
+                || record.raw.is_none()
+            {
+                return Err(
+                    "local target returned feedback outside its typed input identity/time contract"
+                        .into(),
+                );
+            }
+        }
+        if result.receipt.command_id != command.id {
+            return Err("local target returned a receipt for another command".into());
+        }
+        let payload = serde_json::to_vec(&result.receipt).map_err(|e| e.to_string())?;
+        let response = handoff::Response {
+            evidence_hash: hash(&payload),
+            payload,
+        };
+        self.result = Some(result);
+        Ok(response)
+    }
+}
+
+/// Deliver one prepared Core command to an explicitly registered local
+/// calculation target. This function never calls the venue socket transport.
+/// The target's result goes through a distinct LocalReceipt reducer, never the
+/// venue outcome parser; returned feedback must be submitted to ordinary
+/// InputAdapter ingress.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_local(
+    engine: &mut Engine,
+    binding: &Binding,
+    id: u64,
+    adapters: &crate::registry::AdapterRegistry,
+    options: DispatchOptions<'_>,
+    clock: &mut impl MonotonicClock,
+    maximum_feedback_records: usize,
+    mut before_receipt: impl FnMut(&Engine),
+    mut enqueue_feedback: impl FnMut(crate::stream::Record) -> Result<()>,
+) -> Result<LocalDispatchOutcome> {
+    binding.bind_engine(engine)?;
+    let command = engine
+        .state()
+        .commands
+        .get(&id)
+        .ok_or("missing durable command")?
+        .command
+        .clone();
+    let adapter = adapters.output(binding.venue.name())?;
+    if !adapter.supports_local_execution() {
+        return Err("selected output adapter is not a local execution target".into());
+    }
+    ensure_capabilities(binding, &adapter.capabilities(binding)?)?;
+    adapter.prepare(binding, engine.state(), &command)?;
+
+    let mut sender = LocalSender {
+        adapter,
+        binding,
+        state: engine.state().clone(),
+        maximum_feedback_records,
+        result: None,
+    };
+    let outcome = handoff::dispatch(
+        engine,
+        id,
+        options.accounting_time,
+        handoff::Bounds {
+            maximum_admission_ns: options.maximum_admission_ns,
+            maximum_response_bytes: options.maximum_response_bytes,
+        },
+        handoff::AuthorityContext {
+            authority: options.authority,
+            owner: options.owner,
+            term: options.term,
+        },
+        clock,
+        &mut sender,
+    )?;
+
+    let mut uncertainty = None;
+    let mut feedback_records = 0;
+    if let (Some(evidence), Some(result)) = (&outcome.response, sender.result.as_ref())
+        && awaiting_response(engine, id)
+    {
+        before_receipt(engine);
+        for record in result.feedback.iter().cloned() {
+            if let Err(error) = enqueue_feedback(record) {
+                uncertainty = Some(format!("local feedback ingress failed: {error}"));
+                break;
+            }
+            feedback_records += 1;
+        }
+        if uncertainty.is_some() {
+            engine.apply(Event::Timeout { command_id: id })?;
+            engine.apply(Event::Trip {
+                reason: "local_feedback_delivery_failure".into(),
+            })?;
+        } else {
+            let mut receipt = result.receipt.clone();
+            receipt.evidence = format!("local:{}", evidence.evidence_hash);
+            if let Err(error) = engine.apply(Event::LocalReceipt(receipt)) {
+                uncertainty = Some(error);
+                engine.apply(Event::Timeout { command_id: id })?;
+            }
+        }
+    }
+    let outcome = handoff::Outcome {
+        uncertainty,
+        ..outcome
+    };
+    Ok(LocalDispatchOutcome {
+        outcome,
+        feedback_records,
+    })
+}
+
 fn refusal(command_id: u64, evidence: String) -> Receipt {
     Receipt {
         command_id,
@@ -626,6 +800,7 @@ impl AsyncDispatch {
         options: DispatchOptions<'_>,
         clock: &mut C,
         authority_path: std::path::PathBuf,
+        adapters: std::sync::Arc<crate::registry::AdapterRegistry>,
     ) -> Result<Self> {
         #[cfg(feature = "live-orders")]
         {
@@ -638,6 +813,7 @@ impl AsyncDispatch {
                 options,
                 clock,
                 authority_path,
+                adapters,
             )
         }
         #[cfg(not(feature = "live-orders"))]
@@ -651,6 +827,7 @@ impl AsyncDispatch {
                 options,
                 clock,
                 authority_path,
+                adapters,
             );
             Err("live order transport is disabled in this build".into())
         }
@@ -667,6 +844,7 @@ impl AsyncDispatch {
         options: DispatchOptions<'_>,
         clock: &mut C,
         authority_path: std::path::PathBuf,
+        adapters: std::sync::Arc<crate::registry::AdapterRegistry>,
     ) -> Result<Self> {
         binding.check_state(engine.state())?;
         if client.venue != binding.venue || client.environment != binding.environment {
@@ -693,7 +871,9 @@ impl AsyncDispatch {
             .get(&id)
             .ok_or("missing durable command")?
             .command;
-        let wire = prepare(binding, engine.state(), command)?;
+        let adapter = adapters.output_shared(binding.venue.name())?;
+        ensure_capabilities(binding, &adapter.capabilities(binding)?)?;
+        let wire = adapter.prepare(binding, engine.state(), command)?;
         let deadline = write_deadline(engine.state(), id)?;
         let before = clock.now_ns()?;
         if !write_fits(deadline, before, options.maximum_admission_ns, timeout_ns) {
@@ -741,13 +921,7 @@ impl AsyncDispatch {
                     // The successful state transition is the start of the
                     // socket attempt. Cancellation cannot win afterward.
                     send_if_permitted(&worker_handoff, || {
-                        client.request(
-                            &wire.method,
-                            &wire.path,
-                            &wire.parameters,
-                            Some(&credentials),
-                            timestamp_ms,
-                        )
+                        adapter.transmit(&client, &credentials, &wire, timestamp_ms)
                     })
                 })();
                 let _ = sender.send(result);
@@ -913,7 +1087,7 @@ fn send_if_permitted<T>(
     send()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "live-orders"))]
 mod asynchronous_write_tests {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -932,6 +1106,6 @@ mod asynchronous_write_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "live-orders"))]
 #[path = "execution_outcome_tests.rs"]
 pub(crate) mod outcome_tests;

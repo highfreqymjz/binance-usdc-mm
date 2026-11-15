@@ -87,6 +87,7 @@ fn setup(schema: Option<Schema>) -> (tempfile::TempDir, Engine, Session, ModelRe
             coordinates: vec![0.5],
         },
         prior_evidence_hash: "a".repeat(64),
+        calibration_evidence: None,
         risk_resources: vec![],
         support: SupportDomain {
             maximum_spread_ticks: 1_000_000,

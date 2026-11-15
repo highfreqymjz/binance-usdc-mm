@@ -105,6 +105,22 @@ impl ExecutionAdapter for LoopbackBinance {
     fn capabilities(&self, binding: &crate::execution::Binding) -> Result<Capabilities> {
         crate::adapters::binance::BinanceAdapter.capabilities(binding)
     }
+    #[cfg(feature = "live-orders")]
+    fn transmit(
+        &self,
+        client: &Client,
+        credentials: &crate::auth::Credentials,
+        request: &WireRequest,
+        timestamp_ms: u64,
+    ) -> Result<crate::rest::Response> {
+        client.request(
+            &request.method,
+            &request.path,
+            &request.parameters,
+            Some(credentials),
+            timestamp_ms,
+        )
+    }
 }
 
 fn wall_ms() -> u64 {

@@ -151,7 +151,7 @@ struct Step {
 }
 /// Successors of one side's state in one private batch.
 fn side_successors(state: SideState, lots: i64, partial_share: f64) -> Vec<Step> {
-    use CommandKind::{Cancel, Post};
+    use CommandKind::{Amend, Cancel, Post};
     use mm_core::engine::CommandStatus::{Attempted, Prepared, Waiting};
     let plain = |next| Step {
         next,
@@ -173,6 +173,10 @@ fn side_successors(state: SideState, lots: i64, partial_share: f64) -> Vec<Step>
         }
         SideState::Orphan(Cancel, Prepared) => {
             out.push(plain(SideState::Orphan(Cancel, Attempted)));
+            out.push(plain(SideState::Empty));
+        }
+        SideState::Orphan(Amend, Prepared) => {
+            out.push(plain(SideState::Orphan(Amend, Attempted)));
             out.push(plain(SideState::Empty));
         }
         SideState::Orphan(_, _) => out.push(plain(SideState::Empty)),
@@ -229,6 +233,55 @@ fn side_successors(state: SideState, lots: i64, partial_share: f64) -> Vec<Step>
                     out.push(plain(order(filled_lots, OrderPending::Resting)));
                     fills(&mut out, SideState::Orphan(Cancel, status), pending);
                 }
+                OrderPending::Amend {
+                    status,
+                    new_total_lots,
+                } => {
+                    if status == Prepared {
+                        out.push(plain(order(
+                            filled_lots,
+                            OrderPending::Amend {
+                                status: Attempted,
+                                new_total_lots,
+                            },
+                        )));
+                    }
+                    if filled_lots < new_total_lots {
+                        out.push(plain(SideState::Order {
+                            total_lots: new_total_lots,
+                            filled_lots,
+                            pending: OrderPending::Resting,
+                        }));
+                    } else if filled_lots == new_total_lots {
+                        out.push(plain(SideState::Empty));
+                    }
+                    if filled_lots < total_lots {
+                        out.push(plain(order(filled_lots, OrderPending::Resting)));
+                    } else if filled_lots == total_lots {
+                        out.push(plain(SideState::Empty));
+                    }
+                    let possible_total = total_lots.max(new_total_lots);
+                    let remaining = possible_total - filled_lots;
+                    let partial = if remaining > 1 { partial_share } else { 0.0 };
+                    out.push(Step {
+                        next: SideState::Orphan(Amend, status),
+                        filled: remaining,
+                        share: 1.0 - partial,
+                    });
+                    for k in 1..remaining {
+                        out.push(Step {
+                            next: order(
+                                filled_lots + k,
+                                OrderPending::Amend {
+                                    status,
+                                    new_total_lots,
+                                },
+                            ),
+                            filled: k,
+                            share: partial / (remaining - 1) as f64,
+                        });
+                    }
+                }
             }
         }
     }
@@ -281,6 +334,7 @@ pub(crate) fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
     let catalog = Catalog {
         sides: SIDES.to_vec(),
         order_lots: vec![lots],
+        amend: false,
         minimum_inventory_lots: -input.maximum_inventory_lots,
         maximum_inventory_lots: input.maximum_inventory_lots,
     };
@@ -610,6 +664,7 @@ pub(crate) fn program(input: &TemplateInput, fitted: &Fitted) -> Result<Built> {
             coordinates: input.initial_coordinates.clone(),
         },
         prior_evidence_hash: "0".repeat(64),
+        calibration_evidence: None,
         risk_resources: vec![1.0],
         support: input.support.clone(),
         batch_labels: input.batch_labels.clone(),

@@ -132,7 +132,7 @@ fn binance(binding: &Binding, operation: Operation, status: u16, v: &Value, h: S
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "live-orders"))]
 mod tests {
     //! Bodies are the official examples (send/edit/cancel order pages, the
     //! Binance error-code and order pages) with our instrument, client id,

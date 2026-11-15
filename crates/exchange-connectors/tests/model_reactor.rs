@@ -54,6 +54,7 @@ fn setup() -> (tempfile::TempDir, Engine, Session, ModelRelease) {
             coordinates: vec![0.5],
         },
         prior_evidence_hash: "a".repeat(64),
+        calibration_evidence: None,
         risk_resources: vec![],
         // Bounded synthetic support (an unbounded one is refused).
         support: SupportDomain {

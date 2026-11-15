@@ -3,9 +3,10 @@ use exchange_connectors::execution::Binding;
 use mm_core::engine::Config;
 use mm_sim::{
     release_calibration,
-    training_export::{self, Hashed},
+    training_export::{self, Dataset, Hashed},
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{BufReader, Read, Write},
@@ -13,7 +14,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(about = "Offline recorded-data diagnostics and event export")]
+#[command(about = "Recorded-data calibration/export and no-send Decision Shadow")]
 struct Cli {
     #[arg(long, global = true, default_value_t = 64 << 20)]
     maximum_bytes: usize,
@@ -23,6 +24,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the production no-send Decision Shadow on recorded Binance public data.
+    ShadowRecorded {
+        #[arg(long)]
+        service: PathBuf,
+        #[arg(long)]
+        public: PathBuf,
+        #[arg(long)]
+        market: PathBuf,
+        #[arg(long, default_value_t = false)]
+        resume: bool,
+        #[arg(long)]
+        duration_ms: Option<u64>,
+    },
     /// Fit declared release parameters from a compatible exported dataset.
     CalibrateRelease {
         #[arg(long)]
@@ -31,6 +45,17 @@ enum Command {
         dataset: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+    },
+    /// Rebuild a calibration from frozen inputs and compare both outputs.
+    VerifyCalibration {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        release_build: PathBuf,
         #[arg(long)]
         report: PathBuf,
     },
@@ -94,8 +119,93 @@ fn write_new_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     file.sync_all().map_err(|e| e.to_string())
 }
 
+/// A production calibration must be tied to the source bytes exported from a
+/// public Binance recording. Dataset metadata alone is caller-controlled and
+/// cannot establish this link.
+fn verify_recorded_dataset(bytes: &[u8]) -> Result<(), String> {
+    let dataset: Dataset = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if !matches!(
+        dataset.source_kind.as_str(),
+        "evidence_wal" | "binance_l2_recording"
+    ) {
+        return Err(format!(
+            "calibrate-release accepts only Binance evidence WAL or L2 recording exports; got {:?}",
+            dataset.source_kind
+        ));
+    }
+    if dataset.inputs.is_empty() {
+        return Err("recorded dataset has no source files; refusing calibration".into());
+    }
+    let received = dataset
+        .sequences
+        .iter()
+        .map(|sequence| sequence.received.len())
+        .sum::<usize>();
+    if dataset.symbol.is_empty() || dataset.replayed == 0 || received == 0 {
+        return Err("recorded dataset has no replayed public observations".into());
+    }
+    let mut source_paths = std::collections::BTreeSet::new();
+    for input in &dataset.inputs {
+        if input.bytes == 0
+            || !Path::new(&input.path).is_absolute()
+            || !source_paths.insert(&input.path)
+            || input.sha256.len() != 64
+            || !input.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "dataset source identity is incomplete or not reproducible: {:?}",
+                input.path
+            ));
+        }
+        let mut file =
+            File::open(&input.path).map_err(|e| format!("recorded source {}: {e}", input.path))?;
+        let mut hasher = Sha256::new();
+        let mut length = 0u64;
+        let mut buffer = [0u8; 1 << 20];
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|e| format!("read recorded source {}: {e}", input.path))?;
+            if count == 0 {
+                break;
+            }
+            length = length
+                .checked_add(count as u64)
+                .ok_or_else(|| format!("recorded source length overflow: {}", input.path))?;
+            hasher.update(&buffer[..count]);
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        if length != input.bytes || digest != input.sha256.to_ascii_lowercase() {
+            return Err(format!(
+                "recorded source changed since export: {}",
+                input.path
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::ShadowRecorded {
+            service,
+            public,
+            market,
+            resume,
+            duration_ms,
+        } => {
+            let config: exchange_connectors::daemon::ConfigFile =
+                json(&service, cli.maximum_bytes)?;
+            let duration = duration_ms.map(std::time::Duration::from_millis);
+            let report =
+                mm_sim::run_recorded_decision_shadow(config, public, market, resume, duration)
+                    .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Command::CalibrateRelease {
             plan,
             dataset,
@@ -104,6 +214,7 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let plan: release_calibration::Plan = json(&plan, cli.maximum_bytes)?;
             let dataset = read_bounded(&dataset, cli.maximum_bytes)?;
+            verify_recorded_dataset(&dataset)?;
             let (build, fitted) =
                 release_calibration::calibrate(&plan, &dataset).map_err(|e| e.to_string())?;
             write_new_json(&output, &build)?;
@@ -117,6 +228,28 @@ fn run(cli: Cli) -> Result<(), String> {
                 }))
                 .map_err(|e| e.to_string())?
             );
+            Ok(())
+        }
+        Command::VerifyCalibration {
+            plan,
+            dataset,
+            release_build,
+            report,
+        } => {
+            let plan: release_calibration::Plan = json(&plan, cli.maximum_bytes)?;
+            let dataset = read_bounded(&dataset, cli.maximum_bytes)?;
+            verify_recorded_dataset(&dataset)?;
+            let expected_build: mm_core::contracts::ReleaseBuild =
+                json(&release_build, cli.maximum_bytes)?;
+            let expected_report: release_calibration::Report = json(&report, cli.maximum_bytes)?;
+            release_calibration::verify_calibration(
+                &plan,
+                &dataset,
+                &expected_build,
+                &expected_report,
+            )
+            .map_err(|error| error.to_string())?;
+            println!("{{\"verified\":true}}");
             Ok(())
         }
         Command::ExportTraining {
@@ -152,6 +285,18 @@ fn run(cli: Cli) -> Result<(), String> {
                 let market = market
                     .as_ref()
                     .ok_or("a Binance recording needs --market")?;
+                let l2_identity = if l2.as_os_str() == "-" {
+                    "-".to_owned()
+                } else {
+                    std::fs::canonicalize(l2)
+                        .map_err(|e| format!("{}: {e}", l2.display()))?
+                        .display()
+                        .to_string()
+                };
+                let market_identity = std::fs::canonicalize(market)
+                    .map_err(|e| format!("{}: {e}", market.display()))?
+                    .display()
+                    .to_string();
                 let public_input: Box<dyn Read> = if l2.as_os_str() == "-" {
                     Box::new(std::io::stdin())
                 } else {
@@ -175,10 +320,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 (
                     "binance_l2_recording",
-                    vec![
-                        public.finish(&l2.display().to_string()),
-                        other.finish(&market.display().to_string()),
-                    ],
+                    vec![public.finish(&l2_identity), other.finish(&market_identity)],
                 )
             };
             let dataset = exporter

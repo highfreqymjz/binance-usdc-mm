@@ -9,7 +9,7 @@
 //! environment variable. A loopback double is not production evidence:
 //! nothing it answers has been verified against the live venues.
 pub(crate) mod binance;
-#[cfg(test)]
+#[cfg(all(test, feature = "offline-tools"))]
 pub(crate) mod release;
 pub(crate) mod ws;
 

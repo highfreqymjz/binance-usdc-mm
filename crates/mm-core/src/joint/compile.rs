@@ -294,6 +294,7 @@ impl DeclaredBound {
     fn term(&self) -> qvi::ErrorTerm {
         qvi::ErrorTerm {
             money: self.money,
+            claim: qvi::ErrorClaim::Unknown,
             source: qvi::ErrorSource::Declared {
                 evidence_sha256: self.evidence_sha256.clone(),
                 description: self.description.clone(),
@@ -667,6 +668,7 @@ fn estimate_model_errors(
     let (observed, compared) = change(&fine, &refined.nodes()?, "interpolation")?;
     let interpolation = ErrorTerm {
         money: richardson * observed,
+        claim: qvi::ErrorClaim::Empirical,
         source: ErrorSource::GridRefinement {
             nodes,
             refined_nodes,
@@ -688,6 +690,7 @@ fn estimate_model_errors(
     let (observed, compared) = change(&finer, &base_points, "time discretization")?;
     let time_discretization = ErrorTerm {
         money: richardson * observed,
+        claim: qvi::ErrorClaim::Empirical,
         source: ErrorSource::TimeStepHalving {
             time_step: halved.time_step,
             cfl: halved.cfl,
@@ -710,6 +713,11 @@ fn estimate_model_errors(
     let state_truncation = if extended_axes.is_empty() {
         ErrorTerm {
             money: exit_money,
+            claim: if exit.is_none() {
+                qvi::ErrorClaim::Proven
+            } else {
+                qvi::ErrorClaim::Empirical
+            },
             source: ErrorSource::TruncationExtension {
                 extended_axes,
                 compared_points: 0,
@@ -730,6 +738,7 @@ fn estimate_model_errors(
         let (observed, compared) = change(&widened, &base_points, "state truncation")?;
         ErrorTerm {
             money: TRUNCATION_FACTOR * observed + exit_money,
+            claim: qvi::ErrorClaim::Empirical,
             source: ErrorSource::TruncationExtension {
                 extended_axes,
                 compared_points: compared,
@@ -748,6 +757,7 @@ fn estimate_model_errors(
         .ok_or("online step error estimate unavailable: no supported state")?;
     let online_step = ErrorTerm {
         money: richardson * observed,
+        claim: qvi::ErrorClaim::Empirical,
         source: ErrorSource::OnlineStepHalving {
             maximum_review_seconds,
             compared_points: compared,
@@ -1527,7 +1537,8 @@ impl Program {
             Self::window_change(&compiled.artifact.value, &longer, "horizon doubling")?;
         Ok(qvi::ErrorTerm {
             money: Self::positive(TRUNCATION_FACTOR * change, scale),
-            source: qvi::ErrorSource::Declared {
+            claim: qvi::ErrorClaim::Empirical,
+            source: qvi::ErrorSource::EmpiricalRebuild {
                 evidence_sha256: program_hash.to_owned(),
                 description: format!(
                     "computed by compile_release: horizon {} s re-solved on {} s; largest value \
@@ -1636,7 +1647,8 @@ impl Program {
         }
         Ok(qvi::ErrorTerm {
             money: Self::positive(total, scale),
-            source: qvi::ErrorSource::Declared {
+            claim: qvi::ErrorClaim::Empirical,
+            source: qvi::ErrorSource::EmpiricalRebuild {
                 evidence_sha256: perturbation.evidence_sha256.clone(),
                 description: format!(
                     "computed by compile_release: re-solved at the fitted parameters moved by \

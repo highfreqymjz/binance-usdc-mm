@@ -2695,6 +2695,7 @@ fn a_truncated_axis_keeps_its_support_and_its_error_within_the_exit_bound() {
     // term was computed with is not covered (no new risk is admitted there).
     let term = |money: f64| qvi::ErrorTerm {
         money,
+        claim: qvi::ErrorClaim::Empirical,
         source: qvi::ErrorSource::TruncationExtension {
             extended_axes: vec![0],
             compared_points: 1,
@@ -3854,6 +3855,7 @@ fn a_state_the_truncation_term_does_not_cover_admits_no_new_risk() {
         ErrorBudget {
             state_truncation: Some(qvi::ErrorTerm {
                 money: 1e-3,
+                claim: qvi::ErrorClaim::Empirical,
                 source: qvi::ErrorSource::TruncationExtension {
                     extended_axes: vec![0],
                     compared_points: 1,

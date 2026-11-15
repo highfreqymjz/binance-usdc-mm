@@ -1,6 +1,6 @@
 # 当前实施状态（主干证据，不是设计目标）
 
-审查基准：2026-11-14 远端 `main@0e36d58cd7de1b6bd21d51c550e325038b855bf0`。设计目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准。本页刻意不复制过去数十次变更日志：旧证据、已删除模块及当时测试结果在 Git 历史与已归档 Issue 中保留，不视为当前验收。
+审查基准：2026-11-14 远端 `main@aac379482aece0358b8f2c25898cffc956c0afa1`。设计目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准。本页刻意不复制过去数十次变更日志：旧证据、已删除模块及当时测试结果在 Git 历史与已归档 Issue 中保留，不视为当前验收。
 
 ## 已确认的源码现状
 
@@ -32,3 +32,16 @@
 - [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91)：文档/代码残留收敛和当前 PR 集成。
 
 历史 PR #93、#100、#102 和 P12 Issue #101 已归档，不是待合并分支或实际获利证据。实际修改须注明最新 main 的 commit SHA，审核/CI/权限与运行证据不能凭本页文字推定完成。
+
+## `main@aac3794` 同步后的本地修复状态
+
+本地清理分支已合并远端 `main@aac3794`。以下修复当前在工作区，尚未提交到 GitHub；本段仅记录代码和本机定向验证，不覆盖上方真实模型与服务器验收缺口。
+
+- 公开只读构建默认无 `live-orders` feature；仅显式构建才包含签名发送实现。Feature-specific 测试也按 transport/offline feature 限定。默认与 `--all-features` 的 connector all-targets 检查均通过，默认检查含未使用的 test-double 警告。
+- 模型失效时撤单计划构造或 `Prepare` 失败现在作为错误传播；stale-book 模型故障触发撤单测试通过。没有专门注入“构造撤单计划失败”的故障测试。
+- QVI `fixed_times` 拒绝非有限、重复或非严格递减的输入，防止 NaN panic；定向单测通过。
+- `ErrorTerm` 分类和类别/来源匹配校验防止把网格测量、哈希声明或零截断项挪用成统计/结构证明。生产风险 Gate 只接收完整 Proven 误差预算；当前没有可用的完整 Proven 联合 Release，因此新增策略风险保持关闭。
+- Core 状态版本 13 持久保存会话正 Bellman residual 账本，checkpoint 解码拒绝负数/非有限值。会话累计数学论证及恢复/超限专项测试仍未完成；不可把账本本身当作误差定理。
+- 合成 QVI 订单不再作为安全/账务 FSM 测试的前提；`safe_exit` 的生命周期夹具直接准备明确测试命令，模型动作排序由专门的 Decision Gate 测试单独覆盖。
+
+本地已通过：`mm-core --all-targets` 检查；connector 默认与 all-features all-targets 检查；Decision Gate 12 项、Release Error 7 项、fixed-times 1 项、checkpoint pinned schema 1 项、stale-book cancel 1 项、`safe_exit` 72 项（1 项辅助 fixture 被忽略）；`mm-core --lib` 98 项单元测试。`cargo test -p mm-core` 的包级运行在两个数值/模型集成用例均超过 60 秒后手动停止，因此包级全集结果未定；完整 workspace/CI 未运行。`cargo fmt --all -- --check` 与 staged/unstaged `git diff --check` 通过。当前修复仍需经独立 review 和远端 CI；本机通过不等于真实校准 Release、生产端到端或实盘验收。

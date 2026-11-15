@@ -435,9 +435,13 @@ impl Model {
                     .iter()
                     .chain(flow.scheduled.iter().flat_map(|s| &s.observations))
                 {
-                    if mark.label.is_empty()
-                        || !labels.insert(&mark.label)
-                        || mark.kernel.len() != self.hidden_states
+                    if mark.label.is_empty() || !labels.insert(&mark.label) {
+                        return Err(format!(
+                            "empty or duplicate marked observation label {:?}",
+                            mark.label
+                        ));
+                    }
+                    if mark.kernel.len() != self.hidden_states
                         || mark.wealth.len() != self.hidden_states
                         || mark.kernel.iter().any(|r| r.len() != self.hidden_states)
                         || mark.wealth.iter().any(|r| r.len() != self.hidden_states)
@@ -456,7 +460,20 @@ impl Model {
                             .chain(&mark.reset.shift)
                             .any(|v| !v.is_finite())
                     {
-                        return Err("invalid marked observation kernel".into());
+                        return Err(format!(
+                            "invalid marked observation kernel for {:?}: hidden_states={}, kernel={}x{:?}, wealth={}x{:?}, reset_mode={}/{}, reset_scale={}, reset_shift={}, dimension={}",
+                            mark.label,
+                            self.hidden_states,
+                            mark.kernel.len(),
+                            mark.kernel.iter().map(Vec::len).collect::<Vec<_>>(),
+                            mark.wealth.len(),
+                            mark.wealth.iter().map(Vec::len).collect::<Vec<_>>(),
+                            mark.reset.mode,
+                            self.modes.len(),
+                            mark.reset.scale.len(),
+                            mark.reset.shift.len(),
+                            self.dimension,
+                        ));
                     }
                 }
             }

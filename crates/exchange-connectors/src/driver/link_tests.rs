@@ -91,6 +91,7 @@ fn build(
         MAXIMUM_BYTES,
         delivery_budget_ms,
         None,
+        std::sync::Arc::new(crate::registry::default_registry()),
         link(double, probe, TIMEOUT_MS),
     )
 }
@@ -168,6 +169,7 @@ fn a_loopback_driver_refuses_measured_clock_faults_before_taking_authority_unver
         MAXIMUM_BYTES,
         500,
         None,
+        std::sync::Arc::new(crate::registry::default_registry()),
         link(&double, probe, TIMEOUT_MS / 2),
     )
     .err()

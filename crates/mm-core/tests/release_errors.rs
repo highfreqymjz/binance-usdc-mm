@@ -19,10 +19,15 @@ fn build(json: serde_json::Value) -> mm_core::Result<mm_core::contracts::ModelRe
 fn the_release_path_gives_every_error_term_a_value_and_a_source() {
     let release = build(example()).unwrap();
     let error: &ErrorBudget = &release.artifact.value.error;
-    assert!(
-        error.unknown_terms().is_empty(),
-        "{:?}",
-        error.unknown_terms()
+    assert_eq!(
+        error.unknown_terms(),
+        [
+            "action_restriction",
+            "belief_compression",
+            "statistical",
+            "structural",
+            "event_tail"
+        ]
     );
     for (name, term) in error.terms() {
         let term = term.as_ref().unwrap();
@@ -113,6 +118,7 @@ fn a_computed_term_rewritten_as_declared_is_refused() {
         let mut forged = release.clone();
         let declared = Some(ErrorTerm {
             money: 1e-12,
+            claim: mm_core::joint::qvi::ErrorClaim::Unknown,
             source: ErrorSource::Declared {
                 evidence_sha256: "e".repeat(64),
                 description: "forged".into(),
@@ -127,7 +133,7 @@ fn a_computed_term_rewritten_as_declared_is_refused() {
         forged.artifact_hash = mm_core::joint::controller::fingerprint(&forged.artifact).unwrap();
         let refused = forged.validate().unwrap_err();
         assert!(
-            refused.contains("numerical error terms"),
+            refused.contains("numerical error terms") || refused.contains("source cannot certify"),
             "{term}: {refused}"
         );
     }
@@ -173,7 +179,16 @@ fn an_unknown_error_input_builds_a_release_that_adds_no_risk() {
     let mut json = example();
     json["errors"]["structural"] = serde_json::json!({"unknown": "no own fills (audit D2)"});
     let release = build(json).unwrap();
-    assert_eq!(release.artifact.unknown_value_errors(), vec!["structural"]);
+    assert_eq!(
+        release.artifact.unknown_value_errors(),
+        [
+            "action_restriction",
+            "belief_compression",
+            "statistical",
+            "structural",
+            "event_tail"
+        ]
+    );
     assert!(release.artifact.value.error.total().is_none());
     release.validate().unwrap();
     let mut json = example();

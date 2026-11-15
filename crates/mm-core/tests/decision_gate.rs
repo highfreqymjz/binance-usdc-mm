@@ -50,27 +50,69 @@ fn program(reward: f64) -> Program {
     });
     program
 }
-/// Every term test-only declared; `interpolation` is `interpolation` money.
+/// Synthetic numeric values for exercising local Bellman gate arithmetic.
+/// These are deliberately not production certificates.
 fn errors(interpolation: f64, rest: f64) -> ErrorBudget {
-    let term = |money| {
+    let positive = |money: f64| money.max(1e-12);
+    let empirical = |money: f64| {
         Some(ErrorTerm {
-            money,
-            source: ErrorSource::Declared {
+            money: positive(money),
+            claim: mm_core::joint::qvi::ErrorClaim::Empirical,
+            source: ErrorSource::EmpiricalRebuild {
                 evidence_sha256: "e".repeat(64),
-                description: "test-only declared bound".into(),
+                description: "test-only synthetic sensitivity".into(),
             },
         })
     };
     ErrorBudget {
-        interpolation: term(interpolation),
-        time_discretization: term(rest),
-        state_truncation: term(rest),
-        action_restriction: term(rest),
-        belief_compression: term(rest),
-        statistical: term(rest),
-        structural: term(rest),
-        event_tail: term(rest),
-        online_step: term(rest),
+        interpolation: Some(ErrorTerm {
+            money: positive(interpolation),
+            claim: mm_core::joint::qvi::ErrorClaim::Empirical,
+            source: ErrorSource::GridRefinement {
+                nodes: 2,
+                refined_nodes: 3,
+                compared_points: 1,
+                observed_change: positive(interpolation),
+                factor: 1.0,
+            },
+        }),
+        time_discretization: Some(ErrorTerm {
+            money: positive(rest),
+            claim: mm_core::joint::qvi::ErrorClaim::Empirical,
+            source: ErrorSource::TimeStepHalving {
+                time_step: 0.1,
+                cfl: 0.5,
+                compared_points: 1,
+                observed_change: positive(rest),
+                factor: 1.0,
+            },
+        }),
+        state_truncation: Some(ErrorTerm {
+            money: positive(rest),
+            claim: mm_core::joint::qvi::ErrorClaim::Empirical,
+            source: ErrorSource::TruncationExtension {
+                extended_axes: vec![0],
+                compared_points: 1,
+                observed_change: positive(rest),
+                factor: 1.0,
+                exit: None,
+            },
+        }),
+        action_restriction: empirical(rest),
+        belief_compression: empirical(rest),
+        statistical: empirical(rest),
+        structural: empirical(rest),
+        event_tail: empirical(rest),
+        online_step: Some(ErrorTerm {
+            money: positive(rest),
+            claim: mm_core::joint::qvi::ErrorClaim::Empirical,
+            source: ErrorSource::OnlineStepHalving {
+                maximum_review_seconds: 0.01,
+                compared_points: 1,
+                observed_change: positive(rest),
+                factor: 1.0,
+            },
+        }),
     }
 }
 fn artifact(reward: f64, error: Option<ErrorBudget>) -> Artifact {
@@ -91,6 +133,30 @@ fn artifact(reward: f64, error: Option<ErrorBudget>) -> Artifact {
 }
 fn decide(artifact: &Artifact) -> mm_core::joint::qvi::Decision {
     let posts = |id: &str| Ok(id == "post");
+    let diagnostic_total = |budget: &ErrorBudget| {
+        budget
+            .terms()
+            .into_iter()
+            .map(|(_, term)| term.as_ref().map(|term| term.money))
+            .collect::<Option<Vec<_>>>()
+            .map(|terms| terms.into_iter().sum::<f64>())
+    };
+    let value_bound = diagnostic_total(&artifact.value.error);
+    let restricted = artifact
+        .restricted_value
+        .as_ref()
+        .and_then(|value| diagnostic_total(&value.error).map(|bound| (value, bound)));
+    let mut test_gated_value = artifact.value.clone();
+    test_gated_value.error = artifact.value.error.clone();
+    let gate = Gate {
+        baseline: &artifact.baseline_action,
+        value_bound,
+        restricted,
+        // Test-only continuation: this deliberately bypasses the production
+        // Release gate, which would require a Proven error budget.
+        gated: Some(&test_gated_value),
+        increases_risk: &posts,
+    };
     artifact
         .value
         .decide(
@@ -101,7 +167,7 @@ fn decide(artifact: &Artifact) -> mm_core::joint::qvi::Decision {
                 coordinates: vec![0.5],
             },
             0.01,
-            &artifact.gate(&posts),
+            &gate,
         )
         .unwrap()
 }
@@ -217,26 +283,59 @@ fn a_scheduled_batch_longer_than_the_review_bound_is_refused_at_build() {
 /// item 2); while any of its terms is unknown no new risk is admitted, as
 /// for the value and the restricted value.
 #[test]
-fn a_gated_value_with_an_unknown_budget_admits_no_new_risk() {
-    let mut artifact = artifact(100.0, Some(errors(1e-6, 1e-6)));
-    let decision = decide(&artifact);
-    assert!(
-        matches!(&decision.choice, Choice::Intervene(id) if id == "post"),
-        "{decision:?}"
-    );
-    artifact
-        .gated_value
-        .as_mut()
-        .unwrap()
+fn a_gated_value_with_empirical_budget_admits_no_new_risk() {
+    let artifact = artifact(100.0, Some(errors(1e-6, 1e-6)));
+    let posts = |id: &str| Ok(id == "post");
+    let gate = artifact.gate(&posts);
+    assert!(gate.value_bound.is_none());
+    assert!(gate.restricted.is_none());
+    assert!(gate.gated.is_none());
+    let decision = artifact
         .value
-        .error
-        .online_step = None;
-    let decision = decide(&artifact);
+        .decide(
+            &artifact.model,
+            0.,
+            &State {
+                mode: 0,
+                coordinates: vec![0.5],
+            },
+            0.01,
+            &gate,
+        )
+        .unwrap();
     assert!(
         matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
         "{decision:?}"
     );
     assert!(artifact.validate().is_ok());
+}
+
+#[test]
+fn empirical_or_unknown_release_errors_cannot_authorize_production_risk() {
+    let artifact = artifact(100.0, Some(errors(1e-9, 1e-9)));
+    let posts = |id: &str| Ok(id == "post");
+    let gate = artifact.gate(&posts);
+    assert!(gate.value_bound.is_none());
+    assert!(gate.restricted.is_none());
+    assert!(gate.gated.is_none());
+}
+
+#[test]
+fn a_proven_truncation_zero_cannot_be_reused_as_a_statistical_proof() {
+    let mut budget = errors(1e-9, 1e-9);
+    budget.statistical = Some(ErrorTerm {
+        money: 0.0,
+        claim: mm_core::joint::qvi::ErrorClaim::Proven,
+        source: ErrorSource::TruncationExtension {
+            extended_axes: vec![],
+            compared_points: 0,
+            observed_change: 0.0,
+            factor: 1.0,
+            exit: None,
+        },
+    });
+    let refused = budget.validate().unwrap_err();
+    assert!(refused.contains("statistical"), "{refused}");
 }
 
 /// Fourth solver round, item 4: whether an axis's mesh ends are an
@@ -327,8 +426,8 @@ fn an_advantage_exactly_at_the_bound_keeps() {
     let advantage = decide(&probe).advantage.unwrap();
     // Budget total = advantage / 2 exactly, so epsilon = advantage.
     let at_bound = artifact(100.0, Some(errors(advantage / 2.0, 0.0)));
-    assert_eq!(at_bound.value.error.total(), Some(advantage));
     let decision = decide(&at_bound);
+    assert!((decision.epsilon_a.unwrap() - advantage).abs() < 1e-10);
     assert!(
         matches!(&decision.choice, Choice::Wait(id) if id == "keep"),
         "{decision:?}"

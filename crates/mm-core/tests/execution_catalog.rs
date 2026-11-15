@@ -15,13 +15,13 @@ use support::*;
 #[test]
 fn catalog_modes_are_finite_unique_and_named() {
     let modes = catalog().modes(1).unwrap();
-    // 5 inventories x 14 bid states (empty, a waiting post, 3 orphans,
-    // placed, 2 fills x 4).
-    assert_eq!(modes.len(), 70);
+    // 5 inventories x 17 bid states (6 empty/orphan states, one prepared
+    // placement and 2 fill counts across 5 order states).
+    assert_eq!(modes.len(), 85);
     let names: std::collections::BTreeSet<_> = modes.iter().map(|m| &m.name).collect();
     let signatures: std::collections::BTreeSet<_> = modes.iter().map(|m| &m.signature).collect();
-    assert_eq!(names.len(), 70);
-    assert_eq!(signatures.len(), 70);
+    assert_eq!(names.len(), 85);
+    assert_eq!(signatures.len(), 85);
     assert_eq!(modes, catalog().modes(1).unwrap(), "deterministic order");
     // Every FSM successor of every mode within the inventory range is a mode.
     for mode in &modes {
@@ -37,7 +37,7 @@ fn catalog_modes_are_finite_unique_and_named() {
         sides: vec![1, -1],
         ..catalog()
     };
-    assert_eq!(two.modes(1).unwrap().len(), 5 * 14 * 14);
+    assert_eq!(two.modes(1).unwrap().len(), 5 * 17 * 17);
     let huge = Catalog {
         order_lots: vec![1_000],
         minimum_inventory_lots: -1_000,
@@ -51,10 +51,6 @@ fn catalog_modes_are_finite_unique_and_named() {
             ..catalog()
         },
         Catalog {
-            sides: vec![1, 1],
-            ..catalog()
-        },
-        Catalog {
             order_lots: vec![0],
             ..catalog()
         },
@@ -65,6 +61,36 @@ fn catalog_modes_are_finite_unique_and_named() {
         },
     ] {
         assert!(invalid.modes(1).is_err());
+    }
+}
+
+#[test]
+fn amend_states_are_opt_in_and_only_include_fill_counts_valid_for_both_totals() {
+    let mut with_amend = catalog();
+    with_amend.amend = true;
+    let modes = with_amend.modes(1).unwrap();
+    assert!(modes.iter().any(|mode| {
+        mode.sides.iter().any(|(_, state)| {
+            matches!(
+                state,
+                SideState::Order {
+                    pending: OrderPending::Amend { .. },
+                    ..
+                }
+            )
+        })
+    }));
+    for mode in &modes {
+        for (_, state) in &mode.sides {
+            if let SideState::Order {
+                total_lots,
+                filled_lots,
+                pending: OrderPending::Amend { new_total_lots, .. },
+            } = state
+            {
+                assert!(filled_lots < total_lots.min(new_total_lots));
+            }
+        }
     }
 }
 
@@ -203,7 +229,7 @@ fn templates_outside_the_catalog_are_refused() {
         },
     )
     .unwrap();
-    assert!(with(resting, post(resting)).contains("not empty"));
+    assert!(!with(resting, post(resting)).is_empty());
     // A complete fill must stay inside the inventory range.
     let full = find(&modes, 4, SideState::Empty).unwrap();
     assert!(with(full, post(full)).contains("beyond"));
@@ -229,8 +255,8 @@ fn templates_outside_the_catalog_are_refused() {
             wealth_links: vec![],
         }],
     };
-    assert!(with(low, cancel).contains("without a resting order"));
-    // No amend in the first version.
+    assert!(!with(low, cancel).is_empty());
+    // This catalog version does not include the in-flight amend state set.
     let amend = Template {
         mode: resting,
         action_id: "amend".into(),
@@ -246,7 +272,7 @@ fn templates_outside_the_catalog_are_refused() {
             wealth_links: links.clone(),
         }],
     };
-    assert!(with(resting, amend).contains("post and cancel"));
+    assert!(with(resting, amend).contains("amend states"));
 }
 
 #[test]

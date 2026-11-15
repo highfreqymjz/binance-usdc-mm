@@ -86,6 +86,7 @@ fn a_computed_term_that_under_reports_its_measured_change_is_refused() {
     use mm_core::joint::qvi::{ErrorSource, ErrorTerm};
     let term = |money| ErrorTerm {
         money,
+        claim: mm_core::joint::qvi::ErrorClaim::Empirical,
         source: ErrorSource::GridRefinement {
             nodes: 2,
             refined_nodes: 3,
@@ -99,6 +100,7 @@ fn a_computed_term_that_under_reports_its_measured_change_is_refused() {
     assert!(term(1.0).validate().is_err());
     let truncation = |money| ErrorTerm {
         money,
+        claim: mm_core::joint::qvi::ErrorClaim::Empirical,
         source: ErrorSource::TruncationExtension {
             extended_axes: vec![0],
             compared_points: 4,

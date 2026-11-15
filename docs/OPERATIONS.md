@@ -40,12 +40,14 @@ Binance 凭据使用 `BINANCE_API_KEY` / `BINANCE_API_SECRET`，通过环境提�
 
 ## 离线工具
 
-- `wal-verify`、`wal-checkpoint`、`evidence-report`、`wal-bench`：证据与状态检查，由 `exchange-offline` 提供。Capture 格式的逐事件 Session 诊断由 `market_replay` 示例提供。
+- `wal-verify --full-replay`：只读地通过同一个 `mm-core` reducer 重放 Core WAL 中的订单生命周期和决策事件，并校验连续 proposal 与检查点；`evidence-report` 单独检查原始行情/私有证据 WAL。两者还没有合并成跨 WAL 的因果 incident timeline。
+- `wal-checkpoint`、`evidence-report`、`wal-bench`：证据与状态检查，由 `exchange-offline` 提供。Capture 格式的逐事件 Session 诊断由 `market_replay` 示例提供。
 - `export-training`：经生产 Session/内核重放录制行情或证据 WAL 并导出已观测批次；不能从公开行情推断自有订单成交，也不能重建未记录的私有回报、账户初态和 timer tick。
-- `mm-sim-replay calibrate-release`：唯一拟合编排入口，`--plan` 只接受通用 `release_calibration::Plan`，目标可包括 diffusion、mean-reverting/OU、Hawkes、延迟与观测似然，输出 `ReleaseBuild` 和拟合报告。
+- `mm-sim-replay calibrate-release`：拟合公开录制可观测的 diffusion、mean-reverting/OU、Hawkes 和观测似然目标，输出 `ReleaseBuild` 与报告；公开数据无法标定自有订单延迟，Plan 内手填的延迟样本会被拒绝。
+- `mm-sim-replay verify-calibration`：重放冻结的 Plan + Dataset，逐项比较预期 `ReleaseBuild` 和报告；同时重验 dataset 声明的每个源文件长度与 SHA-256。完成这一步后，才把 ReleaseBuild 交给 `exchange-offline build-release`，再由 `verify-release` 检查制品结构/重建。
 - `core-model`、`core-kernel`、`mm-sim-replay` 与 `account-economics`：无账户网络权限的离线工具；经济评价二进制由 `mm-sim` 包构建。
 
-`mm-sim-replay calibrate-release` 执行通用 Plan 显式列出的 diffusion、mean-reverting/OU、Hawkes、延迟和观测似然拟合；不再用公开行情推断的假设队列成交校准 adverse selection。Plan 未声明的参数沿用模板输入，不能据此宣称完整校准。旧 quote-edge 构造器只在 `offline-tools + test` 下作为执行管线夹具，不是模型入口。`build-release` 读取 `ReleaseBuild` 并调用 `ReleaseBuild::build()` / `Program::compile_release()` 生成 `ModelRelease`；`verify-release` 校验或重建制品。设计 §16.3 的完整模型、动作条件财富/转移核、误差证据及时间外验证仍未全部闭合，当前源码和数据尚未证明目标生产发布条件。
+校准流水线必须保存输入 Plan、冻结 Dataset、`ReleaseBuild` 和报告。先运行 `verify-calibration` 重建并比较两项输出，再运行 `exchange-offline build-release` 及 `verify-release`。`CalibrationEvidence` 中的 hash 证明可追溯性，不证明数据来自交易所，也不证明拟合参数正确。Plan 未声明的参数沿用模板输入，不能据此宣称完整校准。公开证据没有 own-order ACK/cancel/fill，不可校准队列位置、执行延迟、部分成交或 adverse selection；当前延迟 Plan 里直接提供的样本被拒绝。旧 quote-edge 构造器只在 `offline-tools + test` 下作为执行管线夹具，不是模型入口。设计 §16.3 的完整模型、动作条件财富/转移核、误差证据及时间外验证仍未全部闭合，当前源码和数据尚未证明目标生产发布条件。
 
 连接器 WAL/证据与发布制品检查通过单独构建的 `exchange-offline` 执行（`cargo build --locked --release -p exchange-connectors --features offline-tools --bin exchange-offline`）；录制事件导出、模型校准及账户经济评价由 `mm-sim` 包提供（显式启用 `offline-replay` 构建 `mm-sim-replay`，另构建 `account-economics`）。市场生成、虚拟撮合、假设成交估计和模拟收益工作流已从该 crate 移除。live `exchange-connectors` 不包含研究或模拟命令；参数见 `crates/mm-sim/src/bin/`。
 

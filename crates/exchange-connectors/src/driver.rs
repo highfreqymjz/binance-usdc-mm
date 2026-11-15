@@ -15,6 +15,7 @@ use mm_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Clone, Serialize, Deserialize)]
@@ -130,6 +131,7 @@ pub struct Driver {
     recovery_round: Option<(Instant, u64)>,
     /// Periodic venue clock check (Binance only).
     clock_check: Option<crate::clock_check::ClockCheck>,
+    adapters: Arc<crate::registry::AdapterRegistry>,
     /// Times the periodic clock measurements.
     probe: ClockProbe,
 }
@@ -177,6 +179,7 @@ impl Driver {
         maximum_bytes: usize,
         delivery_budget_ms: u64,
         claimed: Option<u64>,
+        adapters: Arc<crate::registry::AdapterRegistry>,
         link: Link,
     ) -> Result<Self> {
         if config.owner.is_empty()
@@ -278,6 +281,7 @@ impl Driver {
             runlog: crate::runlog::RunLog::disabled(),
             recovery_round: None,
             clock_check,
+            adapters,
             probe,
         })
     }
@@ -359,6 +363,7 @@ impl Driver {
             return Err("request budget bootstrap not complete".into());
         }
         let io = RecoveryTransport {
+            adapters: &self.adapters,
             client: &self.client,
             credentials: &self.credentials,
             authority: &self.authority,
@@ -659,6 +664,7 @@ impl Driver {
                 options,
                 &mut self.clock,
                 self.config.authority.clone(),
+                self.adapters.clone(),
             )?);
             return Ok(Some(crate::session::Step::Progress));
         }
@@ -1137,6 +1143,7 @@ impl Driver {
                     engine.state().continuous.as_ref().map(|a| a.expires_ns)
                 };
                 let mut io = RecoveryTransport {
+                    adapters: &self.adapters,
                     client: &self.client,
                     credentials: &self.credentials,
                     authority: &self.authority,
@@ -1336,6 +1343,7 @@ impl Driver {
                     options,
                     &mut self.clock,
                     self.config.authority.clone(),
+                    self.adapters.clone(),
                 ) {
                     Ok(dispatch) => self.dispatch = Some(dispatch),
                     Err(reason) => {
@@ -1530,6 +1538,7 @@ struct RecoveryTransport<'a> {
     clock: &'a mut Clock,
     maximum_bytes: usize,
     reads: Option<&'a mut crate::service::AsyncReads>,
+    adapters: &'a crate::registry::AdapterRegistry,
 }
 impl RecoveryTransport<'_> {
     fn options(&self) -> Result<DispatchOptions<'_>> {
@@ -1580,10 +1589,7 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         client_id: Option<&str>,
     ) -> Result<crate::rest::Response> {
         let options = self.options()?;
-        let registry = crate::registry::default_registry();
-        let adapter = registry
-            .get(binding.venue.name())
-            .ok_or("no recovery query adapter for bound venue")?;
+        let adapter = self.adapters.output(binding.venue.name())?;
         let (wire, private) = adapter.query_request(binding, self.client, query, client_id)?;
         if self
             .reads

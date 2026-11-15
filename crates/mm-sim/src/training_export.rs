@@ -543,6 +543,7 @@ pub fn replay_evidence_wal(
         .instrument
         .clone();
     for (index, path) in segments.into_iter().enumerate() {
+        let path = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         inputs.push(Input {
             path: path.display().to_string(),

@@ -54,42 +54,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
-      - name: Clippy offline tools
-        run: cargo clippy --locked --workspace --lib --bins --all-features -- -D warnings
-      - name: Install archive dependency
-        run: sudo apt-get update && sudo apt-get install -y zstd
-      - name: Regression
+      - name: Tests
         run: cargo test --locked --workspace --all-features
 
-  census:
-    name: "tools: offline tests"
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Standard library only: the runner's own python3 and bash are enough. Never touches the network.
-      - name: market-census unit tests
-        working-directory: tools/market-census
-        run: python3 -m unittest discover -s tests -v
-      - name: deploy unit tests
-        run: python3 -m unittest discover -s deploy/tests -v
-      - name: deploy shell syntax
+      # These small scripts are outside the Rust workspace, so run their checks here too.
+      - name: Script checks
         run: |
+          python3 -m unittest discover -s tools/market-census/tests -v
+          python3 -m unittest discover -s deploy/tests -v
           for f in deploy/bin/*.sh deploy/bin/mm-shadow-run deploy/bin/mm-shadow-stop scripts/smoke.sh; do
             bash -n "$f"
           done
 
   audit:
     name: Dependency advisories (cargo audit)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

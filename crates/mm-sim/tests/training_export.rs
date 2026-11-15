@@ -162,13 +162,14 @@ fn recording() -> Vec<(u64, String)> {
 fn exported_labels_clock_and_features_match_the_live_session() {
     let (binding, config) = service();
     let dir = tempfile::tempdir().unwrap();
-    // Online: the live session with the released model.
+    // Online: the live Session observation path with an explicitly test-only release.
     let mut engine = Engine::create(&dir.path().join("wal"), config.clone(), 1 << 22).unwrap();
     let mut session = Session::new(binding.clone(), &engine).unwrap();
     let release = ReleaseBuild {
         program: program(&engine),
         initial: initial(),
         prior_evidence_hash: "a".repeat(64),
+        calibration_evidence: None,
         risk_resources: vec![],
         support: support(),
         batch_labels: labels(),
@@ -181,7 +182,9 @@ fn exported_labels_clock_and_features_match_the_live_session() {
     .build()
     .unwrap();
     let model = release.artifact.model.clone();
-    session.configure_model(&mut engine, release).unwrap();
+    session
+        .configure_model_for_test(&mut engine, release)
+        .unwrap();
     let mut prior = None;
     let mut online = Vec::new();
     for (receive_ns, raw) in recording() {
@@ -366,6 +369,7 @@ fn template(engine: &Engine) -> ReleaseBuild {
         program: program(engine),
         initial: initial(),
         prior_evidence_hash: "0".repeat(64),
+        calibration_evidence: None,
         risk_resources: vec![],
         support: support(),
         batch_labels: labels(),
@@ -406,7 +410,7 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
     let bytes = exported(dir.path());
     let (_, config) = service();
     let engine = Engine::create(&dir.path().join("wal"), config, 1 << 22).unwrap();
-    let plan = Plan {
+    let mut plan = Plan {
         template: template(&engine),
         holdout_fraction: 0.4,
         diffusion: vec![mm_sim::release_calibration::DiffusionTarget {
@@ -453,6 +457,28 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
             maximum_intervals: 1000,
         }),
     };
+    let refused = calibrate(&plan, &bytes).unwrap_err();
+    assert!(
+        refused.contains("delay hazard send_ack: no data"),
+        "{refused}"
+    );
+    let mut caller_supplied_latency = plan.clone();
+    caller_supplied_latency.latency[0]
+        .samples
+        .push(mm_core::joint::latency::Sample {
+            features: vec![],
+            censor: mm_core::joint::latency::Censor::Exact(0.01),
+            entry: 0.0,
+            weight: 1.0,
+        });
+    let refused = calibrate(&caller_supplied_latency, &bytes).unwrap_err();
+    assert!(refused.contains("embedded in the plan"), "{refused}");
+
+    // This public-only capture cannot calibrate our own send/ACK lifecycle.
+    // A plan which requests that fit is refused; omitting the unsupported fit
+    // allows the other observed targets to be exercised in this test-only
+    // pipeline fixture without implying that the execution latency is known.
+    plan.latency.clear();
     let (build, report) = calibrate(&plan, &bytes).unwrap();
     let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
     let hash = mm_core::journal::hex(&digest);
@@ -461,22 +487,27 @@ fn a_calibrated_release_binds_its_dataset_and_builds_without_hand_copied_numbers
         build
             .program
             .calibration_version
-            .starts_with(&format!("fit-v3:dataset={}", &hash[..16])),
+            .starts_with(&format!("fit-v5:dataset={}", &hash[..16])),
         "{}",
         build.program.calibration_version
     );
-    // Public data has no own-order delay: the prior is kept and reported.
     assert!(
         report
-            .no_data
+            .caveats
             .iter()
-            .any(|n| n.contains("send_ack") && n.contains("conservative prior")),
+            .any(|caveat| caveat.contains("no delay hazard was declared")),
         "{:?}",
-        report.no_data
+        report.caveats
     );
     let observed = report.observed.as_ref().unwrap();
     assert_eq!(observed.status, "fitted");
     assert!(observed.holdout_log_likelihood.is_some());
+    mm_sim::release_calibration::verify_calibration(&plan, &bytes, &build, &report).unwrap();
+    let mut altered = build.clone();
+    altered.prior_evidence_hash = "f".repeat(64);
+    assert!(
+        mm_sim::release_calibration::verify_calibration(&plan, &bytes, &altered, &report).is_err()
+    );
     let release = build.build().unwrap();
     assert_eq!(release.prior_evidence_hash, hash);
 
@@ -509,9 +540,12 @@ fn excitation_marks_come_from_the_recorded_quantities_of_each_label() {
         &channels,
         None,
     );
-    // One 1-lot trade; 5 and 3 lots; no trade records under public_batch.
+    // One 1-lot trade; trade_large mixes 5 and 3 lots, so a fixed label
+    // quantity cannot stand in for event-wise mark updates.
     assert_eq!((marks[0].quantity, marks[0].records), (1, 1));
-    assert_eq!((marks[1].quantity, marks[1].records), (4, 2));
+    assert_eq!(marks[1].status, "ambiguous_mark");
+    assert_eq!(marks[1].quantity, 0);
+    assert_eq!(marks[1].records, 2);
     assert_eq!(marks[2].status, "no_data");
     // Held-out records do not shape the mark: with the split before the
     // second large trade only the first one counts.

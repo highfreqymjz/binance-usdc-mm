@@ -239,6 +239,11 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
         });
     }
     let mut state: State = serde_json::from_slice(body).map_err(|e| invalid(&err(e)))?;
+    if !state.continuous_error_used.is_finite() || state.continuous_error_used < 0.0 {
+        return Err(invalid(
+            "checkpoint has an invalid session QVI error ledger",
+        ));
+    }
     [
         state.requests.budget.ready,
         state.config.requests.budget.ready,

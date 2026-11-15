@@ -72,7 +72,7 @@ No live server, real Binance account, API key, order or deployment runtime was u
 
 1. No structurally complete and empirically calibrated QR-Hawkes + Bayesian queue/execution Release.
 2. The no-send QVI Decision Shadow seam now exists; a complete accepted Release plus target-host continuous run, support/error trace and latency evidence remain missing.
-3. No full event log/replay joining market receive/apply time, order requests, ACKs, private reports, account facts, initial state, release identity and gaps. Public recording replay cannot reproduce cancel/fill races.
+3. Core WAL deterministic full replay is implemented as `exchange-offline wal-verify --full-replay`; it replays order intent/attempt/receipt/timeout/fill/cash/reconciliation and recorded decisions through the Core reducer. It is covered by lifecycle and replay tests. However, there is no cross-WAL incident view that joins Core transitions with raw public/private frames, transport gaps and their receive/apply times into one causal timeline. The Core WAL verifies canonical processing; the separate evidence WAL is still required to inspect raw input and decoder behavior.
 4. No fresh target-host capacity/reconnect/runtime proof; no actual account fee schedule or own fills.
 5. No 20 USDC runbook accepted against a real account's exchangeInfo/fees/permissions. Live experiment is expressly unapproved; require the separately named approvals in Issue #101 before any trading action.
 
