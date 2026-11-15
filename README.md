@@ -17,7 +17,7 @@
 | `crates/exchange-connectors` | 主程序、协议适配、Session、调度、持久发送门、恢复和 watchdog |
 | `crates/mm-core` | 唯一事实内核、精确账务、订单状态机、风控、WAL、联合模型和 QVI |
 | `crates/mm-sim` | 显式启用的录制数据导出、校准和数值 Oracle；不包含合成市场、虚拟成交或假设队列估计 |
-| `tools/market-census` | 公开行情录制、质量检查和离线研究 |
+| `tools/market-census` | 仅按需的历史数据质量与研究工具；不安装独立常驻服务，不是第三运行模式 |
 | `deploy` | Binance 公开只读采集部署；实盘服务完整交付仍待完成 |
 | `examples` | 明确标注的合成配置与离线样例，不代表账户规则 |
 

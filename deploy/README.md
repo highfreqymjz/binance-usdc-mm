@@ -17,7 +17,7 @@ sudo deploy/bin/mm-install.sh --no-build
 sudo systemctl daemon-reload
 ```
 
-安装器提供 `--dry-run`、`--prefix`、`--unit-dir`、`--config-dir`、`--state-root`、`--user`、`--target-dir`。安装 live `exchange-connectors` 与离线运维 `exchange-offline` 二进制、包装脚本、Binance 示例、公开数据工具与 systemd 模板，并记录提交与二进制 hash。
+安装器提供 `--dry-run`、`--prefix`、`--unit-dir`、`--config-dir`、`--state-root`、`--user`、`--target-dir`。安装 live `exchange-connectors` 与离线运维 `exchange-offline` 二进制、Shadow 包装脚本、Binance 示例及两个 Shadow systemd 模板，并记录提交与二进制 hash。独立 `mm-census` 常驻服务已退出默认部署；`tools/market-census` 仅作为仓库内按需离线研究工具，不与 Shadow 并行部署。
 
 ## 首次 Binance 公开连接
 
@@ -57,7 +57,6 @@ Decision Shadow 仅将真实公开事件送入 `mm-core`，记录 no-send QVI Pr
 - `mm-preflight.sh`：操作者按需执行的主机/构建/离线 smoke/WAL 吞吐检查。
 - `mm-shadow-stop`：写停止标记并等待公开服务结束；不证明真实账户已撤单或清仓。
 - `mm-report.py`：整理运行状态与证据报告；不把合成或公开成交当账户收益。
-- `mm-census`：Binance 公开 REST 普查采集；`/etc/mm/census.env` 只配置 `CENSUS_HOURS` 和逗号分隔的 `CENSUS_SYMBOLS`，模型研究工具按需离线运行。
 
 ## 升级与数据
 

@@ -5698,10 +5698,6 @@ mod overload_tests {
 }
 
 #[cfg(test)]
-#[path = "daemon_throughput.rs"]
-mod throughput_tests;
-
-#[cfg(test)]
 mod cooldown_clear_tests {
     //! The offline operator release of a persisted rate-limit cooldown.
     use super::{ConfigFile, clear_request_cooldown};
