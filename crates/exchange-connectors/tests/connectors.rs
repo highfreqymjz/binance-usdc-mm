@@ -661,6 +661,14 @@ fn model_projection_preserves_index_mark_and_canonical_book_identity() {
             1,
         )
         .unwrap();
+    // The book is usable once a depth update bridges the snapshot.
+    session
+        .public(
+            &mut e,
+            br#"{"e":"depthUpdate","s":"BTCUSDC","U":9,"u":11,"pu":8,"E":1,"T":1,"b":[],"a":[]}"#,
+            1,
+        )
+        .unwrap();
     session.public(&mut e, br#"{"e":"markPriceUpdate","s":"BTCUSDC","p":"100.5","i":"100.4","r":"0","T":1000,"E":100}"#, 2).unwrap();
     session
         .public(

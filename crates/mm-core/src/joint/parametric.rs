@@ -1394,12 +1394,15 @@ mod tests {
         live.price = 12_345;
         live.generation = 9;
         s.orders.insert(42, live);
-        assert_eq!(lookup(&s).1, "inv1|bid:1/2-resting|ask:empty");
+        assert_eq!(lookup(&s).1, "inv1|bid:1/2-maker-resting|ask:empty");
         // An ask placed and sent, with its post command attempted.
         s.orders.insert(43, order(-1, 2, 0, Pending::Place));
         s.commands
             .insert(4, intent(post(-1), CommandStatus::Attempted));
-        assert_eq!(lookup(&s).1, "inv1|bid:1/2-resting|ask:0/2-place-attempted");
+        assert_eq!(
+            lookup(&s).1,
+            "inv1|bid:1/2-maker-resting|ask:0/2-maker-place-attempted"
+        );
         // A cancel prepared on the bid (the command names the bid's order:
         // its side is part of the mode).
         s.orders.get_mut(&42).unwrap().order.pending = Pending::Cancel;
@@ -1413,7 +1416,7 @@ mod tests {
             .insert(5, intent(cancel_bid, CommandStatus::Prepared));
         assert_eq!(
             lookup(&s).1,
-            "inv1|bid:1/2-cancel-prepared|ask:0/2-place-attempted"
+            "inv1|bid:1/2-maker-cancel-prepared|ask:0/2-maker-place-attempted"
         );
         // The bid completes while its cancel is still pending: an orphan.
         let bid = s.orders.get_mut(&42).unwrap();
@@ -1422,7 +1425,7 @@ mod tests {
         s.ledger.position = 2;
         assert_eq!(
             lookup(&s).1,
-            "inv2|bid:done+cancel-prepared|ask:0/2-place-attempted"
+            "inv2|bid:done+cancel-prepared|ask:0/2-maker-place-attempted"
         );
         // An orphan names its side.
         let mut t = state();

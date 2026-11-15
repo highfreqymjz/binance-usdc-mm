@@ -89,7 +89,11 @@ fn ambiguous_missing_or_inexact_rates_are_rejected() {
         json!({"maker_fee_millibp": i64::MAX, "taker_fee_millibp": 5_000}),
         json!({"maker_fee_millibp": 2_000, "taker_fee_millibp": 5_000, "maker_fee": 2}),
     ] {
-        assert!(wire(rates.clone()).is_err(), "accepted {rates}");
+        // Refused when read, or by the validation every contract runs.
+        let admitted = wire(rates.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|s| s.validate());
+        assert!(admitted.is_err(), "accepted {rates}");
     }
 }
 
