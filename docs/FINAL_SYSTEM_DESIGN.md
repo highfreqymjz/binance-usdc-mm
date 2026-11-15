@@ -729,10 +729,6 @@ P(\Delta t)=e^{-\nu\Delta t}\sum_{n=0}^\infty(\nu\Delta t)^n R^n/n!,\qquad \nu\g
 
 复用预计算的稀疏转移结构与模型参数、原子/定长容器、已分配的工作区和公共候选积分；不在每个行情事件 clone 全模型、对所有数据反复 hash、构造巨大矩阵或做无界全组合搜索。数值界、状态压缩与候选搜索范围独立记录。先以 §12 真实服务器阶段耗时定位瓶颈，再决定具体容器、解析器或 CPU 优化；不为理论极限性能引入 DPDK/GPU/microservice。
 
-noop
-
-
-
 生产不可依赖 `mm-sim`、数据仓库、Mathematica、仿真求解器或回测库。真实市场预热、长期自身订单统计/删失和成熟标签、持续参数更新、联合 posterior 与净财富 continue value 的重建/原子发布必须作为两个 crate 的完整生产功能；非热计算不得占用 Real 的行情/私有消息/紧急保护预算。`Criterion/proptest/loom/数值 Oracle` 等不再是必须维护的独立项目模块或上线证据替身；必要的实现安全不变量仍应在目标服务器直接验证。
 
 完整系统性能目标：Receive→Proposal P99.9 ≤5ms、Receive→Authorized Send P99.9 ≤10ms；关键安全期限错过、无记录订单丢失、静默私有消息缺口为不可接受。所有指标需真实服务器实测，不能以人工事件生成器的结果宣布达标。
