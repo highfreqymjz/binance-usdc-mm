@@ -19,7 +19,7 @@
 //! latency of each run between stops): the transit and queueing jitter, not
 //! the absolute delay.
 use crate::{Result, Venue};
-use mm_core::journal::{FileReader, Format, hex};
+use mm_core::journal::{FileReader, hex};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -584,11 +584,10 @@ pub fn run(options: &Options) -> Result<Report> {
     let mut torn = Value::Null;
     let mut head: Option<(u64, [u8; 32])> = None;
     let mut first_sequence = None;
-    let mut format: Option<Format> = None;
     let mut previous_index: Option<u64> = None;
     let last_index = segments.last().map_or(0, |s| s.index);
     'files: for s in &segments {
-        let mut reader = match FileReader::open(&s.path, options.maximum_record_bytes, format) {
+        let mut reader = match FileReader::open(&s.path, options.maximum_record_bytes) {
             Ok(r) => r,
             Err(e) => {
                 error = Some(format!("{}: {e}", s.path.display()));
@@ -601,7 +600,6 @@ pub fn run(options: &Options) -> Result<Report> {
                 error = Some(format!("{}: not segment 0 of a journal", s.path.display()));
                 break;
             }
-            format = Some(reader.format());
             first_sequence = Some(header.first_sequence);
         } else if header.first_file {
             error = Some(format!("{}: a segment 0 header", s.path.display()));
