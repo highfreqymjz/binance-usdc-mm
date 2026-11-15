@@ -20,7 +20,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 12;
+pub const STATE_VERSION: u32 = 13;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -514,6 +514,29 @@ pub enum Event {
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
+/// Statistical evidence retained at a process boundary. It is deliberately
+/// separate from the active posterior: a restart is not proof of observation
+/// continuity, compatible execution state, elapsed model time or permission.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetainedContinuous {
+    pub artifact_sha256: String,
+    pub model_version: String,
+    pub information: crate::joint::qvi::State,
+    pub model_time: f64,
+    pub batch_time: Option<f64>,
+    pub initialized_ns: Option<u64>,
+    pub core_sequence: u64,
+    pub clock_ns: u64,
+    /// Core observation watermarks, not a claim that a missing interval was
+    /// empty or that every observation was already filtered by the model.
+    pub source_sequences: BTreeMap<String, (u64, String)>,
+    pub source_receive_ns: BTreeMap<String, u64>,
+    pub adapter_binding: Option<String>,
+    pub execution_signature: Option<String>,
+    pub execution_problem: Option<String>,
+    pub risk_resources: Vec<f64>,
+    pub likelihood: Option<LikelihoodRecord>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -554,6 +577,10 @@ pub struct State {
     /// clock a scheduled batch law counts its batches from. Unlike
     /// `continuous_time`, side evidence and decisions do not move it.
     pub continuous_batch_time: Option<f64>,
+    /// Inactive evidence from before a restart; never an input to a decision
+    /// until a separately verified causal recovery has activated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_continuous: Option<RetainedContinuous>,
     /// Log-likelihood record of the last continuous evidence and the
     /// running total over this journal (audit and online misfit monitor;
     /// no decision reads it).
@@ -651,6 +678,7 @@ impl State {
             continuous_state: None,
             continuous_time: None,
             continuous_batch_time: None,
+            retained_continuous: None,
             continuous_likelihood: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
@@ -2445,10 +2473,14 @@ impl State {
                 self.clock(*now_ns)?;
                 if self.continuous_state.is_some()
                     || self.last_continuous.is_some()
+                    || self.retained_continuous.is_some()
                     || evidence_hash.len() != 64
                     || !evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
                 {
-                    return Err("invalid or repeated observed local prior".into());
+                    return Err(
+                        "invalid/repeated observed prior or retained statistics require verified recovery"
+                            .into(),
+                    );
                 }
                 self.check_delivered(received, *now_ns)?;
                 let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
@@ -3266,6 +3298,38 @@ impl State {
                 }
             }
             Event::Restart => {
+                // Preserve the last committed statistical state before the
+                // command FSM is changed (Attempted -> UNKNOWN, unsent ->
+                // Abandoned). Its old execution mode must not be activated
+                // against that new authoritative order state by default.
+                if let (Some(artifact), Some(information), Some(time)) = (
+                    &self.continuous,
+                    &self.continuous_state,
+                    self.continuous_time,
+                ) {
+                    let (execution_signature, execution_problem) =
+                        match artifact.execution_signature(self) {
+                            Ok(signature) => (Some(signature), None),
+                            Err(reason) => (None, Some(reason)),
+                        };
+                    self.retained_continuous = Some(RetainedContinuous {
+                        artifact_sha256: crate::joint::controller::fingerprint(artifact)?,
+                        model_version: artifact.value.model_version.clone(),
+                        information: information.clone(),
+                        model_time: time,
+                        batch_time: self.continuous_batch_time,
+                        initialized_ns: self.continuous_since_ns,
+                        core_sequence: self.sequence,
+                        clock_ns: self.clock_ns,
+                        source_sequences: self.source_sequences.clone(),
+                        source_receive_ns: self.source_receive_ns.clone(),
+                        adapter_binding: self.adapter_binding.clone(),
+                        execution_signature,
+                        execution_problem,
+                        risk_resources: self.continuous_resources.clone(),
+                        likelihood: self.continuous_likelihood.clone(),
+                    });
+                }
                 let command_ids: Vec<_> = self.commands.keys().copied().collect();
                 for id in command_ids {
                     let intent = self
@@ -3304,11 +3368,14 @@ impl State {
                 self.requests.budget.after_restart();
                 self.recovery = None;
                 self.safety.restart();
-                // Retain release identity, spent risk resources and outage count.
-                // The posterior is not durable state: the session rewarms it from
-                // the release prior under that release's recovery contract.
+                // Retain release identity, spent resources, outage count and
+                // the inactive statistical checkpoint. Fresh facts and a
+                // verified continuity/migration proof are still required.
                 if self.continuous.is_some() && self.model_fault.is_none() {
-                    self.model_unavailable = Some("restart requires posterior rewarm".into());
+                    self.model_unavailable = Some(
+                        "restart requires verified statistical continuity and execution reconciliation"
+                            .into(),
+                    );
                 }
                 self.last_continuous = None;
                 self.continuous_state = None;
@@ -5112,6 +5179,108 @@ mod wire_tests {
     }
     fn same(a: &Event, b: &Event) -> bool {
         serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
+    }
+
+    #[test]
+    fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
+        let (_, mut state) =
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v13.ckpt"))
+                .unwrap();
+        // A fixed in-flight FSM boundary, not a fabricated venue outcome.
+        state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;
+        let order = &mut state.orders.get_mut(&1).unwrap().order;
+        order.terminal = false;
+        order.filled = 0;
+        order.pending = Pending::Place;
+        let posterior = serde_json::to_value(state.continuous_state.as_ref().unwrap()).unwrap();
+        let artifact =
+            crate::joint::controller::fingerprint(state.continuous.as_ref().unwrap()).unwrap();
+        let resources = state.continuous_resources.clone();
+        let sources = state.source_sequences.clone();
+        let receive = state.source_receive_ns.clone();
+        let ledger = serde_json::to_value(&state.ledger).unwrap();
+        let (sequence, clock, time, batch) = (
+            state.sequence,
+            state.clock_ns,
+            state.continuous_time,
+            state.continuous_batch_time,
+        );
+        state.apply_inner(&Event::Restart).unwrap();
+        let retained = state.retained_continuous.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(&retained.information).unwrap(),
+            posterior
+        );
+        assert_eq!(retained.artifact_sha256, artifact);
+        assert_eq!(retained.core_sequence, sequence);
+        assert_eq!(retained.clock_ns, clock);
+        assert_eq!(Some(retained.model_time), time);
+        assert_eq!(retained.batch_time, batch);
+        assert_eq!(retained.source_sequences, sources);
+        assert_eq!(retained.source_receive_ns, receive);
+        assert_eq!(retained.risk_resources, resources);
+        assert_eq!(state.continuous_resources, resources);
+        assert_eq!(serde_json::to_value(&state.ledger).unwrap(), ledger);
+        assert_eq!(state.clock_ns, clock);
+        assert!(state.continuous_state.is_none());
+        assert!(state.last_continuous.is_none());
+        assert!(state.health.is_none());
+        assert!(!state.position_confirmed);
+        assert!(state.model_unavailable.is_some());
+        assert!(state.halted.contains("reconciliation_required"));
+        assert_eq!(state.commands[&1].status, CommandStatus::Unknown);
+        assert_eq!(state.orders[&1].order.pending, Pending::UnknownPlace);
+
+        let initial = state
+            .retained_continuous
+            .as_ref()
+            .unwrap()
+            .information
+            .clone();
+        let received = Delivered {
+            time: 0.0,
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            reference: 0.0,
+            inventory: 0,
+            cash: 0.0,
+            remaining: BTreeMap::new(),
+            acknowledged: BTreeSet::new(),
+            cumulative_fills: BTreeMap::new(),
+            order_generations: BTreeMap::new(),
+            terminal_orders: BTreeSet::new(),
+            market_source_time: 0.0,
+        };
+        let reason = state
+            .apply_inner(&Event::ObservedPrior {
+                initial: Box::new(initial),
+                received: Box::new(received),
+                model_hash: "a".repeat(64),
+                evidence_hash: "b".repeat(64),
+                now_ns: clock,
+            })
+            .unwrap_err();
+        assert!(
+            reason.contains("retained statistics require verified recovery"),
+            "{reason}"
+        );
+        assert!(state.continuous_state.is_none());
+
+        let retained = serde_json::to_value(&state.retained_continuous).unwrap();
+        // Repeated restarts must not replace the evidence with an empty prior.
+        state.apply_inner(&Event::Restart).unwrap();
+        assert_eq!(
+            serde_json::to_value(&state.retained_continuous).unwrap(),
+            retained
+        );
+        let bytes = crate::checkpoint::encode(&state, state.sequence, [7; 32]).unwrap();
+        let (_, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded.retained_continuous).unwrap(),
+            retained
+        );
+        assert!(decoded.continuous_state.is_none());
+        assert!(decoded.health.is_none());
     }
 
     #[test]
