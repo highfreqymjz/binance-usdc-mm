@@ -8,7 +8,7 @@
 |---|---|---|
 | Cargo workspace | 只有 `mm-core`、`exchange-connectors` 两个 crate；`mm-sim` 已删除，必要的导出/校准迁入 `exchange-offline` | — |
 | 公开 Binance | 协议/WS/REST、Snapshot/Delta、部分账户查询、Session、Canonical Book、WAL 和 Recorder | 所有能够通过 Binance 官方 API 获取的动态规则/费用/资金/订单/低频事实没有完成统一的来源/有效性/缺失处置准入 |
-| Shadow 现状 | 唯一 `shadow` 模式 + 唯一 `mm-shadow-run`/`mm-shadow@`：无 Release 时只读采集，runlog 与退出报告写 `ModelUnavailable`；有 SHA 绑定 Release 时 no-send QVI 候选写 runlog；`real`（别名 `serve`）为 Real 入口 | 完整联合 Release 缺真实校准及误差证据，所以目前只能以 `ModelUnavailable` 只读运行；60 秒滚动日志未做 |
+| Shadow 现状 | 唯一 `shadow` 模式 + 唯一 `mm-shadow-run`/`mm-shadow@`：无 Release 时只读采集，runlog 与退出报告写 `ModelUnavailable`；有 SHA 绑定 Release 时 no-send QVI 候选写 runlog；`real`为 Real 入口 | 完整联合 Release 缺真实校准及误差证据，所以目前只能以 `ModelUnavailable` 只读运行；60 秒滚动日志未做 |
 | QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、价值函数与库存/资金/风险代码已有重要结构 | 真实可识别的联合标记、动作条件执行-价格-财富核、完整继续价值、受约束高成交量目标，以及每层价格/数量/层数/TTL 自适应闭环尚未实证验收 |
 | 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口） | 仍需手写完整 `ReleaseBuild` 模板，从真实数据生成完整联合模型的标准链未实现；公开 L2 无法提供未下单的自有 Fill/queue 标签 |
 | Real 执行 | 真实 Binance 下单接口、账户/私有流、命令 FSM、WAL/fencing、watchdog 与部分恢复代码 | 实际账户手续费、限制、真实自有成交/取消竞态、Deadman、全面 Cancel All/条件订单、UNKNOWN、重启、独立保护与残余仓位退出未获端到端验收 |

@@ -123,8 +123,7 @@ enum Mode {
         input: Option<PathBuf>,
     },
     /// Real Run: the single-writer public/private evidence and execution
-    /// service until stop-file (alias `serve`).
-    #[command(alias = "serve")]
+    /// service until stop-file.
     Real {
         #[arg(long)]
         config: PathBuf,

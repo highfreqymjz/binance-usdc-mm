@@ -32,7 +32,7 @@ mm-core: canonical facts / book / QR-Hawkes / Bayesian / joint QVI
 
 ## 当前代码与目标的区别
 
-workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venue、数值 Oracle、合成 fixture 和重复的 Python 采集已删除。运行模式是 `shadow` 与 `real`（别名 `serve`）：
+workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venue、数值 Oracle、合成 fixture 和重复的 Python 采集已删除。运行模式是 `shadow` 与 `real`：
 
 - `shadow` 没有 `model_release_file` 时只读采集真实公开行情，runlog 和退出报告写 `ModelUnavailable`；有合格 Release 时记录 no-send QVI 候选。部署只有一个 `mm-shadow-run` / `mm-shadow@`。
 - 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：`export-training` → `calibrate-release` → `build-release` → `verify-release`。

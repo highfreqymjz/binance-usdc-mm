@@ -13,7 +13,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC capture --seconds 5 --o
 $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkconfig 生成的 config.json>
 ```
 
-以上 `BTCUSDC` 仅是语法示例，产品/账户权限/可访问地区须另行确认。`shadow` 是唯一 Shadow 入口：没有 `model_release_file` 时只读采集真实公开事实，runlog 与退出报告（`model` 字段）写 `ModelUnavailable`，不产生候选也不启用简化策略；有 SHA256 绑定的合格 Release 时记录 no-send QVI 候选。`shadow` 必须配置 runlog，并拒绝 private、execution 与 control socket。`real`（别名 `serve`）是 Real 服务入口，需要单独授权。
+以上 `BTCUSDC` 仅是语法示例，产品/账户权限/可访问地区须另行确认。`shadow` 是唯一 Shadow 入口：没有 `model_release_file` 时只读采集真实公开事实，runlog 与退出报告（`model` 字段）写 `ModelUnavailable`，不产生候选也不启用简化策略；有 SHA256 绑定的合格 Release 时记录 no-send QVI 候选。`shadow` 必须配置 runlog，并拒绝 private、execution 与 control socket。`real`是 Real 服务入口，需要单独授权。
 
 ## API 权威数据与配置
 
