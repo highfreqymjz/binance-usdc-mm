@@ -1132,7 +1132,7 @@ pub fn build(
     let base = program(&inputs)?;
     // Error terms by re-solving moved programs against the base solve.
     stage("base solve");
-    let compiled = base.compile()?;
+    let compiled = base.reference_value()?;
     let mut errors = BTreeMap::new();
     let variant = |f: &dyn Fn(&mut Inputs)| -> Result<Program> {
         let mut moved = inputs.clone();

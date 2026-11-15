@@ -1514,7 +1514,12 @@ impl Program {
     /// action set). A positive money amount for a [`DeclaredBound`] whose
     /// evidence is these re-solves; computed, never typed in.
     #[cfg(feature = "offline-model-tools")]
-    pub fn resolve_change(&self, base: &Compiled, variants: &[Program], what: &str) -> Result<f64> {
+    pub fn resolve_change(
+        &self,
+        base: &qvi::ValueFunction,
+        variants: &[Program],
+        what: &str,
+    ) -> Result<f64> {
         qvi::with_retention(self.release_window(), || {
             self.resolve_change_window(base, variants, what)
         })
@@ -1522,7 +1527,7 @@ impl Program {
     #[cfg(feature = "offline-model-tools")]
     fn resolve_change_window(
         &self,
-        base: &Compiled,
+        base: &qvi::ValueFunction,
         variants: &[Program],
         what: &str,
     ) -> Result<f64> {
@@ -1534,8 +1539,8 @@ impl Program {
             let mut moved = variant.clone();
             // Every slice, so the base window's times are all covered.
             moved.clock = None;
-            let other = moved.compile()?;
-            let (c, _, s) = Self::window_change(&base.artifact.value, &other.artifact.value, what)?;
+            let other = qvi::values_only(|| moved.solved_value())?.1;
+            let (c, _, s) = Self::window_change(base, &other, what)?;
             change = change.max(c);
             scale = scale.max(s);
         }
@@ -1703,8 +1708,67 @@ impl Program {
         let window = qvi::retention().or(self.release_window());
         qvi::with_retention(window, || self.compile_window())
     }
+    /// The released-window value of this program alone (no gate baselines,
+    /// no policy): the reference the error-term re-solves
+    /// ([`Program::resolve_change`]) compare against. Not an artifact.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn reference_value(&self) -> Result<qvi::ValueFunction> {
+        let window = qvi::retention().or(self.release_window());
+        qvi::with_retention(window, || {
+            qvi::values_only(|| self.solved_value().map(|(_, value, _)| value))
+        })
+    }
     #[cfg(feature = "offline-model-tools")]
     fn compile_window(&self) -> Result<Compiled> {
+        let (model, value, refinement) = self.solved_value()?;
+        let mut artifact = qvi_runtime::Artifact {
+            execution: self.execution.clone(),
+            contract_hash: self
+                .contract
+                .as_ref()
+                .map(super::controller::fingerprint)
+                .transpose()?,
+            model,
+            value,
+            restricted_value: None,
+            gated_value: None,
+            binding: self.binding.clone(),
+            baseline_action: self.baseline_action.clone(),
+            adverse_selection_sha256: self
+                .adverse_selection
+                .as_ref()
+                .map(|a| a.estimate_sha256.clone()),
+            expires_ns: self.expires_ns,
+            maximum_review_seconds: self.maximum_review_seconds,
+            clock: self.clock.clone(),
+            identity_cache: std::sync::OnceLock::new(),
+            propagation_cache: std::sync::OnceLock::new(),
+        };
+        // The gate's no-new-risk baseline (T06 defect 2): the same problem
+        // with only the actions that add no risk, solved on the released
+        // mesh. Not needed when no action can add risk (it would be the
+        // value itself and the gate never consults it).
+        if artifact.can_add_risk()? {
+            artifact.restricted_value = Some(artifact.solve_restricted(&self.numerical)?);
+        }
+        artifact.validate()?;
+        Ok(Compiled {
+            program_hash: super::controller::fingerprint(self)?,
+            artifact,
+            refinement,
+        })
+    }
+    /// Validates the program and solves its value on the released window
+    /// (clock-trimmed), with the model it was solved under.
+    #[cfg(feature = "offline-model-tools")]
+    #[allow(clippy::type_complexity)]
+    fn solved_value(
+        &self,
+    ) -> Result<(
+        super::belief_qvi::Model,
+        qvi::ValueFunction,
+        Option<RefinementReport>,
+    )> {
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }
@@ -1841,42 +1905,7 @@ impl Program {
                 .ok_or("receding-horizon clock: no slice covers the review bound")?;
             value.slices.drain(..keep);
         }
-        let mut artifact = qvi_runtime::Artifact {
-            execution: self.execution.clone(),
-            contract_hash: self
-                .contract
-                .as_ref()
-                .map(super::controller::fingerprint)
-                .transpose()?,
-            model,
-            value,
-            restricted_value: None,
-            gated_value: None,
-            binding: self.binding.clone(),
-            baseline_action: self.baseline_action.clone(),
-            adverse_selection_sha256: self
-                .adverse_selection
-                .as_ref()
-                .map(|a| a.estimate_sha256.clone()),
-            expires_ns: self.expires_ns,
-            maximum_review_seconds: self.maximum_review_seconds,
-            clock: self.clock.clone(),
-            identity_cache: std::sync::OnceLock::new(),
-            propagation_cache: std::sync::OnceLock::new(),
-        };
-        // The gate's no-new-risk baseline (T06 defect 2): the same problem
-        // with only the actions that add no risk, solved on the released
-        // mesh. Not needed when no action can add risk (it would be the
-        // value itself and the gate never consults it).
-        if artifact.can_add_risk()? {
-            artifact.restricted_value = Some(artifact.solve_restricted(&self.numerical)?);
-        }
-        artifact.validate()?;
-        Ok(Compiled {
-            program_hash: super::controller::fingerprint(self)?,
-            artifact,
-            refinement,
-        })
+        Ok((model, value, refinement))
     }
 }
 #[cfg(test)]

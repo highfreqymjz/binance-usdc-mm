@@ -824,6 +824,25 @@ fn finite(x: f64) -> Result<f64> {
 }
 thread_local! {
     static RETAIN_UNTIL: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static VALUES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Runs `f` with the solver keeping each slice's values and support but not
+/// its policy (empty): for offline re-solves that only compare values (the
+/// error terms), whose per-node action identities would otherwise dominate
+/// memory. The result is not a valid artifact value.
+pub fn values_only<T>(f: impl FnOnce() -> T) -> T {
+    let previous = VALUES_ONLY.with(|c| c.replace(true));
+    let result = f();
+    VALUES_ONLY.with(|c| c.set(previous));
+    result
+}
+#[cfg(any(feature = "offline-model-tools", test))]
+fn kept_policy(policy: Vec<Choice>) -> Vec<Choice> {
+    if VALUES_ONLY.with(|c| c.get()) {
+        Vec::new()
+    } else {
+        policy
+    }
 }
 /// Runs `f` with the solver keeping only the slices a caller will read:
 /// every slice at or before `until`, and the one slice just after it (the
@@ -1764,7 +1783,7 @@ pub fn solve(
                 time: end_time,
                 value: terminal,
                 supported: terminal_support,
-                policy: vec![Choice::Terminal; n],
+                policy: kept_policy(vec![Choice::Terminal; n]),
             });
             previous_slice = Some(output.slices.last().unwrap().clone());
         }
@@ -2033,7 +2052,7 @@ pub fn solve(
                     time,
                     value: values,
                     supported,
-                    policy,
+                    policy: kept_policy(policy),
                 });
                 previous_slice = Some(output.slices.last().unwrap().clone());
             }
