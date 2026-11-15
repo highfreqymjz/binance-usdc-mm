@@ -1,140 +1,24 @@
-# Runtime and offline boundaries
+# 当前运行边界记录（仅迁移用，将随旧安装器删除）
 
-This map describes reachability from the executable entry points. A public
-module by itself does not make code part of the live runtime.
+**此文件不再是设计规范，不再定义第三个离线/Replay/模拟架构。** 唯一最终目标见 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §1、§14、§17；实际尚未完成的迁移见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。本文件暂时保留，仅因为当前 `deploy/bin/mm-install.sh` 仍复制 `RUNTIME_BOUNDARIES.md`；在精简安装器时应连同其引用一起**删除此文件**，不允许长久维护第二份架构地图。
 
-## Live executable (default features)
+## 当前源码（尚未迁移）
 
-The live executable target `exchange-connectors` builds without
-`offline-tools`; `mm-sim` is not in its dependency graph. In
-`exchange-connectors/src/main.rs`, the default-feature command arms are
-`Serve`, `Watchdog`, `Control`, `Query`, `Capture`, and compliance, cooldown,
-and operator-halt operations. WAL verification and checkpointing are compiled
-only with `offline-tools`; they are not live CLI commands. The relevant live
-call paths are:
+| 当前入口或源码 | 现在实际用途 | 最终裁决 |
+|---|---|---|
+| `exchange-connectors serve` | 使用只读配置时，是真实公开 Recorder，**不是**完整 QVI Shadow | 合并至唯一 Shadow；无合格模型显示 `ModelUnavailable` |
+| `exchange-connectors shadow` | 要求哈希校验 ModelRelease 的无发送候选/观测 | 保留决策语义；并入唯一 Shadow launcher/unit |
+| `exchange-connectors watchdog/query/control` | 应急和运维辅助入口 | 只保留真实 Core/账户/保护必需能力，不是策略模式 |
+| `mm-core` | 单一订单簿、联合模型、QVI、订单 FSM、WAL/风险、账本 | 唯一生产内核 |
+| `exchange-connectors` | Binance 网络/协议/账户/发送与主程序 | 唯一交易所接线层 |
+| `mm-sim` / `mm-sim-replay` / `account-economics` | 旧独立数据导出、拟合、数值与账户分析 | 删除 crate；必要真实数据/Release 构建并入 Shadow 非热预热或 Core/Connector 辅助工具 |
+| `exchange-offline`、`core-model`、`core-kernel` | 旧独立模型构建/诊断、WAL 工具 | 只保留唯一正式构建/真实恢复所必需的部分；删除冗余 CLI |
+| `venue_double`、历史 Replay、Oracle、模拟测试和研究脚本 | 旧虚拟/数值验收工具 | 按 §17 清理；不创建替代环境，不删除生产真实恢复 |
+| `tools/market-census` | 额外的真实公开数据采集/质检 Python 工具 | 与 Connector 的唯一录制/证据通道去重；完成后删除重复目录 |
 
-| Entry | Runtime path | Classification |
-| --- | --- | --- |
-| `Serve` | `main::run` → `daemon::load` / `daemon::run` → `service` / `driver` → `Session` → `Engine` | KEEP_LIVE |
-| `Watchdog` | `main::run` → `watchdog` → recovery owner and emergency WALs | KEEP_LIVE |
-| `Control` | `main::run` → `control` → owner-only service socket | KEEP_LIVE |
-| `Query` | `main::run` → REST `Client` / `Query` | KEEP_LIVE |
-| `Capture` | `main::run` → `stream::Record` and bounded network capture | KEEP_LIVE |
-| Service market/private input | adapter registry → Binance adapter → canonical `Session::canonical` → `Engine` | KEEP_LIVE |
-| Production model bytes | `daemon::load` → shared `crate::hash` → `ModelRelease::validate` | KEEP_LIVE |
-| Core release contract | `Session` validation and production admission | KEEP_LIVE |
+## 必须避免的迁移错误
 
-WAL, reconciliation, private recovery, order FSM, risk gates, and watchdog
-remain on the live path. They are not removed or feature-gated.
-
-## Explicit offline feature
-
-The connector `offline-tools` feature exposes Binance recording decoding,
-evidence inspection, WAL benchmarking, and release artifact verification.
-Recorded event export and model calibration live behind the explicit
-`mm-sim/offline-replay` feature. Synthetic market generation, virtual venues,
-hypothetical own-fill/queue estimation, and simulated PnL workflows have been
-removed.
-
-| Entry/module | Callers and purpose | Classification |
-| --- | --- | --- |
-| `mm-sim-replay calibrate-release` → `mm_sim::release_calibration` | Fit canonical `ReleaseBuild` inputs from exported records | KEEP_OFFLINE in `mm-sim`; shared mathematics remains in Core |
-| `mm-sim-replay export-training` → `mm_sim::training_export` + connector `Session` / `binance_recording` | Replay through production Session and export observed batches | KEEP_OFFLINE in `mm-sim`; recording decoder remains in connector |
-| `WalVerify`, `WalCheckpoint`, `EvidenceReport`, `WalBench` | Offline WAL validation/checkpointing, evidence inspection, and storage benchmark | KEEP_OFFLINE |
-| `exchange-offline` binary | `src/bin/offline.rs` delegates to the connector CLI with `offline-tools`; exposes gated release, WAL, evidence, and storage operations | KEEP_OFFLINE for connector operations |
-| `account-economics` binary | `mm-sim/src/bin/account_economics.rs`; bounded file-in/file-out economic evaluation, does not call connector APIs | KEEP_OFFLINE in `mm-sim` |
-| `core-model` binary | `mm-core/src/bin/core-model.rs`; requires `mm-core/offline-model-tools`, used for offline model compilation diagnostics and research jobs | KEEP_OFFLINE |
-| `core-kernel` binary | `mm-core/src/bin/core-kernel.rs`; requires `mm-core/offline-model-tools`, normalized-frame/WAL command-line harness | KEEP_OFFLINE |
-| `mm-core::joint::{fitting,observed_training,observable,smdp,job}` and QVI solve/release build APIs | gated by `offline-model-tools`; no live connector caller | KEEP_OFFLINE |
-| `mm-sim-replay` binary | Recorded observation export and model calibration; `offline-replay` feature | OPT_IN_OFFLINE |
-| `tools/market-census/l2book.py` | Standalone recording quality/rebuild tool used by `record_l2.py` and `replay_check.py` | KEEP_OFFLINE |
-
-Rust recorded-data processing has no second replay book or hypothetical
-execution model. Binance recordings use the shared connector reader and
-production Session/MarketAdapter; the kernel numerical oracles are separate
-offline calculations and do not model queue position or own fills.
-
-## Shared implementation
-
-| Shared owner | Offline consumers | Live consumers | Classification |
-| --- | --- | --- | --- |
-| `crate::hash` | replay, training export, release reports | daemon release-file identity check | KEEP_LIVE; single SHA-256 entry |
-| `Session` | training export from captured Binance records or evidence WAL | service driver and adapters | KEEP_LIVE; offline-only observation tap is feature-gated |
-| `mm-core::Engine` and contracts | recorded event processing, calibration/build validation | live service | KEEP_LIVE; one production decision and accounting owner |
-
-## Independent validation implementations
-
-`tools/market-census/l2book.py` remains a Python recording-quality and book
-rebuild tool used by `record_l2.py` and `replay_check.py`. Rust recorded-data
-export consumes the shared `binance_recording::Reader` and production
-`MarketAdapter` through Session; it has no hypothetical order or queue model.
-Golden coverage for the shared Binance recording path is in
-`tests/binance_recording_export.rs`.
-The retained `export-training` path replays captured Binance public messages
-or a recorded evidence WAL through production `Session` and `Engine`, then
-exports the observations available to the model. Public-only data cannot
-reproduce private order/cancel/fill races, account state, or original own-order
-queue position. Evidence WAL replay can only reproduce facts present in that
-WAL and the matching initial state/release; missing records are not filled
-from later market messages. A complete order-lifecycle Event Replay format
-remains an implementation gap.
-
-### Replay scope and explicit limits
-
-The old virtual execution loops, generated market path, and public-data
-assumed-fill estimator have been removed. `export-training` is the remaining
-recorded event-processing entry:
-it drives the production Session/Engine with the supplied recording or
-evidence WAL and exports observed batches. It does not create fills, infer
-cancel confirmations, or calculate simulated PnL. The current public Binance
-recording format cannot reconstruct an original private order lifecycle;
-full deterministic incident replay still requires a unified log containing
-market events, order requests, private reports, account facts, receive-time
-order, gaps, initial state, and release identity. That format and its replay
-acceptance remain open work.
-
-
-## Source-size accounting
-
-At committed source state `b51915d`, across `crates/`, `scripts/`, `tools/`,
-and `deploy/`, the source tree contains 205 `.rs`, `.py`, `.sh`, and `.toml`
-files with 104,146 physical lines (98,500 Rust lines). Within this count,
-`crates/mm-sim` has 13 Rust files and 5,103 lines; its `src/` has 9 files and
-4,276 lines. Counts include committed tests and fixtures, comments, and blank
-lines; they exclude Markdown, JSON/YAML, lockfiles, build output, and Git
-metadata. They describe physical source size, not executable code size.
-
-`cargo tree -p exchange-connectors -e normal --no-default-features` and
-`cargo metadata --no-deps --offline` confirm that the default connector does
-not depend on `mm-sim`; `mm-sim` depends on the connector's explicit offline
-interfaces.
-
-Order transport is additionally feature-gated. `exchange-connectors` enables
-`live-orders` by default for production builds. The `mm-sim` dependency sets
-`default-features = false`, so its connector instance does not compile the
-synchronous sender or asynchronous socket handoff; the shared dispatch
-contracts return an explicit disabled error in that build. The recorded event
-processing graph check is `cargo tree -p mm-sim --features offline-replay -e features`.
-
-Offline model fitting, observed-training scoring, finite reference solvers,
-and research jobs use `mm-core/offline-model-tools`. The live connector depends
-on `mm-core` with default features disabled, and `exchange-connectors` only
-enables that feature through `offline-tools`; `mm-sim` explicitly enables it.
-The production `Engine` still contains the released runtime evaluator and
-artifact validator, while full QVI solving, release compilation/rebuild,
-fitting, and reference jobs are absent from the connector's normal dependency
-graph. Verify with `cargo tree -p exchange-connectors -e normal,features` (no
-`offline-model-tools`) and `cargo tree -p mm-sim -e normal,features` (contains
-`offline-model-tools`, omits `live-orders`).
-
-## Statistical reports
-
-The shared definitions do not treat different sampling units as interchangeable.
-`mm-core::joint::adverse_selection::block_standard_error` estimates uncertainty
-across time blocks of event-level fills; it remains a reusable statistical
-primitive, with no current public-data assumed-fill caller.
-`mm-core::joint::statistics::estimate` is for
-independent replicate values used by fitting/economic evidence, while
-`time_rescaling` is a point-process residual diagnostic. Reports name their
-unit, window, and dependence assumption; they are not interchangeable P&L
-confidence intervals.
+- **当前存在，不等于最终允许**：`Cargo.toml` 仍有三个 crate；当前旧二进制能 build 也不是未来产品验收。
+- **旧函数含有生产价值时先迁移，再删除包**：因果原始证据、冻结发布身份、真正的 WAL/订单恢复、账户费用及交易所保护仍必须存在。
+- **禁止长久保留此表**：待安装器停止复制此文件，直接删除；后续统一以最终设计、实施状态和操作手册定位。
+- **不改写历史事实**：旧文件/命令是否出现过可以在 Git 历史查询；不要为了清理把来源/权限/已知未知混作一个成功状态。
