@@ -8,8 +8,9 @@
 //! the program, generates `calibration_version` from the dataset, plan and
 //! report hashes, sets `prior_evidence_hash` to the dataset hash, and emits
 //! the build request `build-release` takes, with a report of every fit
-//! (held-out likelihood, calibration, and which parameters had no data and
-//! kept the template's conservative prior). No fitted number is copied by
+//! (held-out likelihood, calibration, and which parameters had no data).
+//! Template action qualifications are always discarded; only scored causal
+//! own-order evidence can add them again. No fitted number is copied by
 //! hand.
 //!
 //! The dataset must have been exported under the template's own
@@ -187,6 +188,10 @@ pub struct ObservedPlan {
 pub struct Plan {
     pub template: ReleaseBuild,
     pub holdout_fraction: f64,
+    /// Real own-order evidence qualification. Public training data can fit
+    /// market dynamics but can never satisfy this plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualification: Option<crate::action_evidence::QualificationPlan>,
     #[serde(default)]
     pub diffusion: Vec<DiffusionTarget>,
     #[serde(default)]
@@ -222,6 +227,10 @@ pub struct Report {
     pub hawkes_marks: Vec<MarkQuantity>,
     pub latency: Vec<(String, LatencyFit)>,
     pub observed: Option<ProgramFitSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_evidence_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_scores: Vec<crate::action_evidence::Score>,
     /// Every parameter kept at the template value for lack of data.
     pub no_data: Vec<String>,
     pub caveats: Vec<String>,
@@ -472,7 +481,11 @@ fn feature_series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
 }
 
 /// Runs the plan on the recorded dataset and returns a ReleaseBuild and report.
-pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Report)> {
+pub fn calibrate(
+    plan: &Plan,
+    dataset_bytes: &[u8],
+    action_evidence_bytes: Option<&[u8]>,
+) -> Result<(ReleaseBuild, Report)> {
     let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
@@ -487,6 +500,9 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     let dataset_sha256 = crate::hash(dataset_bytes);
     let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let mut build = plan.template.clone();
+    // A hand-authored template is never evidence. Only the scored causal WAL
+    // path below may populate qualifications in the emitted build.
+    build.program.action_qualifications.clear();
     let offset = build.program.hidden_states - 1;
     // One time split for every fit and every statistic of this
     // calibration: records ending at or before it train, the rest are held
@@ -496,7 +512,7 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     let mut no_data = Vec::new();
     let mut caveats = vec![
         "fitted on a replayed public recording; not verified against a live venue".to_string(),
-        "public data holds no own-order fills, queue outcomes or delays: those parameters keep the template's prior".to_string(),
+        "public data holds no own-order fills, queue outcomes or delays and cannot create action qualification".to_string(),
     ];
 
     let mut diffusion = Vec::new();
@@ -671,6 +687,59 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         caveats.push("no delay hazard was declared for fitting".into());
     }
 
+    let mut action_evidence_sha256 = None;
+    let mut action_scores = Vec::new();
+    match (&plan.qualification, action_evidence_bytes) {
+        (Some(qualification_plan), Some(bytes)) => {
+            let evidence: crate::action_evidence::Dataset =
+                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            action_evidence_sha256 = Some(crate::hash(bytes));
+            action_scores = crate::action_evidence::score(
+                &evidence,
+                plan.holdout_fraction,
+                qualification_plan,
+            )?;
+            let contract_sha256 = mm_core::joint::controller::fingerprint(
+                build
+                    .program
+                    .contract
+                    .as_ref()
+                    .ok_or("release program lacks its contract identity")?,
+            )?;
+            let evidence_contracts: std::collections::BTreeSet<_> = evidence
+                .observations
+                .iter()
+                .filter(|row| row.identified)
+                .map(|row| row.contract_sha256.as_str())
+                .collect();
+            if evidence_contracts.len() > 1
+                || evidence_contracts
+                    .first()
+                    .is_some_and(|hash| **hash != contract_sha256)
+            {
+                return Err("own-order evidence belongs to another contract identity".into());
+            }
+            build.program.action_qualifications = action_scores
+                .iter()
+                .filter_map(|score| score.qualification.clone())
+                .collect();
+            if build.program.action_qualifications.is_empty() {
+                caveats.push(
+                    "real own-order evidence produced no statistically qualified risk action"
+                        .into(),
+                );
+            }
+        }
+        (Some(_), None) => caveats.push(
+            "qualification requested without causal own-order evidence; every risk action remains unsupported"
+                .into(),
+        ),
+        (None, Some(_)) => {
+            return Err("action evidence supplied without a qualification scoring plan".into())
+        }
+        (None, None) => {}
+    }
+
     if !no_data.is_empty() {
         return Err(format!(
             "calibration has requested targets without data; refusing to emit a ReleaseBuild: {}",
@@ -688,6 +757,8 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         hawkes_marks,
         latency,
         observed,
+        action_evidence_sha256,
+        action_scores,
         no_data,
         caveats,
     };

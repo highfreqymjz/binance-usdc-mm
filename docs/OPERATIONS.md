@@ -30,7 +30,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 3. 没有合格 Release 时只做无发送采集及非热路径的真实样本统计/显式构建；短预热不足以证明 Hawkes/自有执行核已识别，不允许模板数值填充。需要长期训练证据时独立保留可溯源样本，**不要把 60 秒 Debug 环当成模型数据集**。
 4. 最终 Release 固定模型合同 M（观测/执行/价格/漂移核、后验表示、动作支持、绝对 T/g、风险/学习资源）与作用于真实联合 b(Z,Θ) 的**唯一净财富 continue value**及其作用域/误差。**正常收到 Fill、未成交或私有消息只更新 b、账户和 r，在同一 V^M 内继续决策，不逐笔重发 Release。** 模型语义、估值支持、后验表示、T/g 或资金委托变化时，非热先取得前瞻证据、相容价值/误差、未决订单后验迁移与风险准入，再依授权原子发布；真实订单/WAL/现金与已用预算不回退。**当前旧 CLI/Release 不证明已实现这套机制。**
 
-离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些命令不会把输出自动提升为可交易 Release。构建器与 Session 安装只使用同一个 `ModelRelease::validate` 静态合同；不再由 Session 额外要求隐藏态数量、`HawkesMark` 或 `Queue` 形状。具体新增风险动作仍必须在实际事实下通过 ActionQualification 与逐动作 Readiness。真实自身订单反馈生成完整联合后验和净财富资格的自动构建仍须完成。
+离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）分成两条证据链：`export-training` 经生产 Session 读取真实公开记录，校准市场观察/Hawkes 等公共可识别部分；`export-action-evidence` 只读完整 Core WAL，按冻结 Proposal/精确执行模板导出 durable attempt、权威 receipt、Fill/费用、CancelPending/UNKNOWN、成熟 official mark 与 mark-relative wealth。`calibrate-release` 先清空模板自带 ActionQualification，再对真实自身订单样本做统一时间顺序 train/holdout、显式中性基线评分和尾部损失界，只有完整且通过的报告才能重新写入逐动作资格；UNKNOWN、未知费用、缺成熟价格、缺 WAL 段或只有公共 L2 时保持 Unsupported。之后才是 `build-release` → `verify-release`。这些命令不会自动安装、重载或授予交易权限。构建器与 Session 安装只使用同一个 `ModelRelease::validate` 静态合同；不再由 Session 额外要求隐藏态数量、`HawkesMark` 或 `Queue` 形状。当前路径完成的是资格证据生成与拒绝语义，不代表已经取得任何真实订单样本，也不代表完整联合执行核/continue value 已经校准。
 
 ## 按动作 Readiness 与统计状态恢复
 

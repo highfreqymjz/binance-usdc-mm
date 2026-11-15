@@ -383,18 +383,52 @@ pub struct ActionQualification {
     pub mode: usize,
     pub action_id: String,
     pub template_sha256: String,
+    /// Artifact whose frozen pre-action predictions generated the own-order
+    /// evidence. A newly compiled release has another identity because the
+    /// qualification itself is part of it; the source identity is therefore
+    /// explicit rather than circular.
+    #[serde(default)]
+    pub source_artifact_sha256: String,
+    /// Canonical scored report from which every component hash and statistic
+    /// below was derived. Components from different samples cannot be mixed.
+    #[serde(default)]
+    pub evidence_report_sha256: String,
     pub survival_censoring_sha256: String,
     pub partial_fill_sha256: String,
     pub cancel_pending_sha256: String,
     pub notification_latency_sha256: String,
     pub mature_price_sha256: String,
     pub net_wealth_sha256: String,
+    #[serde(default)]
+    pub train_samples: u64,
+    #[serde(default)]
+    pub holdout_samples: u64,
+    #[serde(default)]
+    pub holdout_fills: u64,
+    #[serde(default)]
+    pub holdout_censored: u64,
+    /// Held-out Bernoulli log likelihood minus an explicit 50/50 baseline,
+    /// in millionths of a natural-log unit. Non-negative is required.
+    #[serde(default)]
+    pub holdout_improvement_microlog: i64,
+    /// Worst held-out mark-relative loss and its conservative qualification
+    /// limit, in settlement-currency atoms.
+    #[serde(default)]
+    pub worst_holdout_loss_atoms: i128,
+    #[serde(default)]
+    pub tail_loss_bound_atoms: i128,
     pub valid_from_ns: u64,
     pub valid_until_ns: u64,
 }
 impl ActionQualification {
+    fn statistically_verified(&self) -> bool {
+        !self.source_artifact_sha256.is_empty()
+            && !self.evidence_report_sha256.is_empty()
+            && self.train_samples > 0
+            && self.holdout_samples > 0
+    }
     fn validate(&self) -> Result<()> {
-        let hashes = [
+        let component_hashes = [
             &self.template_sha256,
             &self.survival_censoring_sha256,
             &self.partial_fill_sha256,
@@ -405,11 +439,41 @@ impl ActionQualification {
         ];
         if self.action_id.is_empty()
             || self.valid_from_ns >= self.valid_until_ns
-            || hashes
+            || component_hashes
                 .iter()
                 .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
             return Err("invalid real-execution action qualification".into());
+        }
+        // Legacy hash-only qualifications remain readable so an existing WAL
+        // can be reconstructed, but action_qualification() never returns them
+        // and a new risk-capable compile therefore cannot rely on them.
+        if !self.statistically_verified() {
+            let has_partial_proof = !self.source_artifact_sha256.is_empty()
+                || !self.evidence_report_sha256.is_empty()
+                || self.train_samples != 0
+                || self.holdout_samples != 0
+                || self.holdout_fills != 0
+                || self.holdout_censored != 0
+                || self.holdout_improvement_microlog != 0
+                || self.worst_holdout_loss_atoms != 0
+                || self.tail_loss_bound_atoms != 0;
+            if has_partial_proof {
+                return Err("incomplete scored real-execution qualification".into());
+            }
+            return Ok(());
+        }
+        let proof_hashes = [&self.source_artifact_sha256, &self.evidence_report_sha256];
+        if self.holdout_fills > self.holdout_samples
+            || self.holdout_censored > self.holdout_samples
+            || self.holdout_improvement_microlog < 0
+            || self.worst_holdout_loss_atoms < 0
+            || self.tail_loss_bound_atoms < self.worst_holdout_loss_atoms
+            || proof_hashes
+                .iter()
+                .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err("invalid scored real-execution action qualification".into());
         }
         Ok(())
     }
@@ -614,7 +678,8 @@ impl Artifact {
         at_ns: u64,
     ) -> Option<&ActionQualification> {
         self.action_qualifications.iter().find(|qualification| {
-            qualification.mode == mode
+            qualification.statistically_verified()
+                && qualification.mode == mode
                 && qualification.action_id == action_id
                 && qualification.valid_from_ns <= at_ns
                 && at_ns < qualification.valid_until_ns
