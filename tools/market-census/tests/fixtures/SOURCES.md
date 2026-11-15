@@ -1,3 +1,5 @@
+> **Legacy fixture provenance only.** This source list is retained while duplicated market-census code is being removed. Recorded excerpts remain public-only observations; official response samples are not real current Binance configuration, actual own-order fills or profitable strategy evidence. Move the minimum necessary real observation provenance into the single Connector/Core evidence path before deleting this directory, per [final design](../../../../docs/FINAL_SYSTEM_DESIGN.md) §17.
+
 # Fixture sources
 
 ## binance/ — official documentation response examples (NOT live responses)
