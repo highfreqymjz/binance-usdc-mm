@@ -117,7 +117,8 @@ impl Affine {
                     mark,
                     context,
                 } => {
-                    parameters.validate(0.0, 10000)?;
+                    // Parameters are validated once with the model
+                    // (`Model::validate`), not on every evaluation.
                     if memory_axes.len() != parameters.channels.len()
                         || memory_axes.iter().any(|r| r.len() != parameters.beta.len())
                     {
@@ -339,9 +340,80 @@ fn store_posterior(destination: &mut State, masses: &[f64]) -> Result<()> {
     }
     qvi::project_posterior_prefix(prefix)
 }
+/// Validates the Hawkes parameters of every `HawkesMark` term under `value`
+/// once (stability certificate, mark laws), skipping repeats of a parameter
+/// set already seen.
+fn validate_hawkes(value: &Affine, seen: &mut std::collections::BTreeSet<String>) -> Result<()> {
+    for term in &value.nonlinear {
+        match term {
+            Nonlinear::Product { left, right } => {
+                validate_hawkes(left, seen)?;
+                validate_hawkes(right, seen)?;
+            }
+            Nonlinear::Quotient {
+                numerator,
+                denominator,
+            } => {
+                validate_hawkes(numerator, seen)?;
+                validate_hawkes(denominator, seen)?;
+            }
+            Nonlinear::Hazard { features, .. } => {
+                for f in features {
+                    validate_hawkes(f, seen)?;
+                }
+            }
+            Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
+                validate_hawkes(field, seen)?;
+            }
+            Nonlinear::HawkesMark {
+                parameters,
+                features,
+                ..
+            } => {
+                let key = serde_json::to_string(parameters).map_err(|e| e.to_string())?;
+                if seen.insert(key) {
+                    parameters.validate(0.0, 10000)?;
+                }
+                for f in features {
+                    validate_hawkes(f, seen)?;
+                }
+            }
+            Nonlinear::Queue { .. } => {}
+        }
+    }
+    Ok(())
+}
 impl Model {
     pub fn validate(&self) -> Result<()> {
         self.identity.validate()?;
+        let mut seen = std::collections::BTreeSet::new();
+        for mode in &self.modes {
+            for flow in &mode.flows {
+                let marks = flow
+                    .observations
+                    .iter()
+                    .chain(flow.scheduled.iter().flat_map(|s| &s.observations));
+                for value in flow
+                    .hidden_rates
+                    .iter()
+                    .chain(&flow.hidden_wealth)
+                    .flatten()
+                    .chain(&flow.drift)
+                    .chain(&flow.variance)
+                    .chain(&flow.wealth_rate)
+                    .chain(marks.flat_map(|m| m.kernel.iter().chain(&m.wealth).flatten()))
+                {
+                    validate_hawkes(value, &mut seen)?;
+                }
+            }
+            for value in mode
+                .terminal
+                .iter()
+                .chain(mode.interventions.iter().map(|i| &i.wealth))
+            {
+                validate_hawkes(value, &mut seen)?;
+            }
+        }
         if self.hidden_states == 0
             || self.dimension < self.hidden_states - 1
             || self.modes.is_empty()
@@ -756,6 +828,11 @@ impl Model {
     }
 }
 impl InformationModel for Model {
+    /// Every operator of this model ignores the time argument (the
+    /// receding-horizon clock relies on that, `qvi_runtime::Clock`).
+    fn time_homogeneous(&self) -> bool {
+        true
+    }
     fn viable(&self, _time: f64, state: &State, terminal: bool) -> Result<bool> {
         if state.coordinates.len() != self.dimension || state.mode >= self.modes.len() {
             return Err("invalid information state dimensions".into());
