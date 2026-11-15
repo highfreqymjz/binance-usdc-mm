@@ -2654,108 +2654,33 @@ impl State {
                 }
             }
             Event::ReplaceObservedModel {
-                artifact,
-                initial,
-                received,
-                previous_artifact_hash,
-                previous_posterior_hash,
-                source_watermarks_hash,
-                migration: _,
-                evidence_hash,
+                migration,
                 expected_sequence,
-                now_ns,
+                ..
             } => {
                 if *expected_sequence != self.sequence {
                     return Err("stale model replacement evidence".into());
                 }
-                self.clock(*now_ns)?;
-                self.check_delivered(received, *now_ns)?;
-                artifact.validate()?;
-                let previous = self.continuous.as_ref().ok_or("observed model missing")?;
-                let current_posterior = self
-                    .continuous_state
-                    .as_ref()
-                    .ok_or("observed model posterior missing")?;
-                let current_watermarks = self
-                    .continuous_sources
-                    .as_ref()
-                    .ok_or("observed model filtered watermarks missing")?;
-                if self.continuous_state.is_none()
-                    || self.continuous_time != Some(received.time)
-                    || previous_artifact_hash != &crate::joint::controller::fingerprint(previous)?
-                    || previous_posterior_hash
-                        != &crate::joint::controller::fingerprint(current_posterior)?
-                    || source_watermarks_hash
-                        != &crate::joint::controller::fingerprint(current_watermarks)?
-                    || evidence_hash.len() != 64
-                    || !evidence_hash.bytes().all(|v| v.is_ascii_hexdigit())
-                    || !artifact
-                        .model
-                        .identity
-                        .same_market_rules(&self.config.contract.identity)
-                    || artifact.model.identity.model_version
-                        <= previous.model.identity.model_version
-                    || artifact.model.feature_version != previous.model.feature_version
-                    || artifact.model.observation_version != previous.model.observation_version
-                    || artifact.model.dimension != previous.model.dimension
-                    || artifact.model.hidden_states != previous.model.hidden_states
-                    || crate::joint::controller::fingerprint(&artifact.binding.features)?
-                        != crate::joint::controller::fingerprint(&previous.binding.features)?
-                    || crate::joint::controller::fingerprint(&artifact.model.risk_budgets)?
-                        != crate::joint::controller::fingerprint(&previous.model.risk_budgets)?
-                    || artifact.value.slices.first().map(|s| s.time)
-                        != previous.value.slices.first().map(|s| s.time)
-                    || *now_ns >= artifact.expires_ns
-                {
-                    return Err(
-                        "model replacement changes session, evidence, market or risk contract"
-                            .into(),
-                    );
-                }
-                self.check_adverse_selection_estimate(artifact)?;
-                artifact.model.probabilities(initial)?;
-                artifact.value.domain.weights(initial)?;
-                // A receding-horizon release is valued at its decision time.
-                let value_time = artifact
-                    .clock
-                    .as_ref()
-                    .map_or(received.time, |c| c.decision_time);
-                artifact
-                    .value
-                    .value(value_time, initial, &artifact.value.model_version)?;
-                artifact.check_received(self, initial, received)?;
-                for (budget, remaining) in artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .zip(&self.continuous_resources)
-                {
-                    let resource = initial.coordinates[budget.axis];
-                    if resource < budget.minimum || resource > *remaining {
-                        return Err("model replacement replenishes risk budget".into());
+                // The new posterior must be the new model's own filter of the
+                // recorded causal history (final design §7.6, §9.9), not a
+                // state handed in with a hash. A projection needs a proven
+                // migration error bound for future observations, wealth and
+                // path risk; none exists. A historical refilter must be
+                // recomputed and checked by the kernel against the journal;
+                // that is not implemented. Both are refused: a model change
+                // goes through a restart with the new release, whose
+                // retained statistics are reactivated only by a verified
+                // refilter. A refused replacement leaves the account, orders,
+                // WAL and resources as they were.
+                return Err(match migration {
+                    BeliefMigration::CertifiedProjection => {
+                        "model replacement by projection is unavailable: no proven migration error bound"
+                    }
+                    BeliefMigration::HistoricalRefilter => {
+                        "model replacement by historical refilter is not verified by the kernel; restart with the new release"
                     }
                 }
-                self.continuous_resources = artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .map(|b| initial.coordinates[b.axis])
-                    .collect();
-                self.continuous = Some((**artifact).clone());
-                self.continuous_state = Some((**initial).clone());
-                self.continuous_time = Some(received.time);
-                self.continuous_sources = Some(FilteredSources {
-                    core_sequence: self.sequence,
-                    source_sequences: self.source_sequences.clone(),
-                    public_sources: self.public_sources.clone(),
-                });
-                self.continuous_batch_time = Some(received.time);
-                self.continuous_since_ns = Some(*now_ns);
-                self.model_fault = None;
-                self.model_unavailable = None;
-                self.halted.remove("model_observation_unsupported");
-                self.last_continuous = None;
-                self.last_action_assessment = None;
+                .into());
             }
             Event::ObservedPrior {
                 initial,

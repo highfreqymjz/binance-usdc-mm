@@ -38,6 +38,9 @@ pub struct Session {
     /// Latest no-send proposal, consumed by the bounded diagnostic logger.
     #[serde(skip)]
     shadow_proposal: RefCell<Option<mm_core::joint::qvi_runtime::Proposal>>,
+    /// Kernel time of the last Shadow attempt to reactivate retained
+    /// statistics (`observe_model`).
+    reactivation_attempt_ns: std::cell::Cell<u64>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
@@ -133,6 +136,7 @@ impl Session {
             model: None,
             decision_shadow: false,
             shadow_proposal: RefCell::new(None),
+            reactivation_attempt_ns: std::cell::Cell::new(0),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
@@ -283,15 +287,49 @@ impl Session {
         }
         // A persisted posterior is evidence, not an authorization to reuse
         // old time/queue/parameters or to throw it away and wait a fixed
-        // period from the prior. Keep collecting authoritative facts and
-        // protect orders while verified recovery is unavailable.
+        // period from the prior. One recovery transition: verify identity
+        // and causal coverage, reconcile the actual state, refilter the
+        // recorded evidence, then reactivate atomically
+        // (`reactivate_retained`). Shadow has only public facts to reconcile,
+        // so it attempts it here, on every batch until it succeeds; Real
+        // attempts it only after a clean account reconciliation
+        // (`reconcile`), never on public data alone. Until then: keep
+        // collecting authoritative facts, protect orders, never restart from
+        // the prior.
         if engine.state().retained_continuous.is_some() && engine.state().continuous_state.is_none()
         {
-            return if self.decision_shadow {
-                Ok(())
-            } else {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
-            };
+            // The refilter walks the journal after the retained watermark:
+            // attempted at most once per second of kernel time, not on every
+            // market message. A failure is a reason to stay frozen (recorded
+            // as ModelUnavailable), not an error of the market feed.
+            let due = now_ns.saturating_sub(self.reactivation_attempt_ns.get()) >= 1_000_000_000;
+            let reactivated =
+                if self.decision_shadow && due && engine.state().authority_faults.is_empty() {
+                    self.reactivation_attempt_ns.set(now_ns);
+                    match self.reactivate_retained(engine, now_ns) {
+                        Ok(reactivated) => reactivated,
+                        Err(reason) => {
+                            if engine.state().model_unavailable.is_none() {
+                                engine.apply(Event::ModelUnavailable {
+                                    reason: format!(
+                                        "retained statistics cannot be reactivated: {reason}"
+                                    ),
+                                    now_ns,
+                                })?;
+                            }
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+            if !reactivated {
+                return if self.decision_shadow {
+                    Ok(())
+                } else {
+                    Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+                };
+            }
         }
         if self.fee_schedule_expired.is_some() {
             // No decision and no rewarm; resting quotes are withdrawn.
