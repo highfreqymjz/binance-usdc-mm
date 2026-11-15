@@ -532,7 +532,6 @@ pub fn replay_evidence_wal(
     maximum_records: Option<u64>,
 ) -> Result<Vec<Input>> {
     let mut inputs = Vec::new();
-    let mut format = None;
     let segments = exchange_connectors::evidence_report::segments(wal)?;
     let last = segments.len().saturating_sub(1);
     let instrument = exporter
@@ -549,8 +548,7 @@ pub fn replay_evidence_wal(
             bytes: bytes.len() as u64,
             sha256: exchange_connectors::hash(&bytes),
         });
-        let mut reader = mm_core::journal::FileReader::open(&path, maximum_record_bytes, format)?;
-        format = Some(reader.format());
+        let mut reader = mm_core::journal::FileReader::open(&path, maximum_record_bytes)?;
         for record in reader.by_ref() {
             if maximum_records.is_some_and(|m| exporter.replayed >= m) {
                 count(&mut exporter.breaks, "maximum_records_reached");
