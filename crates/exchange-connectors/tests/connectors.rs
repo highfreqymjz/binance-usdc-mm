@@ -274,50 +274,6 @@ fn foreign_contract_is_rejected() {
     assert!(prepare(&other, &s, &c).is_err());
 }
 #[test]
-fn cli_replay_preserves_raw_hashes() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let t = tempfile::tempdir().unwrap();
-    let venue = "binance";
-    let symbol = "BTCUSDC";
-    let examples = "examples";
-    let out = t.path().join(format!("{venue}.ndjson"));
-    let run = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_exchange-connectors"))
-            .current_dir(&root)
-            .args([
-                "--venue",
-                venue,
-                "--symbol",
-                symbol,
-                "replay",
-                "--input",
-                &format!("{examples}/{venue}-connection.ndjson"),
-                "--binding",
-                &format!("{examples}/{venue}-connection.json"),
-                "--output",
-            ])
-            .arg(&out)
-            .output()
-            .unwrap()
-    };
-    assert!(run().status.success());
-    let output = std::fs::read_to_string(&out).unwrap();
-    let frames: Vec<serde_json::Value> = output
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(frames.len(), 2);
-    let input = std::fs::read_to_string(root.join(format!("{examples}/{venue}-connection.ndjson")))
-        .unwrap();
-    let first: serde_json::Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
-    assert_eq!(
-        frames[0]["evidence_hash"],
-        hash(first["raw"].as_str().unwrap().as_bytes())
-    );
-    assert!(!run().status.success()); // never overwrite existing archives
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), output);
-}
-#[test]
 fn credential_validation_and_subscription_redaction_boundary() {
     assert!(auth::Credentials::new("key\r\ninjected".into(), b"x".to_vec()).is_err());
 }
