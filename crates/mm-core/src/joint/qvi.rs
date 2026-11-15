@@ -2663,18 +2663,21 @@ impl ValueFunction {
         // sum: off the mesh T interpolates node values of different actions
         // and over-states max_b Q̂_T at x (a static axis between a node where
         // a cycle pays and one where it does not: every turn loses). With
-        // D = B_V + B_W, a review whose residual ρ = T(t, x) − Q̂_T(t, x, a)
-        // stays within δ = D·dt/(end − start) keeps the session total
-        // within D. A review above δ is not certified: no new risk, and the
-        // safe exit, the no-new-risk intervention of the largest exit value
+        // D = B_V + B_W, the session's reviews keep Σ_k ρ_k^+ ≤ D only if
+        // each review is charged against what earlier reviews left: a
+        // per-review allowance D·dt/(end − start) does not bound the sum when
+        // events trigger many reviews within one step (2000 reviews in a
+        // 10 s session with 0.1 s steps would allow 20·D). The kernel keeps
+        // the ledger (`ResidualLedger`, persisted, not reset by restart or
+        // model switch); a review is certified only if ρ ≤ the remaining
+        // budget. One that is not adds no risk and takes the safe exit, the
+        // no-new-risk intervention of the largest exit value
         // Σ p·(reward + terminal(t, destination)) (the close-out law, no
         // interpolated continuation); without one, the best no-new-risk
-        // candidate of T. The test is per review and stateless; a residual
-        // spread over states whose own reviews pass is not caught (the
-        // runtime would need a ledger of Σ ρ_k for that).
+        // candidate of T.
         let mut residual = None;
         let mut exit: Option<(Choice, f64, f64)> = None;
-        if let (Some((_, found, _)), Some(d)) = (best, epsilon) {
+        if let (Some((_, found, _)), Some(_)) = (best, epsilon) {
             let start = self.slices.last().ok_or("empty QVI value")?.time;
             let at = match table.value(time, state, &version) {
                 Ok(v) => Some(finite(v)?),
@@ -2686,8 +2689,10 @@ impl ValueFunction {
             {
                 let rho = at - found;
                 residual = Some(rho);
-                let allowance = d * dt / (end - start);
-                if rho > allowance {
+                let certified = gate
+                    .residual_remaining
+                    .is_some_and(|remaining| remaining.is_finite() && rho <= remaining);
+                if !certified {
                     for action in model.interventions(time, state)? {
                         if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
                             continue;
@@ -2775,6 +2780,12 @@ pub struct Gate<'a> {
     pub gated: Option<&'a ValueFunction>,
     /// Whether the plan of the named action adds risk (posts or amends).
     pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+    /// What is left of the session's residual budget D = B_V + B_W after
+    /// the residuals of every earlier review under the same authorization
+    /// (the kernel's `ResidualLedger`, persisted and never reset by a
+    /// restart or a model switch). A review is certified only if its
+    /// residual fits in it. None: no ledger, nothing is certified.
+    pub residual_remaining: Option<f64>,
 }
 /// `model` with only the actions `admits` accepts (by information state
 /// and action id): the restricted problem whose value is the gate's
@@ -3095,15 +3106,17 @@ fn gate_margins(
 /// axis between a node where a cycle pays and one where it does not: −0.569
 /// against W = −0.306 with a sup-norm error of 0.046 and no admission at
 /// all). `ValueFunction::decide` therefore measures the residual ρ of every
-/// review and certifies it only within δ = D·dt/(end − start), D = B_V +
-/// B_W, so that certified reviews lose at most D in a session; a review
-/// above δ adds no risk and takes the safe exit. What is then claimed is
+/// review and certifies it only while it fits in what the session's
+/// ledger (`qvi_runtime::ResidualLedger`, D = B_V + B_W, every applied
+/// review charged ρ^+) has left, so that certified reviews lose at most D
+/// in a session however many reviews events trigger; a review that does
+/// not fit adds no risk and takes the safe exit. What is then claimed is
 ///     J^π ≥ Û − B_U − D − (exit shortfall)
 /// along paths whose reviews are all certified, with Û ≥ Ŵ (the monotone
 /// scheme maximizes over a superset of the actions: N is admitted
-/// everywhere) and |Ŵ − W| ≤ B_W. A residual spread over states whose own
-/// reviews pass is not caught by the per-review test (a session ledger of
-/// Σ ρ_k in the runtime would be).
+/// everywhere) and |Ŵ − W| ≤ B_W. The ledger charges each review's own
+/// residual; whether the estimated ρ bounds the true one is the error
+/// budgets' claim, not the ledger's.
 ///
 /// Why the cell samples (fifth review): the online margin test at x
 /// refuses an a that every node around x admits whenever m(t, x, a) ≤ B at
@@ -3753,6 +3766,7 @@ mod tests {
                     restricted: None,
                     gated: None,
                     increases_risk: &never,
+                    residual_remaining: None,
                 },
             )
             .unwrap();
@@ -3925,6 +3939,8 @@ mod tests {
                         restricted: restricted_bound.map(|b| (&restricted, b)),
                         gated: gated.as_ref(),
                         increases_risk: &posts,
+                        // A fresh session: the whole budget D is left.
+                        residual_remaining: value_bound.zip(restricted_bound).map(|(v, w)| v + w),
                     },
                 )
                 .unwrap()
