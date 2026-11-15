@@ -475,6 +475,135 @@ impl Catalog {
         }
         name
     }
+    /// The structured modes reachable under the sequential execution
+    /// policy: on each side at most one command is in flight at a time
+    /// (a post, cancel, amend or reduce is sent only when no other command
+    /// of that side is unresolved), and no state whose reachable inventory
+    /// (current inventory plus every remaining bid, minus every remaining
+    /// ask) leaves `[minimum_inventory_lots, maximum_inventory_lots]`.
+    ///
+    /// This is a restriction of the policy class, not an approximation of
+    /// the dynamics: the release's interventions must enforce it (no new
+    /// command on a side with one unresolved), and the value is optimal
+    /// only within that class (final design §7.4: a candidate-set
+    /// optimum, the scope gap to concurrent-command policies is reported as
+    /// unknown). Slots of one side are exchangeable (`canonical_slots`), so
+    /// each side is enumerated as a multiset of slot states. The count grows
+    /// with levels as (non-command states)^k times the command states,
+    /// instead of every slot's full state set to the power k.
+    pub fn sequential_modes(&self) -> Result<Vec<CatalogState>> {
+        self.validate()?;
+        let states = self.side_states();
+        let quiet: Vec<SideState> = states
+            .iter()
+            .copied()
+            .filter(|state| state.command().is_none())
+            .collect();
+        let busy: Vec<SideState> = states
+            .iter()
+            .copied()
+            .filter(|state| state.command().is_some())
+            .collect();
+        // Multisets of `k` quiet states (indices nondecreasing), each with
+        // optionally one busy state in place of one quiet slot.
+        fn multisets(n: usize, k: usize) -> Vec<Vec<usize>> {
+            let mut out = Vec::new();
+            let mut current = Vec::with_capacity(k);
+            fn walk(
+                n: usize,
+                k: usize,
+                from: usize,
+                cur: &mut Vec<usize>,
+                out: &mut Vec<Vec<usize>>,
+            ) {
+                if cur.len() == k {
+                    out.push(cur.clone());
+                    return;
+                }
+                for i in from..n {
+                    cur.push(i);
+                    walk(n, k, i, cur, out);
+                    cur.pop();
+                }
+            }
+            walk(n, k, 0, &mut current, &mut out);
+            out
+        }
+        let side_sets = |k: usize| -> Vec<Vec<SideState>> {
+            let mut sets = Vec::new();
+            if k == 0 {
+                sets.push(Vec::new());
+                return sets;
+            }
+            for chosen in multisets(quiet.len(), k) {
+                sets.push(chosen.iter().map(|&i| quiet[i]).collect());
+            }
+            for chosen in multisets(quiet.len(), k - 1) {
+                for state in &busy {
+                    let mut set: Vec<SideState> = chosen.iter().map(|&i| quiet[i]).collect();
+                    set.push(*state);
+                    sets.push(set);
+                }
+            }
+            sets
+        };
+        let remaining = |state: &SideState| -> i64 {
+            match state {
+                SideState::Order {
+                    total_lots,
+                    filled_lots,
+                    ..
+                } => total_lots - filled_lots,
+                _ => 0,
+            }
+        };
+        let bids = self.sides.iter().filter(|s| **s == 1).count();
+        let asks = self.sides.iter().filter(|s| **s == -1).count();
+        let mut modes = Vec::new();
+        // Distinct slot assignments the engine cannot tell apart (a resting
+        // order with a waiting cancel on another slot of its side, and the
+        // order whose own cancel is waiting) are one mode: the first kept,
+        // as in the Cartesian catalog. The signature's equalities do not
+        // depend on the lot size.
+        let mut seen = std::collections::BTreeSet::new();
+        for inventory in self.minimum_inventory_lots..=self.maximum_inventory_lots {
+            for bid in side_sets(bids) {
+                let high = bid.iter().map(remaining).sum::<i64>() + inventory;
+                if high > self.maximum_inventory_lots {
+                    continue;
+                }
+                for ask in side_sets(asks) {
+                    let low = inventory - ask.iter().map(remaining).sum::<i64>();
+                    if low < self.minimum_inventory_lots {
+                        continue;
+                    }
+                    let (mut bid_iter, mut ask_iter) = (bid.iter(), ask.iter());
+                    let sides = self
+                        .sides
+                        .iter()
+                        .map(|side| {
+                            let state = if *side == 1 {
+                                bid_iter.next()
+                            } else {
+                                ask_iter.next()
+                            };
+                            state
+                                .map(|state| (*side, *state))
+                                .ok_or("sequential catalog slot count mismatch")
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let sides = self.canonical_slots(&sides);
+                    if seen.insert(self.signature(1, inventory, &sides)?) {
+                        modes.push(CatalogState {
+                            inventory_lots: inventory,
+                            sides,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(modes)
+    }
     /// Every mode of the catalog, in its canonical order (inventory, then
     /// side states in catalog order). Two states with the same signature
     /// (an orphan command on either side) are one mode, the first kept.
