@@ -706,8 +706,80 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         &report_sha256[..16]
     );
     build.program.calibration_version = report.calibration_version.clone();
+    build.qualification = Some(qualification(&report)?);
     build.prior_evidence_hash = dataset_sha256;
     Ok((build, report))
+}
+
+/// The release's real-evidence qualification (final design §9.4), from the
+/// held-out part of this calibration's own fits: every fitted component with
+/// a held-out log-likelihood, with its declared baseline where the fit has
+/// one (Hawkes: the Poisson rates; latency: the prior hazard; the observed
+/// program: the template). Mean-reverting fits report held-out coverage,
+/// not a likelihood, and are not listed.
+fn qualification(report: &Report) -> Result<mm_core::contracts::Qualification> {
+    use mm_core::contracts::{Evaluation, Qualification};
+    let split_time = report
+        .split_time
+        .ok_or("calibration has no train/held-out split; nothing qualifies the release")?;
+    let mut evaluations = Vec::new();
+    let mut push = |target: String,
+                    samples: usize,
+                    ll: Option<f64>,
+                    baseline: Option<(&str, Option<f64>)>| {
+        if let (true, Some(ll)) = (samples > 0, ll) {
+            let (name, value) = match baseline {
+                Some((name, Some(v))) => (Some(name.to_string()), Some(v)),
+                _ => (None, None),
+            };
+            evaluations.push(Evaluation {
+                target,
+                holdout_samples: samples as u64,
+                holdout_log_likelihood: ll,
+                baseline: name,
+                baseline_log_likelihood: value,
+            });
+        }
+    };
+    for (feature, fit) in &report.diffusion {
+        push(
+            format!("diffusion:{feature}"),
+            fit.holdout_increments,
+            fit.holdout_log_likelihood,
+            None,
+        );
+    }
+    if let Some(fit) = &report.hawkes {
+        push(
+            "hawkes".into(),
+            fit.holdout_events,
+            fit.holdout_log_likelihood,
+            Some(("poisson", fit.holdout_poisson_log_likelihood)),
+        );
+    }
+    for (id, fit) in &report.latency {
+        push(
+            format!("latency:{id}"),
+            fit.holdout_samples,
+            fit.holdout_log_likelihood,
+            Some(("prior", fit.holdout_prior_log_likelihood)),
+        );
+    }
+    if let Some(fit) = &report.observed {
+        push(
+            "observed_program".into(),
+            fit.holdout_records,
+            fit.holdout_log_likelihood,
+            Some(("template", fit.holdout_template_log_likelihood)),
+        );
+    }
+    let q = Qualification {
+        dataset_sha256: report.dataset_sha256.clone(),
+        split_time,
+        evaluations,
+    };
+    q.admit(&report.dataset_sha256)?;
+    Ok(q)
 }
 
 #[cfg(test)]

@@ -571,6 +571,79 @@ pub fn batch_signature(facts: &[Fact]) -> String {
 
 /// 已发布模型制品：绑定交易所、产品、市场、校准窗口、特征/schema、规则与模型版本；
 /// Proposal 通过同一安全和持久门。
+/// Prediction-before-outcome evaluation of one fitted component (final
+/// design §6.4, §9.4): fitted on real data before `Qualification::split_time`,
+/// scored on the real data after it. `baseline` names the declared simpler
+/// law it is compared with (Poisson rate, latency prior, template), when one
+/// exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evaluation {
+    pub target: String,
+    pub holdout_samples: u64,
+    pub holdout_log_likelihood: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_log_likelihood: Option<f64>,
+}
+/// Real-evidence qualification of a release (final design §9.4): the data it
+/// was calibrated on and the held-out evaluation of every fitted component.
+/// Written by the calibration from its own fits, never by hand. The release
+/// structure (hidden states, Hawkes or queue terms) is not an admission
+/// criterion; this evidence is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qualification {
+    /// sha256 of the real dataset; equals the release's `prior_evidence_hash`.
+    pub dataset_sha256: String,
+    /// Model time (s) of the train / held-out split.
+    pub split_time: f64,
+    pub evaluations: Vec<Evaluation>,
+}
+impl Qualification {
+    /// Structure-agnostic admission (final design §9.4): real data identity,
+    /// at least one held-out evaluation, every evaluation on real held-out
+    /// samples with finite scores, and no fitted component predicting the
+    /// held-out data worse than its declared baseline.
+    pub fn admit(&self, prior_evidence_hash: &str) -> Result<()> {
+        let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex64(&self.dataset_sha256) || self.dataset_sha256.bytes().all(|b| b == b'0') {
+            return Err("qualification: dataset sha256 is not a real data identity".into());
+        }
+        if self.dataset_sha256 != prior_evidence_hash {
+            return Err("qualification: dataset differs from the release prior evidence".into());
+        }
+        if !self.split_time.is_finite() || self.evaluations.is_empty() {
+            return Err("qualification: no held-out evaluation".into());
+        }
+        for e in &self.evaluations {
+            if e.target.trim().is_empty()
+                || e.holdout_samples == 0
+                || !e.holdout_log_likelihood.is_finite()
+                || e.baseline.is_some() != e.baseline_log_likelihood.is_some()
+                || e.baseline_log_likelihood.is_some_and(|b| !b.is_finite())
+            {
+                return Err(format!(
+                    "qualification: evaluation {:?} has no real held-out samples or a non-finite score",
+                    e.target
+                ));
+            }
+            if let Some(b) = e.baseline_log_likelihood
+                && e.holdout_log_likelihood < b
+            {
+                return Err(format!(
+                    "qualification: {} predicts the held-out data worse than its baseline {} ({} < {})",
+                    e.target,
+                    e.baseline.as_deref().unwrap_or("?"),
+                    e.holdout_log_likelihood,
+                    b
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRelease {
@@ -602,6 +675,10 @@ pub struct ModelRelease {
     /// Required content quantization for current released observation law.
     /// Missing schema is not a release and cannot silently use fact-type tags.
     pub observation_schema: crate::observation::Schema,
+    /// Real-evidence qualification (final design §9.4); required for
+    /// admission, absent only on a release built without calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualification: Option<Qualification>,
 }
 /// Released rewarm contract. Every prior (start, outage, restart) is followed by
 /// `warmup_ns` of filtering without decisions; resting orders are cancelled
@@ -622,7 +699,9 @@ pub struct ModelRecovery {
 ///   it was built from; the source of every error term must follow from
 ///   them (audit A: a computed term rewritten as declared is refused), and a
 ///   release can be rebuilt and compared. Error inputs may be unknown.
-pub const RELEASE_SCHEMA_VERSION: u32 = 2;
+/// - 3: the release carries its real-evidence `qualification` (final design
+///   §9.4); admission no longer depends on the model's structure.
+pub const RELEASE_SCHEMA_VERSION: u32 = 3;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -638,6 +717,7 @@ impl ModelRelease {
             recovery: self.recovery.clone(),
             errors: self.errors.clone(),
             observation_schema: self.observation_schema.clone(),
+            qualification: self.qualification.clone(),
         }
     }
     /// Rebuilds the release from its own program and error inputs (every
@@ -775,6 +855,9 @@ impl ModelRelease {
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
         self.support.validate_release(&self.artifact, None)?;
+        if let Some(q) = &self.qualification {
+            q.admit(&self.prior_evidence_hash)?;
+        }
         if self.schema_version != RELEASE_SCHEMA_VERSION
             || self.artifact_hash != crate::joint::controller::fingerprint(&self.artifact)?
             || self.artifact.contract_hash.is_none()
@@ -864,6 +947,9 @@ pub struct ReleaseBuild {
     pub errors: crate::joint::compile::ErrorEstimation,
     /// Required observation quantization; no legacy default.
     pub observation_schema: crate::observation::Schema,
+    /// Written by `calibrate-release` from its held-out fits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualification: Option<Qualification>,
 }
 impl ReleaseBuild {
     #[cfg(feature = "offline-model-tools")]
@@ -902,6 +988,7 @@ impl ReleaseBuild {
             maximum_market_age_ns: self.maximum_market_age_ns,
             recovery: self.recovery,
             observation_schema: self.observation_schema,
+            qualification: self.qualification,
         };
         release.validate()?;
         Ok(release)
