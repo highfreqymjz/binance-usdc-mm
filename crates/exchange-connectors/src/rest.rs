@@ -688,7 +688,7 @@ mod egress_tests {
             assert_eq!(signal.status, status);
             assert_eq!(signal.transport, "rest");
             assert_eq!(signal.host, "demo-fapi.binance.com");
-            assert_eq!(signal.path, "/fapi/v1/instruments");
+            assert_eq!(signal.path, "/fapi/v1/exchangeInfo");
 
             // Sticky: reads, signed reads and mutations are refused locally,
             // on this client and on its clones. Nothing more reaches the edge.

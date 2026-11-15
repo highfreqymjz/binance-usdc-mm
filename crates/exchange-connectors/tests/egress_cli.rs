@@ -108,13 +108,7 @@ fn standing_halt_file_refuses_query_capture_serve_and_watchdog() {
     let path = state.path().join("service.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let output = cli(
-        &[
-            "serve",
-            "--config",
-            path.to_str().unwrap(),
-            "--seconds",
-            "1",
-        ],
+        &["real", "--config", path.to_str().unwrap(), "--seconds", "1"],
         &[],
     );
     assert!(!output.status.success());
@@ -157,13 +151,7 @@ fn serve_under_environment_proxy_is_refused_before_wal_creation() {
     let path = state.path().join("service.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let output = cli(
-        &[
-            "serve",
-            "--config",
-            path.to_str().unwrap(),
-            "--seconds",
-            "1",
-        ],
+        &["real", "--config", path.to_str().unwrap(), "--seconds", "1"],
         &[("https_proxy", "http://127.0.0.1:9")],
     );
     assert!(!output.status.success());

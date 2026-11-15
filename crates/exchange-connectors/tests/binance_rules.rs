@@ -226,13 +226,15 @@ fn documented_commission_rate_is_exact_millibp_and_checks_the_schedule() {
     assert!(check_schedule(&schedule, (2_000, 4_000)).is_err());
     // A taker rate above the schedule's is refused as well.
     assert!(check_schedule(&schedule, (0, 4_500)).is_err());
-    // Market-maker rebate tiers are negative maker rates, -0.1 .. -0.5 bp.
+    // Market-maker rebate tiers are negative maker rates, -0.1 .. -0.5 bp:
+    // read exactly, but new risk requires the account maker fee to be
+    // exactly zero (final design §1.4, §4.5), so only 0 passes the check.
     for (rate, millibp) in [("-0.00001", -100), ("-0.00005", -500), ("0", 0)] {
         let raw = json!({"symbol":"BTCUSDC","makerCommissionRate":rate,
             "takerCommissionRate":"0.0004","rpiCommissionRate":"0.00005"});
         let actual = binance_commission(&b, raw.to_string().as_bytes()).unwrap();
         assert_eq!(actual, (millibp, 4_000));
-        check_schedule(&schedule, actual).unwrap();
+        assert_eq!(check_schedule(&schedule, actual).is_ok(), millibp == 0);
     }
     // A rate finer than 1/1000 bp cannot be held exactly: refused.
     let fine = json!({"symbol":"BTCUSDC","makerCommissionRate":"0.000000015",
