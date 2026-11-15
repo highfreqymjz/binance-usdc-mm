@@ -1,6 +1,6 @@
 # 实施状态：目标与当前 main 的真实差距
 
-本页依据 2026-11-15 分支 `feat/107-one-shadow` 的源码与东京服务器上的实际 Shadow 运行（见文末）；**未连接真实账户、未发送任何订单**。此处所有“已存在”仅指源码结构/入口存在；不能自动提升为可用、已校准、已实测、可盈利。唯一最终目标是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。
+本页部分真实运行记录依据 2026-11-15 分支 `feat/107-one-shadow` 与当时东京 Shadow 实测（见文末），**不是后来文档提交所证明的新 Rust 功能**；在这些证据中未连接真实账户、未发送任何订单。具体实现结论必须绑定对应实际代码 SHA、分支与目标机，不能把未合并 PR 当作 main。此处所有“已存在”仅指源码结构/入口存在；不能自动提升为可用、已校准、已实测、可盈利。唯一最终目标是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。
 
 ## 目前仍存在的代码及缺口
 
@@ -35,6 +35,14 @@
 - [#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109)：唯一真实 no-send Shadow 与 ModelUnavailable。
 - [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) + [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111)：真实执行/FSM/WAL/Watchdog/全面撤险，长期真实订单学习样本、60 秒 Debug 与事故/延迟。
 - [#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) + [#56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) + [#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58)：完整 Linux 发布与模型版本安全、数学/真实协议验收、实际净财富与学习资金账务。
+
+## 2026-11-15 最终数学定稿与 PR 分支边界
+
+- [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 已明确用户授权的**绝对终点 T、清算 g、Post-only/Maker 被动经营边界、方向/持仓时限与风险余额 r**。这些是数学与目标要求，**不是**本仓库已经在目标服务器实现或验收的事实。
+- 同一固定模型语义 `M` 下收到真实市场/自身订单、部分成交或未成交，后验 `b(Z,Θ)` 正常移动并直接评价适用域内 `V^M(t,X,b,r)`；只有模型/后验表示/支持域、授权 T/g、风险合同等变化才需要新继续价值资格与未决订单信念迁移。这与现有点估计静态 Release 的部分实现可能不同，仍是待完成接口。
+- 本轮修订前 main 为 `60234d1`；本轮的 GitHub main **文档提交**不会证明 Rust `Clock.decision_time` 的滚动时钟与固定 T 一致、真实学习闭环已实现、模型更新已安全接入或 Real 已获真实资金资格。上述项目目前均为 `NotVerified`。
+- [草稿 PR #115](https://github.com/highfreqymjz/binance-usdc-mm/pull/115) 截至本次核查为 **Draft／Open／未合并**。PR 描述的结构硬门删除与部分真实留出评分仅属于该分支及指定分量；不能在 main 状态表中按已合并计，也不能由单一市场/延迟分量资格推导自身多档 Fill/条件价格/完整资金与动作域资格。
+- 分别验收市场统计资格、实际自有订单/主动取消条件删失/条件 markout 的真实动作覆盖、可清算财富及方向风险、候选内部值差误差和候选外未知 scope gap。无新增单须区分 `EconomicWait / ModelUnavailable / OutOfDomain / AuthorizationDenied / ProtectiveActionRequired`，不能统一解释为没有盈利机会。
 
 ## 证据声明
 
