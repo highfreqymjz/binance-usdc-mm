@@ -10,7 +10,7 @@
 | 公开 Binance | 协议/WS/REST、Snapshot/Delta、部分账户查询、Session、Canonical Book、WAL 和 Recorder | 所有能够通过 Binance 官方 API 获取的动态规则/费用/资金/订单/低频事实没有完成统一的来源/有效性/缺失处置准入 |
 | Shadow 现状 | 唯一 `shadow` 模式 + 唯一 `mm-shadow-run`/`mm-shadow@`：无 Release 时只读采集，runlog 与退出报告写 `ModelUnavailable`；有 SHA 绑定 Release 时 no-send QVI 候选写 runlog；`real`为 Real 入口 | 完整联合 Release 缺真实校准及误差证据，所以目前只能以 `ModelUnavailable` 只读运行；60 秒滚动日志未做 |
 | QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、价值函数与库存/资金/风险代码已有重要结构 | 真实可识别的联合标记、动作条件执行-价格-财富核、完整继续价值、受约束高成交量目标，以及每层价格/数量/层数/TTL 自适应闭环尚未实证验收 |
-| 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口） | 仍需手写完整 `ReleaseBuild` 模板，从真实数据生成完整联合模型的标准链未实现；公开 L2 无法提供未下单的自有 Fill/queue 标签 |
+| 参数及模型发布 | `exchange-offline export-training → warmup-build → build-release → verify-release`，`mm-warmup@` 在服务器上编排并加载；准入看真实留出段评估（`Qualification`），不看结构 | v1 只覆盖每侧 1 槽、1 手；自有延迟/成交毒性未识别（Real 不放开）；多层挂单、Θ 后验学习、真实订单反馈闭环未做 |
 | Real 执行 | 真实 Binance 下单接口、账户/私有流、命令 FSM、WAL/fencing、watchdog 与部分恢复代码 | 实际账户手续费、限制、真实自有成交/取消竞态、Deadman、全面 Cancel All/条件订单、UNKNOWN、重启、独立保护与残余仓位退出未获端到端验收 |
 | 延迟和日志 | 原始证据和运行日志/WAL、目标主机部署脚手架 | 全阶段 receive→proposal→send/ACK 计时、P99/P99.9、60 秒滚动 Debug、独立 Incident Bundle/自动误差归因未完成 |
 | 部署 | 单 Shadow launcher/unit；`mm-install.sh` 只装 `exchange-connectors`、`exchange-offline` 与脚本；`mm-mkconfig.py` 可写入标明为运维假设的 Shadow 费率表 | 受权 Real、不可变版本包、独立 watchdog 安装升级闭环未完成 |

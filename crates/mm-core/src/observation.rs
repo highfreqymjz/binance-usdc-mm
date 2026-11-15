@@ -100,6 +100,11 @@ pub struct Content {
     pub queue_unknown: [bool; 2],
     /// Always None: no external reference source feeds the kernel.
     pub external_deviation_ticks: Option<f64>,
+    /// Visible depth in lots at the best bid / best ask of the book before
+    /// the batch (index 0 bid, 1 ask); None without a usable book. Not part
+    /// of any signature: it is what a queue-ahead estimate is fitted from.
+    #[serde(default)]
+    pub best_depth_lots: [Option<i64>; 2],
 }
 
 fn side_index(side: i64) -> Result<usize> {
@@ -259,6 +264,10 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
         queue,
         queue_unknown,
         external_deviation_ticks: None,
+        best_depth_lots: [
+            best_bid.map(|(_, q)| q / lot),
+            best_ask.map(|(_, q)| q / lot),
+        ],
     })
 }
 

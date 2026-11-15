@@ -1,0 +1,11 @@
+{
+  "features": [{"QuoteEdge": {"side": 1}}, {"QuoteEdge": {"side": -1}}, "MarkPrice"],
+  "observation": ["Conditioned", "Conditioned", "Conditioned"],
+  "initial": {"mode": 144, "coordinates": [0.0, 0.0, 0.0]},
+  "initial_flow": "market",
+  "support": {"minimum_spread_ticks": 1, "maximum_spread_ticks": 1000000, "maximum_order_lots": 1, "maximum_inventory_lots": 1,
+              "minimum_reference": 1, "maximum_reference": 9007199254740992, "minimum_official_mark": 1, "maximum_official_mark": 9007199254740992,
+              "max_step_seconds": 0.01, "max_steps": 100, "tolerance": 1e-9, "maximum_money_projection_error": 1e-9},
+  "maximum_market_age_ns": 10000000000,
+  "schema": {"version": "warmup-v1", "trade_lots": [2, 5, 20, 100], "imbalance": [-0.6, -0.2, 0.2, 0.6]}
+}

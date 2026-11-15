@@ -357,8 +357,25 @@ impl Catalog {
         }
         Ok(())
     }
+    /// Index in `modes` (this catalog's [`Catalog::modes`]) of the execution
+    /// state `sides` at `inventory_lots`; None when it is outside the catalog.
+    pub fn mode_index(
+        &self,
+        lot: i64,
+        modes: &[CatalogMode],
+        inventory_lots: i64,
+        sides: &[(i8, SideState)],
+    ) -> Option<usize> {
+        if inventory_lots < self.minimum_inventory_lots
+            || inventory_lots > self.maximum_inventory_lots
+        {
+            return None;
+        }
+        let signature = self.signature(lot, inventory_lots, sides).ok()?;
+        modes.iter().position(|m| m.signature == signature)
+    }
     /// Signature of the execution state `sides` at `inventory_lots`.
-    fn signature(
+    pub fn signature(
         &self,
         lot: i64,
         inventory_lots: i64,
@@ -492,7 +509,7 @@ impl Catalog {
     }
     /// The mode right after `commands` of a template are prepared in
     /// `mode`, or why the template is outside the catalog.
-    fn after(
+    pub fn after(
         &self,
         mode: &CatalogMode,
         commands: &[TemplateCommand],

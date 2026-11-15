@@ -77,6 +77,12 @@ pub trait InformationModel {
     /// rank (for example requests remaining). Waiting replenishes resources
     /// through the generator, not through an instantaneous control cycle.
     fn intervention_rank(&self, state: &State) -> Result<u64>;
+    /// True when no operator of the model depends on the time argument
+    /// (viability, boundary, flows, batches): the solver then builds each
+    /// node's generator rows once instead of on every time step.
+    fn time_homogeneous(&self) -> bool {
+        false
+    }
     /// Physical times strictly inside (start, end) that the backward solve
     /// must land on exactly (it shortens a step to reach the next one; CFL
     /// and batch limits still apply). Empty for an ordinary model; the
@@ -811,6 +817,13 @@ fn finite(x: f64) -> Result<f64> {
         Err("HJB-QVI arithmetic overflow".into())
     }
 }
+/// One node's time-independent generator (see `InformationModel::time_homogeneous`).
+#[derive(Default)]
+struct CachedNode {
+    boundary: Option<f64>,
+    rows: Vec<Row>,
+    batches: Vec<BatchAction>,
+}
 struct Row {
     id: String,
     rate: f64,
@@ -1453,6 +1466,69 @@ pub fn solve(
     }
     let truncated = truncation_mask(model, domain)?;
     let states: Vec<_> = (0..n).map(|i| domain.point(i)).collect::<Result<_>>()?;
+    // Time-homogeneous model: every node's generator rows, boundary and
+    // batch actions once, with the largest jump rate and shortest batch the
+    // CFL step needs (identical to recomputing them at every step).
+    let cache = if model.time_homogeneous() {
+        let at = options.start;
+        let mut cached = Vec::with_capacity(n);
+        let (mut maximum, mut minimum_batch) = (0.0_f64, f64::INFINITY);
+        for state in &states {
+            if !model.viable(at, state, false)? {
+                cached.push(CachedNode::default());
+                continue;
+            }
+            if let Some(value) = model.boundary(at, state)? {
+                finite(value)?;
+                cached.push(CachedNode {
+                    boundary: Some(value),
+                    ..CachedNode::default()
+                });
+                continue;
+            }
+            let flows = model.flows(at, state)?;
+            if flows.len() > options.maximum_actions {
+                return Err("excessive HJB action domain".into());
+            }
+            let mut rows = Vec::new();
+            let mut ids = std::collections::BTreeSet::new();
+            for flow in flows {
+                if !ids.insert(flow.id.clone()) {
+                    return Err("duplicate HJB action identity".into());
+                }
+                let row = match row(domain, state, flow, options.maximum_branches, &truncated) {
+                    Ok(row) => row,
+                    Err(error) if unsupported_operator(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                maximum = maximum.max(row.rate);
+                rows.push(row);
+            }
+            let scheduled = model.batches(at, state)?;
+            if scheduled.len() + rows.len() > options.maximum_actions {
+                return Err("excessive joint Bellman action domain".into());
+            }
+            for batch in &scheduled {
+                if batch.id.is_empty()
+                    || !ids.insert(batch.id.clone())
+                    || !batch.duration.is_finite()
+                    || batch.duration <= 0.0
+                    || batch.outcomes.len() > options.maximum_branches
+                {
+                    return Err("invalid scheduled action domain".into());
+                }
+                minimum_batch = minimum_batch.min(batch.duration);
+            }
+            cached.push(CachedNode {
+                boundary: None,
+                rows,
+                batches: scheduled,
+            });
+        }
+        Some((cached, maximum, minimum_batch))
+    } else {
+        None
+    };
     let ranks: Vec<_> = states
         .iter()
         .map(|s| model.intervention_rank(s))
@@ -1514,7 +1590,11 @@ pub fn solve(
                     let at = earlier(dt);
                     let mut maximum: f64 = 0.0;
                     let mut minimum_batch = f64::INFINITY;
-                    for state in &states {
+                    if let Some((_, m, b)) = &cache {
+                        maximum = *m;
+                        minimum_batch = *b;
+                    }
+                    for state in states.iter().filter(|_| cache.is_none()) {
                         if !model.viable(at, state, false)? {
                             continue;
                         }
@@ -1630,7 +1710,11 @@ pub fn solve(
                 let at = earlier(dt);
                 let mut maximum: f64 = 0.0;
                 let mut minimum_batch = f64::INFINITY;
-                for state in &states {
+                if let Some((_, m, b)) = &cache {
+                    maximum = *m;
+                    minimum_batch = *b;
+                }
+                for state in states.iter().filter(|_| cache.is_none()) {
                     if !model.viable(at, state, false)? {
                         continue;
                     }
@@ -1682,10 +1766,15 @@ pub fn solve(
             let mut supported = vec![false; n];
             let mut policy = vec![Choice::Boundary; n];
 
-            let mut all = Vec::with_capacity(n);
+            let mut owned_rows: Vec<Vec<Row>> = Vec::new();
             let mut boundaries = Vec::with_capacity(n);
-            let mut batches = Vec::with_capacity(n);
-            for state in &states {
+            let mut owned_batches: Vec<Vec<BatchAction>> = Vec::new();
+            if let Some((cached, _, _)) = &cache {
+                boundaries.extend(cached.iter().map(|c| c.boundary));
+            }
+            let all = &mut owned_rows;
+            let batches = &mut owned_batches;
+            for state in states.iter().filter(|_| cache.is_none()) {
                 if !model.viable(at, state, false)? {
                     boundaries.push(None);
                     all.push(Vec::new());
@@ -1735,6 +1824,14 @@ pub fn solve(
                 batches.push(scheduled);
                 all.push(compiled);
             }
+            let all: Vec<&[Row]> = match &cache {
+                Some((cached, _, _)) => cached.iter().map(|c| c.rows.as_slice()).collect(),
+                None => owned_rows.iter().map(|r| r.as_slice()).collect(),
+            };
+            let batches: Vec<&[BatchAction]> = match &cache {
+                Some((cached, _, _)) => cached.iter().map(|c| c.batches.as_slice()).collect(),
+                None => owned_batches.iter().map(|b| b.as_slice()).collect(),
+            };
 
             for i in 0..n {
                 if let Some(value) = boundaries[i] {
@@ -1742,7 +1839,7 @@ pub fn solve(
                     supported[i] = true;
                     continue;
                 }
-                for row in &all[i] {
+                for row in all[i] {
                     if !previous_slice_ref.supported[i]
                         || row.destinations.iter().any(|(_, s)| {
                             self_support(domain, s, &previous_slice_ref.supported)
@@ -1776,7 +1873,7 @@ pub fn solve(
                 }
             }
             for i in 0..n {
-                for batch in &batches[i] {
+                for batch in batches[i] {
                     if let Some(value) = output.batch_value(model, at, batch)?
                         && (!supported[i] || value > values[i])
                     {

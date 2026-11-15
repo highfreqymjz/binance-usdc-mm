@@ -63,6 +63,23 @@ enum Mode {
         #[arg(long)]
         structural_only: bool,
     },
+    /// Offline Shadow warm-up: build the complete joint release request from
+    /// an `export-training` dataset of the service's own evidence WAL, the
+    /// service config (its contract and fee schedule) and a mandate. Writes
+    /// a `ReleaseBuild` (`--output`, for `build-release`) and a report.
+    #[cfg(feature = "offline-tools")]
+    WarmupBuild {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        service: PathBuf,
+        #[arg(long)]
+        mandate: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+    },
     /// Offline: fit declared release parameters from a compatible exported
     /// dataset (`release_calibration::Plan` + `export-training` Dataset).
     /// Writes a `ReleaseBuild` (`--output`) and a fit report (`--report`);
@@ -342,6 +359,7 @@ fn run() -> Result<()> {
         Mode::BuildRelease { .. }
             | Mode::VerifyRelease { .. }
             | Mode::CalibrateRelease { .. }
+            | Mode::WarmupBuild { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
@@ -360,6 +378,7 @@ pub fn run_offline() -> Result<()> {
         Mode::BuildRelease { .. }
             | Mode::VerifyRelease { .. }
             | Mode::CalibrateRelease { .. }
+            | Mode::WarmupBuild { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
@@ -423,6 +442,34 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "calibration_version": fitted.calibration_version,
                     "dataset_sha256": fitted.dataset_sha256,
                     "no_data": fitted.no_data,
+                }),
+            )
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::WarmupBuild {
+            dataset,
+            service,
+            mandate,
+            output,
+            report,
+        } => {
+            use exchange_connectors::warmup;
+            let mandate: warmup::Mandate =
+                serde_json::from_slice(&read_bounded(mandate, cli.maximum_bytes)?)
+                    .map_err(|e| format!("{}: {e}", mandate.display()))?;
+            let config = exchange_connectors::daemon::load(service, cli.maximum_bytes)?;
+            let dataset = read_bounded(dataset, cli.maximum_bytes)?;
+            let started = std::time::Instant::now();
+            let (build, fitted) = warmup::build(&dataset, config.core.contract.clone(), mandate)?;
+            write_new_json(output, &build)?;
+            write_new_json(report, &fitted)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "dataset_sha256": fitted.dataset_sha256,
+                    "modes": fitted.modes,
+                    "errors": fitted.errors,
+                    "seconds": started.elapsed().as_secs_f64(),
                 }),
             )
         }

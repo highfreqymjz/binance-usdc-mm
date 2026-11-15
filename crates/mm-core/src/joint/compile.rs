@@ -1502,6 +1502,28 @@ impl Program {
             .fold(0.0_f64, |m, (v, _)| m.max(v.abs()));
         Ok((change, compared, scale))
     }
+    /// Largest value change over the released window when this program is
+    /// re-solved as each of `variants` (the same program with one modelling
+    /// choice moved: a queue-position extreme, a latency prior, a wider
+    /// action set). A positive money amount for a [`DeclaredBound`] whose
+    /// evidence is these re-solves; computed, never typed in.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn resolve_change(&self, base: &Compiled, variants: &[Program], what: &str) -> Result<f64> {
+        if variants.is_empty() {
+            return Err(format!("{what}: no variant to re-solve"));
+        }
+        let (mut change, mut scale) = (0.0_f64, 0.0_f64);
+        for variant in variants {
+            let mut moved = variant.clone();
+            // Every slice, so the base window's times are all covered.
+            moved.clock = None;
+            let other = moved.compile()?;
+            let (c, _, s) = Self::window_change(&base.artifact.value, &other.artifact.value, what)?;
+            change = change.max(c);
+            scale = scale.max(s);
+        }
+        Ok(Self::positive(change, scale))
+    }
     /// A positive amount: `amount`, or the rounding level of the values
     /// when the measured change is exactly zero (a declared term must be
     /// positive; zero would read as an unknown written as zero).

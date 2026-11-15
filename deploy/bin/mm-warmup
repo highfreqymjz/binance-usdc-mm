@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Shadow warm-up release build for one instance (final design §9.2-§9.4),
+# off the hot path: export the instance's own evidence WAL, build the
+# complete joint release from it, verify it, install it beside the WAL and
+# restart the Shadow unit so it resumes with the model. Nothing is sent to
+# the venue; a failure leaves the instance as it was (ModelUnavailable).
+#
+# usage: mm-warmup INSTANCE        (as root; e.g. from mm-warmup@.service)
+#   $MM_STATE_ROOT/INSTANCE/config.json   the Shadow config; its contract must
+#                                         carry the fee schedule fills are valued with
+#   $MM_STATE_ROOT/INSTANCE/warmup/spec.json, mandate.json
+#                                         export spec and mandate (defaults:
+#                                         $MM_SHARE/warmup/*.json, copied on first run)
+#   MM_OFFLINE_BIN (default /opt/mm/bin/exchange-offline), MM_STATE_ROOT
+#   (default /var/lib/mm), MM_SHARE (default /opt/mm/share), MM_USER (default mm)
+set -euo pipefail
+
+instance=${1:?usage: mm-warmup INSTANCE}
+case $instance in
+  '' | */* | .*) echo "mm-warmup: invalid instance name '$instance'" >&2; exit 64 ;;
+esac
+root=${MM_STATE_ROOT:-/var/lib/mm}
+offline=${MM_OFFLINE_BIN:-/opt/mm/bin/exchange-offline}
+share=${MM_SHARE:-/opt/mm/share}
+user=${MM_USER:-mm}
+dir=$root/$instance
+config=$dir/config.json
+work=$dir/warmup
+[[ -f $config ]] || { echo "mm-warmup: $config is missing" >&2; exit 78; }
+symbol=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binding"]["contract"]["identity"]["instrument"])' "$config")
+fee=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["core"]["contract"].get("fee_schedule") is not None)' "$config")
+[[ $fee == True ]] || { echo "mm-warmup: $config has no fee schedule; regenerate it with mm-mkconfig.py --maker-fee-millibp/--taker-fee-millibp" >&2; exit 78; }
+
+as_user() { runuser -u "$user" -- "$@"; }
+low() { nice -n 19 ionice -c 3 "$@"; }
+as_user mkdir -p -m 0750 "$work"
+for f in spec.json mandate.json; do
+  if [[ ! -f $work/$f ]]; then
+    install -o "$user" -g "$user" -m 0640 "$share/warmup/$f" "$work/$f"
+  fi
+done
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+run=$work/$stamp
+as_user mkdir -m 0750 "$run"
+echo "mm-warmup: $instance $symbol: export -> $run"
+low as_user "$offline" --venue binance --symbol "$symbol" export-training \
+  --service "$config" --spec "$work/spec.json" --evidence-wal "$dir/evidence.wal" \
+  --output "$run/dataset.json" --scratch "$run/scratch" >"$run/export.json"
+rm -rf "$run/scratch"
+echo "mm-warmup: build"
+low as_user "$offline" --venue binance --symbol "$symbol" --maximum-bytes 2000000000 warmup-build \
+  --dataset "$run/dataset.json" --service "$config" --mandate "$work/mandate.json" \
+  --output "$run/build.json" --report "$run/report.json" | tee "$run/build.out"
+low as_user "$offline" --venue binance --symbol "$symbol" --maximum-bytes 2000000000 build-release \
+  --input "$run/build.json" --output "$run/release.json"
+low as_user "$offline" --venue binance --symbol "$symbol" --maximum-bytes 2000000000 verify-release \
+  --input "$run/release.json" --structural-only | tee "$run/verify.json"
+
+sha=$(sha256sum "$run/release.json" | cut -d' ' -f1)
+bytes=$(stat -c %s "$run/release.json")
+target=$dir/release-$sha.json
+install -o "$user" -g "$user" -m 0640 "$run/release.json" "$target"
+python3 -I - "$config" "$target" "$sha" "$bytes" <<'PY'
+import json, os, sys
+path, target, sha, size = sys.argv[1:]
+c = json.load(open(path))
+c["model_release_file"] = {"path": target, "sha256": sha, "maximum_bytes": max(int(size) * 2, 1 << 20)}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(c, f, indent=1)
+    f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp, path)
+PY
+chown "$user:$user" "$config"
+echo "mm-warmup: installed $target; restarting mm-shadow@$instance"
+systemctl restart "mm-shadow@$instance"

@@ -180,3 +180,7 @@ pub mod release_calibration;
 /// recording through the production Session (Shadow warm-up / release build).
 #[cfg(feature = "offline-tools")]
 pub mod training_export;
+/// Shadow warm-up build of a complete joint release from the service's own
+/// real evidence (final design §9.2-§9.4).
+#[cfg(feature = "offline-tools")]
+pub mod warmup;

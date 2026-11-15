@@ -1,0 +1,17 @@
+# Shadow warm-up release build of one instance (final design §9.2-§9.4):
+# export its own evidence WAL, build and verify the complete joint release,
+# install it beside the WAL and restart mm-shadow@%i to load it. Runs at the
+# lowest CPU and IO priority so live reception is not starved; sends nothing.
+#   sudo systemctl start mm-warmup@binance-BNBUSDC
+[Unit]
+Description=Shadow warm-up release build %i (offline, no orders)
+Documentation=file:///opt/mm/share/deploy/README.md
+
+[Service]
+Type=oneshot
+Environment=MM_OFFLINE_BIN=/opt/mm/bin/exchange-offline MM_STATE_ROOT=/var/lib/mm MM_SHARE=/opt/mm/share MM_USER=mm
+ExecStart=/opt/mm/bin/mm-warmup %i
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+TimeoutStartSec=6h

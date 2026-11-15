@@ -30,7 +30,18 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 3. 没有合格 Release 时只做无发送采集及非热路径的真实样本统计/显式构建；短预热不足以证明 Hawkes/自有执行核已识别，不允许模板数值填充。需要长期训练证据时独立保留可溯源样本，**不要把 60 秒 Debug 环当成模型数据集**。
 4. Release 包绑定样本/参数、联合财富与成交量控制核、继续价值、风险/动作支持、误差及 hash；经过明确的审核发布后加载。Real 重启**只加载批准的冻结模型**，不后台训练或自动晋级。
 
-离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些步骤不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实数据自动生成完整联合模型尚未实现。
+离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL，导出已观测批次）→ `warmup-build`（从该数据集直接生成完整联合 `ReleaseBuild`）→ `build-release` → `verify-release`。`calibrate-release` 仍可按手写 `Plan` 拟合，但不是预热主路径。
+
+服务器上一条命令完成预热：`sudo systemctl start mm-warmup@<instance>`（`deploy/bin/mm-warmup`，最低 CPU/IO 优先级）。它导出实例自己的 evidence WAL，用 `<instance>/warmup/{spec,mandate}.json`（首次从 `/opt/mm/share/warmup/` 复制）构建、校验，把 release 放进实例目录、写入 `model_release_file`，再重启 `mm-shadow@<instance>`，Shadow 续跑同一 WAL 并加载模型。任何一步失败都保持原状（`ModelUnavailable`）。实例配置必须带费率表（`mm-mkconfig.py --maker-fee-millibp/--taker-fee-millibp`），release 的合约与实例合约必须一致。
+
+`warmup-build` v1 模型（`crates/exchange-connectors/src/warmup.rs` 文件头写全了每个数的来源）：
+- 每侧 1 个挂单槽、1 手（只支持 1 手即满足 minNotional 的品种）、库存 ±1；动作为加入最优价、撤单、等待。
+- 状态轴：两侧 `QuoteEdge` 与主动买/卖 Hawkes 记忆，一个隐藏状态。
+- 主动成交按方向 × 量分箱的标记 Hawkes（留出段对泊松评分）；盘口/ticker/mark 批次作为条件证据。
+- 自有成交 = 对手主动成交量超过前方排队量（真实最优档深度中位数，忽略前方撤单，偏保守）。
+- 命令延迟用实测网络往返作先验，并设下限（默认 20 ms）。
+- 五项误差全部重解得出：statistical 扰动、event_tail 时域加倍、belief_compression 排队两端、structural 延迟 ×0.5/×2、action_restriction 增加落后一档挂单。
+- **自有延迟与自有成交毒性公开数据无法识别，Real 不因该 release 放开。**
 
 ## 真实执行、故障撤单与恢复
 
