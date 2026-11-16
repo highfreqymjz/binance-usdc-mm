@@ -168,6 +168,11 @@ pub struct Slice {
     pub time: f64,
     pub value: Vec<f64>,
     pub supported: Vec<bool>,
+    /// Not stored by the solver: online decisions recompute their
+    /// candidates and never read a stored policy, and one action identity per
+    /// node and slice dominated a release's memory. Empty, or one per node
+    /// in an older artifact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy: Vec<Choice>,
 }
 /// Money (settlement-currency) error budget of a released value function.
@@ -1751,7 +1756,7 @@ pub fn solve(
                 time: end_time,
                 value: terminal,
                 supported: terminal_support,
-                policy: vec![Choice::Terminal; n],
+                policy: Vec::new(),
             });
             previous_slice = Some(output.slices.last().unwrap().clone());
         }
@@ -1831,7 +1836,6 @@ pub fn solve(
             }
             let mut values = vec![f64::NEG_INFINITY; n];
             let mut supported = vec![false; n];
-            let mut policy = vec![Choice::Boundary; n];
 
             let mut owned_rows: Vec<Vec<Row>> = Vec::new();
             let mut boundaries = Vec::with_capacity(n);
@@ -1938,7 +1942,6 @@ pub fn solve(
                     if value > values[i] {
                         values[i] = value;
                         supported[i] = true;
-                        policy[i] = Choice::Wait(row.id.clone());
                     }
                 }
             }
@@ -1949,7 +1952,6 @@ pub fn solve(
                     {
                         values[i] = value;
                         supported[i] = true;
-                        policy[i] = Choice::Wait(batch.id.clone());
                     }
                 }
             }
@@ -2028,7 +2030,6 @@ pub fn solve(
                     if value > values[i] {
                         values[i] = value;
                         supported[i] = true;
-                        policy[i] = Choice::Intervene(intervention.id);
                     }
                 }
             }
@@ -2045,7 +2046,7 @@ pub fn solve(
                     time,
                     value: values,
                     supported,
-                    policy,
+                    policy: Vec::new(),
                 });
                 previous_slice = Some(output.slices.last().unwrap().clone());
             }

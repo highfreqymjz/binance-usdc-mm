@@ -1465,7 +1465,7 @@ impl Artifact {
                 || restricted.slices.iter().any(|s| {
                     !s.time.is_finite()
                         || s.value.len() != s.supported.len()
-                        || s.value.len() != s.policy.len()
+                        || (!s.policy.is_empty() && s.value.len() != s.policy.len())
                         || s.value.iter().any(|v| !v.is_finite())
                 })
             {
@@ -1488,7 +1488,7 @@ impl Artifact {
                 || u.slices.iter().any(|s| {
                     !s.time.is_finite()
                         || s.value.len() != s.supported.len()
-                        || s.value.len() != s.policy.len()
+                        || (!s.policy.is_empty() && s.value.len() != s.policy.len())
                         || s.value.iter().any(|v| !v.is_finite())
                 })
             {
@@ -1525,7 +1525,7 @@ impl Artifact {
                 !s.time.is_finite()
                     || s.value.len() != nodes
                     || s.supported.len() != nodes
-                    || s.policy.len() != nodes
+                    || (!s.policy.is_empty() && s.policy.len() != nodes)
                     || s.value.iter().any(|v| !v.is_finite())
             })
         {
