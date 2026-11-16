@@ -53,9 +53,8 @@ use mm_core::{
             Nonlinear, Reset,
         },
         compile::{
-            AdverseSelection, AdverseSelectionReset, DeclaredBound, EdgeAccounting, EdgeFill,
-            EdgePath, EdgeWealthAttachment, ErrorEstimation, Estimate, MemoryAttachment, ModeSpec,
-            Perturbation, Program,
+            AdverseSelection, AdverseSelectionReset, EdgeAccounting, EdgeFill, EdgePath,
+            EdgeWealthAttachment, ErrorEstimation, Estimate, MemoryAttachment, ModeSpec, Program,
         },
         control::Plan as CommandPlan,
         fitting::{self, DiffusionRequest},
@@ -69,7 +68,7 @@ use mm_core::{
         qvi_runtime::{Binding, Feature, FeatureObservation},
         wealth::Liquidity,
     },
-    observation::{Content, Schema},
+    observation::Schema,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1057,8 +1056,9 @@ pub fn calibrate(
         .ok_or("dataset too short for a train/held-out split")?;
     let mut caveats = vec![
         "own-order queue position, command delays and post-fill displacement are declared priors, not identified by public data: the release is diagnostic and admits no new risk".to_string(),
-        "between receipts, empty-rank and live-order edges of a side diffuse independently".to_string(),
-        "public gap and delayed historical-trade batches carry an uninformative law: they neither move the belief nor the memory".to_string(),
+        "live own orders' edges move with one common mark factor; an empty rank's best edge follows its own fitted OU law, independent of the mark factor".to_string(),
+        "public gap and delayed historical-trade batches have no released law: online they freeze the posterior until it is re-filtered (gap = unknown)".to_string(),
+        "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
     ];
     // Hawkes of aggressor trades.
     let hawkes_plan = HawkesPlan {
@@ -1298,87 +1298,57 @@ pub fn calibrate(
     let action = built
         .program
         .resolve_change(&base, &wider, "action_restriction")?;
-    let evidence = sha256(
-        serde_json::to_string(&(
-            &dataset_sha256,
-            &g.queue_ahead_lots,
-            belief,
-            structural,
-            action,
-        ))
-        .map_err(|e| e.to_string())?
-        .as_bytes(),
-    );
-    let declared = |money: f64, description: &str| {
-        Estimate::Declared(DeclaredBound {
-            money,
-            evidence_sha256: evidence.clone(),
-            description: description.into(),
-        })
+    // Sensitivity scenarios (review of #132, item 8): each re-solve shows
+    // how much the value moves under one chosen alternative, not an upper
+    // bound on the error the term names. The terms stay Unknown, with the
+    // measured change in their reasons.
+    let scenario = |term: &str, change: f64, what: &str| Estimate::Unknown {
+        unknown: format!(
+            "no proven {term} bound; sensitivity scenario ({what}): largest value change \
+             {change:e} on the released window (not a bound)"
+        ),
+    };
+    let statistical = {
+        let se = 1.0 / (hawkes.train_events.max(1) as f64).sqrt();
+        format!(
+            "no proven statistical bound: own fill intensity is a declared queue prior, not \
+             fitted (a 1/sqrt(N) = {se:e} trade-count scale is not its standard error); \
+             OU edge mean standard errors {:?}",
+            mean_reverting
+                .iter()
+                .map(|(axis, fit)| (*axis, fit.theta_se))
+                .collect::<Vec<_>>()
+        )
     };
     let errors = ErrorEstimation {
         maximum_nodes: g.maximum_nodes,
-        action_restriction: declared(action, "re-solve with posting one tick behind the touch added"),
-        belief_compression: declared(
-            belief,
-            "re-solve with every rank's queue ahead at 0 and at twice the declared prior",
+        action_restriction: scenario(
+            "action-scope",
+            action,
+            "posting one tick behind the touch added; every other legal action unsearched",
         ),
-        statistical: Estimate::Perturbation {
-            perturbation: Perturbation {
-                z: g.z,
-                fill_rate_relative_se: 1.0 / (hawkes.train_events.max(1) as f64).sqrt(),
-                drift_mean_se_ticks: (0..2 * g.levels)
-                    .map(|axis| (axis, mean_reverting[if axis < g.levels { 0 } else { 1 }].1.theta_se))
-                    .collect(),
-                evidence_sha256: evidence.clone(),
-                description: "fill intensity relative standard error 1/sqrt(training trades); OU edge mean standard errors".into(),
-            },
+        belief_compression: scenario(
+            "belief-compression",
+            belief,
+            "every rank's queue ahead at 0 and at twice the declared prior",
+        ),
+        statistical: Estimate::Unknown {
+            unknown: statistical,
         },
-        structural: declared(structural, "re-solve with every declared command delay halved and doubled"),
+        structural: scenario(
+            "structural",
+            structural,
+            "every declared command delay halved and doubled",
+        ),
         event_tail: Estimate::Computed {
             computed: mm_core::joint::compile::ComputedTerm::MultiEventStep,
         },
     };
-    let mut program = built.program;
-    let uninformative = |label: &str| MarkedObservation {
-        label: label.into(),
-        kernel: vec![vec![constant(1e-9, g.dimension())]],
-        wealth: vec![vec![constant(0.0, g.dimension())]],
-        reset: identity(0, g.dimension()),
-    };
-    let blank = |kinds: String| Content {
-        kinds,
-        trades: [None, None],
-        fills: [None, None],
-        imbalance: None,
-        queue: [None, None],
-        queue_unknown: [false, false],
-        external_deviation_ticks: None,
-    };
-    let mut side_laws = Vec::new();
-    for source in [
-        "public/depth",
-        "public/aggTrade",
-        "public/bookTicker",
-        "public/markPrice",
-    ] {
-        side_laws.push((
-            g.schema.signature(&blank(format!("public_gap:{source}"))),
-            format!("gap:{source}"),
-        ));
-    }
-    side_laws.push((
-        g.schema.signature(&blank("historical_trade".into())),
-        "historical-trade".into(),
-    ));
-    for (signature, label) in side_laws {
-        batch_labels.insert(signature, Some(label.clone()));
-        for (mi, mode) in program.modes.iter_mut().enumerate() {
-            let mut observation = uninformative(&label);
-            observation.reset.mode = mi;
-            mode.flows[0].observations.push(observation);
-        }
-    }
+    // Public gaps and delayed historical trades get no law (review of
+    // #132, item 8): an artificial rate is not an identified missingness
+    // law. Online such a batch has no label, so the session freezes the
+    // posterior and re-filters (gap = unknown).
+    let program = built.program;
     let catalog = g.catalog()?;
     let modes = catalog.modes(g.contract.units().lot)?;
     let flat = flat_mode(&modes)?;

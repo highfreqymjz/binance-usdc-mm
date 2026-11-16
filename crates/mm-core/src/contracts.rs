@@ -1060,35 +1060,10 @@ impl ModelRelease {
             }
         }
         self.observation_schema.validate()?;
-        if self.artifact.can_add_risk()? {
-            let released = |kind: &str| {
-                self.batch_labels.iter().any(|(signature, label)| {
-                    label.is_some() && crate::observation::kinds(signature) == kind
-                })
-            };
-            for source in [
-                "public/depth",
-                "public/aggTrade",
-                "public/bookTicker",
-                "public/markPrice",
-            ] {
-                if !released(&format!("public_gap:{source}")) {
-                    return Err(format!(
-                        "risk-capable release lacks the gap-observation law for {source}"
-                    ));
-                }
-            }
-            if !self.batch_labels.iter().any(|(signature, label)| {
-                label.is_some()
-                    && crate::observation::kinds(signature)
-                        .split('+')
-                        .any(|kind| kind == "historical_trade")
-            }) {
-                return Err(
-                    "risk-capable release lacks a delayed historical-trade observation law".into(),
-                );
-            }
-        }
+        // A public gap or a delayed historical trade needs no released law:
+        // without one the session freezes the posterior and re-filters (gap
+        // = unknown), which is the safe reading; an artificial rate would be
+        // an unidentified missingness law (review of #132).
         for (signature, label) in &self.batch_labels {
             if label.is_none()
                 && !crate::observation::kinds(signature)
