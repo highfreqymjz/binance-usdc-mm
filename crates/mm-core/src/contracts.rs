@@ -761,6 +761,15 @@ pub struct ModelRelease {
     /// Required content quantization for current released observation law.
     /// Missing schema is not a release and cannot silently use fact-type tags.
     pub observation_schema: crate::observation::Schema,
+    /// Declared bound (ns) on the delivery of an own fill's private
+    /// notification after the public trade that caused it (review of #132
+    /// P0-B). Online, a public trade that could have hit an own order is held
+    /// until the private watermark passes it by this bound and is then
+    /// labelled with the own-fill outcome actually notified (one joint
+    /// event); a fill notified later, or with no held trade, is a model
+    /// fault. Absent: no joint deferral (own fills are then unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_fill_delivery_ns: Option<u64>,
     /// Held-out real-data qualification of each fitted component
     /// ([`ComponentQualification`]); [`ModelRelease::admit`] requires at
     /// least one and every one to pass.
@@ -803,6 +812,7 @@ impl ModelRelease {
             recovery: self.recovery.clone(),
             errors: self.errors.clone(),
             observation_schema: self.observation_schema.clone(),
+            private_fill_delivery_ns: self.private_fill_delivery_ns,
             qualifications: self.qualifications.clone(),
         }
     }
@@ -1138,6 +1148,15 @@ pub struct ReleaseBuild {
     pub errors: crate::joint::compile::ErrorEstimation,
     /// Required observation quantization; no legacy default.
     pub observation_schema: crate::observation::Schema,
+    /// Declared bound (ns) on the delivery of an own fill's private
+    /// notification after the public trade that caused it (review of #132
+    /// P0-B). Online, a public trade that could have hit an own order is held
+    /// until the private watermark passes it by this bound and is then
+    /// labelled with the own-fill outcome actually notified (one joint
+    /// event); a fill notified later, or with no held trade, is a model
+    /// fault. Absent: no joint deferral (own fills are then unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_fill_delivery_ns: Option<u64>,
     /// Component qualifications written by the calibration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifications: Vec<ComponentQualification>,
@@ -1179,6 +1198,7 @@ impl ReleaseBuild {
             maximum_market_age_ns: self.maximum_market_age_ns,
             recovery: self.recovery,
             observation_schema: self.observation_schema,
+            private_fill_delivery_ns: self.private_fill_delivery_ns,
             qualifications: self.qualifications,
         };
         release.admit()?;

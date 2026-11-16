@@ -122,6 +122,10 @@ pub struct Generator {
     pub send_seconds: f64,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
+    /// Declared bound (s) on an own fill's private notification after the
+    /// public trade that caused it; checked online (a later one is a model
+    /// fault).
+    pub fill_notification_seconds: f64,
     /// The joint belief over own-execution parameters (review of #132,
     /// item 4): a finite grid of hypotheses θ_i, each scaling the declared
     /// queue-ahead and command delays, with its prior weight. They are the
@@ -212,6 +216,7 @@ impl Generator {
             .into_iter()
             .all(positive)
             || !positive(self.activation_seconds)
+            || !positive(self.fill_notification_seconds)
             || self.activation_seconds > self.receipt_seconds
             // Every finite trade bin is one quantity (edges 2, 3, …, K): the
             // swept volume and the memory jump are then exact; only the
@@ -2096,6 +2101,9 @@ pub fn calibrate(
         recovery: Some(g.recovery.clone()),
         errors,
         observation_schema: g.schema.clone(),
+        // The declared bound on an own fill's private notification after its
+        // public trade: online joint labelling (P0-B).
+        private_fill_delivery_ns: Some((g.fill_notification_seconds * 1e9) as u64),
         qualifications: vec![],
     };
     let _ = built.fill_labels;

@@ -41,6 +41,9 @@ pub struct Session {
     /// Kernel time of the last Shadow attempt to reactivate retained
     /// statistics (`observe_model`).
     reactivation_attempt_ns: std::cell::Cell<u64>,
+    /// A public trade held for its own-fill notification (P0-B).
+    #[serde(skip)]
+    joint: RefCell<Option<JointPending>>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
@@ -111,6 +114,24 @@ struct ModelIngress {
     #[serde(default)]
     recovery: Option<ModelRecovery>,
     observation_schema: mm_core::observation::Schema,
+    #[serde(default)]
+    private_fill_delivery_ns: Option<u64>,
+}
+/// One batch's model evidence frozen at its arrival (review of #132 P0-B):
+/// its released base label and its delivered features, so a deferred batch
+/// is later fed exactly what was known when it arrived.
+#[derive(Clone)]
+struct Frozen {
+    base: Option<String>,
+    received: mm_core::joint::control::Delivered,
+}
+/// A public trade that could have hit an own order, held until the private
+/// watermark passes its delivery bound, and the batches behind it.
+#[derive(Clone)]
+struct JointPending {
+    trade: Frozen,
+    deadline_ns: u64,
+    queue: Vec<Frozen>,
 }
 
 impl Session {
@@ -137,6 +158,7 @@ impl Session {
             decision_shadow: false,
             shadow_proposal: RefCell::new(None),
             reactivation_attempt_ns: std::cell::Cell::new(0),
+            joint: RefCell::new(None),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
@@ -211,6 +233,7 @@ impl Session {
             maximum_market_age_ns: release.maximum_market_age_ns,
             recovery: release.recovery,
             observation_schema: release.observation_schema,
+            private_fill_delivery_ns: release.private_fill_delivery_ns,
         });
         Ok(())
     }
@@ -272,11 +295,122 @@ impl Session {
         self.observe_model(engine, None, now_ns)?;
         self.refresh_health(engine, now_ns)
     }
+    /// The model's view of one committed batch (or a timer tick).
+    ///
+    /// Joint own-fill observation (review of #132 P0-B): a public trade can
+    /// fill own orders before the account hears of it. With a declared
+    /// delivery bound, a public trade that could have hit an own order is
+    /// held (frozen as it arrived) until the private notification of its
+    /// fill, or the bound, whichever comes first; the batches behind it are
+    /// held in order. A notified fill releases the trade with the own-fill
+    /// outcome (the execution mode the account now confirms: one joint
+    /// event, the private batch itself is not a second one); the bound
+    /// releases it as a trade without own fill. A fill notified with no held
+    /// trade (later than the bound, or unpaired) is a model fault. No
+    /// decision is taken while a trade is held.
     fn observe_model(
         &self,
         engine: &mut Engine,
         signature: Option<&str>,
         now_ns: u64,
+    ) -> Result<()> {
+        let Some(config) = &self.model else {
+            return Ok(());
+        };
+        let Some(bound) = config.private_fill_delivery_ns else {
+            return self.observe_inner(engine, signature, now_ns, None, true);
+        };
+        let kinds = signature.map_or("", mm_core::observation::kinds);
+        let private_fill = kinds.split('+').any(|k| k == "fill");
+        let held = self.joint.borrow_mut().take();
+        if let Some(pending) = held {
+            if private_fill {
+                self.release_joint(engine, pending, now_ns)?;
+                return self.observe_inner(engine, None, now_ns, None, true);
+            }
+            if now_ns < pending.deadline_ns {
+                let mut pending = pending;
+                if let Some(s) = signature {
+                    let base = config
+                        .batch_labels
+                        .get(s)
+                        .ok_or_else(|| {
+                            format!("received batch outside released observation schema: {s}")
+                        })?
+                        .clone();
+                    let received = contracts::delivered(
+                        engine.state(),
+                        now_ns,
+                        &config.support,
+                        config.maximum_market_age_ns,
+                    )?;
+                    pending.queue.push(Frozen { base, received });
+                }
+                *self.joint.borrow_mut() = Some(pending);
+                return Ok(());
+            }
+            // The bound passed without a notification: no own fill.
+            self.release_joint(engine, pending, now_ns)?;
+        } else if private_fill && engine.state().continuous_state.is_some() {
+            engine.apply(Event::ModelFault {
+                reason: "own fill notified with no held public trade (beyond the declared private delivery bound)".into(),
+            })?;
+            return Ok(());
+        }
+        // Hold a public trade that could have hit an own order.
+        if let Some(s) = signature
+            && let Some(Some(label)) = config.batch_labels.get(s)
+            && engine.state().continuous_state.is_some()
+        {
+            let hit = if label.starts_with("tb:") {
+                Some(-1)
+            } else if label.starts_with("ts:") {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(side) = hit
+                && engine
+                    .state()
+                    .orders
+                    .values()
+                    .any(|o| !o.order.terminal && o.order.side == side)
+            {
+                let received = contracts::delivered(
+                    engine.state(),
+                    now_ns,
+                    &config.support,
+                    config.maximum_market_age_ns,
+                )?;
+                *self.joint.borrow_mut() = Some(JointPending {
+                    trade: Frozen {
+                        base: Some(label.clone()),
+                        received,
+                    },
+                    deadline_ns: now_ns.saturating_add(bound),
+                    queue: Vec::new(),
+                });
+                return Ok(());
+            }
+        }
+        self.observe_inner(engine, signature, now_ns, None, true)
+    }
+    /// Feeds a held trade and the batches behind it, as they arrived, with
+    /// the execution mode the account confirms now (no decision).
+    fn release_joint(&self, engine: &mut Engine, pending: JointPending, now_ns: u64) -> Result<()> {
+        self.observe_inner(engine, None, now_ns, Some(pending.trade), false)?;
+        for frozen in pending.queue {
+            self.observe_inner(engine, None, now_ns, Some(frozen), false)?;
+        }
+        Ok(())
+    }
+    fn observe_inner(
+        &self,
+        engine: &mut Engine,
+        signature: Option<&str>,
+        now_ns: u64,
+        frozen: Option<Frozen>,
+        decide: bool,
     ) -> Result<()> {
         let Some(config) = &self.model else {
             return Ok(());
@@ -396,12 +530,15 @@ impl Session {
             };
         }
         let result = (|| -> Result<()> {
-            let received = contracts::delivered(
-                engine.state(),
-                now_ns,
-                &config.support,
-                config.maximum_market_age_ns,
-            )?;
+            let received = match &frozen {
+                Some(f) => f.received.clone(),
+                None => contracts::delivered(
+                    engine.state(),
+                    now_ns,
+                    &config.support,
+                    config.maximum_market_age_ns,
+                )?,
+            };
             let artifact = engine
                 .state()
                 .continuous
@@ -422,15 +559,16 @@ impl Session {
                     .state()
                     .continuous_time
                     .ok_or("posterior time absent")?;
-                let base = match signature {
-                    Some(s) => config
+                let base = match (&frozen, signature) {
+                    (Some(f), _) => f.base.clone(),
+                    (None, Some(s)) => config
                         .batch_labels
                         .get(s)
                         .ok_or_else(|| {
                             format!("received batch outside released observation schema: {s}")
                         })?
                         .clone(),
-                    None => None,
+                    (None, None) => None,
                 };
                 // The label names the execution change the batch caused, and
                 // the flow is the one the last decision left active (the
@@ -481,7 +619,8 @@ impl Session {
                 .ok_or("command id overflow")?;
             // A scheduler that cannot plan (e.g. halted with a pending order) is
             // not model evidence; the driver surfaces it on its own call.
-            if engine.state().authority_faults.is_empty()
+            if decide
+                && engine.state().authority_faults.is_empty()
                 && (self.decision_shadow
                     || matches!(
                         engine.next_work(now_ns, id),
