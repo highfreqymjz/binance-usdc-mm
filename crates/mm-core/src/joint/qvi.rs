@@ -4406,7 +4406,10 @@ mod tests {
         let error = (numerical - exact).abs();
         let bound = value.multi_event_bound;
         assert!(bound > 0.0 && error <= bound, "error {error} bound {bound}");
-        assert!(bound < 1000.0 * error.max(1e-12), "error {error} bound {bound}");
+        assert!(
+            bound < 1000.0 * error.max(1e-12),
+            "error {error} bound {bound}"
+        );
     }
 
     /// The online wait candidate is the hold integral

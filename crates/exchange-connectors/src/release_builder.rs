@@ -95,7 +95,8 @@ pub struct Generator {
     pub maximum_review_seconds: f64,
     /// Order slots per side.
     pub levels: usize,
-    pub order_lots: i64,
+    /// Order sizes (lots) a post, an amend or a reduce may use.
+    pub order_lots: Vec<i64>,
     pub maximum_inventory_lots: i64,
     /// Price offsets (ticks from the touch, 0 joins it, negative behind)
     /// a post may use.
@@ -172,7 +173,9 @@ impl Generator {
         }
         let positive = |x: f64| x.is_finite() && x > 0.0;
         if self.levels == 0
-            || self.order_lots <= 0
+            || self.order_lots.is_empty()
+            || self.order_lots.iter().any(|l| *l <= 0)
+            || self.order_lots.windows(2).any(|w| w[0] >= w[1])
             || self.maximum_inventory_lots <= 0
             || self.post_offsets.is_empty()
             || self.queue_ahead_lots.len() != self.levels
@@ -301,7 +304,7 @@ impl Generator {
         sides.extend(vec![-1i8; self.levels]);
         let mut catalog = Catalog {
             sides,
-            order_lots: vec![self.order_lots],
+            order_lots: self.order_lots.clone(),
             minimum_inventory_lots: -self.maximum_inventory_lots,
             maximum_inventory_lots: self.maximum_inventory_lots,
             structured_modes: vec![],
@@ -549,9 +552,13 @@ fn live_probability(g: &Generator, state: &SideState) -> f64 {
     let (a, r) = (g.activation_seconds, g.receipt_seconds);
     match state {
         SideState::Order { pending, .. } => match pending {
+            // An order with an amend in flight stays live at its old
+            // quantity until the amend takes effect.
             OrderPending::Resting
+            | OrderPending::Amend { .. }
             | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => 1.0,
-            OrderPending::Place(CommandStatus::Attempted) => r / (a + r),
+            OrderPending::Place(CommandStatus::Attempted)
+            | OrderPending::Reduce(CommandStatus::Attempted) => r / (a + r),
             OrderPending::Cancel(CommandStatus::Attempted) => a / (a + r),
             _ => 0.0,
         },
@@ -582,6 +589,8 @@ fn sweep(
     channel: usize,
     bin: usize,
     orders: &[(usize, SideState)],
+    side: i8,
+    inventory: i64,
 ) -> Result<Vec<(Vec<i64>, f64)>> {
     let edges = &g.schema.trade_lots;
     let latent: Vec<usize> = (0..orders.len())
@@ -619,12 +628,25 @@ fn sweep(
     let mut out: BTreeMap<Vec<i64>, f64> = BTreeMap::new();
     for (live_now, weight) in combos {
         let mut ahead_own = 0;
+        // A reduce-only order fills only up to the inventory it reduces
+        // (the venue refuses the rest), shared by the side's reduce orders.
+        let mut reducible = (-i64::from(side) * inventory).max(0);
         let mut starts: Vec<Option<(i64, i64)>> = vec![None; orders.len()];
         for (r, (_, state)) in orders.iter().enumerate() {
             if !live_now[r] {
                 continue;
             }
-            let q = remaining_lots(state);
+            let mut q = remaining_lots(state);
+            if matches!(
+                state,
+                SideState::Order {
+                    reduce_only: true,
+                    ..
+                }
+            ) {
+                q = q.min(reducible);
+                reducible -= q;
+            }
             starts[r] = Some((g.queue_ahead_lots[r] + ahead_own, q));
             ahead_own += q;
         }
@@ -705,7 +727,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let mut resets = Vec::new();
     let mut fill_labels = Vec::new();
     // A fill attachment per (side, rank) for the post templates' links.
-    let mut fill_link: BTreeMap<(i8, usize), WealthLink> = BTreeMap::new();
+    let mut fill_link: BTreeMap<(i8, usize, i64), WealthLink> = BTreeMap::new();
     // The memory jump of a trade label: the bin's one quantity for a
     // finite bin (exact, edges 2, 3, …, K), the training mean for the
     // geometric tail (its jump error is bounded in the calibration caveats).
@@ -781,7 +803,15 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 let mut merged: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
                 for (i, hypothesis) in g.hypotheses.iter().enumerate() {
                     let gi = g.under(hypothesis);
-                    for (fills, p) in sweep(&gi, &law.hawkes, channel, bin, &orders)? {
+                    for (fills, p) in sweep(
+                        &gi,
+                        &law.hawkes,
+                        channel,
+                        bin,
+                        &orders,
+                        hit,
+                        mode.inventory_lots,
+                    )? {
                         merged.entry(fills).or_insert_with(|| vec![0.0; h])[i] += p;
                     }
                 }
@@ -854,7 +884,13 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                 OrderPending::Place(status) => {
                                     SideState::Orphan(CommandKind::Post, status)
                                 }
-                                _ => SideState::Empty,
+                                OrderPending::Amend { status, .. } => {
+                                    SideState::Orphan(CommandKind::Amend, status)
+                                }
+                                OrderPending::Reduce(status) => {
+                                    SideState::Orphan(CommandKind::Reduce, status)
+                                }
+                                OrderPending::Resting => SideState::Empty,
                             }
                         };
                     }
@@ -926,13 +962,18 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         displacement_bp: g.displacement_bp,
                     });
                     fill_labels.push((label.clone(), mi));
-                    // A post links the path on which its whole order
-                    // fills at once (the template proof books its lots).
+                    // A post, amend or reduce of `lots` at a rank links the
+                    // path on which a whole fresh order of that size fills
+                    // at once (the template proof books its lots).
                     for (k, &(r, f)) in filled.iter().enumerate() {
-                        if f != g.order_lots {
+                        let fresh = matches!(
+                            orders[r].1,
+                            SideState::Order { total_lots, filled_lots: 0, .. } if total_lots == f
+                        );
+                        if !fresh {
                             continue;
                         }
-                        fill_link.entry((hit, r)).or_insert(WealthLink {
+                        fill_link.entry((hit, r, f)).or_insert(WealthLink {
                             mode: mi,
                             flow: FLOW.into(),
                             label: label.clone(),
@@ -946,92 +987,121 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         // Command progress (declared delay priors).
         for (slot, (side, state)) in mode.sides.iter().enumerate() {
             let tag = format!("{}{}", side_tag(*side), slot);
-            let order = |pending, total_lots, filled_lots| SideState::Order {
+            let order = |pending, total_lots, filled_lots, reduce_only| SideState::Order {
                 total_lots,
                 filled_lots,
                 pending,
-                reduce_only: false,
+                reduce_only,
             };
+            let largest = *g.order_lots.last().ok_or("no order size")?;
+            let (prepare, send, receipt) = (
+                1.0 / g.prepare_seconds,
+                1.0 / g.send_seconds,
+                1.0 / g.receipt_seconds,
+            );
             let mut moves: Vec<(String, SideState, f64, bool)> = Vec::new();
             match *state {
+                // A held post's size is not in the state: the largest, as
+                // the catalog counts it.
                 SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => moves.push((
                     format!("prepare-{tag}"),
                     order(
                         OrderPending::Place(CommandStatus::Prepared),
-                        g.order_lots,
+                        largest,
                         0,
+                        false,
                     ),
-                    1.0 / g.prepare_seconds,
+                    prepare,
                     false,
                 )),
                 SideState::Orphan(CommandKind::Cancel, CommandStatus::Waiting) => moves.push((
                     format!("prepare-{tag}"),
                     SideState::Orphan(CommandKind::Cancel, CommandStatus::Prepared),
-                    1.0 / g.prepare_seconds,
+                    prepare,
                     false,
                 )),
-                SideState::Orphan(CommandKind::Cancel, CommandStatus::Prepared) => moves.push((
+                SideState::Orphan(kind, CommandStatus::Prepared) => moves.push((
                     format!("send-{tag}"),
-                    SideState::Orphan(CommandKind::Cancel, CommandStatus::Attempted),
-                    1.0 / g.send_seconds,
+                    SideState::Orphan(kind, CommandStatus::Attempted),
+                    send,
                     false,
                 )),
-                SideState::Orphan(_, CommandStatus::Attempted) => moves.push((
-                    format!("receipt-{tag}"),
-                    SideState::Empty,
-                    1.0 / g.receipt_seconds,
-                    false,
-                )),
+                SideState::Orphan(_, CommandStatus::Attempted) => {
+                    moves.push((format!("receipt-{tag}"), SideState::Empty, receipt, false))
+                }
                 SideState::Order {
                     total_lots,
                     filled_lots,
                     pending,
-                    ..
-                } => match pending {
-                    OrderPending::Place(CommandStatus::Prepared) => moves.push((
-                        format!("send-{tag}"),
-                        order(
-                            OrderPending::Place(CommandStatus::Attempted),
-                            total_lots,
-                            filled_lots,
-                        ),
-                        1.0 / g.send_seconds,
-                        false,
-                    )),
-                    OrderPending::Place(CommandStatus::Attempted) => moves.push((
-                        format!("receipt-{tag}"),
-                        order(OrderPending::Resting, total_lots, filled_lots),
-                        1.0 / g.receipt_seconds,
-                        false,
-                    )),
-                    OrderPending::Cancel(CommandStatus::Waiting) => moves.push((
-                        format!("prepare-{tag}"),
-                        order(
-                            OrderPending::Cancel(CommandStatus::Prepared),
-                            total_lots,
-                            filled_lots,
-                        ),
-                        1.0 / g.prepare_seconds,
-                        false,
-                    )),
-                    OrderPending::Cancel(CommandStatus::Prepared) => moves.push((
-                        format!("send-{tag}"),
-                        order(
-                            OrderPending::Cancel(CommandStatus::Attempted),
-                            total_lots,
-                            filled_lots,
-                        ),
-                        1.0 / g.send_seconds,
-                        false,
-                    )),
-                    OrderPending::Cancel(CommandStatus::Attempted) => moves.push((
-                        format!("receipt-{tag}"),
-                        SideState::Empty,
-                        1.0 / g.receipt_seconds,
-                        true,
-                    )),
-                    _ => {}
-                },
+                    reduce_only,
+                } => {
+                    let same = |pending| order(pending, total_lots, filled_lots, reduce_only);
+                    match pending {
+                        OrderPending::Place(CommandStatus::Prepared) => moves.push((
+                            format!("send-{tag}"),
+                            same(OrderPending::Place(CommandStatus::Attempted)),
+                            send,
+                            false,
+                        )),
+                        OrderPending::Reduce(CommandStatus::Prepared) => moves.push((
+                            format!("send-{tag}"),
+                            same(OrderPending::Reduce(CommandStatus::Attempted)),
+                            send,
+                            false,
+                        )),
+                        OrderPending::Place(CommandStatus::Attempted)
+                        | OrderPending::Reduce(CommandStatus::Attempted) => moves.push((
+                            format!("receipt-{tag}"),
+                            same(OrderPending::Resting),
+                            receipt,
+                            false,
+                        )),
+                        OrderPending::Amend {
+                            status: CommandStatus::Prepared,
+                            new_total_lots,
+                        } => moves.push((
+                            format!("send-{tag}"),
+                            same(OrderPending::Amend {
+                                status: CommandStatus::Attempted,
+                                new_total_lots,
+                            }),
+                            send,
+                            false,
+                        )),
+                        // The amend's receipt: the order now has its new
+                        // quantity at the same price.
+                        OrderPending::Amend {
+                            status: CommandStatus::Attempted,
+                            new_total_lots,
+                        } => moves.push((
+                            format!("receipt-{tag}"),
+                            order(
+                                OrderPending::Resting,
+                                new_total_lots,
+                                filled_lots,
+                                reduce_only,
+                            ),
+                            receipt,
+                            false,
+                        )),
+                        OrderPending::Cancel(CommandStatus::Waiting) => moves.push((
+                            format!("prepare-{tag}"),
+                            same(OrderPending::Cancel(CommandStatus::Prepared)),
+                            prepare,
+                            false,
+                        )),
+                        OrderPending::Cancel(CommandStatus::Prepared) => moves.push((
+                            format!("send-{tag}"),
+                            same(OrderPending::Cancel(CommandStatus::Attempted)),
+                            send,
+                            false,
+                        )),
+                        OrderPending::Cancel(CommandStatus::Attempted) => {
+                            moves.push((format!("receipt-{tag}"), SideState::Empty, receipt, true))
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
             for (base, next, rate, removes) in moves {
@@ -1113,47 +1183,145 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 Vec<(i8, SideState)>,
                 Option<(usize, f64)>,
             )> = Vec::new();
+            let empty_slot = mode
+                .sides
+                .iter()
+                .position(|(s, state)| *s == side && *state == SideState::Empty);
+            // Posts: every size and offset at the next rank.
             if orders.len() < g.levels
-                && let Some(link) = fill_link.get(&(side, orders.len()))
-                && let Some(slot) = mode
-                    .sides
-                    .iter()
-                    .position(|(s, state)| *s == side && *state == SideState::Empty)
+                && let Some(slot) = empty_slot
             {
-                for &offset in &g.post_offsets {
+                for &lots in &g.order_lots {
+                    let Some(link) = fill_link.get(&(side, orders.len(), lots)) else {
+                        continue;
+                    };
+                    for &offset in &g.post_offsets {
+                        let mut sides = mode.sides.clone();
+                        sides[slot].1 = SideState::Order {
+                            total_lots: lots,
+                            filled_lots: 0,
+                            pending: OrderPending::Place(CommandStatus::Prepared),
+                            reduce_only: false,
+                        };
+                        let axis = g.edge_axis(side, orders.len());
+                        actions.push((
+                            format!(
+                                "post-{}{}x{lots}{}",
+                                side_tag(side),
+                                orders.len(),
+                                if offset == 0 {
+                                    String::new()
+                                } else {
+                                    format!("{offset:+}")
+                                }
+                            ),
+                            TemplateCommand {
+                                action: TemplateAction::Post {
+                                    side,
+                                    price: Price {
+                                        axis,
+                                        offset_ticks: offset,
+                                    },
+                                    lots,
+                                },
+                                wealth_links: vec![link.clone()],
+                            },
+                            sides,
+                            Some((axis, -(f64::from(side) * offset as f64))),
+                        ));
+                    }
+                }
+            }
+            // Authorized protective reduce: a reduce-only order at the touch
+            // on the side that reduces the inventory, never past it, with no
+            // order on the side that would add to it (the catalog's reduce
+            // rule).
+            let reduces = -i64::from(side) * mode.inventory_lots > 0;
+            let opposite_orders = !live(mode, -side).is_empty();
+            if reduces
+                && !opposite_orders
+                && orders.len() < g.levels
+                && let Some(slot) = empty_slot
+            {
+                let outstanding: i64 = orders.iter().map(|(_, st)| remaining_lots(st)).sum();
+                for &lots in &g.order_lots {
+                    if outstanding + lots > mode.inventory_lots.abs() {
+                        continue;
+                    }
+                    let Some(link) = fill_link.get(&(side, orders.len(), lots)) else {
+                        continue;
+                    };
                     let mut sides = mode.sides.clone();
                     sides[slot].1 = SideState::Order {
-                        total_lots: g.order_lots,
+                        total_lots: lots,
                         filled_lots: 0,
-                        pending: OrderPending::Place(CommandStatus::Prepared),
-                        reduce_only: false,
+                        pending: OrderPending::Reduce(CommandStatus::Prepared),
+                        reduce_only: true,
                     };
                     let axis = g.edge_axis(side, orders.len());
                     actions.push((
-                        format!(
-                            "post-{}{}{}",
-                            side_tag(side),
-                            orders.len(),
-                            if offset == 0 {
-                                String::new()
-                            } else {
-                                format!("{offset:+}")
-                            }
-                        ),
+                        format!("reduce-{}{}x{lots}", side_tag(side), orders.len()),
                         TemplateCommand {
-                            action: TemplateAction::Post {
+                            action: TemplateAction::Reduce {
                                 side,
+                                lots,
                                 price: Price {
                                     axis,
-                                    offset_ticks: offset,
+                                    offset_ticks: 0,
                                 },
-                                lots: g.order_lots,
                             },
                             wealth_links: vec![link.clone()],
                         },
                         sides,
-                        Some((axis, -(f64::from(side) * offset as f64))),
+                        Some((axis, 0.0)),
                     ));
+                }
+            }
+            // Amends: a resting order's quantity to another size above its
+            // fills, at the same price.
+            for (rank, (slot, state)) in orders.iter().enumerate() {
+                if let SideState::Order {
+                    total_lots,
+                    filled_lots,
+                    pending: OrderPending::Resting,
+                    reduce_only: false,
+                } = *state
+                {
+                    for &lots in &g.order_lots {
+                        if lots == total_lots || lots <= filled_lots {
+                            continue;
+                        }
+                        let Some(link) = fill_link.get(&(side, rank, lots)) else {
+                            continue;
+                        };
+                        let mut sides = mode.sides.clone();
+                        sides[*slot].1 = SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending: OrderPending::Amend {
+                                status: CommandStatus::Prepared,
+                                new_total_lots: lots,
+                            },
+                            reduce_only: false,
+                        };
+                        let axis = g.edge_axis(side, rank);
+                        actions.push((
+                            format!("amend-{}{rank}x{lots}", side_tag(side)),
+                            TemplateCommand {
+                                action: TemplateAction::Amend {
+                                    slot: Slot { side, index: rank },
+                                    price: Price {
+                                        axis,
+                                        offset_ticks: 0,
+                                    },
+                                    total_lots: lots,
+                                },
+                                wealth_links: vec![link.clone()],
+                            },
+                            sides,
+                            Some((axis, 0.0)),
+                        ));
+                    }
                 }
             }
             for (rank, (slot, state)) in orders.iter().enumerate() {
@@ -1161,7 +1329,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     total_lots,
                     filled_lots,
                     pending: OrderPending::Resting,
-                    ..
+                    reduce_only,
                 } = *state
                 {
                     let mut sides = mode.sides.clone();
@@ -1169,7 +1337,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         total_lots,
                         filled_lots,
                         pending: OrderPending::Cancel(CommandStatus::Prepared),
-                        reduce_only: false,
+                        reduce_only,
                     };
                     actions.push((
                         format!("cancel-{}{rank}", side_tag(side)),
@@ -1280,7 +1448,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             end,
             time_step: g.time_step_seconds,
             maximum_steps: g.maximum_steps,
-            maximum_actions: 4 * g.levels + 4,
+            // Per side: posts (sizes × offsets), reduces (sizes), amends
+            // (ranks × sizes) and cancels (ranks); plus the flows.
+            maximum_actions: {
+                let sizes = g.order_lots.len();
+                2 * (sizes * g.post_offsets.len() + sizes + g.levels * sizes + g.levels) + 4
+            },
             maximum_branches: 64,
             cfl: 0.5,
         },
@@ -1793,7 +1966,7 @@ pub fn calibrate(
         action_restriction: scenario(
             "action-scope",
             action,
-            "posting one tick behind the touch added; every other legal action unsearched",
+            "posting one tick behind the touch added; out of the released action set: price amends, atomic replace, taker reduce, concurrent commands on one side (sequential policy class), sizes outside order_lots",
         ),
         belief_compression: scenario(
             "belief-compression",

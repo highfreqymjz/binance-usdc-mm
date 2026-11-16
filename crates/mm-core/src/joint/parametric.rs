@@ -356,6 +356,11 @@ impl Catalog {
             SideState::Orphan(CommandKind::Cancel, CommandStatus::Waiting),
             SideState::Orphan(CommandKind::Cancel, Prepared),
             SideState::Orphan(CommandKind::Cancel, Attempted),
+            // An amend or a reduce-only place whose order filled before the
+            // command's receipt.
+            SideState::Orphan(CommandKind::Amend, Prepared),
+            SideState::Orphan(CommandKind::Amend, Attempted),
+            SideState::Orphan(CommandKind::Reduce, Attempted),
         ];
         for &total_lots in &self.order_lots {
             states.push(SideState::Order {
@@ -364,20 +369,50 @@ impl Catalog {
                 pending: OrderPending::Place(Prepared),
                 reduce_only: false,
             });
+            // A protective reduce-only order: prepared, then like a place.
+            states.push(SideState::Order {
+                total_lots,
+                filled_lots: 0,
+                pending: OrderPending::Reduce(Prepared),
+                reduce_only: true,
+            });
             for filled_lots in 0..total_lots {
-                for pending in [
-                    OrderPending::Place(Attempted),
-                    OrderPending::Resting,
-                    OrderPending::Cancel(CommandStatus::Waiting),
-                    OrderPending::Cancel(Prepared),
-                    OrderPending::Cancel(Attempted),
+                for (pending, reduce_only) in [
+                    (OrderPending::Place(Attempted), false),
+                    (OrderPending::Resting, false),
+                    (OrderPending::Cancel(CommandStatus::Waiting), false),
+                    (OrderPending::Cancel(Prepared), false),
+                    (OrderPending::Cancel(Attempted), false),
+                    (OrderPending::Reduce(Attempted), true),
+                    (OrderPending::Resting, true),
+                    (OrderPending::Cancel(CommandStatus::Waiting), true),
+                    (OrderPending::Cancel(Prepared), true),
+                    (OrderPending::Cancel(Attempted), true),
                 ] {
                     states.push(SideState::Order {
                         total_lots,
                         filled_lots,
                         pending,
-                        reduce_only: false,
+                        reduce_only,
                     });
+                }
+                // An amend of the order's quantity to another catalog size
+                // above its fills.
+                for &new_total_lots in &self.order_lots {
+                    if new_total_lots == total_lots || new_total_lots <= filled_lots {
+                        continue;
+                    }
+                    for status in [Prepared, Attempted] {
+                        states.push(SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending: OrderPending::Amend {
+                                status,
+                                new_total_lots,
+                            },
+                            reduce_only: false,
+                        });
+                    }
                 }
             }
         }
@@ -618,6 +653,13 @@ impl Catalog {
         let largest = self.order_lots.iter().copied().max().unwrap_or(0);
         let remaining = |state: &SideState| -> i64 {
             match state {
+                // A pending amend may take effect: the larger quantity.
+                SideState::Order {
+                    total_lots,
+                    filled_lots,
+                    pending: OrderPending::Amend { new_total_lots, .. },
+                    ..
+                } => (*total_lots).max(*new_total_lots) - filled_lots,
                 SideState::Order {
                     total_lots,
                     filled_lots,
