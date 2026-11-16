@@ -47,13 +47,26 @@ pub struct Jump {
     pub destination: State,
     pub wealth_change: f64,
 }
+/// One common Brownian factor of a flow (see `Flow::factors`).
+#[derive(Debug, Clone)]
+pub struct Factor {
+    pub loadings: Vec<f64>,
+    pub variance: f64,
+}
 #[derive(Debug, Clone)]
 pub struct Flow {
     pub id: String,
     pub drift: Vec<f64>,
-    /// Diagonal instantaneous covariance. Correlated factors must first be
-    /// represented in a basis admitting a positive monotone stencil.
+    /// Diagonal instantaneous covariance. Correlated motion goes in
+    /// `factors`, not here.
     pub variance: Vec<f64>,
+    /// Common factors: each moves every coordinate with a nonzero loading
+    /// by the same scalar Brownian increment, so the instantaneous
+    /// covariance adds σ²·u·uᵀ (u the loadings). Several own orders at
+    /// fixed prices all move with the reference price: their price
+    /// differences then have zero variance, which independent per-axis
+    /// diffusion would not keep.
+    pub factors: Vec<Factor>,
     pub jumps: Vec<Jump>,
     pub wealth_rate: f64,
     /// Drift of the implicit last posterior mass p_n = 1 − Σ_{i<n} p_i,
@@ -65,6 +78,18 @@ pub struct Flow {
     /// the face never reads as moving outward, whatever the size of the
     /// rounding of −Σ b_i.
     pub implicit_drift: Option<f64>,
+}
+impl Flow {
+    /// Instantaneous variance of coordinate `d`: its own plus every
+    /// factor's σ²·u_d².
+    pub fn marginal_variance(&self, d: usize) -> f64 {
+        self.variance[d]
+            + self
+                .factors
+                .iter()
+                .map(|f| f.variance * f.loadings.get(d).map_or(0.0, |u| u * u))
+                .sum::<f64>()
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Intervention {
@@ -100,8 +125,9 @@ pub trait InformationModel {
     /// through the generator, not through an instantaneous control cycle.
     fn intervention_rank(&self, state: &State) -> Result<u64>;
     /// True when no operator of the model depends on the time argument
-    /// (viability, boundary, flows, batches): the solver then builds each
-    /// node's generator rows once instead of on every time step.
+    /// (viability, boundary, flows, batches, interventions): the solver then
+    /// builds each node's generator rows and intervention laws once instead
+    /// of on every time step.
     fn time_homogeneous(&self) -> bool {
         false
     }
@@ -275,6 +301,10 @@ pub enum ErrorSource {
         observed_change: f64,
         factor: f64,
     },
+    /// The solve's own multi-event bound (`ValueFunction::multi_event_bound`):
+    /// a fixed-T window ending at T truncates no horizon, but the explicit
+    /// step's at-most-one-event approximation is not exact. `money ≥ bound`.
+    MultiEventStep { bound: f64 },
     /// A bound the solver cannot compute (statistical, structural, ...),
     /// declared by the release. Must be strictly positive: a declared zero is
     /// indistinguishable from an unknown written as zero.
@@ -358,6 +388,12 @@ impl ErrorTerm {
                     extended_axes.is_empty(),
                     exit.as_ref().map_or(0.0, |e| e.amplitude * e.probability),
                 )
+            }
+            ErrorSource::MultiEventStep { bound } => {
+                if !bound.is_finite() || *bound < 0.0 || self.money <= 0.0 || self.money < *bound {
+                    return Err("multi-event step term does not match its bound".into());
+                }
+                Ok(())
             }
             ErrorSource::Declared {
                 evidence_sha256,
@@ -464,9 +500,24 @@ pub struct ValueFunction {
     /// certified for admitting new risk (`ReadinessCertificate::value`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub off_mesh_exclusions: u64,
+    /// Sup-norm bound (money) on what the explicit step (at most one event
+    /// of the mesh chain per step) loses against the exact evolution of the
+    /// same mesh chain under the same actions held over each step, summed
+    /// over the solve's steps. For a generator L of total rate ≤ λ,
+    /// ‖Lg‖ ≤ λ·osc g, so ‖(e^{dt·L} − I − dt·L)V‖ ≤ osc V·(e^{2λdt} − 1 −
+    /// 2λdt)/2 and the reward integral is off by at most osc r·((e^{2λdt} −
+    /// 1)/(2λ) − dt)/2; the Bellman maximum and the intervention closure are
+    /// non-expansive, so the steps add. It does not cover the mesh
+    /// (interpolation) error or interventions between steps (reviews are
+    /// discrete online too).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub multi_event_bound: f64,
 }
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 impl Domain {
     pub fn size(&self) -> Result<usize> {
@@ -881,6 +932,96 @@ struct CachedNode {
     boundary: Option<f64>,
     rows: Vec<Row>,
     batches: Vec<BatchAction>,
+    interventions: Vec<PreparedIntervention>,
+}
+/// One outcome of a same-time intervention, checked and located on the
+/// mesh: its interpolation stencil, or off the mesh where the model lets the
+/// action be dropped there.
+enum PreparedOutcome {
+    OnMesh {
+        probability: f64,
+        reward: f64,
+        stencil: Vec<(usize, f64)>,
+    },
+    OffMesh,
+}
+/// A node's same-time intervention with every outcome prepared (law,
+/// normalization and rank checked once).
+struct PreparedIntervention {
+    outcomes: Vec<PreparedOutcome>,
+}
+/// The interventions of node `i` at `at`, checked and located on the mesh
+/// (empty where the node is a boundary or not viable). Shared by the cache
+/// of a time-homogeneous model and the per-step build of any other.
+#[cfg(any(feature = "offline-model-tools", test))]
+fn prepare_interventions(
+    model: &impl InformationModel,
+    domain: &Domain,
+    options: &Options,
+    at: f64,
+    state: &State,
+    ranks: &[u64],
+    i: usize,
+) -> Result<Vec<PreparedIntervention>> {
+    let interventions = model.interventions(at, state)?;
+    if interventions.len() > options.maximum_actions {
+        return Err("intervention action capacity exceeded".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut prepared = Vec::with_capacity(interventions.len());
+    for intervention in interventions {
+        if intervention.id.is_empty()
+            || !ids.insert(intervention.id.clone())
+            || intervention.outcomes.is_empty()
+            || intervention.outcomes.len() > options.maximum_branches
+        {
+            return Err("invalid intervention domain".into());
+        }
+        let mut mass = 0.0;
+        let mut outcomes = Vec::with_capacity(intervention.outcomes.len());
+        for (probability, destination, reward) in intervention.outcomes {
+            if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
+                return Err("invalid intervention outcome".into());
+            }
+            mass += probability;
+            // A finite outcome off the mesh cannot be valued without
+            // extrapolation: where the model allows it the action is not
+            // available here; otherwise (the no-new-risk baseline) the mesh
+            // is too small.
+            let stencil = match domain.weights_on_valid_mesh(&destination) {
+                Ok(stencil) => stencil,
+                Err(error)
+                    if error == OUTSIDE_SUPPORT
+                        && !model.drops_off_mesh_interventions(state, &intervention.id)? =>
+                {
+                    return Err(format!(
+                        "intervention {} leaves the value mesh where it may not be dropped (no-new-risk action); widen the mesh",
+                        intervention.id
+                    ));
+                }
+                Err(error) if error == OUTSIDE_SUPPORT => {
+                    outcomes.push(PreparedOutcome::OffMesh);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
+                return Err(
+                    "instantaneous control cycle or missing resource-state augmentation".into(),
+                );
+            }
+            outcomes.push(PreparedOutcome::OnMesh {
+                probability,
+                reward,
+                stencil,
+            });
+        }
+        if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
+            return Err("intervention law is not normalized".into());
+        }
+        prepared.push(PreparedIntervention { outcomes });
+    }
+    Ok(prepared)
 }
 struct Row {
     id: String,
@@ -1166,6 +1307,77 @@ fn row(
             }
         }
     }
+    // Common factors: σ²·(u·∇)² discretized along u (Kushner's chain): the
+    // state moves to x + h₊·u or x − h₋·u, h± the step along ±u to the first
+    // mesh level (or virtual node beyond a truncated end) of any coordinate
+    // it moves, at rates σ²/(h±(h₊ + h₋)). The first moment is 0, the second
+    // σ²·u·uᵀ, and every coordinate moves by the same multiple of its
+    // loading: differences of coordinates with equal loadings stay fixed.
+    // A destination off the mesh in the other loaded coordinates is valued
+    // by the positive interpolation stencil (monotone).
+    for factor in &flow.factors {
+        if factor.loadings.len() != domain.axes.len()
+            || factor.loadings.iter().any(|u| !u.is_finite())
+            || !factor.variance.is_finite()
+            || factor.variance < 0.0
+        {
+            return Err("invalid common factor".into());
+        }
+        if factor.variance == 0.0 || factor.loadings.iter().all(|u| *u == 0.0) {
+            continue;
+        }
+        if factor.loadings[..simplex].iter().any(|u| *u != 0.0) {
+            return Err("common factor on a posterior coordinate".into());
+        }
+        let mut steps = [f64::INFINITY; 2];
+        for (k, sign) in [-1.0_f64, 1.0].into_iter().enumerate() {
+            for (d, axis) in domain.axes.iter().enumerate() {
+                let u = factor.loadings[d] * sign;
+                if u == 0.0 {
+                    continue;
+                }
+                let x = state.coordinates[d];
+                let n = axis.len();
+                let distance = if u > 0.0 {
+                    axis.iter()
+                        .find(|v| **v > x)
+                        .map(|v| *v - x)
+                        .or_else(|| (cut(d) && x == axis[n - 1]).then(|| axis[n - 1] - axis[n - 2]))
+                } else {
+                    axis.iter()
+                        .rev()
+                        .find(|v| **v < x)
+                        .map(|v| x - *v)
+                        .or_else(|| (cut(d) && x == axis[0]).then(|| axis[1] - axis[0]))
+                }
+                .ok_or("outward generator at unresolved truncation boundary")?;
+                steps[k] = steps[k].min(distance / u.abs());
+            }
+        }
+        let (down, up) = (steps[0], steps[1]);
+        if !(down.is_finite() && up.is_finite() && down > 0.0 && up > 0.0) {
+            return Err("invalid common factor step".into());
+        }
+        for (step, sign) in [(down, -1.0_f64), (up, 1.0)] {
+            let intensity = finite(factor.variance / (step * (down + up)))?;
+            let destination = State {
+                mode: state.mode,
+                coordinates: state
+                    .coordinates
+                    .iter()
+                    .zip(&factor.loadings)
+                    .map(|(x, u)| x + sign * step * u)
+                    .collect(),
+            };
+            if domain.exits(&destination, truncated)? {
+                exits.push((intensity, destination));
+            } else {
+                domain.weights(&destination)?;
+                destinations.push((intensity, destination));
+            }
+            rate += intensity;
+        }
+    }
     for jump in flow.jumps {
         if !jump.intensity.is_finite() || jump.intensity < 0.0 || !jump.wealth_change.is_finite() {
             return Err("invalid marked jump law".into());
@@ -1416,7 +1628,7 @@ pub fn exit_bound(
                 for axis in &mut axes {
                     let (mean, square, down, up) = moments(node, &moves, axis.axis);
                     let drift = flow.drift[axis.axis];
-                    let variance = flow.variance[axis.axis];
+                    let variance = flow.marginal_variance(axis.axis);
                     let b = drift + mean;
                     let s = variance + square;
                     if !b.is_finite() || !s.is_finite() {
@@ -1534,14 +1746,19 @@ pub fn solve(
     }
     let truncated = truncation_mask(model, domain)?;
     let states: Vec<_> = (0..n).map(|i| domain.point(i)).collect::<Result<_>>()?;
-    // Time-homogeneous model: every node's generator rows, boundary and
-    // batch actions once, with the largest jump rate and shortest batch the
-    // CFL step needs (identical to recomputing them at every step).
+    let ranks: Vec<_> = states
+        .iter()
+        .map(|s| model.intervention_rank(s))
+        .collect::<Result<_>>()?;
+    // Time-homogeneous model: every node's generator rows, boundary, batch
+    // actions and intervention laws once, with the largest jump rate and
+    // shortest batch the CFL step needs (identical to recomputing them at
+    // every step).
     let cache = if model.time_homogeneous() {
         let at = options.start;
         let mut cached = Vec::with_capacity(n);
         let (mut maximum, mut minimum_batch) = (0.0_f64, f64::INFINITY);
-        for state in &states {
+        for (i, state) in states.iter().enumerate() {
             if !model.viable(at, state, false)? {
                 cached.push(CachedNode::default());
                 continue;
@@ -1587,20 +1804,19 @@ pub fn solve(
                 }
                 minimum_batch = minimum_batch.min(batch.duration);
             }
+            let interventions =
+                prepare_interventions(model, domain, options, at, state, &ranks, i)?;
             cached.push(CachedNode {
                 boundary: None,
                 rows,
                 batches: scheduled,
+                interventions,
             });
         }
         Some((cached, maximum, minimum_batch))
     } else {
         None
     };
-    let ranks: Vec<_> = states
-        .iter()
-        .map(|s| model.intervention_rank(s))
-        .collect::<Result<_>>()?;
     let mut closure_order: Vec<_> = (0..n).collect();
     closure_order.sort_by_key(|&i| ranks[i]);
     let mut output = ValueFunction {
@@ -1610,6 +1826,7 @@ pub fn solve(
         largest_exit_rate: 0.0,
         error: ErrorBudget::unknown(),
         off_mesh_exclusions: 0,
+        multi_event_bound: 0.0,
     };
 
     let mut times: Vec<f64> = match fixed_times {
@@ -1904,6 +2121,28 @@ pub fn solve(
                 None => owned_batches.iter().map(|b| b.as_slice()).collect(),
             };
 
+            // The step's multi-event bound (`ValueFunction::multi_event_bound`):
+            // largest total rate, oscillation of the continuation (supported
+            // previous values and exit values) and of the reward rates.
+            let mut lambda: f64 = 0.0;
+            let (mut reward_low, mut reward_high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..n {
+                if boundaries[i].is_some() {
+                    continue;
+                }
+                for row in all[i] {
+                    lambda = lambda.max(row.rate);
+                    reward_low = reward_low.min(row.reward);
+                    reward_high = reward_high.max(row.reward);
+                }
+            }
+            let (mut value_low, mut value_high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..n {
+                if previous_slice_ref.supported[i] {
+                    value_low = value_low.min(previous[i]);
+                    value_high = value_high.max(previous[i]);
+                }
+            }
             for i in 0..n {
                 if let Some(value) = boundaries[i] {
                     values[i] = value;
@@ -1931,7 +2170,12 @@ pub fn solve(
                     let mut exits_known = true;
                     for (rate, destination) in &row.exits {
                         match model.exit_value(at, destination)? {
-                            Some(exit) => value += dt * rate * finite(exit)?,
+                            Some(exit) => {
+                                let exit = finite(exit)?;
+                                value_low = value_low.min(exit);
+                                value_high = value_high.max(exit);
+                                value += dt * rate * exit
+                            }
                             None => exits_known = false,
                         }
                     }
@@ -1945,6 +2189,12 @@ pub fn solve(
                     }
                 }
             }
+            if lambda > 0.0 && value_high >= value_low && reward_high >= reward_low {
+                let x = 2.0 * lambda * dt;
+                let step = (value_high - value_low) * (x.exp_m1() - x) / 2.0
+                    + (reward_high - reward_low) * (x.exp_m1() / (2.0 * lambda) - dt) / 2.0;
+                output.multi_event_bound = finite(output.multi_event_bound + step.max(0.0))?;
+            }
             for i in 0..n {
                 for batch in batches[i] {
                     if let Some(value) = output.batch_value(model, at, batch)?
@@ -1956,72 +2206,43 @@ pub fn solve(
                 }
             }
             for &i in &closure_order {
-                if boundaries[i].is_some() || !model.viable(at, &states[i], false)? {
+                if boundaries[i].is_some() {
                     continue;
                 }
-                let interventions = model.interventions(at, &states[i])?;
-                if interventions.len() > options.maximum_actions {
-                    return Err("intervention action capacity exceeded".into());
-                }
-                let mut ids = std::collections::BTreeSet::new();
-                for intervention in interventions {
-                    if intervention.id.is_empty()
-                        || !ids.insert(intervention.id.clone())
-                        || intervention.outcomes.is_empty()
-                        || intervention.outcomes.len() > options.maximum_branches
-                    {
-                        return Err("invalid intervention domain".into());
+                let built;
+                let interventions: &[PreparedIntervention] = match &cache {
+                    Some((cached, _, _)) => &cached[i].interventions,
+                    None => {
+                        if !model.viable(at, &states[i], false)? {
+                            continue;
+                        }
+                        built = prepare_interventions(
+                            model, domain, options, at, &states[i], &ranks, i,
+                        )?;
+                        &built
                     }
-                    let mut mass = 0.0;
+                };
+                for intervention in interventions {
                     let mut value = 0.0;
                     let mut supported_outcomes = true;
-                    for (probability, destination, reward) in intervention.outcomes {
-                        if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
-                            return Err("invalid intervention outcome".into());
-                        }
-                        // A finite outcome off the mesh cannot be valued
-                        // without extrapolation: where the model allows it
-                        // the action is not available here; otherwise (the
-                        // no-new-risk baseline) the mesh is too small.
-                        let stencil = match domain.weights_on_valid_mesh(&destination) {
-                            Ok(stencil) => stencil,
-                            Err(error)
-                                if error == OUTSIDE_SUPPORT
-                                    && !model.drops_off_mesh_interventions(
-                                        &states[i],
-                                        &intervention.id,
-                                    )? =>
-                            {
-                                return Err(format!(
-                                    "intervention {} leaves the value mesh where it may not be dropped (no-new-risk action); widen the mesh",
-                                    intervention.id
-                                ));
-                            }
-                            Err(error) if error == OUTSIDE_SUPPORT => {
-                                output.off_mesh_exclusions =
-                                    output.off_mesh_exclusions.saturating_add(1);
-                                mass += probability;
-                                supported_outcomes = false;
-                                continue;
-                            }
-                            Err(error) => return Err(error),
+                    for outcome in &intervention.outcomes {
+                        let PreparedOutcome::OnMesh {
+                            probability,
+                            reward,
+                            stencil,
+                        } = outcome
+                        else {
+                            output.off_mesh_exclusions =
+                                output.off_mesh_exclusions.saturating_add(1);
+                            supported_outcomes = false;
+                            continue;
                         };
-                        if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
-                            return Err(
-                                "instantaneous control cycle or missing resource-state augmentation"
-                                    .into(),
-                            );
-                        }
-                        mass += probability;
                         if stencil.iter().any(|(j, _)| !supported[*j]) {
                             supported_outcomes = false;
                             continue;
                         }
                         let continuation: f64 = stencil.iter().map(|(j, w)| values[*j] * w).sum();
                         value += probability * (reward + finite(continuation)?);
-                    }
-                    if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
-                        return Err("intervention law is not normalized".into());
                     }
                     if !supported_outcomes {
                         continue;
@@ -2126,6 +2347,10 @@ pub struct Decision {
     /// B_V + B_W is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual: Option<f64>,
+    /// The ranking was not identified before the value window (lead not
+    /// above `Gate::ranking_margin`): the safe exit was taken instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unidentified: bool,
 }
 
 /// One candidate's value under the shared Bellman stencil and information state.
@@ -2550,6 +2775,7 @@ impl ValueFunction {
                 advantage: None,
                 epsilon_a: None,
                 residual: None,
+                unidentified: false,
             });
         }
         let batches = model.batches(time, state)?;
@@ -2758,9 +2984,64 @@ impl ValueFunction {
         // Σ p·(reward + terminal(t, destination)) (the close-out law, no
         // interpolated continuation); without one, the best no-new-risk
         // candidate of T.
+        // Identification before the window (review of #130): the chosen
+        // candidate must lead every other candidate the same selection
+        // could have taken by more than the ranking margin of its table.
+        let margin = if std::ptr::eq(table, self) {
+            gate.ranking_margin[0]
+        } else if gate.restricted.is_some_and(|(w, _)| std::ptr::eq(table, w)) {
+            gate.ranking_margin[1]
+        } else {
+            gate.ranking_margin[2]
+        };
+        let mut unidentified = false;
+        if let Some((chosen, found, _)) = best
+            && margin != 0.0
+        {
+            let gated_table = gate.gated.is_some_and(|u| std::ptr::eq(table, u));
+            for (i, (c, value, _, supported)) in choice_set.iter().enumerate() {
+                if i == chosen || !*supported || !value.is_finite() {
+                    continue;
+                }
+                let name = id(c).ok_or("candidate without an action identity")?;
+                let risky = name != gate.baseline && (gate.increases_risk)(&name)?;
+                if risky && !(gated_table && admitted.contains(&name)) {
+                    continue;
+                }
+                if !(found - value > margin) {
+                    unidentified = true;
+                    break;
+                }
+            }
+        }
         let mut residual = None;
         let mut exit: Option<(Choice, f64, f64)> = None;
-        if let (Some((_, found, _)), Some(_)) = (best, epsilon) {
+        let safe_exit = |exit: &mut Option<(Choice, f64, f64)>| -> Result<()> {
+            for action in model.interventions(time, state)? {
+                if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
+                    continue;
+                }
+                let mut worth = 0.0;
+                let mut closed = true;
+                for (probability, destination, reward) in &action.outcomes {
+                    match model.terminal(time, destination) {
+                        Ok(close) if close.is_finite() => worth += probability * (reward + close),
+                        _ => closed = false,
+                    }
+                }
+                if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
+                    *exit = Some((Choice::Intervene(action.id), worth, time + dt));
+                }
+            }
+            Ok(())
+        };
+        if unidentified {
+            safe_exit(&mut exit)?;
+            if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
+                best = select(&choice_set, &|_, _| false)?;
+            }
+        }
+        if let (Some((_, found, _)), Some(_), false) = (best, epsilon, unidentified) {
             let start = self.slices.last().ok_or("empty QVI value")?.time;
             let at = match table.value(time, state, &version) {
                 Ok(v) => Some(finite(v)?),
@@ -2776,24 +3057,7 @@ impl ValueFunction {
                     .residual_remaining
                     .is_some_and(|remaining| remaining.is_finite() && rho <= remaining);
                 if !certified {
-                    for action in model.interventions(time, state)? {
-                        if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
-                            continue;
-                        }
-                        let mut worth = 0.0;
-                        let mut closed = true;
-                        for (probability, destination, reward) in &action.outcomes {
-                            match model.terminal(time, destination) {
-                                Ok(close) if close.is_finite() => {
-                                    worth += probability * (reward + close)
-                                }
-                                _ => closed = false,
-                            }
-                        }
-                        if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
-                            exit = Some((Choice::Intervene(action.id), worth, time + dt));
-                        }
-                    }
+                    safe_exit(&mut exit)?;
                     if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
                         best = select(&choice_set, &|_, _| false)?;
                     }
@@ -2840,6 +3104,7 @@ impl ValueFunction {
             advantage,
             epsilon_a: epsilon,
             residual,
+            unidentified,
         })
     }
 }
@@ -2863,11 +3128,16 @@ pub struct Gate<'a> {
     pub gated: Option<&'a ValueFunction>,
     /// Whether the plan of the named action adds risk (posts or amends).
     pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
-    /// Penalty (≥ 0, money) on every gate margin for a decision taken
-    /// before the released value window starts: the window's value is read
-    /// at its start, and the remaining time beyond it is charged at the
-    /// certified long-run rate gap (`FarHorizon`). 0 inside the window.
+    /// Penalty (≥ 0, money) on every gate margin: infinite before the
+    /// released value window (no new risk there, `FarHorizon`), 0 inside.
     pub far_penalty: f64,
+    /// Before the window: the most the ranking of two candidates read from
+    /// V̂, Ŵ, Û (in that order) can change over the remaining time
+    /// (`FarHorizon::ranking_rate` times it; infinite when a bound is
+    /// unknown, 0 inside the window). A chosen candidate whose lead over
+    /// every other admissible one is not above it is not identified: the
+    /// decision then takes the safe exit (`Decision::unidentified`).
+    pub ranking_margin: [f64; 3],
     /// What is left of the session's residual budget D = B_V + B_W after
     /// the residuals of every earlier review under the same authorization
     /// (the kernel's `ResidualLedger`, persisted and never reset by a
@@ -2888,6 +3158,12 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     }
     fn drops_off_mesh_interventions(&self, _state: &State, _action: &str) -> Result<bool> {
         Ok(false)
+    }
+    /// The restriction `admits(state, action)` has no time argument, so the
+    /// restricted model is time-homogeneous exactly when the model is (and
+    /// the solver may build its generator rows once).
+    fn time_homogeneous(&self) -> bool {
+        self.model.time_homogeneous()
     }
     fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
         self.model.viable(time, state, terminal)
@@ -3755,6 +4031,7 @@ mod tests {
             id: "keep".into(),
             drift: vec![0.04, 0.05],
             variance: vec![0.0, 0.0],
+            factors: Vec::new(),
             jumps: vec![],
             wealth_rate: 0.0,
             implicit_drift: Some(-0.09),
@@ -3777,12 +4054,83 @@ mod tests {
             id: "keep".into(),
             drift: vec![0.01, 0.01],
             variance: vec![0.0, 0.0],
+            factors: Vec::new(),
             jumps: vec![],
             wealth_rate: 0.0,
             implicit_drift: Some(-0.02),
         };
         let row = super::row(&domain, &state, flow, 16, &[]).unwrap();
         assert!((row.rate - 0.2).abs() < 1e-9, "{}", row.rate);
+    }
+
+    /// A common factor moves the loaded coordinates together: the row's
+    /// first moment is 0, its second σ²·u·uᵀ, and two coordinates with the
+    /// same loading keep their difference in every destination (two own
+    /// orders at fixed prices moving with the mark), on an uneven mesh and
+    /// off the nodes of the other axis.
+    #[test]
+    fn common_factor_keeps_differences_and_moments() {
+        let domain = Domain {
+            axes: vec![
+                vec![0.0, 1.0, 3.0, 4.0],
+                vec![0.0, 0.5, 2.0, 5.0],
+                vec![0.0, 2.0],
+            ],
+            modes: 1,
+            simplex_prefix: 0,
+            maximum_nodes: 1000,
+        };
+        let state = State {
+            mode: 0,
+            coordinates: vec![1.0, 1.2, 1.0],
+        };
+        let (sigma2, u) = (0.7, vec![1.0, 1.0, -1.0]);
+        let flow = Flow {
+            id: "hold".into(),
+            drift: vec![0.0; 3],
+            variance: vec![0.0; 3],
+            factors: vec![Factor {
+                loadings: u.clone(),
+                variance: sigma2,
+            }],
+            jumps: vec![],
+            wealth_rate: 0.0,
+            implicit_drift: None,
+        };
+        let row = super::row(&domain, &state, flow, 16, &[]).unwrap();
+        assert_eq!(row.destinations.len(), 2);
+        assert!(row.exits.is_empty());
+        let mut first = [0.0; 3];
+        let mut second = [[0.0; 3]; 3];
+        for (rate, y) in &row.destinations {
+            let dx: Vec<f64> = y
+                .coordinates
+                .iter()
+                .zip(&state.coordinates)
+                .map(|(a, b)| a - b)
+                .collect();
+            assert!((dx[0] - dx[1]).abs() < 1e-15, "{y:?}");
+            assert!((dx[0] + dx[2]).abs() < 1e-15, "{y:?}");
+            for i in 0..3 {
+                first[i] += rate * dx[i];
+                for j in 0..3 {
+                    second[i][j] += rate * dx[i] * dx[j];
+                }
+            }
+        }
+        for i in 0..3 {
+            assert!(first[i].abs() < 1e-12, "{first:?}");
+            for j in 0..3 {
+                assert!(
+                    (second[i][j] - sigma2 * u[i] * u[j]).abs() < 1e-12,
+                    "{second:?}"
+                );
+            }
+        }
+        // The step is the nearest level along ±u: 0.8 up (axis 1 reaches
+        // 2.0), 0.7 down (axis 1 reaches 0.5).
+        let rate: f64 = row.destinations.iter().map(|(r, _)| r).sum();
+        assert!((rate - sigma2 / (0.8 * 0.7)).abs() < 1e-12, "{rate}");
     }
 
     /// Two modes: quoting (mode 0) earns `running` and is filled at rate
@@ -3823,6 +4171,7 @@ mod tests {
                 id: "keep".into(),
                 drift: vec![0.0],
                 variance: vec![0.0],
+                factors: Vec::new(),
                 jumps,
                 wealth_rate,
                 implicit_drift: None,
@@ -3856,6 +4205,211 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// The fixed-T counterexample of the #130 review: in mode 0 `exit` pays
+    /// 1 now (mode 1 earns nothing); `keep` earns 0.1/s, and at rate 0.5 the
+    /// exit option is lost (mode 2 keeps earning 0.1/s), so deferring the
+    /// exit costs. Solved on the window [T − 1, T], exit wins at the window
+    /// start. At t = T − 100 staying is worth about 10 > 1, so the
+    /// window-start ranking is wrong there: with the ranking margin
+    /// m·(max(u, 0) − min(l, 0)) of the value's rate bounds the decision is
+    /// flagged unidentified. 1 ms before the window the lead stays
+    /// identified.
+    #[test]
+    fn a_far_decision_ranked_at_the_window_start_is_unidentified() {
+        struct ExitOrStay;
+        impl InformationModel for ExitOrStay {
+            fn version(&self) -> Result<String> {
+                Ok("exit-or-stay".into())
+            }
+            fn time_homogeneous(&self) -> bool {
+                true
+            }
+            fn terminal(&self, _: f64, _: &State) -> Result<f64> {
+                Ok(0.0)
+            }
+            fn boundary(&self, _: f64, _: &State) -> Result<Option<f64>> {
+                Ok(None)
+            }
+            fn flows(&self, _: f64, state: &State) -> Result<Vec<Flow>> {
+                Ok(vec![Flow {
+                    id: "keep".into(),
+                    drift: vec![0.0],
+                    variance: vec![0.0],
+                    factors: Vec::new(),
+                    jumps: if state.mode == 0 {
+                        vec![Jump {
+                            intensity: 0.5,
+                            destination: State {
+                                mode: 2,
+                                coordinates: state.coordinates.clone(),
+                            },
+                            wealth_change: 0.0,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    wealth_rate: if state.mode == 1 { 0.0 } else { 0.1 },
+                    implicit_drift: None,
+                }])
+            }
+            fn interventions(&self, _: f64, state: &State) -> Result<Vec<Intervention>> {
+                Ok(if state.mode == 0 {
+                    vec![Intervention {
+                        id: "exit".into(),
+                        outcomes: vec![(
+                            1.0,
+                            State {
+                                mode: 1,
+                                coordinates: state.coordinates.clone(),
+                            },
+                            1.0,
+                        )],
+                    }]
+                } else {
+                    vec![]
+                })
+            }
+            fn intervention_rank(&self, state: &State) -> Result<u64> {
+                Ok(if state.mode == 0 { 1 } else { 0 })
+            }
+        }
+        let model = ExitOrStay;
+        let (start, end) = (99.0, 100.0);
+        let value = solve(
+            &model,
+            &Domain {
+                axes: vec![vec![0.0, 1.0]],
+                modes: 3,
+                simplex_prefix: 0,
+                maximum_nodes: 16,
+            },
+            &Options {
+                start,
+                end,
+                time_step: 0.01,
+                maximum_steps: 10_000,
+                maximum_actions: 4,
+                maximum_branches: 4,
+                cfl: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        let rate =
+            crate::joint::qvi_runtime::FarHorizon::ranking_rate(rate_bounds(&value).unwrap());
+        assert!(rate.is_finite() && rate > 0.0, "{rate}");
+        let s = State {
+            mode: 0,
+            coordinates: vec![0.5],
+        };
+        let never = |_: &str| Ok(false);
+        let decide = |m: f64| {
+            value
+                .decide(
+                    &model,
+                    start,
+                    &s,
+                    0.01,
+                    &Gate {
+                        baseline: "keep",
+                        value_bound: None,
+                        restricted: None,
+                        gated: None,
+                        increases_risk: &never,
+                        residual_remaining: None,
+                        far_penalty: if m > 0.0 { f64::INFINITY } else { 0.0 },
+                        ranking_margin: [m * rate; 3],
+                    },
+                )
+                .unwrap()
+        };
+        // Inside the window: exit, identified.
+        let inside = decide(0.0);
+        assert_eq!(inside.choice, Choice::Intervene("exit".into()));
+        assert!(!inside.unidentified);
+        // 100 s before T (99 s before the window): flagged.
+        assert!(decide(start - 1.0).unidentified);
+        // 1 ms before the window: the lead stays identified.
+        let near = decide(1e-3);
+        assert!(!near.unidentified, "rate {rate}");
+        assert_eq!(near.choice, Choice::Intervene("exit".into()));
+        // The ranking really flips: solved on [0, T], keep wins at t = 0.
+        let whole = solve(
+            &model,
+            &Domain {
+                axes: vec![vec![0.0, 1.0]],
+                modes: 3,
+                simplex_prefix: 0,
+                maximum_nodes: 16,
+            },
+            &Options {
+                start: 0.0,
+                end,
+                time_step: 0.01,
+                maximum_steps: 100_000,
+                maximum_actions: 4,
+                maximum_branches: 4,
+                cfl: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        let far = whole
+            .decide(
+                &model,
+                0.0,
+                &s,
+                0.01,
+                &Gate {
+                    baseline: "keep",
+                    value_bound: None,
+                    restricted: None,
+                    gated: None,
+                    increases_risk: &never,
+                    residual_remaining: None,
+                    far_penalty: 0.0,
+                    ranking_margin: [0.0; 3],
+                },
+            )
+            .unwrap();
+        assert_eq!(far.choice, Choice::Wait("keep".into()));
+        assert!(far.value > 5.0, "{}", far.value);
+    }
+
+    /// The multi-event step bound covers the explicit step's error against
+    /// the exact solution: for `Fill` (rate λ to mode 1, rewards 0.3 / 0.2,
+    /// fill wealth 1, horizon 1) V₀(τ) = a + 0.2τ − a·e^{−λτ} with
+    /// a = 1 + 0.1/λ, and |V̂₀(0) − V₀(1)| ≤ `multi_event_bound`. The bound
+    /// is worst case per step (global λ and oscillation): here about 140
+    /// times the actual error (1.5e-3 against 0.21), conservative but not
+    /// vacuous.
+    #[test]
+    fn the_multi_event_bound_covers_the_explicit_step_error() {
+        let model = Fill {
+            running: 0.3,
+            fill: 4.0,
+            spread: 1.0,
+            after: 0.2,
+        };
+        let value = fill_value(&model);
+        let version = model.version().unwrap();
+        let lambda = model.fill;
+        let a = 1.0 + 0.1 / lambda;
+        let exact = a + 0.2 - a * (-lambda).exp();
+        let s = State {
+            mode: 0,
+            coordinates: vec![0.5],
+        };
+        let numerical = value.value(0.0, &s, &version).unwrap();
+        let error = (numerical - exact).abs();
+        let bound = value.multi_event_bound;
+        assert!(bound > 0.0 && error <= bound, "error {error} bound {bound}");
+        assert!(
+            bound < 1000.0 * error.max(1e-12),
+            "error {error} bound {bound}"
+        );
     }
 
     /// The online wait candidate is the hold integral
@@ -3898,6 +4452,7 @@ mod tests {
                     increases_risk: &never,
                     residual_remaining: None,
                     far_penalty: 0.0,
+                    ranking_margin: [0.0; 3],
                 },
             )
             .unwrap();
@@ -3955,6 +4510,7 @@ mod tests {
                 id: "keep".into(),
                 drift: vec![0.0],
                 variance: vec![0.0],
+                factors: Vec::new(),
                 jumps,
                 wealth_rate: 0.0,
                 implicit_drift: None,
@@ -4073,6 +4629,7 @@ mod tests {
                         // A fresh session: the whole budget D is left.
                         residual_remaining: value_bound.zip(restricted_bound).map(|(v, w)| v + w),
                         far_penalty: 0.0,
+                        ranking_margin: [0.0; 3],
                     },
                 )
                 .unwrap()

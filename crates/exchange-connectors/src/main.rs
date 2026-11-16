@@ -88,6 +88,24 @@ enum Mode {
         #[arg(long)]
         report: PathBuf,
     },
+    /// Offline: the export spec and the generated calibration plan of a
+    /// release (`release_builder`) from the service config (its contract
+    /// from the venue's rules) and an evaluation mandate. Prints the size
+    /// of the value domain.
+    #[cfg(feature = "offline-tools")]
+    ReleasePlan {
+        #[arg(long)]
+        service: PathBuf,
+        #[arg(long)]
+        mandate: PathBuf,
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        /// The fee-gate table naming the release's displacement estimate.
+        #[arg(long)]
+        gate: PathBuf,
+    },
     /// Offline: run a real evidence WAL or a Binance recording through the
     /// production Session and export observed feature sequences.
     #[cfg(feature = "offline-tools")]
@@ -374,6 +392,7 @@ fn run() -> Result<()> {
         Mode::BuildRelease { .. }
             | Mode::VerifyRelease { .. }
             | Mode::CalibrateRelease { .. }
+            | Mode::ReleasePlan { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
@@ -392,6 +411,7 @@ pub fn run_offline() -> Result<()> {
         Mode::BuildRelease { .. }
             | Mode::VerifyRelease { .. }
             | Mode::CalibrateRelease { .. }
+            | Mode::ReleasePlan { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
@@ -469,6 +489,49 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "dataset_sha256": fitted.dataset_sha256,
                     "no_data": fitted.no_data,
                 }),
+            )
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::ReleasePlan {
+            service,
+            mandate,
+            spec,
+            plan,
+            gate,
+        } => {
+            use exchange_connectors::{release_builder::Generator, release_calibration::Plan};
+            let config = exchange_connectors::daemon::load(service, cli.maximum_bytes)?;
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&read_bounded(mandate, cli.maximum_bytes)?)
+                    .map_err(|e| format!("{}: {e}", mandate.display()))?;
+            value
+                .as_object_mut()
+                .ok_or("mandate must be a JSON object")?
+                .insert(
+                    "contract".into(),
+                    serde_json::to_value(&config.binding.contract).map_err(|e| e.to_string())?,
+                );
+            let generator: Generator =
+                serde_json::from_value(value).map_err(|e| format!("{}: {e}", mandate.display()))?;
+            let (modes, nodes) = generator.size()?;
+            write_new_json(spec, &generator.spec()?)?;
+            write_new_json(gate, &generator.gate_table()?)?;
+            write_new_json(
+                plan,
+                &Plan {
+                    template: None,
+                    holdout_fraction: generator.holdout_fraction,
+                    generate: Some(generator),
+                    diffusion: vec![],
+                    mean_reverting: vec![],
+                    hawkes: None,
+                    latency: vec![],
+                    observed: None,
+                },
+            )?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({"modes": modes, "nodes": nodes}),
             )
         }
         #[cfg(feature = "offline-tools")]

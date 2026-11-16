@@ -66,6 +66,14 @@ pub enum Feature {
         #[serde(default, skip_serializing_if = "is_first_rank")]
         rank: usize,
     },
+    /// Depth imbalance of the canonical book over its best `levels` price
+    /// levels per side: (bid lots − ask lots)/(bid lots + ask lots), in
+    /// [−1, 1]. The multilevel L2 state a queue-reactive Hawkes baseline
+    /// conditions on (review of #132, item 1). Unobserved while the book is
+    /// unusable or a counted level lies outside its coverage.
+    DepthImbalance {
+        levels: usize,
+    },
 }
 /// Receding-horizon clock of a time-homogeneous release (audit A8 time
 /// axis). The value function is solved on `[start, end]` of model time;
@@ -112,6 +120,9 @@ impl Feature {
                 | Feature::BestAsk
                 | Feature::OrderPrice { .. }
                 | Feature::ObservedMemory { .. }
+                // mark − price moves with the mark: price-like (review of
+                // #132, item 2: no artificial taper stops it at the ends).
+                | Feature::QuoteEdge { .. }
         )
     }
 }
@@ -253,6 +264,7 @@ pub fn observed_values(
                 };
                 Some(f64::from(*side) * (mark - price as f64 / tick))
             }
+            Feature::DepthImbalance { levels } => depth_imbalance(state, *levels)?,
             Feature::Inventory => Some(delivered.inventory as f64),
             Feature::Cash => Some(delivered.cash),
             Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
@@ -262,6 +274,38 @@ pub fn observed_values(
         values.push(observed);
     }
     Ok(values)
+}
+/// `Feature::DepthImbalance` of the canonical book: None while the book is
+/// unusable, one side is empty or a counted level lies outside coverage.
+fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
+    if levels == 0 {
+        return Err("depth imbalance needs at least one level".into());
+    }
+    let usable = match &state.system_health {
+        Some(h) => h.book.is_usable(state.clock_ns),
+        None => state.book.invalid.is_none(),
+    };
+    let Some(coverage) = state.book.coverage.as_ref() else {
+        return Ok(None);
+    };
+    if !usable {
+        return Ok(None);
+    }
+    let bids: Vec<(&i64, &i64)> = state.book.bids.iter().rev().take(levels).collect();
+    let asks: Vec<(&i64, &i64)> = state.book.asks.iter().take(levels).collect();
+    if bids.len() < levels
+        || asks.len() < levels
+        || bids.iter().any(|(p, _)| **p < coverage.bid_floor)
+        || asks.iter().any(|(p, _)| **p > coverage.ask_ceiling)
+    {
+        return Ok(None);
+    }
+    let b: i64 = bids.iter().map(|(_, q)| **q).sum();
+    let a: i64 = asks.iter().map(|(_, q)| **q).sum();
+    if b + a <= 0 {
+        return Ok(None);
+    }
+    Ok(Some((b - a) as f64 / (b + a) as f64))
 }
 /// Best bid (`bid`) or ask of the canonical book in price atoms, only while
 /// the book is usable and the price inside its coverage.
@@ -379,6 +423,10 @@ pub struct Artifact {
     /// and checked by `validate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub far_horizon: Option<FarHorizon>,
+    /// The action domain the release's evidence supports (final design
+    /// §5.3): absent, no new-risk action is in the certified domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_support: Option<ActionSupportManifest>,
     /// The artifact's identity hash and its model's version, computed once
     /// (an installed artifact is never mutated): every decision used to
     /// serialize and hash the whole artifact and model again, which for a
@@ -395,41 +443,75 @@ pub struct Artifact {
     pub qualified_cache: std::sync::OnceLock<bool>,
 }
 /// Decisions before a fixed-T release's value window (final design §4.2,
-/// §7; #110). The window [start, T] is solved backward from the terminal
-/// G_g; a decision at t < start is ranked with the window's value at its
-/// start (the model is time-homogeneous: the common term of one value
-/// function cancels in the ranking), and every risk-increasing candidate's
-/// gate margin Q̂_V − Ŵ is lowered by `(start − t)·penalty_rate()`, the
-/// most the margin can lose over the extra time under the certified rate
-/// bounds of V̂ and Ŵ (`qvi::rate_bounds`): V̂ is at least its start value
-/// plus `m·min(lower_V, 0)`, Ŵ at most its start value plus
-/// `m·max(upper_W, 0)`. No rate bound: no admission before the window.
+/// §7; #110; reviews of #130). The window [start, T] is solved backward
+/// from the terminal G_g. Before it no new risk is admitted: a global rate
+/// bound on V̂/Ŵ does not order candidates' Q at t < start (exit-now 1
+/// against 0.1/s to T: exit wins 1 s before T, staying wins 100 s before),
+/// and no per-action Q certificate for t < start is proven yet. Between
+/// no-new-risk candidates a decision read at the window start is taken only
+/// where its lead is identified: for a time-homogeneous model with no
+/// calendar (every operator ignores time, `InformationModel::
+/// time_homogeneous`), every candidate's value is r + V(t, y) and V(t, y) ∈
+/// [v(y) + m·min(l, 0), v(y) + m·max(u, 0)] (m = start − t, [l, u] the rate
+/// bounds of the ranking table, `qvi::rate_bounds`), so the chosen lower
+/// bound exceeds every other upper bound when its lead exceeds
+/// m·(max(u, 0) − min(l, 0)). Otherwise, or for any other model, the
+/// decision is `DecisionUnidentified` and takes the safe exit
+/// (`qvi::Decision::unidentified`).
+/// Final design §5.3: the domain in which the release's external market
+/// kernel is reused for an own action. Public data alone does not identify
+/// the outside order flow's response to an own quote that improves the best
+/// price or holds a large share of a thin level: those are outside the
+/// domain (`OutOfDomain`), not assumed to have no effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionSupportManifest {
+    /// Largest order (lots) a post or amend may carry.
+    pub maximum_order_lots: i64,
+    /// Command kinds supported ("post", "amend", "cancel").
+    pub kinds: Vec<String>,
+    /// Whether a quote may improve its side's best price (needs response
+    /// evidence; false for public-only data).
+    pub improve_best: bool,
+    /// Largest share (0..1) of the order in the book level it joins:
+    /// own lots / (level depth + own lots).
+    pub maximum_level_share: f64,
+    /// Evidence the domain was drawn from (dataset / report sha256).
+    pub evidence_sha256: String,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FarHorizon {
     pub start: f64,
     pub value: Option<(f64, f64)>,
     pub restricted: Option<(f64, f64)>,
+    /// Rate bounds of the gated value Û (the table candidates are ranked
+    /// with when it is used).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gated: Option<(f64, f64)>,
 }
 impl FarHorizon {
     pub fn from_values(
         value: &qvi::ValueFunction,
         restricted: Option<&qvi::ValueFunction>,
+        gated: Option<&qvi::ValueFunction>,
     ) -> Result<Self> {
         Ok(Self {
             start: value.slices.last().ok_or("empty QVI value")?.time,
             value: qvi::rate_bounds(value)?,
             restricted: restricted.map(qvi::rate_bounds).transpose()?.flatten(),
+            gated: gated.map(qvi::rate_bounds).transpose()?.flatten(),
         })
     }
-    /// Money per second the gate margin may lose before the window: the
-    /// certified decrease of V̂ plus the certified increase of Ŵ. Infinite
-    /// when either bound is unknown.
-    pub fn penalty_rate(&self) -> f64 {
-        match (self.value, self.restricted) {
-            (Some((lower_v, _)), Some((_, upper_w))) => (-lower_v).max(0.0) + upper_w.max(0.0),
-            _ => f64::INFINITY,
-        }
+    /// Money per second by which the ranking of two candidates read from a
+    /// table with rate bounds `bounds` can change before the window
+    /// (review of #130): every candidate's value is r + V(t, y) for some y
+    /// and V(t, y) ∈ [v(y) + m·min(l, 0), v(y) + m·max(u, 0)], so two
+    /// candidates' true difference is within m·(max(u, 0) − min(l, 0)) of
+    /// the difference read at the window start. A lead not above that is
+    /// not identified. Infinite when the bound is unknown.
+    pub fn ranking_rate(bounds: Option<(f64, f64)>) -> f64 {
+        bounds.map_or(f64::INFINITY, |(l, u)| u.max(0.0) - l.min(0.0))
     }
 }
 /// The session's charged Bellman residuals (final design §7.4; review of
@@ -793,6 +875,15 @@ impl Artifact {
             for mode in &mut model.modes {
                 for flow in &mut mode.flows {
                     for (i, rule) in rules.iter().enumerate() {
+                        if *rule == FeatureObservation::Conditioned {
+                            // A factor no longer moves a conditioned axis
+                            // (its value is read, not propagated).
+                            for common in &mut flow.factors {
+                                if let Some(u) = common.loadings.get_mut(offset + i) {
+                                    *u = 0.0;
+                                }
+                            }
+                        }
                         if *rule == FeatureObservation::Conditioned
                             && let Some(v) = flow.variance.get_mut(offset + i)
                         {
@@ -996,13 +1087,24 @@ impl Artifact {
         // Before a fixed-T window: decide at its start with the certified
         // long-run rate penalty on every gate margin (`FarHorizon`).
         let window_start = self.value.slices.last().ok_or("empty QVI value")?.time;
-        let (value_time, far_penalty) = match (&self.clock, &self.far_horizon) {
-            (Some(clock), _) => (clock.decision_time, 0.0),
-            (None, Some(far)) if delivered.time < window_start => (
-                window_start,
-                (window_start - delivered.time) * far.penalty_rate(),
-            ),
-            _ => (delivered.time, 0.0),
+        let (value_time, far_penalty, ranking_margin) = match (&self.clock, &self.far_horizon) {
+            (Some(clock), _) => (clock.decision_time, 0.0, [0.0; 3]),
+            // Before the window: no new risk (an infinite gate penalty),
+            // and rankings only where identified (see `FarHorizon`).
+            (None, far) if delivered.time < window_start => {
+                let m = window_start - delivered.time;
+                let homogeneous = self.model.time_homogeneous();
+                (
+                    window_start,
+                    f64::INFINITY,
+                    match far {
+                        Some(far) if homogeneous => [far.value, far.restricted, far.gated]
+                            .map(|bounds| m * FarHorizon::ranking_rate(bounds)),
+                        _ => [f64::INFINITY; 3],
+                    },
+                )
+            }
+            _ => (delivered.time, 0.0, [0.0; 3]),
         };
         let mut decision = self.value.decide(
             &model,
@@ -1013,6 +1115,7 @@ impl Artifact {
                 &increases_risk,
                 self.residual_remaining(state.residual_ledger.as_ref()),
                 far_penalty,
+                ranking_margin,
             ),
         )?;
         if self.clock.is_some() || value_time != delivered.time {
@@ -1117,6 +1220,7 @@ impl Artifact {
         increases_risk: &'a dyn Fn(&str) -> Result<bool>,
         residual_remaining: Option<f64>,
         far_penalty: f64,
+        ranking_margin: [f64; 3],
     ) -> qvi::Gate<'a> {
         let value_bound = self.value.error.total();
         let restricted = self
@@ -1139,6 +1243,7 @@ impl Artifact {
             increases_risk,
             residual_remaining,
             far_penalty,
+            ranking_margin,
         }
     }
     /// What is left of the session residual budget D = B_V + B_W for this
@@ -1344,15 +1449,10 @@ impl Artifact {
                 .slices
                 .last()
                 .is_some_and(|slice| (now_ns as f64 / 1e9) < slice.time);
-        let value = if risk_increasing
-            && before_window
-            && self
-                .far_horizon
-                .as_ref()
-                .is_none_or(|far| !far.penalty_rate().is_finite())
-        {
-            ReadinessConclusion::Unknown {
-                reason: "decision before the value window has no certified long-run rate bound"
+        let value = if risk_increasing && before_window {
+            ReadinessConclusion::Blocked {
+                reason: "new risk before the value window is unsupported: no per-action Q \
+                         certificate for t < start (#130)"
                     .into(),
             }
         } else if risk_increasing && self.clock.is_some() {
@@ -1606,7 +1706,12 @@ impl Artifact {
             return Err("feature observation contract dimension mismatch".into());
         }
         if let Some(far) = &self.far_horizon
-            && *far != FarHorizon::from_values(&self.value, self.restricted_value.as_ref())?
+            && *far
+                != FarHorizon::from_values(
+                    &self.value,
+                    self.restricted_value.as_ref(),
+                    self.gated_value.as_ref().map(|u| &u.value),
+                )?
         {
             return Err("far-horizon rate bounds are not those of the released values".into());
         }

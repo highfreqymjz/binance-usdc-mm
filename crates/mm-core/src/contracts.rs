@@ -544,6 +544,32 @@ impl SupportDomain {
     }
 }
 
+/// Fact kinds of a conditioning-only batch (review of #132 P0-A): public
+/// book, ticker, mark, reference and funding-forecast updates carry no event
+/// of the released model. Their likelihood is the no-arrival survival of the
+/// model's events up to the batch and the conditioning of the observed
+/// coordinates, which is what an unlabelled (`None`) batch means online.
+/// Trades, fills, receipts, cash and gaps are not in this set: each needs a
+/// released likelihood label, or is unknown (absent: the posterior freezes
+/// and is re-filtered).
+pub const CONDITIONING_KINDS: &[&str] = &[
+    "mark",
+    "reference",
+    "ticker",
+    "book_snapshot",
+    "book_delta",
+    "funding_forecast",
+];
+/// Whether a batch of these fact kinds is conditioning-only.
+pub fn conditioning_only(kinds: &str) -> bool {
+    kinds.split('+').all(|kind| {
+        CONDITIONING_KINDS.contains(&kind)
+            || matches!(
+                kind,
+                "health" | "request_counters" | "deadman" | "system_health" | ""
+            )
+    })
+}
 /// 已发布批次签名命名完整的接收批次（包含重复性），而非将每个事实视为独立似然。
 pub fn batch_signature(facts: &[Fact]) -> String {
     let mut names: Vec<&str> = facts
@@ -735,6 +761,15 @@ pub struct ModelRelease {
     /// Required content quantization for current released observation law.
     /// Missing schema is not a release and cannot silently use fact-type tags.
     pub observation_schema: crate::observation::Schema,
+    /// Declared bound (ns) on the delivery of an own fill's private
+    /// notification after the public trade that caused it (review of #132
+    /// P0-B). Online, a public trade that could have hit an own order is held
+    /// until the private watermark passes it by this bound and is then
+    /// labelled with the own-fill outcome actually notified (one joint
+    /// event); a fill notified later, or with no held trade, is a model
+    /// fault. Absent: no joint deferral (own fills are then unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_fill_delivery_ns: Option<u64>,
     /// Held-out real-data qualification of each fitted component
     /// ([`ComponentQualification`]); [`ModelRelease::admit`] requires at
     /// least one and every one to pass.
@@ -777,6 +812,7 @@ impl ModelRelease {
             recovery: self.recovery.clone(),
             errors: self.errors.clone(),
             observation_schema: self.observation_schema.clone(),
+            private_fill_delivery_ns: self.private_fill_delivery_ns,
             qualifications: self.qualifications.clone(),
         }
     }
@@ -1060,41 +1096,12 @@ impl ModelRelease {
             }
         }
         self.observation_schema.validate()?;
-        if self.artifact.can_add_risk()? {
-            let released = |kind: &str| {
-                self.batch_labels.iter().any(|(signature, label)| {
-                    label.is_some() && crate::observation::kinds(signature) == kind
-                })
-            };
-            for source in [
-                "public/depth",
-                "public/aggTrade",
-                "public/bookTicker",
-                "public/markPrice",
-            ] {
-                if !released(&format!("public_gap:{source}")) {
-                    return Err(format!(
-                        "risk-capable release lacks the gap-observation law for {source}"
-                    ));
-                }
-            }
-            if !self.batch_labels.iter().any(|(signature, label)| {
-                label.is_some()
-                    && crate::observation::kinds(signature)
-                        .split('+')
-                        .any(|kind| kind == "historical_trade")
-            }) {
-                return Err(
-                    "risk-capable release lacks a delayed historical-trade observation law".into(),
-                );
-            }
-        }
+        // A public gap or a delayed historical trade needs no released law:
+        // without one the session freezes the posterior and re-filters (gap
+        // = unknown), which is the safe reading; an artificial rate would be
+        // an unidentified missingness law (review of #132).
         for (signature, label) in &self.batch_labels {
-            if label.is_none()
-                && !crate::observation::kinds(signature)
-                    .split('+')
-                    .all(|kind| matches!(kind, "health" | "request_counters" | "deadman" | ""))
-            {
+            if label.is_none() && !conditioning_only(crate::observation::kinds(signature)) {
                 return Err(
                     "stochastic market/account batch requires its released likelihood label".into(),
                 );
@@ -1141,6 +1148,15 @@ pub struct ReleaseBuild {
     pub errors: crate::joint::compile::ErrorEstimation,
     /// Required observation quantization; no legacy default.
     pub observation_schema: crate::observation::Schema,
+    /// Declared bound (ns) on the delivery of an own fill's private
+    /// notification after the public trade that caused it (review of #132
+    /// P0-B). Online, a public trade that could have hit an own order is held
+    /// until the private watermark passes it by this bound and is then
+    /// labelled with the own-fill outcome actually notified (one joint
+    /// event); a fill notified later, or with no held trade, is a model
+    /// fault. Absent: no joint deferral (own fills are then unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_fill_delivery_ns: Option<u64>,
     /// Component qualifications written by the calibration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifications: Vec<ComponentQualification>,
@@ -1182,6 +1198,7 @@ impl ReleaseBuild {
             maximum_market_age_ns: self.maximum_market_age_ns,
             recovery: self.recovery,
             observation_schema: self.observation_schema,
+            private_fill_delivery_ns: self.private_fill_delivery_ns,
             qualifications: self.qualifications,
         };
         release.admit()?;

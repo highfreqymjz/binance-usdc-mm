@@ -185,7 +185,14 @@ pub struct ObservedPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
-    pub template: ReleaseBuild,
+    /// A hand-assembled release structure whose declared parameters are
+    /// fitted; exactly one of `template` and `generate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<ReleaseBuild>,
+    /// The release generated from the evaluation mandate and the fits
+    /// (`release_builder`): no hand-written structure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate: Option<crate::release_builder::Generator>,
     pub holdout_fraction: f64,
     #[serde(default)]
     pub diffusion: Vec<DiffusionTarget>,
@@ -216,6 +223,10 @@ pub struct Report {
     #[serde(default)]
     pub split_time: Option<f64>,
     pub diffusion: Vec<(usize, DiffusionFit)>,
+    /// Diffusion of the official mark (ticks): the common factor of every
+    /// live own order's edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_diffusion: Option<DiffusionFit>,
     #[serde(default)]
     pub mean_reverting: Vec<(usize, MeanRevertingFit)>,
     pub hawkes: Option<HawkesFit>,
@@ -260,7 +271,10 @@ impl From<&ProgramFit> for ProgramFitSummary {
 
 /// The dataset's observation contract must be the template's.
 fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
-    let t = &plan.template;
+    let t = plan
+        .template
+        .as_ref()
+        .ok_or("calibration plan has no template")?;
     let s = &dataset.spec;
     let same = |a: &dyn crate::Json, b: &dyn crate::Json| a.json() == b.json();
     if !same(&t.program.binding.features, &s.features)
@@ -350,6 +364,7 @@ pub fn hawkes_request(
         options: h.options.clone(),
         split_time: None,
         time_resolution: timestamp_resolution(&times)?,
+        covariates: 0,
         execution_latency: h.execution_latency_seconds,
     })
 }
@@ -380,6 +395,7 @@ fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<Even
                 end,
                 events,
                 warmup: Vec::new(),
+                covariates: Vec::new(),
             })
         })
         .collect()
@@ -477,6 +493,28 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
     }
+    if let Some(generator) = &plan.generate {
+        if plan.template.is_some()
+            || !plan.diffusion.is_empty()
+            || !plan.mean_reverting.is_empty()
+            || plan.hawkes.is_some()
+            || !plan.latency.is_empty()
+            || plan.observed.is_some()
+        {
+            return Err("a generated calibration plan declares no template or fit targets".into());
+        }
+        let (mut build, report, report_sha256) =
+            crate::release_builder::calibrate(plan, generator, dataset_bytes)?;
+        let source_sha256 =
+            crate::hash(&serde_json::to_vec(&dataset.inputs).map_err(|e| e.to_string())?);
+        build.qualifications = qualifications(
+            &report,
+            &report_sha256,
+            &source_sha256,
+            holdout_span(&dataset, report.split_time)?,
+        )?;
+        return Ok((build, report));
+    }
     check_contract(plan, &dataset)?;
     let mut latency_ids = std::collections::BTreeSet::new();
     for target in &plan.latency {
@@ -486,7 +524,10 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
     }
     let dataset_sha256 = crate::hash(dataset_bytes);
     let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
-    let mut build = plan.template.clone();
+    let mut build = plan
+        .template
+        .clone()
+        .ok_or("calibration plan has neither a template nor a generator")?;
     let offset = build.program.hidden_states - 1;
     // One time split for every fit and every statistic of this
     // calibration: records ending at or before it train, the rest are held
@@ -683,6 +724,7 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         plan_sha256,
         calibration_version: String::new(),
         diffusion,
+        mark_diffusion: None,
         mean_reverting,
         hawkes,
         hawkes_marks,
@@ -827,6 +869,14 @@ pub fn qualifications(
     for (feature, fit) in &report.diffusion {
         push(
             format!("market:diffusion:{feature}"),
+            fit.holdout_increments,
+            fit.holdout_log_likelihood,
+            None,
+        );
+    }
+    if let Some(fit) = &report.mark_diffusion {
+        push(
+            "market:diffusion:mark".into(),
             fit.holdout_increments,
             fit.holdout_log_likelihood,
             None,

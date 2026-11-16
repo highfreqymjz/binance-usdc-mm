@@ -93,6 +93,10 @@ impl Spec {
 pub struct Annotation {
     pub signature: String,
     pub content: Option<Content>,
+    /// The official mark price at the record, in ticks (the reference
+    /// every own order's mark-relative edge moves with).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_ticks: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Input {
@@ -309,6 +313,10 @@ impl Exporter {
         let note = Annotation {
             signature: batch.signature.clone(),
             content: batch.content.clone(),
+            mark_ticks: state
+                .official_mark
+                .as_ref()
+                .map(|m| m.price_atoms as f64 / state.config.contract.units().tick as f64),
         };
         let Some((sequence, notes)) = &mut self.current else {
             self.current = Some((

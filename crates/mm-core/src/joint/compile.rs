@@ -190,7 +190,8 @@ pub struct Program {
     /// generator and the unsupported region grows inward by one cell per
     /// step. The taper follows the domain: the widened solve of the
     /// truncation error moves it out with the axis, so that error measures
-    /// where the edge is.
+    /// where the edge is: a sensitivity, not a certificate, so a release
+    /// with any taper has an unknown state-truncation term.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_taper: Vec<usize>,
     /// Receding-horizon clock (see [`qvi_runtime::Clock`]): online
@@ -199,6 +200,10 @@ pub struct Program {
     /// online decision reads are released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<qvi_runtime::Clock>,
+    /// The action domain the evidence supports (`qvi_runtime::
+    /// ActionSupportManifest`), copied into the artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_support: Option<qvi_runtime::ActionSupportManifest>,
 }
 /// Multiplier of the drift and variance of axis `axis` that is 0 exactly
 /// at `low` and `high` and `g / (g + eps)` elsewhere, with
@@ -332,7 +337,12 @@ pub enum Estimate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputedTerm {
+    /// Receding horizon: the same model on a horizon twice as long.
     HorizonDoubling,
+    /// Fixed absolute T (`event_tail`): no horizon is truncated; the term
+    /// is each value's own multi-event step bound
+    /// (`qvi::ValueFunction::multi_event_bound`), for V̂, Ŵ and Û alike.
+    MultiEventStep,
 }
 /// Parameter-uncertainty re-solves of the statistical error term. Each
 /// direction is one re-solve: every own-fill path weight of the edge wealth
@@ -566,6 +576,14 @@ fn estimate_related_errors(
     // solved once both budgets are final (`qvi::Gated`); with either
     // unknown there is none and the gate admits no new risk.
     artifact.gated_value = artifact.solve_gated(options)?;
+    // The ranking table's rate bounds now include Û (review of #130).
+    if artifact.far_horizon.is_some() {
+        artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
+            &artifact.value,
+            artifact.restricted_value.as_ref(),
+            artifact.gated_value.as_ref().map(|u| &u.value),
+        )?);
+    }
     // Û's own budget B_U, by the same estimates on the gated problem
     // (refined mesh, halved step, widened axes, split online substeps; the
     // declared terms are the release's). It bounds |Û − U|, not the value
@@ -769,7 +787,24 @@ fn estimate_model_errors(
         belief_compression: estimation.belief_compression.simple("belief_compression")?,
         statistical: estimation.statistical.simple("statistical")?,
         structural: estimation.structural.simple("structural")?,
-        event_tail: estimation.event_tail.simple("event_tail")?,
+        event_tail: match &estimation.event_tail {
+            Estimate::Computed {
+                computed: ComputedTerm::MultiEventStep,
+            } => {
+                let scale = value
+                    .slices
+                    .iter()
+                    .flat_map(|s| s.value.iter().zip(&s.supported))
+                    .filter(|(_, ok)| **ok)
+                    .fold(0.0_f64, |m, (v, _)| m.max(v.abs()));
+                let bound = value.multi_event_bound;
+                Some(ErrorTerm {
+                    money: bound.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE)),
+                    source: ErrorSource::MultiEventStep { bound },
+                })
+            }
+            other => other.simple("event_tail")?,
+        },
         online_step: Some(online_step),
     };
     budget.validate()?;
@@ -1032,6 +1067,13 @@ impl Program {
                 for flow in &mut mode.flows {
                     flow.drift[axis] = times(&flow.drift[axis], &factor);
                     flow.variance[axis] = times(&flow.variance[axis], &factor);
+                    // A common factor moving this axis slows as a whole, so
+                    // its coordinates keep moving together.
+                    for common in &mut flow.factors {
+                        if common.loadings[axis] != 0.0 {
+                            common.variance = times(&common.variance, &factor);
+                        }
+                    }
                 }
             }
         }
@@ -1206,8 +1248,10 @@ impl Program {
                 }
             }
         }
-        // Drift bound and the terminal close, on every mode.
-        let taker = rate(super::wealth::Liquidity::Taker).max(0.0);
+        // Drift bound and the terminal close, on every mode. The close at
+        // T counts every live and in-flight order as possibly filling
+        // during its cancel (`edge_close_out_costs`).
+        let closes = self.edge_close_out_costs()?;
         for (m, mode) in model.modes.iter_mut().enumerate() {
             let q = modes[m].inventory_lots.unsigned_abs() as f64;
             for flow in &mut mode.flows {
@@ -1216,10 +1260,87 @@ impl Program {
                 }
             }
             for t in &mut mode.terminal {
-                t.intercept -= q * tick_lot * (accounting.exit_ticks + taker * high);
+                t.intercept -= closes[m];
             }
         }
         Ok(())
+    }
+    /// Money of one tick on one lot.
+    pub fn edge_tick_lot(&self) -> Result<f64> {
+        let contract = self
+            .contract
+            .as_ref()
+            .ok_or("edge wealth requires the contract")?;
+        Ok(
+            contract.notional(contract.units().tick, contract.units().lot)? as f64
+                / 10_f64.powi(i32::from(contract.money_decimals)),
+        )
+    }
+    /// Close-out cost at T of every catalog mode (review of #132, item 7):
+    /// the worst reachable inventory — the inventory plus every remaining
+    /// bid or minus every remaining ask, a pending amend at its larger
+    /// quantity, a held post at the largest size — closed by a taker exit
+    /// `exit_ticks` from the mark at the contract's taker fee at the mark's
+    /// upper bound. Live and in-flight orders may fill while their cancel
+    /// is in flight, so the position closed is not only the current one.
+    pub fn edge_close_out_costs(&self) -> Result<Vec<f64>> {
+        use super::parametric::{CommandKind, OrderPending, SideState};
+        use crate::engine::CommandStatus;
+        let accounting = self
+            .edge_accounting
+            .as_ref()
+            .ok_or("edge wealth requires edge_accounting")?;
+        let contract = self
+            .contract
+            .as_ref()
+            .ok_or("edge wealth requires the contract")?;
+        let schedule = contract
+            .fee_schedule
+            .as_ref()
+            .ok_or("edge wealth requires the contract fee schedule")?;
+        let taker = (schedule.taker_fee_millibp as f64
+            / crate::contracts::FEE_RATE_DENOMINATOR as f64)
+            .max(0.0);
+        let tick_lot = self.edge_tick_lot()?;
+        let largest = self
+            .execution
+            .as_ref()
+            .and_then(|e| e.catalog.as_ref())
+            .and_then(|c| c.order_lots.iter().copied().max())
+            .unwrap_or(0);
+        self.catalog_modes()?
+            .iter()
+            .map(|mode| {
+                let (mut bids, mut asks) = (0_i64, 0_i64);
+                for (side, state) in &mode.sides {
+                    let open = match state {
+                        SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending: OrderPending::Amend { new_total_lots, .. },
+                            ..
+                        } => (*total_lots).max(*new_total_lots) - filled_lots,
+                        SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            ..
+                        } => total_lots - filled_lots,
+                        SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => largest,
+                        _ => 0,
+                    };
+                    if *side > 0 {
+                        bids += open;
+                    } else {
+                        asks += open;
+                    }
+                }
+                let q = mode.inventory_lots;
+                let worst = q.abs().max((q + bids).abs()).max((q - asks).abs()) as f64;
+                Ok(worst
+                    * tick_lot
+                    * (accounting.exit_ticks + taker * accounting.maximum_mark_ticks))
+            })
+            .collect()
     }
     /// Mark factor `1 + side * displacement_bp / 10^4` of each adverse
     /// selection reset, keyed by (mode, flow, label). The label must exist
@@ -1499,6 +1620,10 @@ impl Program {
         self.check_risk_release(&compiled.artifact)?;
         let simple = |e: &Estimate| -> Estimate {
             match e {
+                // Computed by every value's own error estimate.
+                Estimate::Computed {
+                    computed: ComputedTerm::MultiEventStep,
+                } => e.clone(),
                 Estimate::Computed { .. } | Estimate::Perturbation { .. } => Estimate::Unknown {
                     unknown: "computed below".into(),
                 },
@@ -1532,6 +1657,9 @@ impl Program {
         for (name, estimate) in named {
             let term = match estimate {
                 Estimate::Computed {
+                    computed: ComputedTerm::MultiEventStep,
+                } if name == "event_tail" => continue,
+                Estimate::Computed {
                     computed: ComputedTerm::HorizonDoubling,
                 } if name == "event_tail" => Some(self.horizon_doubling(&compiled, &program_hash)?),
                 Estimate::Perturbation { perturbation } if name == "statistical" => {
@@ -1547,6 +1675,14 @@ impl Program {
                 _ => budget.event_tail = term,
             }
         }
+        // A tapered axis stops at its mesh ends by construction: its exit
+        // probability is zero only because of the taper, so the truncation
+        // term is not an evidence-backed certificate (review of #132, item
+        // 2). Unknown for V̂, Ŵ and Û alike.
+        let tapered = !self.edge_taper.is_empty();
+        if tapered {
+            budget.state_truncation = None;
+        }
         budget.validate()?;
         compiled.artifact.value.error = budget;
         estimate_related_errors(
@@ -1555,6 +1691,14 @@ impl Program {
             &declared,
             Some(&|domain| self.model_on(domain)),
         )?;
+        if tapered {
+            if let Some(w) = &mut compiled.artifact.restricted_value {
+                w.error.state_truncation = None;
+            }
+            if let Some(u) = &mut compiled.artifact.gated_value {
+                u.value.error.state_truncation = None;
+            }
+        }
         compiled.artifact.validate()?;
         Ok(compiled)
     }
@@ -1590,27 +1734,13 @@ impl Program {
     #[cfg(feature = "offline-model-tools")]
     fn horizon_doubling(&self, compiled: &Compiled, program_hash: &str) -> Result<qvi::ErrorTerm> {
         if self.clock.is_none() {
-            // A fixed-T window ends at T itself: no horizon is truncated.
-            // Several events within one step are the time-discretization
-            // term (step halving); decisions before the window are bounded
-            // by `qvi_runtime::FarHorizon`. The term is the values' rounding
-            // level, with that statement as its source.
-            let (_, _, scale) = Self::window_change(
-                &compiled.artifact.value,
-                &compiled.artifact.value,
-                "event tail",
-            )?;
-            return Ok(qvi::ErrorTerm {
-                money: Self::positive(0.0, scale),
-                source: qvi::ErrorSource::Declared {
-                    evidence_sha256: program_hash.to_owned(),
-                    description: "computed by compile_release: fixed absolute T, the value window \
-                        ends at T, no horizon truncation; multiple events per step are the \
-                        time-discretization term; decisions before the window are bounded by \
-                        the far-horizon rate bounds; value rounding level"
-                        .into(),
-                },
-            });
+            // A fixed-T window ends at T itself: no horizon is truncated,
+            // but that does not make the step's multi-event error vanish
+            // (review of #131): that is `ComputedTerm::MultiEventStep`.
+            return Err(
+                "fixed absolute T: event_tail is computed as multi_event_step, not horizon doubling"
+                    .into(),
+            );
         }
         let mut long = self.numerical.clone();
         long.end += self.numerical.end - self.numerical.start;
@@ -1944,6 +2074,7 @@ impl Program {
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
             far_horizon: None,
+            action_support: self.action_support.clone(),
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             qualified_cache: std::sync::OnceLock::new(),
@@ -1961,6 +2092,7 @@ impl Program {
             artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
                 &artifact.value,
                 artifact.restricted_value.as_ref(),
+                None,
             )?);
         }
         artifact.validate()?;

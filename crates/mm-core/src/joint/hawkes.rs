@@ -633,7 +633,43 @@ pub fn exact_nll_conditional(
     events: &[ExactEvent],
     initial_context: Option<&MarkContext>,
 ) -> Result<f64> {
+    exact_nll_covariates(
+        p,
+        initial_features,
+        origin,
+        end,
+        warmup,
+        events,
+        &[],
+        initial_context,
+    )
+}
+/// [`exact_nll_conditional`] with baseline covariates that also change
+/// between events (`changes`: time-ordered (time, features) of a
+/// queue-reactive baseline, e.g. the book's depth imbalance at each
+/// record): at a change the intensity is integrated up to it with the old
+/// features. A change at an event's timestamp applies after the event
+/// (the event reads the left limit, like a tied batch).
+#[allow(clippy::too_many_arguments)]
+pub fn exact_nll_covariates(
+    p: &Parameters,
+    initial_features: &[f64],
+    origin: f64,
+    end: f64,
+    warmup: &[ExactEvent],
+    events: &[ExactEvent],
+    changes: &[(f64, Vec<f64>)],
+    initial_context: Option<&MarkContext>,
+) -> Result<f64> {
     p.validate(0.0, 10000)?;
+    if changes.windows(2).any(|w| w[1].0 < w[0].0)
+        || changes.iter().any(|(t, f)| {
+            !t.is_finite() || *t < origin || *t > end || f.len() != initial_features.len()
+        })
+    {
+        return Err("invalid covariate changes".into());
+    }
+    let mut next_change = 0usize;
     let mut context = initial_context.cloned().unwrap_or_else(|| MarkContext {
         bounds: vec![None; p.channels.len()],
     });
@@ -649,6 +685,22 @@ pub fn exact_nll_conditional(
         }
         if event.time < memory.time {
             return Err("training events are not time ordered".into());
+        }
+        // Covariate changes strictly before this event.
+        while let Some((at, new)) = changes.get(next_change)
+            && *at < event.time
+        {
+            if *at > memory.time {
+                for (channel, mark) in pending.drain(..) {
+                    memory.excite(p, channel, &mark)?;
+                }
+                let enabled = context.enabled(p)?;
+                nll += memory.integrated_rate_enabled(p, &features, *at, &enabled)?;
+                memory.advance(p, *at)?;
+            }
+            features = new.clone();
+            batch_features = features.clone();
+            next_change += 1;
         }
         if event.time > memory.time {
             // Time moves strictly forward: the previous batch now excites.
@@ -685,6 +737,14 @@ pub fn exact_nll_conditional(
     }
     for (channel, mark) in pending.drain(..) {
         memory.excite(p, channel, &mark)?;
+    }
+    for (at, new) in &changes[next_change..] {
+        if *at > memory.time {
+            let enabled = context.enabled(p)?;
+            nll += memory.integrated_rate_enabled(p, &features, *at, &enabled)?;
+            memory.advance(p, *at)?;
+        }
+        features = new.clone();
     }
     nll += memory.integrated_rate_enabled(p, &features, end, &context.enabled(p)?)?;
     Ok(nll)

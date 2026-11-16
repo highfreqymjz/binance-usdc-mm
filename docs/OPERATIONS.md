@@ -30,7 +30,20 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 3. 没有合格 Release 时只做无发送采集及非热路径的真实样本统计/显式构建；短预热不足以证明 Hawkes/自有执行核已识别，不允许模板数值填充。需要长期训练证据时独立保留可溯源样本，**不要把 60 秒 Debug 环当成模型数据集**。
 4. 最终 Release 固定模型合同 M（观测/执行/价格/漂移核、后验表示、动作支持、绝对 T/g、风险/学习资源）与作用于真实联合 b(Z,Θ) 的**唯一净财富 continue value**及其作用域/误差。**正常收到 Fill、未成交或私有消息只更新 b、账户和 r，在同一 V^M 内继续决策，不逐笔重发 Release。** 模型语义、估值支持、后验表示、T/g 或资金委托变化时，非热先取得前瞻证据、相容价值/误差、未决订单后验迁移与风险准入，再依授权原子发布；真实订单/WAL/现金与已用预算不回退。**当前旧 CLI/Release 不证明已实现这套机制。**
 
-离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些**当前命令**不会把输出自动提升为可交易 Release；目前仍需手写完整 `ReleaseBuild` 模板，从真实自身订单反馈到完整联合后验与原子模型/净财富价值发布尚未实现。最终必须实现，不作为下一阶段可选功能。
+离线发布步骤在 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）：`export-training`（经生产 Session 读取 Shadow evidence WAL 或旧录制，导出已观测批次）→ `calibrate-release`（按 `Plan` 拟合声明的参数）→ `build-release` → `verify-release`。`mm-sim` 已删除。这些**当前命令**不会把输出自动提升为可交易 Release；生成式构建（`release_builder`）不再需要手写模板：
+
+```text
+exchange-offline release-plan --service config.json --mandate mandate.json \
+    --spec spec.json --plan plan.json --gate gate.json        # 打印 modes / nodes
+exchange-offline export-training --service config.json --spec spec.json \
+    --evidence-wal evidence.wal --output dataset.json --scratch tmp/
+exchange-offline calibrate-release --plan plan.json --dataset dataset.json \
+    --output build.json --report report.json                  # 拟合、生成整个程序、计算误差项、写分量资格
+exchange-offline build-release --input build.json --output release.json
+exchange-offline verify-release --input release.json --dataset dataset.json --plan plan.json
+```
+
+`mandate.json` 是评估授权：绝对终点 `expires_ns`、窗口、每侧档数、可用订单数量 `order_lots`（列表：挂单、改量与保护性 reduce-only 都从中取）、库存、挂单偏移、网格点数、深度不平衡档数 `imbalance_levels` 与网格点 `imbalance_points`，以及**声明的先验**（各档前方市场排队量、指令延迟、单向生效延迟 `activation_seconds`、成交后位移），以及执行参数假设网格 `hypotheses`（每个假设缩放排队量与延迟，带先验权重；它们是信息模型的隐状态，在线滤波按真实自身成交、未成交生存和回执更新后验）和后验单纯形格点数 `posterior_cells`；路径损失预算 `loss_budget`（钱，由用户授权给定）与网格点 `loss_points`；保护性减险的穿价 tick 数 `reduce_cross_ticks`（减险是 reduceOnly IOC，穿过本侧最优价这么多 tick 主动成交，按 Taker 记账）；挂单偏移 `post_offsets` 按买卖方向相对（负值排在 touch 后面：更低的买价、更高的卖价）；`next_funding_ns`（真实 premiumIndex 的 `nextFundingTime`，授权终点必须早于它，资金费不进入求解问题）。还有 `fill_notification_seconds`（自身成交私有通知相对其公共成交的声明上界，在线核对，超出即模型故障）与 `maximum_level_share`（动作支持域：自身订单在所加入价位的最大占比；第 1 档不提供改善最优价的偏移）。成交量分档 `schema.trade_lots` 必须是 2, 3, …, K（每个有限档只含一个数量，扫单与 Memory 跳跃精确；≥K 为几何尾部）。导出数据集必须带每条记录的官方 Mark（`mark_ticks`），旧导出需重导。先验不能由公开数据识别，所以生成的 Release 不写任何动作资格，只能做诊断 Shadow，不开新增风险。`gate.json` 要装进服务配置的 `core.fee_gate.adverse_selection`，它和 Release 指向同一个位移估计，且格子为空：内核费用门控会扣住所有报价。`release-plan` 打印的节点数决定能否在目标机上求解（东京 2 核主机目前每侧一档量级可行，多档需要更大机器或求解器并行化）。从真实自身订单反馈到动作资格、持续后验与原子发布仍未实现。
 
 ## 按动作 Readiness 与统计状态恢复
 

@@ -40,6 +40,14 @@ pub struct Slot {
 pub struct Price {
     pub axis: usize,
     pub offset_ticks: i64,
+    /// Price-time order of a side's own orders (review of #132 P0-C): the
+    /// price is that of the side's own live order at this slot index plus
+    /// the offset (instead of the book's best), so a later order of the side
+    /// can only be placed behind an earlier one and identity order is price
+    /// order. On a QuoteEdge axis the order's edge is then the slot's edge
+    /// plus the shift (a coupled reset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_slot: Option<usize>,
 }
 impl Price {
     /// The order price in ticks. On an axis bound to
@@ -52,6 +60,23 @@ impl Price {
             return self.at(information);
         };
         let tick = state.config.contract.units().tick;
+        if let Some(index) = self.behind_slot {
+            let (_, order) = Slot { side, index }.order(state)?;
+            if order.price % tick != 0 {
+                return Err("template price: anchor order off the tick grid".into());
+            }
+            let price = (order.price / tick)
+                .checked_add(self.offset_ticks)
+                .ok_or("template price overflow")?;
+            // Strictly behind the anchor: a lower bid, a higher ask.
+            if (side > 0 && self.offset_ticks >= 0) || (side < 0 && self.offset_ticks <= 0) {
+                return Err("an order anchored behind a slot must be strictly behind it".into());
+            }
+            if price <= 0 {
+                return Err("nonpositive instantiated template price".into());
+            }
+            return Ok(price);
+        }
         let best = if side > 0 {
             state.book.bids.last_key_value()
         } else {
@@ -235,7 +260,8 @@ pub struct CatalogState {
     pub sides: Vec<(i8, SideState)>,
 }
 impl SideState {
-    fn command(&self) -> Option<(CommandKind, CommandStatus)> {
+    /// The unresolved command of this slot state, if any.
+    pub fn command(&self) -> Option<(CommandKind, CommandStatus)> {
         match self {
             SideState::Empty
             | SideState::Order {
@@ -355,6 +381,11 @@ impl Catalog {
             SideState::Orphan(CommandKind::Cancel, CommandStatus::Waiting),
             SideState::Orphan(CommandKind::Cancel, Prepared),
             SideState::Orphan(CommandKind::Cancel, Attempted),
+            // An amend or a reduce-only place whose order filled before the
+            // command's receipt.
+            SideState::Orphan(CommandKind::Amend, Prepared),
+            SideState::Orphan(CommandKind::Amend, Attempted),
+            SideState::Orphan(CommandKind::Reduce, Attempted),
         ];
         for &total_lots in &self.order_lots {
             states.push(SideState::Order {
@@ -363,20 +394,50 @@ impl Catalog {
                 pending: OrderPending::Place(Prepared),
                 reduce_only: false,
             });
+            // A protective reduce-only order: prepared, then like a place.
+            states.push(SideState::Order {
+                total_lots,
+                filled_lots: 0,
+                pending: OrderPending::Reduce(Prepared),
+                reduce_only: true,
+            });
             for filled_lots in 0..total_lots {
-                for pending in [
-                    OrderPending::Place(Attempted),
-                    OrderPending::Resting,
-                    OrderPending::Cancel(CommandStatus::Waiting),
-                    OrderPending::Cancel(Prepared),
-                    OrderPending::Cancel(Attempted),
+                for (pending, reduce_only) in [
+                    (OrderPending::Place(Attempted), false),
+                    (OrderPending::Resting, false),
+                    (OrderPending::Cancel(CommandStatus::Waiting), false),
+                    (OrderPending::Cancel(Prepared), false),
+                    (OrderPending::Cancel(Attempted), false),
+                    (OrderPending::Reduce(Attempted), true),
+                    (OrderPending::Resting, true),
+                    (OrderPending::Cancel(CommandStatus::Waiting), true),
+                    (OrderPending::Cancel(Prepared), true),
+                    (OrderPending::Cancel(Attempted), true),
                 ] {
                     states.push(SideState::Order {
                         total_lots,
                         filled_lots,
                         pending,
-                        reduce_only: false,
+                        reduce_only,
                     });
+                }
+                // An amend of the order's quantity to another catalog size
+                // above its fills.
+                for &new_total_lots in &self.order_lots {
+                    if new_total_lots == total_lots || new_total_lots <= filled_lots {
+                        continue;
+                    }
+                    for status in [Prepared, Attempted] {
+                        states.push(SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending: OrderPending::Amend {
+                                status,
+                                new_total_lots,
+                            },
+                            reduce_only: false,
+                        });
+                    }
                 }
             }
         }
@@ -475,6 +536,24 @@ impl Catalog {
         }
         name
     }
+    /// The catalog mode (index into `modes`, as `Catalog::modes(lot)`
+    /// returns them) the engine is in at `inventory_lots` with slot states
+    /// `sides` in any slot order: the mode of the same engine signature.
+    /// None: outside the catalog.
+    pub fn find(
+        &self,
+        lot: i64,
+        modes: &[CatalogMode],
+        inventory_lots: i64,
+        sides: &[(i8, SideState)],
+    ) -> Result<Option<usize>> {
+        if sides.len() != self.sides.len() {
+            return Err("catalog slot count mismatch".into());
+        }
+        let sides = self.canonical_slots(sides);
+        let signature = self.signature(lot, inventory_lots, &sides)?;
+        Ok(modes.iter().position(|mode| mode.signature == signature))
+    }
     /// The structured modes reachable under the sequential execution
     /// policy: on each side at most one command is in flight at a time
     /// (a post, cancel, amend or reduce is sent only when no other command
@@ -487,10 +566,11 @@ impl Catalog {
     /// command on a side with one unresolved), and the value is optimal
     /// only within that class (final design §7.4: a candidate-set
     /// optimum, the scope gap to concurrent-command policies is reported as
-    /// unknown). Slots of one side are exchangeable (`canonical_slots`), so
-    /// each side is enumerated as a multiset of slot states. The count grows
-    /// with levels as (non-command states)^k times the command states,
-    /// instead of every slot's full state set to the power k.
+    /// unknown). Empty and orphan slots of one side are exchangeable
+    /// (`canonical_slots`), live orders are not: they are ranked, so every
+    /// distinct ordering of a side's live order states is a mode. The count
+    /// grows with levels as ordered (non-command states)^k times the command
+    /// states, instead of every slot's full state set to the power k.
     pub fn sequential_modes(&self) -> Result<Vec<CatalogState>> {
         self.validate()?;
         let states = self.side_states();
@@ -529,6 +609,50 @@ impl Catalog {
             walk(n, k, 0, &mut current, &mut out);
             out
         }
+        // Every order of the side's live orders: the engine ranks a side's
+        // orders by their relative identity (`signature`), so two live
+        // orders in different states at swapped ranks are different modes
+        // (a partial fill at rank 0 or at rank 1; their price axes differ).
+        // Non-order slots carry no rank; duplicate orderings are removed by
+        // the signature below.
+        fn orderings(set: &[SideState]) -> Vec<Vec<SideState>> {
+            let orders: Vec<SideState> = set
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, SideState::Order { .. }))
+                .collect();
+            let others: Vec<SideState> = set
+                .iter()
+                .copied()
+                .filter(|s| !matches!(s, SideState::Order { .. }))
+                .collect();
+            fn permute(
+                rest: &mut Vec<SideState>,
+                cur: &mut Vec<SideState>,
+                out: &mut Vec<Vec<SideState>>,
+            ) {
+                if rest.is_empty() {
+                    out.push(cur.clone());
+                    return;
+                }
+                for i in 0..rest.len() {
+                    if rest[..i].contains(&rest[i]) {
+                        continue;
+                    }
+                    let state = rest.remove(i);
+                    cur.push(state);
+                    permute(rest, cur, out);
+                    cur.pop();
+                    rest.insert(i, state);
+                }
+            }
+            let mut out = Vec::new();
+            permute(&mut orders.clone(), &mut Vec::new(), &mut out);
+            for ordering in &mut out {
+                ordering.extend(others.iter().copied());
+            }
+            out
+        }
         let side_sets = |k: usize| -> Vec<Vec<SideState>> {
             let mut sets = Vec::new();
             if k == 0 {
@@ -536,24 +660,37 @@ impl Catalog {
                 return sets;
             }
             for chosen in multisets(quiet.len(), k) {
-                sets.push(chosen.iter().map(|&i| quiet[i]).collect());
+                let set: Vec<SideState> = chosen.iter().map(|&i| quiet[i]).collect();
+                sets.extend(orderings(&set));
             }
             for chosen in multisets(quiet.len(), k - 1) {
                 for state in &busy {
                     let mut set: Vec<SideState> = chosen.iter().map(|&i| quiet[i]).collect();
                     set.push(*state);
-                    sets.push(set);
+                    sets.extend(orderings(&set));
                 }
             }
             sets
         };
+        // A post held before it is prepared becomes an order of up to the
+        // largest catalog size: its reachable inventory counts that order,
+        // so preparing it never leaves the catalog.
+        let largest = self.order_lots.iter().copied().max().unwrap_or(0);
         let remaining = |state: &SideState| -> i64 {
             match state {
+                // A pending amend may take effect: the larger quantity.
+                SideState::Order {
+                    total_lots,
+                    filled_lots,
+                    pending: OrderPending::Amend { new_total_lots, .. },
+                    ..
+                } => (*total_lots).max(*new_total_lots) - filled_lots,
                 SideState::Order {
                     total_lots,
                     filled_lots,
                     ..
                 } => total_lots - filled_lots,
+                SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => largest,
                 _ => 0,
             }
         };
@@ -1048,14 +1185,36 @@ impl Execution {
                             .ok_or("edge template must be an intervention")?
                             .reset;
                         let expected = -(f64::from(side) * price.offset_ticks as f64);
-                        let coupled = reset
-                            .couplings
-                            .get(price.axis)
-                            .is_some_and(|row| row.iter().any(|v| *v != 0.0));
-                        if reset.scale.get(price.axis) != Some(&1.0)
-                            || reset.shift.get(price.axis) != Some(&expected)
-                            || coupled
-                        {
+                        let row = reset.couplings.get(price.axis);
+                        let coupled = row.is_some_and(|row| row.iter().any(|v| *v != 0.0));
+                        let valid = match price.behind_slot {
+                            // From the book's best: the axis keeps its value
+                            // and moves by the offset.
+                            None => {
+                                reset.scale.get(price.axis) == Some(&1.0)
+                                    && reset.shift.get(price.axis) == Some(&expected)
+                                    && !coupled
+                            }
+                            // Behind the side's own order at `index`: the
+                            // order's edge is that order's edge plus the
+                            // offset's shift (scale 0, unit coupling).
+                            Some(index) => {
+                                let anchor = program.binding.features.iter().position(|f| {
+                                    matches!(f, Feature::QuoteEdge { side: s, rank } if *s == side && *rank == index)
+                                });
+                                let anchor = anchor.map(|i| i + program.hidden_states - 1);
+                                reset.scale.get(price.axis) == Some(&0.0)
+                                    && reset.shift.get(price.axis) == Some(&expected)
+                                    && anchor.is_some_and(|a| {
+                                        row.is_some_and(|row| {
+                                            row.iter()
+                                                .enumerate()
+                                                .all(|(j, v)| *v == if j == a { 1.0 } else { 0.0 })
+                                        })
+                                    })
+                            }
+                        };
+                        if !valid {
                             return Err(
                                 "edge template's reset does not move the edge by its offset".into(),
                             );
@@ -1616,7 +1775,11 @@ mod tests {
     }
     #[test]
     fn template_price_is_an_exact_positive_tick_offset() {
-        let price = |axis, offset_ticks| Price { axis, offset_ticks };
+        let price = |axis, offset_ticks| Price {
+            axis,
+            offset_ticks,
+            behind_slot: None,
+        };
         let x = information(vec![0.5, 198.0]);
         assert_eq!(price(1, -2).at(&x).unwrap(), 196);
         assert!(price(0, 0).at(&x).is_err(), "not an integer tick");
@@ -1643,7 +1806,11 @@ mod tests {
             commands: vec![TemplateCommand {
                 action: TemplateAction::Post {
                     side,
-                    price: Price { axis, offset_ticks },
+                    price: Price {
+                        axis,
+                        offset_ticks,
+                        behind_slot: None,
+                    },
                     lots,
                 },
                 wealth_links: vec![link()],
