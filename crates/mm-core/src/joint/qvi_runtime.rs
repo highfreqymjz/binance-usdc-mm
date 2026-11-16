@@ -66,6 +66,14 @@ pub enum Feature {
         #[serde(default, skip_serializing_if = "is_first_rank")]
         rank: usize,
     },
+    /// Depth imbalance of the canonical book over its best `levels` price
+    /// levels per side: (bid lots − ask lots)/(bid lots + ask lots), in
+    /// [−1, 1]. The multilevel L2 state a queue-reactive Hawkes baseline
+    /// conditions on (review of #132, item 1). Unobserved while the book is
+    /// unusable or a counted level lies outside its coverage.
+    DepthImbalance {
+        levels: usize,
+    },
 }
 /// Receding-horizon clock of a time-homogeneous release (audit A8 time
 /// axis). The value function is solved on `[start, end]` of model time;
@@ -253,6 +261,7 @@ pub fn observed_values(
                 };
                 Some(f64::from(*side) * (mark - price as f64 / tick))
             }
+            Feature::DepthImbalance { levels } => depth_imbalance(state, *levels)?,
             Feature::Inventory => Some(delivered.inventory as f64),
             Feature::Cash => Some(delivered.cash),
             Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
@@ -262,6 +271,38 @@ pub fn observed_values(
         values.push(observed);
     }
     Ok(values)
+}
+/// `Feature::DepthImbalance` of the canonical book: None while the book is
+/// unusable, one side is empty or a counted level lies outside coverage.
+fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
+    if levels == 0 {
+        return Err("depth imbalance needs at least one level".into());
+    }
+    let usable = match &state.system_health {
+        Some(h) => h.book.is_usable(state.clock_ns),
+        None => state.book.invalid.is_none(),
+    };
+    let Some(coverage) = state.book.coverage.as_ref() else {
+        return Ok(None);
+    };
+    if !usable {
+        return Ok(None);
+    }
+    let bids: Vec<(&i64, &i64)> = state.book.bids.iter().rev().take(levels).collect();
+    let asks: Vec<(&i64, &i64)> = state.book.asks.iter().take(levels).collect();
+    if bids.len() < levels
+        || asks.len() < levels
+        || bids.iter().any(|(p, _)| **p < coverage.bid_floor)
+        || asks.iter().any(|(p, _)| **p > coverage.ask_ceiling)
+    {
+        return Ok(None);
+    }
+    let b: i64 = bids.iter().map(|(_, q)| **q).sum();
+    let a: i64 = asks.iter().map(|(_, q)| **q).sum();
+    if b + a <= 0 {
+        return Ok(None);
+    }
+    Ok(Some((b - a) as f64 / (b + a) as f64))
 }
 /// Best bid (`bid`) or ask of the canonical book in price atoms, only while
 /// the book is usable and the price inside its coverage.

@@ -364,6 +364,7 @@ pub fn hawkes_request(
         options: h.options.clone(),
         split_time: None,
         time_resolution: timestamp_resolution(&times)?,
+        covariates: 0,
         execution_latency: h.execution_latency_seconds,
     })
 }
@@ -394,6 +395,7 @@ fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<Even
                 end,
                 events,
                 warmup: Vec::new(),
+                covariates: Vec::new(),
             })
         })
         .collect()

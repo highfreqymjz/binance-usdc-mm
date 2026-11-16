@@ -102,6 +102,10 @@ pub struct Generator {
     pub post_offsets: Vec<i64>,
     pub edge_points: usize,
     pub memory_points: usize,
+    /// Book levels per side of the depth imbalance the Hawkes baseline
+    /// conditions on (`Feature::DepthImbalance`), and its mesh points.
+    pub imbalance_levels: usize,
+    pub imbalance_points: usize,
     pub maximum_nodes: usize,
     pub holdout_fraction: f64,
     /// Sampling scale (s) of the edges' mean-reverting fit.
@@ -139,6 +143,8 @@ impl Generator {
             || self.queue_ahead_lots.iter().any(|a| *a < 0)
             || self.edge_points < 2
             || self.memory_points < 2
+            || self.imbalance_levels == 0
+            || self.imbalance_points < 2
             || !positive(self.window_seconds)
             || !positive(self.time_step_seconds)
             || !positive(self.maximum_review_seconds)
@@ -171,7 +177,7 @@ impl Generator {
         Ok(())
     }
     fn dimension(&self) -> usize {
-        2 * self.levels + 2
+        2 * self.levels + 3
     }
     /// Axis of the price coordinate of `side`'s order of rank `rank`.
     fn edge_axis(&self, side: i8, rank: usize) -> usize {
@@ -182,6 +188,10 @@ impl Generator {
     }
     fn sell_memory(&self) -> usize {
         2 * self.levels + 1
+    }
+    /// Axis of the book's depth imbalance (`Feature::DepthImbalance`).
+    fn imbalance_axis(&self) -> usize {
+        2 * self.levels + 2
     }
     /// The bound coordinates, in axis order.
     pub fn features(&self) -> Vec<Feature> {
@@ -199,12 +209,16 @@ impl Generator {
             channel: 1,
             basis: 0,
         });
+        features.push(Feature::DepthImbalance {
+            levels: self.imbalance_levels,
+        });
         features
     }
     fn observation(&self) -> Vec<FeatureObservation> {
         let mut rules = vec![FeatureObservation::Conditioned; 2 * self.levels];
         rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
         rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
+        rules.push(FeatureObservation::Conditioned);
         rules
     }
     fn catalog(&self) -> Result<Catalog> {
@@ -249,6 +263,7 @@ impl Generator {
             .edge_points
             .checked_pow(2 * self.levels as u32)
             .and_then(|e| e.checked_mul(self.memory_points * self.memory_points))
+            .and_then(|e| e.checked_mul(self.imbalance_points))
             .ok_or("value domain size overflow")?;
         Ok((
             modes,
@@ -330,6 +345,11 @@ pub struct MarketLaw {
     pub mark_variance: f64,
     pub edge_mesh: [Vec<f64>; 2],
     pub memory_mesh: Vec<f64>,
+    /// Jacobi law of the depth imbalance x ∈ [−1, 1]: dx = κ(θ − x)dt +
+    /// σ·sqrt(1 − x²)dW, as (κ, θ, σ²); variance 0 at ±1, so the closed
+    /// interval is the whole domain (no truncation).
+    pub imbalance: (f64, f64, f64),
+    pub imbalance_mesh: Vec<f64>,
     pub minimum_mark_ticks: f64,
     pub maximum_mark_ticks: f64,
 }
@@ -377,7 +397,17 @@ fn bin_rate(
     rate.nonlinear.push(Nonlinear::HawkesMark {
         weight: weight * factor,
         parameters: Box::new(p.clone()),
-        features: vec![constant(1.0, d); p.channels[0].weights.len()],
+        // The queue-reactive baseline's features: 1 and the book's depth
+        // imbalance (the fitted weights' order, `calibrate`).
+        features: {
+            let mut imbalance = constant(0.0, d);
+            imbalance.coefficients[g.imbalance_axis()] = 1.0;
+            let features = vec![constant(1.0, d), imbalance];
+            if features.len() != p.channels[0].weights.len() {
+                return Err("Hawkes baseline weights are not (constant, depth imbalance)".into());
+            }
+            features
+        },
         memory_axes: vec![vec![g.buy_memory()], vec![g.sell_memory()]],
         channel,
         mark: Some(Mark {
@@ -626,6 +656,25 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     variance[axis] = constant(var, d);
                 }
             }
+        }
+        // Depth imbalance: the fitted Jacobi law, the same in every mode
+        // (own orders are not counted in the public book's law here).
+        {
+            let axis = g.imbalance_axis();
+            let (kappa, theta, sigma2) = law.imbalance;
+            let mut mean = constant(kappa * theta, d);
+            mean.coefficients[axis] = -kappa;
+            drift[axis] = mean;
+            let mut x = constant(0.0, d);
+            x.coefficients[axis] = 1.0;
+            let mut minus = constant(0.0, d);
+            minus.coefficients[axis] = -sigma2;
+            let mut v = constant(sigma2, d);
+            v.nonlinear.push(Nonlinear::Product {
+                left: Box::new(minus),
+                right: Box::new(x),
+            });
+            variance[axis] = v;
         }
         let mut observations = Vec::new();
         let mut received = Vec::new();
@@ -1055,7 +1104,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let domain = Domain {
         axes: (0..2 * g.levels)
             .map(|axis| law.edge_mesh[if axis < g.levels { 0 } else { 1 }].clone())
-            .chain([law.memory_mesh.clone(), law.memory_mesh.clone()])
+            .chain([
+                law.memory_mesh.clone(),
+                law.memory_mesh.clone(),
+                law.imbalance_mesh.clone(),
+            ])
             .collect(),
         modes: modes.len(),
         simplex_prefix: 0,
@@ -1071,7 +1124,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         }),
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
-        feature_version: format!("builder-v1:quote-edge-ranks{}+hawkes-memory", g.levels),
+        feature_version: format!(
+            "builder-v2:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}",
+            g.levels, g.imbalance_levels
+        ),
         observation_version: "builder-v1:trade-bins".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
@@ -1226,6 +1282,68 @@ pub fn calibrate(
     };
     let mut request = hawkes_request(&hawkes_plan, &dataset, g.holdout_fraction)?;
     request.split_time = Some(split);
+    // Queue-reactive baseline (review of #132, item 1): the recorded depth
+    // imbalance of the book at every record is the baseline covariate,
+    // piecewise constant between records (the windows are the sequences
+    // with records, in order, as `hawkes_windows` builds them).
+    let imbalance_axis = g.imbalance_axis();
+    let mut paths = Vec::new();
+    for sequence in dataset.sequences.iter().filter(|s| !s.received.is_empty()) {
+        let observed: Vec<(f64, Vec<f64>)> = sequence
+            .received
+            .iter()
+            .filter_map(|r| {
+                r.features
+                    .get(imbalance_axis)
+                    .copied()
+                    .flatten()
+                    .map(|x| (r.end, vec![x]))
+            })
+            .collect();
+        let initial = sequence
+            .initial_features
+            .get(imbalance_axis)
+            .copied()
+            .flatten();
+        let mut path = Vec::with_capacity(observed.len() + 1);
+        match (initial, observed.first()) {
+            (Some(x), _) => path.push((sequence.start, vec![x])),
+            (None, Some((_, first))) => {
+                // Unobserved at the sequence start: held back from the first
+                // record (counted in the caveats).
+                path.push((sequence.start, first.clone()));
+            }
+            (None, None) => {
+                return Err("a sequence has no observed depth imbalance: re-export".into());
+            }
+        }
+        path.extend(observed);
+        paths.push(path);
+    }
+    if paths.len() != request.windows.len() {
+        return Err("depth-imbalance paths do not match the Hawkes windows".into());
+    }
+    request.covariates = 1;
+    for (window, path) in request.windows.iter_mut().zip(paths) {
+        window.covariates = path;
+    }
+    let held_back = dataset
+        .sequences
+        .iter()
+        .filter(|s| {
+            !s.received.is_empty()
+                && s.initial_features
+                    .get(imbalance_axis)
+                    .copied()
+                    .flatten()
+                    .is_none()
+        })
+        .count();
+    if held_back > 0 {
+        caveats.push(format!(
+            "{held_back} sequences start without an observed depth imbalance: their first observed value is held back to the start"
+        ));
+    }
     let hawkes = fitting::fit_hawkes(&request)?;
     let parameters = hawkes
         .parameters
@@ -1293,6 +1411,44 @@ pub fn calibrate(
         edge_mesh[si] = mesh(&mut values, g.edge_points)?;
         mean_reverting.push((axis, fit));
     }
+    // Depth imbalance: a Jacobi law dx = κ(θ − x)dt + σ·sqrt(1 − x²)dW on
+    // [−1, 1]. κ and θ from the mean-reverting fit; σ² from its average
+    // instantaneous variance, σ²_OU = σ²·E[1 − x²] over the training values.
+    let (imbalance, imbalance_mesh) = {
+        let request = DiffusionRequest {
+            series: series(&dataset, imbalance_axis, f64::INFINITY),
+            holdout_fraction: g.holdout_fraction,
+            split_time: Some(split),
+        };
+        let fit = fitting::fit_mean_reverting_sampled(&request, g.edge_sampling_seconds)?;
+        if fit.status == fitting::NO_DATA || !(fit.kappa.is_finite() && fit.kappa > 0.0) {
+            return Err(format!(
+                "depth imbalance: no mean-reverting fit ({})",
+                fit.status
+            ));
+        }
+        let mut values: Vec<f64> = series(&dataset, imbalance_axis, split)
+            .into_iter()
+            .flatten()
+            .map(|(_, x)| x)
+            .collect();
+        let room = values.iter().map(|x| 1.0 - x * x).sum::<f64>() / values.len().max(1) as f64;
+        if !(room.is_finite() && room > 0.0) {
+            return Err("depth imbalance: no interior training values".into());
+        }
+        let theta = fit.theta.clamp(-1.0, 1.0);
+        let law = (fit.kappa, theta, fit.variance / room);
+        let mut mesh = mesh(&mut values, g.imbalance_points)?;
+        let last = mesh.len() - 1;
+        mesh[0] = -1.0;
+        mesh[last] = 1.0;
+        mesh.dedup();
+        if mesh.len() < 2 {
+            return Err("depth imbalance: degenerate mesh".into());
+        }
+        mean_reverting.push((imbalance_axis, fit));
+        (law, mesh)
+    };
     // The official mark (ticks) of every record: the common factor of the
     // live own orders' edges.
     let mark_series: Vec<Vec<(f64, f64)>> = dataset
@@ -1380,6 +1536,8 @@ pub fn calibrate(
         mark_variance: mark_diffusion.variance,
         edge_mesh,
         memory_mesh,
+        imbalance,
+        imbalance_mesh,
         minimum_mark_ticks: marks_ticks.0,
         maximum_mark_ticks: marks_ticks.1,
     };
@@ -1525,6 +1683,7 @@ pub fn calibrate(
             coordinates[g.edge_axis(side, rank)] = law.ou[si].1;
         }
     }
+    coordinates[g.imbalance_axis()] = law.imbalance.1;
     let build = ReleaseBuild {
         program,
         initial: State {

@@ -481,6 +481,38 @@ pub struct EventWindow {
     /// n Lambda / beta).
     #[serde(default)]
     pub warmup: Vec<(f64, usize, i64)>,
+    /// Baseline covariates of a queue-reactive fit (`HawkesRequest::
+    /// covariates` values each): time-ordered (time, values), each holding
+    /// until the next; the first at or before `start`. Empty without
+    /// covariates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covariates: Vec<(f64, Vec<f64>)>,
+}
+impl EventWindow {
+    /// Baseline features at `t`: 1, then the covariates holding at `t`.
+    fn features_at(&self, t: f64) -> Vec<f64> {
+        let mut f = vec![1.0];
+        if let Some((_, values)) = self.covariates.iter().rev().find(|(at, _)| *at <= t) {
+            f.extend(values.iter().copied());
+        } else if let Some((_, values)) = self.covariates.first() {
+            f.extend(values.iter().copied());
+        }
+        f
+    }
+    /// Covariate changes in (from, to], as baseline feature vectors.
+    fn changes(&self, from: f64, to: f64) -> Vec<(f64, Vec<f64>)> {
+        self.covariates
+            .iter()
+            .filter(|(at, _)| *at > from && *at <= to)
+            .map(|(at, _)| (*at, self.features_at(*at)))
+            .collect()
+    }
+    fn with_features(&self, mut events: Vec<ExactEvent>) -> Vec<ExactEvent> {
+        for e in &mut events {
+            e.features_after = self.features_at(e.time);
+        }
+        events
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -501,6 +533,11 @@ pub struct HawkesRequest {
     /// Records sharing a timestamp are imputed inside their cell as in
     /// `hawkes::spread_tied_times`.
     pub time_resolution: f64,
+    /// Number of baseline covariates (queue-reactive baseline
+    /// cap·sigmoid(w₀ + Σ w_k x_k), x from `EventWindow::covariates`); 0 is
+    /// a constant baseline.
+    #[serde(default)]
+    pub covariates: usize,
     /// Execution latency in seconds. The decay is constrained to
     /// beta <= 1 / max(time_resolution, execution_latency): a kernel faster
     /// than the record granularity is not identified, and one faster than
@@ -639,6 +676,7 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 /// the same stream before `split`, warm-up included.
 fn superposed_residuals(
     p: &Parameters,
+    window: &EventWindow,
     split: f64,
     prior: &[ExactEvent],
     events: &[ExactEvent],
@@ -651,7 +689,19 @@ fn superposed_residuals(
     memory.advance(p, split)?;
     let mut residuals = Vec::new();
     for e in events {
-        residuals.push(memory.integrated_rate(p, &[1.0], e.time)?);
+        // The compensator along the covariate path between events.
+        let mut integral = 0.0;
+        let mut features = window.features_at(memory.time);
+        for (at, next) in window.changes(memory.time, e.time) {
+            if at >= e.time {
+                break;
+            }
+            integral += memory.integrated_rate(p, &features, at)?;
+            memory.advance(p, at)?;
+            features = next;
+        }
+        integral += memory.integrated_rate(p, &features, e.time)?;
+        residuals.push(integral);
         memory.advance(p, e.time)?;
         memory.excite(p, e.channel, &e.mark)?;
     }
@@ -707,8 +757,20 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         return Err("Hawkes fit needs a positive time resolution and a latency".into());
     }
     let decay_cap = 1.0 / resolution.max(latency);
+    let m = request.covariates;
+    // Weights per channel: the constant, then one per covariate.
+    let k = 1 + m;
     let mut all: Vec<f64> = Vec::new();
     for w in &request.windows {
+        if (m == 0) != w.covariates.is_empty()
+            || w.covariates.windows(2).any(|c| c[1].0 < c[0].0)
+            || w.covariates
+                .iter()
+                .any(|(t, v)| !t.is_finite() || v.len() != m || v.iter().any(|x| !x.is_finite()))
+            || w.covariates.first().is_some_and(|(t, _)| *t > w.start)
+        {
+            return Err("invalid Hawkes covariate path".into());
+        }
         if w.end.is_nan()
             || w.start.is_nan()
             || w.end <= w.start
@@ -749,7 +811,8 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     // Imputed events per record: warm-up (cells cut at the record start),
     // the part up to the split (cut at the split) and the rest (cut at the
     // record end), so the prefix of the full record is the training window.
-    struct Part {
+    struct Part<'a> {
+        window: &'a EventWindow,
         start: f64,
         split: f64,
         end: f64,
@@ -764,12 +827,13 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         let (a, b): (Vec<_>, Vec<_>) = w.events.iter().partition(|e| e.0 <= split);
         tied_records += tied(&w.events);
         let part = Part {
+            window: w,
             start: w.start,
             split,
             end: w.end,
-            warmup: imputed(&w.warmup, resolution, w.start)?,
-            before: imputed(&a, resolution, split)?,
-            after: imputed(&b, resolution, w.end)?,
+            warmup: w.with_features(imputed(&w.warmup, resolution, w.start)?),
+            before: w.with_features(imputed(&a, resolution, split)?),
+            after: w.with_features(imputed(&b, resolution, w.end)?),
         };
         if split > w.start {
             train.push((
@@ -778,6 +842,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
                     end: split,
                     events: a,
                     warmup: Vec::new(),
+                    covariates: w.covariates.clone(),
                 },
                 part.warmup.clone(),
                 part.before.clone(),
@@ -810,23 +875,28 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         v.sort_unstable();
         v[v.len() / 2].max(1) as f64
     };
-    // x = [w_c (n), ln β, sqrt a_ej (n²), ln scale_c (n)]
+    // x = [w_ck (n·k), ln β, sqrt a_ej (n²), ln scale_c (n)]
+    let wn = n * k;
     let decode = |x: &[f64]| -> Result<Parameters> {
-        let beta = x[n].exp();
+        let beta = x[wn].exp();
         if beta > decay_cap {
             return Err("decay faster than the time resolution or the latency".into());
         }
         let p = Parameters {
             beta: vec![beta],
             excitation: (0..n)
-                .map(|e| (0..n).map(|j| vec![x[n + 1 + e * n + j].powi(2)]).collect())
+                .map(|e| {
+                    (0..n)
+                        .map(|j| vec![x[wn + 1 + e * n + j].powi(2)])
+                        .collect()
+                })
                 .collect(),
             channels: (0..n)
                 .map(|c| Channel {
                     kind: request.kinds[c],
                     cap,
-                    weights: vec![x[c]],
-                    mark_scale: x[n + 1 + n * n + c].exp(),
+                    weights: x[c * k..(c + 1) * k].to_vec(),
+                    mark_scale: x[wn + 1 + n * n + c].exp(),
                     marks: laws[c].clone(),
                 })
                 .collect(),
@@ -837,19 +907,32 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     // Negative log-likelihood of (imputed) events on (origin, end] from the
     // memory warmed by `warmup`.
     let nll = |p: &Parameters,
+               window: &EventWindow,
                origin: f64,
                end: f64,
                warmup: &[ExactEvent],
                events: &[ExactEvent]|
      -> Result<f64> {
-        super::hawkes::exact_nll_conditional(p, &[1.0], origin, end, warmup, events, None)
+        super::hawkes::exact_nll_covariates(
+            p,
+            &window.features_at(origin),
+            origin,
+            end,
+            warmup,
+            events,
+            &window.changes(origin, end),
+            None,
+        )
     };
     let train_nll = |p: &Parameters| -> Result<f64> {
         train.iter().try_fold(0.0, |acc, (w, warmup, events)| {
-            Ok(acc + nll(p, w.start, w.end, warmup, events)?)
+            Ok(acc + nll(p, w, w.start, w.end, warmup, events)?)
         })
     };
-    let mut start: Vec<f64> = rates.iter().map(|r| logit(r / cap)).collect();
+    let mut start: Vec<f64> = rates
+        .iter()
+        .flat_map(|r| std::iter::once(logit(r / cap)).chain(std::iter::repeat_n(0.0, m)))
+        .collect();
     // Start at beta = 1 or half the cap, whichever is smaller.
     start.push((0.5 * decay_cap).ln().min(0.0));
     start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
@@ -862,9 +945,9 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         let mut ll = 0.0;
         for h in &holdout {
             let full: Vec<ExactEvent> = h.before.iter().chain(&h.after).cloned().collect();
-            ll -= nll(p, h.start, h.end, &h.warmup, &full)?;
+            ll -= nll(p, h.window, h.start, h.end, &h.warmup, &full)?;
             if h.split > h.start {
-                ll += nll(p, h.start, h.split, &h.warmup, &h.before)?;
+                ll += nll(p, h.window, h.start, h.split, &h.warmup, &h.before)?;
             }
         }
         Ok(ll)
@@ -880,12 +963,14 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         }
         for (c, r) in poisson.channels.iter_mut().zip(&rates) {
             c.weights[0] = logit(r / cap);
+            c.weights[1..].iter_mut().for_each(|w| *w = 0.0);
         }
         let mut residuals = Vec::new();
         for h in &holdout {
             let prior: Vec<ExactEvent> = h.warmup.iter().chain(&h.before).cloned().collect();
             residuals.extend(superposed_residuals(
                 &parameters,
+                h.window,
                 h.split,
                 &prior,
                 &h.after,
@@ -918,7 +1003,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
                 reference_tie_bias(parameters.beta[0] * resolution)
             },
         }),
-        note: "one shared decay capped at 1/max(resolution, latency); constant baselines; tied records imputed inside their cells (approximate, see tie_imputation); windows start from their warm-up memory (from rest without warm-up); held-out windows conditioned on their record before the cutoff"
+        note: "one shared decay capped at 1/max(resolution, latency); baselines cap*sigmoid(w0 + sum w_k x_k) on the request's covariates (constant without); tied records imputed inside their cells (approximate, see tie_imputation); windows start from their warm-up memory (from rest without warm-up); held-out windows conditioned on their record before the cutoff"
             .into(),
         parameters: Some(parameters),
     })
@@ -1386,9 +1471,11 @@ mod tests {
                 end: 400.0,
                 events,
                 warmup: vec![],
+                covariates: Vec::new(),
             }],
             mark_edges: vec![2, 3],
             cap_multiple: 5.0,
+            covariates: 0,
             holdout_fraction: 0.3,
             options: options(),
             split_time: None,
@@ -1428,9 +1515,11 @@ mod tests {
                 end: 400.0,
                 events: events.clone(),
                 warmup: vec![],
+                covariates: Vec::new(),
             }],
             mark_edges: vec![2, 3],
             cap_multiple: 5.0,
+            covariates: 0,
             holdout_fraction: 0.3,
             options: FitOptions {
                 iterations: 40,
@@ -1477,6 +1566,7 @@ mod tests {
             windows,
             mark_edges: vec![2, 3],
             cap_multiple: 5.0,
+            covariates: 0,
             holdout_fraction: 0.3,
             split_time: None,
             options: FitOptions {
@@ -1497,6 +1587,7 @@ mod tests {
             end: 400.0,
             events: bursts(),
             warmup: vec![],
+            covariates: Vec::new(),
         };
         let free = fit_hawkes(&request(vec![window()], 1e-4, 0.0, 400)).unwrap();
         assert!(free.parameters.unwrap().beta[0] > 30.0);
@@ -1528,6 +1619,7 @@ mod tests {
                 end: 400.0,
                 events: floored.clone(),
                 warmup: vec![],
+                covariates: Vec::new(),
             }],
             0.02,
             0.0,
@@ -1581,6 +1673,7 @@ mod tests {
                 end: 400.0,
                 events: rest.clone(),
                 warmup: warm.clone(),
+                covariates: Vec::new(),
             }],
             1e-3,
             0.0,
