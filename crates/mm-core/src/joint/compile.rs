@@ -147,6 +147,17 @@ pub struct EdgeAccounting {
     pub maximum_mark_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
     pub exit_ticks: f64,
+    /// The terminal disposal's failure branch (final design §4.2): with
+    /// this declared probability the exit at T fails or is delayed and the
+    /// position is closed `failed_exit_ticks` from the mark instead.
+    /// Liquidation and ADL remain outside (stated in the release caveats).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub failed_exit_probability: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub failed_exit_ticks: f64,
+}
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1350,9 +1361,15 @@ impl Program {
                 }
                 let q = mode.inventory_lots;
                 let worst = q.abs().max((q + bids).abs()).max((q - asks).abs()) as f64;
-                Ok(worst
-                    * tick_lot
-                    * (accounting.exit_ticks + taker * accounting.maximum_mark_ticks))
+                let p = accounting.failed_exit_probability;
+                if !(0.0..=1.0).contains(&p)
+                    || !(accounting.failed_exit_ticks.is_finite()
+                        && accounting.failed_exit_ticks >= 0.0)
+                {
+                    return Err("invalid failed-exit branch".into());
+                }
+                let exit = (1.0 - p) * accounting.exit_ticks + p * accounting.failed_exit_ticks;
+                Ok(worst * tick_lot * (exit + taker * accounting.maximum_mark_ticks))
             })
             .collect()
     }

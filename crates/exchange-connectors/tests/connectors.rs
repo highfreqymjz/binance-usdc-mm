@@ -90,6 +90,7 @@ fn config(b: &Binding) -> Config {
             }),
             max_gross_quantity_atoms: Some(i64::MAX),
             max_holding_ns: Some(u64::MAX),
+            max_exposure_atom_ns: Some(u128::MAX),
             exit_policy: Some("fixture".into()),
         },
         initial_cash: 10000000,
