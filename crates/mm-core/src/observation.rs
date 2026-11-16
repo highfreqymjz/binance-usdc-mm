@@ -411,6 +411,7 @@ mod tests {
             price,
             quantity,
             receive_ns: 1,
+            trade_ids: None,
         })
     }
     fn full() -> Schema {

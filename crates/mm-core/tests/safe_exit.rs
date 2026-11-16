@@ -568,6 +568,7 @@ fn market_frames(f: &mut Fixture, at: u64, mark: i64, trade_id: u64) {
             price: 500,
             quantity: 1,
             receive_ns: at + 1,
+            trade_ids: None,
         }))
         .unwrap();
     f.engine

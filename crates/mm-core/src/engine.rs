@@ -6314,6 +6314,7 @@ mod wire_tests {
                     price: 10,
                     quantity: 1,
                     receive_ns: 1_000,
+                    trade_ids: None,
                 }),
                 Fact::BookInvalid("gap".into()),
             ],

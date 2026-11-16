@@ -44,6 +44,9 @@ pub struct Session {
     /// A public trade held for its own-fill notification (P0-B).
     #[serde(skip)]
     joint: RefCell<Option<JointPending>>,
+    /// The trade ids of the frame being observed (B2 association).
+    #[serde(skip)]
+    frame_trades: RefCell<FrameTrades>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
@@ -124,14 +127,38 @@ struct ModelIngress {
 struct Frozen {
     base: Option<String>,
     received: mm_core::joint::control::Delivered,
+    /// Released as a batch that changed no execution state (its base label
+    /// only), whatever the account confirms by the time it is released: a
+    /// held trade the private stream has shown produced no own fill.
+    no_fill: bool,
+    /// A private (account/order) batch.
+    private: bool,
 }
-/// A public trade that could have hit an own order, held until the private
-/// watermark passes its delivery bound, and the batches behind it.
+/// One held item, in arrival order (A1–D2 review, B2): a public trade that
+/// could have hit an own order, with its delivery deadline and the venue
+/// trade ids it covers, or a batch that arrived behind a held trade.
 #[derive(Clone)]
+enum Held {
+    Trade {
+        frozen: Frozen,
+        deadline_ns: u64,
+        ids: Option<(u64, u64)>,
+    },
+    Batch(Frozen),
+}
+/// Every held item, oldest first. Several public trades may be held at
+/// once; each own-fill notification is associated with exactly one of them
+/// by the venue trade ids.
+#[derive(Clone, Default)]
 struct JointPending {
-    trade: Frozen,
-    deadline_ns: u64,
-    queue: Vec<Frozen>,
+    items: Vec<Held>,
+}
+/// The trade ids of the frame being observed: its public prints (the
+/// aggregate's venue trade-id range) and its own fills (venue trade id).
+#[derive(Clone, Default)]
+struct FrameTrades {
+    public: Vec<Option<(u64, u64)>>,
+    fills: Vec<u64>,
 }
 
 impl Session {
@@ -159,6 +186,7 @@ impl Session {
             shadow_proposal: RefCell::new(None),
             reactivation_attempt_ns: std::cell::Cell::new(0),
             joint: RefCell::new(None),
+            frame_trades: RefCell::new(FrameTrades::default()),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
@@ -342,17 +370,28 @@ impl Session {
     }
     /// The model's view of one committed batch (or a timer tick).
     ///
-    /// Joint own-fill observation (review of #132 P0-B): a public trade can
-    /// fill own orders before the account hears of it. With a declared
-    /// delivery bound, a public trade that could have hit an own order is
-    /// held (frozen as it arrived) until the private notification of its
-    /// fill, or the bound, whichever comes first; the batches behind it are
-    /// held in order. A notified fill releases the trade with the own-fill
-    /// outcome (the execution mode the account now confirms: one joint
-    /// event, the private batch itself is not a second one); the bound
-    /// releases it as a trade without own fill. A fill notified with no held
-    /// trade (later than the bound, or unpaired) is a model fault. No
-    /// decision is taken while a trade is held.
+    /// Joint own-fill observation (review of #132 P0-B; A1–D2 review, B2):
+    /// a public trade can fill own orders before the account hears of it.
+    /// With a declared delivery bound, a public trade that could have hit an
+    /// own order is held (frozen as it arrived) until its own-fill
+    /// notification or its bound; batches behind it are held in order, and
+    /// later trades that could fill are held as trades of their own (several
+    /// may be pending). A notification is associated with exactly one held
+    /// trade by the venue trade ids (an own fill's trade id inside the
+    /// aggregate's [first, last] range); held trades before it are released
+    /// as trades without own fill (the user stream delivers an account's
+    /// fills in matching order: an earlier trade's fill arriving later has
+    /// no held trade and is a model fault), then the notified trade with the
+    /// execution mode the account confirms (one joint event; the private
+    /// batch itself is not a second one). A bound passing releases its trade
+    /// without own fill. Explicitly refused (model fault, no silent guess):
+    /// a fill matching no held trade or several, one notification filling
+    /// several held trades (the mode between them is unobserved), and a
+    /// private batch held before the notified trade (its execution change
+    /// cannot be ordered against the fill). No economic decision is taken
+    /// while a trade is held; the kernel's own protective exits (halts,
+    /// deadman, cancels) do not wait on the model. The value lost by waiting
+    /// is not certified (NotVerified).
     fn observe_model(
         &self,
         engine: &mut Engine,
@@ -367,87 +406,170 @@ impl Session {
         };
         let kinds = signature.map_or("", mm_core::observation::kinds);
         let private_fill = kinds.split('+').any(|k| k == "fill");
-        let held = self.joint.borrow_mut().take();
-        if let Some(pending) = held {
-            if private_fill {
-                self.release_joint(engine, pending, now_ns)?;
-                return self.observe_inner(engine, None, now_ns, None, true);
+        let trades = self.frame_trades.borrow().clone();
+        let mut pending = self.joint.borrow_mut().take().unwrap_or_default();
+        let fault = |engine: &mut Engine, reason: &str| -> Result<()> {
+            if engine.state().continuous_state.is_some() {
+                engine.apply(Event::ModelFault {
+                    reason: reason.into(),
+                })?;
             }
-            if now_ns < pending.deadline_ns {
-                let mut pending = pending;
-                if let Some(s) = signature {
-                    let base = config
-                        .batch_labels
-                        .get(s)
-                        .ok_or_else(|| {
-                            format!("received batch outside released observation schema: {s}")
-                        })?
-                        .clone();
-                    let received = contracts::delivered(
-                        engine.state(),
-                        now_ns,
-                        &config.support,
-                        config.maximum_market_age_ns,
-                    )?;
-                    pending.queue.push(Frozen { base, received });
+            Ok(())
+        };
+        let mut notified = false;
+        if private_fill {
+            let held: Vec<usize> = (0..pending.items.len())
+                .filter(|i| matches!(pending.items[*i], Held::Trade { .. }))
+                .collect();
+            if held.is_empty() {
+                return fault(
+                    engine,
+                    "own fill notified with no held public trade (beyond the declared private delivery bound)",
+                );
+            }
+            let mut matched = std::collections::BTreeSet::new();
+            for id in &trades.fills {
+                let hits: Vec<usize> = held
+                    .iter()
+                    .copied()
+                    .filter(|i| match &pending.items[*i] {
+                        Held::Trade {
+                            ids: Some((first, last)),
+                            ..
+                        } => first <= id && id <= last,
+                        _ => false,
+                    })
+                    .collect();
+                match hits.as_slice() {
+                    [j] => {
+                        matched.insert(*j);
+                    }
+                    [] if held.len() == 1
+                        && matches!(pending.items[held[0]], Held::Trade { ids: None, .. }) =>
+                    {
+                        matched.insert(held[0]);
+                    }
+                    _ => {
+                        return fault(
+                            engine,
+                            "own fill cannot be associated with exactly one held public trade",
+                        );
+                    }
                 }
-                *self.joint.borrow_mut() = Some(pending);
-                return Ok(());
             }
-            // The bound passed without a notification: no own fill.
-            self.release_joint(engine, pending, now_ns)?;
-        } else if private_fill && engine.state().continuous_state.is_some() {
-            engine.apply(Event::ModelFault {
-                reason: "own fill notified with no held public trade (beyond the declared private delivery bound)".into(),
-            })?;
-            return Ok(());
+            if trades.fills.is_empty() {
+                if held.len() == 1 {
+                    matched.insert(held[0]);
+                } else {
+                    return fault(
+                        engine,
+                        "own fill without a venue trade id while several public trades are held",
+                    );
+                }
+            }
+            if matched.len() != 1 {
+                return fault(
+                    engine,
+                    "one private notification fills several held public trades: the execution mode between them is unobserved",
+                );
+            }
+            let j = *matched.iter().next().ok_or("matched trade")?;
+            let rest = pending.items.split_off(j + 1);
+            let mut head = std::mem::take(&mut pending.items);
+            for item in head.iter_mut().take(j) {
+                let frozen = match item {
+                    Held::Trade { frozen, .. } | Held::Batch(frozen) => frozen,
+                };
+                if frozen.private {
+                    return fault(
+                        engine,
+                        "a private batch held before the notified public trade cannot be ordered against its fill",
+                    );
+                }
+                frozen.no_fill = true;
+            }
+            for item in head {
+                let frozen = match item {
+                    Held::Trade { frozen, .. } | Held::Batch(frozen) => frozen,
+                };
+                self.observe_inner(engine, None, now_ns, Some(frozen), false)?;
+            }
+            pending.items = rest;
+            notified = true;
         }
-        // Hold a public trade that could have hit an own order.
-        if let Some(s) = signature
-            && let Some(Some(label)) = config.batch_labels.get(s)
-            && engine.state().continuous_state.is_some()
-        {
-            let hit = if label.starts_with("tb:") {
-                Some(-1)
-            } else if label.starts_with("ts:") {
-                Some(1)
-            } else {
-                None
+        // Release from the front: batches before the first trade still
+        // pending, and trades whose bound passed (no own fill).
+        while let Some(front) = pending.items.first() {
+            match front {
+                Held::Trade { deadline_ns, .. } if now_ns < *deadline_ns => break,
+                _ => {}
+            }
+            let frozen = match pending.items.remove(0) {
+                Held::Trade { mut frozen, .. } => {
+                    frozen.no_fill = true;
+                    frozen
+                }
+                Held::Batch(frozen) => frozen,
             };
-            if let Some(side) = hit
-                && engine
-                    .state()
-                    .orders
-                    .values()
-                    .any(|o| !o.order.terminal && o.order.side == side)
-            {
+            self.observe_inner(engine, None, now_ns, Some(frozen), false)?;
+        }
+        let holding = !pending.items.is_empty();
+        // The current batch (a notification is folded into its trade).
+        if !notified && let Some(s) = signature {
+            let label = config.batch_labels.get(s);
+            let hit = match label {
+                Some(Some(l)) if l.starts_with("tb:") => Some(-1),
+                Some(Some(l)) if l.starts_with("ts:") => Some(1),
+                _ => None,
+            };
+            let could_fill = engine.state().continuous_state.is_some()
+                && hit.is_some_and(|side| {
+                    engine
+                        .state()
+                        .orders
+                        .values()
+                        .any(|o| !o.order.terminal && o.order.side == side)
+                });
+            if could_fill || holding {
+                let base = label
+                    .ok_or_else(|| {
+                        format!("received batch outside released observation schema: {s}")
+                    })?
+                    .clone();
                 let received = contracts::delivered(
                     engine.state(),
                     now_ns,
                     &config.support,
                     config.maximum_market_age_ns,
                 )?;
-                *self.joint.borrow_mut() = Some(JointPending {
-                    trade: Frozen {
-                        base: Some(label.clone()),
-                        received,
-                    },
-                    deadline_ns: now_ns.saturating_add(bound),
-                    queue: Vec::new(),
+                let frozen = Frozen {
+                    base,
+                    received,
+                    no_fill: false,
+                    private: s.starts_with("private/") || kinds.contains("private/"),
+                };
+                pending.items.push(if could_fill {
+                    Held::Trade {
+                        frozen,
+                        deadline_ns: now_ns.saturating_add(bound),
+                        ids: match trades.public.as_slice() {
+                            [one] => *one,
+                            _ => None,
+                        },
+                    }
+                } else {
+                    Held::Batch(frozen)
                 });
+                *self.joint.borrow_mut() = Some(pending);
                 return Ok(());
             }
+            return self.observe_inner(engine, signature, now_ns, None, true);
         }
-        self.observe_inner(engine, signature, now_ns, None, true)
-    }
-    /// Feeds a held trade and the batches behind it, as they arrived, with
-    /// the execution mode the account confirms now (no decision).
-    fn release_joint(&self, engine: &mut Engine, pending: JointPending, now_ns: u64) -> Result<()> {
-        self.observe_inner(engine, None, now_ns, Some(pending.trade), false)?;
-        for frozen in pending.queue {
-            self.observe_inner(engine, None, now_ns, Some(frozen), false)?;
+        if holding {
+            *self.joint.borrow_mut() = Some(pending);
+            return Ok(());
         }
-        Ok(())
+        self.observe_inner(engine, None, now_ns, None, true)
     }
     fn observe_inner(
         &self,
@@ -618,7 +740,13 @@ impl Session {
                 // The label names the execution change the batch caused, and
                 // the flow is the one the last decision left active (the
                 // baseline after an intervention, not the initial flow).
-                let label = artifact.observation_label(engine.state(), base.as_deref())?;
+                // A held trade released without own fill changed no
+                // execution state, whatever the account shows now.
+                let label = if frozen.as_ref().is_some_and(|f| f.no_fill) {
+                    base.clone()
+                } else {
+                    artifact.observation_label(engine.state(), base.as_deref())?
+                };
                 let flow_id = artifact.evidence_flow(engine.state(), &config.initial_flow);
                 let scheduled = artifact
                     .model
@@ -887,6 +1015,24 @@ impl Session {
                         | mm_core::input::Fact::AuthorityObservation(_)
                 )
             });
+        let frame_trades = FrameTrades {
+            public: frame
+                .facts
+                .iter()
+                .filter_map(|f| match f {
+                    mm_core::input::Fact::PublicTrade(t) => Some(t.trade_ids),
+                    _ => None,
+                })
+                .collect(),
+            fills: frame
+                .facts
+                .iter()
+                .filter_map(|f| match f {
+                    mm_core::input::Fact::Fill { trade, .. } => Some(trade.id),
+                    _ => None,
+                })
+                .collect(),
+        };
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
@@ -916,7 +1062,10 @@ impl Session {
                 });
             }
             self.refresh_health(engine, apply_ns)?;
-            self.observe_model(engine, Some(&signature), apply_ns)?;
+            *self.frame_trades.borrow_mut() = frame_trades;
+            let observed = self.observe_model(engine, Some(&signature), apply_ns);
+            *self.frame_trades.borrow_mut() = FrameTrades::default();
+            observed?;
             self.refresh_health(engine, apply_ns)?;
         }
         Ok(sequence)
