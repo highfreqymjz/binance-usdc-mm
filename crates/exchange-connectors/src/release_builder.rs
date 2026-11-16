@@ -162,6 +162,11 @@ pub struct Generator {
     pub next_funding_ns: u64,
     pub displacement_bp: f64,
     pub exit_ticks: f64,
+    /// Declared failure branch of the terminal exit: its probability and
+    /// the ticks from the mark the position is closed at after a failed or
+    /// delayed exit (final design §4.2).
+    pub failed_exit_probability: f64,
+    pub failed_exit_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
     /// z of the statistical perturbation.
     pub z: f64,
@@ -236,6 +241,8 @@ impl Generator {
             || self.schema.trade_lots.windows(2).any(|w| w[1] != w[0] + 1)
             || !self.displacement_bp.is_finite()
             || !(self.exit_ticks.is_finite() && self.exit_ticks >= 0.0)
+            || !(0.0..=1.0).contains(&self.failed_exit_probability)
+            || !(self.failed_exit_ticks.is_finite() && self.failed_exit_ticks >= self.exit_ticks)
             || !(self.drift_bound_ticks_per_second.is_finite()
                 && self.drift_bound_ticks_per_second >= 0.0)
             || !positive(self.z)
@@ -1560,6 +1567,8 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             maximum_mark_ticks: law.maximum_mark_ticks,
             drift_bound_ticks_per_second: g.drift_bound_ticks_per_second,
             exit_ticks: g.exit_ticks,
+            failed_exit_probability: g.failed_exit_probability,
+            failed_exit_ticks: g.failed_exit_ticks,
         }),
         // No taper (review of #132, item 2): the edge axes are truncated
         // axes; a move past a mesh end is an exit valued with the close-out,

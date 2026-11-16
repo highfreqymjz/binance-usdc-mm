@@ -26,6 +26,10 @@ pub struct RiskMandate {
     /// protective cancels/reduces then).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_holding_ns: Option<u64>,
+    /// Directional exposure-time budget: Σ |position| (quantity atoms) × ns
+    /// over the authorization; used up, no new risk (§3.1 r, §4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_exposure_atom_ns: Option<u128>,
     /// Identity of the approved terminal/exit policy g (what happens at T).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_policy: Option<String>,
@@ -70,6 +74,7 @@ impl RiskMandate {
             || self.quote_sides.is_none_or(|s| !s.bid && !s.ask)
             || self.max_gross_quantity_atoms.is_none()
             || self.max_holding_ns.is_none()
+            || self.max_exposure_atom_ns.is_none()
             || self.exit_policy.is_none()
         {
             return Err(

@@ -588,6 +588,14 @@ pub struct Refiltered {
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
+/// The position's margin buffer crossed zero (own equity below its
+/// requirement): latched, cleared only by the operator after review.
+pub const MARGIN_CROSSING_HALT: &str = "margin_buffer_crossed";
+/// The mandate's directional exposure-time budget is used up.
+pub const EXPOSURE_BUDGET_HALT: &str = "exposure_budget_exhausted";
+fn is_zero_u128(v: &u128) -> bool {
+    *v == 0
+}
 /// Conditional (algo) orders of the symbol are open at the venue: no new
 /// risk until a reconciliation sees none.
 pub const CONDITIONAL_ORDERS_HALT: &str = "conditional_orders_open";
@@ -730,6 +738,10 @@ pub struct State {
     /// the mandate's holding limit (§4.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_since_ns: Option<u64>,
+    /// Directional exposure consumed: Σ |position| (quantity atoms) × ns
+    /// held, never reset (the mandate's exposure-time budget).
+    #[serde(default, skip_serializing_if = "is_zero_u128")]
+    pub exposure_atom_ns: u128,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
     pub clock_ns: u64,
@@ -833,6 +845,7 @@ impl State {
             residual_ledger: None,
             venue_sweep: VenueSweep::default(),
             position_since_ns: None,
+            exposure_atom_ns: 0,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -2132,7 +2145,47 @@ impl State {
             Action::Reduce { .. } => Ok(command.id),
         }
     }
+    /// One event and the state derived after every event (live commit and
+    /// journal replay alike, so a restart rebuilds the same state): the
+    /// holding clock, the directional exposure-time consumed, and the
+    /// latched margin first crossing (final design §4.3, §6.5).
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
+        let before_clock = self.clock_ns;
+        let before_position = self.ledger.position;
+        self.apply_event(event)?;
+        if self.ledger.position == 0 {
+            self.position_since_ns = None;
+        } else if self.position_since_ns.is_none() {
+            self.position_since_ns = Some(self.clock_ns);
+        }
+        let dt = u128::from(self.clock_ns.saturating_sub(before_clock));
+        self.exposure_atom_ns = self
+            .exposure_atom_ns
+            .saturating_add(before_position.unsigned_abs() as u128 * dt);
+        if self
+            .config
+            .mandate
+            .max_exposure_atom_ns
+            .is_some_and(|limit| self.exposure_atom_ns > limit)
+        {
+            self.halted.insert(EXPOSURE_BUDGET_HALT.into());
+        }
+        if self.ledger.position != 0
+            && let Some(h) = &self.health
+            && let Ok(m) = self.marked(h)
+            && let Ok(notional) = self.config.contract.notional(
+                m.mark_price,
+                self.ledger.position.checked_abs().unwrap_or(i64::MAX),
+            )
+            && let Ok((own, needed)) = self.position_margin(&m, notional)
+            && own < needed
+        {
+            // Latched: a later recovery of the buffer does not erase it.
+            self.halted.insert(MARGIN_CROSSING_HALT.into());
+        }
+        Ok(())
+    }
+    fn apply_event(&mut self, event: &Event) -> Result<()> {
         match event {
             Event::Initialize(_) => return Err("duplicate core initialization".into()),
             Event::RequestExclusiveWindows {
@@ -5226,12 +5279,6 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
-        // The holding clock of the confirmed position.
-        if next.ledger.position == 0 {
-            next.position_since_ns = None;
-        } else if next.position_since_ns.is_none() {
-            next.position_since_ns = Some(next.clock_ns);
-        }
         // The journal record of an evidence event carries the
         // log-likelihood the kernel just computed (audit, not an input).
         let event = match event {
