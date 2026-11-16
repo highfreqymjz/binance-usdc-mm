@@ -121,6 +121,16 @@ pub struct Generator {
     pub send_seconds: f64,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
+    /// The joint belief over own-execution parameters (review of #132,
+    /// item 4): a finite grid of hypotheses θ_i, each scaling the declared
+    /// queue-ahead and command delays, with its prior weight. They are the
+    /// hidden states of the information model: the online filter updates
+    /// b(θ) from own fills, no-fill survival and receipt times through the
+    /// same kernels the QVI values (static parameters, no transitions).
+    pub hypotheses: Vec<ExecutionHypothesis>,
+    /// Cells of the posterior simplex lattice (with more than one
+    /// hypothesis).
+    pub posterior_cells: usize,
     pub displacement_bp: f64,
     pub exit_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
@@ -131,8 +141,35 @@ pub struct Generator {
     pub maximum_market_age_ns: u64,
     pub schema: Schema,
 }
+/// One own-execution parameter hypothesis (see `Generator::hypotheses`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionHypothesis {
+    pub id: String,
+    /// Multiplies every rank's declared market volume ahead.
+    pub queue_multiplier: f64,
+    /// Multiplies every declared command delay (prepare, send, receipt,
+    /// activation).
+    pub delay_multiplier: f64,
+    pub prior: f64,
+}
 impl Generator {
     fn validate(&self) -> Result<()> {
+        let mut ids = std::collections::BTreeSet::new();
+        let total: f64 = self.hypotheses.iter().map(|h| h.prior).sum();
+        if self.hypotheses.is_empty()
+            || self.hypotheses.iter().any(|h| {
+                h.id.is_empty()
+                    || !ids.insert(h.id.clone())
+                    || !(h.queue_multiplier.is_finite() && h.queue_multiplier >= 0.0)
+                    || !(h.delay_multiplier.is_finite() && h.delay_multiplier > 0.0)
+                    || !(h.prior.is_finite() && h.prior > 0.0)
+            })
+            || (total - 1.0).abs() > 1e-9
+            || (self.hypotheses.len() > 1 && self.posterior_cells == 0)
+        {
+            return Err("invalid execution hypotheses".into());
+        }
         let positive = |x: f64| x.is_finite() && x > 0.0;
         if self.levels == 0
             || self.order_lots <= 0
@@ -176,22 +213,60 @@ impl Generator {
         }
         Ok(())
     }
+    /// Hidden states (one per execution hypothesis) and the posterior
+    /// coordinates in front of the features.
+    fn hidden(&self) -> usize {
+        self.hypotheses.len()
+    }
+    fn offset(&self) -> usize {
+        self.hidden() - 1
+    }
     fn dimension(&self) -> usize {
-        2 * self.levels + 3
+        self.offset() + 2 * self.levels + 3
     }
     /// Axis of the price coordinate of `side`'s order of rank `rank`.
     fn edge_axis(&self, side: i8, rank: usize) -> usize {
-        if side > 0 { rank } else { self.levels + rank }
+        self.offset() + if side > 0 { rank } else { self.levels + rank }
     }
     fn buy_memory(&self) -> usize {
-        2 * self.levels
+        self.offset() + 2 * self.levels
     }
     fn sell_memory(&self) -> usize {
-        2 * self.levels + 1
+        self.offset() + 2 * self.levels + 1
     }
     /// Axis of the book's depth imbalance (`Feature::DepthImbalance`).
     fn imbalance_axis(&self) -> usize {
-        2 * self.levels + 2
+        self.offset() + 2 * self.levels + 2
+    }
+    /// Index of an axis among the bound features (the dataset's columns).
+    fn feature_index(&self, axis: usize) -> usize {
+        axis - self.offset()
+    }
+    /// The generator under hypothesis `h`: its queue-ahead and delays.
+    fn under(&self, h: &ExecutionHypothesis) -> Generator {
+        let mut g = self.clone();
+        for a in &mut g.queue_ahead_lots {
+            *a = (*a as f64 * h.queue_multiplier).round() as i64;
+        }
+        g.prepare_seconds *= h.delay_multiplier;
+        g.send_seconds *= h.delay_multiplier;
+        g.receipt_seconds *= h.delay_multiplier;
+        g.activation_seconds *= h.delay_multiplier;
+        g
+    }
+    /// The prior posterior coordinates p_0, …, p_{H−2}.
+    fn prior_coordinates(&self) -> Vec<f64> {
+        self.hypotheses[..self.offset()]
+            .iter()
+            .map(|h| h.prior)
+            .collect()
+    }
+    /// The posterior simplex lattice axes.
+    fn posterior_axes(&self) -> Vec<Vec<f64>> {
+        let c = self.posterior_cells.max(1);
+        (0..self.offset())
+            .map(|_| (0..=c).map(|k| k as f64 / c as f64).collect())
+            .collect()
     }
     /// The bound coordinates, in axis order.
     pub fn features(&self) -> Vec<Feature> {
@@ -264,6 +339,15 @@ impl Generator {
             .checked_pow(2 * self.levels as u32)
             .and_then(|e| e.checked_mul(self.memory_points * self.memory_points))
             .and_then(|e| e.checked_mul(self.imbalance_points))
+            .and_then(|e| {
+                // Simplex lattice points: C(c + H − 1, H − 1).
+                let (c, k) = (self.posterior_cells.max(1), self.offset());
+                let mut lattice = 1usize;
+                for i in 0..k {
+                    lattice = lattice.checked_mul(c + k - i)? / (i + 1);
+                }
+                e.checked_mul(lattice)
+            })
             .ok_or("value domain size overflow")?;
         Ok((
             modes,
@@ -285,7 +369,11 @@ impl Generator {
             observation: self.observation(),
             initial: State {
                 mode: flat,
-                coordinates: vec![0.0; self.dimension()],
+                coordinates: {
+                    let mut x = vec![0.0; self.dimension()];
+                    x[..self.offset()].copy_from_slice(&self.prior_coordinates());
+                    x
+                },
             },
             initial_flow: FLOW.into(),
             support: self.support.clone(),
@@ -603,6 +691,7 @@ pub fn generate(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Re
 }
 fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<Built> {
     let d = g.dimension();
+    let h = g.hidden();
     let lot = g.contract.units().lot;
     let catalog = g.catalog()?;
     let modes = catalog.modes(lot)?;
@@ -687,8 +776,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 let base = format!("{name}:v{bin}");
                 let rate = bin_rate(g, &law.hawkes, channel, bin, 1.0)?;
                 let quantity = mark_of(&base, channel);
-                for (fills, p) in sweep(g, &law.hawkes, channel, bin, &orders)? {
-                    if p <= 0.0 {
+                // Each hypothesis' sweep, merged by fill vector: the outcome's
+                // probability under every θ_i (0 where it cannot happen).
+                let mut merged: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
+                for (i, hypothesis) in g.hypotheses.iter().enumerate() {
+                    let gi = g.under(hypothesis);
+                    for (fills, p) in sweep(&gi, &law.hawkes, channel, bin, &orders)? {
+                        merged.entry(fills).or_insert_with(|| vec![0.0; h])[i] += p;
+                    }
+                }
+                for (fills, ps) in merged {
+                    if ps.iter().all(|p| *p <= 0.0) {
                         continue;
                     }
                     if fills.iter().all(|f| *f == 0) {
@@ -697,12 +795,15 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             .iter_mut()
                             .find(|o: &&mut MarkedObservation| o.label == base)
                         {
-                            existing.kernel[0][0] = add(&existing.kernel[0][0], &scaled(&rate, p));
+                            for (i, p) in ps.iter().enumerate() {
+                                existing.kernel[i][i] =
+                                    add(&existing.kernel[i][i], &scaled(&rate, *p));
+                            }
                         } else {
                             observations.push(MarkedObservation {
                                 label: base.clone(),
-                                kernel: vec![vec![scaled(&rate, p)]],
-                                wealth: vec![vec![constant(0.0, d)]],
+                                kernel: diagonal(h, d, |i| scaled(&rate, ps[i])),
+                                wealth: zeros(h, d),
                                 reset: identity(mi, d),
                             });
                             received.push((
@@ -770,8 +871,8 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     remap(g, &mut reset, hit, orders.len(), &gone);
                     observations.push(MarkedObservation {
                         label: label.clone(),
-                        kernel: vec![vec![constant(0.0, d)]],
-                        wealth: vec![vec![constant(0.0, d)]],
+                        kernel: zeros(h, d),
+                        wealth: zeros(h, d),
                         reset,
                     });
                     received.push((
@@ -788,24 +889,34 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         .filter(|(_, f)| **f > 0)
                         .map(|(r, f)| (r, *f))
                         .collect();
+                    // One path per hypothesis under which the outcome can
+                    // happen (θ is static: source = destination = i).
+                    let fill_list: Vec<EdgeFill> = filled
+                        .iter()
+                        .map(|&(r, f)| EdgeFill {
+                            liquidity: Liquidity::Maker,
+                            side: hit,
+                            lots: f,
+                            edge_axis: g.edge_axis(hit, r),
+                        })
+                        .collect();
+                    let paths: Vec<EdgePath> = ps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| **p > 0.0)
+                        .map(|(i, p)| EdgePath {
+                            source: i,
+                            destination: i,
+                            weight: scaled(&rate, *p),
+                            fills: fill_list.clone(),
+                        })
+                        .collect();
+                    let first_path = paths.first().map_or(0, |_| 0);
                     edge_wealth.push(EdgeWealthAttachment {
                         mode: mi,
                         flow: FLOW.into(),
                         label: label.clone(),
-                        paths: vec![EdgePath {
-                            source: 0,
-                            destination: 0,
-                            weight: scaled(&rate, p),
-                            fills: filled
-                                .iter()
-                                .map(|&(r, f)| EdgeFill {
-                                    liquidity: Liquidity::Maker,
-                                    side: hit,
-                                    lots: f,
-                                    edge_axis: g.edge_axis(hit, r),
-                                })
-                                .collect(),
-                        }],
+                        paths,
                     });
                     resets.push(AdverseSelectionReset {
                         mode: mi,
@@ -825,7 +936,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             mode: mi,
                             flow: FLOW.into(),
                             label: label.clone(),
-                            path: 0,
+                            path: first_path,
                             fill: k,
                         });
                     }
@@ -941,10 +1052,13 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         .ok_or("cancelled order has no rank")?;
                     remap(g, &mut reset, *side, orders.len(), &[rank]);
                 }
+                // The delay's rate under each hypothesis (its delays scaled).
                 observations.push(MarkedObservation {
                     label: execution_label(&base, &modes[dest].name),
-                    kernel: vec![vec![constant(rate, d)]],
-                    wealth: vec![vec![constant(0.0, d)]],
+                    kernel: diagonal(h, d, |i| {
+                        constant(rate / g.hypotheses[i].delay_multiplier, d)
+                    }),
+                    wealth: zeros(h, d),
                     reset,
                 });
             }
@@ -962,8 +1076,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 scheduled: None,
                 id: FLOW.into(),
                 plan: CommandPlan { commands: vec![] },
-                hidden_rates: vec![vec![constant(0.0, d)]],
-                hidden_wealth: vec![vec![constant(0.0, d)]],
+                // θ is a static parameter: no hidden transitions.
+                hidden_rates: zeros(h, d),
+                hidden_wealth: zeros(h, d),
                 drift,
                 variance,
                 factors: if loadings.iter().any(|u| *u != 0.0) {
@@ -974,11 +1089,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 } else {
                     vec![]
                 },
-                wealth_rate: vec![constant(0.0, d)],
+                wealth_rate: vec![constant(0.0, d); h],
                 observations,
             }],
             interventions: vec![],
-            terminal: vec![constant(0.0, d)],
+            terminal: vec![constant(0.0, d); h],
             resolved_boundary: None,
         });
     }
@@ -1102,8 +1217,13 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             .collect::<Vec<_>>(),
     ))?;
     let domain = Domain {
-        axes: (0..2 * g.levels)
-            .map(|axis| law.edge_mesh[if axis < g.levels { 0 } else { 1 }].clone())
+        axes: g
+            .posterior_axes()
+            .into_iter()
+            .chain(
+                (0..2 * g.levels)
+                    .map(|axis| law.edge_mesh[if axis < g.levels { 0 } else { 1 }].clone()),
+            )
             .chain([
                 law.memory_mesh.clone(),
                 law.memory_mesh.clone(),
@@ -1111,7 +1231,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             ])
             .collect(),
         modes: modes.len(),
-        simplex_prefix: 0,
+        simplex_prefix: g.offset(),
         maximum_nodes: g.maximum_nodes,
     };
     let support_sha256 = fingerprint(&domain.axes)?;
@@ -1131,14 +1251,20 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         observation_version: "builder-v1:trade-bins".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
-        hidden_states: 1,
-        hypotheses: vec![HiddenHypothesis {
-            id: "fitted".into(),
-            parameter_sha256,
-            memory_basis_sha256,
-            memory_axes: vec![g.buy_memory(), g.sell_memory()],
-            support_sha256,
-        }],
+        hidden_states: h,
+        // One hidden state per execution hypothesis; the market (Hawkes)
+        // parameters and their memory basis are shared.
+        hypotheses: g
+            .hypotheses
+            .iter()
+            .map(|hypothesis| HiddenHypothesis {
+                id: hypothesis.id.clone(),
+                parameter_sha256: parameter_sha256.clone(),
+                memory_basis_sha256: memory_basis_sha256.clone(),
+                memory_axes: vec![g.buy_memory(), g.sell_memory()],
+                support_sha256: support_sha256.clone(),
+            })
+            .collect(),
         action_qualifications: vec![],
         modes: specs,
         risk_budgets: vec![],
@@ -1184,6 +1310,19 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         program,
         fill_labels,
     })
+}
+/// An h × h matrix of affines with `f(i)` on the diagonal, 0 elsewhere.
+fn diagonal(h: usize, d: usize, f: impl Fn(usize) -> Affine) -> Vec<Vec<Affine>> {
+    (0..h)
+        .map(|i| {
+            (0..h)
+                .map(|j| if i == j { f(i) } else { constant(0.0, d) })
+                .collect()
+        })
+        .collect()
+}
+fn zeros(h: usize, d: usize) -> Vec<Vec<Affine>> {
+    vec![vec![constant(0.0, d); h]; h]
 }
 fn add(a: &Affine, b: &Affine) -> Affine {
     let mut out = a.clone();
@@ -1255,7 +1394,7 @@ pub fn calibrate(
     let split = split_time(&dataset, g.holdout_fraction)?
         .ok_or("dataset too short for a train/held-out split")?;
     let mut caveats = vec![
-        "own-order queue position, command delays and post-fill displacement are declared priors, not identified by public data: the release is diagnostic and admits no new risk".to_string(),
+        "own-order queue position and command delays are a finite hypothesis grid around declared priors (the hidden states; the online filter learns b(θ) from own fills, no-fill survival and receipts); the post-fill displacement is a declared prior; none is identified by public data, so the release is diagnostic and admits no new risk".to_string(),
         "live own orders' edges move with one common mark factor; an empty rank's best edge follows its own fitted OU law, independent of the mark factor".to_string(),
         "public gap and delayed historical-trade batches have no released law: online they freeze the posterior until it is re-filtered (gap = unknown)".to_string(),
         "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
@@ -1289,7 +1428,8 @@ pub fn calibrate(
     // imbalance of the book at every record is the baseline covariate,
     // piecewise constant between records (the windows are the sequences
     // with records, in order, as `hawkes_windows` builds them).
-    let imbalance_axis = g.imbalance_axis();
+    // Column of the depth imbalance among the dataset's features.
+    let imbalance_axis = g.feature_index(g.imbalance_axis());
     let mut paths = Vec::new();
     for sequence in dataset.sequences.iter().filter(|s| !s.received.is_empty()) {
         let observed: Vec<(f64, Vec<f64>)> = sequence
@@ -1392,7 +1532,7 @@ pub fn calibrate(
     let mut ou = [(0.0, 0.0, 0.0); 2];
     let mut edge_mesh = [vec![], vec![]];
     for (si, side) in [1i8, -1].into_iter().enumerate() {
-        let axis = g.edge_axis(side, 0);
+        let axis = g.feature_index(g.edge_axis(side, 0));
         let request = DiffusionRequest {
             series: series(&dataset, axis, f64::INFINITY),
             holdout_fraction: g.holdout_fraction,
@@ -1681,6 +1821,7 @@ pub fn calibrate(
     let modes = catalog.modes(g.contract.units().lot)?;
     let flat = flat_mode(&modes)?;
     let mut coordinates = vec![0.0; g.dimension()];
+    coordinates[..g.offset()].copy_from_slice(&g.prior_coordinates());
     for (si, side) in [1i8, -1].into_iter().enumerate() {
         for rank in 0..g.levels {
             coordinates[g.edge_axis(side, rank)] = law.ou[si].1;

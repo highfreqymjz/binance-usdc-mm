@@ -43,7 +43,7 @@ exchange-offline build-release --input build.json --output release.json
 exchange-offline verify-release --input release.json --dataset dataset.json --plan plan.json
 ```
 
-`mandate.json` 是评估授权：绝对终点 `expires_ns`、窗口、每侧档数、手数、库存、挂单偏移、网格点数、深度不平衡档数 `imbalance_levels` 与网格点 `imbalance_points`，以及**声明的先验**（各档前方市场排队量、指令延迟、单向生效延迟 `activation_seconds`、成交后位移）。成交量分档 `schema.trade_lots` 必须是 2, 3, …, K（每个有限档只含一个数量，扫单与 Memory 跳跃精确；≥K 为几何尾部）。导出数据集必须带每条记录的官方 Mark（`mark_ticks`），旧导出需重导。先验不能由公开数据识别，所以生成的 Release 不写任何动作资格，只能做诊断 Shadow，不开新增风险。`gate.json` 要装进服务配置的 `core.fee_gate.adverse_selection`，它和 Release 指向同一个位移估计，且格子为空：内核费用门控会扣住所有报价。`release-plan` 打印的节点数决定能否在目标机上求解（东京 2 核主机目前每侧一档量级可行，多档需要更大机器或求解器并行化）。从真实自身订单反馈到动作资格、持续后验与原子发布仍未实现。
+`mandate.json` 是评估授权：绝对终点 `expires_ns`、窗口、每侧档数、手数、库存、挂单偏移、网格点数、深度不平衡档数 `imbalance_levels` 与网格点 `imbalance_points`，以及**声明的先验**（各档前方市场排队量、指令延迟、单向生效延迟 `activation_seconds`、成交后位移），以及执行参数假设网格 `hypotheses`（每个假设缩放排队量与延迟，带先验权重；它们是信息模型的隐状态，在线滤波按真实自身成交、未成交生存和回执更新后验）和后验单纯形格点数 `posterior_cells`。成交量分档 `schema.trade_lots` 必须是 2, 3, …, K（每个有限档只含一个数量，扫单与 Memory 跳跃精确；≥K 为几何尾部）。导出数据集必须带每条记录的官方 Mark（`mark_ticks`），旧导出需重导。先验不能由公开数据识别，所以生成的 Release 不写任何动作资格，只能做诊断 Shadow，不开新增风险。`gate.json` 要装进服务配置的 `core.fee_gate.adverse_selection`，它和 Release 指向同一个位移估计，且格子为空：内核费用门控会扣住所有报价。`release-plan` 打印的节点数决定能否在目标机上求解（东京 2 核主机目前每侧一档量级可行，多档需要更大机器或求解器并行化）。从真实自身订单反馈到动作资格、持续后验与原子发布仍未实现。
 
 ## 按动作 Readiness 与统计状态恢复
 
