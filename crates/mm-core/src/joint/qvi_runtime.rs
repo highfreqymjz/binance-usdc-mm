@@ -478,6 +478,11 @@ pub struct ActionSupportManifest {
     pub maximum_level_share: f64,
     /// Evidence the domain was drawn from (dataset / report sha256).
     pub evidence_sha256: String,
+    /// A side's own orders form a ladder `ladder_ticks` apart behind its
+    /// first (the release prices all of them from one axis per side):
+    /// online, live orders off the ladder are outside the domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder_ticks: Option<i64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

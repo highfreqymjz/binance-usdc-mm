@@ -129,6 +129,12 @@ pub struct Generator {
     /// Largest share (0..1) an own order may hold of the book level it
     /// joins inside the supported action domain (§5.3).
     pub maximum_level_share: f64,
+    /// Ticks between a side's consecutive own orders (final design §1.4,
+    /// §19.2: the scale representation). A side's first order is placed from
+    /// the book's best; each later one exactly this far behind the previous,
+    /// so all of them are priced from one axis per side (the first order's
+    /// edge) and the value domain does not grow with the levels.
+    pub ladder_ticks: i64,
     /// The joint belief over own-execution parameters (review of #132,
     /// item 4): a finite grid of hypotheses θ_i, each scaling the declared
     /// queue-ahead and command delays, with its prior weight. They are the
@@ -221,6 +227,7 @@ impl Generator {
             || !positive(self.activation_seconds)
             || !positive(self.fill_notification_seconds)
             || !(self.maximum_level_share > 0.0 && self.maximum_level_share <= 1.0)
+            || self.ladder_ticks < 1
             || self.activation_seconds > self.receipt_seconds
             // Every finite trade bin is one quantity (edges 2, 3, …, K): the
             // swept volume and the memory jump are then exact; only the
@@ -253,25 +260,31 @@ impl Generator {
         self.hidden() - 1
     }
     fn dimension(&self) -> usize {
-        self.offset() + 2 * self.levels + 4
+        self.offset() + 6
     }
     /// Axis of the path-loss resource (`Feature::RiskBudget { index: 0 }`).
     fn loss_axis(&self) -> usize {
-        self.offset() + 2 * self.levels + 3
+        self.offset() + 5
     }
-    /// Axis of the price coordinate of `side`'s order of rank `rank`.
-    fn edge_axis(&self, side: i8, rank: usize) -> usize {
-        self.offset() + if side > 0 { rank } else { self.levels + rank }
+    /// The one price axis of `side` (its first own order's edge, or the
+    /// book's best edge while it has none); every rank is priced from it,
+    /// rank `r` at `r · ladder_ticks` behind (`EdgeFill::edge_offset_ticks`).
+    fn edge_axis(&self, side: i8, _rank: usize) -> usize {
+        self.offset() + if side > 0 { 0 } else { 1 }
+    }
+    /// The ladder offset (edge ticks behind the axis) of rank `rank`.
+    fn ladder_offset(&self, rank: usize) -> i64 {
+        rank as i64 * self.ladder_ticks
     }
     fn buy_memory(&self) -> usize {
-        self.offset() + 2 * self.levels
+        self.offset() + 2
     }
     fn sell_memory(&self) -> usize {
-        self.offset() + 2 * self.levels + 1
+        self.offset() + 3
     }
     /// Axis of the book's depth imbalance (`Feature::DepthImbalance`).
     fn imbalance_axis(&self) -> usize {
-        self.offset() + 2 * self.levels + 2
+        self.offset() + 4
     }
     /// Index of an axis among the bound features (the dataset's columns).
     fn feature_index(&self, axis: usize) -> usize {
@@ -307,9 +320,7 @@ impl Generator {
     pub fn features(&self) -> Vec<Feature> {
         let mut features = Vec::new();
         for side in [1i8, -1] {
-            for rank in 0..self.levels {
-                features.push(Feature::QuoteEdge { side, rank });
-            }
+            features.push(Feature::QuoteEdge { side, rank: 0 });
         }
         features.push(Feature::ObservedMemory {
             channel: 0,
@@ -326,7 +337,7 @@ impl Generator {
         features
     }
     fn observation(&self) -> Vec<FeatureObservation> {
-        let mut rules = vec![FeatureObservation::Conditioned; 2 * self.levels];
+        let mut rules = vec![FeatureObservation::Conditioned; 2];
         rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
         rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
         rules.push(FeatureObservation::Conditioned);
@@ -373,7 +384,7 @@ impl Generator {
         let modes = self.catalog()?.modes(self.contract.units().lot)?.len();
         let per_mode = self
             .edge_points
-            .checked_pow(2 * self.levels as u32)
+            .checked_pow(2)
             .and_then(|e| e.checked_mul(self.memory_points * self.memory_points))
             .and_then(|e| e.checked_mul(self.imbalance_points))
             .and_then(|e| e.checked_mul(self.loss_points))
@@ -721,20 +732,37 @@ fn sweep(
 /// leave: survivors move up, the vacated ranks take the departing first
 /// rank's edge (the level just traded through; the next batch conditions
 /// them on the real touch).
-fn remap(g: &Generator, reset: &mut Reset, side: i8, live_count: usize, gone: &[usize]) {
-    let d = g.dimension();
-    if reset.couplings.is_empty() {
-        reset.couplings = vec![vec![0.0; d]; d];
-    }
-    let survivors: Vec<usize> = (0..live_count).filter(|r| !gone.contains(r)).collect();
-    for new in 0..g.levels {
-        let axis = g.edge_axis(side, new);
-        reset.scale[axis] = 0.0;
-        let from = survivors
-            .get(new)
-            .map_or(g.edge_axis(side, 0), |&old| g.edge_axis(side, old));
-        reset.couplings[axis] = vec![0.0; d];
-        reset.couplings[axis][from] = 1.0;
+/// Price-axis reset of `side` after the live orders at the listed ranks
+/// leave (ladder: one axis per side, the first order's edge). Orders leave
+/// from the front (fills take price priority) or the back (a cancel of the
+/// last); survivors keep their ladder. After `j` front orders leave, the
+/// new first order is `j · ladder_ticks` behind: the axis moves by that.
+/// When every order leaves, the axis keeps the departing first order's
+/// edge (the next batch conditions it on the book). Any other removal would
+/// break the ladder: an error.
+fn remap(
+    g: &Generator,
+    reset: &mut Reset,
+    side: i8,
+    live_count: usize,
+    gone: &[usize],
+) -> Result<()> {
+    let axis = g.edge_axis(side, 0);
+    let mut sorted = gone.to_vec();
+    sorted.sort_unstable();
+    let prefix = sorted.iter().enumerate().all(|(i, r)| i == *r);
+    let suffix = sorted
+        .iter()
+        .rev()
+        .enumerate()
+        .all(|(i, r)| *r + 1 + i == live_count);
+    if prefix && sorted.len() < live_count {
+        reset.shift[axis] += g.ladder_offset(sorted.len()) as f64;
+        Ok(())
+    } else if prefix || suffix {
+        Ok(())
+    } else {
+        Err("an order left the middle of a ladder".into())
     }
 }
 
@@ -800,18 +828,16 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         let mut loadings = vec![0.0; d];
         for (si, side) in [1i8, -1].into_iter().enumerate() {
             let count = live(mode, side).len();
-            for rank in 0..g.levels {
-                let axis = g.edge_axis(side, rank);
-                if rank < count {
-                    // side·(mark − price) at a fixed price: d = side·dM.
-                    loadings[axis] = f64::from(side);
-                } else {
-                    let (kappa, theta, var) = law.ou[si];
-                    let mut mean = constant(kappa * theta, d);
-                    mean.coefficients[axis] = -kappa;
-                    drift[axis] = mean;
-                    variance[axis] = constant(var, d);
-                }
+            let axis = g.edge_axis(side, 0);
+            if count > 0 {
+                // side·(mark − price) at a fixed price: d = side·dM.
+                loadings[axis] = f64::from(side);
+            } else {
+                let (kappa, theta, var) = law.ou[si];
+                let mut mean = constant(kappa * theta, d);
+                mean.coefficients[axis] = -kappa;
+                drift[axis] = mean;
+                variance[axis] = constant(var, d);
             }
         }
         // Depth imbalance: the fitted Jacobi law, the same in every mode
@@ -950,7 +976,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     })?;
                     let label = execution_label(&base, &modes[dest].name);
                     let mut reset = identity(dest, d);
-                    remap(g, &mut reset, hit, orders.len(), &gone);
+                    remap(g, &mut reset, hit, orders.len(), &gone)?;
                     // The fill consumes the path-loss resource by its
                     // adverse-selection bound: the post-fill inventory
                     // revalued at the displaced mark's worse end.
@@ -984,6 +1010,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             side: hit,
                             lots: f,
                             edge_axis: g.edge_axis(hit, r),
+                            edge_offset_ticks: g.ladder_offset(r),
                         })
                         .collect();
                     let paths: Vec<EdgePath> = ps
@@ -1176,7 +1203,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         .iter()
                         .position(|(s, _)| *s == slot)
                         .ok_or("cancelled order has no rank")?;
-                    remap(g, &mut reset, *side, orders.len(), &[rank]);
+                    remap(g, &mut reset, *side, orders.len(), &[rank])?;
                 }
                 // The delay's rate under each hypothesis (its delays scaled).
                 observations.push(MarkedObservation {
@@ -1264,16 +1291,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         // Not ahead of the touch: improving the best price is
                         // outside the supported action domain.
                         None => g.post_offsets.iter().copied().filter(|o| *o <= 0).collect(),
-                        Some(_) => {
-                            let mut behind: Vec<i64> = g
-                                .post_offsets
-                                .iter()
-                                .filter(|o| **o <= 0)
-                                .map(|o| o - 1)
-                                .collect();
-                            behind.dedup();
-                            behind
-                        }
+                        // The ladder: exactly `ladder_ticks` behind the
+                        // previous own order (side-relative).
+                        Some(_) => vec![-g.ladder_ticks],
                     };
                     for &offset in &offsets {
                         let mut sides = mode.sides.clone();
@@ -1312,10 +1332,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                 wealth_links: vec![link.clone()],
                             },
                             sides,
+                            // The first order moves the side's axis to its
+                            // edge; a ladder order leaves the axis (the
+                            // first order's edge) unchanged.
                             Some((
                                 axis,
-                                -(f64::from(side) * price_offset as f64),
-                                anchor.map(|r| g.edge_axis(side, r)),
+                                if anchor.is_some() {
+                                    0.0
+                                } else {
+                                    -(f64::from(side) * price_offset as f64)
+                                },
+                                None,
                             )),
                         ));
                     }
@@ -1357,7 +1384,8 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                     price: Price {
                                         axis,
                                         offset_ticks: 0,
-                                        behind_slot: None,
+                                        // At the amended order's own price.
+                                        behind_slot: Some(rank),
                                     },
                                     total_lots: lots,
                                 },
@@ -1370,6 +1398,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 }
             }
             for (rank, (slot, state)) in orders.iter().enumerate() {
+                // Only the first or the last order: a cancel in the middle
+                // would break the ladder the one axis prices.
+                if rank != 0 && rank + 1 != orders.len() {
+                    continue;
+                }
                 if let SideState::Order {
                     total_lots,
                     filled_lots,
@@ -1443,10 +1476,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         axes: g
             .posterior_axes()
             .into_iter()
-            .chain(
-                (0..2 * g.levels)
-                    .map(|axis| law.edge_mesh[if axis < g.levels { 0 } else { 1 }].clone()),
-            )
+            .chain((0..2).map(|i| law.edge_mesh[i].clone()))
             .chain([
                 law.memory_mesh.clone(),
                 law.memory_mesh.clone(),
@@ -1545,6 +1575,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             improve_best: false,
             maximum_level_share: g.maximum_level_share,
             evidence_sha256: fingerprint(&calibration_version)?,
+            ladder_ticks: Some(g.ladder_ticks),
         }),
     };
     // The path-loss resource's terminal claim: the close-out of the worst

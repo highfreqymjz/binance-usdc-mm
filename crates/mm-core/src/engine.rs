@@ -1080,6 +1080,40 @@ impl State {
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
         Ok(())
     }
+    /// A ladder release (`ActionSupportManifest::ladder_ticks`) prices a
+    /// side's own orders from one axis: its live orders, in identity order,
+    /// must sit `ladder_ticks` apart behind the first. Off the ladder the
+    /// state is outside the release's domain (no new risk; cancels stay).
+    fn ladder_gate(&self) -> Result<()> {
+        let Some(ladder) = self
+            .continuous
+            .as_ref()
+            .and_then(|a| a.action_support.as_ref())
+            .and_then(|m| m.ladder_ticks)
+        else {
+            return Ok(());
+        };
+        let step = ladder
+            .checked_mul(self.config.contract.units().tick)
+            .ok_or("ladder overflow")?;
+        for side in [1i64, -1] {
+            let prices: Vec<i64> = self
+                .orders
+                .values()
+                .filter(|o| !o.order.terminal && o.order.side == side)
+                .map(|o| o.price)
+                .collect();
+            if let Some(first) = prices.first()
+                && prices
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| *p != first - side * step * i as i64)
+            {
+                return Err("OutOfDomain: own orders are off the release's price ladder".into());
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
         // The explicit mandate first (§4.3): T, gross and holding limits.
         let mandate = &self.config.mandate;
@@ -1108,6 +1142,7 @@ impl State {
         {
             return Err("position held beyond the mandate's holding limit: no new risk".into());
         }
+        self.ladder_gate()?;
         let h = self.marked(self.healthy(now)?)?;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
@@ -1428,6 +1463,7 @@ impl State {
             .as_ref()
             .and_then(|a| a.action_support.as_ref())
             .ok_or("OutOfDomain: the release declares no action support domain")?;
+        self.ladder_gate()?;
         let (kind, side, price, lots) = match action {
             Action::Post {
                 side, price, lots, ..
