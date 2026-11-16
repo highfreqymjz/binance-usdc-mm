@@ -332,7 +332,12 @@ pub enum Estimate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputedTerm {
+    /// Receding horizon: the same model on a horizon twice as long.
     HorizonDoubling,
+    /// Fixed absolute T (`event_tail`): no horizon is truncated; the term
+    /// is each value's own multi-event step bound
+    /// (`qvi::ValueFunction::multi_event_bound`), for V̂, Ŵ and Û alike.
+    MultiEventStep,
 }
 /// Parameter-uncertainty re-solves of the statistical error term. Each
 /// direction is one re-solve: every own-fill path weight of the edge wealth
@@ -777,7 +782,24 @@ fn estimate_model_errors(
         belief_compression: estimation.belief_compression.simple("belief_compression")?,
         statistical: estimation.statistical.simple("statistical")?,
         structural: estimation.structural.simple("structural")?,
-        event_tail: estimation.event_tail.simple("event_tail")?,
+        event_tail: match &estimation.event_tail {
+            Estimate::Computed {
+                computed: ComputedTerm::MultiEventStep,
+            } => {
+                let scale = value
+                    .slices
+                    .iter()
+                    .flat_map(|s| s.value.iter().zip(&s.supported))
+                    .filter(|(_, ok)| **ok)
+                    .fold(0.0_f64, |m, (v, _)| m.max(v.abs()));
+                let bound = value.multi_event_bound;
+                Some(ErrorTerm {
+                    money: bound.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE)),
+                    source: ErrorSource::MultiEventStep { bound },
+                })
+            }
+            other => other.simple("event_tail")?,
+        },
         online_step: Some(online_step),
     };
     budget.validate()?;
@@ -1514,6 +1536,10 @@ impl Program {
         self.check_risk_release(&compiled.artifact)?;
         let simple = |e: &Estimate| -> Estimate {
             match e {
+                // Computed by every value's own error estimate.
+                Estimate::Computed {
+                    computed: ComputedTerm::MultiEventStep,
+                } => e.clone(),
                 Estimate::Computed { .. } | Estimate::Perturbation { .. } => Estimate::Unknown {
                     unknown: "computed below".into(),
                 },
@@ -1546,6 +1572,9 @@ impl Program {
         ];
         for (name, estimate) in named {
             let term = match estimate {
+                Estimate::Computed {
+                    computed: ComputedTerm::MultiEventStep,
+                } if name == "event_tail" => continue,
                 Estimate::Computed {
                     computed: ComputedTerm::HorizonDoubling,
                 } if name == "event_tail" => Some(self.horizon_doubling(&compiled, &program_hash)?),
@@ -1605,27 +1634,13 @@ impl Program {
     #[cfg(feature = "offline-model-tools")]
     fn horizon_doubling(&self, compiled: &Compiled, program_hash: &str) -> Result<qvi::ErrorTerm> {
         if self.clock.is_none() {
-            // A fixed-T window ends at T itself: no horizon is truncated.
-            // Several events within one step are the time-discretization
-            // term (step halving); decisions before the window are bounded
-            // by `qvi_runtime::FarHorizon`. The term is the values' rounding
-            // level, with that statement as its source.
-            let (_, _, scale) = Self::window_change(
-                &compiled.artifact.value,
-                &compiled.artifact.value,
-                "event tail",
-            )?;
-            return Ok(qvi::ErrorTerm {
-                money: Self::positive(0.0, scale),
-                source: qvi::ErrorSource::Declared {
-                    evidence_sha256: program_hash.to_owned(),
-                    description: "computed by compile_release: fixed absolute T, the value window \
-                        ends at T, no horizon truncation; multiple events per step are the \
-                        time-discretization term; decisions before the window are bounded by \
-                        the far-horizon rate bounds; value rounding level"
-                        .into(),
-                },
-            });
+            // A fixed-T window ends at T itself: no horizon is truncated,
+            // but that does not make the step's multi-event error vanish
+            // (review of #131): that is `ComputedTerm::MultiEventStep`.
+            return Err(
+                "fixed absolute T: event_tail is computed as multi_event_step, not horizon doubling"
+                    .into(),
+            );
         }
         let mut long = self.numerical.clone();
         long.end += self.numerical.end - self.numerical.start;

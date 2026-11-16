@@ -1336,7 +1336,7 @@ pub fn calibrate(
         },
         structural: declared(structural, "re-solve with every declared command delay halved and doubled"),
         event_tail: Estimate::Computed {
-            computed: mm_core::joint::compile::ComputedTerm::HorizonDoubling,
+            computed: mm_core::joint::compile::ComputedTerm::MultiEventStep,
         },
     };
     let mut program = built.program;

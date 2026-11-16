@@ -301,6 +301,10 @@ pub enum ErrorSource {
         observed_change: f64,
         factor: f64,
     },
+    /// The solve's own multi-event bound (`ValueFunction::multi_event_bound`):
+    /// a fixed-T window ending at T truncates no horizon, but the explicit
+    /// step's at-most-one-event approximation is not exact. `money ≥ bound`.
+    MultiEventStep { bound: f64 },
     /// A bound the solver cannot compute (statistical, structural, ...),
     /// declared by the release. Must be strictly positive: a declared zero is
     /// indistinguishable from an unknown written as zero.
@@ -384,6 +388,12 @@ impl ErrorTerm {
                     extended_axes.is_empty(),
                     exit.as_ref().map_or(0.0, |e| e.amplitude * e.probability),
                 )
+            }
+            ErrorSource::MultiEventStep { bound } => {
+                if !bound.is_finite() || *bound < 0.0 || self.money <= 0.0 || self.money < *bound {
+                    return Err("multi-event step term does not match its bound".into());
+                }
+                Ok(())
             }
             ErrorSource::Declared {
                 evidence_sha256,
@@ -490,9 +500,24 @@ pub struct ValueFunction {
     /// certified for admitting new risk (`ReadinessCertificate::value`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub off_mesh_exclusions: u64,
+    /// Sup-norm bound (money) on what the explicit step (at most one event
+    /// of the mesh chain per step) loses against the exact evolution of the
+    /// same mesh chain under the same actions held over each step, summed
+    /// over the solve's steps. For a generator L of total rate ≤ λ,
+    /// ‖Lg‖ ≤ λ·osc g, so ‖(e^{dt·L} − I − dt·L)V‖ ≤ osc V·(e^{2λdt} − 1 −
+    /// 2λdt)/2 and the reward integral is off by at most osc r·((e^{2λdt} −
+    /// 1)/(2λ) − dt)/2; the Bellman maximum and the intervention closure are
+    /// non-expansive, so the steps add. It does not cover the mesh
+    /// (interpolation) error or interventions between steps (reviews are
+    /// discrete online too).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub multi_event_bound: f64,
 }
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 impl Domain {
     pub fn size(&self) -> Result<usize> {
@@ -1801,6 +1826,7 @@ pub fn solve(
         largest_exit_rate: 0.0,
         error: ErrorBudget::unknown(),
         off_mesh_exclusions: 0,
+        multi_event_bound: 0.0,
     };
 
     let mut times: Vec<f64> = match fixed_times {
@@ -2095,6 +2121,28 @@ pub fn solve(
                 None => owned_batches.iter().map(|b| b.as_slice()).collect(),
             };
 
+            // The step's multi-event bound (`ValueFunction::multi_event_bound`):
+            // largest total rate, oscillation of the continuation (supported
+            // previous values and exit values) and of the reward rates.
+            let mut lambda: f64 = 0.0;
+            let (mut reward_low, mut reward_high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..n {
+                if boundaries[i].is_some() {
+                    continue;
+                }
+                for row in all[i] {
+                    lambda = lambda.max(row.rate);
+                    reward_low = reward_low.min(row.reward);
+                    reward_high = reward_high.max(row.reward);
+                }
+            }
+            let (mut value_low, mut value_high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..n {
+                if previous_slice_ref.supported[i] {
+                    value_low = value_low.min(previous[i]);
+                    value_high = value_high.max(previous[i]);
+                }
+            }
             for i in 0..n {
                 if let Some(value) = boundaries[i] {
                     values[i] = value;
@@ -2122,7 +2170,12 @@ pub fn solve(
                     let mut exits_known = true;
                     for (rate, destination) in &row.exits {
                         match model.exit_value(at, destination)? {
-                            Some(exit) => value += dt * rate * finite(exit)?,
+                            Some(exit) => {
+                                let exit = finite(exit)?;
+                                value_low = value_low.min(exit);
+                                value_high = value_high.max(exit);
+                                value += dt * rate * exit
+                            }
                             None => exits_known = false,
                         }
                     }
@@ -2135,6 +2188,12 @@ pub fn solve(
                         supported[i] = true;
                     }
                 }
+            }
+            if lambda > 0.0 && value_high >= value_low && reward_high >= reward_low {
+                let x = 2.0 * lambda * dt;
+                let step = (value_high - value_low) * (x.exp_m1() - x) / 2.0
+                    + (reward_high - reward_low) * (x.exp_m1() / (2.0 * lambda) - dt) / 2.0;
+                output.multi_event_bound = finite(output.multi_event_bound + step.max(0.0))?;
             }
             for i in 0..n {
                 for batch in batches[i] {
@@ -4238,9 +4297,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let rate = crate::joint::qvi_runtime::FarHorizon::ranking_rate(
-            rate_bounds(&value).unwrap(),
-        );
+        let rate =
+            crate::joint::qvi_runtime::FarHorizon::ranking_rate(rate_bounds(&value).unwrap());
         assert!(rate.is_finite() && rate > 0.0, "{rate}");
         let s = State {
             mode: 0,
@@ -4318,6 +4376,37 @@ mod tests {
             .unwrap();
         assert_eq!(far.choice, Choice::Wait("keep".into()));
         assert!(far.value > 5.0, "{}", far.value);
+    }
+
+    /// The multi-event step bound covers the explicit step's error against
+    /// the exact solution: for `Fill` (rate λ to mode 1, rewards 0.3 / 0.2,
+    /// fill wealth 1, horizon 1) V₀(τ) = a + 0.2τ − a·e^{−λτ} with
+    /// a = 1 + 0.1/λ, and |V̂₀(0) − V₀(1)| ≤ `multi_event_bound`. The bound
+    /// is worst case per step (global λ and oscillation): here about 140
+    /// times the actual error (1.5e-3 against 0.21), conservative but not
+    /// vacuous.
+    #[test]
+    fn the_multi_event_bound_covers_the_explicit_step_error() {
+        let model = Fill {
+            running: 0.3,
+            fill: 4.0,
+            spread: 1.0,
+            after: 0.2,
+        };
+        let value = fill_value(&model);
+        let version = model.version().unwrap();
+        let lambda = model.fill;
+        let a = 1.0 + 0.1 / lambda;
+        let exact = a + 0.2 - a * (-lambda).exp();
+        let s = State {
+            mode: 0,
+            coordinates: vec![0.5],
+        };
+        let numerical = value.value(0.0, &s, &version).unwrap();
+        let error = (numerical - exact).abs();
+        let bound = value.multi_event_bound;
+        assert!(bound > 0.0 && error <= bound, "error {error} bound {bound}");
+        assert!(bound < 1000.0 * error.max(1e-12), "error {error} bound {bound}");
     }
 
     /// The online wait candidate is the hold integral
