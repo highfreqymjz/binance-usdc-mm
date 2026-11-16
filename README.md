@@ -2,7 +2,7 @@
 
 最终目标：**一个 `mm-core`、一个 `exchange-connectors`、Shadow Run 和 Real Run 两种模式**。唯一目标产品为 Binance USDⓈ-M 独立单账户/USDC 永续交易对实例；全部能力**一次性交付，不设第一版/第二版**。在**固定绝对授权期限 T** 内以合法 Post-only/Maker 提供流动性承担新增风险，主动成交仅用于授权减险/清算；在方向/资金/尾损/学习预算约束下只优化**期望可清算净财富**，真实成交量仅为 KPI；不保证盈利。
 
-**文档权威：**[最终设计](docs/FINAL_SYSTEM_DESIGN.md) → [当前实施状态](docs/IMPLEMENTATION_STATUS.md) → [运行手册](docs/OPERATIONS.md) → [部署说明](deploy/README.md) → [协作规则](AGENTS.md)。任务以[总控 #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)为唯一主线。
+**文档权威：**[最终设计](docs/FINAL_SYSTEM_DESIGN.md) → [多 Agent 实施与文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [当前实施状态](docs/IMPLEMENTATION_STATUS.md) → [运行手册](docs/OPERATIONS.md) → [部署说明](deploy/README.md) → [协作规则](AGENTS.md)。任务以[总控 #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)为唯一主线。
 
 ## 最终架构
 
@@ -40,7 +40,7 @@ workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venu
 - `shadow` 没有 `model_release_file` 时只读采集真实公开行情，runlog 和退出报告写 `ModelUnavailable`；有合格 Release 时记录 no-send QVI 候选。部署只有一个 `mm-shadow-run` / `mm-shadow@`。
 - 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：公共市场链为 `export-training`；真实自身订单链为只读 `export-action-evidence`；二者由 `calibrate-release` 合并评分后再进入 `build-release` → `verify-release`。公共数据不能生成 ActionQualification，模板内手写资格会被校准器清空。
 
-**仍未完成**：从真实数据自动生成完整联合 Release 的标准链（目前仍需手写 `ReleaseBuild` 模板）；多档多数量执行目录下可在目标机求解的数值表示（结构化目录与固定 T 已在源码中，求解规模未解决）；只用合格动作求解的 V/Û（目前任一风险动作缺资格即整个 Release 仅诊断）；真实长期自身订单学习与授权的冷启动学习订单；模型热切换的内核历史重滤（目前一律拒绝，换模型须重启）；Real 的目标账户验收、60 秒滚动日志与 incident 报告、全链路延迟实测。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+**仍未完成（审查截至 2026-11-16）**：完整因果联合 K、参数索引 Hawkes 记忆与无消息更新的一致价值算子、全动作范围和 scope gap 证明、真实 T 后 G_g/路径风险界、成熟自身订单的完整经济资格、最新目标 Linux 完整 QVI Shadow 和 Real 保护/核账验收。生成式 release-plan/release_builder 已有源码，不应再说仍需手写 ReleaseBuild 模板。待集成 PR #145 不是 main 已合并。Engine::commit 对含 Value 的 State 深克隆、Real launcher private 模式冲突、WAL/fencing 尾延迟核验列入现有 Issue；职责见 [多 Agent 计划](docs/AGENT_IMPLEMENTATION_PLAN.md)。
 
 **模型准入**：构建、`verify-release`、Shadow/Real 安装都调用同一个 Core `ModelRelease::admit`：必须有真实数据的分量留出资格、全部已知误差项；能增加风险的 Release 还要有联合 b(Z,Θ)、结构化执行模式、固定 T 和逐动作真实自身订单资格。不再检查隐藏状态个数或是否有 Hawkes/Queue 项。分量资格必须来自同一次校准（数据、计划、拟合报告的 sha256 写在资格里），`verify-release --dataset --plan` 重新计算校准并要求结果完全一致；声明了基线却没有基线分数的分量算 Unknown。只要有一个能加风险的动作缺少自身订单资格，整个 Release 只能做诊断 Shadow，不开任何新增风险（继续价值里算进了不合格动作）。分量资格只证明该分量，不是完整多档自身执行的经济/风险资格。草稿 PR #115 已过时、不合并。详情见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
 
