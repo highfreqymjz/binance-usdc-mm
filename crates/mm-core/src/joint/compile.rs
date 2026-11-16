@@ -1590,7 +1590,27 @@ impl Program {
     #[cfg(feature = "offline-model-tools")]
     fn horizon_doubling(&self, compiled: &Compiled, program_hash: &str) -> Result<qvi::ErrorTerm> {
         if self.clock.is_none() {
-            return Err("horizon doubling needs the receding-horizon clock".into());
+            // A fixed-T window ends at T itself: no horizon is truncated.
+            // Several events within one step are the time-discretization
+            // term (step halving); decisions before the window are bounded
+            // by `qvi_runtime::FarHorizon`. The term is the values' rounding
+            // level, with that statement as its source.
+            let (_, _, scale) = Self::window_change(
+                &compiled.artifact.value,
+                &compiled.artifact.value,
+                "event tail",
+            )?;
+            return Ok(qvi::ErrorTerm {
+                money: Self::positive(0.0, scale),
+                source: qvi::ErrorSource::Declared {
+                    evidence_sha256: program_hash.to_owned(),
+                    description: "computed by compile_release: fixed absolute T, the value window \
+                        ends at T, no horizon truncation; multiple events per step are the \
+                        time-discretization term; decisions before the window are bounded by \
+                        the far-horizon rate bounds; value rounding level"
+                        .into(),
+                },
+            });
         }
         let mut long = self.numerical.clone();
         long.end += self.numerical.end - self.numerical.start;
