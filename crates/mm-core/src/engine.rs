@@ -247,6 +247,11 @@ pub enum Event {
         evidence_hash: String,
         expected_sequence: u64,
         now_ns: u64,
+        /// The new model's own filter of the recorded causal history,
+        /// computed and checked by the kernel when the record was written
+        /// (`Engine::replace_model_refiltered`); replay installs it as is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refiltered: Option<Box<Refiltered>>,
     },
 
     /// Causal local queue/execution prior. Its evidence identity is persisted;
@@ -567,6 +572,19 @@ pub enum Event {
 pub enum BeliefMigration {
     HistoricalRefilter,
     CertifiedProjection,
+}
+/// A kernel-computed historical refilter (final design §7.6): the new
+/// model's posterior after re-applying every continuous evidence record
+/// since the current model's prior, and the journal range it covers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refiltered {
+    pub information: crate::joint::qvi::State,
+    pub model_time: f64,
+    pub flow: String,
+    pub base_sequence: u64,
+    pub last_sequence: u64,
+    pub evidence_records: u64,
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
@@ -2850,6 +2868,56 @@ impl State {
                 }
             }
             Event::ReplaceObservedModel {
+                artifact,
+                previous_artifact_hash,
+                migration: BeliefMigration::HistoricalRefilter,
+                expected_sequence,
+                now_ns,
+                refiltered: Some(refiltered),
+                ..
+            } => {
+                if *expected_sequence != self.sequence {
+                    return Err("stale model replacement evidence".into());
+                }
+                self.clock(*now_ns)?;
+                // Same absolute T and g, no order or command whose posterior
+                // would have to be migrated (no proven migration of pending
+                // orders exists), the previous model the one installed.
+                let current = self
+                    .continuous
+                    .as_ref()
+                    .ok_or("no installed model to replace")?;
+                if crate::joint::controller::fingerprint(current)? != *previous_artifact_hash
+                    || artifact.expires_ns != current.expires_ns
+                    || self.orders.values().any(|o| !o.order.terminal)
+                    || self.commands.values().any(|c| {
+                        matches!(
+                            c.status,
+                            CommandStatus::Waiting
+                                | CommandStatus::Prepared
+                                | CommandStatus::Attempted
+                                | CommandStatus::Unknown
+                        )
+                    })
+                {
+                    return Err(
+                        "model replacement needs the same T, the installed previous model and no live order or in-flight command"
+                            .into(),
+                    );
+                }
+                artifact.model.probabilities(&refiltered.information)?;
+                artifact.value.domain.weights(&refiltered.information)?;
+                // Atomic: the new model and its refiltered posterior; orders,
+                // account, WAL, residual ledger and resources are untouched.
+                self.continuous = Some((**artifact).clone());
+                self.continuous_state = Some(refiltered.information.clone());
+                self.continuous_time = Some(refiltered.model_time);
+                self.continuous_flow = Some(refiltered.flow.clone());
+                self.last_continuous = None;
+                self.retained_continuous = None;
+                self.model_unavailable = None;
+            }
+            Event::ReplaceObservedModel {
                 migration,
                 expected_sequence,
                 ..
@@ -4830,6 +4898,115 @@ impl Engine {
     /// current snapshot as proof that intervening observations were consumed.
     /// If archived records make a full replay impossible, recovery fails
     /// closed; callers may restore the archive and retry.
+    /// Replaces the installed model by `artifact` with a historical refilter
+    /// the kernel computes itself (final design §7.6): the new model starts
+    /// from `initial` at the current model's prior (the same received
+    /// observation) and every journaled continuous evidence record after it
+    /// is re-applied to it. Refused when the history contains a decision
+    /// under the previous model (a refilter across own actions has no
+    /// proven form), crosses a contract/model change, or the new model
+    /// cannot read a recorded observation; and, at apply, unless T is the
+    /// same and no order or command is live. Atomic and journaled.
+    pub fn replace_model_refiltered(
+        &mut self,
+        artifact: crate::joint::qvi_runtime::Artifact,
+        initial: crate::joint::qvi::State,
+        flow_id: String,
+        now_ns: u64,
+    ) -> Result<u64> {
+        let current = self
+            .state
+            .continuous
+            .clone()
+            .ok_or("no installed model to replace")?;
+        // The current model's prior record.
+        let mut base: Option<(u64, Delivered)> = None;
+        self.visit_history_after(1, |sequence, _, event, _| {
+            match event {
+                Event::ObservedPrior { received, .. }
+                | Event::ReplaceObservedModel { received, .. } => {
+                    base = Some((sequence, (**received).clone()))
+                }
+                Event::InstallContinuous { .. } => base = None,
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let (base_sequence, received) =
+            base.ok_or("the installed model has no recorded prior to refilter from")?;
+        let model_hash = crate::joint::controller::fingerprint(&artifact.model)?;
+        let evidence_hash = crate::joint::controller::fingerprint(&(base_sequence, &received))?;
+        let mut start = self.visit_history_after(base_sequence, |_, _, _, _| Ok(()))?;
+        start.continuous = Some(artifact.clone());
+        start.continuous_state = None;
+        start.last_continuous = None;
+        start.retained_continuous = None;
+        let prior_time = start.clock_ns;
+        start.apply_inner(&Event::ObservedPrior {
+            initial: Box::new(initial.clone()),
+            flow_id: flow_id.clone(),
+            received: Box::new(received.clone()),
+            model_hash,
+            evidence_hash: evidence_hash.clone(),
+            now_ns: prior_time,
+        })?;
+        let mut scratch = Some(start);
+        let mut last_sequence = base_sequence;
+        let mut evidence_records = 0u64;
+        self.visit_history_after(base_sequence, |sequence, _, event, _| {
+            let filter = scratch.as_mut().ok_or("refilter base missing")?;
+            match event {
+                Event::ContinuousDecision { .. } => Err(
+                    "the history holds a decision under the previous model: refilter across own actions is unsupported"
+                        .into(),
+                ),
+                Event::ContractChanged { .. }
+                | Event::InstallContinuous { .. }
+                | Event::ReplaceObservedModel { .. } => {
+                    Err("the history crosses a contract or model change".into())
+                }
+                Event::ContinuousEvidence { .. } => {
+                    filter.apply_inner(event)?;
+                    last_sequence = sequence;
+                    evidence_records += 1;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        })?;
+        let filter = scratch.ok_or("refilter produced no state")?;
+        let refiltered = Refiltered {
+            information: filter
+                .continuous_state
+                .clone()
+                .ok_or("refilter lost its posterior")?,
+            model_time: filter.continuous_time.ok_or("refilter lost its time")?,
+            flow: filter
+                .continuous_flow
+                .clone()
+                .ok_or("refilter lost its flow")?,
+            base_sequence,
+            last_sequence,
+            evidence_records,
+        };
+        self.apply(Event::ReplaceObservedModel {
+            artifact: Box::new(artifact),
+            initial: Box::new(initial),
+            received: Box::new(received),
+            previous_artifact_hash: crate::joint::controller::fingerprint(&current)?,
+            previous_posterior_hash: crate::joint::controller::fingerprint(
+                &self.state.continuous_state,
+            )?,
+            source_watermarks_hash: crate::joint::controller::fingerprint(
+                &self.state.source_sequences,
+            )?,
+            migration: BeliefMigration::HistoricalRefilter,
+            evidence_hash,
+            expected_sequence: self.state.sequence,
+            now_ns,
+            refiltered: Some(Box::new(refiltered)),
+        })
+    }
     pub fn visit_history_after<F>(&mut self, sequence: u64, mut visit: F) -> Result<State>
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,

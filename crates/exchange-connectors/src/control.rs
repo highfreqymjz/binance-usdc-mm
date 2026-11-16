@@ -26,6 +26,12 @@ pub enum Request {
         raw: String,
         query_started_ns: u64,
     },
+    /// Switch the running model to the release in `path` (its sha256 must
+    /// match): kernel refilter and atomic activation (`Session::replace_model`).
+    ReplaceModel {
+        path: PathBuf,
+        sha256: String,
+    },
 }
 pub struct Server {
     listener: UnixListener,
@@ -48,7 +54,7 @@ impl Server {
             maximum_bytes,
         })
     }
-    pub fn poll(&self, engine: &mut Engine, session: &Session, now_ns: u64) -> Result<bool> {
+    pub fn poll(&self, engine: &mut Engine, session: &mut Session, now_ns: u64) -> Result<bool> {
         let (mut stream, _) = match self.listener.accept() {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
@@ -88,13 +94,15 @@ impl Server {
             // Production control is operational, never a source of fabricated
             // market/account health, budget counters, reconciliation or plans.
             if !match &request {
-                Request::Status => true,
+                Request::Status | Request::ReplaceModel { .. } => true,
                 Request::Event(event) => {
                     matches!(&**event, Event::Trip { .. } | Event::TripReduce { .. })
                 }
                 _ => false,
             } {
-                return Err("production control permits status and trip only".into());
+                return Err(
+                    "production control permits status, trip and model replacement only".into(),
+                );
             }
             apply(request, engine, session, now_ns)
         })();
@@ -117,11 +125,22 @@ impl Drop for Server {
 pub fn apply(
     request: Request,
     engine: &mut Engine,
-    session: &Session,
+    session: &mut Session,
     now_ns: u64,
 ) -> Result<serde_json::Value> {
     match request {
         Request::Status => {}
+        Request::ReplaceModel { path, sha256 } => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if bytes.len() as u64 > crate::daemon::MAXIMUM_RELEASE_FILE_BYTES
+                || crate::hash(&bytes) != sha256
+            {
+                return Err("model release file too large or sha256 mismatch".into());
+            }
+            let release: mm_core::contracts::ModelRelease =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            session.replace_model(engine, release, now_ns)?;
+        }
         Request::Frame(frame) => {
             let id = engine
                 .state()
