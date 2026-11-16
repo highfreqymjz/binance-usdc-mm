@@ -1885,6 +1885,7 @@ impl Program {
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
+            far_horizon: None,
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             qualified_cache: std::sync::OnceLock::new(),
@@ -1895,6 +1896,14 @@ impl Program {
         // value itself and the gate never consults it).
         if artifact.can_add_risk()? {
             artifact.restricted_value = Some(artifact.solve_restricted(&self.numerical)?);
+        }
+        // A fixed-T release carries the certified long-run rate bounds that
+        // admit decisions before its window (`qvi_runtime::FarHorizon`).
+        if artifact.clock.is_none() {
+            artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
+                &artifact.value,
+                artifact.restricted_value.as_ref(),
+            )?);
         }
         artifact.validate()?;
         Ok(Compiled {

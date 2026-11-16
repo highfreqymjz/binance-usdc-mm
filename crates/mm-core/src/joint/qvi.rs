@@ -2640,7 +2640,7 @@ impl ValueFunction {
                     && value.is_finite()
                     && name != gate.baseline
                     && (gate.increases_risk)(&name)?
-                    && value - w - e > 0.0
+                    && value - w - e - gate.far_penalty > 0.0
                 {
                     admitted.insert(name);
                 }
@@ -2862,6 +2862,11 @@ pub struct Gate<'a> {
     pub gated: Option<&'a ValueFunction>,
     /// Whether the plan of the named action adds risk (posts or amends).
     pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
+    /// Penalty (≥ 0, money) on every gate margin for a decision taken
+    /// before the released value window starts: the window's value is read
+    /// at its start, and the remaining time beyond it is charged at the
+    /// certified long-run rate gap (`FarHorizon`). 0 inside the window.
+    pub far_penalty: f64,
     /// What is left of the session's residual budget D = B_V + B_W after
     /// the residuals of every earlier review under the same authorization
     /// (the kernel's `ResidualLedger`, persisted and never reset by a
@@ -3090,6 +3095,42 @@ fn cell_samples(domain: &Domain, state: &State) -> Result<Vec<State>> {
 /// `value` with review step `review`). Empty where Ŵ or the state has no
 /// support.
 #[allow(clippy::too_many_arguments)]
+/// Long-run rate bounds of a backward value recursion (Odoni bounds),
+/// from its two earliest slices `v_a` (time t_a) and `v_b` (t_b > t_a):
+/// `(min_i, max_i)` of `(v_a(i) − v_b(i)) / (t_b − t_a)` over the nodes
+/// supported in both. For the monotone step operator L of a
+/// time-homogeneous model with every exit and boundary value fixed,
+/// `L(v + c) ≤ L v + c` for `c ≥ 0` and `≥` for `c ≤ 0`, so by induction
+/// the value with `m` more seconds to go satisfies
+/// `v_a + m·min(lower, 0) ≤ v ≤ v_a + m·max(upper, 0)` at every node
+/// (exactly `[v_a + m·lower, v_a + m·upper]` when no value is fixed). These
+/// are the bounds `FarHorizon` charges a decision before the window starts
+/// with; how tight they are depends on how far the recursion has converged,
+/// their validity does not. None: fewer than two slices or no node
+/// supported in both.
+pub fn rate_bounds(value: &ValueFunction) -> Result<Option<(f64, f64)>> {
+    let n = value.slices.len();
+    if n < 2 {
+        return Ok(None);
+    }
+    let (a, b) = (&value.slices[n - 1], &value.slices[n - 2]);
+    let span = b.time - a.time;
+    if !(span.is_finite() && span > 0.0) {
+        return Err("value slices are not strictly increasing in time".into());
+    }
+    let mut bounds: Option<(f64, f64)> = None;
+    for i in 0..a.value.len().min(b.value.len()) {
+        if !(a.supported[i] && b.supported[i]) {
+            continue;
+        }
+        let rate = finite((a.value[i] - b.value[i]) / span)?;
+        bounds = Some(match bounds {
+            None => (rate, rate),
+            Some((lo, hi)) => (lo.min(rate), hi.max(rate)),
+        });
+    }
+    Ok(bounds)
+}
 fn gate_margins(
     value: &ValueFunction,
     restricted: &ValueFunction,
@@ -3855,6 +3896,7 @@ mod tests {
                     gated: None,
                     increases_risk: &never,
                     residual_remaining: None,
+                    far_penalty: 0.0,
                 },
             )
             .unwrap();
@@ -4029,6 +4071,7 @@ mod tests {
                         increases_risk: &posts,
                         // A fresh session: the whole budget D is left.
                         residual_remaining: value_bound.zip(restricted_bound).map(|(v, w)| v + w),
+                        far_penalty: 0.0,
                     },
                 )
                 .unwrap()
