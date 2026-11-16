@@ -326,9 +326,6 @@ impl Exporter {
             let _ = note;
             return Ok(());
         };
-        if self.last_time.is_some_and(|t| received.time <= t) {
-            return Err("multiple model batches share a physical timestamp".into());
-        }
         let label = match &self.spec.batch_labels {
             None => Some(batch.signature.clone()),
             Some(map) => map
@@ -336,6 +333,20 @@ impl Exporter {
                 .ok_or("received batch outside released observation schema")?
                 .clone(),
         };
+        // The same rule as the live filter (`belief_qvi::evidence_step`):
+        // an event at the previous model time is a zero-time conditional
+        // update; a zero interval without one carries nothing. Whether the
+        // flow is scheduled is the model's to check when it scores.
+        if let Some(last) = self.last_time
+            && !mm_core::joint::belief_qvi::evidence_step(
+                last,
+                received.time,
+                label.as_deref(),
+                false,
+            )?
+        {
+            return Ok(());
+        }
         sequence.received.push(Received {
             end: received.time,
             flow: self.spec.initial_flow.clone(),

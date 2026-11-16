@@ -1555,6 +1555,7 @@ impl Watch {
                 D::Ready => None,
                 D::EconomicWait => Some(Reason::ActionEconomicWait),
                 D::ModelUnavailable => Some(Reason::ActionModelUnavailable),
+                D::ModelUpgradeUnavailable => Some(Reason::ActionModelUnavailable),
                 D::OutOfDomain => Some(Reason::ActionOutOfDomain),
                 D::AuthorizationDenied => Some(Reason::ActionAuthorizationDenied),
                 D::ProtectiveActionRequired => Some(Reason::ActionProtectiveRequired),
