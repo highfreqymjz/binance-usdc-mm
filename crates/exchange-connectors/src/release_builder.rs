@@ -139,6 +139,10 @@ pub struct Generator {
     /// user's mandate, never inferred.
     pub loss_budget: f64,
     pub loss_points: usize,
+    /// Authorized protective reduce: ticks its reduce-only IOC limit
+    /// crosses beyond the side's own best price (the mandate's exit
+    /// aggressiveness, declared, never estimated).
+    pub reduce_cross_ticks: i64,
     /// The venue's next funding settlement (ns, Binance premiumIndex
     /// `nextFundingTime`): the authorization must end before it, so no
     /// funding cash flow falls inside the solved problem.
@@ -222,6 +226,7 @@ impl Generator {
             || self.schema.trade_lots.is_empty()
             || self.expires_ns == 0
             || (self.expires_ns as f64 / 1e9) <= self.window_seconds
+            || self.reduce_cross_ticks < 1
             || !positive(self.loss_budget)
             || self.loss_points < 2
             || self.next_funding_ns <= self.expires_ns
@@ -579,8 +584,10 @@ fn live_probability(g: &Generator, state: &SideState) -> f64 {
             OrderPending::Resting
             | OrderPending::Amend { .. }
             | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => 1.0,
-            OrderPending::Place(CommandStatus::Attempted)
-            | OrderPending::Reduce(CommandStatus::Attempted) => r / (a + r),
+            OrderPending::Place(CommandStatus::Attempted) => r / (a + r),
+            // A reduce is a reduce-only IOC: it trades against the book on
+            // arrival (`program`'s taker fill) and never rests, so no
+            // aggressor sweeps it.
             OrderPending::Cancel(CommandStatus::Attempted) => a / (a + r),
             _ => 0.0,
         },
@@ -739,6 +746,26 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let units = g.contract.units();
     let tick_lot = g.contract.notional(units.tick, units.lot)? as f64
         / 10_f64.powi(i32::from(g.contract.money_decimals));
+    let taker = g
+        .contract
+        .fee_schedule
+        .as_ref()
+        .map_or(0.0, |f| {
+            f.taker_fee_millibp as f64 / mm_core::contracts::FEE_RATE_DENOMINATOR as f64
+        })
+        .max(0.0);
+    // Worst realized cost of a reduce of `lots` on `side`: its limit crosses
+    // `reduce_cross_ticks` beyond the side's best edge (at worst the edge
+    // mesh's low end), plus the taker fee at the mark's upper bound.
+    let taker_cost = |lots: i64, side: i8| -> f64 {
+        let low = law.edge_mesh[if side > 0 { 0 } else { 1 }]
+            .first()
+            .copied()
+            .unwrap_or(0.0);
+        lots as f64
+            * tick_lot
+            * ((g.reduce_cross_ticks as f64 - low).max(0.0) + taker * law.maximum_mark_ticks)
+    };
     let adverse_cost = |inventory: i64| -> f64 {
         inventory.unsigned_abs() as f64 * (-g.displacement_bp).max(0.0) / 1e4
             * law.maximum_mark_ticks
@@ -758,6 +785,8 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let mut fill_labels = Vec::new();
     // A fill attachment per (side, rank) for the post templates' links.
     let mut fill_link: BTreeMap<(i8, usize, i64), WealthLink> = BTreeMap::new();
+    // The taker fill of a protective reduce per (side, rank, lots).
+    let mut taker_link: BTreeMap<(i8, usize, i64), WealthLink> = BTreeMap::new();
     // The memory jump of a trade label: the bin's one quantity for a
     // finite bin (exact, edges 2, 3, …, K), the training mean for the
     // geometric tail (its jump error is bounded in the calibration caveats).
@@ -1034,6 +1063,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 1.0 / g.receipt_seconds,
             );
             let mut moves: Vec<(String, SideState, f64, bool)> = Vec::new();
+            let mut taker_fills: Vec<(usize, i8, usize, i64, usize)> = Vec::new();
             match *state {
                 // A held post's size is not in the state: the largest, as
                 // the catalog counts it.
@@ -1083,13 +1113,30 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             send,
                             false,
                         )),
-                        OrderPending::Place(CommandStatus::Attempted)
-                        | OrderPending::Reduce(CommandStatus::Attempted) => moves.push((
+                        OrderPending::Place(CommandStatus::Attempted) => moves.push((
                             format!("receipt-{tag}"),
                             same(OrderPending::Resting),
                             receipt,
                             false,
                         )),
+                        // The reduce-only IOC takes effect at the venue after
+                        // its one-way delay and trades at once against the
+                        // book (a taker fill at its limit or better); the
+                        // command's receipt arrives after (Orphan).
+                        OrderPending::Reduce(CommandStatus::Attempted) => {
+                            let orders = live(mode, *side);
+                            let rank = orders
+                                .iter()
+                                .position(|(s, _)| *s == slot)
+                                .ok_or("reduce order has no rank")?;
+                            taker_fills.push((
+                                slot,
+                                *side,
+                                rank,
+                                total_lots - filled_lots,
+                                orders.len(),
+                            ));
+                        }
                         OrderPending::Amend {
                             status: CommandStatus::Prepared,
                             new_total_lots,
@@ -1137,6 +1184,75 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     }
                 }
                 _ => {}
+            }
+            for (slot, side, rank, lots, count) in taker_fills.drain(..) {
+                let mut sides = mode.sides.clone();
+                sides[slot].1 = SideState::Orphan(CommandKind::Reduce, CommandStatus::Attempted);
+                let inventory = mode.inventory_lots + i64::from(side) * lots;
+                let dest = find(inventory, &sides)?.ok_or_else(|| {
+                    format!(
+                        "catalog not closed: the reduce of {lots} from mode {} leaves the catalog",
+                        mode.name
+                    )
+                })?;
+                // The IOC is an aggressor trade of `lots`: its batch is the
+                // public trade of that bin with the own fill, labelled like
+                // a maker fill (trade bin, then the destination mode).
+                let edges = &g.schema.trade_lots;
+                let bin = ((lots - 1).max(0) as usize).min(edges.len());
+                let name = if side > 0 { "tb" } else { "ts" };
+                let label = execution_label(&format!("{name}:v{bin}"), &modes[dest].name);
+                let mut reset = identity(dest, d);
+                remap(g, &mut reset, side, count, &[rank]);
+                // Realized against the path-loss resource: the crossing and
+                // the taker fee at their worst.
+                reset.shift[g.loss_axis()] = -taker_cost(lots, side);
+                observations.push(MarkedObservation {
+                    label: label.clone(),
+                    kernel: zeros(h, d),
+                    wealth: zeros(h, d),
+                    reset,
+                });
+                // Booked at the order's own edge (its limit: the edge axis
+                // after the template's crossing shift) as a taker fill; the
+                // rate is each hypothesis' activation.
+                let fill = EdgeFill {
+                    liquidity: Liquidity::Taker,
+                    side,
+                    lots,
+                    edge_axis: g.edge_axis(side, rank),
+                };
+                edge_wealth.push(EdgeWealthAttachment {
+                    mode: mi,
+                    flow: FLOW.into(),
+                    label: label.clone(),
+                    paths: (0..h)
+                        .map(|i| EdgePath {
+                            source: i,
+                            destination: i,
+                            weight: constant(
+                                1.0 / (g.activation_seconds * g.hypotheses[i].delay_multiplier),
+                                d,
+                            ),
+                            fills: vec![fill.clone()],
+                        })
+                        .collect(),
+                });
+                received.push((
+                    label.clone(),
+                    if side > 0 { 0 } else { 1 },
+                    Mark {
+                        quantity: lots,
+                        offset: 0,
+                    },
+                ));
+                taker_link.entry((side, rank, lots)).or_insert(WealthLink {
+                    mode: mi,
+                    flow: FLOW.into(),
+                    label,
+                    path: 0,
+                    fill: 0,
+                });
             }
             for (base, next, rate, removes) in moves {
                 let mut sides = mode.sides.clone();
@@ -1238,6 +1354,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             reduce_only: false,
                         };
                         let axis = g.edge_axis(side, orders.len());
+                        // `post_offsets` are side-relative (negative behind
+                        // the touch: a lower bid, a higher ask); the template
+                        // price offset is in absolute price ticks.
+                        let price_offset = i64::from(side) * offset;
                         actions.push((
                             format!(
                                 "post-{}{}x{lots}{}",
@@ -1254,19 +1374,19 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                     side,
                                     price: Price {
                                         axis,
-                                        offset_ticks: offset,
+                                        offset_ticks: price_offset,
                                     },
                                     lots,
                                 },
                                 wealth_links: vec![link.clone()],
                             },
                             sides,
-                            Some((axis, -(f64::from(side) * offset as f64))),
+                            Some((axis, -(f64::from(side) * price_offset as f64))),
                         ));
                     }
                 }
             }
-            // Authorized protective reduce: a reduce-only order at the touch
+            // Authorized protective reduce: a reduce-only IOC crossing the book
             // on the side that reduces the inventory, never past it, with no
             // order on the side that would add to it (the catalog's reduce
             // rule).
@@ -1282,7 +1402,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     if outstanding + lots > mode.inventory_lots.abs() {
                         continue;
                     }
-                    let Some(link) = fill_link.get(&(side, orders.len(), lots)) else {
+                    let Some(link) = taker_link.get(&(side, orders.len(), lots)) else {
                         continue;
                     };
                     let mut sides = mode.sides.clone();
@@ -1293,6 +1413,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         reduce_only: true,
                     };
                     let axis = g.edge_axis(side, orders.len());
+                    // A reduce-only IOC whose limit crosses
+                    // `reduce_cross_ticks` beyond the side's best price:
+                    // its edge (and the fill's booked edge) is the side's
+                    // best edge less the crossing.
+                    let offset = i64::from(side) * g.reduce_cross_ticks;
                     actions.push((
                         format!("reduce-{}{}x{lots}", side_tag(side), orders.len()),
                         TemplateCommand {
@@ -1301,13 +1426,13 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                 lots,
                                 price: Price {
                                     axis,
-                                    offset_ticks: 0,
+                                    offset_ticks: offset,
                                 },
                             },
                             wealth_links: vec![link.clone()],
                         },
                         sides,
-                        Some((axis, 0.0)),
+                        Some((axis, -(f64::from(side) * offset as f64))),
                     ));
                 }
             }
@@ -1623,6 +1748,7 @@ pub fn calibrate(
         "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
         "path-loss resource: every own fill consumes its adverse-selection bound and the close-out of the worst reachable inventory must fit at T; the mark-path drawdown of the held position is not a coordinate (charged only through the drift bound in the reward), so drawdown first-crossing is not enforced".to_string(),
         "terminal G_g: a completed taker exit at exit_ticks from the mark after every live and in-flight order filled; failed or delayed exits, liquidation and ADL are not modelled".to_string(),
+        "protective reduce: a reduce-only IOC crossing reduce_cross_ticks beyond the side's best price, filled in full on arrival at its limit or better; a partly or unfilled IOC (book thinner than the crossing) is not modelled".to_string(),
         "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
     // Hawkes of aggressor trades.
