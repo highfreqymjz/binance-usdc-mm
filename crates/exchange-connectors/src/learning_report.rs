@@ -6,8 +6,9 @@
 //! - KPIs (§10.2): fills, `V_all = Σ|p·f|` over exchange-confirmed own fills
 //!   (a round trip is not doubled; unfilled orders and Shadow candidates
 //!   count nothing), fees, maker share, net trading wealth (self-financing
-//!   cash plus inventory at the last official mark) and
+//!   cash plus inventory at the last recorded markout mark) and
 //!   `e_all = 10^4 · net / V_all` (undefined at `V_all = 0`).
+//!   Maker share is unavailable without an exchange-confirmed maker flag.
 //! - Markouts (§10.3): per horizon, the mean of side·(mark − fill price)/price
 //!   in bp — diagnostics only, never a second objective.
 //! - Forward scoring (§15.5): each fill is attributed to the decision that
@@ -44,7 +45,7 @@ pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Val
     let mut last_decision: Option<u64> = None;
     let mut decisions: BTreeMap<u64, Value> = BTreeMap::new();
     let mut order_decision: BTreeMap<u64, u64> = BTreeMap::new();
-    let (mut fills, mut maker, mut v_all, mut fees) = (0u64, 0u64, 0.0_f64, 0.0_f64);
+    let (mut fills, mut unknown_fees, mut v_all, mut fees) = (0u64, 0u64, 0.0_f64, 0.0_f64);
     let (mut cash, mut position, mut last_mark) = (0.0_f64, 0i128, None::<f64>);
     let mut markouts: BTreeMap<u64, (f64, u64)> = BTreeMap::new();
     let mut fill_markouts: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
@@ -74,21 +75,23 @@ pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Val
                 }
             }
             Some("fill") => {
-                let t = &r["trade"];
-                let (side, qty, price) = (
-                    t["side"].as_i64().unwrap_or(0),
-                    t["quantity"].as_i64().unwrap_or(0),
-                    t["price"].as_i64().unwrap_or(0),
-                );
+                let trade: mm_core::ledger::Trade = serde_json::from_value(r["trade"].clone())
+                    .map_err(|e| format!("invalid learning fill: {e}"))?;
+                let (side, qty, price) = (trade.side, trade.quantity, trade.price);
+                if !matches!(side, -1 | 1) || qty <= 0 {
+                    return Err("invalid learning fill side or quantity".into());
+                }
                 let notional = contract.notional(price, qty)? as f64 / money;
-                let fee = t["fee"].as_i64().map_or(0.0, |f| f as f64 / money);
+                let fee = match trade.fee {
+                    Some(f) => f as f64 / money + trade.fee_residual as f64 / 1e18,
+                    None => {
+                        unknown_fees += 1;
+                        0.0
+                    }
+                };
                 fills += 1;
                 v_all += notional.abs();
                 fees += fee;
-                // GTX posts are makers; a reduce-only order may cross.
-                if !r["order"]["reduce_only"].as_bool().unwrap_or(false) {
-                    maker += 1;
-                }
                 cash += -(side as f64) * notional - fee;
                 position += i128::from(side) * i128::from(qty);
                 if let Some(order) = r["order_id"].as_u64()
@@ -120,12 +123,20 @@ pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Val
             _ => {}
         }
     }
-    let net = cash
-        + last_mark.map_or(0.0, |m| {
-            contract
-                .notional(m as i64, i64::try_from(position).unwrap_or(0))
-                .map_or(0.0, |n| n as f64 / money)
-        });
+    // The learning record has no exchange-confirmed maker flag. Do not
+    // infer it from reduceOnly or the intended order type.
+    let net = if unknown_fees != 0 {
+        None
+    } else if position == 0 {
+        Some(cash)
+    } else if let Some(mark) = last_mark {
+        let quantity = i64::try_from(position.unsigned_abs())
+            .map_err(|_| "learning report position exceeds supported quantity")?;
+        let inventory = contract.notional(mark as i64, quantity)? as f64 / money;
+        Some(cash + position.signum() as f64 * inventory)
+    } else {
+        None
+    };
     let scored: Vec<Value> = decisions
         .iter()
         .map(|(seq, d)| {
@@ -144,11 +155,13 @@ pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Val
         "records": records.len(),
         "kpi": {
             "fills": fills,
-            "maker_share": if fills > 0 { Some(maker as f64 / fills as f64) } else { None },
+            "maker_share": Value::Null,
+            "maker_share_status": "NotVerified: learning records lack the venue maker flag",
             "v_all": v_all,
-            "fees": fees,
+            "fees": if unknown_fees == 0 { Some(fees) } else { None },
+            "unknown_fee_fills": unknown_fees,
             "net_trading_wealth": net,
-            "e_all_bp": if v_all > 0.0 { Some(1e4 * net / v_all) } else { None },
+            "e_all_bp": if v_all > 0.0 { net.map(|n| 1e4 * n / v_all) } else { None },
             "open_position_atoms": position.to_string(),
             "net_is_marked_at_last_official_mark": last_mark.is_some(),
         },
@@ -157,6 +170,6 @@ pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Val
             .map(|(h, (sum, n))| (h.to_string(), json!({"mean": sum / *n as f64, "n": n})))
             .collect::<serde_json::Map<String, Value>>(),
         "decisions": scored,
-        "caveat": "diagnostic KPIs and scores; not an objective, not a profit claim (no fills: nothing to claim)",
+        "caveat": "diagnostic fill-derived trading wealth only; funding, external cash flows, initial inventory and liquidation are not reconstructed. Decision values and markouts have different units and are not a calibrated prediction score. Missing fees or required marks produce null, not zero",
     }))
 }

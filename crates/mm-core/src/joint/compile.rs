@@ -1364,7 +1364,8 @@ impl Program {
                 let p = accounting.failed_exit_probability;
                 if !(0.0..=1.0).contains(&p)
                     || !(accounting.failed_exit_ticks.is_finite()
-                        && accounting.failed_exit_ticks >= 0.0)
+                        && accounting.failed_exit_ticks >= 0.0
+                        && (p == 0.0 || accounting.failed_exit_ticks >= accounting.exit_ticks))
                 {
                     return Err("invalid failed-exit branch".into());
                 }

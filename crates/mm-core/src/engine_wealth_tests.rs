@@ -635,3 +635,27 @@ fn a_million_clocks_up_to_thirty_days_round_trip() {
         assert_eq!(first_ns_at(seconds).ok(), Some(ns), "{ns}");
     }
 }
+
+/// The replay event path consumes the same persistent budget as live apply;
+/// reaching the exact limit latches it and returning flat does not restore it.
+#[test]
+fn exposure_time_and_holding_clock_are_derived_during_event_application() {
+    let mut s = state();
+    s.config.mandate.max_exposure_atom_ns = Some(20);
+    s.ledger.position = 2;
+    mark(&mut s, 5);
+    assert_eq!(s.position_since_ns, Some(5));
+    assert_eq!(s.exposure_atom_ns, 10);
+    let mut restored: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    mark(&mut s, 10);
+    mark(&mut restored, 10);
+    assert_eq!(s.exposure_atom_ns, 20);
+    assert_eq!(restored.exposure_atom_ns, 20);
+    assert!(s.halted.contains(EXPOSURE_BUDGET_HALT));
+    assert!(restored.halted.contains(EXPOSURE_BUDGET_HALT));
+    s.ledger.position = 0;
+    mark(&mut s, 15);
+    assert_eq!(s.position_since_ns, None);
+    assert_eq!(s.exposure_atom_ns, 20);
+    assert!(s.halted.contains(EXPOSURE_BUDGET_HALT));
+}

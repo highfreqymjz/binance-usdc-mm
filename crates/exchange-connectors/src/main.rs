@@ -325,6 +325,7 @@ enum Mode {
     /// Offline forward scoring and real-account KPIs (V_all, maker share,
     /// fees, net trading wealth, e_all, markouts) from the own-order
     /// learning evidence in --dir; the contract comes from --config.
+    #[cfg(feature = "offline-tools")]
     LearningReport {
         #[arg(long)]
         config: PathBuf,
@@ -1033,6 +1034,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 exchange_connectors::learning_report::report(&config.binding.contract, dir)?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
+        #[cfg(feature = "offline-tools")]
         Mode::EvidenceReport { wal } => {
             let report = exchange_connectors::evidence_report::run(
                 &exchange_connectors::evidence_report::Options {

@@ -1131,6 +1131,12 @@ impl State {
         // The explicit mandate first (§4.3): T, gross and holding limits.
         let mandate = &self.config.mandate;
         mandate.complete()?;
+        if mandate
+            .max_exposure_atom_ns
+            .is_some_and(|limit| self.exposure_atom_ns >= limit)
+        {
+            return Err("directional exposure-time budget exhausted: no new risk".into());
+        }
         if mandate.expires_ns.is_none_or(|t| now >= t) {
             return Err("risk mandate expired at its absolute T: no new risk".into());
         }
@@ -2166,7 +2172,7 @@ impl State {
             .config
             .mandate
             .max_exposure_atom_ns
-            .is_some_and(|limit| self.exposure_atom_ns > limit)
+            .is_some_and(|limit| self.exposure_atom_ns >= limit)
         {
             self.halted.insert(EXPOSURE_BUDGET_HALT.into());
         }

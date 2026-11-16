@@ -18,17 +18,24 @@ pub fn pending_markouts(
 ) -> Result<Vec<mm_core::learning::PendingMarkout>> {
     use std::collections::BTreeMap;
     let mut pending: BTreeMap<u64, mm_core::learning::PendingMarkout> = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Ok(Vec::new());
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("learning evidence directory: {e}")),
     };
-    let mut files: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let mut files: Vec<_> = entries
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "ndjson"))
+        .collect();
     files.sort();
     for file in files {
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
+            let r = serde_json::from_str::<serde_json::Value>(line)
+                .map_err(|e| format!("{}: invalid learning evidence: {e}", file.display()))?;
             match r["kind"].as_str() {
                 Some("fill") => {
                     let t = &r["trade"];
