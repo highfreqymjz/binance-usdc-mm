@@ -275,8 +275,9 @@ pub fn observed_values(
     }
     Ok(values)
 }
-/// `Feature::DepthImbalance` of the canonical book: None while the book is
-/// unusable, one side is empty or a counted level lies outside coverage.
+/// `Feature::DepthImbalance` of the canonical book without the kernel's own
+/// orders: None while the book is unusable, one side is empty or a counted
+/// level lies outside coverage.
 fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
     if levels == 0 {
         return Err("depth imbalance needs at least one level".into());
