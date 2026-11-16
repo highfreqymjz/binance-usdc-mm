@@ -1150,7 +1150,7 @@ impl Program {
                         .edge_axis
                         .checked_sub(self.hidden_states - 1)
                         .and_then(|i| self.binding.features.get(i));
-                    if !matches!(feature, Some(qvi_runtime::Feature::QuoteEdge { side }) if *side == fill.side)
+                    if !matches!(feature, Some(qvi_runtime::Feature::QuoteEdge { side, .. }) if *side == fill.side)
                         || fill.lots <= 0
                         || ![-1, 1].contains(&fill.side)
                     {
