@@ -1131,6 +1131,79 @@ impl State {
         }
         Ok(())
     }
+    /// A1–D2 review, D2: the release's terminal G_g closes the worst
+    /// reachable inventory `exit_ticks` from the mark, a declared law with
+    /// no proof that it bounds the realized exit. New risk is admitted only
+    /// while the live book, own orders excluded and inside its coverage,
+    /// closes each reachable extreme (long `high` by selling into the bids,
+    /// short `low` by buying the asks) within that distance on average.
+    fn exit_depth_gate(&self, low: i64, high: i64, mark: i64) -> Result<()> {
+        let Some(ticks) = self
+            .continuous
+            .as_ref()
+            .and_then(|a| a.action_support.as_ref())
+            .and_then(|m| m.exit_ticks)
+        else {
+            return Ok(());
+        };
+        if !(ticks.is_finite() && ticks >= 0.0) {
+            return Err("invalid release exit distance".into());
+        }
+        let tick = i128::from(self.config.contract.units().tick);
+        let allowed = (ticks * tick as f64).floor() as i128;
+        let refuse = || -> Result<()> {
+            Err("OutOfDomain: the live book cannot close the worst reachable inventory within the release's exit distance".into())
+        };
+        let (Some(coverage), None) = (self.book.coverage.as_ref(), self.book.invalid.as_ref())
+        else {
+            return refuse();
+        };
+        let own = |side: i64, price: i64| -> i64 {
+            self.orders
+                .values()
+                .filter(|o| !o.order.terminal && o.order.side == side && o.price == price)
+                .map(|o| (o.order.total - o.order.filled).max(0))
+                .sum()
+        };
+        for (quantity, sell) in [(high, true), (low.checked_neg().unwrap_or(i64::MAX), false)] {
+            if quantity <= 0 {
+                continue;
+            }
+            let levels: Vec<(i64, i64)> = if sell {
+                self.book
+                    .bids
+                    .iter()
+                    .rev()
+                    .take_while(|(p, _)| **p >= coverage.bid_floor)
+                    .map(|(p, q)| (*p, (*q - own(1, *p)).max(0)))
+                    .collect()
+            } else {
+                self.book
+                    .asks
+                    .iter()
+                    .take_while(|(p, _)| **p <= coverage.ask_ceiling)
+                    .map(|(p, q)| (*p, (*q - own(-1, *p)).max(0)))
+                    .collect()
+            };
+            let mut remaining = quantity;
+            let mut cost = 0i128;
+            for (price, volume) in levels {
+                let take = remaining.min(volume);
+                let distance = if sell { mark - price } else { price - mark };
+                cost = cost
+                    .checked_add(i128::from(distance) * i128::from(take))
+                    .ok_or("exit cost overflow")?;
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining != 0 || cost > allowed * i128::from(quantity) {
+                return refuse();
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
         // The explicit mandate first (§4.3): T, gross and holding limits.
         let mandate = &self.config.mandate;
@@ -1174,6 +1247,7 @@ impl State {
         let (low, high) =
             crate::orders::exposure_of(self.ledger.position, active.iter().map(|o| &o.order))?;
         self.config.mandate.exposure(low, high)?;
+        self.exit_depth_gate(low, high, h.mark_price)?;
         // Gross: |position| plus every remaining order on both sides.
         let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
         if mandate

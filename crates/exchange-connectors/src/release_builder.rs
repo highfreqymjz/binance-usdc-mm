@@ -1673,6 +1673,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             maximum_level_share: g.maximum_level_share,
             evidence_sha256: fingerprint(&calibration_version)?,
             ladder_ticks: Some(g.ladder_ticks),
+            exit_ticks: Some(g.exit_ticks),
         }),
     };
     // The path-loss resource's terminal claim: the close-out of the worst
@@ -1781,7 +1782,7 @@ pub fn calibrate(
         "public gap and delayed historical-trade batches have no released law: online they freeze the posterior until it is re-filtered (gap = unknown)".to_string(),
         "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
         "path-loss resource (A1–D2 review, D1): the recursion r' = r − c(fill) is time-consistent and charges fill costs only; the total marked-wealth risk is bounded by the Core instead: after every event it latches liquidation_loss_limit (a Reduce exit) at the first crossing of the mandate's maximum loss by marked loss plus the contract's exit reserve on the open position; the exit reserve is declared, not a proven bound on the realized exit".to_string(),
-        "terminal G_g (A1–D2 review, D2): the worst-reachable-inventory close-out at exit_ticks (and failed_exit_ticks on the failed branch) is a declared exit law, not a proven conservative bound on the realized exit cost; delayed exits, liquidation and ADL are not modelled (NotVerified)".to_string(),
+        "terminal G_g (A1–D2 review, D2): the worst-reachable-inventory close-out at exit_ticks (failed_exit_ticks on the failed branch) is a declared exit law; online new risk is admitted only while the live book (own orders excluded, inside coverage) closes each reachable extreme within exit_ticks on average (ActionSupportManifest::exit_ticks), so the declared law holds at admission time; its persistence until T, delayed exits, liquidation and ADL are not proven".to_string(),
         "fixed ladder (A1–D2 review, B1): one price axis per side is an exact state representation of the ladder policy class (prefix/suffix removal only); it is a subset of all legal spacings, and its optimality gap against arbitrary spacings is unbounded without reward bounds, so action_restriction stays Unknown".to_string(),
         "command effectiveness (A1–D2 review, B3): hidden execution states {sent not yet effective, effective not acknowledged, acknowledged}: a side's in-flight place or cancel takes effect at rate 1/a, a latent order fills only in the effective state, and a public trade with no own fill updates the posterior by Bayes; exact for the declared exponential activation delay, independent of the receipt (the activation-delay law itself is a declared prior)".to_string(),
         "joint public/private labelling (A1–D2 review, B2): a public trade that may contain an own fill is held until its private fill or the declared notification bound; overlapping, multi-fill, out-of-order and ambiguous associations and the value lost while decisions wait are not covered by a proof (NotVerified)".to_string(),

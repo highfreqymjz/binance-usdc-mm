@@ -495,6 +495,13 @@ pub struct ActionSupportManifest {
     /// online, live orders off the ladder are outside the domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ladder_ticks: Option<i64>,
+    /// The terminal close-out distance (ticks from the mark) the release's
+    /// G_g books (A1–D2 review, D2). It is a declared exit law, not a
+    /// proven bound, so online new risk is admitted only while the live
+    /// book (own orders excluded) can close the worst reachable inventory
+    /// within it; otherwise the state is outside the domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ticks: Option<f64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
