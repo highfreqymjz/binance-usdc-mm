@@ -176,7 +176,12 @@ pub fn execution_label(base: &str, destination: &str) -> String {
 }
 /// Legacy Cartesian catalogs are retained only for old offline fixtures.
 /// Production catalogs declare calibrated reachable modes explicitly.
-pub const MAXIMUM_LEGACY_CATALOG_MODES: usize = 4096;
+/// A memory guard on an enumerated catalog, not a functional limit (final
+/// design §1.4, §17.4): legal multi-lot, multi-level and in-flight states
+/// are not to be dropped by a mode cap. Whether a catalog can be solved is
+/// the value domain's `maximum_nodes` check; this bound only keeps the mode
+/// list itself (a few dozen bytes per mode) from exhausting memory.
+pub const MAXIMUM_LEGACY_CATALOG_MODES: usize = 1 << 20;
 /// Generator of the finite execution mode set.
 ///
 /// Each entry in `sides` is one ordered logical slot. Repeating a side
@@ -831,8 +836,8 @@ impl Catalog {
             .ok_or("execution mode count overflow")?;
         if count > MAXIMUM_LEGACY_CATALOG_MODES as u128 {
             return Err(format!(
-                "legacy Cartesian execution catalog of {count} modes exceeds \
-                 {MAXIMUM_LEGACY_CATALOG_MODES}; declare calibrated structured_modes"
+                "Cartesian execution catalog of {count} modes exceeds the memory guard \
+                 {MAXIMUM_LEGACY_CATALOG_MODES}; declare structured_modes (e.g. the sequential catalog)"
             ));
         }
         let states = self.side_states();
