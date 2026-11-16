@@ -38,7 +38,7 @@ mm-core: complete observable L2 / QR-Hawkes / joint belief b(Z,Theta), resource 
 workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venue、数值 Oracle、合成 fixture 和重复的 Python 采集已删除。运行模式是 `shadow` 与 `real`：
 
 - `shadow` 没有 `model_release_file` 时只读采集真实公开行情，runlog 和退出报告写 `ModelUnavailable`；有合格 Release 时记录 no-send QVI 候选。部署只有一个 `mm-shadow-run` / `mm-shadow@`。
-- 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：`export-training` → `calibrate-release` → `build-release` → `verify-release`。
+- 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：公共市场链为 `export-training`；真实自身订单链为只读 `export-action-evidence`；二者由 `calibrate-release` 合并评分后再进入 `build-release` → `verify-release`。公共数据不能生成 ActionQualification，模板内手写资格会被校准器清空。
 
 **仍未完成**：从真实数据自动生成完整联合 Release 的标准链（目前仍需手写 `ReleaseBuild` 模板）；多档多数量执行目录下可在目标机求解的数值表示（结构化目录与固定 T 已在源码中，求解规模未解决）；只用合格动作求解的 V/Û（目前任一风险动作缺资格即整个 Release 仅诊断）；真实长期自身订单学习与授权的冷启动学习订单；模型热切换的内核历史重滤（目前一律拒绝，换模型须重启）；Real 的目标账户验收、60 秒滚动日志与 incident 报告、全链路延迟实测。详见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
 

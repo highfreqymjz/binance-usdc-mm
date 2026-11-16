@@ -83,6 +83,10 @@ enum Mode {
         plan: PathBuf,
         #[arg(long)]
         dataset: PathBuf,
+        /// Causal Core-WAL own-order dataset from `export-action-evidence`.
+        /// Without it no risk action can receive real-execution qualification.
+        #[arg(long)]
+        action_evidence: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
         #[arg(long)]
@@ -105,6 +109,21 @@ enum Mode {
         /// The fee-gate table naming the release's displacement estimate.
         #[arg(long)]
         gate: PathBuf,
+    },
+    /// Offline and read-only: derive real own-order lifecycle evidence from
+    /// the causal Core WAL. Never repairs the WAL, authenticates or sends.
+    #[cfg(feature = "offline-tools")]
+    ExportActionEvidence {
+        #[arg(long)]
+        wal: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Horizon after each decision at which the official mark values the
+        /// realized account path.
+        #[arg(long)]
+        maturity_ns: u64,
+        #[arg(long, value_enum, default_value = "strict")]
+        tail_policy: TailPolicy,
     },
     /// Offline: run a real evidence WAL or a Binance recording through the
     /// production Session and export observed feature sequences.
@@ -401,6 +420,7 @@ fn run() -> Result<()> {
             | Mode::VerifyRelease { .. }
             | Mode::CalibrateRelease { .. }
             | Mode::ReleasePlan { .. }
+            | Mode::ExportActionEvidence { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
@@ -479,6 +499,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         Mode::CalibrateRelease {
             plan,
             dataset,
+            action_evidence,
             output,
             report,
         } => {
@@ -487,7 +508,12 @@ fn run_cli(cli: Cli) -> Result<()> {
                 serde_json::from_slice(&read_bounded(plan, cli.maximum_bytes)?)
                     .map_err(|e| format!("{}: {e}", plan.display()))?;
             let dataset = read_bounded(dataset, cli.maximum_bytes)?;
-            let (build, fitted) = release_calibration::calibrate(&plan, &dataset)?;
+            let action_evidence = action_evidence
+                .as_ref()
+                .map(|path| read_bounded(path, cli.maximum_bytes))
+                .transpose()?;
+            let (build, fitted) =
+                release_calibration::calibrate(&plan, &dataset, action_evidence.as_deref())?;
             write_new_json(output, &build)?;
             write_new_json(report, &fitted)?;
             write_json(
@@ -540,6 +566,31 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({"modes": modes, "nodes": nodes}),
+            )
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::ExportActionEvidence {
+            wal,
+            output,
+            maturity_ns,
+            tail_policy,
+        } => {
+            let dataset = exchange_connectors::action_evidence::export(
+                wal,
+                cli.maximum_bytes,
+                (*tail_policy).into(),
+                *maturity_ns,
+            )?;
+            write_new_json(output, &dataset)?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "format": dataset.format,
+                    "identified": dataset.observations.iter().filter(|row| row.identified).count(),
+                    "observations": dataset.observations.len(),
+                    "refused": dataset.refused,
+                    "last_sequence": dataset.last_sequence,
+                }),
             )
         }
         #[cfg(feature = "offline-tools")]

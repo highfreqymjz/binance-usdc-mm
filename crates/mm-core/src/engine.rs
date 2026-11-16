@@ -5396,6 +5396,47 @@ impl Engine {
                 last_refusal.map_or(reason.clone(), |prior| format!("{prior}; {reason}"))
             })
     }
+    /// Read-only causal traversal of a complete Core WAL. Unlike `resume`,
+    /// this never takes a writer lock, repairs a tail, appends `Restart`, or
+    /// trusts a snapshot in place of the intervening events. The callback is
+    /// invoked for every event after `Initialize`, with the exact state
+    /// immediately before and after that event.
+    ///
+    /// Offline statistical evidence must fail closed when an archived segment
+    /// is absent: a current snapshot cannot prove order survival, censoring,
+    /// notification latency, or the absence of fills in the missing interval.
+    pub fn inspect_history<F>(
+        path: &Path,
+        max_record: usize,
+        policy: TailPolicy,
+        mut visit: F,
+    ) -> Result<State>
+    where
+        F: FnMut(u64, &State, &Event, &State) -> Result<()>,
+    {
+        if let Some(gap) = crate::journal::gap(path)? {
+            return Err(format!(
+                "causal history unavailable: {}",
+                gap.describe(path)
+            ));
+        }
+        let mut reader = Journal::reader_with_policy(path, max_record, policy)?;
+        let mut replay = Replay::scratch();
+        for row in reader.by_ref() {
+            let row = row?;
+            let before = replay.state.clone();
+            let event = unwire(replay.state.as_ref(), &row.payload)?;
+            replay.visit(&row)?;
+            let after = replay
+                .state
+                .as_ref()
+                .ok_or("core journal missing initialization")?;
+            if let Some(before) = before.as_ref() {
+                visit(row.sequence, before, &event, after)?;
+            }
+        }
+        replay.finish(reader.head()).map(|(state, _)| state)
+    }
     /// As `resume`; under `TailPolicy::RepairTorn` an incomplete final record
     /// is quarantined and dropped before replay, and reported to the caller.
     pub fn resume_with_policy(

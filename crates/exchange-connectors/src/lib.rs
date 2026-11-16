@@ -172,6 +172,10 @@ pub mod broker;
 #[cfg(feature = "offline-tools")]
 pub mod wal_bench;
 
+/// Offline extraction and statistical qualification of real own-order
+/// lifecycle evidence from the causal Core WAL.
+#[cfg(feature = "offline-tools")]
+pub mod action_evidence;
 #[cfg(feature = "offline-tools")]
 pub mod binance_recording;
 #[cfg(feature = "offline-tools")]
