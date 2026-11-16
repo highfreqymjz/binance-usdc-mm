@@ -50,7 +50,7 @@ use mm_core::{
     joint::{
         belief_qvi::{
             Affine, FactorSpec, FlowSpec, HiddenHypothesis, InterventionSpec, MarkedObservation,
-            Nonlinear, Reset,
+            Nonlinear, Reset, RiskBudget,
         },
         compile::{
             AdverseSelection, AdverseSelectionReset, EdgeAccounting, EdgeFill, EdgePath,
@@ -132,6 +132,17 @@ pub struct Generator {
     /// Cells of the posterior simplex lattice (with more than one
     /// hypothesis).
     pub posterior_cells: usize,
+    /// Delegated path-loss budget (money) of the release and its mesh
+    /// points (review of #132, item 7): a persistent resource r every own
+    /// fill consumes by its adverse-selection bound; at T the close-out of
+    /// the worst reachable inventory must fit in what is left. Set by the
+    /// user's mandate, never inferred.
+    pub loss_budget: f64,
+    pub loss_points: usize,
+    /// The venue's next funding settlement (ns, Binance premiumIndex
+    /// `nextFundingTime`): the authorization must end before it, so no
+    /// funding cash flow falls inside the solved problem.
+    pub next_funding_ns: u64,
     pub displacement_bp: f64,
     pub exit_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
@@ -211,6 +222,9 @@ impl Generator {
             || self.schema.trade_lots.is_empty()
             || self.expires_ns == 0
             || (self.expires_ns as f64 / 1e9) <= self.window_seconds
+            || !positive(self.loss_budget)
+            || self.loss_points < 2
+            || self.next_funding_ns <= self.expires_ns
         {
             return Err("invalid release generator".into());
         }
@@ -225,6 +239,10 @@ impl Generator {
         self.hidden() - 1
     }
     fn dimension(&self) -> usize {
+        self.offset() + 2 * self.levels + 4
+    }
+    /// Axis of the path-loss resource (`Feature::RiskBudget { index: 0 }`).
+    fn loss_axis(&self) -> usize {
         self.offset() + 2 * self.levels + 3
     }
     /// Axis of the price coordinate of `side`'s order of rank `rank`.
@@ -290,6 +308,7 @@ impl Generator {
         features.push(Feature::DepthImbalance {
             levels: self.imbalance_levels,
         });
+        features.push(Feature::RiskBudget { index: 0 });
         features
     }
     fn observation(&self) -> Vec<FeatureObservation> {
@@ -297,6 +316,7 @@ impl Generator {
         rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
         rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
         rules.push(FeatureObservation::Conditioned);
+        rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
         rules
     }
     fn catalog(&self) -> Result<Catalog> {
@@ -342,6 +362,7 @@ impl Generator {
             .checked_pow(2 * self.levels as u32)
             .and_then(|e| e.checked_mul(self.memory_points * self.memory_points))
             .and_then(|e| e.checked_mul(self.imbalance_points))
+            .and_then(|e| e.checked_mul(self.loss_points))
             .and_then(|e| {
                 // Simplex lattice points: C(c + H − 1, H − 1).
                 let (c, k) = (self.posterior_cells.max(1), self.offset());
@@ -375,6 +396,7 @@ impl Generator {
                 coordinates: {
                     let mut x = vec![0.0; self.dimension()];
                     x[..self.offset()].copy_from_slice(&self.prior_coordinates());
+                    x[self.loss_axis()] = self.loss_budget;
                     x
                 },
             },
@@ -714,6 +736,14 @@ pub fn generate(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Re
 fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<Built> {
     let d = g.dimension();
     let h = g.hidden();
+    let units = g.contract.units();
+    let tick_lot = g.contract.notional(units.tick, units.lot)? as f64
+        / 10_f64.powi(i32::from(g.contract.money_decimals));
+    let adverse_cost = |inventory: i64| -> f64 {
+        inventory.unsigned_abs() as f64 * (-g.displacement_bp).max(0.0) / 1e4
+            * law.maximum_mark_ticks
+            * tick_lot
+    };
     let lot = g.contract.units().lot;
     let catalog = g.catalog()?;
     let modes = catalog.modes(lot)?;
@@ -905,6 +935,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     let label = execution_label(&base, &modes[dest].name);
                     let mut reset = identity(dest, d);
                     remap(g, &mut reset, hit, orders.len(), &gone);
+                    // The fill consumes the path-loss resource by its
+                    // adverse-selection bound: the post-fill inventory
+                    // revalued at the displaced mark's worse end.
+                    reset.shift[g.loss_axis()] = -adverse_cost(inventory);
                     observations.push(MarkedObservation {
                         label: label.clone(),
                         kernel: zeros(h, d),
@@ -1396,6 +1430,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 law.memory_mesh.clone(),
                 law.memory_mesh.clone(),
                 law.imbalance_mesh.clone(),
+                (0..g.loss_points)
+                    .map(|k| g.loss_budget * k as f64 / (g.loss_points - 1) as f64)
+                    .collect(),
             ])
             .collect(),
         modes: modes.len(),
@@ -1404,7 +1441,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     };
     let support_sha256 = fingerprint(&domain.axes)?;
     let end = g.expires_ns as f64 / 1e9;
-    let program = Program {
+    let mut program = Program {
         execution: Some(Execution {
             maximum_slots: 2 * g.levels,
             templates,
@@ -1479,6 +1516,19 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         edge_taper: vec![],
         clock: None,
     };
+    // The path-loss resource's terminal claim: the close-out of the worst
+    // reachable inventory, the same cost the terminal value books
+    // (`Program::edge_close_out_costs`).
+    let closes = program.edge_close_out_costs()?;
+    program.risk_budgets = vec![RiskBudget {
+        axis: g.loss_axis(),
+        terminal_loss: closes
+            .iter()
+            .map(|cost| vec![constant(*cost, d); h])
+            .collect(),
+        minimum: 0.0,
+        maximum: g.loss_budget,
+    }];
     Ok(Built {
         program,
         fill_labels,
@@ -1571,6 +1621,9 @@ pub fn calibrate(
         "live own orders' edges move with one common mark factor; an empty rank's best edge follows its own fitted OU law, independent of the mark factor".to_string(),
         "public gap and delayed historical-trade batches have no released law: online they freeze the posterior until it is re-filtered (gap = unknown)".to_string(),
         "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
+        "path-loss resource: every own fill consumes its adverse-selection bound and the close-out of the worst reachable inventory must fit at T; the mark-path drawdown of the held position is not a coordinate (charged only through the drift bound in the reward), so drawdown first-crossing is not enforced".to_string(),
+        "terminal G_g: a completed taker exit at exit_ticks from the mark after every live and in-flight order filled; failed or delayed exits, liquidation and ADL are not modelled".to_string(),
+        "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
     // Hawkes of aggressor trades.
     let hawkes_plan = HawkesPlan {
@@ -2001,6 +2054,7 @@ pub fn calibrate(
         }
     }
     coordinates[g.imbalance_axis()] = law.imbalance.1;
+    coordinates[g.loss_axis()] = g.loss_budget;
     let build = ReleaseBuild {
         program,
         initial: State {
@@ -2008,7 +2062,7 @@ pub fn calibrate(
             coordinates,
         },
         prior_evidence_hash: dataset_sha256.clone(),
-        risk_resources: vec![],
+        risk_resources: vec![g.loss_budget],
         support: g.support.clone(),
         batch_labels,
         initial_flow: FLOW.into(),

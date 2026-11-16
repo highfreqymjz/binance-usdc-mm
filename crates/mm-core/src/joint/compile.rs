@@ -1244,8 +1244,10 @@ impl Program {
                 }
             }
         }
-        // Drift bound and the terminal close, on every mode.
-        let taker = rate(super::wealth::Liquidity::Taker).max(0.0);
+        // Drift bound and the terminal close, on every mode. The close at
+        // T counts every live and in-flight order as possibly filling
+        // during its cancel (`edge_close_out_costs`).
+        let closes = self.edge_close_out_costs()?;
         for (m, mode) in model.modes.iter_mut().enumerate() {
             let q = modes[m].inventory_lots.unsigned_abs() as f64;
             for flow in &mut mode.flows {
@@ -1254,10 +1256,87 @@ impl Program {
                 }
             }
             for t in &mut mode.terminal {
-                t.intercept -= q * tick_lot * (accounting.exit_ticks + taker * high);
+                t.intercept -= closes[m];
             }
         }
         Ok(())
+    }
+    /// Money of one tick on one lot.
+    pub fn edge_tick_lot(&self) -> Result<f64> {
+        let contract = self
+            .contract
+            .as_ref()
+            .ok_or("edge wealth requires the contract")?;
+        Ok(
+            contract.notional(contract.units().tick, contract.units().lot)? as f64
+                / 10_f64.powi(i32::from(contract.money_decimals)),
+        )
+    }
+    /// Close-out cost at T of every catalog mode (review of #132, item 7):
+    /// the worst reachable inventory — the inventory plus every remaining
+    /// bid or minus every remaining ask, a pending amend at its larger
+    /// quantity, a held post at the largest size — closed by a taker exit
+    /// `exit_ticks` from the mark at the contract's taker fee at the mark's
+    /// upper bound. Live and in-flight orders may fill while their cancel
+    /// is in flight, so the position closed is not only the current one.
+    pub fn edge_close_out_costs(&self) -> Result<Vec<f64>> {
+        use super::parametric::{CommandKind, OrderPending, SideState};
+        use crate::engine::CommandStatus;
+        let accounting = self
+            .edge_accounting
+            .as_ref()
+            .ok_or("edge wealth requires edge_accounting")?;
+        let contract = self
+            .contract
+            .as_ref()
+            .ok_or("edge wealth requires the contract")?;
+        let schedule = contract
+            .fee_schedule
+            .as_ref()
+            .ok_or("edge wealth requires the contract fee schedule")?;
+        let taker = (schedule.taker_fee_millibp as f64
+            / crate::contracts::FEE_RATE_DENOMINATOR as f64)
+            .max(0.0);
+        let tick_lot = self.edge_tick_lot()?;
+        let largest = self
+            .execution
+            .as_ref()
+            .and_then(|e| e.catalog.as_ref())
+            .and_then(|c| c.order_lots.iter().copied().max())
+            .unwrap_or(0);
+        self.catalog_modes()?
+            .iter()
+            .map(|mode| {
+                let (mut bids, mut asks) = (0_i64, 0_i64);
+                for (side, state) in &mode.sides {
+                    let open = match state {
+                        SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending: OrderPending::Amend { new_total_lots, .. },
+                            ..
+                        } => (*total_lots).max(*new_total_lots) - filled_lots,
+                        SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            ..
+                        } => total_lots - filled_lots,
+                        SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => largest,
+                        _ => 0,
+                    };
+                    if *side > 0 {
+                        bids += open;
+                    } else {
+                        asks += open;
+                    }
+                }
+                let q = mode.inventory_lots;
+                let worst = q.abs().max((q + bids).abs()).max((q - asks).abs()) as f64;
+                Ok(worst
+                    * tick_lot
+                    * (accounting.exit_ticks + taker * accounting.maximum_mark_ticks))
+            })
+            .collect()
     }
     /// Mark factor `1 + side * displacement_bp / 10^4` of each adverse
     /// selection reset, keyed by (mode, flow, label). The label must exist
