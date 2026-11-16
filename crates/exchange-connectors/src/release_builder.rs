@@ -135,6 +135,12 @@ pub struct Generator {
     /// so all of them are priced from one axis per side (the first order's
     /// edge) and the value domain does not grow with the levels.
     pub ladder_ticks: i64,
+    /// A1–D2 review, B1: the allowed spacings (ticks) of each later order
+    /// of a side behind the previous one. Every spacing vector (d_1, …,
+    /// d_{L−1}) over this set is an execution state (`SideState::Order::
+    /// gap_ticks`), priced from the side's one axis. Empty: `[ladder_ticks]`.
+    #[serde(default)]
+    pub ladder_spacings: Vec<i64>,
     /// The joint belief over own-execution parameters (review of #132,
     /// item 4): a finite grid of hypotheses θ_i, each scaling the declared
     /// queue-ahead and command delays, with its prior weight. They are the
@@ -218,7 +224,9 @@ impl Generator {
                     || !(h.prior.is_finite() && h.prior > 0.0)
             })
             || (total - 1.0).abs() > 1e-9
-            || (self.hypotheses.len() > 1 && self.posterior_cells == 0)
+            // B3: the hidden effectiveness bits make the posterior a simplex
+            // even with one hypothesis.
+            || self.posterior_cells == 0
         {
             return Err("invalid execution hypotheses".into());
         }
@@ -251,6 +259,13 @@ impl Generator {
             || !positive(self.fill_notification_seconds)
             || !(self.maximum_level_share > 0.0 && self.maximum_level_share <= 1.0)
             || self.ladder_ticks < 1
+            || self.spacings().iter().any(|d| *d < 1)
+            || {
+                let mut d = self.spacings();
+                d.sort_unstable();
+                d.dedup();
+                d.len() != self.spacings().len()
+            }
             || self.activation_seconds > self.receipt_seconds
             // Every finite trade bin is one quantity (edges 2, 3, …, K): the
             // swept volume and the memory jump are then exact; only the
@@ -276,10 +291,41 @@ impl Generator {
         }
         Ok(())
     }
-    /// Hidden states (one per execution hypothesis) and the posterior
-    /// coordinates in front of the features.
+    /// Hidden states and the posterior coordinates in front of the
+    /// features. A1–D2 review, B3: the effectiveness of an unacknowledged
+    /// command is a hidden execution state, not the time average r/(a + r)
+    /// (P(live | sent t ago, no receipt) = 1 − e^(−t/a) depends on the
+    /// command's age). Each state k is (hypothesis θ_i, bid bit, ask bit):
+    /// a side's bit is 1 once its in-flight place or cancel has taken effect
+    /// at the venue (hidden transition at rate 1/a), and 0 whenever the
+    /// side has no such command (canonical, `canonical`). The sweep fills a
+    /// latent order exactly when its state says it is live, so a public
+    /// trade with no own fill moves the posterior toward "not yet live".
     fn hidden(&self) -> usize {
-        self.hypotheses.len()
+        self.hypotheses.len() * 4
+    }
+    /// The hypothesis of hidden state `k`.
+    fn hypothesis_of(k: usize) -> usize {
+        k / 4
+    }
+    /// Effectiveness bit of `side`'s in-flight command in hidden state `k`.
+    fn latent_bit(k: usize, side: i8) -> bool {
+        if side > 0 { k & 2 != 0 } else { k & 1 != 0 }
+    }
+    fn with_bit(k: usize, side: i8, bit: bool) -> usize {
+        let mask = if side > 0 { 2 } else { 1 };
+        if bit { k | mask } else { k & !mask }
+    }
+    /// Hidden state `k` in `mode`: the bit of a side with no in-flight place
+    /// or cancel is cleared (it describes nothing).
+    fn canonical(k: usize, mode: &CatalogMode) -> usize {
+        let mut out = k;
+        for side in [1i8, -1] {
+            if !latent_side(mode, side) {
+                out = Self::with_bit(out, side, false);
+            }
+        }
+        out
     }
     fn offset(&self) -> usize {
         self.hidden() - 1
@@ -297,9 +343,13 @@ impl Generator {
     fn edge_axis(&self, side: i8, _rank: usize) -> usize {
         self.offset() + if side > 0 { 0 } else { 1 }
     }
-    /// The ladder offset (edge ticks behind the axis) of rank `rank`.
-    fn ladder_offset(&self, rank: usize) -> i64 {
-        rank as i64 * self.ladder_ticks
+    /// The allowed spacings of a side's later orders (B1).
+    fn spacings(&self) -> Vec<i64> {
+        if self.ladder_spacings.is_empty() {
+            vec![self.ladder_ticks]
+        } else {
+            self.ladder_spacings.clone()
+        }
     }
     fn buy_memory(&self) -> usize {
         self.offset() + 2
@@ -331,11 +381,18 @@ impl Generator {
         g.imbalance.2 *= h.imbalance_multiplier;
         g
     }
-    /// The prior posterior coordinates p_0, …, p_{H−2}.
+    /// The prior posterior coordinates p_0, …, p_{4H−2}: each hypothesis'
+    /// prior on its state with no command in effect (the flat mode has
+    /// none in flight), 0 on the others.
     fn prior_coordinates(&self) -> Vec<f64> {
-        self.hypotheses[..self.offset()]
-            .iter()
-            .map(|h| h.prior)
+        (0..self.offset())
+            .map(|k| {
+                if k % 4 == 0 {
+                    self.hypotheses[Self::hypothesis_of(k)].prior
+                } else {
+                    0.0
+                }
+            })
             .collect()
     }
     /// The posterior simplex lattice axes.
@@ -382,6 +439,11 @@ impl Generator {
             minimum_inventory_lots: -self.maximum_inventory_lots,
             maximum_inventory_lots: self.maximum_inventory_lots,
             structured_modes: vec![],
+            gaps: if self.levels > 1 {
+                self.spacings()
+            } else {
+                vec![]
+            },
         };
         catalog.structured_modes = catalog.sequential_modes()?;
         Ok(catalog)
@@ -616,31 +678,41 @@ fn side_busy(mode: &CatalogMode, side: i8) -> bool {
         .iter()
         .any(|(s, state)| *s == side && state.command().is_some())
 }
-/// Probability that an order of this state is live at the venue when a
-/// trade arrives (review of #132, item 3: the venue effectiveness of an
-/// unacknowledged command is latent, neither 0 nor 1). With the one-way
-/// activation delay A ~ Exp(mean a) and the receipt R ~ Exp(mean r)
-/// independent, over the time the command waits for its receipt: a sent
-/// place is live for E[(R − A)⁺]/E[R] = r/(a + r) of it, a sent cancel's
-/// order for E[min(A, R)]/E[R] = a/(a + r). A prepared place is not sent
-/// (0); a resting order and one whose cancel is not sent are live (1).
-fn live_probability(g: &Generator, state: &SideState) -> f64 {
-    let (a, r) = (g.activation_seconds, g.receipt_seconds);
+/// Whether `side` has an in-flight place or cancel whose venue effect is
+/// hidden (the state the B3 effectiveness bit describes).
+fn latent_side(mode: &CatalogMode, side: i8) -> bool {
+    mode.sides.iter().any(|(s, state)| {
+        *s == side
+            && matches!(
+                state,
+                SideState::Order {
+                    pending: OrderPending::Place(CommandStatus::Attempted)
+                        | OrderPending::Cancel(CommandStatus::Attempted),
+                    ..
+                }
+            )
+    })
+}
+/// Whether an order of this state is live at the venue when a trade
+/// arrives, given its side's hidden effectiveness bit (A1–D2 review, B3;
+/// the time average r/(a + r) it replaces is not the conditional
+/// probability at a given command age). A sent place is live once it has
+/// taken effect, a sent cancel's order until the cancel has. A prepared
+/// place is not sent; a resting order, one with an amend in flight (live
+/// at its old quantity) and one whose cancel is not sent are live. A
+/// reduce is a reduce-only IOC: it trades on arrival (`program`'s taker
+/// fill) and never rests, so no aggressor sweeps it.
+fn is_live(state: &SideState, effective: bool) -> bool {
     match state {
         SideState::Order { pending, .. } => match pending {
-            // An order with an amend in flight stays live at its old
-            // quantity until the amend takes effect.
             OrderPending::Resting
             | OrderPending::Amend { .. }
-            | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => 1.0,
-            OrderPending::Place(CommandStatus::Attempted) => r / (a + r),
-            // A reduce is a reduce-only IOC: it trades against the book on
-            // arrival (`program`'s taker fill) and never rests, so no
-            // aggressor sweeps it.
-            OrderPending::Cancel(CommandStatus::Attempted) => a / (a + r),
-            _ => 0.0,
+            | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => true,
+            OrderPending::Place(CommandStatus::Attempted) => effective,
+            OrderPending::Cancel(CommandStatus::Attempted) => !effective,
+            _ => false,
         },
-        _ => 0.0,
+        _ => false,
     }
 }
 fn remaining_lots(state: &SideState) -> i64 {
@@ -658,9 +730,12 @@ fn remaining_lots(state: &SideState) -> i64 {
 /// fill when v passes c_r = (market volume ahead of its rank) + (remaining
 /// lots of the live own orders at better ranks) and takes f_r = min(q_r,
 /// (v − c_r)⁺). A latent order (an unacknowledged command, at most one per
-/// side under the sequential catalog) is live with `live_probability`; one
-/// not live neither fills nor consumes volume. Returns every fill vector
-/// (lots per rank) with its probability (the no-fill vector included).
+/// side under the sequential catalog) is live as the side's hidden
+/// effectiveness bit `effective` says (`is_live`); one not live neither
+/// fills nor consumes volume. Returns every fill vector (lots per rank)
+/// with its probability given that hidden state (the no-fill vector
+/// included).
+#[allow(clippy::too_many_arguments)]
 fn sweep(
     g: &Generator,
     p: &Parameters,
@@ -669,32 +744,23 @@ fn sweep(
     orders: &[(usize, SideState)],
     side: i8,
     inventory: i64,
+    effective: bool,
 ) -> Result<Vec<(Vec<i64>, f64)>> {
     let edges = &g.schema.trade_lots;
-    let latent: Vec<usize> = (0..orders.len())
-        .filter(|&r| {
-            let q = live_probability(g, &orders[r].1);
-            q > 0.0 && q < 1.0
-        })
-        .collect();
-    if latent.len() > 1 {
+    let latent = orders
+        .iter()
+        .filter(|(_, st)| is_live(st, true) != is_live(st, false))
+        .count();
+    if latent > 1 {
         return Err("more than one unacknowledged command on one side".into());
     }
-    let mut combos: Vec<(Vec<bool>, f64)> = Vec::new();
-    let base: Vec<bool> = orders
-        .iter()
-        .map(|(_, st)| live_probability(g, st) >= 1.0)
-        .collect();
-    match latent.first() {
-        None => combos.push((base, 1.0)),
-        Some(&r) => {
-            let q = live_probability(g, &orders[r].1);
-            let mut on = base.clone();
-            on[r] = true;
-            combos.push((on, q));
-            combos.push((base, 1.0 - q));
-        }
-    }
+    let combos: Vec<(Vec<bool>, f64)> = vec![(
+        orders
+            .iter()
+            .map(|(_, st)| is_live(st, effective))
+            .collect(),
+        1.0,
+    )];
     // P(v ≥ x) under the bin's law.
     let survival = |x: i64| -> f64 {
         if x <= 1 {
@@ -773,9 +839,10 @@ fn remap(
     g: &Generator,
     reset: &mut Reset,
     side: i8,
-    live_count: usize,
+    orders: &[(usize, SideState)],
     gone: &[usize],
 ) -> Result<()> {
+    let live_count = orders.len();
     let axis = g.edge_axis(side, 0);
     let mut sorted = gone.to_vec();
     sorted.sort_unstable();
@@ -786,12 +853,44 @@ fn remap(
         .enumerate()
         .all(|(i, r)| *r + 1 + i == live_count);
     if prefix && sorted.len() < live_count {
-        reset.shift[axis] += g.ladder_offset(sorted.len()) as f64;
+        reset.shift[axis] += rank_offsets(orders)[sorted.len()] as f64;
         Ok(())
     } else if prefix || suffix {
         Ok(())
     } else {
         Err("an order left the middle of a ladder".into())
+    }
+}
+
+/// Ticks each live order of a side (in rank order) sits behind the side's
+/// first: the running sum of the later orders' spacings (B1).
+fn rank_offsets(orders: &[(usize, SideState)]) -> Vec<i64> {
+    let mut total = 0;
+    orders
+        .iter()
+        .enumerate()
+        .map(|(rank, (_, state))| {
+            if rank > 0
+                && let SideState::Order { gap_ticks, .. } = state
+            {
+                total += gap_ticks;
+            }
+            total
+        })
+        .collect()
+}
+/// After the live orders at ranks `gone` leave, the first survivor becomes
+/// the side's first order: its spacing is 0 (the axis moved by its offset,
+/// `remap`); every later survivor keeps its spacing behind its neighbour.
+fn rebase(sides: &mut [(i8, SideState)], orders: &[(usize, SideState)], gone: &[usize]) {
+    if let Some((slot, _)) = orders
+        .iter()
+        .enumerate()
+        .find(|(rank, _)| !gone.contains(rank))
+        .map(|(_, o)| *o)
+        && let SideState::Order { gap_ticks, .. } = &mut sides[slot].1
+    {
+        *gap_ticks = 0;
     }
 }
 
@@ -905,11 +1004,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 let base = format!("{name}:v{bin}");
                 let rate = bin_rate(g, &law.hawkes, channel, bin, 1.0)?;
                 let quantity = mark_of(&base, channel);
-                // Each hypothesis' sweep, merged by fill vector: the outcome's
-                // probability under every θ_i (0 where it cannot happen).
+                // Each hidden state's sweep (its hypothesis' queue prior and
+                // its effectiveness bit of the hit side), merged by fill
+                // vector: the outcome's probability under every state k (0
+                // where it cannot happen). Only canonical states of this
+                // mode carry mass; the others are skipped.
                 let mut merged: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
-                for (i, hypothesis) in g.hypotheses.iter().enumerate() {
-                    let gi = g.under(hypothesis);
+                for k in 0..h {
+                    if Generator::canonical(k, mode) != k {
+                        continue;
+                    }
+                    let gi = g.under(&g.hypotheses[Generator::hypothesis_of(k)]);
                     for (fills, p) in sweep(
                         &gi,
                         &law.hawkes,
@@ -918,8 +1023,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         &orders,
                         hit,
                         mode.inventory_lots,
+                        Generator::latent_bit(k, hit),
                     )? {
-                        merged.entry(fills).or_insert_with(|| vec![0.0; h])[i] += p;
+                        merged.entry(fills).or_insert_with(|| vec![0.0; h])[k] += p;
                     }
                 }
                 for (fills, ps) in merged {
@@ -966,6 +1072,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             filled_lots,
                             pending,
                             reduce_only,
+                            gap_ticks,
                         } = state
                         else {
                             return Err("fill of a slot without an order".into());
@@ -979,6 +1086,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                 filled_lots: filled,
                                 pending,
                                 reduce_only,
+                                gap_ticks,
                             }
                         } else {
                             gone.push(r);
@@ -1003,6 +1111,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     }
                     let lots: i64 = fills.iter().sum();
                     let inventory = mode.inventory_lots + i64::from(hit) * lots;
+                    rebase(&mut sides, &orders, &gone);
                     let dest = find(inventory, &sides)?.ok_or_else(|| {
                         format!(
                             "catalog not closed: a {name} trade filling {fills:?} from mode {} leaves the catalog",
@@ -1011,7 +1120,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     })?;
                     let label = execution_label(&base, &modes[dest].name);
                     let mut reset = identity(dest, d);
-                    remap(g, &mut reset, hit, orders.len(), &gone)?;
+                    remap(g, &mut reset, hit, &orders, &gone)?;
                     // The fill consumes the path-loss resource by its
                     // adverse-selection bound: the post-fill inventory
                     // revalued at the displaced mark's worse end.
@@ -1036,8 +1145,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         .filter(|(_, f)| **f > 0)
                         .map(|(r, f)| (r, *f))
                         .collect();
-                    // One path per hypothesis under which the outcome can
-                    // happen (θ is static: source = destination = i).
+                    // One path per hidden state under which the outcome can
+                    // happen: θ is static; a side's effectiveness bit stays
+                    // while its command is still in flight (a fill of a
+                    // sent place proves it live, of a sent cancel's order
+                    // that the cancel has not taken effect) and is cleared
+                    // once the side has none (`canonical`).
                     let fill_list: Vec<EdgeFill> = filled
                         .iter()
                         .map(|&(r, f)| EdgeFill {
@@ -1045,16 +1158,16 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             side: hit,
                             lots: f,
                             edge_axis: g.edge_axis(hit, r),
-                            edge_offset_ticks: g.ladder_offset(r),
+                            edge_offset_ticks: rank_offsets(&orders)[r],
                         })
                         .collect();
                     let paths: Vec<EdgePath> = ps
                         .iter()
                         .enumerate()
                         .filter(|(_, p)| **p > 0.0)
-                        .map(|(i, p)| EdgePath {
-                            source: i,
-                            destination: i,
+                        .map(|(k, p)| EdgePath {
+                            source: k,
+                            destination: Generator::canonical(k, &modes[dest]),
                             weight: scaled(&rate, *p),
                             fills: fill_list.clone(),
                         })
@@ -1099,11 +1212,16 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         // Command progress (declared delay priors).
         for (slot, (side, state)) in mode.sides.iter().enumerate() {
             let tag = format!("{}{}", side_tag(*side), slot);
+            let gap = match state {
+                SideState::Order { gap_ticks, .. } => *gap_ticks,
+                _ => 0,
+            };
             let order = |pending, total_lots, filled_lots, reduce_only| SideState::Order {
                 total_lots,
                 filled_lots,
                 pending,
                 reduce_only,
+                gap_ticks: gap,
             };
             let largest = *g.order_lots.last().ok_or("no order size")?;
             let (prepare, send, receipt) = (
@@ -1146,6 +1264,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     filled_lots,
                     pending,
                     reduce_only,
+                    ..
                 } => {
                     let same = |pending| order(pending, total_lots, filled_lots, reduce_only);
                     match pending {
@@ -1225,6 +1344,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             for (base, next, rate, removes) in moves {
                 let mut sides = mode.sides.clone();
                 sides[slot].1 = next;
+                let orders = live(mode, *side);
+                let removed = if removes {
+                    let rank = orders
+                        .iter()
+                        .position(|(s, _)| *s == slot)
+                        .ok_or("cancelled order has no rank")?;
+                    rebase(&mut sides, &orders, &[rank]);
+                    Some(rank)
+                } else {
+                    None
+                };
                 let dest = find(mode.inventory_lots, &sides)?.ok_or_else(|| {
                     format!(
                         "catalog not closed: {base} from mode {} leaves the catalog",
@@ -1232,20 +1362,26 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     )
                 })?;
                 let mut reset = identity(dest, d);
-                if removes {
-                    let orders = live(mode, *side);
-                    let rank = orders
-                        .iter()
-                        .position(|(s, _)| *s == slot)
-                        .ok_or("cancelled order has no rank")?;
-                    remap(g, &mut reset, *side, orders.len(), &[rank])?;
+                if let Some(rank) = removed {
+                    remap(g, &mut reset, *side, &orders, &[rank])?;
                 }
-                // The delay's rate under each hypothesis (its delays scaled).
+                // The delay's rate under each hidden state (its hypothesis'
+                // delays scaled), from the canonical states of this mode to
+                // their canonical image in the destination: a receipt ends
+                // the side's hidden effect, a send starts it at "not yet".
+                let mut kernel = zeros(h, d);
+                for k in 0..h {
+                    if Generator::canonical(k, mode) != k {
+                        continue;
+                    }
+                    kernel[k][Generator::canonical(k, &modes[dest])] = constant(
+                        rate / g.hypotheses[Generator::hypothesis_of(k)].delay_multiplier,
+                        d,
+                    );
+                }
                 observations.push(MarkedObservation {
                     label: execution_label(&base, &modes[dest].name),
-                    kernel: diagonal(h, d, |i| {
-                        constant(rate / g.hypotheses[i].delay_multiplier, d)
-                    }),
+                    kernel,
                     wealth: zeros(h, d),
                     reset,
                 });
@@ -1264,8 +1400,26 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 scheduled: None,
                 id: FLOW.into(),
                 plan: CommandPlan { commands: vec![] },
-                // θ is a static parameter: no hidden transitions.
-                hidden_rates: zeros(h, d),
+                // θ is a static parameter; the only hidden transitions are
+                // the venue effects of in-flight commands (B3): a side's
+                // bit 0 → 1 at rate 1/a (a its hypothesis' activation
+                // delay), with no observable event.
+                hidden_rates: {
+                    let mut rates = zeros(h, d);
+                    for k in 0..h {
+                        if Generator::canonical(k, mode) != k {
+                            continue;
+                        }
+                        let a = g.activation_seconds
+                            * g.hypotheses[Generator::hypothesis_of(k)].delay_multiplier;
+                        for side in [1i8, -1] {
+                            if latent_side(mode, side) && !Generator::latent_bit(k, side) {
+                                rates[k][Generator::with_bit(k, side, true)] = constant(1.0 / a, d);
+                            }
+                        }
+                    }
+                    rates
+                },
                 hidden_wealth: zeros(h, d),
                 drift,
                 variance,
@@ -1326,9 +1480,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         // Not ahead of the touch: improving the best price is
                         // outside the supported action domain.
                         None => g.post_offsets.iter().copied().filter(|o| *o <= 0).collect(),
-                        // The ladder: exactly `ladder_ticks` behind the
-                        // previous own order (side-relative).
-                        Some(_) => vec![-g.ladder_ticks],
+                        // B1: any allowed spacing behind the previous own
+                        // order (side-relative).
+                        Some(_) => g.spacings().iter().map(|d| -d).collect(),
                     };
                     for &offset in &offsets {
                         let mut sides = mode.sides.clone();
@@ -1337,6 +1491,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             filled_lots: 0,
                             pending: OrderPending::Place(CommandStatus::Prepared),
                             reduce_only: false,
+                            gap_ticks: if anchor.is_some() { -offset } else { 0 },
                         };
                         let axis = g.edge_axis(side, rank);
                         // `post_offsets` are side-relative (negative behind
@@ -1391,6 +1546,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     filled_lots,
                     pending: OrderPending::Resting,
                     reduce_only: false,
+                    gap_ticks,
                 } = *state
                 {
                     for &lots in &g.order_lots {
@@ -1409,6 +1565,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                 new_total_lots: lots,
                             },
                             reduce_only: false,
+                            gap_ticks,
                         };
                         let axis = g.edge_axis(side, rank);
                         actions.push((
@@ -1443,6 +1600,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     filled_lots,
                     pending: OrderPending::Resting,
                     reduce_only,
+                    gap_ticks,
                 } = *state
                 {
                     let mut sides = mode.sides.clone();
@@ -1451,6 +1609,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         filled_lots,
                         pending: OrderPending::Cancel(CommandStatus::Prepared),
                         reduce_only,
+                        gap_ticks,
                     };
                     actions.push((
                         format!("cancel-{}{rank}", side_tag(side)),
@@ -1543,13 +1702,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
-        // One hidden state per execution hypothesis; the market (Hawkes)
-        // parameters and their memory basis are shared.
-        hypotheses: g
-            .hypotheses
-            .iter()
-            .map(|hypothesis| HiddenHypothesis {
-                id: hypothesis.id.clone(),
+        // One hidden state per (execution hypothesis, bid effect, ask
+        // effect); the market (Hawkes) parameters and their memory basis
+        // are shared.
+        hypotheses: (0..h)
+            .map(|k| HiddenHypothesis {
+                id: format!(
+                    "{}|bid{}ask{}",
+                    g.hypotheses[Generator::hypothesis_of(k)].id,
+                    u8::from(Generator::latent_bit(k, 1)),
+                    u8::from(Generator::latent_bit(k, -1))
+                ),
                 parameter_sha256: parameter_sha256.clone(),
                 memory_basis_sha256: memory_basis_sha256.clone(),
                 memory_axes: vec![g.buy_memory(), g.sell_memory()],
@@ -1575,7 +1738,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             // (ranks × sizes) and cancels (ranks); plus the flows.
             maximum_actions: {
                 let sizes = g.order_lots.len();
-                2 * (sizes * g.post_offsets.len() + sizes + g.levels * sizes + g.levels) + 4
+                2 * (sizes * g.post_offsets.len().max(g.spacings().len())
+                    + sizes
+                    + g.levels * sizes
+                    + g.levels)
+                    + 4
             },
             maximum_branches: 64,
             cfl: 0.5,
@@ -1613,6 +1780,8 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             maximum_level_share: g.maximum_level_share,
             evidence_sha256: fingerprint(&calibration_version)?,
             ladder_ticks: Some(g.ladder_ticks),
+            exit_ticks: Some(g.exit_ticks),
+            ladder_spacings: Some(g.spacings()),
         }),
     };
     // The path-loss resource's terminal claim: the close-out of the worst
@@ -1720,8 +1889,12 @@ pub fn calibrate(
         "live own orders' edges move with one common mark factor; an empty rank's best edge follows its own fitted OU law, independent of the mark factor".to_string(),
         "public gap and delayed historical-trade batches have no released law: online they freeze the posterior until it is re-filtered (gap = unknown)".to_string(),
         "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
-        "path-loss resource: every own fill consumes its adverse-selection bound and the close-out of the worst reachable inventory must fit at T; the mark-path drawdown of the held position is not a coordinate (charged only through the drift bound in the reward), so drawdown first-crossing is not enforced".to_string(),
-        "terminal G_g: a completed taker exit at exit_ticks from the mark after every live and in-flight order filled; failed or delayed exits, liquidation and ADL are not modelled".to_string(),
+        "path-loss resource (A1–D2 review, D1): the recursion r' = r − c(fill) is time-consistent and charges fill costs only; the total marked-wealth risk is bounded by the Core instead: after every event it latches liquidation_loss_limit (a Reduce exit) at the first crossing of the mandate's maximum loss by marked loss plus the contract's exit reserve on the open position; the exit reserve is declared, not a proven bound on the realized exit".to_string(),
+        "terminal G_g (A1–D2 review, D2): the worst-reachable-inventory close-out at exit_ticks (failed_exit_ticks on the failed branch) is a declared exit law; online new risk is admitted only while the live book (own orders excluded, inside coverage) closes each reachable extreme within exit_ticks on average (ActionSupportManifest::exit_ticks), so the declared law holds at admission time; its persistence until T, delayed exits, liquidation and ADL are not proven".to_string(),
+        "ladder spacing (A1–D2 review, B1): a side's later orders sit any vector (d_1, …, d_{L−1}) over the declared spacing set behind each other, each spacing part of the execution state, all priced from the side's one axis (exact: the mark moves every order alike, prefix/suffix removal rebases the axis by the new first's offset); spacings outside the set, middle cancels and price amends remain outside the action set, and each rank keeps its declared queue-ahead prior whatever its spacing, so action_restriction stays Unknown".to_string(),
+        "command effectiveness (A1–D2 review, B3): hidden execution states {sent not yet effective, effective not acknowledged, acknowledged}: a side's in-flight place or cancel takes effect at rate 1/a, a latent order fills only in the effective state, and a public trade with no own fill updates the posterior by Bayes; exact for the declared exponential activation delay, independent of the receipt (the activation-delay law itself is a declared prior)".to_string(),
+        "joint public/private labelling (A1–D2 review, B2): every public trade that may contain an own fill is held (several at once) until its notification or the declared bound; a notification is associated with exactly one held trade by venue trade id (own fill id inside the aggregate's [first, last] range), earlier held trades are released without own fill (in-order user-stream delivery), and ambiguous, multi-trade or misordered cases are model faults, not guesses; the value lost while economic decisions wait (protective exits do not wait) is not certified".to_string(),
+        "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
         "protective reduce: not a value action (no executable-depth law for an IOC's partial, rejected or better-price outcomes); a reduce the kernel's safety exit sends leaves the state outside the value's model".to_string(),
         "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
@@ -1827,6 +2000,19 @@ pub fn calibrate(
         .parameters
         .clone()
         .ok_or_else(|| format!("Hawkes fit: {}", hawkes.status))?;
+    // A1–D2 review, C1: the compensator is exact; the Collatz–Wielandt
+    // certificate bounds the spectral radius of the integrated kernel
+    // Σ_k A_ejk (≥ the branching matrix, g < 1), so the linear Hawkes
+    // dominating the capped queue-reactive intensity is stable. That is not
+    // joint stationarity or ergodicity of (depth imbalance, memory, events):
+    // the baseline covariate is fitted as an exogenous Jacobi path.
+    {
+        let (radius, _) =
+            mm_core::joint::numeric::stability_certificate(&parameters.integrated(), 1e-6, 10_000)?;
+        caveats.push(format!(
+            "Hawkes: spectral radius of the integrated kernel certified ≤ {radius:e} < 1 (dominating linear process stable); joint stationarity/ergodicity with the depth-imbalance covariate is not proven and estimator consistency is not claimed"
+        ));
+    }
     // Memory jump of a tail trade (q ≥ K): Δh = β·q/(q + κ) ∈ [β·K/(K + κ),
     // β), so the representative quantity is off by at most β·κ/(K + κ) per
     // tail trade (review of #132, item 5). Finite bins are exact.
@@ -1889,6 +2075,28 @@ pub fn calibrate(
         edge_mesh[si] = mesh(&mut values, g.edge_points)?;
         mean_reverting.push((axis, fit));
     }
+    // A1–D2 review, A1: the mark factor loads both sides' edge axes (±1).
+    // Its Kushner step must land on a mesh level of both at once (no
+    // interpolation, which is monotone but inconsistent along a diagonal),
+    // so both meshes share one spacing: the larger span over the same
+    // number of cells, each mesh keeping its own lower end.
+    {
+        let cells = (g.edge_points.max(2) - 1) as f64;
+        let span = edge_mesh
+            .iter()
+            .map(|m| m[m.len() - 1] - m[0])
+            .fold(0.0_f64, f64::max);
+        let spacing = span / cells;
+        if !(spacing.is_finite() && spacing > 0.0) {
+            return Err("edge meshes: degenerate common spacing".into());
+        }
+        for m in &mut edge_mesh {
+            let lo = m[0];
+            *m = (0..=cells as usize)
+                .map(|k| lo + spacing * k as f64)
+                .collect();
+        }
+    }
     // Depth imbalance: a Jacobi law dx = κ(θ − x)dt + σ·sqrt(1 − x²)dW on
     // [−1, 1]. κ and θ from the mean-reverting fit; σ² from its average
     // instantaneous variance, σ²_OU = σ²·E[1 − x²] over the training values.
@@ -1916,6 +2124,28 @@ pub fn calibrate(
         }
         let theta = fit.theta.clamp(-1.0, 1.0);
         let law = (fit.kappa, theta, fit.variance / room);
+        // A1–D2 review, B5. With κ > 0 and |θ| ≤ 1 the closed interval
+        // [−1, 1] is invariant (diffusion 0 and drift inward at ±1), which is
+        // all the solve uses (the mesh contains ±1). The endpoints are
+        // unattainable from the interior only under Feller's condition
+        // κ(1 ± θ) ≥ σ² (Y = (x + 1)/2 is the standard [0, 1] Jacobi
+        // diffusion); otherwise the fitted law reaches them. σ²_OU/E[1 − x²]
+        // → σ² holds for a stationary ergodic Jacobi path sampled at a fixed
+        // interval; the resampled book imbalance (last value before each
+        // sample) of a jump process is not that, so no consistency is claimed.
+        let (kappa, sigma2) = (law.0, law.2);
+        let feller = [kappa * (1.0 + theta), kappa * (1.0 - theta)];
+        caveats.push(if feller.iter().all(|f| *f >= sigma2) {
+            format!(
+                "depth imbalance Jacobi law: Feller condition holds (κ(1+θ) = {:e}, κ(1−θ) = {:e} ≥ σ² = {sigma2:e}): ±1 unattainable from the interior; estimator consistency not claimed (resampled jump observations)",
+                feller[0], feller[1]
+            )
+        } else {
+            format!(
+                "depth imbalance Jacobi law: Feller condition fails (κ(1+θ) = {:e}, κ(1−θ) = {:e}, σ² = {sigma2:e}): an endpoint is attainable; the closed interval stays invariant (the mesh contains ±1) but no boundary-unattainability is assumed; estimator consistency not claimed (resampled jump observations)",
+                feller[0], feller[1]
+            )
+        });
         let mut mesh = mesh(&mut values, g.imbalance_points)?;
         let last = mesh.len() - 1;
         mesh[0] = -1.0;

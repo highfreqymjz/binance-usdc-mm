@@ -341,6 +341,7 @@ impl Reason {
             "reconciliation_required" => Self::HaltReconciliationRequired,
             "model_observation_unsupported" => Self::HaltModelObservationUnsupported,
             "mark_loss_limit" => Self::HaltMarkLossLimit,
+            h if h == mm_core::engine::LIQUIDATION_LOSS_HALT => Self::HaltMarkLossLimit,
             "compliance_halt" => Self::HaltComplianceHalt,
             "risk_budget_exceeded" => Self::HaltRiskBudgetExceeded,
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,

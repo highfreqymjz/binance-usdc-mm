@@ -1329,30 +1329,74 @@ fn row(
         if factor.loadings[..simplex].iter().any(|u| *u != 0.0) {
             return Err("common factor on a posterior coordinate".into());
         }
+        // A1–D2 review, A1: a destination off the mesh in some loaded
+        // coordinate is valued by positive interpolation, which is monotone
+        // but not consistent: with u = (1, 1), spacings h and 2h and
+        // φ = (x − y)², the chain gives σ² at the origin for every h while
+        // σ²/2·(u·∇)²φ = 0. At a mesh node (the solve) the step must
+        // therefore reach a point that is a mesh level (or the virtual node
+        // beyond a truncated end) of every loaded coordinate at once: the
+        // smallest common step along ±u (a wide stencil on commensurate
+        // meshes, e.g. 2h for spacings h and 2h). Then no interpolation
+        // enters, the first moment is 0 and the second σ²·u·uᵀ exactly, and
+        // the local error is σ²(h₊ − h₋)/6·(u·∇)³φ + O(h²). Without a common
+        // level the mesh is refused: the generator must align its meshes (or
+        // remove the redundant coordinate). Off the mesh (online hold values
+        // of the released V̂) the destination is interpolated as before:
+        // that operator is V̂'s own, not a discretization claim.
+        let loaded: Vec<usize> = (0..domain.axes.len())
+            .filter(|d| factor.loadings[*d] != 0.0)
+            .collect();
+        let on_mesh = loaded
+            .iter()
+            .all(|d| domain.axes[*d].contains(&state.coordinates[*d]));
+        let levels = |d: usize, u: f64| -> Vec<f64> {
+            let axis = &domain.axes[d];
+            let x = state.coordinates[d];
+            let n = axis.len();
+            let mut out: Vec<f64> = if u > 0.0 {
+                axis.iter()
+                    .filter(|v| **v > x)
+                    .map(|v| (*v - x) / u.abs())
+                    .collect()
+            } else {
+                axis.iter()
+                    .rev()
+                    .filter(|v| **v < x)
+                    .map(|v| (x - *v) / u.abs())
+                    .collect()
+            };
+            if out.is_empty() && cut(d) && n >= 2 {
+                if u > 0.0 && x == axis[n - 1] {
+                    out.push((axis[n - 1] - axis[n - 2]) / u.abs());
+                } else if u < 0.0 && x == axis[0] {
+                    out.push((axis[1] - axis[0]) / u.abs());
+                }
+            }
+            out
+        };
         let mut steps = [f64::INFINITY; 2];
         for (k, sign) in [-1.0_f64, 1.0].into_iter().enumerate() {
-            for (d, axis) in domain.axes.iter().enumerate() {
-                let u = factor.loadings[d] * sign;
-                if u == 0.0 {
-                    continue;
-                }
-                let x = state.coordinates[d];
-                let n = axis.len();
-                let distance = if u > 0.0 {
-                    axis.iter()
-                        .find(|v| **v > x)
-                        .map(|v| *v - x)
-                        .or_else(|| (cut(d) && x == axis[n - 1]).then(|| axis[n - 1] - axis[n - 2]))
-                } else {
-                    axis.iter()
-                        .rev()
-                        .find(|v| **v < x)
-                        .map(|v| x - *v)
-                        .or_else(|| (cut(d) && x == axis[0]).then(|| axis[1] - axis[0]))
-                }
-                .ok_or("outward generator at unresolved truncation boundary")?;
-                steps[k] = steps[k].min(distance / u.abs());
+            let per_axis: Vec<Vec<f64>> = loaded
+                .iter()
+                .map(|d| levels(*d, factor.loadings[*d] * sign))
+                .collect();
+            if per_axis.iter().any(|l| l.is_empty()) {
+                return Err("outward generator at unresolved truncation boundary".into());
             }
+            steps[k] = if on_mesh {
+                let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
+                per_axis[0]
+                    .iter()
+                    .copied()
+                    .find(|s| per_axis[1..].iter().all(|l| l.iter().any(|t| same(*s, *t))))
+                    .ok_or(
+                        "common factor has no common mesh level along its direction \
+                         (off-mesh interpolation is inconsistent): align the meshes",
+                    )?
+            } else {
+                per_axis.iter().map(|l| l[0]).fold(f64::INFINITY, f64::min)
+            };
         }
         let (down, up) = (steps[0], steps[1]);
         if !(down.is_finite() && up.is_finite() && down > 0.0 && up > 0.0) {
@@ -1360,7 +1404,7 @@ fn row(
         }
         for (step, sign) in [(down, -1.0_f64), (up, 1.0)] {
             let intensity = finite(factor.variance / (step * (down + up)))?;
-            let destination = State {
+            let mut destination = State {
                 mode: state.mode,
                 coordinates: state
                     .coordinates
@@ -1369,6 +1413,20 @@ fn row(
                     .map(|(x, u)| x + sign * step * u)
                     .collect(),
             };
+            // The common level exactly (no rounding residue that would
+            // reintroduce an interpolation stencil).
+            if on_mesh {
+                for d in &loaded {
+                    let y = destination.coordinates[*d];
+                    if let Some(v) = domain.axes[*d]
+                        .iter()
+                        .copied()
+                        .find(|v| (v - y).abs() <= 1e-9 * v.abs().max(y.abs()).max(1e-300))
+                    {
+                        destination.coordinates[*d] = v;
+                    }
+                }
+            }
             if domain.exits(&destination, truncated)? {
                 exits.push((intensity, destination));
             } else {
@@ -2907,11 +2965,31 @@ impl ValueFunction {
             // nominally known V-W advantage is insufficient to trust the
             // policy ranking. Fall back to W below, which admits no risk.
             if u.error.total().is_some() && u.error.covers(time, state) {
-                // Online half of the erosion (third review, see `Gated`): a is
-                // admitted at x only if every stencil node u of x admits it at
-                // every admission layer τ of t, m(τ, u, a) > B, besides the
-                // margin test at x above. Every admission Û counts on near x
-                // then passes this test (the lemma at `Gated`).
+                // Online half of the erosion (third review, see `Gated`;
+                // A1–D2 review, A4): a is admitted at x iff every stencil
+                // node u of x admits it at every admission layer τ of t,
+                // m(τ, u, a) > B (plus the far-horizon charge before the
+                // window). No test at x itself: a pointwise test at x can
+                // refuse inside a cell whose nodes and centre all admit
+                // (m(x) = ε − M[x(x − h/2)(x − h)]² passes at 0, h/2, h and
+                // fails between), and Û, interpolating node values that all
+                // count on a, would then count on a refused action. With the
+                // admission a function of the stencil alone, every action Û
+                // counts on at x passes online (lemma at `Gated`) with no
+                // claim about inf over the cell of m: the admitted policy
+                // class is cell-constant by definition, and U ≥ W holds by
+                // inclusion (never adding risk stays feasible).
+                admitted.clear();
+                for (c, value, _, ok) in &candidates {
+                    let name = id(c).ok_or("candidate without an action identity")?;
+                    if *ok
+                        && value.is_finite()
+                        && name != gate.baseline
+                        && (gate.increases_risk)(&name)?
+                    {
+                        admitted.insert(name);
+                    }
+                }
                 let layers = admission_layers(self, time, false);
                 let nodes: Vec<State> = self
                     .domain
@@ -2938,7 +3016,11 @@ impl ValueFunction {
                             gate.baseline,
                             gate.increases_risk,
                         )?;
-                        admitted.retain(|name| margins.get(name).is_some_and(|m| *m - e > 0.0));
+                        admitted.retain(|name| {
+                            margins
+                                .get(name)
+                                .is_some_and(|m| *m - e - gate.far_penalty > 0.0)
+                        });
                     }
                 }
                 let ranked =
@@ -3395,11 +3477,20 @@ pub fn rate_bounds(value: &ValueFunction) -> Result<Option<(f64, f64)>> {
     if !(span.is_finite() && span > 0.0) {
         return Err("value slices are not strictly increasing in time".into());
     }
+    // A1–D2 review, A3: the induction v_n + k·l⁻ ≤ v_{n+k} ≤ v_n + k·u⁺ needs
+    // l, u over the whole state space of the step operator. A node
+    // unsupported in either slice may enter an optimal path later, so its
+    // rate is unbounded and so is every bracket: no bounds (the far-horizon
+    // decision is then DecisionUnidentified and adds no risk).
+    if a.value.len() != b.value.len()
+        || a.supported.len() != a.value.len()
+        || b.supported.len() != b.value.len()
+        || a.supported.iter().chain(&b.supported).any(|s| !*s)
+    {
+        return Ok(None);
+    }
     let mut bounds: Option<(f64, f64)> = None;
-    for i in 0..a.value.len().min(b.value.len()) {
-        if !(a.supported[i] && b.supported[i]) {
-            continue;
-        }
+    for i in 0..a.value.len() {
         let rate = finite((a.value[i] - b.value[i]) / span)?;
         bounds = Some(match bounds {
             None => (rate, rate),

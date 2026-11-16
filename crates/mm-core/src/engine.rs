@@ -203,6 +203,7 @@ impl ExitTier {
     pub fn of(reason: &str) -> Self {
         match reason {
             "mark_loss_limit"
+            | LIQUIDATION_LOSS_HALT
             | "risk_budget_exceeded"
             | "session_expired"
             | "watchdog_takeover" => Self::Reduce,
@@ -593,6 +594,9 @@ pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 pub const MARGIN_CROSSING_HALT: &str = "margin_buffer_crossed";
 /// The mandate's directional exposure-time budget is used up.
 pub const EXPOSURE_BUDGET_HALT: &str = "exposure_budget_exhausted";
+/// Latched first crossing of the mandate's maximum loss by the marked loss
+/// plus the exit reserve of the open position (A1–D2 review, D1).
+pub const LIQUIDATION_LOSS_HALT: &str = "liquidation_loss_limit";
 fn is_zero_u128(v: &u128) -> bool {
     *v == 0
 }
@@ -1098,17 +1102,21 @@ impl State {
     /// must sit `ladder_ticks` apart behind the first. Off the ladder the
     /// state is outside the release's domain (no new risk; cancels stay).
     fn ladder_gate(&self) -> Result<()> {
-        let Some(ladder) = self
+        let Some(manifest) = self
             .continuous
             .as_ref()
             .and_then(|a| a.action_support.as_ref())
-            .and_then(|m| m.ladder_ticks)
         else {
             return Ok(());
         };
-        let step = ladder
-            .checked_mul(self.config.contract.units().tick)
-            .ok_or("ladder overflow")?;
+        // B1: every consecutive spacing in the release's set (or exactly
+        // `ladder_ticks` for a fixed-ladder release).
+        let allowed: Vec<i64> = match (&manifest.ladder_spacings, manifest.ladder_ticks) {
+            (Some(set), _) => set.clone(),
+            (None, Some(ladder)) => vec![ladder],
+            (None, None) => return Ok(()),
+        };
+        let tick = self.config.contract.units().tick;
         for side in [1i64, -1] {
             let prices: Vec<i64> = self
                 .orders
@@ -1116,13 +1124,84 @@ impl State {
                 .filter(|o| !o.order.terminal && o.order.side == side)
                 .map(|o| o.price)
                 .collect();
-            if let Some(first) = prices.first()
-                && prices
+            for pair in prices.windows(2) {
+                let behind = side * (pair[0] - pair[1]);
+                if tick <= 0 || behind % tick != 0 || !allowed.contains(&(behind / tick)) {
+                    return Err("OutOfDomain: own orders are off the release's price ladder".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// A1–D2 review, D2: the release's terminal G_g closes the worst
+    /// reachable inventory `exit_ticks` from the mark, a declared law with
+    /// no proof that it bounds the realized exit. New risk is admitted only
+    /// while the live book, own orders excluded and inside its coverage,
+    /// closes each reachable extreme (long `high` by selling into the bids,
+    /// short `low` by buying the asks) within that distance on average.
+    fn exit_depth_gate(&self, low: i64, high: i64, mark: i64) -> Result<()> {
+        let Some(ticks) = self
+            .continuous
+            .as_ref()
+            .and_then(|a| a.action_support.as_ref())
+            .and_then(|m| m.exit_ticks)
+        else {
+            return Ok(());
+        };
+        if !(ticks.is_finite() && ticks >= 0.0) {
+            return Err("invalid release exit distance".into());
+        }
+        let tick = i128::from(self.config.contract.units().tick);
+        let allowed = (ticks * tick as f64).floor() as i128;
+        let refuse = || -> Result<()> {
+            Err("OutOfDomain: the live book cannot close the worst reachable inventory within the release's exit distance".into())
+        };
+        let (Some(coverage), None) = (self.book.coverage.as_ref(), self.book.invalid.as_ref())
+        else {
+            return refuse();
+        };
+        let own = |side: i64, price: i64| -> i64 {
+            self.orders
+                .values()
+                .filter(|o| !o.order.terminal && o.order.side == side && o.price == price)
+                .map(|o| (o.order.total - o.order.filled).max(0))
+                .sum()
+        };
+        for (quantity, sell) in [(high, true), (low.checked_neg().unwrap_or(i64::MAX), false)] {
+            if quantity <= 0 {
+                continue;
+            }
+            let levels: Vec<(i64, i64)> = if sell {
+                self.book
+                    .bids
                     .iter()
-                    .enumerate()
-                    .any(|(i, p)| *p != first - side * step * i as i64)
-            {
-                return Err("OutOfDomain: own orders are off the release's price ladder".into());
+                    .rev()
+                    .take_while(|(p, _)| **p >= coverage.bid_floor)
+                    .map(|(p, q)| (*p, (*q - own(1, *p)).max(0)))
+                    .collect()
+            } else {
+                self.book
+                    .asks
+                    .iter()
+                    .take_while(|(p, _)| **p <= coverage.ask_ceiling)
+                    .map(|(p, q)| (*p, (*q - own(-1, *p)).max(0)))
+                    .collect()
+            };
+            let mut remaining = quantity;
+            let mut cost = 0i128;
+            for (price, volume) in levels {
+                let take = remaining.min(volume);
+                let distance = if sell { mark - price } else { price - mark };
+                cost = cost
+                    .checked_add(i128::from(distance) * i128::from(take))
+                    .ok_or("exit cost overflow")?;
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining != 0 || cost > allowed * i128::from(quantity) {
+                return refuse();
             }
         }
         Ok(())
@@ -1170,6 +1249,7 @@ impl State {
         let (low, high) =
             crate::orders::exposure_of(self.ledger.position, active.iter().map(|o| &o.order))?;
         self.config.mandate.exposure(low, high)?;
+        self.exit_depth_gate(low, high, h.mark_price)?;
         // Gross: |position| plus every remaining order on both sides.
         let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
         if mandate
@@ -2188,6 +2268,33 @@ impl State {
         {
             // Latched: a later recovery of the buffer does not erase it.
             self.halted.insert(MARGIN_CROSSING_HALT.into());
+        }
+        // A1–D2 review, D1: the release's path-loss resource charges fill
+        // costs only, so the total-wealth bound is the Core's. The loss that
+        // counts is the liquidation-inclusive one: marked trading loss plus
+        // the contract's exit reserve on the open position at the official
+        // mark. Its first crossing of the mandate's maximum loss is latched
+        // after every event (fills move the position, marks its value), so
+        // new risk stops while the exit still fits, not after the marked
+        // loss alone has used the whole budget.
+        if let Some(mark) = &self.official_mark {
+            let price = mark.price_atoms;
+            let contract = &self.config.contract;
+            if let Ok(wealth) = self.ledger.trading_wealth(price, contract.money_decimals)
+                && let Some(loss) = self.config.initial_cash.checked_sub(wealth)
+                && let Ok(notional) = contract.notional(
+                    price,
+                    self.ledger.position.checked_abs().unwrap_or(i64::MAX),
+                )
+                && let Ok(exit) = crate::contracts::ratio_ceil(
+                    notional,
+                    contract.exit_reserve_numerator,
+                    contract.exit_reserve_denominator,
+                )
+                && loss.max(0).saturating_add(exit) > self.config.mandate.maximum_loss_product_atoms
+            {
+                self.halted.insert(LIQUIDATION_LOSS_HALT.into());
+            }
         }
         Ok(())
     }
@@ -6207,6 +6314,7 @@ mod wire_tests {
                     price: 10,
                     quantity: 1,
                     receive_ns: 1_000,
+                    trade_ids: None,
                 }),
                 Fact::BookInvalid("gap".into()),
             ],
