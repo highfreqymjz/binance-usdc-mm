@@ -47,13 +47,26 @@ pub struct Jump {
     pub destination: State,
     pub wealth_change: f64,
 }
+/// One common Brownian factor of a flow (see `Flow::factors`).
+#[derive(Debug, Clone)]
+pub struct Factor {
+    pub loadings: Vec<f64>,
+    pub variance: f64,
+}
 #[derive(Debug, Clone)]
 pub struct Flow {
     pub id: String,
     pub drift: Vec<f64>,
-    /// Diagonal instantaneous covariance. Correlated factors must first be
-    /// represented in a basis admitting a positive monotone stencil.
+    /// Diagonal instantaneous covariance. Correlated motion goes in
+    /// `factors`, not here.
     pub variance: Vec<f64>,
+    /// Common factors: each moves every coordinate with a nonzero loading
+    /// by the same scalar Brownian increment, so the instantaneous
+    /// covariance adds σ²·u·uᵀ (u the loadings). Several own orders at
+    /// fixed prices all move with the reference price: their price
+    /// differences then have zero variance, which independent per-axis
+    /// diffusion would not keep.
+    pub factors: Vec<Factor>,
     pub jumps: Vec<Jump>,
     pub wealth_rate: f64,
     /// Drift of the implicit last posterior mass p_n = 1 − Σ_{i<n} p_i,
@@ -65,6 +78,18 @@ pub struct Flow {
     /// the face never reads as moving outward, whatever the size of the
     /// rounding of −Σ b_i.
     pub implicit_drift: Option<f64>,
+}
+impl Flow {
+    /// Instantaneous variance of coordinate `d`: its own plus every
+    /// factor's σ²·u_d².
+    pub fn marginal_variance(&self, d: usize) -> f64 {
+        self.variance[d]
+            + self
+                .factors
+                .iter()
+                .map(|f| f.variance * f.loadings.get(d).map_or(0.0, |u| u * u))
+                .sum::<f64>()
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Intervention {
@@ -100,8 +125,9 @@ pub trait InformationModel {
     /// through the generator, not through an instantaneous control cycle.
     fn intervention_rank(&self, state: &State) -> Result<u64>;
     /// True when no operator of the model depends on the time argument
-    /// (viability, boundary, flows, batches): the solver then builds each
-    /// node's generator rows once instead of on every time step.
+    /// (viability, boundary, flows, batches, interventions): the solver then
+    /// builds each node's generator rows and intervention laws once instead
+    /// of on every time step.
     fn time_homogeneous(&self) -> bool {
         false
     }
@@ -881,6 +907,96 @@ struct CachedNode {
     boundary: Option<f64>,
     rows: Vec<Row>,
     batches: Vec<BatchAction>,
+    interventions: Vec<PreparedIntervention>,
+}
+/// One outcome of a same-time intervention, checked and located on the
+/// mesh: its interpolation stencil, or off the mesh where the model lets the
+/// action be dropped there.
+enum PreparedOutcome {
+    OnMesh {
+        probability: f64,
+        reward: f64,
+        stencil: Vec<(usize, f64)>,
+    },
+    OffMesh,
+}
+/// A node's same-time intervention with every outcome prepared (law,
+/// normalization and rank checked once).
+struct PreparedIntervention {
+    outcomes: Vec<PreparedOutcome>,
+}
+/// The interventions of node `i` at `at`, checked and located on the mesh
+/// (empty where the node is a boundary or not viable). Shared by the cache
+/// of a time-homogeneous model and the per-step build of any other.
+#[cfg(any(feature = "offline-model-tools", test))]
+fn prepare_interventions(
+    model: &impl InformationModel,
+    domain: &Domain,
+    options: &Options,
+    at: f64,
+    state: &State,
+    ranks: &[u64],
+    i: usize,
+) -> Result<Vec<PreparedIntervention>> {
+    let interventions = model.interventions(at, state)?;
+    if interventions.len() > options.maximum_actions {
+        return Err("intervention action capacity exceeded".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut prepared = Vec::with_capacity(interventions.len());
+    for intervention in interventions {
+        if intervention.id.is_empty()
+            || !ids.insert(intervention.id.clone())
+            || intervention.outcomes.is_empty()
+            || intervention.outcomes.len() > options.maximum_branches
+        {
+            return Err("invalid intervention domain".into());
+        }
+        let mut mass = 0.0;
+        let mut outcomes = Vec::with_capacity(intervention.outcomes.len());
+        for (probability, destination, reward) in intervention.outcomes {
+            if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
+                return Err("invalid intervention outcome".into());
+            }
+            mass += probability;
+            // A finite outcome off the mesh cannot be valued without
+            // extrapolation: where the model allows it the action is not
+            // available here; otherwise (the no-new-risk baseline) the mesh
+            // is too small.
+            let stencil = match domain.weights_on_valid_mesh(&destination) {
+                Ok(stencil) => stencil,
+                Err(error)
+                    if error == OUTSIDE_SUPPORT
+                        && !model.drops_off_mesh_interventions(state, &intervention.id)? =>
+                {
+                    return Err(format!(
+                        "intervention {} leaves the value mesh where it may not be dropped (no-new-risk action); widen the mesh",
+                        intervention.id
+                    ));
+                }
+                Err(error) if error == OUTSIDE_SUPPORT => {
+                    outcomes.push(PreparedOutcome::OffMesh);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
+                return Err(
+                    "instantaneous control cycle or missing resource-state augmentation".into(),
+                );
+            }
+            outcomes.push(PreparedOutcome::OnMesh {
+                probability,
+                reward,
+                stencil,
+            });
+        }
+        if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
+            return Err("intervention law is not normalized".into());
+        }
+        prepared.push(PreparedIntervention { outcomes });
+    }
+    Ok(prepared)
 }
 struct Row {
     id: String,
@@ -1166,6 +1282,77 @@ fn row(
             }
         }
     }
+    // Common factors: σ²·(u·∇)² discretized along u (Kushner's chain): the
+    // state moves to x + h₊·u or x − h₋·u, h± the step along ±u to the first
+    // mesh level (or virtual node beyond a truncated end) of any coordinate
+    // it moves, at rates σ²/(h±(h₊ + h₋)). The first moment is 0, the second
+    // σ²·u·uᵀ, and every coordinate moves by the same multiple of its
+    // loading: differences of coordinates with equal loadings stay fixed.
+    // A destination off the mesh in the other loaded coordinates is valued
+    // by the positive interpolation stencil (monotone).
+    for factor in &flow.factors {
+        if factor.loadings.len() != domain.axes.len()
+            || factor.loadings.iter().any(|u| !u.is_finite())
+            || !factor.variance.is_finite()
+            || factor.variance < 0.0
+        {
+            return Err("invalid common factor".into());
+        }
+        if factor.variance == 0.0 || factor.loadings.iter().all(|u| *u == 0.0) {
+            continue;
+        }
+        if factor.loadings[..simplex].iter().any(|u| *u != 0.0) {
+            return Err("common factor on a posterior coordinate".into());
+        }
+        let mut steps = [f64::INFINITY; 2];
+        for (k, sign) in [-1.0_f64, 1.0].into_iter().enumerate() {
+            for (d, axis) in domain.axes.iter().enumerate() {
+                let u = factor.loadings[d] * sign;
+                if u == 0.0 {
+                    continue;
+                }
+                let x = state.coordinates[d];
+                let n = axis.len();
+                let distance = if u > 0.0 {
+                    axis.iter()
+                        .find(|v| **v > x)
+                        .map(|v| *v - x)
+                        .or_else(|| (cut(d) && x == axis[n - 1]).then(|| axis[n - 1] - axis[n - 2]))
+                } else {
+                    axis.iter()
+                        .rev()
+                        .find(|v| **v < x)
+                        .map(|v| x - *v)
+                        .or_else(|| (cut(d) && x == axis[0]).then(|| axis[1] - axis[0]))
+                }
+                .ok_or("outward generator at unresolved truncation boundary")?;
+                steps[k] = steps[k].min(distance / u.abs());
+            }
+        }
+        let (down, up) = (steps[0], steps[1]);
+        if !(down.is_finite() && up.is_finite() && down > 0.0 && up > 0.0) {
+            return Err("invalid common factor step".into());
+        }
+        for (step, sign) in [(down, -1.0_f64), (up, 1.0)] {
+            let intensity = finite(factor.variance / (step * (down + up)))?;
+            let destination = State {
+                mode: state.mode,
+                coordinates: state
+                    .coordinates
+                    .iter()
+                    .zip(&factor.loadings)
+                    .map(|(x, u)| x + sign * step * u)
+                    .collect(),
+            };
+            if domain.exits(&destination, truncated)? {
+                exits.push((intensity, destination));
+            } else {
+                domain.weights(&destination)?;
+                destinations.push((intensity, destination));
+            }
+            rate += intensity;
+        }
+    }
     for jump in flow.jumps {
         if !jump.intensity.is_finite() || jump.intensity < 0.0 || !jump.wealth_change.is_finite() {
             return Err("invalid marked jump law".into());
@@ -1416,7 +1603,7 @@ pub fn exit_bound(
                 for axis in &mut axes {
                     let (mean, square, down, up) = moments(node, &moves, axis.axis);
                     let drift = flow.drift[axis.axis];
-                    let variance = flow.variance[axis.axis];
+                    let variance = flow.marginal_variance(axis.axis);
                     let b = drift + mean;
                     let s = variance + square;
                     if !b.is_finite() || !s.is_finite() {
@@ -1534,14 +1721,19 @@ pub fn solve(
     }
     let truncated = truncation_mask(model, domain)?;
     let states: Vec<_> = (0..n).map(|i| domain.point(i)).collect::<Result<_>>()?;
-    // Time-homogeneous model: every node's generator rows, boundary and
-    // batch actions once, with the largest jump rate and shortest batch the
-    // CFL step needs (identical to recomputing them at every step).
+    let ranks: Vec<_> = states
+        .iter()
+        .map(|s| model.intervention_rank(s))
+        .collect::<Result<_>>()?;
+    // Time-homogeneous model: every node's generator rows, boundary, batch
+    // actions and intervention laws once, with the largest jump rate and
+    // shortest batch the CFL step needs (identical to recomputing them at
+    // every step).
     let cache = if model.time_homogeneous() {
         let at = options.start;
         let mut cached = Vec::with_capacity(n);
         let (mut maximum, mut minimum_batch) = (0.0_f64, f64::INFINITY);
-        for state in &states {
+        for (i, state) in states.iter().enumerate() {
             if !model.viable(at, state, false)? {
                 cached.push(CachedNode::default());
                 continue;
@@ -1587,20 +1779,19 @@ pub fn solve(
                 }
                 minimum_batch = minimum_batch.min(batch.duration);
             }
+            let interventions =
+                prepare_interventions(model, domain, options, at, state, &ranks, i)?;
             cached.push(CachedNode {
                 boundary: None,
                 rows,
                 batches: scheduled,
+                interventions,
             });
         }
         Some((cached, maximum, minimum_batch))
     } else {
         None
     };
-    let ranks: Vec<_> = states
-        .iter()
-        .map(|s| model.intervention_rank(s))
-        .collect::<Result<_>>()?;
     let mut closure_order: Vec<_> = (0..n).collect();
     closure_order.sort_by_key(|&i| ranks[i]);
     let mut output = ValueFunction {
@@ -1956,72 +2147,43 @@ pub fn solve(
                 }
             }
             for &i in &closure_order {
-                if boundaries[i].is_some() || !model.viable(at, &states[i], false)? {
+                if boundaries[i].is_some() {
                     continue;
                 }
-                let interventions = model.interventions(at, &states[i])?;
-                if interventions.len() > options.maximum_actions {
-                    return Err("intervention action capacity exceeded".into());
-                }
-                let mut ids = std::collections::BTreeSet::new();
-                for intervention in interventions {
-                    if intervention.id.is_empty()
-                        || !ids.insert(intervention.id.clone())
-                        || intervention.outcomes.is_empty()
-                        || intervention.outcomes.len() > options.maximum_branches
-                    {
-                        return Err("invalid intervention domain".into());
+                let built;
+                let interventions: &[PreparedIntervention] = match &cache {
+                    Some((cached, _, _)) => &cached[i].interventions,
+                    None => {
+                        if !model.viable(at, &states[i], false)? {
+                            continue;
+                        }
+                        built = prepare_interventions(
+                            model, domain, options, at, &states[i], &ranks, i,
+                        )?;
+                        &built
                     }
-                    let mut mass = 0.0;
+                };
+                for intervention in interventions {
                     let mut value = 0.0;
                     let mut supported_outcomes = true;
-                    for (probability, destination, reward) in intervention.outcomes {
-                        if !probability.is_finite() || probability <= 0.0 || !reward.is_finite() {
-                            return Err("invalid intervention outcome".into());
-                        }
-                        // A finite outcome off the mesh cannot be valued
-                        // without extrapolation: where the model allows it
-                        // the action is not available here; otherwise (the
-                        // no-new-risk baseline) the mesh is too small.
-                        let stencil = match domain.weights_on_valid_mesh(&destination) {
-                            Ok(stencil) => stencil,
-                            Err(error)
-                                if error == OUTSIDE_SUPPORT
-                                    && !model.drops_off_mesh_interventions(
-                                        &states[i],
-                                        &intervention.id,
-                                    )? =>
-                            {
-                                return Err(format!(
-                                    "intervention {} leaves the value mesh where it may not be dropped (no-new-risk action); widen the mesh",
-                                    intervention.id
-                                ));
-                            }
-                            Err(error) if error == OUTSIDE_SUPPORT => {
-                                output.off_mesh_exclusions =
-                                    output.off_mesh_exclusions.saturating_add(1);
-                                mass += probability;
-                                supported_outcomes = false;
-                                continue;
-                            }
-                            Err(error) => return Err(error),
+                    for outcome in &intervention.outcomes {
+                        let PreparedOutcome::OnMesh {
+                            probability,
+                            reward,
+                            stencil,
+                        } = outcome
+                        else {
+                            output.off_mesh_exclusions =
+                                output.off_mesh_exclusions.saturating_add(1);
+                            supported_outcomes = false;
+                            continue;
                         };
-                        if stencil.iter().any(|(j, _)| ranks[*j] >= ranks[i]) {
-                            return Err(
-                                "instantaneous control cycle or missing resource-state augmentation"
-                                    .into(),
-                            );
-                        }
-                        mass += probability;
                         if stencil.iter().any(|(j, _)| !supported[*j]) {
                             supported_outcomes = false;
                             continue;
                         }
                         let continuation: f64 = stencil.iter().map(|(j, w)| values[*j] * w).sum();
                         value += probability * (reward + finite(continuation)?);
-                    }
-                    if !mass.is_finite() || (mass - 1.0).abs() > 1e-12 {
-                        return Err("intervention law is not normalized".into());
                     }
                     if !supported_outcomes {
                         continue;
@@ -2889,6 +3051,12 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     fn drops_off_mesh_interventions(&self, _state: &State, _action: &str) -> Result<bool> {
         Ok(false)
     }
+    /// The restriction `admits(state, action)` has no time argument, so the
+    /// restricted model is time-homogeneous exactly when the model is (and
+    /// the solver may build its generator rows once).
+    fn time_homogeneous(&self) -> bool {
+        self.model.time_homogeneous()
+    }
     fn viable(&self, time: f64, state: &State, terminal: bool) -> Result<bool> {
         self.model.viable(time, state, terminal)
     }
@@ -3755,6 +3923,7 @@ mod tests {
             id: "keep".into(),
             drift: vec![0.04, 0.05],
             variance: vec![0.0, 0.0],
+            factors: Vec::new(),
             jumps: vec![],
             wealth_rate: 0.0,
             implicit_drift: Some(-0.09),
@@ -3777,12 +3946,76 @@ mod tests {
             id: "keep".into(),
             drift: vec![0.01, 0.01],
             variance: vec![0.0, 0.0],
+            factors: Vec::new(),
             jumps: vec![],
             wealth_rate: 0.0,
             implicit_drift: Some(-0.02),
         };
         let row = super::row(&domain, &state, flow, 16, &[]).unwrap();
         assert!((row.rate - 0.2).abs() < 1e-9, "{}", row.rate);
+    }
+
+    /// A common factor moves the loaded coordinates together: the row's
+    /// first moment is 0, its second σ²·u·uᵀ, and two coordinates with the
+    /// same loading keep their difference in every destination (two own
+    /// orders at fixed prices moving with the mark), on an uneven mesh and
+    /// off the nodes of the other axis.
+    #[test]
+    fn common_factor_keeps_differences_and_moments() {
+        let domain = Domain {
+            axes: vec![vec![0.0, 1.0, 3.0, 4.0], vec![0.0, 0.5, 2.0, 5.0], vec![0.0, 2.0]],
+            modes: 1,
+            simplex_prefix: 0,
+            maximum_nodes: 1000,
+        };
+        let state = State {
+            mode: 0,
+            coordinates: vec![1.0, 1.2, 1.0],
+        };
+        let (sigma2, u) = (0.7, vec![1.0, 1.0, -1.0]);
+        let flow = Flow {
+            id: "hold".into(),
+            drift: vec![0.0; 3],
+            variance: vec![0.0; 3],
+            factors: vec![Factor {
+                loadings: u.clone(),
+                variance: sigma2,
+            }],
+            jumps: vec![],
+            wealth_rate: 0.0,
+            implicit_drift: None,
+        };
+        let row = super::row(&domain, &state, flow, 16, &[]).unwrap();
+        assert_eq!(row.destinations.len(), 2);
+        assert!(row.exits.is_empty());
+        let mut first = [0.0; 3];
+        let mut second = [[0.0; 3]; 3];
+        for (rate, y) in &row.destinations {
+            let dx: Vec<f64> = y
+                .coordinates
+                .iter()
+                .zip(&state.coordinates)
+                .map(|(a, b)| a - b)
+                .collect();
+            assert!((dx[0] - dx[1]).abs() < 1e-15, "{y:?}");
+            assert!((dx[0] + dx[2]).abs() < 1e-15, "{y:?}");
+            for i in 0..3 {
+                first[i] += rate * dx[i];
+                for j in 0..3 {
+                    second[i][j] += rate * dx[i] * dx[j];
+                }
+            }
+        }
+        for i in 0..3 {
+            assert!(first[i].abs() < 1e-12, "{first:?}");
+            for j in 0..3 {
+                assert!((second[i][j] - sigma2 * u[i] * u[j]).abs() < 1e-12, "{second:?}");
+            }
+        }
+        // The step is the nearest level along ±u: 0.8 up (axis 1 reaches
+        // 2.0), 0.7 down (axis 1 reaches 0.5).
+        let rate: f64 = row.destinations.iter().map(|(r, _)| r).sum();
+        assert!((rate - sigma2 / (0.8 * 0.7)).abs() < 1e-12, "{rate}");
     }
 
     /// Two modes: quoting (mode 0) earns `running` and is filled at rate
@@ -3823,6 +4056,7 @@ mod tests {
                 id: "keep".into(),
                 drift: vec![0.0],
                 variance: vec![0.0],
+                factors: Vec::new(),
                 jumps,
                 wealth_rate,
                 implicit_drift: None,
@@ -3955,6 +4189,7 @@ mod tests {
                 id: "keep".into(),
                 drift: vec![0.0],
                 variance: vec![0.0],
+                factors: Vec::new(),
                 jumps,
                 wealth_rate: 0.0,
                 implicit_drift: None,

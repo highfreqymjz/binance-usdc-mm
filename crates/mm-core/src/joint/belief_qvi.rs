@@ -263,8 +263,19 @@ pub struct FlowSpec {
     pub hidden_wealth: Vec<Vec<Affine>>,
     pub drift: Vec<Affine>,
     pub variance: Vec<Affine>,
+    /// Common Brownian factors (`qvi::Flow::factors`): constant loadings
+    /// per coordinate and a state-dependent variance. Own orders at fixed
+    /// prices move together with the reference price through one factor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub factors: Vec<FactorSpec>,
     pub wealth_rate: Vec<Affine>,
     pub observations: Vec<MarkedObservation>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactorSpec {
+    pub loadings: Vec<f64>,
+    pub variance: Affine,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -472,6 +483,7 @@ impl Model {
                     .flatten()
                     .chain(&flow.drift)
                     .chain(&flow.variance)
+                    .chain(flow.factors.iter().map(|f| &f.variance))
                     .chain(&flow.wealth_rate)
                     .chain(marks.flat_map(|m| m.kernel.iter().chain(&m.wealth).flatten()))
                 {
@@ -551,6 +563,13 @@ impl Model {
                     || !ids.insert(flow.id.clone())
                     || flow.drift.len() != self.dimension
                     || flow.variance.len() != self.dimension
+                    || flow.factors.iter().any(|f| {
+                        f.loadings.len() != self.dimension
+                            || f.loadings.iter().any(|u| !u.is_finite())
+                            || f.loadings[..self.hidden_states - 1]
+                                .iter()
+                                .any(|u| *u != 0.0)
+                    })
                     || flow.wealth_rate.len() != self.hidden_states
                     || flow.hidden_rates.len() != self.hidden_states
                     || flow
@@ -742,6 +761,7 @@ impl Model {
             || batch.interval <= 0.0
             || batch.observations.is_empty()
             || !flow.observations.is_empty()
+            || !flow.factors.is_empty()
             || flow.hidden_rates.iter().flatten().any(|f| {
                 f.intercept != 0.0
                     || f.coefficients.iter().any(|v| *v != 0.0)
@@ -1123,7 +1143,23 @@ impl InformationModel for Model {
                 }
                 drift[..n - 1].copy_from_slice(&dp[..n - 1]);
                 let implicit_drift = (n > 1).then_some(dp[n - 1]);
+                let factors = action
+                    .factors
+                    .iter()
+                    .map(|f| {
+                        Ok(qvi::Factor {
+                            loadings: f.loadings.clone(),
+                            variance: f.variance.at(&state.coordinates)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 for budget in &self.risk_budgets {
+                    if factors
+                        .iter()
+                        .any(|f| f.variance != 0.0 && f.loadings[budget.axis] != 0.0)
+                    {
+                        return Err("common factor on a path-risk budget axis".into());
+                    }
                     let b = state.coordinates[budget.axis];
                     if b < budget.minimum || b > budget.maximum {
                         return Err("path-risk state outside delegated budget".into());
@@ -1143,6 +1179,7 @@ impl InformationModel for Model {
                     id: action.id.clone(),
                     drift,
                     variance,
+                    factors,
                     jumps,
                     wealth_rate: self.expectation(state, &action.wealth_rate)? + hidden_reward,
                     implicit_drift,
@@ -1319,7 +1356,12 @@ impl Model {
                 .into_iter()
                 .find(|f| f.id == flow_id)
                 .ok_or("active continuous flow missing")?;
-            if flow.variance.iter().any(|v| *v != 0.0) {
+            if flow.variance.iter().any(|v| *v != 0.0)
+                || flow
+                    .factors
+                    .iter()
+                    .any(|f| f.variance != 0.0 && f.loadings.iter().any(|u| *u != 0.0))
+            {
                 return Err("continuous observations require a supplied observation path".into());
             }
             let intensity: f64 = flow.jumps.iter().map(|j| j.intensity).sum();
@@ -1552,6 +1594,7 @@ mod simplex_rounding_tests {
                     hidden_wealth: vec![vec![constant(0.0, d); 3]; 3],
                     drift: vec![constant(0.0, d); d],
                     variance: vec![constant(0.0, d); d],
+                    factors: Vec::new(),
                     wealth_rate: vec![constant(0.0, d); 3],
                     observations: vec![MarkedObservation {
                         label: "fill".into(),

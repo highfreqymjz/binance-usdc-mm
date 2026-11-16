@@ -793,6 +793,15 @@ impl Artifact {
             for mode in &mut model.modes {
                 for flow in &mut mode.flows {
                     for (i, rule) in rules.iter().enumerate() {
+                        if *rule == FeatureObservation::Conditioned {
+                            // A factor no longer moves a conditioned axis
+                            // (its value is read, not propagated).
+                            for common in &mut flow.factors {
+                                if let Some(u) = common.loadings.get_mut(offset + i) {
+                                    *u = 0.0;
+                                }
+                            }
+                        }
                         if *rule == FeatureObservation::Conditioned
                             && let Some(v) = flow.variance.get_mut(offset + i)
                         {

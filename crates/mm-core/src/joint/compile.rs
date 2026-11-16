@@ -1032,6 +1032,13 @@ impl Program {
                 for flow in &mut mode.flows {
                     flow.drift[axis] = times(&flow.drift[axis], &factor);
                     flow.variance[axis] = times(&flow.variance[axis], &factor);
+                    // A common factor moving this axis slows as a whole, so
+                    // its coordinates keep moving together.
+                    for common in &mut flow.factors {
+                        if common.loadings[axis] != 0.0 {
+                            common.variance = times(&common.variance, &factor);
+                        }
+                    }
                 }
             }
         }
