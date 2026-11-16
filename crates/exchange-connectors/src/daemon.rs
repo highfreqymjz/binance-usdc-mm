@@ -1468,6 +1468,10 @@ pub(crate) fn run_stoppable(
     );
     watch.observe(&runlog, engine.state(), base_ns);
     alert_watch.observe(&alerts, engine.state());
+    // Own-order learning evidence (final design §9.2): its own durable store.
+    let mut learning =
+        crate::learning_store::Store::open(state_dir(&config).join("learning"), base_ns)?;
+    let mut learning_reported = 0u64;
     if decision_shadow && config.model_release.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
@@ -2495,6 +2499,30 @@ pub(crate) fn run_stoppable(
             alert_watch.observe(&alerts, engine.state());
             latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
             latency.flush_if_due(&runlog);
+            {
+                let records = engine.take_learning();
+                if let Err(reason) = learning.append(&records) {
+                    learning.dropped += records.len() as u64;
+                    runlog.emit(
+                        crate::runlog::Event::new(
+                            crate::runlog::Category::Process,
+                            crate::runlog::Reason::RunlogDropped,
+                        )
+                        .detail(&format!("learning evidence store: {reason}")),
+                    );
+                }
+                if learning.dropped > learning_reported {
+                    learning_reported = learning.dropped;
+                    runlog.emit(
+                        crate::runlog::Event::new(
+                            crate::runlog::Category::Process,
+                            crate::runlog::Reason::RunlogDropped,
+                        )
+                        .value("learning_records_dropped", learning.dropped)
+                        .detail("learning evidence store at its cap or failing"),
+                    );
+                }
+            }
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while
                 // preserving deadline turns and waking immediately on evidence.

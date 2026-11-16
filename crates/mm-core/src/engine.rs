@@ -556,6 +556,8 @@ pub enum BeliefMigration {
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
+/// Learning evidence held between drains (`Engine::take_learning`).
+const LEARNING_OUTBOX: usize = 65_536;
 /// The exact canonical observation watermarks seen by the last successful
 /// conditional update. Later raw facts may commit even if filtering fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3824,6 +3826,10 @@ pub struct Engine {
     verified: Vec<(u64, PathBuf)>,
     /// Journal head sequence and appended bytes at the last checkpoint.
     since: (u64, u64),
+    /// Own-order learning evidence not yet drained (`crate::learning`):
+    /// outside the state, never journaled.
+    learning: Vec<serde_json::Value>,
+    markouts: Vec<crate::learning::PendingMarkout>,
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -4241,7 +4247,13 @@ impl Engine {
             checkpoints: None,
             verified: Vec::new(),
             since,
+            learning: Vec::new(),
+            markouts: Vec::new(),
         }
+    }
+    /// Drains the learning evidence of the commits since the last call.
+    pub fn take_learning(&mut self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut self.learning)
     }
     pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
         let state = State::new(config.clone())?;
@@ -4827,6 +4839,11 @@ impl Engine {
         } else {
             self.journal.append_class(&payload, class)?
         };
+        // Bounded: undrained evidence beyond the cap is dropped, counted.
+        let records = crate::learning::records(&self.state, &event, &next, &mut self.markouts);
+        if self.learning.len() + records.len() <= LEARNING_OUTBOX {
+            self.learning.extend(records);
+        }
         self.state = next;
         Ok(sequence)
     }

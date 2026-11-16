@@ -60,6 +60,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 1. 验证 Linux 发布身份、配置/模型/真实规则、资产、账户/委托权限；取得独占发送 term，校验并恢复 WAL/私有/REST 重叠事实，确认未知与外部订单。
 2. 在任何新增风险订单之前由交易所 API 成功建立 `countdownCancelAll`，并确认健康许可的续期。独立 watchdog 的 fencing 和紧急 Cancel All/查询权限必须事先验证。
 3. 新单必须取得精确资金/限额预留、风险与模型有效性及 **durable-before-send** 凭证；发送结果不明必须保留 UNKNOWN，不凭超时重发。
+3e. 自身订单学习证据（§6.3/§9.2）：Core 从每次提交的事件派生记录（决策时冻结的完整 Proposal 与信念/特征、每个指令的状态变化、订单生命周期、每笔成交及费用、成交后 1/10/60/300 秒的官方 mark），不进 WAL；服务每轮写入 `<状态目录>/learning/evidence-<启动ns>-NNNN.ndjson` 并 fsync，按 64 MiB 轮转，独立于 60 秒 Debug 与恢复 WAL，不自动删除；总量 16 GiB 时停止写并在 runlog 报告。Shadow 没有自身订单，只有评估记录。
 4. 正常 stop、程序卡死、信号、WAL/磁盘/网络/行情/私有账户失效都要 `FreezeNewRisk → FenceSender → CancelAll(ordinary + applicable algo/conditional) → Query/Reconcile → Approved ReduceOnly Exit → Verify Clean/Unclean`。没有真实查询/最终成交证据不得宣称无挂单。
 5. 独立 watchdog 不能在主程序失效后一直续期 dead-man，也不可以扩大敞口、启动第二策略或盲目平仓未知方向。交易所不可达时继续标注 `ExchangeUnreachable / ResidualOrders / ResidualPosition / Unclean`。
 

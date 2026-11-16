@@ -11,6 +11,7 @@ pub mod auth;
 pub mod execution;
 pub mod fees;
 pub mod instrument;
+pub mod learning_store;
 pub mod market;
 pub mod network;
 pub mod outcome;
