@@ -190,7 +190,8 @@ pub struct Program {
     /// generator and the unsupported region grows inward by one cell per
     /// step. The taper follows the domain: the widened solve of the
     /// truncation error moves it out with the axis, so that error measures
-    /// where the edge is.
+    /// where the edge is: a sensitivity, not a certificate, so a release
+    /// with any taper has an unknown state-truncation term.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_taper: Vec<usize>,
     /// Receding-horizon clock (see [`qvi_runtime::Clock`]): online
@@ -1591,6 +1592,14 @@ impl Program {
                 _ => budget.event_tail = term,
             }
         }
+        // A tapered axis stops at its mesh ends by construction: its exit
+        // probability is zero only because of the taper, so the truncation
+        // term is not an evidence-backed certificate (review of #132, item
+        // 2). Unknown for V̂, Ŵ and Û alike.
+        let tapered = !self.edge_taper.is_empty();
+        if tapered {
+            budget.state_truncation = None;
+        }
         budget.validate()?;
         compiled.artifact.value.error = budget;
         estimate_related_errors(
@@ -1599,6 +1608,14 @@ impl Program {
             &declared,
             Some(&|domain| self.model_on(domain)),
         )?;
+        if tapered {
+            if let Some(w) = &mut compiled.artifact.restricted_value {
+                w.error.state_truncation = None;
+            }
+            if let Some(u) = &mut compiled.artifact.gated_value {
+                u.value.error.state_truncation = None;
+            }
+        }
         compiled.artifact.validate()?;
         Ok(compiled)
     }

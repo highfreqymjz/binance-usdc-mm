@@ -1174,7 +1174,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             drift_bound_ticks_per_second: g.drift_bound_ticks_per_second,
             exit_ticks: g.exit_ticks,
         }),
-        edge_taper: (0..2 * g.levels).collect(),
+        // No taper (review of #132, item 2): the edge axes are truncated
+        // axes; a move past a mesh end is an exit valued with the close-out,
+        // and its probability bound enters the truncation term.
+        edge_taper: vec![],
         clock: None,
     };
     Ok(Built {

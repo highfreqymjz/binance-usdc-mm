@@ -120,6 +120,9 @@ impl Feature {
                 | Feature::BestAsk
                 | Feature::OrderPrice { .. }
                 | Feature::ObservedMemory { .. }
+                // mark − price moves with the mark: price-like (review of
+                // #132, item 2: no artificial taper stops it at the ends).
+                | Feature::QuoteEdge { .. }
         )
     }
 }
