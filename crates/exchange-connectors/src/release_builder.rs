@@ -200,7 +200,9 @@ impl Generator {
                     || !(h.prior.is_finite() && h.prior > 0.0)
             })
             || (total - 1.0).abs() > 1e-9
-            || (self.hypotheses.len() > 1 && self.posterior_cells == 0)
+            // B3: the hidden effectiveness bits make the posterior a simplex
+            // even with one hypothesis.
+            || self.posterior_cells == 0
         {
             return Err("invalid execution hypotheses".into());
         }
@@ -258,10 +260,41 @@ impl Generator {
         }
         Ok(())
     }
-    /// Hidden states (one per execution hypothesis) and the posterior
-    /// coordinates in front of the features.
+    /// Hidden states and the posterior coordinates in front of the
+    /// features. A1–D2 review, B3: the effectiveness of an unacknowledged
+    /// command is a hidden execution state, not the time average r/(a + r)
+    /// (P(live | sent t ago, no receipt) = 1 − e^(−t/a) depends on the
+    /// command's age). Each state k is (hypothesis θ_i, bid bit, ask bit):
+    /// a side's bit is 1 once its in-flight place or cancel has taken effect
+    /// at the venue (hidden transition at rate 1/a), and 0 whenever the
+    /// side has no such command (canonical, `canonical`). The sweep fills a
+    /// latent order exactly when its state says it is live, so a public
+    /// trade with no own fill moves the posterior toward "not yet live".
     fn hidden(&self) -> usize {
-        self.hypotheses.len()
+        self.hypotheses.len() * 4
+    }
+    /// The hypothesis of hidden state `k`.
+    fn hypothesis_of(k: usize) -> usize {
+        k / 4
+    }
+    /// Effectiveness bit of `side`'s in-flight command in hidden state `k`.
+    fn latent_bit(k: usize, side: i8) -> bool {
+        if side > 0 { k & 2 != 0 } else { k & 1 != 0 }
+    }
+    fn with_bit(k: usize, side: i8, bit: bool) -> usize {
+        let mask = if side > 0 { 2 } else { 1 };
+        if bit { k | mask } else { k & !mask }
+    }
+    /// Hidden state `k` in `mode`: the bit of a side with no in-flight place
+    /// or cancel is cleared (it describes nothing).
+    fn canonical(k: usize, mode: &CatalogMode) -> usize {
+        let mut out = k;
+        for side in [1i8, -1] {
+            if !latent_side(mode, side) {
+                out = Self::with_bit(out, side, false);
+            }
+        }
+        out
     }
     fn offset(&self) -> usize {
         self.hidden() - 1
@@ -309,11 +342,18 @@ impl Generator {
         g.activation_seconds *= h.delay_multiplier;
         g
     }
-    /// The prior posterior coordinates p_0, …, p_{H−2}.
+    /// The prior posterior coordinates p_0, …, p_{4H−2}: each hypothesis'
+    /// prior on its state with no command in effect (the flat mode has
+    /// none in flight), 0 on the others.
     fn prior_coordinates(&self) -> Vec<f64> {
-        self.hypotheses[..self.offset()]
-            .iter()
-            .map(|h| h.prior)
+        (0..self.offset())
+            .map(|k| {
+                if k % 4 == 0 {
+                    self.hypotheses[Self::hypothesis_of(k)].prior
+                } else {
+                    0.0
+                }
+            })
             .collect()
     }
     /// The posterior simplex lattice axes.
@@ -594,31 +634,41 @@ fn side_busy(mode: &CatalogMode, side: i8) -> bool {
         .iter()
         .any(|(s, state)| *s == side && state.command().is_some())
 }
-/// Probability that an order of this state is live at the venue when a
-/// trade arrives (review of #132, item 3: the venue effectiveness of an
-/// unacknowledged command is latent, neither 0 nor 1). With the one-way
-/// activation delay A ~ Exp(mean a) and the receipt R ~ Exp(mean r)
-/// independent, over the time the command waits for its receipt: a sent
-/// place is live for E[(R − A)⁺]/E[R] = r/(a + r) of it, a sent cancel's
-/// order for E[min(A, R)]/E[R] = a/(a + r). A prepared place is not sent
-/// (0); a resting order and one whose cancel is not sent are live (1).
-fn live_probability(g: &Generator, state: &SideState) -> f64 {
-    let (a, r) = (g.activation_seconds, g.receipt_seconds);
+/// Whether `side` has an in-flight place or cancel whose venue effect is
+/// hidden (the state the B3 effectiveness bit describes).
+fn latent_side(mode: &CatalogMode, side: i8) -> bool {
+    mode.sides.iter().any(|(s, state)| {
+        *s == side
+            && matches!(
+                state,
+                SideState::Order {
+                    pending: OrderPending::Place(CommandStatus::Attempted)
+                        | OrderPending::Cancel(CommandStatus::Attempted),
+                    ..
+                }
+            )
+    })
+}
+/// Whether an order of this state is live at the venue when a trade
+/// arrives, given its side's hidden effectiveness bit (A1–D2 review, B3;
+/// the time average r/(a + r) it replaces is not the conditional
+/// probability at a given command age). A sent place is live once it has
+/// taken effect, a sent cancel's order until the cancel has. A prepared
+/// place is not sent; a resting order, one with an amend in flight (live
+/// at its old quantity) and one whose cancel is not sent are live. A
+/// reduce is a reduce-only IOC: it trades on arrival (`program`'s taker
+/// fill) and never rests, so no aggressor sweeps it.
+fn is_live(state: &SideState, effective: bool) -> bool {
     match state {
         SideState::Order { pending, .. } => match pending {
-            // An order with an amend in flight stays live at its old
-            // quantity until the amend takes effect.
             OrderPending::Resting
             | OrderPending::Amend { .. }
-            | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => 1.0,
-            OrderPending::Place(CommandStatus::Attempted) => r / (a + r),
-            // A reduce is a reduce-only IOC: it trades against the book on
-            // arrival (`program`'s taker fill) and never rests, so no
-            // aggressor sweeps it.
-            OrderPending::Cancel(CommandStatus::Attempted) => a / (a + r),
-            _ => 0.0,
+            | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => true,
+            OrderPending::Place(CommandStatus::Attempted) => effective,
+            OrderPending::Cancel(CommandStatus::Attempted) => !effective,
+            _ => false,
         },
-        _ => 0.0,
+        _ => false,
     }
 }
 fn remaining_lots(state: &SideState) -> i64 {
@@ -636,9 +686,12 @@ fn remaining_lots(state: &SideState) -> i64 {
 /// fill when v passes c_r = (market volume ahead of its rank) + (remaining
 /// lots of the live own orders at better ranks) and takes f_r = min(q_r,
 /// (v − c_r)⁺). A latent order (an unacknowledged command, at most one per
-/// side under the sequential catalog) is live with `live_probability`; one
-/// not live neither fills nor consumes volume. Returns every fill vector
-/// (lots per rank) with its probability (the no-fill vector included).
+/// side under the sequential catalog) is live as the side's hidden
+/// effectiveness bit `effective` says (`is_live`); one not live neither
+/// fills nor consumes volume. Returns every fill vector (lots per rank)
+/// with its probability given that hidden state (the no-fill vector
+/// included).
+#[allow(clippy::too_many_arguments)]
 fn sweep(
     g: &Generator,
     p: &Parameters,
@@ -647,32 +700,23 @@ fn sweep(
     orders: &[(usize, SideState)],
     side: i8,
     inventory: i64,
+    effective: bool,
 ) -> Result<Vec<(Vec<i64>, f64)>> {
     let edges = &g.schema.trade_lots;
-    let latent: Vec<usize> = (0..orders.len())
-        .filter(|&r| {
-            let q = live_probability(g, &orders[r].1);
-            q > 0.0 && q < 1.0
-        })
-        .collect();
-    if latent.len() > 1 {
+    let latent = orders
+        .iter()
+        .filter(|(_, st)| is_live(st, true) != is_live(st, false))
+        .count();
+    if latent > 1 {
         return Err("more than one unacknowledged command on one side".into());
     }
-    let mut combos: Vec<(Vec<bool>, f64)> = Vec::new();
-    let base: Vec<bool> = orders
-        .iter()
-        .map(|(_, st)| live_probability(g, st) >= 1.0)
-        .collect();
-    match latent.first() {
-        None => combos.push((base, 1.0)),
-        Some(&r) => {
-            let q = live_probability(g, &orders[r].1);
-            let mut on = base.clone();
-            on[r] = true;
-            combos.push((on, q));
-            combos.push((base, 1.0 - q));
-        }
-    }
+    let combos: Vec<(Vec<bool>, f64)> = vec![(
+        orders
+            .iter()
+            .map(|(_, st)| is_live(st, effective))
+            .collect(),
+        1.0,
+    )];
     // P(v ≥ x) under the bin's law.
     let survival = |x: i64| -> f64 {
         if x <= 1 {
@@ -877,11 +921,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 let base = format!("{name}:v{bin}");
                 let rate = bin_rate(g, &law.hawkes, channel, bin, 1.0)?;
                 let quantity = mark_of(&base, channel);
-                // Each hypothesis' sweep, merged by fill vector: the outcome's
-                // probability under every θ_i (0 where it cannot happen).
+                // Each hidden state's sweep (its hypothesis' queue prior and
+                // its effectiveness bit of the hit side), merged by fill
+                // vector: the outcome's probability under every state k (0
+                // where it cannot happen). Only canonical states of this
+                // mode carry mass; the others are skipped.
                 let mut merged: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
-                for (i, hypothesis) in g.hypotheses.iter().enumerate() {
-                    let gi = g.under(hypothesis);
+                for k in 0..h {
+                    if Generator::canonical(k, mode) != k {
+                        continue;
+                    }
+                    let gi = g.under(&g.hypotheses[Generator::hypothesis_of(k)]);
                     for (fills, p) in sweep(
                         &gi,
                         &law.hawkes,
@@ -890,8 +940,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         &orders,
                         hit,
                         mode.inventory_lots,
+                        Generator::latent_bit(k, hit),
                     )? {
-                        merged.entry(fills).or_insert_with(|| vec![0.0; h])[i] += p;
+                        merged.entry(fills).or_insert_with(|| vec![0.0; h])[k] += p;
                     }
                 }
                 for (fills, ps) in merged {
@@ -1008,8 +1059,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         .filter(|(_, f)| **f > 0)
                         .map(|(r, f)| (r, *f))
                         .collect();
-                    // One path per hypothesis under which the outcome can
-                    // happen (θ is static: source = destination = i).
+                    // One path per hidden state under which the outcome can
+                    // happen: θ is static; a side's effectiveness bit stays
+                    // while its command is still in flight (a fill of a
+                    // sent place proves it live, of a sent cancel's order
+                    // that the cancel has not taken effect) and is cleared
+                    // once the side has none (`canonical`).
                     let fill_list: Vec<EdgeFill> = filled
                         .iter()
                         .map(|&(r, f)| EdgeFill {
@@ -1024,9 +1079,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         .iter()
                         .enumerate()
                         .filter(|(_, p)| **p > 0.0)
-                        .map(|(i, p)| EdgePath {
-                            source: i,
-                            destination: i,
+                        .map(|(k, p)| EdgePath {
+                            source: k,
+                            destination: Generator::canonical(k, &modes[dest]),
                             weight: scaled(&rate, *p),
                             fills: fill_list.clone(),
                         })
@@ -1212,12 +1267,23 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         .ok_or("cancelled order has no rank")?;
                     remap(g, &mut reset, *side, orders.len(), &[rank])?;
                 }
-                // The delay's rate under each hypothesis (its delays scaled).
+                // The delay's rate under each hidden state (its hypothesis'
+                // delays scaled), from the canonical states of this mode to
+                // their canonical image in the destination: a receipt ends
+                // the side's hidden effect, a send starts it at "not yet".
+                let mut kernel = zeros(h, d);
+                for k in 0..h {
+                    if Generator::canonical(k, mode) != k {
+                        continue;
+                    }
+                    kernel[k][Generator::canonical(k, &modes[dest])] = constant(
+                        rate / g.hypotheses[Generator::hypothesis_of(k)].delay_multiplier,
+                        d,
+                    );
+                }
                 observations.push(MarkedObservation {
                     label: execution_label(&base, &modes[dest].name),
-                    kernel: diagonal(h, d, |i| {
-                        constant(rate / g.hypotheses[i].delay_multiplier, d)
-                    }),
+                    kernel,
                     wealth: zeros(h, d),
                     reset,
                 });
@@ -1236,8 +1302,26 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 scheduled: None,
                 id: FLOW.into(),
                 plan: CommandPlan { commands: vec![] },
-                // θ is a static parameter: no hidden transitions.
-                hidden_rates: zeros(h, d),
+                // θ is a static parameter; the only hidden transitions are
+                // the venue effects of in-flight commands (B3): a side's
+                // bit 0 → 1 at rate 1/a (a its hypothesis' activation
+                // delay), with no observable event.
+                hidden_rates: {
+                    let mut rates = zeros(h, d);
+                    for k in 0..h {
+                        if Generator::canonical(k, mode) != k {
+                            continue;
+                        }
+                        let a = g.activation_seconds
+                            * g.hypotheses[Generator::hypothesis_of(k)].delay_multiplier;
+                        for side in [1i8, -1] {
+                            if latent_side(mode, side) && !Generator::latent_bit(k, side) {
+                                rates[k][Generator::with_bit(k, side, true)] = constant(1.0 / a, d);
+                            }
+                        }
+                    }
+                    rates
+                },
                 hidden_wealth: zeros(h, d),
                 drift,
                 variance,
@@ -1515,13 +1599,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
-        // One hidden state per execution hypothesis; the market (Hawkes)
-        // parameters and their memory basis are shared.
-        hypotheses: g
-            .hypotheses
-            .iter()
-            .map(|hypothesis| HiddenHypothesis {
-                id: hypothesis.id.clone(),
+        // One hidden state per (execution hypothesis, bid effect, ask
+        // effect); the market (Hawkes) parameters and their memory basis
+        // are shared.
+        hypotheses: (0..h)
+            .map(|k| HiddenHypothesis {
+                id: format!(
+                    "{}|bid{}ask{}",
+                    g.hypotheses[Generator::hypothesis_of(k)].id,
+                    u8::from(Generator::latent_bit(k, 1)),
+                    u8::from(Generator::latent_bit(k, -1))
+                ),
                 parameter_sha256: parameter_sha256.clone(),
                 memory_basis_sha256: memory_basis_sha256.clone(),
                 memory_axes: vec![g.buy_memory(), g.sell_memory()],
@@ -1692,10 +1780,10 @@ pub fn calibrate(
         "live own orders' edges move with one common mark factor; an empty rank's best edge follows its own fitted OU law, independent of the mark factor".to_string(),
         "public gap and delayed historical-trade batches have no released law: online they freeze the posterior until it is re-filtered (gap = unknown)".to_string(),
         "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
-        "path-loss resource (A1–D2 review, D1): the recursion r' = r − c(fill) is time-consistent, but it charges fill costs only; the mark-path loss of the held position is not a coordinate (charged only through the drift bound in the reward), so no bound on total path wealth risk or drawdown first-crossing is claimed (NotVerified)".to_string(),
+        "path-loss resource (A1–D2 review, D1): the recursion r' = r − c(fill) is time-consistent and charges fill costs only; the total marked-wealth risk is bounded by the Core instead: after every event it latches liquidation_loss_limit (a Reduce exit) at the first crossing of the mandate's maximum loss by marked loss plus the contract's exit reserve on the open position; the exit reserve is declared, not a proven bound on the realized exit".to_string(),
         "terminal G_g (A1–D2 review, D2): the worst-reachable-inventory close-out at exit_ticks (and failed_exit_ticks on the failed branch) is a declared exit law, not a proven conservative bound on the realized exit cost; delayed exits, liquidation and ADL are not modelled (NotVerified)".to_string(),
         "fixed ladder (A1–D2 review, B1): one price axis per side is an exact state representation of the ladder policy class (prefix/suffix removal only); it is a subset of all legal spacings, and its optimality gap against arbitrary spacings is unbounded without reward bounds, so action_restriction stays Unknown".to_string(),
-        "command effectiveness (A1–D2 review, B3): an unacknowledged place is live with the time-average r/(a + r) (a cancel's order a/(a + r)); the conditional P(live | sent t ago, no receipt) = 1 − e^(−t/a) depends on the command's age, which the state does not carry, so the replacement is a belief compression with no computed bound (belief_compression Unknown)".to_string(),
+        "command effectiveness (A1–D2 review, B3): hidden execution states {sent not yet effective, effective not acknowledged, acknowledged}: a side's in-flight place or cancel takes effect at rate 1/a, a latent order fills only in the effective state, and a public trade with no own fill updates the posterior by Bayes; exact for the declared exponential activation delay, independent of the receipt (the activation-delay law itself is a declared prior)".to_string(),
         "joint public/private labelling (A1–D2 review, B2): a public trade that may contain an own fill is held until its private fill or the declared notification bound; overlapping, multi-fill, out-of-order and ambiguous associations and the value lost while decisions wait are not covered by a proof (NotVerified)".to_string(),
         "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
         "protective reduce: not a value action (no executable-depth law for an IOC's partial, rejected or better-price outcomes); a reduce the kernel's safety exit sends leaves the state outside the value's model".to_string(),

@@ -203,6 +203,7 @@ impl ExitTier {
     pub fn of(reason: &str) -> Self {
         match reason {
             "mark_loss_limit"
+            | LIQUIDATION_LOSS_HALT
             | "risk_budget_exceeded"
             | "session_expired"
             | "watchdog_takeover" => Self::Reduce,
@@ -593,6 +594,9 @@ pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 pub const MARGIN_CROSSING_HALT: &str = "margin_buffer_crossed";
 /// The mandate's directional exposure-time budget is used up.
 pub const EXPOSURE_BUDGET_HALT: &str = "exposure_budget_exhausted";
+/// Latched first crossing of the mandate's maximum loss by the marked loss
+/// plus the exit reserve of the open position (A1–D2 review, D1).
+pub const LIQUIDATION_LOSS_HALT: &str = "liquidation_loss_limit";
 fn is_zero_u128(v: &u128) -> bool {
     *v == 0
 }
@@ -2188,6 +2192,33 @@ impl State {
         {
             // Latched: a later recovery of the buffer does not erase it.
             self.halted.insert(MARGIN_CROSSING_HALT.into());
+        }
+        // A1–D2 review, D1: the release's path-loss resource charges fill
+        // costs only, so the total-wealth bound is the Core's. The loss that
+        // counts is the liquidation-inclusive one: marked trading loss plus
+        // the contract's exit reserve on the open position at the official
+        // mark. Its first crossing of the mandate's maximum loss is latched
+        // after every event (fills move the position, marks its value), so
+        // new risk stops while the exit still fits, not after the marked
+        // loss alone has used the whole budget.
+        if let Some(mark) = &self.official_mark {
+            let price = mark.price_atoms;
+            let contract = &self.config.contract;
+            if let Ok(wealth) = self.ledger.trading_wealth(price, contract.money_decimals)
+                && let Some(loss) = self.config.initial_cash.checked_sub(wealth)
+                && let Ok(notional) = contract.notional(
+                    price,
+                    self.ledger.position.checked_abs().unwrap_or(i64::MAX),
+                )
+                && let Ok(exit) = crate::contracts::ratio_ceil(
+                    notional,
+                    contract.exit_reserve_numerator,
+                    contract.exit_reserve_denominator,
+                )
+                && loss.max(0).saturating_add(exit) > self.config.mandate.maximum_loss_product_atoms
+            {
+                self.halted.insert(LIQUIDATION_LOSS_HALT.into());
+            }
         }
         Ok(())
     }
