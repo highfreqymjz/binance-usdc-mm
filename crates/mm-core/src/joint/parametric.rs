@@ -40,6 +40,14 @@ pub struct Slot {
 pub struct Price {
     pub axis: usize,
     pub offset_ticks: i64,
+    /// Price-time order of a side's own orders (review of #132 P0-C): the
+    /// price is that of the side's own live order at this slot index plus
+    /// the offset (instead of the book's best), so a later order of the side
+    /// can only be placed behind an earlier one and identity order is price
+    /// order. On a QuoteEdge axis the order's edge is then the slot's edge
+    /// plus the shift (a coupled reset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_slot: Option<usize>,
 }
 impl Price {
     /// The order price in ticks. On an axis bound to
@@ -52,6 +60,23 @@ impl Price {
             return self.at(information);
         };
         let tick = state.config.contract.units().tick;
+        if let Some(index) = self.behind_slot {
+            let (_, order) = Slot { side, index }.order(state)?;
+            if order.price % tick != 0 {
+                return Err("template price: anchor order off the tick grid".into());
+            }
+            let price = (order.price / tick)
+                .checked_add(self.offset_ticks)
+                .ok_or("template price overflow")?;
+            // Strictly behind the anchor: a lower bid, a higher ask.
+            if (side > 0 && self.offset_ticks >= 0) || (side < 0 && self.offset_ticks <= 0) {
+                return Err("an order anchored behind a slot must be strictly behind it".into());
+            }
+            if price <= 0 {
+                return Err("nonpositive instantiated template price".into());
+            }
+            return Ok(price);
+        }
         let best = if side > 0 {
             state.book.bids.last_key_value()
         } else {
@@ -1160,14 +1185,36 @@ impl Execution {
                             .ok_or("edge template must be an intervention")?
                             .reset;
                         let expected = -(f64::from(side) * price.offset_ticks as f64);
-                        let coupled = reset
-                            .couplings
-                            .get(price.axis)
-                            .is_some_and(|row| row.iter().any(|v| *v != 0.0));
-                        if reset.scale.get(price.axis) != Some(&1.0)
-                            || reset.shift.get(price.axis) != Some(&expected)
-                            || coupled
-                        {
+                        let row = reset.couplings.get(price.axis);
+                        let coupled = row.is_some_and(|row| row.iter().any(|v| *v != 0.0));
+                        let valid = match price.behind_slot {
+                            // From the book's best: the axis keeps its value
+                            // and moves by the offset.
+                            None => {
+                                reset.scale.get(price.axis) == Some(&1.0)
+                                    && reset.shift.get(price.axis) == Some(&expected)
+                                    && !coupled
+                            }
+                            // Behind the side's own order at `index`: the
+                            // order's edge is that order's edge plus the
+                            // offset's shift (scale 0, unit coupling).
+                            Some(index) => {
+                                let anchor = program.binding.features.iter().position(|f| {
+                                    matches!(f, Feature::QuoteEdge { side: s, rank } if *s == side && *rank == index)
+                                });
+                                let anchor = anchor.map(|i| i + program.hidden_states - 1);
+                                reset.scale.get(price.axis) == Some(&0.0)
+                                    && reset.shift.get(price.axis) == Some(&expected)
+                                    && anchor.is_some_and(|a| {
+                                        row.is_some_and(|row| {
+                                            row.iter()
+                                                .enumerate()
+                                                .all(|(j, v)| *v == if j == a { 1.0 } else { 0.0 })
+                                        })
+                                    })
+                            }
+                        };
+                        if !valid {
                             return Err(
                                 "edge template's reset does not move the edge by its offset".into(),
                             );
@@ -1728,7 +1775,11 @@ mod tests {
     }
     #[test]
     fn template_price_is_an_exact_positive_tick_offset() {
-        let price = |axis, offset_ticks| Price { axis, offset_ticks };
+        let price = |axis, offset_ticks| Price {
+            axis,
+            offset_ticks,
+            behind_slot: None,
+        };
         let x = information(vec![0.5, 198.0]);
         assert_eq!(price(1, -2).at(&x).unwrap(), 196);
         assert!(price(0, 0).at(&x).is_err(), "not an integer tick");
@@ -1755,7 +1806,11 @@ mod tests {
             commands: vec![TemplateCommand {
                 action: TemplateAction::Post {
                     side,
-                    price: Price { axis, offset_ticks },
+                    price: Price {
+                        axis,
+                        offset_ticks,
+                        behind_slot: None,
+                    },
                     lots,
                 },
                 wealth_links: vec![link()],

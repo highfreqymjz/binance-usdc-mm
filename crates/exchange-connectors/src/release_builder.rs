@@ -1228,7 +1228,8 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 String,
                 TemplateCommand,
                 Vec<(i8, SideState)>,
-                Option<(usize, f64)>,
+                // (axis, shift, anchor axis of a post behind an own order)
+                Option<(usize, f64, Option<usize>)>,
             )> = Vec::new();
             let empty_slot = mode
                 .sides
@@ -1242,7 +1243,28 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     let Some(link) = fill_link.get(&(side, orders.len(), lots)) else {
                         continue;
                     };
-                    for &offset in &g.post_offsets {
+                    // Price-time order (review of #132 P0-C): the first order
+                    // of a side is placed from the book's best; every later
+                    // one strictly behind the side's previous own order, so
+                    // identity rank is price rank and no two own orders of
+                    // a side share a price (FIFO and amend priority loss
+                    // then never reorder them).
+                    let rank = orders.len();
+                    let anchor = rank.checked_sub(1);
+                    let offsets: Vec<i64> = match anchor {
+                        None => g.post_offsets.clone(),
+                        Some(_) => {
+                            let mut behind: Vec<i64> = g
+                                .post_offsets
+                                .iter()
+                                .filter(|o| **o <= 0)
+                                .map(|o| o - 1)
+                                .collect();
+                            behind.dedup();
+                            behind
+                        }
+                    };
+                    for &offset in &offsets {
                         let mut sides = mode.sides.clone();
                         sides[slot].1 = SideState::Order {
                             total_lots: lots,
@@ -1250,7 +1272,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             pending: OrderPending::Place(CommandStatus::Prepared),
                             reduce_only: false,
                         };
-                        let axis = g.edge_axis(side, orders.len());
+                        let axis = g.edge_axis(side, rank);
                         // `post_offsets` are side-relative (negative behind
                         // the touch: a lower bid, a higher ask); the template
                         // price offset is in absolute price ticks.
@@ -1272,13 +1294,18 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                     price: Price {
                                         axis,
                                         offset_ticks: price_offset,
+                                        behind_slot: anchor,
                                     },
                                     lots,
                                 },
                                 wealth_links: vec![link.clone()],
                             },
                             sides,
-                            Some((axis, -(f64::from(side) * price_offset as f64))),
+                            Some((
+                                axis,
+                                -(f64::from(side) * price_offset as f64),
+                                anchor.map(|r| g.edge_axis(side, r)),
+                            )),
                         ));
                     }
                 }
@@ -1319,13 +1346,14 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                                     price: Price {
                                         axis,
                                         offset_ticks: 0,
+                                        behind_slot: None,
                                     },
                                     total_lots: lots,
                                 },
                                 wealth_links: vec![link.clone()],
                             },
                             sides,
-                            Some((axis, 0.0)),
+                            Some((axis, 0.0, None)),
                         ));
                     }
                 }
@@ -1364,7 +1392,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     continue;
                 };
                 let mut reset = identity(dest, d);
-                if let Some((axis, by)) = shift {
+                if let Some((axis, by, anchor)) = shift {
+                    if let Some(anchor) = anchor {
+                        // The new order's edge is the anchor order's edge
+                        // plus the shift.
+                        if reset.couplings.is_empty() {
+                            reset.couplings = vec![vec![0.0; d]; d];
+                        }
+                        reset.scale[axis] = 0.0;
+                        reset.couplings[axis] = vec![0.0; d];
+                        reset.couplings[axis][anchor] = 1.0;
+                    }
                     reset.shift[axis] = by;
                 }
                 specs[mi].interventions.push(InterventionSpec {
