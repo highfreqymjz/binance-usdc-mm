@@ -1,6 +1,8 @@
 # Binance 生产部署：目标架构与当前安装器的差距
 
-本页按照[最终设计 §15–17](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
+本页按照[最终设计 §12–19](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标；多 Agent 文件 Owner 和集成次序见 [AGENT_IMPLEMENTATION_PLAN.md](../docs/AGENT_IMPLEMENTATION_PLAN.md)。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
+
+> **2026-11-16 未关闭阻断：** mm-real-run 当前要求 config.private=false，daemon 对启用 Execution 的进程却要求 private=true；不能靠绕过校验手动启动 Real。#112 修正启动器，#54 核对私有流/账户；原始币种、真实费率与资金权限需要独立验收。mm-shadow-run 默认二进制旧路径与 /opt/mm/current/bin/ 的一致性也由 #112 修正。安装器已有 Shadow/Real/Watchdog，但完成目标 Linux 真实运行/保护/时延验收之前均为 NotVerified，不得据此下单。
 
 ## 最终部署合同
 

@@ -1,6 +1,6 @@
 # 项目协作规则：最终设计是唯一目标
 
-**必须首先阅读 [FINAL_SYSTEM_DESIGN.md](docs/FINAL_SYSTEM_DESIGN.md)**。目标、数学、授权、安全、经济和部署以此为唯一规范；[IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) 只描述代码现状和缺口，[OPERATIONS.md](docs/OPERATIONS.md) 只记录实际运行步骤。旧 issue/PR、测试夹具或过渡源代码不能覆盖最终规范。
+**必须首先阅读 [FINAL_SYSTEM_DESIGN.md](docs/FINAL_SYSTEM_DESIGN.md)**，再阅读 [多 Agent 实施计划](docs/AGENT_IMPLEMENTATION_PLAN.md) 的独占文件 owner、并行批次与交接契约。目标、数学、授权、安全、经济和部署以此为唯一规范；[IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) 只描述代码现状和缺口，[OPERATIONS.md](docs/OPERATIONS.md) 只记录实际运行步骤。旧 issue/PR、测试夹具或过渡源代码不能覆盖最终规范。
 
 ## 唯一完整产品边界（不允许阶段性降级）
 
@@ -15,9 +15,17 @@
 
 ## 实施与验收规则
 
-1. 从最新 `main` 出发，先核对真实调用图、现有 PR、目标设计 §17 和真实运行证据。所有工作都从[唯一总控 Issue #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 的子任务开展，避免重复 roadmap。
+1. 从最新 `main` 出发，先核对真实调用图、现有 PR、目标设计 §17、[Agent 文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md)和真实运行证据。两位 Agent 不得同时写一个文件，#145 重叠文件必须串行集成。所有工作都从[唯一总控 Issue #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 的子任务开展，避免重复 roadmap。
 2. 所有子 Issue 属于**同一个完整交付**，不按 P0–P5 或第一版/第二版开发可上线降级产品；可以按代码 owner 并行工作、短生命周期 PR 逐步集成与最小必要不变量验证，但不存在分期可投产产品；最终代码、统计学习、QVI、真实执行、保护、部署和经济证据同时按 §16 验收。Issue 必须写清绝对经济期限 T、模型合同/后验状态区别、被动做市边界、分量/动作支持及候选内外误差，以及设计条款、修改和删除的确切路径、输入输出和所有权、前置依赖、失效语义与完成判据。修改共享 Core/Connector 接口须审查双方调用；先迁移真实必需能力，再删除旧包，不保留永久兼容壳。
 3. 一个任务一个短生命周期 PR；不得合并过时分支、覆盖其他贡献者工作、以 CI 通过或新增测试数量替代交付。**不运行 CI**；允许 §14.3 的少量真实协议 fixture、固定输入 Core/账务/WAL/恢复不变量的定向核验，结合目标 Linux 按改动风险手动检查真实 Shadow、保护和恢复，保存命令、环境、代码/模型 SHA、结果及未验证项。
 4. 数学公式的适用条件、实际参数的统计识别、生产 Rust 实现的安全正确性和真实账户的经济表现必须分别记录。源码存在≠已完成，Shadow≠实盘 Fill，ACK≠交易所订单终态，停止进程≠零挂单或零仓位。
 5. **真实交易绝不由 Issue、合并、Shadow 成功或自动脚本授权。** 账户、交易对、动作、资本/敞口、最大可接受损失和退出政策必须由用户额外明确批准；禁止规避地区和交易所访问限制。
 6. 目标变更先修改最终设计，再同步 Issue、实现状态、操作说明和代码。只有对应源码/真实证据齐全才可关闭任务；未知记录 `NotVerified` 而非填零。
+
+
+## 并行 Agent 交付与验收（2026-11-16）
+
+- Owner 依 AGENT_IMPLEMENTATION_PLAN.md 第 2 节；交叉修改由总控 #107 先冻结唯一 API 签名和合并顺序，必要时串行。PR 只改自身文件，不能在同一提交中同时搬文件、重做数学和变更 WAL schema。
+- 数学/架构新增核心：每 θ 的 Hawkes H^(θ) 与静默后验生成元、QR-Hawkes 全支持域次临界/有界 baseline、随机事件 Bellman 残差、信念可行域非凸性、唯一固定 T/g 的财富与退出、有效域内不可变共享 Artifact、WAL durable-before-send、现有 Fencing Term 和 Release 实际激活资格。
+- binance_account::binance_mode 已核查 isAutoAddMargin=false 与 auto_recovery 查询；该项补运行中变化/保证金币种验收而非重写。#145 仍为独立 PR，不可用标题充当数学完成证书。
+- 每个 PR/Issue 交付代码 SHA、唯一 owner、设计章节、关键不变量/反例、真实执行过的人工定向核验、最新模型/后验/价值/风险/账户身份及剩余 Unknown。不得运行 CI、策略模拟器或未经批准真实交易。
