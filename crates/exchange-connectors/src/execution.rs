@@ -245,13 +245,19 @@ impl handoff::Sender for Sender<'_> {
         if fingerprint(command)? != self.command_hash {
             return Err("durable command changed".into());
         }
+        // The handoff journaled the attempt before calling: durable, then
+        // the network write, then its receipt (§12.3).
+        crate::stage_marks::stamp(crate::stage_marks::Mark::Durable);
+        crate::stage_marks::stamp(crate::stage_marks::Mark::Send);
         let response = self.client.request(
             &self.wire.method,
             &self.wire.path,
             &self.wire.parameters,
             Some(self.credentials),
             self.timestamp_ms,
-        )?;
+        );
+        crate::stage_marks::stamp(crate::stage_marks::Mark::Ack);
+        let response = response?;
         let payload = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         let complete = response.complete;
         self.response = Some(response);

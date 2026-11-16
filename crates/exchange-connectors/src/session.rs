@@ -453,6 +453,7 @@ impl Session {
                 // Equal model times: a zero-time conditional update for an
                 // event, nothing for a zero interval without one
                 // (`belief_qvi::evidence_step`); never a fault of the feed.
+                crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
                 if !mm_core::joint::belief_qvi::evidence_step(
                     last,
                     received.time,
@@ -469,6 +470,7 @@ impl Session {
                     now_ns: Some(now_ns),
                     log_likelihood: None,
                 })?;
+                crate::stage_marks::stamp(crate::stage_marks::Mark::Belief);
             }
             let id = engine
                 .state()
@@ -488,13 +490,19 @@ impl Session {
                         Ok(Work::DecideContinuous { .. })
                     ))
             {
+                use crate::stage_marks::{Mark, stamp};
                 if self.decision_shadow {
                     *self.shadow_proposal.borrow_mut() =
                         Some(engine.observe_continuous(received, now_ns)?);
+                    stamp(Mark::Qvi);
+                    stamp(Mark::Proposal);
                 } else {
                     let assessment = engine.assess_continuous(&received, now_ns)?;
+                    stamp(Mark::Qvi);
                     if assessment.readiness.admits_send() {
                         engine.decide_continuous(received, now_ns)?;
+                        stamp(Mark::Proposal);
+                        stamp(Mark::Admit);
                     } else {
                         engine.record_continuous_assessment(assessment, received)?;
                         Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
@@ -649,6 +657,8 @@ impl Session {
         apply_ns: u64,
         public_transport: bool,
     ) -> Result<u64> {
+        crate::stage_marks::stamp(crate::stage_marks::Mark::Decode);
+        let private_frame = frame.source.starts_with("private/");
         let repeated = engine.state().public_duplicate(&frame)?
             || engine
                 .state()
@@ -698,6 +708,10 @@ impl Session {
             applied_ns: apply_ns,
             public_transport,
         })?;
+        crate::stage_marks::stamp(crate::stage_marks::Mark::Book);
+        if private_frame {
+            crate::stage_marks::stamp(crate::stage_marks::Mark::Private);
+        }
         if metadata_only {
             self.refresh_health(engine, apply_ns)?;
             return Ok(sequence);

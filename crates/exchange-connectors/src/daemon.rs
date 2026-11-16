@@ -2091,6 +2091,7 @@ pub(crate) fn run_stoppable(
                             )
                             .ok_or("service clock overflow")?;
                         latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
+                        crate::stage_marks::begin_if_idle(now.saturating_sub(record.receive_ns));
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
                         if !record.kind.starts_with("private")
@@ -2438,6 +2439,10 @@ pub(crate) fn run_stoppable(
                 .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog));
             if tick.is_some() {
                 latency.record_since(Stage::DriverTick, ticking);
+            }
+            // The turn's full-chain marks (§12.3), receive → each stage.
+            for (mark, ns) in crate::stage_marks::finish() {
+                latency.record(Stage::of_mark(mark), ns);
             }
             if let Some(Ok(step)) = &tick {
                 crate::runlog::note_step(&runlog, step, engine.state());
