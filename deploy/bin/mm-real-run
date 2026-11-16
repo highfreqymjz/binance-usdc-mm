@@ -21,7 +21,7 @@ esac
 : "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
 ENVIRONMENT=${ENVIRONMENT:-live}
 root=${MM_STATE_ROOT:-/var/lib/mm}
-bin=${MM_BIN:-/opt/mm/bin/exchange-connectors}
+bin=${MM_BIN:-/opt/mm/current/bin/exchange-connectors}
 dir=$root/$instance
 config=$dir/config.json
 
@@ -32,6 +32,17 @@ fi
 if [[ -e $dir/compliance_halt.json ]]; then
   echo "mm-real-run: compliance halt is present; not starting" >&2
   exit 3
+fi
+
+etc=${MM_CONFIG_DIR:-/etc/mm}
+auth=$etc/$instance.authorization.json
+[[ -f $auth ]] || { echo "mm-real-run: no authorization $auth; Real is not started" >&2; exit 77; }
+want=$(python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])); assert a["approved_by"] and a["approved_at"] and a["scope"]; print(a["config_sha256"])' "$auth") \
+  || { echo "mm-real-run: invalid authorization $auth" >&2; exit 77; }
+have=$(sha256sum "$config" | cut -d' ' -f1)
+if [[ $want != "$have" ]]; then
+  echo "mm-real-run: authorization is for config $want, config is $have; Real is not started" >&2
+  exit 77
 fi
 
 paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" <<'PY'
