@@ -198,6 +198,16 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// Read-only status of a running service: its latest Core snapshot
+    /// (`status.json` in the state directory, refreshed at most once a
+    /// second). Never connects to the service or the venue.
+    Status {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Keep printing every second (monitor).
+        #[arg(long)]
+        watch: bool,
+    },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
     Query {
         #[arg(value_enum)]
@@ -773,6 +783,17 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
+        Mode::Status { state_dir, watch } => loop {
+            let path = state_dir.join("status.json");
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let status: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid status.json")?;
+            write_json(&mut std::io::stdout().lock(), &status)?;
+            if !*watch {
+                break Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        },
         Mode::Query {
             query,
             client_id,

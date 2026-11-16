@@ -1472,6 +1472,11 @@ pub(crate) fn run_stoppable(
     );
     watch.observe(&runlog, engine.state(), base_ns);
     alert_watch.observe(&alerts, engine.state());
+    // Read-only status for operators (final design §15.7): a Core snapshot
+    // written atomically at most once a second; readers never touch the
+    // process or its control socket.
+    let status_path = state_dir(&config).join("status.json");
+    let mut status_written: Option<Instant> = None;
     if decision_shadow && config.model_release.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
@@ -2523,6 +2528,10 @@ pub(crate) fn run_stoppable(
             alert_watch.observe(&alerts, engine.state());
             latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
             latency.flush_if_due(&runlog);
+            if status_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                status_written = Some(Instant::now());
+                let _ = write_status(&status_path, engine.state());
+            }
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while
                 // preserving deadline turns and waking immediately on evidence.
@@ -2996,6 +3005,16 @@ pub fn clear_operator_halt(
     })
 }
 /// Directory holding `compliance_halt.json`: next to the core WAL.
+/// `status.json`: the kernel's status snapshot, through a temporary file and
+/// a rename so a reader never sees half of it. Diagnostic only: a failure
+/// changes nothing in the service.
+fn write_status(path: &Path, state: &mm_core::engine::State) -> Result<()> {
+    let status = mm_core::status::snapshot(state, state.clock_ns)?;
+    let bytes = serde_json::to_vec_pretty(&status).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.new");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
