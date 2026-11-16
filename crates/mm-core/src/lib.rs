@@ -1,5 +1,6 @@
 //! Shared market-making kernel. No exchange protocol or networking dependency.
 pub mod decimal;
+pub mod learning;
 pub mod rules;
 pub type Result<T> = std::result::Result<T, String>;
 pub use crate::decimal::{

@@ -1477,6 +1477,10 @@ pub(crate) fn run_stoppable(
     // process or its control socket.
     let status_path = state_dir(&config).join("status.json");
     let mut status_written: Option<Instant> = None;
+    // Own-order learning evidence (final design §9.2): its own durable store.
+    let mut learning =
+        crate::learning_store::Store::open(state_dir(&config).join("learning"), base_ns)?;
+    let mut learning_reported = 0u64;
     if decision_shadow && config.model_release.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
@@ -2531,6 +2535,30 @@ pub(crate) fn run_stoppable(
             if status_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 status_written = Some(Instant::now());
                 let _ = write_status(&status_path, engine.state());
+            }
+            {
+                let records = engine.take_learning();
+                if let Err(reason) = learning.append(&records) {
+                    learning.dropped += records.len() as u64;
+                    runlog.emit(
+                        crate::runlog::Event::new(
+                            crate::runlog::Category::Process,
+                            crate::runlog::Reason::RunlogDropped,
+                        )
+                        .detail(&format!("learning evidence store: {reason}")),
+                    );
+                }
+                if learning.dropped > learning_reported {
+                    learning_reported = learning.dropped;
+                    runlog.emit(
+                        crate::runlog::Event::new(
+                            crate::runlog::Category::Process,
+                            crate::runlog::Reason::RunlogDropped,
+                        )
+                        .value("learning_records_dropped", learning.dropped)
+                        .detail("learning evidence store at its cap or failing"),
+                    );
+                }
             }
             if drained == 0 {
                 // A short bounded park avoids an unbounded idle spin while
