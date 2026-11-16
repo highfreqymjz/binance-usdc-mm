@@ -1024,7 +1024,7 @@ impl Execution {
                         .checked_sub(program.hidden_states - 1)
                         .and_then(|i| program.binding.features.get(i));
                     let edge =
-                        matches!(feature, Some(Feature::QuoteEdge { side: s }) if *s == side);
+                        matches!(feature, Some(Feature::QuoteEdge { side: s, .. }) if *s == side);
                     if !edge
                         && !matches!(
                             feature,
@@ -1225,7 +1225,7 @@ impl Execution {
                     Feature::SlotPrice { side: s, index } => {
                         i64::from(*s) == side && *index == rank
                     }
-                    Feature::QuoteEdge { side: s } => i64::from(*s) == side && rank == 0,
+                    Feature::QuoteEdge { side: s, rank: r } => i64::from(*s) == side && *r == rank,
                     _ => false,
                 }) {
                     return Err(
@@ -1307,7 +1307,7 @@ impl Execution {
                 .checked_sub(hidden_offset)
                 .and_then(|i| features.get(i))
             {
-                Some(Feature::QuoteEdge { side }) => Some((*side, state)),
+                Some(Feature::QuoteEdge { side, .. }) => Some((*side, state)),
                 _ => None,
             }
         };

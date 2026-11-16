@@ -11,6 +11,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+fn is_first_rank(rank: &usize) -> bool {
+    *rank == 0
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Feature {
     SlotPrice {
@@ -49,14 +52,19 @@ pub enum Feature {
         index: usize,
     },
     /// Mark-relative edge of one side's quote, in ticks:
-    /// `side * (official mark - price)`, where the price is that of the live
-    /// order in the side's first slot, or the side's best price in the
-    /// canonical book while the side has no live order. Positive: the quote
-    /// is on the favourable side of the mark (a bid below it, an ask above
-    /// it). The coordinate a template posts from and the price an own fill is
-    /// booked at (`compile::EdgeWealthAttachment`).
+    /// `side * (official mark - price)`, where the price is that of the
+    /// side's live order of rank `rank` (orders of a side ranked by order
+    /// identity, as in the execution catalog), or the side's best price in
+    /// the canonical book while the side has no live order of that rank.
+    /// Positive: the quote is on the favourable side of the mark (a bid
+    /// below it, an ask above it). The coordinate a template posts from and
+    /// the price an own fill of that rank is booked at
+    /// (`compile::EdgeWealthAttachment`). One axis per rank carries every
+    /// live order's own price: no ladder or common-offset assumption.
     QuoteEdge {
         side: i8,
+        #[serde(default, skip_serializing_if = "is_first_rank")]
+        rank: usize,
     },
 }
 /// Receding-horizon clock of a time-homogeneous release (audit A8 time
@@ -221,7 +229,7 @@ pub fn observed_values(
                     0.0
                 })
             }
-            Feature::QuoteEdge { side } => {
+            Feature::QuoteEdge { side, rank } => {
                 if ![-1, 1].contains(side) {
                     return Err("invalid quote edge side".into());
                 }
@@ -234,7 +242,7 @@ pub fn observed_values(
                     / tick;
                 let live = super::parametric::Slot {
                     side: *side,
-                    index: 0,
+                    index: *rank,
                 }
                 .order(state)
                 .ok()

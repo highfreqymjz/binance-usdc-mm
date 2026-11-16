@@ -323,8 +323,7 @@ pub fn evidence_step(start: f64, end: f64, label: Option<&str>, scheduled: bool)
         (None, _) => Ok(false),
         (Some(_), false) => Ok(true),
         (Some(_), true) => Err(
-            "two scheduled batches at one model time: the release has no joint law for them"
-                .into(),
+            "two scheduled batches at one model time: the release has no joint law for them".into(),
         ),
     }
 }
