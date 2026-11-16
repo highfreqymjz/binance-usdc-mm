@@ -1982,6 +1982,8 @@ pub fn calibrate(
         }
     }
     let mut report = Report {
+        action_evidence_sha256: None,
+        action_scores: vec![],
         dataset_sha256: dataset_sha256.clone(),
         plan_sha256,
         calibration_version: String::new(),

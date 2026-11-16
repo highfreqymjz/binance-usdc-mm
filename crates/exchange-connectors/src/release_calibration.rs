@@ -507,6 +507,9 @@ pub fn calibrate(
         return Err("unknown training dataset format".into());
     }
     if let Some(generator) = &plan.generate {
+        if plan.qualification.is_some() || action_evidence_bytes.is_some() {
+            return Err("generated releases do not yet support own-order qualification; use a template calibration".into());
+        }
         if plan.template.is_some()
             || !plan.diffusion.is_empty()
             || !plan.mean_reverting.is_empty()
@@ -854,9 +857,10 @@ pub fn verify_calibration(
     release: &mm_core::contracts::ModelRelease,
     plan: &Plan,
     dataset_bytes: &[u8],
+    action_evidence_bytes: Option<&[u8]>,
 ) -> Result<()> {
     use mm_core::joint::controller::fingerprint;
-    let (build, _) = calibrate(plan, dataset_bytes)?;
+    let (build, _) = calibrate(plan, dataset_bytes, action_evidence_bytes)?;
     if build.prior_evidence_hash != release.prior_evidence_hash {
         return Err("calibration evidence: the dataset is not the release's prior evidence".into());
     }

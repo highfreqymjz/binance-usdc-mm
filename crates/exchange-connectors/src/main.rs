@@ -72,6 +72,8 @@ enum Mode {
         /// The calibration plan it was calibrated with.
         #[arg(long, required_unless_present = "structural_only")]
         plan: Option<PathBuf>,
+        #[arg(long)]
+        action_evidence: Option<PathBuf>,
     },
     /// Offline: fit declared release parameters from a compatible exported
     /// dataset (`release_calibration::Plan` + `export-training` Dataset).
@@ -466,6 +468,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             structural_only,
             dataset,
             plan,
+            action_evidence,
         } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
             let release: mm_core::contracts::ModelRelease =
@@ -483,6 +486,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                     &release,
                     &plan,
                     &read_bounded(dataset, cli.maximum_bytes)?,
+                    action_evidence
+                        .as_ref()
+                        .map(|p| read_bounded(p, cli.maximum_bytes))
+                        .transpose()?
+                        .as_deref(),
                 )?;
                 release.verify_rebuild()?;
             }
@@ -553,6 +561,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_new_json(
                 plan,
                 &Plan {
+                    qualification: None,
                     template: None,
                     holdout_fraction: generator.holdout_fraction,
                     generate: Some(generator),
