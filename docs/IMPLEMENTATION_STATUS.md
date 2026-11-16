@@ -1,92 +1,58 @@
-# 实施状态：目标与当前 main 的真实差距
+# 实施状态（2026-11-16）：已合并源码与证据分级
 
-本页部分真实运行记录依据 2026-11-15 分支 `feat/107-one-shadow` 与当时东京 Shadow 实测（见文末），**不是后来文档提交所证明的新 Rust 功能**；在这些证据中未连接真实账户、未发送任何订单。具体实现结论必须绑定对应实际代码 SHA、分支与目标机，不能把未合并 PR 当作 main。此处所有“已存在”仅指源码结构/入口存在；不能自动提升为可用、已校准、已实测、可盈利。唯一最终目标是 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)。
+唯一目标规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)；多 Agent 唯一写入责任、并行批次与验收包见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)；总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。本页只是**现状快照**，不改变最终设计，也不是资金授权。历史目标机数据不可套用到新代码。
 
-## 目前仍存在的代码及缺口
+## 本次审查身份
 
-| 系统边界 | 代码已存在 | 相对最终设计尚未完成 |
+- 起始 main：00cde1428e5fb771acdcb0cf405b1c7ddabd004c；设计更新提交 3e81256721150f5a69fd67df18d5b8d517a2b0f3；并行计划提交 34317a6889c61f441940b2af017f4e71418108a3。Agent 开工必须重新 fetch 最新 main/PR，以上 SHA 是本次审查来源，不是永久基线。
+- 未合并 [PR #145](https://github.com/highfreqymjz/binance-usdc-mm/pull/145)，head 776e5b650558cd072abf38f76e60b14ab45c3cb2；A1 共同因子、A3/A4、可变间距、Trade-ID 配对、隐藏生效及部分风险修复**不能当作已进入 main**。
+- 目标东京服务器只有较早 2026-11-15 **没有 ModelRelease 的 public Shadow** 记录（下方历史附录）；没有经本次查阅确认的最新代码 + 完整 ModelRelease + QVI Shadow + P99.9 完整报告。
+- 没有经本次查阅证实的 Real 真账户 Maker=0、所有订单/保护/核账安全验收，也没有可清算财富盈利证据。所有未实测项保持 NotVerified。
+
+## 当前功能与最终缺口
+
+| 模块 | 已有代码（不代表实测通过） | 待关闭 Issue |
 |---|---|---|
-| Cargo workspace | 只有 `mm-core`、`exchange-connectors` 两个 crate；`mm-sim` 已删除，必要的导出/校准迁入 `exchange-offline` | — |
-| 公开 Binance | 协议/WS/REST、Snapshot/Delta、部分账户查询、Session、Canonical Book、WAL 和 Recorder | 所有能够通过 Binance 官方 API 获取的动态规则/费用/资金/订单/低频事实没有完成统一的来源/有效性/缺失处置准入 |
-| Shadow 现状 | 唯一 `shadow` 模式 + 唯一 `mm-shadow-run`/`mm-shadow@`：无 Release 时只读采集，runlog 与退出报告写 `ModelUnavailable`；有 SHA 绑定 Release 时 no-send QVI 候选写 runlog；`real`为 Real 入口 | 完整联合 Release 缺真实校准及误差证据，所以目前只能以 `ModelUnavailable` 只读运行；60 秒滚动日志未做 |
-| QR-Hawkes / Bayesian / QVI | 联合观察/后验/局部控制、显式联合参数假设、固定 T 价值、按动作 Readiness、结构化多层执行目录与库存/资金/风险代码已有接口 | 真实可识别的参数假设权重、动作条件执行-价格-财富核和完整继续价值仍须用实际自身订单证据校准；源码接口完成不等于目标 Linux 或 Real 实证验收 |
-| 参数及模型发布 | `exchange-offline export-training / calibrate-release / build-release / verify-release`（不含发送入口）；构建、`verify-release`、Shadow/Real 安装共用 Core `ModelRelease::admit`：需要 `calibrate-release` 从自身留出拟合写入的真实数据分量资格（Hawkes 对 Poisson、延迟对先验、观测程序对模板等不劣于基线）、全部已知误差；风险 Release 另需联合假设、结构化动作、固定 T、历史观测律、逐动作真实执行资格以及受限/门控价值。Session 的旧结构硬门（隐藏状态数、HawkesMark/Queue 项）已删除。资格绑定 dataset/plan/report sha256，`verify-release --dataset --plan` 重算校准核对；缺少声明基线分数即 Unknown；任一风险动作缺自身订单资格的 Release 仅诊断，运行时不开新增风险 | 生成式构建（`release-plan` + `calibrate-release` 的 `generate`）可从真实公开证据生成整个多档程序：顺序执行目录、每档价格轴、共享扫单成交、指令进度、缺口/延迟成交观测律、固定 T 与远端界、计算出的误差项；物理转移出目录即报错（按构造闭合）。自身排队、延迟、成交后位移仍是声明先验，所以只能诊断。仍需从实际订单未成交生存/策略性删失、部分成交、CancelPending、通知延迟、成熟价格与净财富数据生成动作资格和匹配 continue value；公开 L2 无法提供未下单的自有 Fill/queue 标签；多档规模在目标机上的求解未验证 |
-| Real 执行 | 真实 Binance 下单接口、账户/私有流、命令 FSM、WAL/fencing、watchdog 与部分恢复代码 | 实际账户手续费、限制、真实自有成交/取消竞态、Deadman、全面 Cancel All/条件订单、UNKNOWN、重启、独立保护与残余仓位退出未获端到端验收 |
-| 延迟和日志 | 原始证据和运行日志/WAL、目标主机部署脚手架 | 全阶段 receive→proposal→send/ACK 计时、P99/P99.9、60 秒滚动 Debug、独立 Incident Bundle/自动误差归因未完成 |
-| 部署 | 单 Shadow launcher/unit；`mm-install.sh` 只装 `exchange-connectors`、`exchange-offline` 与脚本；`mm-mkconfig.py` 可写入标明为运维假设的 Shadow 费率表 | 受权 Real、不可变版本包、独立 watchdog 安装升级闭环未完成 |
-| 代码清理 | 已删除 `mm-sim`、`venue_double`、虚拟执行 E2E/kill 测试、合成 Release fixture 及其测试、数值 Oracle 测试、`core-kernel`/`core-model`、合成示例、`scripts/`、`deploy/tests/`、`tools/market-census`、`RUNTIME_BOUNDARIES.md`；回环/合成场景测试（bounded_recovery、stream loopback、reconnect budget、egress_halt、session_ingest、replay_acceptance、hot_path_performance、observed_kernel）；旧格式兼容（`BMMWAL01` WAL、checkpoint state-v1..v11、无 schema Release、旧 CTMC 包装、`observation_bridge` 与旧 `batch_signature`，取自 PR #105） | 保留：官方文档协议帧、真实录制帧、WAL/journal 恢复、费率合同、出站门控、safe_exit 等 Core 安全不变量；`examples/binance-service.json` 等合成配置仍被源码内单元检查引用 |
+| 两 crate/模式 | mm-core + exchange-connectors；Shadow/Real/Watchdog 与不可变安装脚本；mm-sim/CI 已移除 | #91 不可变模型共享及精简；#109/#112 正确启动权限和发布 |
+| Core 事务 | 单写者、State.clone、Raw/Core WAL 屏障、Risk/Routine/Safety 与 Group Commit | #91/#54 保持 WAL 序列语义的 Artifact 共享、恢复与目标机 sync 尾延迟 |
+| Binance Facts | 公共 L2、市场/账户 REST、auto_recovery；binance_mode 已硬拒绝 autoAddMargin!=false | #108 全动态来源/失效、外部配置修改、marginAsset/账户；#55 因果多来源 |
+| 联合模型 | Hawkes、有限后验、生存漂移、Release Builder；#145 有进一步隐藏执行与配对修复 | #96/#55 单一 K、H^(θ)、无消息条件观察、部分 Fill/通知、真实统计资格 |
+| QVI | Fixed T、V/Ŵ/Û、残差、数值生成元及候选框架 | #110/#56 A1–D2 全部适用条件、冲量时机/随机步数、非凸合法域、完整多档/多数量和 scope gap |
+| 财富/路径风险 | 自融资账务、费用/Funding、部分风险锁存、当前退出深度门槛 | #58/#110 联合 Mark/库存/保证金首次越界/强平、真实终端 T 后 g 的上下界 |
+| 自身学习 | 公共 export-training、真实 export-action-evidence、动作留出及成熟标签代码 | #96/#111 真实联合经济资格、删失/条件价格，二元 Fill 评分不足以证明完整动作 |
+| Execution | 命令 FSM、Sender、Authority.guard、Watchdog/Deadman/恢复基础 | #54 端到端远端 UNKNOWN/fencing/核账；#112 Real launcher private 配置矛盾 |
+| 日志与性能 | Stage marks、Value-only、一些缓存，60 秒 Incident Ring | #91 深度复制消除；#111 普通 Debug/长久学习恢复/P99.9；#110 离线节点与 RSS |
+| Release | verify-release、Immutable deploy、模型/值/证据哈希 | #112/#96 时间/状态/资格覆盖与旧订单迁移原子激活；最新 Linux Shadow 验收 |
+| 总交付 | §16 全局准入合同和全部开放 Issue | #107 全部源码 SHA、数学、统计、Linux/账户/保护证据同时关闭 |
 
-## 不得使用的验收替代品
+## 已有能力与新增任务的明确区分
 
-- 不能用合成市场、Paper 账户、虚拟 ACK/Fill/订单、回测 PnL、独立 Oracle/Replay/Fault Harness 或刚好能通过测试的简化 Release 声称生产链完成。
-- Mathematica 证明只能支持数学命题，不能证明 Rust/协议/状态机/真实账户已正确。必要生产 Core 的数值守恒、硬安全拒绝与 WAL 恢复仍必须在真实目标环境核验。
-- Shadow 候选成交量、报价触达、假设 markout 不算账户实际交易、真实费用后盈利或容量。
-- **Maker 费率必须由实际账户查询且为零**；不能用 Binance 宣传、fixtures、默认数值替代。其他动态 Binance 数据依 §2 获取。
-- 用户未批准资金/风险/退出方案前，任何 GitHub issue、PR、Shadow 结果不允许真实下单。
+1. binance_account::binance_mode() 已检查 canTrade、one-way、single-asset、ISOLATED、isAutoAddMargin=false；auto_recovery::Proof 调用真实 AccountConfig 和 SymbolConfig。剩余为运行中账户变化、新鲜度及 marginAsset/逐仓资产的真实核验，**不要重造模式校验器**。
+2. fencing.rs 已有独占文件锁、Term/Lease、Authority::guard；异步发送再次 guard。剩余是远端可能已发送请求的安全语义和锁持有/延迟实测；不复制一套 mmap epoch。
+3. Journal 已有有界 Group Commit 与 Raw→Core 屏障；durable_sync 调用 sync_all。是否要独立异步 WAL writer 要先看真实 P99.9，不得一律给 Cancel/Reduce 豁免持久化。
+4. #145 的修复未进 main；定理证明、数值差异估计、现实模型统计资格和完整系统经济准入是四种不同证据。
+5. Engine::commit 事务式克隆 State，State 当前包括大型 Artifact/ValueFunction。存在模型规模相关深拷贝源码风险，但尚未实测具体毫秒；建议 #91 先保留事务并共享不可变 Release。
 
-## 同次完整交付的责任与未完成项（不是分阶段版本）
+## Issue / 多 Agent 任务索引
 
-**一次性最终目标由 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 管理，所有活跃子 Issue 必须与最终 §16 同时通过验收，不允许先上线固定模型/高成交量/单手或虚拟策略作为替代。** 当前已存在的代码与服务器实验仅证明其实际覆盖的行为，不能按先前 P0–P5 递进把部分子系统称为已交付产品。
+| Issue | 唯一职责 |
+|---|---|
+| [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91) | 代码所有权、共享不可变 Artifact、旧代码收敛 |
+| [#108](https://github.com/highfreqymjz/binance-usdc-mm/issues/108) | 实际交易所权威事实、来源/有效期、账户配置 |
+| [#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55) | 完整 Canonical/因果观察入口 |
+| [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96) | 单一联合 K、长期 Bayesian 与真实执行学习 |
+| [#110](https://github.com/highfreqymjz/binance-usdc-mm/issues/110) | 净财富 QVI、全动作、数值界、模型计算性能 |
+| [#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58) | 单一自融资财富、路径风险与终端 g |
+| [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) | Durable/Execution/UNKNOWN/Fencing/Watchdog |
+| [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111) | 60 秒 Debug、真实长期订单证据和尾延迟 |
+| [#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109) | 一个硬无发送的完整 Shadow |
+| [#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) | Linux 发布、身份/激活、升级/回滚 |
+| [#56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) | 定理、反例、有限 Core 不变量与独立验收 |
+| [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) | §16 总控和证据齐全后的最终关闭 |
 
-- [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91)：确认旧模拟/第三 crate 清理及生产学习/恢复功能唯一 owner。
-- [#108](https://github.com/highfreqymjz/binance-usdc-mm/issues/108) + [#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55)：真实 Binance 完整可得多档/账户/费用、因果观察和全量输入。
-- [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)：Hawkes 保留、真实自身成交/未成交删失、联合 Z/Θ 后验、前瞻资格和匹配 continue value 原子更新。
-- [#110](https://github.com/highfreqymjz/binance-usdc-mm/issues/110)：唯一净财富 Semi-Markov Bellman/QVI，完整多档/多量/层数/TTL/库存联合动作与 4096 模式爆炸修正。
-- [#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109)：唯一真实 no-send Shadow 与 ModelUnavailable。
-- [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) + [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111)：真实执行/FSM/WAL/Watchdog/全面撤险，长期真实订单学习样本、60 秒 Debug 与事故/延迟。
-- [#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) + [#56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) + [#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58)：完整 Linux 发布与模型版本安全、数学/真实协议验收、实际净财富与学习资金账务。
+## 历史真实目标机运行证据（严格限定到当时环境）
 
-## 2026-11-15 晚：准入、数值证书、恢复与发送门（#121–#125 及本 PR）
-
-源码状态，不是目标机或真实账户证据；未部署、未访问账户、未下单。
-
-- **统一准入（#121）**：构建、`verify-release`、Shadow/Real 安装只用 Core `ModelRelease::admit`。分量资格绑定原始证据清单、数据集、校准计划和拟合报告的 sha256；`verify-release --dataset --plan` 重算校准要求一致；Hawkes 需留出期时间重标检验（均值在 1 的两个标准误内）；声明基线却无基线分数即 Unknown。任一风险动作缺真实自身订单资格的 Release 只做诊断，运行时不开新增风险。
-- **网格外动作（#122）**：非有限数值一律报错；Ŵ 不丢动作（越界即失败，需扩网格）；V/Û 只丢风险动作并计数，有排除即该候选价值 Unknown；Û 的动作集包含 Ŵ 的动作集。
-- **会话残差账本（#123）**：内核状态记录本授权期已用的 Σρ⁺，每次复核只能用剩余的 D = B_V + B_W；重启、同一 T 下换模型不清零。
-- **恢复（#124，待合并）**：Shadow 有保留统计快照时按已有的验证流程（身份、因果覆盖、历史重滤、原子激活）自行重新激活，失败即 ModelUnavailable 并冻结，不从先验重来；Real 仍须先干净核账。`ReplaceObservedModel` 的投影与历史重滤迁移在内核核验前一律拒绝。
-- **同一模型时间（#125，待合并）**：Core、在线、重滤、导出、评分共用 `evidence_step`：有事件标签的同时刻观测做零时间条件更新，无事件的零长度区间跳过，不再因同时刻观测判模型故障。
-- **发送三条通道（本 PR）**：`admits_send` 取代 `can_trade`：新增风险需五项全部就绪；不发命令的等待必须让现有活动/在途/未知订单的可达敞口仍在硬风险合同内，否则判 ProtectiveActionRequired；撤单/减仓只要求整组计划的合法执行前缀和已核对仓位。
-
-## 2026-11-15 最终数学定稿与 PR 分支边界
-
-- [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 已明确用户授权的**绝对终点 T、清算 g、Post-only/Maker 被动经营边界、方向/持仓时限与风险余额 r**。这些是数学与目标要求，**不是**本仓库已经在目标服务器实现或验收的事实。
-- 同一固定模型语义 `M` 下收到真实市场/自身订单、部分成交或未成交，后验 `b(Z,Θ)` 正常移动并直接评价适用域内 `V^M(t,X,b,r)`；只有模型/后验表示/支持域、授权 T/g、风险合同等变化才需要新继续价值资格与未决订单信念迁移。这与现有点估计静态 Release 的部分实现可能不同，仍是待完成接口。
-- 本轮修订前 main 为 `60234d1`；本轮的 GitHub main **文档提交**不会证明 Rust `Clock.decision_time` 的滚动时钟与固定 T 一致、真实学习闭环已实现、模型更新已安全接入或 Real 已获真实资金资格。上述项目目前均为 `NotVerified`。
-- [草稿 PR #115](https://github.com/highfreqymjz/binance-usdc-mm/pull/115) 截至本次核查为 **Draft／Open／未合并**。PR 描述的结构硬门删除与部分真实留出评分仅属于该分支及指定分量；不能在 main 状态表中按已合并计，也不能由单一市场/延迟分量资格推导自身多档 Fill/条件价格/完整资金与动作域资格。
-- 分别验收市场统计资格、实际自有订单/主动取消条件删失/条件 markout 的真实动作覆盖、可清算财富及方向风险、候选内部值差误差和候选外未知 scope gap。无新增单须区分 `EconomicWait / ModelUnavailable / OutOfDomain / AuthorizationDenied / ProtectiveActionRequired`，不能统一解释为没有盈利机会。
-
-## 2026-11-15 Readiness／恢复合同补充与实现缺口
-
-最终设计 §9.7–9.9 已补充用户确认的按动作 Readiness、未知历史价值误差、联合参数/β记忆一致性、版本兼容统计状态恢复及同模型内无需重发 Release。绝对 T/g、真实资金授权和所有安全边界不变。
-
-本分支已删除 `session::warm`、`ModelRecovery.warmup_ns/maximum_rewarms` 和 `Artifact::rewarm` 的先验重置入口。缺口、物理时间断裂及不相容恢复不靠等待解除；保护性取消/核账不受统计等待门约束。每个候选记录 Observation/Belief/Value/Action/Authorized 证书及 `EconomicWait / ModelUnavailable / OutOfDomain / AuthorizationDenied / ProtectiveActionRequired` 分类；风险动作缺任一项即不提交，但不误记为 ModelFault。
-
-清理审计基准 main@e6a6795：两 crate 源目录共59,363物理行（含内嵌单测/注释/空行），独立Rust测试5,473行，Rust共64,836行；受Git跟踪的文本70,339行，不含二进制/构建产物/Git历史。对比 aac3794 文本111,542行，净减41,203行。`mm-sim`、venue_double、重复Shadow、旧Replay/Oracle/CI已移除；#91包含的固定特征/结构硬门/模式上限和真实学习/恢复/发布闭环仍未闭合，不能以代码量下降判完成。
-
-## 证据声明
-
-开发分支 `fix/54-statistical-restart-20261115` 已实现重启前的非激活统计快照：保存模型/制品身份、后验坐标（含模型内记忆）、模型时间、Core 来源水位、似然和风险余额；重启后仍清空活动后验/旧 Proposal/私有健康，Attempted 仍变为 UNKNOWN，仍需核账。保留的 Core 来源水位不自动证明模型已消费每条消息，更不证明停机期间没有事件。Session 与 Core 的旧先验重置入口不能绕过此待验证恢复。退出报告如实显示 ModelUnavailable。
-
-本分支整合统计快照，并区分 Core 已提交水位与最后成功条件更新的 `continuous_sources`。两套水位与原模型制品身份一起保留；β、mark scale、事件通道由 `MemoryBasis`、逐参数假设证据 hash 和完整模型指纹约束。缺口识别及迟到历史成交具有独立发布观测律；在支持范围内按 journal 的本机可用顺序完整重滤并核对当前执行签名、风险余额和水位后重新激活，不支持则继续冻结且不重置先验。模型换版必须原子绑定旧制品、旧后验、已消费水位及明确的历史重滤/认证投影证据。State schema 为15、Release schema 为3，固定 checkpoint 相应更新，旧版本不静默解码。未部署、未访问账户或执行订单。
-
-## 真实数据与模型身份底座：本分支边界
-
-基于 `main@7356b56`（已含 #116/#117 的 MemoryBasis 与非激活统计快照）。#115 未合并，自动构建/安装脚本未运行；这不是完整系统的 Linux Shadow 验收，也不关闭 #108/#55/#96。
-
-| 边界 | 已实现 | 支持范围及未知 |
-|---|---|---|
-| 公开来源 | depth、aggTrade、bookTicker、mark 分源；epoch、原生 ID/parent/U、E/T 语义、receive、连接、raw/规范化 hash 入 Core | 完整 L2 仍是聚合深度，不识别自身队列或撮合生效时间 |
-| 时钟 | 取单调 receive 时采真实 wall；未记录则 Unknown（Frame 的 0）；mark T 仅作 nextFunding；server time 保存 offset 区间 | 不由时间戳推出 20ms 生效延迟；Unknown 不填 receive |
-| 规则 | 生产公共 worker 经原 broker 查询 exchangeInfo/time，原始响应进 evidence WAL；Session 验规则后统一 Frame 入 Core；账户恢复的规则读取和周期 clock 也保留身份 | 未提供未来有效期则 None，不声称永久有效；实际账户/手续费仍受原权限与核账合同约束 |
-| 幂等与补收 | 每源持久化至多256个原生 ID/hash；重复不重复学习；冲突锁模型；近期遗漏 aggTrade 记为历史引用，不改当前 trade 或过去策略 | 窗口外旧事件无法识别时明确拒绝，要求重建；不声称任意长历史已恢复 |
-| 盘口重建 | 快照先验证 U≤snapshot≤u，再验证 pu；重复旧深度可重建新快照，但不重复计入模型；重建前不报价，沿用协议 deadline | 修复当前盘口不等于补齐 Hawkes 历史，history_incomplete 不靠新数据或等待消失 |
-| 提交/过滤 | Core 已提交后不回滚解析/成交去重游标；成功过滤才移动模型水位；缺口不当作无消息生存；补收后仅在 Release 明确支持缺口/历史成交观测律时重滤；每次候选记录后验/水位/价值/动作/授权证书 | 真实参数权重与自身订单资格仍须由实际数据生成，源码资格合同不能替代运行证据 |
-
-Funding 预测精确保存 atoms/scale、E 与下次结算时间，不写现金、不产生自身 Fill。来源元数据、规则/clock 响应、重复/历史引用及重复深度重建不冒充额外随机市场事件。启动只报告 `ModelConfigured`，不提前报告 `ModelReady`。
-
-定向核查覆盖官方协议 fixture、重复/冲突、近期补收、重启/checkpoint、深度重建不重复学习、Funding 非现金、协议等待截止和源缺口，并保留 Core safe_exit、WAL/journal 与 Hawkes MemoryBasis 核查。目标 Linux 全链路运行/尾延迟、真实账户资格为 **NotVerified**；按用户要求，完整系统统一验收前不部署。
-
-目前**没有证明完整 ModelRelease 已经用真实联合市场/自有执行样本校准、Shadow 连续运行达到目标尾延迟、Real 能在所有故障下核验清除残单、净收益经过真实账户验证**。真正的运行结果必须附代码 SHA、模型身份、目标服务器和账户允许范围，按实际证据更新本页，不能用文档提交代替。
+历史开发分支/草稿 #115 的行为不能自动用于现在 main；相关背景见 [INTEGRATION_REVIEW_20261115.md](INTEGRATION_REVIEW_20261115.md) 及 GitHub 对应 SHA。以下原始历史记录仅供识别待复现的目标机真实情况，不是最新模型通过的依据。
 
 ## 目标服务器实测（2026-11-15，东京 Lightsail，2 核 / 1.9 GB）
 
