@@ -29,10 +29,9 @@ ExecStart=/opt/mm/current/bin/mm-real-run %i
 ExecStop=/opt/mm/current/bin/mm-real-stop %i
 TimeoutStopSec=300
 KillMode=control-group
-# Restart after a crash or error exit. A clean stop exits 0 and is not
-# restarted. Do not restart on compliance halt (3) or stream throttle (75) or
-# config refusal (78): those need manual intervention before any restart.
-Restart=on-failure
+# Real restarts require operator reconciliation and renewed authorization;
+# the independent watchdog handles failure takeover.
+Restart=no
 RestartSec=30
 RestartSteps=5
 RestartMaxDelaySec=600

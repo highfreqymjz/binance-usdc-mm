@@ -104,6 +104,7 @@ fi
 
 # Immutable Release directory: releases/<sha>/bin/ + manifest.json.
 sha=$( (sha256sum "$bin" 2>/dev/null || shasum -a 256 "$bin") | cut -d' ' -f1)
+offline_sha=$( (sha256sum "$offline_bin" 2>/dev/null || shasum -a 256 "$offline_bin") | cut -d' ' -f1)
 release_dir=$prefix/releases/$sha
 current=$prefix/current
 
@@ -111,7 +112,7 @@ mkdir_if_missing 0755 "$prefix/bin"
 mkdir_if_missing 0755 "$release_dir/bin"
 put 0755 "$bin" "$release_dir/bin/exchange-connectors"
 put 0755 "$offline_bin" "$release_dir/bin/exchange-offline"
-for f in mm-shadow-run mm-shadow-stop mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
+for f in mm-shadow-run mm-shadow-stop mm mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
   put 0755 "$repo/deploy/bin/$f" "$release_dir/bin/$f"
 done
 # Manifest: binds code SHA to this Release. The model SHA and risk mandate
@@ -126,7 +127,7 @@ manifest=$manifest_dir/MANIFEST
   echo "  \"release_dir\": \"$release_dir\","
   echo "  \"binary_sha256\": \"$sha\","
   echo "  \"exchange-connectors\": \"$sha\","
-  echo "  \"exchange-offline\": \"$sha\","
+  echo "  \"exchange-offline\": \"$offline_sha\","
   echo "  \"commit\": \"$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)\","
   echo "  \"installed\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
   echo "}"
@@ -140,7 +141,7 @@ run ln -sfn "$release_dir" "$tmp_link"
 run mv -f -T "$tmp_link" "$current"
 
 # Shared runtime binaries (launchers) live under current/bin.
-for f in mm-shadow-run mm-shadow-stop mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
+for f in mm-shadow-run mm-shadow-stop mm mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
   run ln -sfn "$current/bin/$f" "$prefix/bin/$f"
 done
 
