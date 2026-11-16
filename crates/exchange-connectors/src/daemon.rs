@@ -1478,8 +1478,9 @@ pub(crate) fn run_stoppable(
     let status_path = state_dir(&config).join("status.json");
     let mut status_written: Option<Instant> = None;
     // Own-order learning evidence (final design §9.2): its own durable store.
-    let mut learning =
-        crate::learning_store::Store::open(state_dir(&config).join("learning"), base_ns)?;
+    let learning_dir = state_dir(&config).join("learning");
+    engine.restore_markouts(crate::learning_store::pending_markouts(&learning_dir)?);
+    let mut learning = crate::learning_store::Store::open(learning_dir, base_ns)?;
     let mut learning_reported = 0u64;
     if decision_shadow && config.model_release.is_none() {
         runlog.emit(
