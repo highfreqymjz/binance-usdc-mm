@@ -223,6 +223,10 @@ pub struct Report {
     #[serde(default)]
     pub split_time: Option<f64>,
     pub diffusion: Vec<(usize, DiffusionFit)>,
+    /// Diffusion of the official mark (ticks): the common factor of every
+    /// live own order's edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_diffusion: Option<DiffusionFit>,
     #[serde(default)]
     pub mean_reverting: Vec<(usize, MeanRevertingFit)>,
     pub hawkes: Option<HawkesFit>,
@@ -718,6 +722,7 @@ pub fn calibrate(plan: &Plan, dataset_bytes: &[u8]) -> Result<(ReleaseBuild, Rep
         plan_sha256,
         calibration_version: String::new(),
         diffusion,
+        mark_diffusion: None,
         mean_reverting,
         hawkes,
         hawkes_marks,
@@ -862,6 +867,14 @@ pub fn qualifications(
     for (feature, fit) in &report.diffusion {
         push(
             format!("market:diffusion:{feature}"),
+            fit.holdout_increments,
+            fit.holdout_log_likelihood,
+            None,
+        );
+    }
+    if let Some(fit) = &report.mark_diffusion {
+        push(
+            "market:diffusion:mark".into(),
             fit.holdout_increments,
             fit.holdout_log_likelihood,
             None,

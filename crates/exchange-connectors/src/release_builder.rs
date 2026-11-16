@@ -18,9 +18,11 @@
 //! - Coordinates: one mark-relative price axis per order rank and side
 //!   (`Feature::QuoteEdge { side, rank }`), conditioned on every batch, and
 //!   the Hawkes memory of buy and sell aggressor trades, propagated by the
-//!   model. A rank with a live order moves only with the official mark
-//!   (fitted diffusion of the side's edge); an empty rank is the side's best
-//!   edge (fitted Ornstein–Uhlenbeck law).
+//!   model. Every live own order's edge moves only with the official mark:
+//!   one common factor (`FlowSpec::factors`, loading `side` on each live
+//!   order's axis, the fitted diffusion of the recorded mark), so the price
+//!   differences of own orders stay fixed between their events. An empty
+//!   rank is the side's best edge (fitted Ornstein–Uhlenbeck law).
 //! - Market events: public trades of each aggressor side in the schema's
 //!   quantity bins, a marked Hawkes process fitted on the training part.
 //! - Own execution (not identified by public data, §6.3): one aggressive
@@ -47,8 +49,8 @@ use mm_core::{
     engine::CommandStatus,
     joint::{
         belief_qvi::{
-            Affine, FlowSpec, HiddenHypothesis, InterventionSpec, MarkedObservation, Nonlinear,
-            Reset,
+            Affine, FactorSpec, FlowSpec, HiddenHypothesis, InterventionSpec, MarkedObservation,
+            Nonlinear, Reset,
         },
         compile::{
             AdverseSelection, AdverseSelectionReset, DeclaredBound, EdgeAccounting, EdgeFill,
@@ -313,9 +315,9 @@ pub struct MarketLaw {
     pub marks: Vec<MarkQuantity>,
     /// Per side (bid, ask): OU (kappa, theta, variance) of the best edge.
     pub ou: [(f64, f64, f64); 2],
-    /// Per side: variance per second of a live order's edge (the fitted
-    /// diffusion of the side's edge, the mark moving it).
-    pub live_variance: [f64; 2],
+    /// Variance per second (ticks²) of the official mark: the common
+    /// factor of every live own order's edge.
+    pub mark_variance: f64,
     pub edge_mesh: [Vec<f64>; 2],
     pub memory_mesh: Vec<f64>,
     pub minimum_mark_ticks: f64,
@@ -407,14 +409,19 @@ fn side_busy(mode: &CatalogMode, side: i8) -> bool {
         .iter()
         .any(|(s, state)| *s == side && state.command().is_some())
 }
-/// Can a resting order of this state be filled by a trade now: live at the
-/// venue and acknowledged (a place before its receipt is conservatively
-/// not filled).
+/// Can an order of this state be filled by a trade now. A sent place
+/// (`Place(Attempted)`) may already be live at the venue before its receipt
+/// arrives: when it became live is not observable from public data, so it is
+/// taken as live from the send on (the upper bound of its fill probability,
+/// and of the inventory it can add). A prepared place is not sent and cannot
+/// fill.
 fn fillable(state: &SideState) -> bool {
     matches!(
         state,
         SideState::Order {
-            pending: OrderPending::Resting | OrderPending::Cancel(_),
+            pending: OrderPending::Resting
+                | OrderPending::Cancel(_)
+                | OrderPending::Place(CommandStatus::Attempted),
             ..
         }
     )
@@ -478,12 +485,14 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         // Edge dynamics.
         let mut drift = vec![constant(0.0, d); d];
         let mut variance = vec![constant(0.0, d); d];
+        let mut loadings = vec![0.0; d];
         for (si, side) in [1i8, -1].into_iter().enumerate() {
             let count = live(mode, side).len();
             for rank in 0..g.levels {
                 let axis = g.edge_axis(side, rank);
                 if rank < count {
-                    variance[axis] = constant(law.live_variance[si], d);
+                    // side·(mark − price) at a fixed price: d = side·dM.
+                    loadings[axis] = f64::from(side);
                 } else {
                     let (kappa, theta, var) = law.ou[si];
                     let mut mean = constant(kappa * theta, d);
@@ -556,11 +565,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     let mut sides = mode.sides.clone();
                     for &r in &gone {
                         let (slot, state) = orders[r];
+                        // A fill before the command's receipt leaves the
+                        // command unresolved: its receipt still arrives.
                         sides[slot].1 = match state {
                             SideState::Order {
                                 pending: OrderPending::Cancel(status),
                                 ..
                             } => SideState::Orphan(CommandKind::Cancel, status),
+                            SideState::Order {
+                                pending: OrderPending::Place(status),
+                                ..
+                            } => SideState::Orphan(CommandKind::Post, status),
                             _ => SideState::Empty,
                         };
                     }
@@ -762,6 +777,14 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 hidden_wealth: vec![vec![constant(0.0, d)]],
                 drift,
                 variance,
+                factors: if loadings.iter().any(|u| *u != 0.0) {
+                    vec![FactorSpec {
+                        loadings,
+                        variance: constant(law.mark_variance, d),
+                    }]
+                } else {
+                    vec![]
+                },
                 wealth_rate: vec![constant(0.0, d)],
                 observations,
             }],
@@ -1078,9 +1101,7 @@ pub fn calibrate(
     // Edges: the rank-0 axis of each side is the side's best edge in a
     // public recording (no own order).
     let mut mean_reverting = Vec::new();
-    let mut diffusion = Vec::new();
     let mut ou = [(0.0, 0.0, 0.0); 2];
-    let mut live_variance = [0.0; 2];
     let mut edge_mesh = [vec![], vec![]];
     for (si, side) in [1i8, -1].into_iter().enumerate() {
         let axis = g.edge_axis(side, 0);
@@ -1097,11 +1118,6 @@ pub fn calibrate(
             ));
         }
         ou[si] = (fit.kappa, fit.theta, fit.variance);
-        let spread = fitting::fit_diffusion(&request)?;
-        if spread.status == fitting::NO_DATA {
-            return Err(format!("edge {side}: no diffusion fit"));
-        }
-        live_variance[si] = spread.variance;
         let mut values: Vec<f64> = series(&dataset, axis, split)
             .into_iter()
             .flatten()
@@ -1109,35 +1125,77 @@ pub fn calibrate(
             .collect();
         edge_mesh[si] = mesh(&mut values, g.edge_points)?;
         mean_reverting.push((axis, fit));
-        diffusion.push((axis, spread));
     }
-    // Memory mesh: the fitted memory of each channel along the training
-    // trades (the discovery export labels every record by its signature).
+    // The official mark (ticks) of every record: the common factor of the
+    // live own orders' edges.
+    let mark_series: Vec<Vec<(f64, f64)>> = dataset
+        .sequences
+        .iter()
+        .zip(&dataset.annotations)
+        .map(|(s, notes)| {
+            s.received
+                .iter()
+                .zip(notes)
+                .filter_map(|(r, n)| n.mark_ticks.map(|m| (r.end, m)))
+                .collect()
+        })
+        .collect();
+    if mark_series.iter().all(|s| s.is_empty()) {
+        return Err(
+            "dataset has no official mark series (exported before mark_ticks): re-export".into(),
+        );
+    }
+    let mark_diffusion = fitting::fit_diffusion(&DiffusionRequest {
+        series: mark_series,
+        holdout_fraction: g.holdout_fraction,
+        split_time: Some(split),
+    })?;
+    if mark_diffusion.status == fitting::NO_DATA
+        || !(mark_diffusion.variance.is_finite() && mark_diffusion.variance >= 0.0)
+    {
+        return Err(format!(
+            "official mark: no diffusion fit ({})",
+            mark_diffusion.status
+        ));
+    }
+    // Memory mesh: the memory of each channel along the training records,
+    // computed by the Core's own update (`hawkes::Memory::advance` and
+    // `excite`, Δh = β·q/(q + markScale) with the record's summed lots q)
+    // from the same events the Hawkes fit used, so the mesh covers the
+    // states the online feature reaches. The program reads one basis per
+    // channel (`ObservedMemory { basis: 0 }`): a fit with more decay rates
+    // would need a memory axis per rate.
+    if parameters.beta.len() != 1 {
+        return Err(format!(
+            "Hawkes fit has {} decay rates; the generator has one memory axis per channel",
+            parameters.beta.len()
+        ));
+    }
     let mut memory_values = vec![0.0];
-    for (channel, token) in [(0usize, "tb="), (1usize, "ts=")] {
-        let beta = parameters.beta[0];
-        let strength = 1.0 / (1.0 + parameters.channels[channel].mark_scale);
-        for sequence in &dataset.sequences {
-            let (mut h, mut last): (f64, Option<f64>) = (0.0, None);
-            for record in &sequence.received {
-                if record.end > split {
-                    break;
+    for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
+        let mut memory = mm_core::joint::hawkes::Memory::empty(&parameters, sequence.start)?;
+        for (record, note) in sequence.received.iter().zip(notes) {
+            if record.end > split {
+                break;
+            }
+            memory.advance(&parameters, record.end)?;
+            if let Some(content) = &note.content {
+                for (channel, plan) in hawkes_plan.channels.iter().enumerate() {
+                    let side = if plan.aggressor_side > 0 { 0 } else { 1 };
+                    if let Some(trade) = &content.trades[side] {
+                        memory.excite(
+                            &parameters,
+                            channel,
+                            &Mark {
+                                quantity: trade.lots,
+                                offset: 0,
+                            },
+                        )?;
+                    }
                 }
-                if let Some(t) = last {
-                    h *= (-beta * (record.end - t)).exp();
-                }
-                last = Some(record.end);
-                let trade = record.label.as_deref().is_some_and(|label| {
-                    label
-                        .split_once('|')
-                        .map_or("", |(_, tokens)| tokens)
-                        .split(',')
-                        .any(|t| t.starts_with(token))
-                });
-                if trade {
-                    h += beta * strength;
-                }
-                memory_values.push(h);
+            }
+            for row in &memory.h {
+                memory_values.push(row[0]);
             }
         }
     }
@@ -1152,7 +1210,7 @@ pub fn calibrate(
         hawkes: parameters.clone(),
         marks: marks.clone(),
         ou,
-        live_variance,
+        mark_variance: mark_diffusion.variance,
         edge_mesh,
         memory_mesh,
         minimum_mark_ticks: marks_ticks.0,
@@ -1187,7 +1245,8 @@ pub fn calibrate(
         plan_sha256,
         calibration_version: String::new(),
         split_time: Some(split),
-        diffusion: diffusion.clone(),
+        diffusion: vec![],
+        mark_diffusion: Some(mark_diffusion.clone()),
         mean_reverting: mean_reverting.clone(),
         hawkes: Some(hawkes.clone()),
         hawkes_marks: marks,
