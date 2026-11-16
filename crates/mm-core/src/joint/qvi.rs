@@ -2288,6 +2288,10 @@ pub struct Decision {
     /// B_V + B_W is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual: Option<f64>,
+    /// The ranking was not identified before the value window (lead not
+    /// above `Gate::ranking_margin`): the safe exit was taken instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unidentified: bool,
 }
 
 /// One candidate's value under the shared Bellman stencil and information state.
@@ -2712,6 +2716,7 @@ impl ValueFunction {
                 advantage: None,
                 epsilon_a: None,
                 residual: None,
+                unidentified: false,
             });
         }
         let batches = model.batches(time, state)?;
@@ -2920,9 +2925,64 @@ impl ValueFunction {
         // Σ p·(reward + terminal(t, destination)) (the close-out law, no
         // interpolated continuation); without one, the best no-new-risk
         // candidate of T.
+        // Identification before the window (review of #130): the chosen
+        // candidate must lead every other candidate the same selection
+        // could have taken by more than the ranking margin of its table.
+        let margin = if std::ptr::eq(table, self) {
+            gate.ranking_margin[0]
+        } else if gate.restricted.is_some_and(|(w, _)| std::ptr::eq(table, w)) {
+            gate.ranking_margin[1]
+        } else {
+            gate.ranking_margin[2]
+        };
+        let mut unidentified = false;
+        if let Some((chosen, found, _)) = best
+            && margin != 0.0
+        {
+            let gated_table = gate.gated.is_some_and(|u| std::ptr::eq(table, u));
+            for (i, (c, value, _, supported)) in choice_set.iter().enumerate() {
+                if i == chosen || !*supported || !value.is_finite() {
+                    continue;
+                }
+                let name = id(c).ok_or("candidate without an action identity")?;
+                let risky = name != gate.baseline && (gate.increases_risk)(&name)?;
+                if risky && !(gated_table && admitted.contains(&name)) {
+                    continue;
+                }
+                if !(found - value > margin) {
+                    unidentified = true;
+                    break;
+                }
+            }
+        }
         let mut residual = None;
         let mut exit: Option<(Choice, f64, f64)> = None;
-        if let (Some((_, found, _)), Some(_)) = (best, epsilon) {
+        let safe_exit = |exit: &mut Option<(Choice, f64, f64)>| -> Result<()> {
+            for action in model.interventions(time, state)? {
+                if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
+                    continue;
+                }
+                let mut worth = 0.0;
+                let mut closed = true;
+                for (probability, destination, reward) in &action.outcomes {
+                    match model.terminal(time, destination) {
+                        Ok(close) if close.is_finite() => worth += probability * (reward + close),
+                        _ => closed = false,
+                    }
+                }
+                if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
+                    *exit = Some((Choice::Intervene(action.id), worth, time + dt));
+                }
+            }
+            Ok(())
+        };
+        if unidentified {
+            safe_exit(&mut exit)?;
+            if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
+                best = select(&choice_set, &|_, _| false)?;
+            }
+        }
+        if let (Some((_, found, _)), Some(_), false) = (best, epsilon, unidentified) {
             let start = self.slices.last().ok_or("empty QVI value")?.time;
             let at = match table.value(time, state, &version) {
                 Ok(v) => Some(finite(v)?),
@@ -2938,24 +2998,7 @@ impl ValueFunction {
                     .residual_remaining
                     .is_some_and(|remaining| remaining.is_finite() && rho <= remaining);
                 if !certified {
-                    for action in model.interventions(time, state)? {
-                        if action.id != gate.baseline && (gate.increases_risk)(&action.id)? {
-                            continue;
-                        }
-                        let mut worth = 0.0;
-                        let mut closed = true;
-                        for (probability, destination, reward) in &action.outcomes {
-                            match model.terminal(time, destination) {
-                                Ok(close) if close.is_finite() => {
-                                    worth += probability * (reward + close)
-                                }
-                                _ => closed = false,
-                            }
-                        }
-                        if closed && exit.as_ref().is_none_or(|(_, v, _)| worth > *v) {
-                            exit = Some((Choice::Intervene(action.id), worth, time + dt));
-                        }
-                    }
+                    safe_exit(&mut exit)?;
                     if exit.is_none() && best.is_some_and(|(_, _, risky)| risky) {
                         best = select(&choice_set, &|_, _| false)?;
                     }
@@ -3002,6 +3045,7 @@ impl ValueFunction {
             advantage,
             epsilon_a: epsilon,
             residual,
+            unidentified,
         })
     }
 }
@@ -3025,11 +3069,16 @@ pub struct Gate<'a> {
     pub gated: Option<&'a ValueFunction>,
     /// Whether the plan of the named action adds risk (posts or amends).
     pub increases_risk: &'a dyn Fn(&str) -> Result<bool>,
-    /// Penalty (≥ 0, money) on every gate margin for a decision taken
-    /// before the released value window starts: the window's value is read
-    /// at its start, and the remaining time beyond it is charged at the
-    /// certified long-run rate gap (`FarHorizon`). 0 inside the window.
+    /// Penalty (≥ 0, money) on every gate margin: infinite before the
+    /// released value window (no new risk there, `FarHorizon`), 0 inside.
     pub far_penalty: f64,
+    /// Before the window: the most the ranking of two candidates read from
+    /// V̂, Ŵ, Û (in that order) can change over the remaining time
+    /// (`FarHorizon::ranking_rate` times it; infinite when a bound is
+    /// unknown, 0 inside the window). A chosen candidate whose lead over
+    /// every other admissible one is not above it is not identified: the
+    /// decision then takes the safe exit (`Decision::unidentified`).
+    pub ranking_margin: [f64; 3],
     /// What is left of the session's residual budget D = B_V + B_W after
     /// the residuals of every earlier review under the same authorization
     /// (the kernel's `ResidualLedger`, persisted and never reset by a
@@ -3963,7 +4012,11 @@ mod tests {
     #[test]
     fn common_factor_keeps_differences_and_moments() {
         let domain = Domain {
-            axes: vec![vec![0.0, 1.0, 3.0, 4.0], vec![0.0, 0.5, 2.0, 5.0], vec![0.0, 2.0]],
+            axes: vec![
+                vec![0.0, 1.0, 3.0, 4.0],
+                vec![0.0, 0.5, 2.0, 5.0],
+                vec![0.0, 2.0],
+            ],
             modes: 1,
             simplex_prefix: 0,
             maximum_nodes: 1000,
@@ -4009,7 +4062,10 @@ mod tests {
         for i in 0..3 {
             assert!(first[i].abs() < 1e-12, "{first:?}");
             for j in 0..3 {
-                assert!((second[i][j] - sigma2 * u[i] * u[j]).abs() < 1e-12, "{second:?}");
+                assert!(
+                    (second[i][j] - sigma2 * u[i] * u[j]).abs() < 1e-12,
+                    "{second:?}"
+                );
             }
         }
         // The step is the nearest level along ±u: 0.8 up (axis 1 reaches
@@ -4092,6 +4148,178 @@ mod tests {
         .unwrap()
     }
 
+    /// The fixed-T counterexample of the #130 review: in mode 0 `exit` pays
+    /// 1 now (mode 1 earns nothing); `keep` earns 0.1/s, and at rate 0.5 the
+    /// exit option is lost (mode 2 keeps earning 0.1/s), so deferring the
+    /// exit costs. Solved on the window [T − 1, T], exit wins at the window
+    /// start. At t = T − 100 staying is worth about 10 > 1, so the
+    /// window-start ranking is wrong there: with the ranking margin
+    /// m·(max(u, 0) − min(l, 0)) of the value's rate bounds the decision is
+    /// flagged unidentified. 1 ms before the window the lead stays
+    /// identified.
+    #[test]
+    fn a_far_decision_ranked_at_the_window_start_is_unidentified() {
+        struct ExitOrStay;
+        impl InformationModel for ExitOrStay {
+            fn version(&self) -> Result<String> {
+                Ok("exit-or-stay".into())
+            }
+            fn time_homogeneous(&self) -> bool {
+                true
+            }
+            fn terminal(&self, _: f64, _: &State) -> Result<f64> {
+                Ok(0.0)
+            }
+            fn boundary(&self, _: f64, _: &State) -> Result<Option<f64>> {
+                Ok(None)
+            }
+            fn flows(&self, _: f64, state: &State) -> Result<Vec<Flow>> {
+                Ok(vec![Flow {
+                    id: "keep".into(),
+                    drift: vec![0.0],
+                    variance: vec![0.0],
+                    factors: Vec::new(),
+                    jumps: if state.mode == 0 {
+                        vec![Jump {
+                            intensity: 0.5,
+                            destination: State {
+                                mode: 2,
+                                coordinates: state.coordinates.clone(),
+                            },
+                            wealth_change: 0.0,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    wealth_rate: if state.mode == 1 { 0.0 } else { 0.1 },
+                    implicit_drift: None,
+                }])
+            }
+            fn interventions(&self, _: f64, state: &State) -> Result<Vec<Intervention>> {
+                Ok(if state.mode == 0 {
+                    vec![Intervention {
+                        id: "exit".into(),
+                        outcomes: vec![(
+                            1.0,
+                            State {
+                                mode: 1,
+                                coordinates: state.coordinates.clone(),
+                            },
+                            1.0,
+                        )],
+                    }]
+                } else {
+                    vec![]
+                })
+            }
+            fn intervention_rank(&self, state: &State) -> Result<u64> {
+                Ok(if state.mode == 0 { 1 } else { 0 })
+            }
+        }
+        let model = ExitOrStay;
+        let (start, end) = (99.0, 100.0);
+        let value = solve(
+            &model,
+            &Domain {
+                axes: vec![vec![0.0, 1.0]],
+                modes: 3,
+                simplex_prefix: 0,
+                maximum_nodes: 16,
+            },
+            &Options {
+                start,
+                end,
+                time_step: 0.01,
+                maximum_steps: 10_000,
+                maximum_actions: 4,
+                maximum_branches: 4,
+                cfl: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        let rate = crate::joint::qvi_runtime::FarHorizon::ranking_rate(
+            rate_bounds(&value).unwrap(),
+        );
+        assert!(rate.is_finite() && rate > 0.0, "{rate}");
+        let s = State {
+            mode: 0,
+            coordinates: vec![0.5],
+        };
+        let never = |_: &str| Ok(false);
+        let decide = |m: f64| {
+            value
+                .decide(
+                    &model,
+                    start,
+                    &s,
+                    0.01,
+                    &Gate {
+                        baseline: "keep",
+                        value_bound: None,
+                        restricted: None,
+                        gated: None,
+                        increases_risk: &never,
+                        residual_remaining: None,
+                        far_penalty: if m > 0.0 { f64::INFINITY } else { 0.0 },
+                        ranking_margin: [m * rate; 3],
+                    },
+                )
+                .unwrap()
+        };
+        // Inside the window: exit, identified.
+        let inside = decide(0.0);
+        assert_eq!(inside.choice, Choice::Intervene("exit".into()));
+        assert!(!inside.unidentified);
+        // 100 s before T (99 s before the window): flagged.
+        assert!(decide(start - 1.0).unidentified);
+        // 1 ms before the window: the lead stays identified.
+        let near = decide(1e-3);
+        assert!(!near.unidentified, "rate {rate}");
+        assert_eq!(near.choice, Choice::Intervene("exit".into()));
+        // The ranking really flips: solved on [0, T], keep wins at t = 0.
+        let whole = solve(
+            &model,
+            &Domain {
+                axes: vec![vec![0.0, 1.0]],
+                modes: 3,
+                simplex_prefix: 0,
+                maximum_nodes: 16,
+            },
+            &Options {
+                start: 0.0,
+                end,
+                time_step: 0.01,
+                maximum_steps: 100_000,
+                maximum_actions: 4,
+                maximum_branches: 4,
+                cfl: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        let far = whole
+            .decide(
+                &model,
+                0.0,
+                &s,
+                0.01,
+                &Gate {
+                    baseline: "keep",
+                    value_bound: None,
+                    restricted: None,
+                    gated: None,
+                    increases_risk: &never,
+                    residual_remaining: None,
+                    far_penalty: 0.0,
+                    ranking_margin: [0.0; 3],
+                },
+            )
+            .unwrap();
+        assert_eq!(far.choice, Choice::Wait("keep".into()));
+        assert!(far.value > 5.0, "{}", far.value);
+    }
+
     /// The online wait candidate is the hold integral
     ///   H = e^{−λd}V̂(t+d, s) + ∫_0^d e^{−λu}(r + λ(w + V̂(t+u, y))) du
     /// over the released value V̂, for a review step d with λd = 1 (where a
@@ -4132,6 +4360,7 @@ mod tests {
                     increases_risk: &never,
                     residual_remaining: None,
                     far_penalty: 0.0,
+                    ranking_margin: [0.0; 3],
                 },
             )
             .unwrap();
@@ -4308,6 +4537,7 @@ mod tests {
                         // A fresh session: the whole budget D is left.
                         residual_remaining: value_bound.zip(restricted_bound).map(|(v, w)| v + w),
                         far_penalty: 0.0,
+                        ranking_margin: [0.0; 3],
                     },
                 )
                 .unwrap()

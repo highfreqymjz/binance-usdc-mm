@@ -566,6 +566,14 @@ fn estimate_related_errors(
     // solved once both budgets are final (`qvi::Gated`); with either
     // unknown there is none and the gate admits no new risk.
     artifact.gated_value = artifact.solve_gated(options)?;
+    // The ranking table's rate bounds now include Û (review of #130).
+    if artifact.far_horizon.is_some() {
+        artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
+            &artifact.value,
+            artifact.restricted_value.as_ref(),
+            artifact.gated_value.as_ref().map(|u| &u.value),
+        )?);
+    }
     // Û's own budget B_U, by the same estimates on the gated problem
     // (refined mesh, halved step, widened axes, split online substeps; the
     // declared terms are the release's). It bounds |Û − U|, not the value
@@ -1968,6 +1976,7 @@ impl Program {
             artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
                 &artifact.value,
                 artifact.restricted_value.as_ref(),
+                None,
             )?);
         }
         artifact.validate()?;
