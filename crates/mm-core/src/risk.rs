@@ -9,6 +9,32 @@ pub struct RiskMandate {
     pub max_absolute_quantity_atoms: i64,
     pub experiment_loss_product_atoms: i128,
     pub provenance: String,
+    /// Final design §4.3: what the user must state explicitly before any
+    /// new risk (absent: no new risk, protection stays available). The
+    /// absolute authorization end T (ns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ns: Option<u64>,
+    /// Which sides may be quoted (one-sided, two-sided, or neither).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_sides: Option<QuoteSides>,
+    /// Gross reachable quantity: |position| plus every remaining live,
+    /// pending or unknown order on both sides (`max_absolute_quantity_atoms`
+    /// bounds the net reachable position).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gross_quantity_atoms: Option<i64>,
+    /// Longest a nonzero position may be held before new risk stops (only
+    /// protective cancels/reduces then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_holding_ns: Option<u64>,
+    /// Identity of the approved terminal/exit policy g (what happens at T).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_policy: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteSides {
+    pub bid: bool,
+    pub ask: bool,
 }
 impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
@@ -22,10 +48,41 @@ impl RiskMandate {
             || self.maximum_loss_product_atoms
                 > self.capital_product_atoms - self.protected_product_atoms
             || self.experiment_loss_product_atoms > self.maximum_loss_product_atoms
+            || self.expires_ns == Some(0)
+            || self
+                .max_gross_quantity_atoms
+                .is_some_and(|g| g < self.max_absolute_quantity_atoms)
+            || self.max_holding_ns == Some(0)
+            || self
+                .exit_policy
+                .as_ref()
+                .is_some_and(|p| p.trim().is_empty())
         {
             return Err("invalid externally supplied risk mandate".into());
         }
         Ok(())
+    }
+    /// The mandate states everything new risk needs (§4.3): T, quoted
+    /// sides, gross and holding limits and the exit policy g.
+    pub fn complete(&self) -> Result<()> {
+        self.validate()?;
+        if self.expires_ns.is_none()
+            || self.quote_sides.is_none_or(|s| !s.bid && !s.ask)
+            || self.max_gross_quantity_atoms.is_none()
+            || self.max_holding_ns.is_none()
+            || self.exit_policy.is_none()
+        {
+            return Err(
+                "risk mandate incomplete (T, quoted sides, gross and holding limits, exit policy g): no new risk"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    /// Whether the mandate lets `side` (positive: bids) be quoted.
+    pub fn allows_side(&self, side: i64) -> bool {
+        self.quote_sides
+            .is_some_and(|s| if side > 0 { s.bid } else { s.ask })
     }
     pub fn exposure(&self, lo: i64, hi: i64) -> Result<()> {
         self.validate()?;

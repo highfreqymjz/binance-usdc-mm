@@ -60,6 +60,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 1. 验证 Linux 发布身份、配置/模型/真实规则、资产、账户/委托权限；取得独占发送 term，校验并恢复 WAL/私有/REST 重叠事实，确认未知与外部订单。
 2. 在任何新增风险订单之前由交易所 API 成功建立 `countdownCancelAll`，并确认健康许可的续期。独立 watchdog 的 fencing 和紧急 Cancel All/查询权限必须事先验证。
 3. 新单必须取得精确资金/限额预留、风险与模型有效性及 **durable-before-send** 凭证；发送结果不明必须保留 UNKNOWN，不凭超时重发。
+3b. `core.mandate`（RiskMandate）必须由用户显式写出：`expires_ns`（绝对授权终点 T）、`quote_sides`（`{"bid": true, "ask": false}` 等）、`max_absolute_quantity_atoms`（净可达）、`max_gross_quantity_atoms`（|仓位| + 双侧全部剩余订单）、`max_holding_ns`（非零仓位最长持有）、`exit_policy`（终端处置 g 的身份）。任一缺失或 T 已过、超持有期、超总敞口时内核拒绝一切新增风险（保护性撤单/减险不受影响）；示例配置故意不写，避免默认授权。
 4. 正常 stop、程序卡死、信号、WAL/磁盘/网络/行情/私有账户失效都要 `FreezeNewRisk → FenceSender → CancelAll(ordinary + applicable algo/conditional) → Query/Reconcile → Approved ReduceOnly Exit → Verify Clean/Unclean`。没有真实查询/最终成交证据不得宣称无挂单。代码现状：停机或 watchdog 接管时，曾有真实执行的会话由 Core 发出 `Work::CancelAllVenue`，依次 `DELETE /fapi/v1/allOpenOrders` 与 `DELETE /fapi/v1/algoOpenOrders`（作为 service write 记入 WAL）；对账同时读 `GET /fapi/v1/openAlgoOrders`，有任何条件单即锁 `conditional_orders_open`；有资金的 Clean 还需两次撤销都在本次停机内确认、且之后读到条件单为 0。未在目标机验证。
 5. 独立 watchdog 不能在主程序失效后一直续期 dead-man，也不可以扩大敞口、启动第二策略或盲目平仓未知方向。交易所不可达时继续标注 `ExchangeUnreachable / ResidualOrders / ResidualPosition / Unclean`。
 

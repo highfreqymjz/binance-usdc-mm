@@ -706,6 +706,10 @@ pub struct State {
     /// the last reconciliation saw open.
     #[serde(default)]
     pub venue_sweep: VenueSweep,
+    /// Since when (kernel clock) the confirmed position has been nonzero:
+    /// the mandate's holding limit (§4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_since_ns: Option<u64>,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
     pub clock_ns: u64,
@@ -808,6 +812,7 @@ impl State {
             continuous_sources: None,
             residual_ledger: None,
             venue_sweep: VenueSweep::default(),
+            position_since_ns: None,
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -1056,6 +1061,17 @@ impl State {
         Ok(())
     }
     pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
+        // The explicit mandate first (§4.3): T, gross and holding limits.
+        let mandate = &self.config.mandate;
+        mandate.complete()?;
+        if mandate.expires_ns.is_none_or(|t| now >= t) {
+            return Err("risk mandate expired at its absolute T: no new risk".into());
+        }
+        if let (Some(since), Some(limit)) = (self.position_since_ns, mandate.max_holding_ns)
+            && now.saturating_sub(since) > limit
+        {
+            return Err("position held beyond the mandate's holding limit: no new risk".into());
+        }
         let h = self.marked(self.healthy(now)?)?;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
@@ -1064,6 +1080,14 @@ impl State {
         let (low, high) =
             crate::orders::exposure_of(self.ledger.position, active.iter().map(|o| &o.order))?;
         self.config.mandate.exposure(low, high)?;
+        // Gross: |position| plus every remaining order on both sides.
+        let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
+        if mandate
+            .max_gross_quantity_atoms
+            .is_none_or(|g| gross > i128::from(g))
+        {
+            return Err("reachable gross quantity exceeds the mandate".into());
+        }
         let quantity = low
             .checked_abs()
             .ok_or("exposure overflow")?
@@ -1304,6 +1328,11 @@ impl State {
             self.check_model_available()?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
+            }
+            if let Some((side, _)) = self.quote_side_price(action)?
+                && !self.config.mandate.allows_side(side)
+            {
+                return Err("risk mandate does not authorize quoting this side".into());
             }
         }
         self.fee_gate(action)?;
@@ -4884,6 +4913,12 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
+        // The holding clock of the confirmed position.
+        if next.ledger.position == 0 {
+            next.position_since_ns = None;
+        } else if next.position_since_ns.is_none() {
+            next.position_since_ns = Some(next.clock_ns);
+        }
         // The journal record of an evidence event carries the
         // log-likelihood the kernel just computed (audit, not an input).
         let event = match event {
