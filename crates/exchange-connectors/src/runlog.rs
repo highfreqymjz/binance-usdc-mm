@@ -268,6 +268,19 @@ pub enum Reason {
     FeeScheduleExpired,
     // Added with the deadman renewal interval.
     DeadmanRenewalLost,
+    // Added with the full-chain stage marks (final design §12.3).
+    LatencyReceiveToDecode,
+    LatencyReceiveToBook,
+    LatencyReceiveToObserve,
+    LatencyReceiveToBelief,
+    LatencyReceiveToQvi,
+    LatencyReceiveToProposal,
+    LatencyReceiveToAdmit,
+    LatencyReceiveToDurable,
+    LatencyReceiveToSend,
+    LatencyReceiveToAck,
+    LatencyReceiveToPrivate,
+    LatencyReceiveToReconciled,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -512,6 +525,33 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::FeeScheduleExpired, "fee_schedule_expired"),
     (Reason::DeadmanRenewalLost, "deadman_renewal_lost"),
     (Reason::OperatorHaltCleared, "operator_halt_cleared"),
+    (Reason::LatencyReceiveToDecode, "latency_receive_to_decode"),
+    (Reason::LatencyReceiveToBook, "latency_receive_to_book"),
+    (
+        Reason::LatencyReceiveToObserve,
+        "latency_receive_to_observe",
+    ),
+    (Reason::LatencyReceiveToBelief, "latency_receive_to_belief"),
+    (Reason::LatencyReceiveToQvi, "latency_receive_to_qvi"),
+    (
+        Reason::LatencyReceiveToProposal,
+        "latency_receive_to_proposal",
+    ),
+    (Reason::LatencyReceiveToAdmit, "latency_receive_to_admit"),
+    (
+        Reason::LatencyReceiveToDurable,
+        "latency_receive_to_durable",
+    ),
+    (Reason::LatencyReceiveToSend, "latency_receive_to_send"),
+    (Reason::LatencyReceiveToAck, "latency_receive_to_ack"),
+    (
+        Reason::LatencyReceiveToPrivate,
+        "latency_receive_to_private",
+    ),
+    (
+        Reason::LatencyReceiveToReconciled,
+        "latency_receive_to_reconciled",
+    ),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
@@ -1346,8 +1386,40 @@ pub enum Stage {
     Reconciled,
     /// The end-of-turn group commit of both WALs (fsync included).
     WalCommit,
+    /// Receive → each full-chain mark (`stage_marks::Mark`).
+    ReceiveToDecode,
+    ReceiveToBook,
+    ReceiveToObserve,
+    ReceiveToBelief,
+    ReceiveToQvi,
+    ReceiveToProposal,
+    ReceiveToAdmit,
+    ReceiveToDurable,
+    ReceiveToSend,
+    ReceiveToAck,
+    ReceiveToPrivate,
+    ReceiveToReconciled,
 }
-const STAGES: [(Stage, Reason); 15] = [
+impl Stage {
+    /// The latency window of a full-chain mark.
+    pub fn of_mark(mark: crate::stage_marks::Mark) -> Self {
+        match mark {
+            crate::stage_marks::Mark::Decode => Stage::ReceiveToDecode,
+            crate::stage_marks::Mark::Book => Stage::ReceiveToBook,
+            crate::stage_marks::Mark::Observe => Stage::ReceiveToObserve,
+            crate::stage_marks::Mark::Belief => Stage::ReceiveToBelief,
+            crate::stage_marks::Mark::Qvi => Stage::ReceiveToQvi,
+            crate::stage_marks::Mark::Proposal => Stage::ReceiveToProposal,
+            crate::stage_marks::Mark::Admit => Stage::ReceiveToAdmit,
+            crate::stage_marks::Mark::Durable => Stage::ReceiveToDurable,
+            crate::stage_marks::Mark::Send => Stage::ReceiveToSend,
+            crate::stage_marks::Mark::Ack => Stage::ReceiveToAck,
+            crate::stage_marks::Mark::Private => Stage::ReceiveToPrivate,
+            crate::stage_marks::Mark::Reconciled => Stage::ReceiveToReconciled,
+        }
+    }
+}
+const STAGES: [(Stage, Reason); 27] = [
     (Stage::IngressLag, Reason::LatencyIngressLag),
     (Stage::EvidenceAppend, Reason::LatencyEvidenceAppend),
     (Stage::SessionApply, Reason::LatencySessionApply),
@@ -1363,6 +1435,21 @@ const STAGES: [(Stage, Reason); 15] = [
     (Stage::Private, Reason::LatencyPrivate),
     (Stage::Reconciled, Reason::LatencyReconciled),
     (Stage::WalCommit, Reason::LatencyWalCommit),
+    (Stage::ReceiveToDecode, Reason::LatencyReceiveToDecode),
+    (Stage::ReceiveToBook, Reason::LatencyReceiveToBook),
+    (Stage::ReceiveToObserve, Reason::LatencyReceiveToObserve),
+    (Stage::ReceiveToBelief, Reason::LatencyReceiveToBelief),
+    (Stage::ReceiveToQvi, Reason::LatencyReceiveToQvi),
+    (Stage::ReceiveToProposal, Reason::LatencyReceiveToProposal),
+    (Stage::ReceiveToAdmit, Reason::LatencyReceiveToAdmit),
+    (Stage::ReceiveToDurable, Reason::LatencyReceiveToDurable),
+    (Stage::ReceiveToSend, Reason::LatencyReceiveToSend),
+    (Stage::ReceiveToAck, Reason::LatencyReceiveToAck),
+    (Stage::ReceiveToPrivate, Reason::LatencyReceiveToPrivate),
+    (
+        Stage::ReceiveToReconciled,
+        Reason::LatencyReceiveToReconciled,
+    ),
 ];
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
@@ -1379,7 +1466,7 @@ struct Batches {
 pub struct Latency {
     window: Duration,
     started: Instant,
-    stages: [Histogram; 5],
+    stages: [Histogram; 27],
     batches: Batches,
     /// WAL batch fsyncs (core, evidence) reported so far, and at the last
     /// flush: each batch summary carries those of its window.

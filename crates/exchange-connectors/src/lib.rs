@@ -18,6 +18,7 @@ pub mod private;
 pub mod registry;
 pub mod rest;
 pub mod runlog;
+pub mod stage_marks;
 pub use adapter::ExecutionAdapter;
 pub mod protocol;
 pub use mm_core::rules::{LimitRules, PriceBand};

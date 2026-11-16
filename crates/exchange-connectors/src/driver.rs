@@ -1176,6 +1176,7 @@ impl Driver {
                             self.refresh = Some(refresh)
                         }
                         crate::auto_recovery::RefreshProgress::Renewed => {
+                            crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                             self.last_recovery_ns = now;
                             self.note_refresh(
                                 engine,
@@ -1240,6 +1241,7 @@ impl Driver {
                         if recovery.reads_rules() {
                             self.last_rules_ns = Some(now);
                         }
+                        crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
                     crate::auto_recovery::Progress::AccountChanged => {

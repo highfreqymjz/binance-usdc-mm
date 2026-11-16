@@ -2114,6 +2114,7 @@ pub(crate) fn run_stoppable(
                             )
                             .ok_or("service clock overflow")?;
                         latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
+                        crate::stage_marks::begin_if_idle(now.saturating_sub(record.receive_ns));
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
                         if !record.kind.starts_with("private")
@@ -2461,6 +2462,10 @@ pub(crate) fn run_stoppable(
                 .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog));
             if tick.is_some() {
                 latency.record_since(Stage::DriverTick, ticking);
+            }
+            // The turn's full-chain marks (§12.3), receive → each stage.
+            for (mark, ns) in crate::stage_marks::finish() {
+                latency.record(Stage::of_mark(mark), ns);
             }
             if let Some(Ok(step)) = &tick {
                 crate::runlog::note_step(&runlog, step, engine.state());
@@ -3067,14 +3072,27 @@ pub fn shutdown_is_clean(
     funded: bool,
     workers_quiescent: bool,
 ) -> bool {
+    // A funded stop also swept the venue (both cancel-alls confirmed in
+    // this stop) and saw no conditional order open after the sweep (§13.2).
+    let sweep = &state.venue_sweep;
+    let swept = sweep
+        .ordinary_ns
+        .zip(sweep.algo_ns)
+        .is_some_and(|(o, a)| o >= started_ns && a >= started_ns)
+        && sweep.open_algo_orders == Some(0)
+        && sweep
+            .algo_checked_ns
+            .zip(sweep.algo_ns)
+            .is_some_and(|(checked, swept)| checked >= swept);
     shutdown_is_flat(state)
         && state.ledger.missing_fees() == 0
         && workers_quiescent
         && (!funded
-            || state
-                .recovery
-                .as_ref()
-                .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns))
+            || (swept
+                && state
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns)))
 }
 
 #[cfg(test)]
