@@ -27,3 +27,20 @@
 ## 历史分支
 
 feat/joint-bayesian-state-recovery、integrate/remote-updates、integration/shadow-sim-cleanup-20261114、p0/hot-path-error-budget-fixes 含旧设计/旧接口提交，不能直接重合并。相关现代能力以当前 main 与本次最新 PR 为准；这些历史分支没有删除或改写。
+
+## 第二轮持续集成
+
+继续整合 PR #142（学习 KPI/markout 恢复）、#143（敞口时间预算/保证金越界锁存/退出失败分支）、#144（生成式 Release 使用真实动作资格），以及 a27517d（盘口不平衡排除自身订单）。集成代码基点 56a17ef。
+
+复核修正：
+
+- learning-report 的离线 feature 边界与 EvidenceReport 的条件编译保持一致，默认线上构建可编译。
+- Maker 身份没有交易所字段时为 NotVerified，不从 reduceOnly 推断。费用未知、非零库存却缺少估值 mark 时财富/优势率输出 null；空头库存按负号估值，不再被 notional 的负数量错误静默归零。包含精度余量手续费。
+- 报告只统计学习文件覆盖的成交现金与库存变化，不是完整账户净财富；Funding/初始仓位/现金流未重建，决策价值与 markout 单位不同，不声称完成统计校准评分。
+- markout 恢复只读 ndjson；目录访问失败、损坏 JSON 明确报错，不静默丢弃证据。停机期间无法取得的准确时点 markout 仍需单独验证，恢复后样本不能自动证明该时点可观测。
+- 敞口时间在恰好耗尽预算时锁存；check_risk 独立核对消费总量，清除 halt 不能补回预算。
+- 有非零失败概率的终端退出，失败分支成本不得低于正常分支；不改变零概率旧记录的经济含义。
+
+定向检查：新增一项固定输入 Core 不变量，核对事件应用/状态序列化恢复的敞口消费、持仓时钟、精确预算边界和归零后预算不恢复，已通过；9 项 QVI 检查通过。默认及全部 features/targets 的 locked 编译检查、格式及 diff 检查通过。仍无 CI、部署、真实 Binance 或账户验收。
+
+第一轮关于生成式校准拒绝自身订单资格的限制由 #144 统一资格评分流程替代；没有真实证据时仍不能产生合格风险动作。
