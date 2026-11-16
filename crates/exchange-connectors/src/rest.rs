@@ -181,6 +181,9 @@ pub enum Query {
     /// (algo) orders (STOP/TAKE_PROFIT/TRAILING moved to the Algo Service on
     /// 2025-12-09; `openOrders` no longer lists them).
     OpenAlgoOrders,
+    /// Binance `GET /fapi/v1/leverageBracket`: the account's notional
+    /// brackets (maintenance margin ratio and cumulative amount).
+    LeverageBracket,
 }
 #[derive(Clone)]
 pub struct Client {
@@ -406,6 +409,10 @@ impl Client {
             Query::OpenAlgoOrders => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/openAlgoOrders", true)
+            }
+            Query::LeverageBracket => {
+                params.insert("symbol".into(), symbol.into());
+                ("GET", "/fapi/v1/leverageBracket", true)
             }
             Query::Order => {
                 params.insert("symbol".into(), symbol.into());

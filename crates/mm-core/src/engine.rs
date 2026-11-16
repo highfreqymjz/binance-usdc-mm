@@ -1067,6 +1067,22 @@ impl State {
         if mandate.expires_ns.is_none_or(|t| now >= t) {
             return Err("risk mandate expired at its absolute T: no new risk".into());
         }
+        // The release does not model funding cash flows: the authorization
+        // must end before the venue's next settlement (premiumIndex
+        // nextFundingTime), and an unknown schedule admits nothing.
+        match &self.funding_forecast {
+            Some(f)
+                if mandate
+                    .expires_ns
+                    .is_some_and(|t| (t / 1_000_000) < f.next_funding_ms) => {}
+            Some(_) => {
+                return Err(
+                    "authorization spans the next funding settlement, which the release does not model"
+                        .into(),
+                );
+            }
+            None => return Err("funding schedule unknown: no new risk".into()),
+        }
         if let (Some(since), Some(limit)) = (self.position_since_ns, mandate.max_holding_ns)
             && now.saturating_sub(since) > limit
         {

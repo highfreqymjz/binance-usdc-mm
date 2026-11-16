@@ -232,6 +232,61 @@ pub fn open_algo_orders(binding: &Binding, bytes: &[u8]) -> Result<u64> {
     }
     Ok(count)
 }
+/// The symbol's maintenance brackets in a Binance
+/// `GET /fapi/v1/leverageBracket` reply, in the contract's units:
+/// notional floor/cap and cumulative amount in money atoms, the
+/// maintenance margin ratio as an exact decimal fraction.
+pub fn leverage_brackets(binding: &Binding, bytes: &[u8]) -> Result<Vec<mm_core::risk::Bracket>> {
+    binding.validate()?;
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid leverage bracket JSON")?;
+    let symbol = &binding.contract.identity.instrument;
+    let entry = match &root {
+        Value::Array(rows) => rows
+            .iter()
+            .find(|r| r["symbol"].as_str() == Some(symbol))
+            .ok_or("leverage brackets of another symbol")?,
+        Value::Object(_) if root["symbol"].as_str() == Some(symbol) => &root,
+        _ => return Err("missing leverage bracket entry".into()),
+    };
+    let decimals = binding.contract.money_decimals;
+    // Numbers or strings, read exactly from their decimal text.
+    let text = |v: &Value| -> Result<String> {
+        match v {
+            Value::String(s) => Ok(s.clone()),
+            Value::Number(n) => Ok(n.to_string()),
+            _ => Err("leverage bracket field absent".into()),
+        }
+    };
+    const RATIO_DECIMALS: u8 = 12;
+    let mut out = Vec::new();
+    for b in entry["brackets"].as_array().ok_or("missing brackets")? {
+        out.push(mm_core::risk::Bracket {
+            floor: mm_core::decimal::scaled_wide(&text(&b["notionalFloor"])?, decimals)?,
+            cap: mm_core::decimal::scaled_wide(&text(&b["notionalCap"])?, decimals)?,
+            rate_numerator: mm_core::decimal::scaled_wide(
+                &text(&b["maintMarginRatio"])?,
+                RATIO_DECIMALS,
+            )?,
+            rate_denominator: 10_i128.pow(u32::from(RATIO_DECIMALS)),
+            cumulative: mm_core::decimal::scaled_wide(&text(&b["cum"])?, decimals)?,
+        });
+    }
+    if out.is_empty() {
+        return Err("empty leverage brackets".into());
+    }
+    Ok(out)
+}
+/// Whether two bracket ladders are the same (ratios compared exactly).
+pub fn same_brackets(a: &[mm_core::risk::Bracket], b: &[mm_core::risk::Bracket]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.floor == y.floor
+                && x.cap == y.cap
+                && x.cumulative == y.cumulative
+                && x.rate_numerator.checked_mul(y.rate_denominator)
+                    == y.rate_numerator.checked_mul(x.rate_denominator)
+        })
+}
 pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
     binding.validate()?;
     let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open orders JSON")?;

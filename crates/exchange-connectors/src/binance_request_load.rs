@@ -85,6 +85,7 @@ const BINANCE_FULL: &[Read] = &[
     binance("GET /fapi/v3/positionRisk (before)", 5),
     binance("GET /fapi/v1/openOrders (symbol)", 1),
     binance("GET /fapi/v1/openAlgoOrders (symbol)", 1),
+    binance("GET /fapi/v1/leverageBracket (symbol)", 1),
     binance("GET /fapi/v1/allOrders", 5),
     binance("GET /fapi/v1/userTrades", 5),
     binance("GET /fapi/v1/income", 30),

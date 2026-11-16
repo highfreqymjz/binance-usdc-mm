@@ -324,6 +324,8 @@ pub struct Recovery {
     open_orders_read: bool,
     /// The symbol's open conditional (algo) orders were read this cycle.
     algo_orders_read: bool,
+    /// The account's maintenance brackets were read and matched this cycle.
+    brackets_read: bool,
     /// History pagers in flight, at most one per kind.
     pagers: Vec<Pager>,
     /// Evidence hashes of completed history shards, by plan position.
@@ -402,6 +404,7 @@ impl Recovery {
             lookup_answers: vec![],
             open_orders_read: false,
             algo_orders_read: false,
+            brackets_read: false,
             pagers: vec![],
             history_hashes: BTreeMap::new(),
             pager_slots: vec![],
@@ -850,6 +853,29 @@ impl Recovery {
                                 evidence_hash: crate::hash(&response.body),
                             })?;
                             self.algo_orders_read = true;
+                        }
+                        Err(reason) if reason == crate::service::READ_PENDING => return Ok(()),
+                        Err(reason) => return Err(reason),
+                    }
+                }
+                // The maintenance brackets the contract margins with must be
+                // the account's actual ones (§2.1: Leverage Bracket REST).
+                if !self.brackets_read {
+                    match io.query(engine, binding, Query::LeverageBracket, None) {
+                        Ok(response) => {
+                            let actual =
+                                crate::reconcile::leverage_brackets(binding, &response.body)?;
+                            if !crate::reconcile::same_brackets(
+                                &actual,
+                                &binding.contract.maintenance,
+                            ) {
+                                return Err(
+                                    "contract maintenance brackets differ from Binance leverageBracket: refresh the contract"
+                                        .into(),
+                                );
+                            }
+                            self.hashes.push(crate::hash(&response.body));
+                            self.brackets_read = true;
                         }
                         Err(reason) if reason == crate::service::READ_PENDING => return Ok(()),
                         Err(reason) => return Err(reason),
