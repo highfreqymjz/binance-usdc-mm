@@ -4554,6 +4554,11 @@ impl Engine {
             markouts: Vec::new(),
         }
     }
+    /// Restores fills whose markouts had not all matured before a restart
+    /// (read back from the connector's evidence store).
+    pub fn restore_markouts(&mut self, pending: Vec<crate::learning::PendingMarkout>) {
+        self.markouts = pending;
+    }
     /// Drains the learning evidence of the commits since the last call.
     pub fn take_learning(&mut self) -> Vec<serde_json::Value> {
         std::mem::take(&mut self.learning)

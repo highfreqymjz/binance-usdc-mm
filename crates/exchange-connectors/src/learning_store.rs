@@ -11,6 +11,60 @@ use std::{
     path::PathBuf,
 };
 pub const MAXIMUM_FILE_BYTES: u64 = 64 << 20;
+/// Fills in `directory` whose markout horizons had not all matured (their
+/// markout records), so a restart keeps maturing them (final design §9.9).
+pub fn pending_markouts(
+    directory: &std::path::Path,
+) -> Result<Vec<mm_core::learning::PendingMarkout>> {
+    use std::collections::BTreeMap;
+    let mut pending: BTreeMap<u64, mm_core::learning::PendingMarkout> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    files.sort();
+    for file in files {
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            match r["kind"].as_str() {
+                Some("fill") => {
+                    let t = &r["trade"];
+                    if let (Some(trade_id), Some(order_id)) =
+                        (t["id"].as_u64(), r["order_id"].as_u64())
+                    {
+                        pending.insert(
+                            trade_id,
+                            mm_core::learning::PendingMarkout {
+                                order_id,
+                                trade_id,
+                                side: t["side"].as_i64().unwrap_or(0),
+                                price: t["price"].as_i64().unwrap_or(0),
+                                filled_ns: r["receive_ns"].as_u64().unwrap_or(0),
+                                remaining: mm_core::learning::MARKOUT_HORIZONS_S.to_vec(),
+                            },
+                        );
+                    }
+                }
+                Some("markout") => {
+                    if let (Some(trade_id), Some(h)) =
+                        (r["trade_id"].as_u64(), r["horizon_s"].as_u64())
+                        && let Some(p) = pending.get_mut(&trade_id)
+                    {
+                        p.remaining.retain(|x| *x != h);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(pending
+        .into_values()
+        .filter(|p| !p.remaining.is_empty())
+        .collect())
+}
 pub const MAXIMUM_TOTAL_BYTES: u64 = 16 << 30;
 pub struct Store {
     directory: PathBuf,

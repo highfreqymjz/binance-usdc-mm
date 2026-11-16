@@ -322,6 +322,15 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
     },
+    /// Offline forward scoring and real-account KPIs (V_all, maker share,
+    /// fees, net trading wealth, e_all, markouts) from the own-order
+    /// learning evidence in --dir; the contract comes from --config.
+    LearningReport {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Offline WAL write benchmark of the disk under --dir: the service's
     /// journal path (evidence plus core WAL, evidence fsync barrier, group
     /// commit, segment rotation) for --records records, then its files are
@@ -427,6 +436,7 @@ fn run() -> Result<()> {
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
             | Mode::EvidenceReport { .. }
+            | Mode::LearningReport { .. }
             | Mode::WalBench { .. }
     ) {
         return Err("offline commands are available only through exchange-offline".into());
@@ -1017,6 +1027,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(&mut std::io::stdout().lock(), &written)
         }
         #[cfg(feature = "offline-tools")]
+        Mode::LearningReport { config, dir } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            let report =
+                exchange_connectors::learning_report::report(&config.binding.contract, dir)?;
+            write_json(&mut std::io::stdout().lock(), &report)
+        }
         Mode::EvidenceReport { wal } => {
             let report = exchange_connectors::evidence_report::run(
                 &exchange_connectors::evidence_report::Options {

@@ -300,8 +300,19 @@ fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
     {
         return Ok(None);
     }
-    let b: i64 = bids.iter().map(|(_, q)| **q).sum();
-    let a: i64 = asks.iter().map(|(_, q)| **q).sum();
+    // The outside flow only (final design §5.3): the kernel's own live
+    // orders' remaining quantity at those levels is not market depth that
+    // the queue-reactive baseline may condition on.
+    let own = |side: i64, price: i64| -> i64 {
+        state
+            .orders
+            .values()
+            .filter(|o| !o.order.terminal && o.order.side == side && o.price == price)
+            .map(|o| (o.order.total - o.order.filled).max(0))
+            .sum()
+    };
+    let b: i64 = bids.iter().map(|(p, q)| (**q - own(1, **p)).max(0)).sum();
+    let a: i64 = asks.iter().map(|(p, q)| (**q - own(-1, **p)).max(0)).sum();
     if b + a <= 0 {
         return Ok(None);
     }
