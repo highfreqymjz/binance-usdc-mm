@@ -373,6 +373,12 @@ pub struct Artifact {
     /// time axis is the kernel clock in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<Clock>,
+    /// Certified long-run rate bounds of the released V̂ and Ŵ, for
+    /// decisions before the value window starts under the same fixed T
+    /// (`FarHorizon`). Derived from the released slices (`qvi::rate_bounds`)
+    /// and checked by `validate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_horizon: Option<FarHorizon>,
     /// The artifact's identity hash and its model's version, computed once
     /// (an installed artifact is never mutated): every decision used to
     /// serialize and hash the whole artifact and model again, which for a
@@ -387,6 +393,44 @@ pub struct Artifact {
     /// [`Artifact::risk_actions_qualified`], computed once; ephemeral.
     #[serde(skip)]
     pub qualified_cache: std::sync::OnceLock<bool>,
+}
+/// Decisions before a fixed-T release's value window (final design §4.2,
+/// §7; #110). The window [start, T] is solved backward from the terminal
+/// G_g; a decision at t < start is ranked with the window's value at its
+/// start (the model is time-homogeneous: the common term of one value
+/// function cancels in the ranking), and every risk-increasing candidate's
+/// gate margin Q̂_V − Ŵ is lowered by `(start − t)·penalty_rate()`, the
+/// most the margin can lose over the extra time under the certified rate
+/// bounds of V̂ and Ŵ (`qvi::rate_bounds`): V̂ is at least its start value
+/// plus `m·min(lower_V, 0)`, Ŵ at most its start value plus
+/// `m·max(upper_W, 0)`. No rate bound: no admission before the window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FarHorizon {
+    pub start: f64,
+    pub value: Option<(f64, f64)>,
+    pub restricted: Option<(f64, f64)>,
+}
+impl FarHorizon {
+    pub fn from_values(
+        value: &qvi::ValueFunction,
+        restricted: Option<&qvi::ValueFunction>,
+    ) -> Result<Self> {
+        Ok(Self {
+            start: value.slices.last().ok_or("empty QVI value")?.time,
+            value: qvi::rate_bounds(value)?,
+            restricted: restricted.map(qvi::rate_bounds).transpose()?.flatten(),
+        })
+    }
+    /// Money per second the gate margin may lose before the window: the
+    /// certified decrease of V̂ plus the certified increase of Ŵ. Infinite
+    /// when either bound is unknown.
+    pub fn penalty_rate(&self) -> f64 {
+        match (self.value, self.restricted) {
+            (Some((lower_v, _)), Some((_, upper_w))) => (-lower_v).max(0.0) + upper_w.max(0.0),
+            _ => f64::INFINITY,
+        }
+    }
 }
 /// The session's charged Bellman residuals (final design §7.4; review of
 /// 2026-11-15): Σ ρ_k^+ over every applied review under the authorization
@@ -949,10 +993,17 @@ impl Artifact {
                 state,
             )?))
         };
-        let value_time = self
-            .clock
-            .as_ref()
-            .map_or(delivered.time, |c| c.decision_time);
+        // Before a fixed-T window: decide at its start with the certified
+        // long-run rate penalty on every gate margin (`FarHorizon`).
+        let window_start = self.value.slices.last().ok_or("empty QVI value")?.time;
+        let (value_time, far_penalty) = match (&self.clock, &self.far_horizon) {
+            (Some(clock), _) => (clock.decision_time, 0.0),
+            (None, Some(far)) if delivered.time < window_start => (
+                window_start,
+                (window_start - delivered.time) * far.penalty_rate(),
+            ),
+            _ => (delivered.time, 0.0),
+        };
         let mut decision = self.value.decide(
             &model,
             value_time,
@@ -961,9 +1012,10 @@ impl Artifact {
             &self.gate(
                 &increases_risk,
                 self.residual_remaining(state.residual_ledger.as_ref()),
+                far_penalty,
             ),
         )?;
-        if self.clock.is_some() {
+        if self.clock.is_some() || value_time != delivered.time {
             // Back onto the kernel clock: the review is the same span after
             // the decision.
             decision.next_review = delivered.time + (decision.next_review - value_time);
@@ -1064,6 +1116,7 @@ impl Artifact {
         &'a self,
         increases_risk: &'a dyn Fn(&str) -> Result<bool>,
         residual_remaining: Option<f64>,
+        far_penalty: f64,
     ) -> qvi::Gate<'a> {
         let value_bound = self.value.error.total();
         let restricted = self
@@ -1085,6 +1138,7 @@ impl Artifact {
             }),
             increases_risk,
             residual_remaining,
+            far_penalty,
         }
     }
     /// What is left of the session residual budget D = B_V + B_W for this
@@ -1284,7 +1338,24 @@ impl Artifact {
                 .as_ref()
                 .map_or(0, |gated| gated.value.off_mesh_exclusions),
         );
-        let value = if risk_increasing && self.clock.is_some() {
+        let before_window = self.clock.is_none()
+            && self
+                .value
+                .slices
+                .last()
+                .is_some_and(|slice| (now_ns as f64 / 1e9) < slice.time);
+        let value = if risk_increasing
+            && before_window
+            && self
+                .far_horizon
+                .as_ref()
+                .is_none_or(|far| !far.penalty_rate().is_finite())
+        {
+            ReadinessConclusion::Unknown {
+                reason: "decision before the value window has no certified long-run rate bound"
+                    .into(),
+            }
+        } else if risk_increasing && self.clock.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "rolling/receding clock is not a fixed absolute T".into(),
             }
@@ -1533,6 +1604,11 @@ impl Artifact {
         }
         if self.binding.observation.len() != self.binding.features.len() {
             return Err("feature observation contract dimension mismatch".into());
+        }
+        if let Some(far) = &self.far_horizon
+            && *far != FarHorizon::from_values(&self.value, self.restricted_value.as_ref())?
+        {
+            return Err("far-horizon rate bounds are not those of the released values".into());
         }
         if let Some(clock) = &self.clock {
             let earliest = self.value.slices.last().map(|s| s.time);
