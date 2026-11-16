@@ -297,6 +297,37 @@ pub struct RiskBudget {
     pub minimum: f64,
     pub maximum: f64,
 }
+/// How evidence received at model time `end`, after the filter's clock
+/// `start`, enters the filter (final design §5.1, §6.2, §9.9; review of
+/// 2026-11-15 §6). Model times may be equal; the causal fact order (Core
+/// sequence) always advances, and no time is invented to separate them.
+/// - `end > start`: an ordinary step (no-arrival survival, then the event).
+/// - `end == start` with an event `label` on an unscheduled flow: a
+///   conditional update at zero elapsed time. The released state is Markov
+///   (it carries the Hawkes memory and the joint posterior), so
+///   L(o1, o2 | S) = L(o1 | S) L(o2 | S1) with S1 the state after o1: the
+///   second update uses the first's posterior, and the survival over a zero
+///   interval is 1 (nothing counted twice). `Ok(true)`.
+/// - `end == start` with no label: a zero-length interval without an event
+///   carries no information. `Ok(false)`: skipped.
+/// - Two scheduled batches at one time, `end < start`, or a non-finite
+///   time: refused.
+pub fn evidence_step(start: f64, end: f64, label: Option<&str>, scheduled: bool) -> Result<bool> {
+    if !start.is_finite() || !end.is_finite() || end < start {
+        return Err("duplicate or backward continuous evidence".into());
+    }
+    if end > start {
+        return Ok(true);
+    }
+    match (label, scheduled) {
+        (None, _) => Ok(false),
+        (Some(_), false) => Ok(true),
+        (Some(_), true) => Err(
+            "two scheduled batches at one model time: the release has no joint law for them"
+                .into(),
+        ),
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HiddenHypothesis {

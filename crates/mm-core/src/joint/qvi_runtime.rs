@@ -449,6 +449,7 @@ pub enum ReadinessDisposition {
     Ready,
     EconomicWait,
     ModelUnavailable,
+    ModelUpgradeUnavailable,
     OutOfDomain,
     AuthorizationDenied,
     ProtectiveActionRequired,
@@ -493,9 +494,23 @@ pub struct ReadinessCertificate {
     pub authorized: ReadinessConclusion,
 }
 impl ReadinessCertificate {
-    pub fn can_trade(&self) -> bool {
-        !self.risk_increasing
-            || [
+    /// Whether the candidate may go to the send path (review of 2026-11-15
+    /// §9; final design §7.5, §13.3). Not adding risk is not the same as
+    /// safe to send in any account state, so there are three lanes:
+    /// - new Maker risk (a post or an amend in the plan): every one of the
+    ///   five conclusions, the economic value certificate included;
+    /// - no command (Wait): keeping the current live, pending and unknown
+    ///   orders must itself satisfy the hard risk contract (reachable
+    ///   exposure, margin, health: `authorized`), otherwise protection is
+    ///   required, not waiting;
+    /// - protective commands (cancel, reduce): the legal execution prefix of
+    ///   the whole plan, a reconciled position for a reduce (`authorized`),
+    ///   without the economic model's support.
+    /// Hard-risk protection (`exit_plan`) runs outside this ranking and is
+    /// never blocked by it.
+    pub fn admits_send(&self) -> bool {
+        if self.risk_increasing {
+            [
                 &self.observation,
                 &self.belief,
                 &self.value,
@@ -504,6 +519,9 @@ impl ReadinessCertificate {
             ]
             .into_iter()
             .all(ReadinessConclusion::ready)
+        } else {
+            self.authorized.ready()
+        }
     }
     pub fn refusal(&self) -> String {
         [
@@ -543,7 +561,12 @@ impl Proposal {
         } else if !self.readiness.action.ready() {
             ReadinessDisposition::OutOfDomain
         } else if !self.readiness.authorized.ready() {
-            ReadinessDisposition::AuthorizationDenied
+            if self.readiness.risk_increasing || !self.plan.commands.is_empty() {
+                ReadinessDisposition::AuthorizationDenied
+            } else {
+                // Waiting is not safe: the current orders need protection.
+                ReadinessDisposition::ProtectiveActionRequired
+            }
         } else if !self.plan.commands.is_empty()
             && self.plan.commands.iter().all(|command| {
                 matches!(
@@ -984,9 +1007,9 @@ impl Artifact {
             now_ns,
             observation_only,
         )?;
-        if enforce_readiness && increases_risk && !observation_only && !readiness.can_trade() {
+        if enforce_readiness && !observation_only && !readiness.admits_send() {
             return Err(format!(
-                "action readiness refused new risk: {}",
+                "action readiness refused the candidate: {}",
                 readiness.refusal()
             ));
         }
@@ -1328,6 +1351,16 @@ impl Artifact {
             }
         } else if let Err(reason) = state.preview_plan(plan, now_ns, self.expires_ns) {
             ReadinessConclusion::Blocked { reason }
+        } else if plan.commands.is_empty()
+            && let Err(reason) = state.check_risk(now_ns)
+        {
+            // Waiting keeps every live, pending and unknown order: their
+            // common reachable exposure must stay inside the contract.
+            ReadinessConclusion::Blocked {
+                reason: format!(
+                    "keeping the current orders is outside the hard risk contract ({reason}); protective action required"
+                ),
+            }
         } else {
             ReadinessConclusion::Ready
         };

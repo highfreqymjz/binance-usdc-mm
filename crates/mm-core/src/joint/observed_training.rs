@@ -93,17 +93,22 @@ pub fn score(
         let mut time = sequence.start;
         let mut batch_time = sequence.start;
         for received in &sequence.received {
-            if !received.end.is_finite()
-                || received.end <= time
-                || report.intervals == maximum_intervals
-            {
-                return Err("nonadvancing observation clock or interval capacity exceeded".into());
+            if report.intervals == maximum_intervals {
+                return Err("observation interval capacity exceeded".into());
             }
             let scheduled = model
                 .modes
                 .get(state.mode)
                 .and_then(|m| m.flows.iter().find(|f| f.id == received.flow))
                 .is_some_and(|f| f.scheduled.is_some());
+            if !super::belief_qvi::evidence_step(
+                time,
+                received.end,
+                received.label.as_deref(),
+                scheduled,
+            )? {
+                return Err("zero-length observation interval without an event".into());
+            }
             let (next, likelihood) = match (scheduled, received.label.as_deref()) {
                 (true, None) => (state.clone(), 0.0),
                 (true, label) => model.receive(

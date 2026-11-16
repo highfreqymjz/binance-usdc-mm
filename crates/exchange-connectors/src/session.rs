@@ -38,6 +38,9 @@ pub struct Session {
     /// Latest no-send proposal, consumed by the bounded diagnostic logger.
     #[serde(skip)]
     shadow_proposal: RefCell<Option<mm_core::joint::qvi_runtime::Proposal>>,
+    /// Kernel time of the last Shadow attempt to reactivate retained
+    /// statistics (`observe_model`).
+    reactivation_attempt_ns: std::cell::Cell<u64>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
@@ -133,6 +136,7 @@ impl Session {
             model: None,
             decision_shadow: false,
             shadow_proposal: RefCell::new(None),
+            reactivation_attempt_ns: std::cell::Cell::new(0),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
@@ -283,15 +287,49 @@ impl Session {
         }
         // A persisted posterior is evidence, not an authorization to reuse
         // old time/queue/parameters or to throw it away and wait a fixed
-        // period from the prior. Keep collecting authoritative facts and
-        // protect orders while verified recovery is unavailable.
+        // period from the prior. One recovery transition: verify identity
+        // and causal coverage, reconcile the actual state, refilter the
+        // recorded evidence, then reactivate atomically
+        // (`reactivate_retained`). Shadow has only public facts to reconcile,
+        // so it attempts it here, on every batch until it succeeds; Real
+        // attempts it only after a clean account reconciliation
+        // (`reconcile`), never on public data alone. Until then: keep
+        // collecting authoritative facts, protect orders, never restart from
+        // the prior.
         if engine.state().retained_continuous.is_some() && engine.state().continuous_state.is_none()
         {
-            return if self.decision_shadow {
-                Ok(())
-            } else {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
-            };
+            // The refilter walks the journal after the retained watermark:
+            // attempted at most once per second of kernel time, not on every
+            // market message. A failure is a reason to stay frozen (recorded
+            // as ModelUnavailable), not an error of the market feed.
+            let due = now_ns.saturating_sub(self.reactivation_attempt_ns.get()) >= 1_000_000_000;
+            let reactivated =
+                if self.decision_shadow && due && engine.state().authority_faults.is_empty() {
+                    self.reactivation_attempt_ns.set(now_ns);
+                    match self.reactivate_retained(engine, now_ns) {
+                        Ok(reactivated) => reactivated,
+                        Err(reason) => {
+                            if engine.state().model_unavailable.is_none() {
+                                engine.apply(Event::ModelUnavailable {
+                                    reason: format!(
+                                        "retained statistics cannot be reactivated: {reason}"
+                                    ),
+                                    now_ns,
+                                })?;
+                            }
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+            if !reactivated {
+                return if self.decision_shadow {
+                    Ok(())
+                } else {
+                    Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+                };
+            }
         }
         if self.fee_schedule_expired.is_some() {
             // No decision and no rewarm; resting quotes are withdrawn.
@@ -384,15 +422,6 @@ impl Session {
                     .state()
                     .continuous_time
                     .ok_or("posterior time absent")?;
-                if received.time <= last {
-                    if signature.is_some() {
-                        return Err(format!(
-                            "multiple model batches share a physical timestamp: signature={signature:?}, received={}, previous={last}",
-                            received.time
-                        ));
-                    }
-                    return Ok(());
-                }
                 let base = match signature {
                     Some(s) => config
                         .batch_labels
@@ -408,6 +437,30 @@ impl Session {
                 // baseline after an intervention, not the initial flow).
                 let label = artifact.observation_label(engine.state(), base.as_deref())?;
                 let flow_id = artifact.evidence_flow(engine.state(), &config.initial_flow);
+                let scheduled = artifact
+                    .model
+                    .modes
+                    .get(
+                        engine
+                            .state()
+                            .continuous_state
+                            .as_ref()
+                            .ok_or("posterior absent")?
+                            .mode,
+                    )
+                    .and_then(|mode| mode.flows.iter().find(|flow| flow.id == flow_id))
+                    .is_some_and(|flow| flow.scheduled.is_some());
+                // Equal model times: a zero-time conditional update for an
+                // event, nothing for a zero interval without one
+                // (`belief_qvi::evidence_step`); never a fault of the feed.
+                if !mm_core::joint::belief_qvi::evidence_step(
+                    last,
+                    received.time,
+                    label.as_deref(),
+                    scheduled,
+                )? {
+                    return Ok(());
+                }
                 engine.apply(Event::ContinuousEvidence {
                     flow_id,
                     label,
@@ -440,7 +493,7 @@ impl Session {
                         Some(engine.observe_continuous(received, now_ns)?);
                 } else {
                     let assessment = engine.assess_continuous(&received, now_ns)?;
-                    if assessment.readiness.can_trade() {
+                    if assessment.readiness.admits_send() {
                         engine.decide_continuous(received, now_ns)?;
                     } else {
                         engine.record_continuous_assessment(assessment, received)?;
@@ -1413,11 +1466,6 @@ impl Session {
                 &config.support,
                 config.maximum_market_age_ns,
             )?;
-            if received.time <= model_time {
-                return Err(format!(
-                    "recovery batch {sequence} does not advance model time"
-                ));
-            }
             let mut conditioned = after.clone();
             conditioned.continuous_state = Some(information.clone());
             conditioned.continuous_time = Some(model_time);
@@ -1429,6 +1477,17 @@ impl Session {
                 .get(information.mode)
                 .and_then(|mode| mode.flows.iter().find(|flow| flow.id == active_flow))
                 .is_some_and(|flow| flow.scheduled.is_some());
+            // The live filter's rule, so recovery reproduces it exactly.
+            if !mm_core::joint::belief_qvi::evidence_step(
+                model_time,
+                received.time,
+                label.as_deref(),
+                scheduled,
+            )
+            .map_err(|e| format!("recovery batch {sequence}: {e}"))?
+            {
+                return Ok(());
+            }
             let (next, log_likelihood) = match (scheduled, label.as_deref()) {
                 (true, None) => (information.clone(), 0.0),
                 (true, Some(label)) => artifact.propagation_model().receive(
