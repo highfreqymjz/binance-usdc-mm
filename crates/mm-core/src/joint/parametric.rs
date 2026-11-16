@@ -68,9 +68,10 @@ impl Price {
             let price = (order.price / tick)
                 .checked_add(self.offset_ticks)
                 .ok_or("template price overflow")?;
-            // Strictly behind the anchor: a lower bid, a higher ask.
-            if (side > 0 && self.offset_ticks >= 0) || (side < 0 && self.offset_ticks <= 0) {
-                return Err("an order anchored behind a slot must be strictly behind it".into());
+            // Never ahead of the anchor (a higher bid, a lower ask); 0 is
+            // the anchor's own price (an amend of that order).
+            if (side > 0 && self.offset_ticks > 0) || (side < 0 && self.offset_ticks < 0) {
+                return Err("an order anchored to a slot may not be ahead of it".into());
             }
             if price <= 0 {
                 return Err("nonpositive instantiated template price".into());
@@ -1198,6 +1199,29 @@ impl Execution {
                             // Behind the side's own order at `index`: the
                             // order's edge is that order's edge plus the
                             // offset's shift (scale 0, unit coupling).
+                            // A ladder (no axis for the anchor's rank): the
+                            // order is priced from the side's one axis, which
+                            // keeps its value; its fills book the axis plus
+                            // its rank's ladder offset (checked below).
+                            Some(_)
+                                if program
+                                    .action_support
+                                    .as_ref()
+                                    .is_some_and(|m| m.ladder_ticks.is_some()) =>
+                            {
+                                let ladder = program
+                                    .action_support
+                                    .as_ref()
+                                    .and_then(|m| m.ladder_ticks)
+                                    .filter(|l| *l > 0);
+                                ladder.is_some_and(|l| {
+                                    (price.offset_ticks == 0
+                                        || price.offset_ticks == -i64::from(side) * l)
+                                        && reset.scale.get(price.axis) == Some(&1.0)
+                                        && reset.shift.get(price.axis) == Some(&0.0)
+                                        && !coupled
+                                })
+                            }
                             Some(index) => {
                                 let anchor = program.binding.features.iter().position(|f| {
                                     matches!(f, Feature::QuoteEdge { side: s, rank } if *s == side && *rank == index)
@@ -1231,9 +1255,22 @@ impl Execution {
                                 .and_then(|a| a.paths.get(link.path))
                                 .and_then(|p| p.fills.get(link.fill))
                                 .ok_or("template edge wealth fill missing")?;
+                            // The fill books the order's own edge: the axis,
+                            // plus its ladder rank's offset for a ladder order.
+                            let expected_offset = match (
+                                price.behind_slot,
+                                program.action_support.as_ref().and_then(|m| m.ladder_ticks),
+                            ) {
+                                (Some(index), Some(l)) => {
+                                    let rank = index as i64 + i64::from(price.offset_ticks != 0);
+                                    rank * l
+                                }
+                                _ => 0,
+                            };
                             if fill.side != side
                                 || fill.lots != lots
                                 || fill.edge_axis != price.axis
+                                || fill.edge_offset_ticks != expected_offset
                             {
                                 return Err(
                                     "execution template and edge wealth kernel disagree".into()

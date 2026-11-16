@@ -94,6 +94,14 @@ pub struct EdgeFill {
     pub side: i8,
     pub lots: i64,
     pub edge_axis: usize,
+    /// Ticks the filled order's edge lies beyond the axis (a ladder order
+    /// `rank · ladder_ticks` behind the side's first: its edge is the
+    /// axis plus this). 0 for the order the axis prices.
+    #[serde(default, skip_serializing_if = "is_zero_ticks")]
+    pub edge_offset_ticks: i64,
+}
+fn is_zero_ticks(v: &i64) -> bool {
+    *v == 0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1199,7 +1207,12 @@ impl Program {
                         return Err("edge fill must bind the quote edge of its own side".into());
                     }
                     let lots = fill.lots as f64;
+                    if fill.edge_offset_ticks < 0 {
+                        return Err("edge fill offset behind the axis must be nonnegative".into());
+                    }
+                    let offset = fill.edge_offset_ticks as f64;
                     reward.coefficients[fill.edge_axis] += lots * tick_lot;
+                    reward.intercept += lots * tick_lot * offset;
                     // Proportional fee on a bound of the fill price
                     // p = mark - side * edge.
                     let r = rate(fill.liquidity);
@@ -1207,6 +1220,7 @@ impl Program {
                     reward.intercept -= r * lots * tick_lot * mark_bound;
                     reward.coefficients[fill.edge_axis] +=
                         r * lots * tick_lot * f64::from(fill.side);
+                    reward.intercept += r * lots * tick_lot * f64::from(fill.side) * offset;
                     moved = moved
                         .checked_add(i64::from(fill.side) * fill.lots)
                         .ok_or("edge wealth inventory overflow")?;
