@@ -496,6 +496,74 @@ fn feature_series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
         .collect()
 }
 
+/// Scores real own-order evidence against `plan.qualification` and writes
+/// the statistically qualified risk actions into `build` (final design
+/// §6.3, §6.4, §9.4): the same step for a template and a generated release
+/// (their action ids and modes are deterministic for one program). Returns
+/// the evidence hash and the scores for the report.
+fn qualify_actions(
+    plan: &Plan,
+    build: &mut ReleaseBuild,
+    action_evidence_bytes: Option<&[u8]>,
+    caveats: &mut Vec<String>,
+) -> Result<(Option<String>, Vec<crate::action_evidence::Score>)> {
+    let mut action_evidence_sha256 = None;
+    let mut action_scores = Vec::new();
+    // Qualifications come only from scored causal own-order evidence.
+    build.program.action_qualifications.clear();
+    match (&plan.qualification, action_evidence_bytes) {
+        (Some(qualification_plan), Some(bytes)) => {
+            let evidence: crate::action_evidence::Dataset =
+                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            action_evidence_sha256 = Some(crate::hash(bytes));
+            action_scores = crate::action_evidence::score(
+                &evidence,
+                plan.holdout_fraction,
+                qualification_plan,
+            )?;
+            let contract_sha256 = mm_core::joint::controller::fingerprint(
+                build
+                    .program
+                    .contract
+                    .as_ref()
+                    .ok_or("release program lacks its contract identity")?,
+            )?;
+            let evidence_contracts: std::collections::BTreeSet<_> = evidence
+                .observations
+                .iter()
+                .filter(|row| row.identified)
+                .map(|row| row.contract_sha256.as_str())
+                .collect();
+            if evidence_contracts.len() > 1
+                || evidence_contracts
+                    .first()
+                    .is_some_and(|hash| **hash != contract_sha256)
+            {
+                return Err("own-order evidence belongs to another contract identity".into());
+            }
+            build.program.action_qualifications = action_scores
+                .iter()
+                .filter_map(|score| score.qualification.clone())
+                .collect();
+            if build.program.action_qualifications.is_empty() {
+                caveats.push(
+                    "real own-order evidence produced no statistically qualified risk action"
+                        .into(),
+                );
+            }
+        }
+        (Some(_), None) => caveats.push(
+            "qualification requested without causal own-order evidence; every risk action remains unsupported"
+                .into(),
+        ),
+        (None, Some(_)) => {
+            return Err("action evidence supplied without a qualification scoring plan".into())
+        }
+        (None, None) => {}
+    }
+
+    Ok((action_evidence_sha256, action_scores))
+}
 /// Runs the plan on the recorded dataset and returns a ReleaseBuild and report.
 pub fn calibrate(
     plan: &Plan,
@@ -507,9 +575,6 @@ pub fn calibrate(
         return Err("unknown training dataset format".into());
     }
     if let Some(generator) = &plan.generate {
-        if plan.qualification.is_some() || action_evidence_bytes.is_some() {
-            return Err("generated releases do not yet support own-order qualification; use a template calibration".into());
-        }
         if plan.template.is_some()
             || !plan.diffusion.is_empty()
             || !plan.mean_reverting.is_empty()
@@ -519,8 +584,21 @@ pub fn calibrate(
         {
             return Err("a generated calibration plan declares no template or fit targets".into());
         }
-        let (mut build, report, report_sha256) =
+        let (mut build, mut report, report_sha256) =
             crate::release_builder::calibrate(plan, generator, dataset_bytes)?;
+        // Real own-order evidence qualifies the generated program's actions
+        // exactly as a template's (one release path: §6.4, §9.4).
+        let mut caveats = std::mem::take(&mut report.caveats);
+        let (evidence_sha, scores) =
+            qualify_actions(plan, &mut build, action_evidence_bytes, &mut caveats)?;
+        report.caveats = caveats;
+        let report_sha256 = if evidence_sha.is_some() || !scores.is_empty() {
+            report.action_evidence_sha256 = evidence_sha;
+            report.action_scores = scores;
+            crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?)
+        } else {
+            report_sha256
+        };
         let source_sha256 =
             crate::hash(&serde_json::to_vec(&dataset.inputs).map_err(|e| e.to_string())?);
         build.qualifications = qualifications(
@@ -730,58 +808,8 @@ pub fn calibrate(
         caveats.push("no delay hazard was declared for fitting".into());
     }
 
-    let mut action_evidence_sha256 = None;
-    let mut action_scores = Vec::new();
-    match (&plan.qualification, action_evidence_bytes) {
-        (Some(qualification_plan), Some(bytes)) => {
-            let evidence: crate::action_evidence::Dataset =
-                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-            action_evidence_sha256 = Some(crate::hash(bytes));
-            action_scores = crate::action_evidence::score(
-                &evidence,
-                plan.holdout_fraction,
-                qualification_plan,
-            )?;
-            let contract_sha256 = mm_core::joint::controller::fingerprint(
-                build
-                    .program
-                    .contract
-                    .as_ref()
-                    .ok_or("release program lacks its contract identity")?,
-            )?;
-            let evidence_contracts: std::collections::BTreeSet<_> = evidence
-                .observations
-                .iter()
-                .filter(|row| row.identified)
-                .map(|row| row.contract_sha256.as_str())
-                .collect();
-            if evidence_contracts.len() > 1
-                || evidence_contracts
-                    .first()
-                    .is_some_and(|hash| **hash != contract_sha256)
-            {
-                return Err("own-order evidence belongs to another contract identity".into());
-            }
-            build.program.action_qualifications = action_scores
-                .iter()
-                .filter_map(|score| score.qualification.clone())
-                .collect();
-            if build.program.action_qualifications.is_empty() {
-                caveats.push(
-                    "real own-order evidence produced no statistically qualified risk action"
-                        .into(),
-                );
-            }
-        }
-        (Some(_), None) => caveats.push(
-            "qualification requested without causal own-order evidence; every risk action remains unsupported"
-                .into(),
-        ),
-        (None, Some(_)) => {
-            return Err("action evidence supplied without a qualification scoring plan".into())
-        }
-        (None, None) => {}
-    }
+    let (action_evidence_sha256, action_scores) =
+        qualify_actions(plan, &mut build, action_evidence_bytes, &mut caveats)?;
 
     if !no_data.is_empty() {
         return Err(format!(
