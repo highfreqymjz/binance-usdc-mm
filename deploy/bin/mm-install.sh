@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Build and install the public Recorder / no-send Decision Shadow launchers.
 #
-# usage: deploy/bin/mm-install.sh [--dry-run] [--no-build] [--prefix /opt/mm]
+# Development / non-production install only. A live server installs an
+# immutable release built elsewhere (deploy/bin/mm-release-build.sh on a
+# matching build host, deploy/bin/mm-release-install.sh on the server;
+# final design §15.6): never compile on the market-making server.
+#
+# usage: deploy/bin/mm-install.sh [--dry-run] [--build-here] [--no-build] [--prefix /opt/mm]
 #          [--unit-dir /etc/systemd/system] [--config-dir /etc/mm] [--state-root /var/lib/mm]
 #          [--user mm] [--target-dir DIR]
 #
@@ -22,13 +27,14 @@ config_dir=/etc/mm
 state_root=/var/lib/mm
 user=mm
 dry=0
-build=1
+build=0
 target=${CARGO_TARGET_DIR:-$repo/target}
 
 while (($#)); do
   case $1 in
     --dry-run) dry=1 ;;
     --no-build) build=0 ;;
+    --build-here) build=1 ;;
     --prefix) prefix=$2; shift ;;
     --unit-dir) unit_dir=$2; shift ;;
     --config-dir) config_dir=$2; shift ;;

@@ -24,10 +24,10 @@ Type=simple
 User=mm
 Group=mm
 EnvironmentFile=/etc/mm/%i.env
-Environment=MM_BIN=/opt/mm/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
-ExecStart=/opt/mm/bin/mm-shadow-run %i
+Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
+ExecStart=/opt/mm/current/bin/mm-shadow-run %i
 # Clean stop: write the stop file and wait for the service to exit by itself.
-ExecStop=/opt/mm/bin/mm-shadow-stop %i
+ExecStop=/opt/mm/current/bin/mm-shadow-stop %i
 TimeoutStopSec=120
 KillMode=control-group
 # Restart after a crash or error exit, with back-off (30 s growing to 10 min;

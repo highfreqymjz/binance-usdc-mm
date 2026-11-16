@@ -60,6 +60,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkc
 1. 验证 Linux 发布身份、配置/模型/真实规则、资产、账户/委托权限；取得独占发送 term，校验并恢复 WAL/私有/REST 重叠事实，确认未知与外部订单。
 2. 在任何新增风险订单之前由交易所 API 成功建立 `countdownCancelAll`，并确认健康许可的续期。独立 watchdog 的 fencing 和紧急 Cancel All/查询权限必须事先验证。
 3. 新单必须取得精确资金/限额预留、风险与模型有效性及 **durable-before-send** 凭证；发送结果不明必须保留 UNKNOWN，不凭超时重发。
+3c. 部署（§15.6）：在与服务器同架构的 Linux 构建机运行 `deploy/bin/mm-release-build.sh --out DIR [--model-release FILE]`，得到不可变 `DIR/<release_sha>/`（二进制、launcher、systemd 单元与 `manifest.json`：源码 commit、Cargo.lock/二进制 sha256、rustc、目标三元组、模型 release sha）。上传后在服务器运行 `deploy/bin/mm-release-install.sh --release DIR/<sha> --switch`：核验每个 sha 与主机架构，复制到 `/opt/mm/releases/<sha>`，原子切换 `/opt/mm/current`；`--rollback SHA` 只切回二进制，不回滚订单/账户/WAL。服务单元：`mm-shadow@`（无发送）、`mm-real@`（只有 `/etc/mm/<实例>.authorization.json` 的 `config_sha256` 等于当前 config.json 的 sha256 才启动，失败不自动重启）、`mm-watchdog@`（独立接管、撤单清扫、核账，不报价）。脚本从不启停服务；升级顺序：停 Real（撤单/核账）→ 切换 → Shadow 核对 → 用户另行授权后才启 Real。`mm-install.sh` 只用于非生产开发机（`--build-here`）。
 4. 正常 stop、程序卡死、信号、WAL/磁盘/网络/行情/私有账户失效都要 `FreezeNewRisk → FenceSender → CancelAll(ordinary + applicable algo/conditional) → Query/Reconcile → Approved ReduceOnly Exit → Verify Clean/Unclean`。没有真实查询/最终成交证据不得宣称无挂单。
 5. 独立 watchdog 不能在主程序失效后一直续期 dead-man，也不可以扩大敞口、启动第二策略或盲目平仓未知方向。交易所不可达时继续标注 `ExchangeUnreachable / ResidualOrders / ResidualPosition / Unclean`。
 

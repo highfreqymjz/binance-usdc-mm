@@ -1,0 +1,70 @@
+# Real Run: authorized account, real orders (final design §1.2, §14.2, §15.6).
+# Starts only with /etc/mm/%i.authorization.json bound to the sha256 of
+# /var/lib/mm/%i/config.json (mm-real-run). Not enabled by mm-release-install.
+[Unit]
+Description=Real Run %i (authorized account; refuses to start without a matching authorization)
+Documentation=file:///opt/mm/share/deploy/README.md
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+# At most 5 starts in 30 minutes, then the unit stays failed until
+# `systemctl reset-failed`.
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+# BINANCE_API_KEY / BINANCE_API_SECRET, mode 0600, never in config.json.
+EnvironmentFile=/etc/mm/%i.credentials
+Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
+ExecStart=/opt/mm/current/bin/mm-real-run %i
+# Clean stop: write the stop file and wait for the service to exit by itself.
+ExecStop=/opt/mm/current/bin/mm-shadow-stop %i
+TimeoutStopSec=120
+KillMode=control-group
+# Restart after a crash or error exit, with back-off (30 s growing to 10 min;
+# RestartSteps/RestartMaxDelaySec need systemd 254+, older versions ignore
+# them and keep 30 s). A clean stop exits 0 and is not restarted.
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+# 3: the venue refused service (compliance_halt.json). 75: a stream stopped
+# on a venue throttle it does not wait out (HTTP 418, or Retry-After past one
+# hour); a restart would connect again before the limit lifts. 78: config refused.
+RestartPreventExitStatus=3 75 77 78
+# A Real run is never restarted blindly after a failure: the watchdog takes
+# over (mm-watchdog@), and a restart needs an operator.
+Restart=no
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening. Writable: this run directory only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# IPv4/IPv6 for the venue; AF_UNIX for the local resolver; AF_NETLINK for
+# glibc address lookup.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
