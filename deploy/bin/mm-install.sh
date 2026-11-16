@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and install the public Recorder / no-send Decision Shadow launchers.
+# Build and install an immutable Release under $prefix/releases/<sha>/.
 #
 # usage: deploy/bin/mm-install.sh [--dry-run] [--no-build] [--prefix /opt/mm]
 #          [--unit-dir /etc/systemd/system] [--config-dir /etc/mm] [--state-root /var/lib/mm]
@@ -7,9 +7,11 @@
 #
 # 1. build the default live binary and the explicitly feature-gated offline operator
 #    binary (skipped with --no-build; never as root);
-# 2. installs the runtime binaries, no-send launchers, offline operator and
-#    the two Shadow systemd units; no independent long-running research collector;
-# 3. creates the state and config directories when missing.
+# 2. install them under releases/<sha>/ (immutable), atomically switch
+#    $prefix/current -> releases/<sha>, install Shadow/Real/watchdog launchers,
+#    systemd units and the offline operator; no independent long-running
+#    research collector;
+# 3. create the state, config, model and log directories when missing.
 # It never runs systemctl enable/start/restart, never deletes anything, never
 # overwrites a file in the config or state directories; it prints the next steps.
 # --dry-run prints every command instead of running it.
@@ -94,30 +96,65 @@ if ! id -u "$user" >/dev/null 2>&1; then
   ((dry)) || exit 1
 fi
 
-mkdir_if_missing 0755 "$prefix"
-for d in bin share share/examples share/deploy share/docs; do
-  mkdir_if_missing 0755 "$prefix/$d"
+# Immutable Release directory: releases/<sha>/bin/ + manifest.json.
+sha=$( (sha256sum "$bin" 2>/dev/null || shasum -a 256 "$bin") | cut -d' ' -f1)
+release_dir=$prefix/releases/$sha
+current=$prefix/current
+
+mkdir_if_missing 0755 "$release_dir/bin"
+put 0755 "$bin" "$release_dir/bin/exchange-connectors"
+put 0755 "$offline_bin" "$release_dir/bin/exchange-offline"
+for f in mm-shadow-run mm-shadow-stop mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
+  put 0755 "$repo/deploy/bin/$f" "$release_dir/bin/$f"
 done
-put 0755 "$bin" "$prefix/bin/exchange-connectors"
-put 0755 "$offline_bin" "$prefix/bin/exchange-offline"
-for f in mm-shadow-run mm-shadow-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
-  put 0755 "$repo/deploy/bin/$f" "$prefix/bin/$f"
+# Manifest: binds code SHA to this Release. The model SHA and risk mandate
+# identity are added at model installation time; this manifest records the
+# binary identity only.
+manifest=$tmp/MANIFEST
+{
+  echo "{"
+  echo "  \"schema\": \"immutable-release-1\","
+  echo "  \"release_dir\": \"$release_dir\","
+  echo "  \"binary_sha256\": \"$sha\","
+  echo "  \"exchange-connectors\": \"$sha\","
+  echo "  \"exchange-offline\": \"$sha\","
+  echo "  \"commit\": \"$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)\","
+  echo "  \"installed\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+  echo "}"
+} >"$manifest"
+put 0644 "$manifest" "$release_dir/manifest.json"
+
+# Atomic current symlink switch: never point a running service at half of a
+# new Release. A running unit keeps the old binary until restarted.
+tmp_link=$current.new.$$
+run ln -sfn "$release_dir" "$tmp_link"
+run mv -f -T "$tmp_link" "$current"
+
+# Shared runtime binaries (launchers) live under current/bin.
+for f in mm-shadow-run mm-shadow-stop mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
+  run ln -sfn "$current/bin/$f" "$prefix/bin/$f"
 done
-for f in binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md README.md; do
+
+mkdir_if_missing 0755 "$prefix/share"
+for d in examples deploy docs; do
+  mkdir_if_missing 0755 "$prefix/share/$d"
+done
+for f in binance-shadow.json BINANCE_FIRST_CONNECT_CHECKLIST.md binance-real.env.example README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
 for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md; do
   put 0644 "$repo/docs/$f" "$prefix/share/docs/$f"
 done
+
 mkdir_if_missing 0755 "$unit_dir"
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-for unit in mm-shadow@.service; do
+tmp_units=$(mktemp -d)
+trap 'rm -rf "$tmp_units"' EXIT
+for unit in mm-shadow@.service mm-real@.service mm-watchdog@.service; do
   sed -e "s#/opt/mm#$prefix#g" -e "s#/var/lib/mm#$state_root#g" -e "s#/etc/mm#$config_dir#g" \
     -e "s#^User=mm\$#User=$user#" -e "s#^Group=mm\$#Group=$user#" \
-    "$repo/deploy/systemd/$unit" >"$tmp/$unit"
-  put 0644 "$tmp/$unit" "$unit_dir/$unit"
+    "$repo/deploy/systemd/$unit" >"$tmp_units/$unit"
+  put 0644 "$tmp_units/$unit" "$unit_dir/$unit"
 done
 
 mkdir_if_missing 0755 "$config_dir"
@@ -126,25 +163,27 @@ target_file=$config_dir/shadow.env.example
 if [[ -e $target_file ]]; then
   echo "mm-install: keeping existing $target_file"
 else
-  printf '# Copy to %s/<instance>.env, e.g. binance-BTCUSDC.env\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# TAIL_POLICY=repair-torn   (only for one start after a torn WAL tail; remove afterwards)\n' "$config_dir" >"$tmp/shadow"
-  put 0644 "$tmp/shadow" "$target_file"
+  printf '# Copy to %s/<instance>.env, e.g. binance-BTCUSDC.env\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# TAIL_POLICY=repair-torn   (only for one start after a torn WAL tail; remove afterwards)\n' "$config_dir" >"$tmp_units/shadow"
+  put 0644 "$tmp_units/shadow" "$target_file"
+fi
+target_file=$config_dir/real.env.example
+if [[ -e $target_file ]]; then
+  echo "mm-install: keeping existing $target_file"
+else
+  printf '# Copy to /etc/mm/<instance>.env, e.g. /etc/mm/binance-BTCUSDC.env\n# chmod 0600 and owned by mm. Never commit this file.\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# BINANCE_API_KEY and BINANCE_API_SECRET are read from this file by the\n# service process. Do not put them anywhere else; grant no withdrawal or\n# transfer permission to this key.\n# BINANCE_API_KEY=\n# BINANCE_API_SECRET=\n# Optional tail policy used only with --resume after a torn WAL tail.\n# TAIL_POLICY=repair-torn\n' "$config_dir" >"$tmp_units/real"
+  put 0644 "$tmp_units/real" "$target_file"
 fi
 
-version=$tmp/VERSION
-{
-  echo "commit $(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
-  if [[ -f $bin ]]; then
-    echo "exchange-connectors sha256 $( (sha256sum "$bin" 2>/dev/null || shasum -a 256 "$bin") | cut -d' ' -f1)"
-  fi
-  if [[ -f $offline_bin ]]; then
-    echo "exchange-offline sha256 $( (sha256sum "$offline_bin" 2>/dev/null || shasum -a 256 "$offline_bin") | cut -d' ' -f1)"
-  fi
-  echo "installed $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-} >"$version"
-put 0644 "$version" "$prefix/share/VERSION"
+# Production directory contract (FINAL_SYSTEM_DESIGN §15.6). Directories are
+# created empty; the instance config and model Release are written by hand
+# before the first start.
+mkdir_if_missing 0755 "$state_root/model" owned
+mkdir_if_missing 0750 "$state_root/logs/rolling" owned
+mkdir_if_missing 0750 "$state_root/logs/incidents" owned
+mkdir_if_missing 0750 "$state_root/logs/reports" owned
 
 if command -v systemctl >/dev/null 2>&1; then
-  running=$(systemctl list-units 'mm-shadow@*' --state=active --no-legend --plain 2>/dev/null | awk '{print $1}' || true)
+  running=$(systemctl list-units 'mm-shadow@* mm-real@* mm-watchdog@*' --state=active --no-legend --plain 2>/dev/null | awk '{print $1}' || true)
   if [[ -n $running ]]; then
     echo
     echo "mm-install: running instances keep the old binary until restarted:"
@@ -156,14 +195,16 @@ fi
 
 cat <<EOF
 
-Installed under $prefix (nothing was enabled or started). Next steps:
+Installed immutable Release $sha under $release_dir (nothing was enabled or started).
+  $current -> $release_dir
+Next steps:
   sudo systemctl daemon-reload
-  (cd $repo && sudo deploy/bin/mm-preflight.sh --bin $bin --offline-bin $offline_bin --state-root $state_root)
+  (cd $repo && sudo deploy/bin/mm-preflight.sh --bin $current/bin/exchange-connectors --offline-bin $current/bin/exchange-offline --state-root $state_root)
   # one shadow instance (see $prefix/share/deploy/README.md):
   sudo -u $user mkdir -m 0750 $state_root/binance-BTCUSDC
-  sudo -u $user $prefix/bin/exchange-connectors --venue binance --environment live --symbol BTCUSDC \\
+  sudo -u $user $current/bin/exchange-connectors --venue binance --environment live --symbol BTCUSDC \\
     query instruments --state-dir $state_root/binance-BTCUSDC > /tmp/instruments.json
-  sudo -u $user $prefix/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments /tmp/instruments.json \\
+  sudo -u $user $current/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments /tmp/instruments.json \\
     --example $prefix/share/examples/binance-shadow.json --out $state_root/binance-BTCUSDC
   sudo cp $config_dir/shadow.env.example $config_dir/binance-BTCUSDC.env
   sudo systemctl enable --now mm-shadow@binance-BTCUSDC
@@ -171,4 +212,18 @@ Installed under $prefix (nothing was enabled or started). Next steps:
   # ModelUnavailable. To log no-send QVI candidates, put a verified release in
   # $state_root/binance-BTCUSDC and set model_release_file {path, sha256,
   # maximum_bytes} in its config.json, then restart the unit.
-EOF
+  # Real instance: only after the user has explicitly authorized account,
+  # capital, risk mandate and exit policy on this host:
+  #   sudo -u $user mkdir -m 0750 $state_root/binance-BTCUSDC-real
+  #   sudo cp $config_dir/real.env.example $config_dir/binance-BTCUSDC-real.env
+  #   sudo chmod 0600 $config_dir/binance-BTCUSDC-real.env
+  #   # fill in BINANCE_API_KEY / BINANCE_API_SECRET, then write config.json
+  #   # with model_release_file and execution (private feed +
+  #   # durable-before-send), then:
+  #   sudo systemctl enable --now mm-real@binance-BTCUSDC-real
+  # Watchdog: independent emergency takeover for this instance. Start only
+  # after the Real instance is running and its config is finalized:
+  #   sudo systemctl enable --now mm-watchdog@binance-BTCUSDC-real
+  # The watchdog uses its own emergency WALs under
+  # $state_root/binance-BTCUSDC-real/emergency/ and can only cancel/reduce/
+  # reconcile — never post or amend.

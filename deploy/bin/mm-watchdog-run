@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Start one fenced watchdog (ExecStart of mm-watchdog@.service): emergency
+# takeover only. It fences the primary, forks its WAL into independent
+# emergency WALs, then runs cancel/reduce/reconcile — never post or amend.
+# Cannot renew the primary's dead-man indefinitely.
+#
+# usage: mm-watchdog-run INSTANCE
+#   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT
+#   MM_BIN (default /opt/mm/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
+#   MM_WATCHDOG_SECONDS (default 3600): how long the watchdog runs its
+#     emergency plan before exiting.
+#
+# Exit 78 (not restarted): config missing or not a valid watchdog config.
+set -euo pipefail
+
+instance=${1:?usage: mm-watchdog-run INSTANCE}
+case $instance in
+  '' | */* | .*) echo "mm-watchdog-run: invalid instance name '$instance'" >&2; exit 64 ;;
+esac
+: "${VENUE:?VENUE is not set (EnvironmentFile /etc/mm/$instance.env)}"
+: "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
+ENVIRONMENT=${ENVIRONMENT:-live}
+root=${MM_STATE_ROOT:-/var/lib/mm}
+bin=${MM_BIN:-/opt/mm/bin/exchange-connectors}
+seconds=${MM_WATCHDOG_SECONDS:-3600}
+dir=$root/$instance
+config=$dir/config.json
+emergency=$dir/emergency
+core_wal=$emergency/core.wal
+evidence_wal=$emergency/evidence.wal
+
+if [[ ! -f $config ]]; then
+  echo "mm-watchdog-run: $config is missing" >&2
+  exit 78
+fi
+
+mkdir -p -- "$emergency"
+[[ -f $core_wal ]] || : >"$core_wal"
+[[ -f $evidence_wal ]] || : >"$evidence_wal"
+
+args=()
+if [[ -e $core_wal ]]; then
+  args+=(--resume)
+fi
+args+=(--seconds "$seconds")
+
+set +e
+"$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
+  watchdog --config "$config" \
+  --emergency-wal "$core_wal" \
+  --emergency-evidence "$evidence_wal" \
+  ${args[@]+"${args[@]}"} >"$dir/watchdog-report.new"
+rc=$?
+set -e
+if [[ -s $dir/watchdog-report.new ]]; then
+  cat "$dir/watchdog-report.new"
+  cat "$dir/watchdog-report.new" >>"$dir/reports.ndjson"
+  mv -f -- "$dir/watchdog-report.new" "$dir/watchdog-report.json"
+else
+  rm -f -- "$dir/watchdog-report.new"
+fi
+exit "$rc"

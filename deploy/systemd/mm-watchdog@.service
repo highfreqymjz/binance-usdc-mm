@@ -1,0 +1,64 @@
+# Fenced watchdog for %i: emergency takeover only.
+# Independent process. After fencing the primary (its emergency WAL fork), it
+# can only cancel/reduce/reconcile — never post or amend — and cannot renew
+# the primary's dead-man indefinitely. It resumes its own emergency WAL and
+# never forks the stale primary over it.
+#
+# Instance name = run directory under /var/lib/mm, e.g.
+#   mm-watchdog@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/
+#   emergency core WAL: /var/lib/mm/binance-BTCUSDC/emergency/core.wal
+#   emergency evidence WAL: /var/lib/mm/binance-BTCUSDC/emergency/evidence.wal
+# See deploy/README.md.
+[Unit]
+Description=Fenced watchdog %i (emergency takeover only, cancel/reduce/reconcile)
+Documentation=file:///opt/mm/share/deploy/README.md
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+Environment=MM_BIN=/opt/mm/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_WATCHDOG_SECONDS=3600
+ExecStart=/opt/mm/bin/mm-watchdog-run %i
+# Stop: write stop file, let the watchdog finish its emergency plan and exit.
+ExecStop=/opt/mm/bin/mm-watchdog-stop %i
+TimeoutStopSec=300
+KillMode=control-group
+Restart=on-failure
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+RestartPreventExitStatus=3 75 78
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening. Writable: this run directory (including emergency WALs) only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

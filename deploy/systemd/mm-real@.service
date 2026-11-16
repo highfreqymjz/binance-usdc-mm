@@ -1,0 +1,70 @@
+# Real Run: real account and order execution, separately authorized.
+# The config must carry model_release_file and execution (private feed +
+# durable-before-send). This unit can send orders; it is started only after
+# the user has explicitly authorized account, market, capital, risk mandate,
+# exit policy and deadman/watchdog on this host.
+#
+# Instance name = run directory under /var/lib/mm, e.g.
+#   mm-real@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/config.json
+# with VENUE, SYMBOL, ENVIRONMENT, BINANCE_API_KEY, BINANCE_API_SECRET in
+# /etc/mm/binance-BTCUSDC.env.
+# See deploy/README.md.
+[Unit]
+Description=Real Run %i (real account, execution, separately authorized)
+Documentation=file:///opt/mm/share/deploy/README.md
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+Environment=MM_BIN=/opt/mm/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
+ExecStart=/opt/mm/bin/mm-real-run %i
+# Clean stop: write the stop file, then freeze new risk, fence the sender and
+# wait for the service to reconcile and exit by itself.
+ExecStop=/opt/mm/bin/mm-real-stop %i
+TimeoutStopSec=300
+KillMode=control-group
+# Restart after a crash or error exit. A clean stop exits 0 and is not
+# restarted. Do not restart on compliance halt (3) or stream throttle (75) or
+# config refusal (78): those need manual intervention before any restart.
+Restart=on-failure
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+RestartPreventExitStatus=3 75 78
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening. Writable: this run directory only. Credentials are read from the
+# environment file (mode 0600, owned by mm), never from this unit.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# IPv4/IPv6 for the venue (public + private streams and signed REST).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

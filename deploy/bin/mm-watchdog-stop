@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Ask the watchdog service for a clean stop (ExecStop of mm-watchdog@.service):
+# write its stop file, then wait for the emergency plan to settle and the
+# process to exit by itself.
+#
+# usage: mm-watchdog-stop INSTANCE   (MM_STOP_WAIT_S, default 300)
+set -euo pipefail
+
+instance=${1:?usage: mm-watchdog-stop INSTANCE}
+case $instance in
+  '' | */* | .*) echo "mm-watchdog-stop: invalid instance name '$instance'" >&2; exit 64 ;;
+esac
+root=${MM_STATE_ROOT:-/var/lib/mm}
+config=$root/$instance/config.json
+pid=${MAINPID:-}
+if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; then
+  exit 0
+fi
+stop=$(python3 -I -c 'import json, sys; c=json.load(open(sys.argv[1])); print(c["stop_file"])' "$config")
+touch -- "$stop"
+wait_s=${MM_STOP_WAIT_S:-300}
+for ((i = 0; i < wait_s; i++)); do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    exit 0
+  fi
+  sleep 1
+done
+echo "mm-watchdog-stop: $instance still running ${wait_s}s after $stop was written; systemd will terminate it (unclean stop)" >&2
+exit 1
