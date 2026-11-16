@@ -506,10 +506,11 @@ impl Catalog {
     /// command on a side with one unresolved), and the value is optimal
     /// only within that class (final design §7.4: a candidate-set
     /// optimum, the scope gap to concurrent-command policies is reported as
-    /// unknown). Slots of one side are exchangeable (`canonical_slots`), so
-    /// each side is enumerated as a multiset of slot states. The count grows
-    /// with levels as (non-command states)^k times the command states,
-    /// instead of every slot's full state set to the power k.
+    /// unknown). Empty and orphan slots of one side are exchangeable
+    /// (`canonical_slots`), live orders are not: they are ranked, so every
+    /// distinct ordering of a side's live order states is a mode. The count
+    /// grows with levels as ordered (non-command states)^k times the command
+    /// states, instead of every slot's full state set to the power k.
     pub fn sequential_modes(&self) -> Result<Vec<CatalogState>> {
         self.validate()?;
         let states = self.side_states();
@@ -548,6 +549,50 @@ impl Catalog {
             walk(n, k, 0, &mut current, &mut out);
             out
         }
+        // Every order of the side's live orders: the engine ranks a side's
+        // orders by their relative identity (`signature`), so two live
+        // orders in different states at swapped ranks are different modes
+        // (a partial fill at rank 0 or at rank 1; their price axes differ).
+        // Non-order slots carry no rank; duplicate orderings are removed by
+        // the signature below.
+        fn orderings(set: &[SideState]) -> Vec<Vec<SideState>> {
+            let orders: Vec<SideState> = set
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, SideState::Order { .. }))
+                .collect();
+            let others: Vec<SideState> = set
+                .iter()
+                .copied()
+                .filter(|s| !matches!(s, SideState::Order { .. }))
+                .collect();
+            fn permute(
+                rest: &mut Vec<SideState>,
+                cur: &mut Vec<SideState>,
+                out: &mut Vec<Vec<SideState>>,
+            ) {
+                if rest.is_empty() {
+                    out.push(cur.clone());
+                    return;
+                }
+                for i in 0..rest.len() {
+                    if rest[..i].contains(&rest[i]) {
+                        continue;
+                    }
+                    let state = rest.remove(i);
+                    cur.push(state);
+                    permute(rest, cur, out);
+                    cur.pop();
+                    rest.insert(i, state);
+                }
+            }
+            let mut out = Vec::new();
+            permute(&mut orders.clone(), &mut Vec::new(), &mut out);
+            for ordering in &mut out {
+                ordering.extend(others.iter().copied());
+            }
+            out
+        }
         let side_sets = |k: usize| -> Vec<Vec<SideState>> {
             let mut sets = Vec::new();
             if k == 0 {
@@ -555,13 +600,14 @@ impl Catalog {
                 return sets;
             }
             for chosen in multisets(quiet.len(), k) {
-                sets.push(chosen.iter().map(|&i| quiet[i]).collect());
+                let set: Vec<SideState> = chosen.iter().map(|&i| quiet[i]).collect();
+                sets.extend(orderings(&set));
             }
             for chosen in multisets(quiet.len(), k - 1) {
                 for state in &busy {
                     let mut set: Vec<SideState> = chosen.iter().map(|&i| quiet[i]).collect();
                     set.push(*state);
-                    sets.push(set);
+                    sets.extend(orderings(&set));
                 }
             }
             sets

@@ -106,13 +106,17 @@ pub struct Generator {
     pub holdout_fraction: f64,
     /// Sampling scale (s) of the edges' mean-reverting fit.
     pub edge_sampling_seconds: f64,
-    /// Declared priors, not identified by public data: queue ahead of the
-    /// order of each rank (lots, nondecreasing), command delays (s) and the
-    /// post-fill mark displacement (bp, positive in the order's favour).
+    /// Declared priors, not identified by public data: market volume ahead
+    /// of the order of each rank (lots, nondecreasing; own orders at better
+    /// ranks are added on top), command delays (s), the one-way delay
+    /// (s, at most the receipt delay) after which a sent command takes
+    /// effect at the venue, and the post-fill mark displacement (bp,
+    /// positive in the order's favour).
     pub queue_ahead_lots: Vec<i64>,
     pub prepare_seconds: f64,
     pub send_seconds: f64,
     pub receipt_seconds: f64,
+    pub activation_seconds: f64,
     pub displacement_bp: f64,
     pub exit_ticks: f64,
     pub drift_bound_ticks_per_second: f64,
@@ -146,6 +150,13 @@ impl Generator {
             ]
             .into_iter()
             .all(positive)
+            || !positive(self.activation_seconds)
+            || self.activation_seconds > self.receipt_seconds
+            // Every finite trade bin is one quantity (edges 2, 3, …, K): the
+            // swept volume and the memory jump are then exact; only the
+            // geometric tail (≥ K) has a representative quantity.
+            || self.schema.trade_lots.first() != Some(&2)
+            || self.schema.trade_lots.windows(2).any(|w| w[1] != w[0] + 1)
             || !self.displacement_bp.is_finite()
             || !(self.exit_ticks.is_finite() && self.exit_ticks >= 0.0)
             || !(self.drift_bound_ticks_per_second.is_finite()
@@ -408,22 +419,125 @@ fn side_busy(mode: &CatalogMode, side: i8) -> bool {
         .iter()
         .any(|(s, state)| *s == side && state.command().is_some())
 }
-/// Can an order of this state be filled by a trade now. A sent place
-/// (`Place(Attempted)`) may already be live at the venue before its receipt
-/// arrives: when it became live is not observable from public data, so it is
-/// taken as live from the send on (the upper bound of its fill probability,
-/// and of the inventory it can add). A prepared place is not sent and cannot
-/// fill.
-fn fillable(state: &SideState) -> bool {
-    matches!(
-        state,
+/// Probability that an order of this state is live at the venue when a
+/// trade arrives (review of #132, item 3: the venue effectiveness of an
+/// unacknowledged command is latent, neither 0 nor 1). With the one-way
+/// activation delay A ~ Exp(mean a) and the receipt R ~ Exp(mean r)
+/// independent, over the time the command waits for its receipt: a sent
+/// place is live for E[(R − A)⁺]/E[R] = r/(a + r) of it, a sent cancel's
+/// order for E[min(A, R)]/E[R] = a/(a + r). A prepared place is not sent
+/// (0); a resting order and one whose cancel is not sent are live (1).
+fn live_probability(g: &Generator, state: &SideState) -> f64 {
+    let (a, r) = (g.activation_seconds, g.receipt_seconds);
+    match state {
+        SideState::Order { pending, .. } => match pending {
+            OrderPending::Resting
+            | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => 1.0,
+            OrderPending::Place(CommandStatus::Attempted) => r / (a + r),
+            OrderPending::Cancel(CommandStatus::Attempted) => a / (a + r),
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+fn remaining_lots(state: &SideState) -> i64 {
+    match state {
         SideState::Order {
-            pending: OrderPending::Resting
-                | OrderPending::Cancel(_)
-                | OrderPending::Place(CommandStatus::Attempted),
+            total_lots,
+            filled_lots,
             ..
+        } => total_lots - filled_lots,
+        _ => 0,
+    }
+}
+/// One aggressor volume v of trade bin `bin` swept across the own orders
+/// of the side it hits, once (review of #132, item 3): order r starts to
+/// fill when v passes c_r = (market volume ahead of its rank) + (remaining
+/// lots of the live own orders at better ranks) and takes f_r = min(q_r,
+/// (v − c_r)⁺). A latent order (an unacknowledged command, at most one per
+/// side under the sequential catalog) is live with `live_probability`; one
+/// not live neither fills nor consumes volume. Returns every fill vector
+/// (lots per rank) with its probability (the no-fill vector included).
+fn sweep(
+    g: &Generator,
+    p: &Parameters,
+    channel: usize,
+    bin: usize,
+    orders: &[(usize, SideState)],
+) -> Result<Vec<(Vec<i64>, f64)>> {
+    let edges = &g.schema.trade_lots;
+    let latent: Vec<usize> = (0..orders.len())
+        .filter(|&r| {
+            let q = live_probability(g, &orders[r].1);
+            q > 0.0 && q < 1.0
+        })
+        .collect();
+    if latent.len() > 1 {
+        return Err("more than one unacknowledged command on one side".into());
+    }
+    let mut combos: Vec<(Vec<bool>, f64)> = Vec::new();
+    let base: Vec<bool> = orders
+        .iter()
+        .map(|(_, st)| live_probability(g, st) >= 1.0)
+        .collect();
+    match latent.first() {
+        None => combos.push((base, 1.0)),
+        Some(&r) => {
+            let q = live_probability(g, &orders[r].1);
+            let mut on = base.clone();
+            on[r] = true;
+            combos.push((on, q));
+            combos.push((base, 1.0 - q));
         }
-    )
+    }
+    // P(v ≥ x) under the bin's law.
+    let survival = |x: i64| -> f64 {
+        if x <= 1 {
+            1.0
+        } else {
+            passes(p, channel, bin, edges, x - 1)
+        }
+    };
+    let mut out: BTreeMap<Vec<i64>, f64> = BTreeMap::new();
+    for (live_now, weight) in combos {
+        let mut ahead_own = 0;
+        let mut starts: Vec<Option<(i64, i64)>> = vec![None; orders.len()];
+        for (r, (_, state)) in orders.iter().enumerate() {
+            if !live_now[r] {
+                continue;
+            }
+            let q = remaining_lots(state);
+            starts[r] = Some((g.queue_ahead_lots[r] + ahead_own, q));
+            ahead_own += q;
+        }
+        let mut breaks: Vec<i64> = starts
+            .iter()
+            .flatten()
+            .flat_map(|&(c, q)| (1..=q).map(move |k| c + k))
+            .collect();
+        breaks.sort_unstable();
+        breaks.dedup();
+        let fills_at = |v: i64| -> Vec<i64> {
+            starts
+                .iter()
+                .map(|s| s.map_or(0, |(c, q)| (v - c).clamp(0, q)))
+                .collect()
+        };
+        // v below the first break: nothing fills.
+        let mut lower = 1_i64;
+        let mut segments = vec![(lower, breaks.first().copied())];
+        for (i, &x) in breaks.iter().enumerate() {
+            lower = x;
+            segments.push((lower, breaks.get(i + 1).copied()));
+        }
+        for (from, to) in segments {
+            let mass = survival(from) - to.map_or(0.0, survival);
+            if mass > 0.0 {
+                *out.entry(fills_at(from)).or_insert(0.0) += weight * mass;
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 /// Price-axis reset of `side` after the live orders at the listed ranks
 /// leave: survivors move up, the vacated ranks take the departing first
@@ -473,12 +587,24 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let mut fill_labels = Vec::new();
     // A fill attachment per (side, rank) for the post templates' links.
     let mut fill_link: BTreeMap<(i8, usize), WealthLink> = BTreeMap::new();
-    let mark_of = |label: &str, channel: usize| -> i64 {
-        law.marks
-            .iter()
-            .find(|m| m.label == label)
-            .map_or(1, |m| m.quantity.max(1))
-            .max(channel.min(1) as i64)
+    // The memory jump of a trade label: the bin's one quantity for a
+    // finite bin (exact, edges 2, 3, …, K), the training mean for the
+    // geometric tail (its jump error is bounded in the calibration caveats).
+    let edges = &g.schema.trade_lots;
+    let mark_of = |label: &str, _channel: usize| -> i64 {
+        let bin: usize = label
+            .rsplit_once(":v")
+            .and_then(|(_, b)| b.parse().ok())
+            .unwrap_or(usize::MAX);
+        if bin < edges.len() {
+            if bin == 0 { 1 } else { edges[bin - 1] }
+        } else {
+            law.marks
+                .iter()
+                .find(|m| m.label == label)
+                .map_or(*edges.last().unwrap_or(&1), |m| m.quantity.max(1))
+                .max(*edges.last().unwrap_or(&1))
+        }
     };
     for (mi, mode) in modes.iter().enumerate() {
         // Edge dynamics.
@@ -503,40 +629,20 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         }
         let mut observations = Vec::new();
         let mut received = Vec::new();
-        // Market trades, with the shared sweep of own orders they fill.
+        // Market trades: one aggressor volume swept once across the own
+        // orders of the side it hits (`sweep`): partial fills, latent
+        // venue effectiveness, one shared price/wealth path per outcome.
         for (channel, name, hit) in channels {
             let orders = live(mode, hit);
             for bin in 0..bins {
                 let base = format!("{name}:v{bin}");
                 let rate = bin_rate(g, &law.hawkes, channel, bin, 1.0)?;
                 let quantity = mark_of(&base, channel);
-                // Probability the trade passes each rank's queue threshold.
-                let reach: Vec<f64> = (0..orders.len())
-                    .map(|rank| {
-                        passes(
-                            &law.hawkes,
-                            channel,
-                            bin,
-                            &g.schema.trade_lots,
-                            g.queue_ahead_lots[rank],
-                        )
-                    })
-                    .collect();
-                // Outcome j: the first j ranks (fillable among them) fill.
-                let mut outcomes: Vec<(usize, f64)> = Vec::new();
-                let mut previous = 1.0;
-                for j in 0..=orders.len() {
-                    let next = reach.get(j).copied().unwrap_or(0.0);
-                    let p = (previous - next).max(0.0);
-                    outcomes.push((j, p));
-                    previous = next;
-                }
-                for (j, p) in outcomes {
+                for (fills, p) in sweep(g, &law.hawkes, channel, bin, &orders)? {
                     if p <= 0.0 {
                         continue;
                     }
-                    let gone: Vec<usize> = (0..j).filter(|r| fillable(&orders[*r].1)).collect();
-                    if gone.is_empty() {
+                    if fills.iter().all(|f| *f == 0) {
                         // No own fill: the public trade alone.
                         if let Some(existing) = observations
                             .iter_mut()
@@ -562,27 +668,51 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         continue;
                     }
                     let mut sides = mode.sides.clone();
-                    for &r in &gone {
+                    let mut gone = Vec::new();
+                    for (r, &f) in fills.iter().enumerate() {
+                        if f == 0 {
+                            continue;
+                        }
                         let (slot, state) = orders[r];
-                        // A fill before the command's receipt leaves the
-                        // command unresolved: its receipt still arrives.
-                        sides[slot].1 = match state {
+                        let SideState::Order {
+                            total_lots,
+                            filled_lots,
+                            pending,
+                            reduce_only,
+                        } = state
+                        else {
+                            return Err("fill of a slot without an order".into());
+                        };
+                        let filled = filled_lots + f;
+                        sides[slot].1 = if filled < total_lots {
+                            // A partial fill: the rest keeps its rank and
+                            // its pending command.
                             SideState::Order {
-                                pending: OrderPending::Cancel(status),
-                                ..
-                            } => SideState::Orphan(CommandKind::Cancel, status),
-                            SideState::Order {
-                                pending: OrderPending::Place(status),
-                                ..
-                            } => SideState::Orphan(CommandKind::Post, status),
-                            _ => SideState::Empty,
+                                total_lots,
+                                filled_lots: filled,
+                                pending,
+                                reduce_only,
+                            }
+                        } else {
+                            gone.push(r);
+                            // A fill before the command's receipt leaves the
+                            // command unresolved: its receipt still arrives.
+                            match pending {
+                                OrderPending::Cancel(status) => {
+                                    SideState::Orphan(CommandKind::Cancel, status)
+                                }
+                                OrderPending::Place(status) => {
+                                    SideState::Orphan(CommandKind::Post, status)
+                                }
+                                _ => SideState::Empty,
+                            }
                         };
                     }
-                    let inventory =
-                        mode.inventory_lots + i64::from(hit) * g.order_lots * gone.len() as i64;
+                    let lots: i64 = fills.iter().sum();
+                    let inventory = mode.inventory_lots + i64::from(hit) * lots;
                     let dest = find(inventory, &sides)?.ok_or_else(|| {
                         format!(
-                            "catalog not closed: a {name} trade filling {gone:?} from mode {} leaves the catalog",
+                            "catalog not closed: a {name} trade filling {fills:?} from mode {} leaves the catalog",
                             mode.name
                         )
                     })?;
@@ -603,6 +733,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             offset: 0,
                         },
                     ));
+                    let filled: Vec<(usize, i64)> = fills
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| **f > 0)
+                        .map(|(r, f)| (r, *f))
+                        .collect();
                     edge_wealth.push(EdgeWealthAttachment {
                         mode: mi,
                         flow: FLOW.into(),
@@ -611,12 +747,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             source: 0,
                             destination: 0,
                             weight: scaled(&rate, p),
-                            fills: gone
+                            fills: filled
                                 .iter()
-                                .map(|&r| EdgeFill {
+                                .map(|&(r, f)| EdgeFill {
                                     liquidity: Liquidity::Maker,
                                     side: hit,
-                                    lots: g.order_lots,
+                                    lots: f,
                                     edge_axis: g.edge_axis(hit, r),
                                 })
                                 .collect(),
@@ -630,7 +766,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         displacement_bp: g.displacement_bp,
                     });
                     fill_labels.push((label.clone(), mi));
-                    for (k, &r) in gone.iter().enumerate() {
+                    // A post links the path on which its whole order
+                    // fills at once (the template proof books its lots).
+                    for (k, &(r, f)) in filled.iter().enumerate() {
+                        if f != g.order_lots {
+                            continue;
+                        }
                         fill_link.entry((hit, r)).or_insert(WealthLink {
                             mode: mi,
                             flow: FLOW.into(),
@@ -1090,6 +1231,32 @@ pub fn calibrate(
         .parameters
         .clone()
         .ok_or_else(|| format!("Hawkes fit: {}", hawkes.status))?;
+    // Memory jump of a tail trade (q ≥ K): Δh = β·q/(q + κ) ∈ [β·K/(K + κ),
+    // β), so the representative quantity is off by at most β·κ/(K + κ) per
+    // tail trade (review of #132, item 5). Finite bins are exact.
+    {
+        let k = *g.schema.trade_lots.last().ok_or("empty trade bins")? as f64;
+        let beta = parameters.beta.first().copied().unwrap_or(0.0);
+        let bounds: Vec<String> = parameters
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(c, ch)| {
+                format!(
+                    "channel {c}: {:e}",
+                    beta * ch.mark_scale / (k + ch.mark_scale)
+                )
+            })
+            .collect();
+        caveats.push(format!(
+            "memory jump of a trade in the tail bin (>= {k} lots) uses the training mean; its error per tail trade is at most beta*markScale/(K + markScale): {}",
+            bounds.join(", ")
+        ));
+    }
+    caveats.push(
+        "the rest of a partially filled order keeps its rank's declared queue-ahead prior (its true position is part of the unidentified own-execution state)"
+            .into(),
+    );
     let bins = g.schema.trade_lots.len() + 1;
     let mut labels = Vec::new();
     for (channel, name) in [(0usize, "tb"), (1usize, "ts")] {
