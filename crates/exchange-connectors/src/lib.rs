@@ -173,6 +173,8 @@ pub mod wal_bench;
 pub mod binance_recording;
 #[cfg(feature = "offline-tools")]
 pub mod evidence_report;
+#[cfg(feature = "offline-tools")]
+pub mod release_builder;
 /// Offline fit of a `ReleaseBuild` from an exported dataset.
 #[cfg(feature = "offline-tools")]
 pub mod release_calibration;

@@ -235,7 +235,8 @@ pub struct CatalogState {
     pub sides: Vec<(i8, SideState)>,
 }
 impl SideState {
-    fn command(&self) -> Option<(CommandKind, CommandStatus)> {
+    /// The unresolved command of this slot state, if any.
+    pub fn command(&self) -> Option<(CommandKind, CommandStatus)> {
         match self {
             SideState::Empty
             | SideState::Order {
@@ -475,6 +476,24 @@ impl Catalog {
         }
         name
     }
+    /// The catalog mode (index into `modes`, as `Catalog::modes(lot)`
+    /// returns them) the engine is in at `inventory_lots` with slot states
+    /// `sides` in any slot order: the mode of the same engine signature.
+    /// None: outside the catalog.
+    pub fn find(
+        &self,
+        lot: i64,
+        modes: &[CatalogMode],
+        inventory_lots: i64,
+        sides: &[(i8, SideState)],
+    ) -> Result<Option<usize>> {
+        if sides.len() != self.sides.len() {
+            return Err("catalog slot count mismatch".into());
+        }
+        let sides = self.canonical_slots(sides);
+        let signature = self.signature(lot, inventory_lots, &sides)?;
+        Ok(modes.iter().position(|mode| mode.signature == signature))
+    }
     /// The structured modes reachable under the sequential execution
     /// policy: on each side at most one command is in flight at a time
     /// (a post, cancel, amend or reduce is sent only when no other command
@@ -547,6 +566,10 @@ impl Catalog {
             }
             sets
         };
+        // A post held before it is prepared becomes an order of up to the
+        // largest catalog size: its reachable inventory counts that order,
+        // so preparing it never leaves the catalog.
+        let largest = self.order_lots.iter().copied().max().unwrap_or(0);
         let remaining = |state: &SideState| -> i64 {
             match state {
                 SideState::Order {
@@ -554,6 +577,7 @@ impl Catalog {
                     filled_lots,
                     ..
                 } => total_lots - filled_lots,
+                SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => largest,
                 _ => 0,
             }
         };
