@@ -1,6 +1,6 @@
 # 运行手册：当前可执行入口与最终生产要求
 
-**目标规范**：[FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §2、§9、§12–17。**代码状态**：[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。唯一目标产品为 Binance USDⓈ-M 独立单交易对实例；正常新增风险限合法 Post-only/Maker，被动经营至用户声明的绝对期限 T，到期按 g 撤单/核账/库存处置；所有能力一次性交付，产品运行模式只有 **Shadow Run** 与 **Real Run**。Recorder、Capture、Query、Stop、Watchdog、预热和显式发布是辅助职责，不另成策略模式。
+**目标规范**：[FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) §2、§7、§9、§12–19；**多 Agent 文件所有权**：[AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)。**代码状态**：[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)。唯一目标产品为 Binance USDⓈ-M 独立单交易对实例；正常新增风险限合法 Post-only/Maker，被动经营至用户声明的绝对期限 T，到期按 g 撤单/核账/库存处置；所有能力一次性交付，产品运行模式只有 **Shadow Run** 与 **Real Run**。Recorder、Capture、Query、Stop、Watchdog、预热和显式发布是辅助职责，不另成策略模式。
 
 ## 当前真实只读命令（不是正式 Real）
 
@@ -113,7 +113,7 @@ exchange-offline verify-release --input release.json --dataset dataset.json --pl
 /var/lib/mm/logs/reports/            metrics and true-account reports
 ```
 
-**当前** `deploy/bin/mm-install.sh` 只安装单 Shadow launcher/unit（`mm-shadow-run` / `mm-shadow@`）、`exchange-connectors` 与 `exchange-offline`；它还不是最终生产安装器。仍待完成：受限 Real 主服务、fenced watchdog、不可变发布/回滚。旧文件/服务删除前必须先处理现有 WAL/订单与真实账户归属。
+**截至 2026-11-16 源码审查：** 部署脚本已具 Shadow/Real/Watchdog systemd 和不可变 Release 目录，但安装器存在不等于真实端到端验收。当前 mm-real-run 的 private=false 条件与 Core Execution 要求 private=true 冲突，必须由 #112 修正、#54 复核；修前 Real NotVerified。完整 QVI Shadow、保护和尾延迟仍未有最新 Linux 证据。旧服务/配置清理前不得删除或回滚真实 WAL/未决订单。
 
 ## 最小人工验收记录
 
@@ -122,3 +122,15 @@ exchange-offline verify-release --input release.json --dataset dataset.json --pl
 不跑 GitHub CI、不新增大型测试系统。每个关键变更在目标 Linux 上按影响范围留下 **真实执行过的** 记录：提交 SHA、模型/配置 SHA、主机/内核/CPU、时间、实际 Binance 公开或获授权私有事实、命令、接收/决策/发送延迟、账务/UNKNOWN 与 Cancel/Watchdog 结果、人工权限与未验证项。数学证明、历史模拟或代码浏览不等于实网状态机已核验。
 
 对于故障语义，只核对确实可能损失资金的最小必要项：快照缺口、事实/费用不确定、撤单期间成交、ACK/UNKNOWN、部分成交、WAL 前后断电、fencing 接管、失联时交易所 dead-man 与最终活动订单核对。无法证明则让 Real 维持禁止新增状态，不用真钱赌未知行为。
+
+
+## 2026-11-16 新增：Release 激活与目标机真实验收
+
+1. #112 提交不可变 binary/source/model/value/data identity；从最新已 durable 的状态检查绝对 t、同一 T/g、H^(θ)/b(Z,Θ)、在途订单和 UNKNOWN、已消费 r、全部动作资格与账户权限。无法相容重过滤或超域则拒绝激活，不回滚账户/WAL/预算；旧 Release 若已失效，也不得靠拒绝新版本继续普通新增风险。
+2. #109/#111 在真实无发送 Shadow 记录最新代码与模型 SHA、Market/Belief/ActionSupported、拒绝原因、真实多档/aggTrade/mark、交付水位、Catalog/Posterior 节点、Peak RSS、全阶段 P50/P95/P99/P99.9。没有完整模型的旧 Recorder 仅支持公共采集证据。
+3. #54 只在另获许可的账户环境验证 private/account、ORDER_UNKNOWN、Fencing Term、Deadman、普通及适用条件/Algo 订单、晚到 Post/Cancel 与真实残余仓位。CancelAll 不能宣称立即没有活动订单或库存。未授权不得下单或主动触发危险故障。
+4. #108 复核已实现的 one-way/single-asset/ISOLATED/isAutoAddMargin=false 真实 API 查询，外部配置/逐仓资产变化必须使源事实失效并禁止新增风险；首次启动检查不是永久授权。
+5. #111/#91 测真实 WAL sync、锁等待、私有消息、日志保留和长期订单学习恢复；没有证明磁盘是瓶颈，不建立第二 WAL 架构。若异步化，Risk 发单仍需 durable_seq；Cancel/Reduce 不能无条件跳过必要持久化。
+6. 从现有 verify-release/Core 入口执行 §14.3 的定向确定性账务/数值/公私成交去重/WAL 恢复检查，并记录实际执行命令、环境、代码/模型 SHA 与结果。没执行过即 NotVerified，不建 CI/模拟器。
+
+**适用性：** 以上是部署和检查合同，不是已经执行过的命令或已经通过的实盘验收。
