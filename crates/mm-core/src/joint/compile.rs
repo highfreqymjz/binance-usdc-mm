@@ -1150,7 +1150,7 @@ impl Program {
                         .edge_axis
                         .checked_sub(self.hidden_states - 1)
                         .and_then(|i| self.binding.features.get(i));
-                    if !matches!(feature, Some(qvi_runtime::Feature::QuoteEdge { side }) if *side == fill.side)
+                    if !matches!(feature, Some(qvi_runtime::Feature::QuoteEdge { side, .. }) if *side == fill.side)
                         || fill.lots <= 0
                         || ![-1, 1].contains(&fill.side)
                     {
@@ -1590,7 +1590,27 @@ impl Program {
     #[cfg(feature = "offline-model-tools")]
     fn horizon_doubling(&self, compiled: &Compiled, program_hash: &str) -> Result<qvi::ErrorTerm> {
         if self.clock.is_none() {
-            return Err("horizon doubling needs the receding-horizon clock".into());
+            // A fixed-T window ends at T itself: no horizon is truncated.
+            // Several events within one step are the time-discretization
+            // term (step halving); decisions before the window are bounded
+            // by `qvi_runtime::FarHorizon`. The term is the values' rounding
+            // level, with that statement as its source.
+            let (_, _, scale) = Self::window_change(
+                &compiled.artifact.value,
+                &compiled.artifact.value,
+                "event tail",
+            )?;
+            return Ok(qvi::ErrorTerm {
+                money: Self::positive(0.0, scale),
+                source: qvi::ErrorSource::Declared {
+                    evidence_sha256: program_hash.to_owned(),
+                    description: "computed by compile_release: fixed absolute T, the value window \
+                        ends at T, no horizon truncation; multiple events per step are the \
+                        time-discretization term; decisions before the window are bounded by \
+                        the far-horizon rate bounds; value rounding level"
+                        .into(),
+                },
+            });
         }
         let mut long = self.numerical.clone();
         long.end += self.numerical.end - self.numerical.start;
@@ -1663,12 +1683,8 @@ impl Program {
                     path.weight = times(&path.weight, &constant(factor));
                 }
             }
-            let other = moved.compile()?;
-            let (c, _, s) = Self::window_change(
-                &compiled.artifact.value,
-                &other.artifact.value,
-                "statistical",
-            )?;
+            let other = moved.value_only()?;
+            let (c, _, s) = Self::window_change(&compiled.artifact.value, &other, "statistical")?;
             group = group.max(c);
             scale = scale.max(s);
         }
@@ -1695,12 +1711,9 @@ impl Program {
                         }
                     }
                 }
-                let other = moved.compile()?;
-                let (c, _, s) = Self::window_change(
-                    &compiled.artifact.value,
-                    &other.artifact.value,
-                    "statistical",
-                )?;
+                let other = moved.value_only()?;
+                let (c, _, s) =
+                    Self::window_change(&compiled.artifact.value, &other, "statistical")?;
                 group = group.max(c);
                 scale = scale.max(s);
             }
@@ -1723,6 +1736,86 @@ impl Program {
                 ),
             },
         })
+    }
+    /// The value of `model` (this program's) on its domain and options:
+    /// adaptive refinement when declared, the receding clock's released
+    /// slices only when it has one. Shared by `compile` and the error-term
+    /// re-solves, which need the value alone.
+    #[cfg(feature = "offline-model-tools")]
+    fn solved(&self, model: &Model) -> Result<(qvi::ValueFunction, Option<RefinementReport>)> {
+        let (mut value, refinement) = if let Some(options) = &self.refinement {
+            let result = qvi::solve_adaptive(model, &self.domain, &self.numerical, options)?;
+            let report = RefinementReport {
+                rounds: result.rounds,
+                last_grid_change: result.last_grid_change,
+                stabilized: result.stabilized,
+            };
+            (result.value, Some(report))
+        } else {
+            (
+                qvi::solve(model, &self.domain, &self.numerical, None)?,
+                None,
+            )
+        };
+        if let Some(clock) = &self.clock {
+            // Only the slices an online decision reads: from the decision
+            // time (the earliest slice) to the first slice at least one
+            // review bound later.
+            if clock.decision_time != self.numerical.start
+                || !(self.maximum_review_seconds.is_finite() && self.maximum_review_seconds > 0.0)
+                || self.numerical.end - self.numerical.start < self.maximum_review_seconds
+            {
+                return Err(
+                    "receding-horizon clock must decide at numerical.start, with a horizon of at \
+                     least maximum_review_seconds"
+                        .into(),
+                );
+            }
+            let reach = clock.decision_time + self.maximum_review_seconds;
+            let keep = value
+                .slices
+                .iter()
+                .rposition(|s| s.time >= reach)
+                .ok_or("receding-horizon clock: no slice covers the review bound")?;
+            value.slices.drain(..keep);
+        }
+        Ok((value, refinement))
+    }
+    /// The value function alone (no no-new-risk or gated value): what an
+    /// error-term re-solve compares with the released value. A moved
+    /// program's full compile would also solve its gate baselines, which the
+    /// comparison never reads, at the same cost and memory again.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn value_only(&self) -> Result<qvi::ValueFunction> {
+        let model = self.model()?;
+        Ok(self.solved(&model)?.0)
+    }
+    /// A positive error term from re-solving `variants` (programs that
+    /// differ from this one only in the assumption the term measures:
+    /// queue position, latency, a wider action set) and comparing each with
+    /// `base`, the released value, over its whole window: the largest
+    /// change over the variants. Every variant is solved on all slices so
+    /// the base window's times are covered.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn resolve_change(
+        &self,
+        base: &qvi::ValueFunction,
+        variants: &[Program],
+        what: &str,
+    ) -> Result<f64> {
+        if variants.is_empty() {
+            return Err(format!("{what}: no variant to re-solve"));
+        }
+        let (mut change, mut scale) = (0.0_f64, 0.0_f64);
+        for variant in variants {
+            let mut moved = variant.clone();
+            moved.clock = None;
+            let other = moved.value_only()?;
+            let (c, _, s) = Self::window_change(base, &other, what)?;
+            change = change.max(c);
+            scale = scale.max(s);
+        }
+        Ok(Self::positive(change, scale))
     }
     /// Compile with every error term unknown (an offline artifact that cannot
     /// add risk). Releases go through [`Program::compile_release`].
@@ -1828,42 +1921,7 @@ impl Program {
                 "adaptive refinement moves the domain an edge taper or clock is tied to".into(),
             );
         }
-        let (mut value, refinement) = if let Some(options) = &self.refinement {
-            let result = qvi::solve_adaptive(&model, &self.domain, &self.numerical, options)?;
-            let report = RefinementReport {
-                rounds: result.rounds,
-                last_grid_change: result.last_grid_change,
-                stabilized: result.stabilized,
-            };
-            (result.value, Some(report))
-        } else {
-            (
-                qvi::solve(&model, &self.domain, &self.numerical, None)?,
-                None,
-            )
-        };
-        if let Some(clock) = &self.clock {
-            // Only the slices an online decision reads: from the decision
-            // time (the earliest slice) to the first slice at least one
-            // review bound later.
-            if clock.decision_time != self.numerical.start
-                || !(self.maximum_review_seconds.is_finite() && self.maximum_review_seconds > 0.0)
-                || self.numerical.end - self.numerical.start < self.maximum_review_seconds
-            {
-                return Err(
-                    "receding-horizon clock must decide at numerical.start, with a horizon of at \
-                     least maximum_review_seconds"
-                        .into(),
-                );
-            }
-            let reach = clock.decision_time + self.maximum_review_seconds;
-            let keep = value
-                .slices
-                .iter()
-                .rposition(|s| s.time >= reach)
-                .ok_or("receding-horizon clock: no slice covers the review bound")?;
-            value.slices.drain(..keep);
-        }
+        let (value, refinement) = self.solved(&model)?;
         let mut artifact = qvi_runtime::Artifact {
             execution: self.execution.clone(),
             contract_hash: self
@@ -1885,6 +1943,7 @@ impl Program {
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
+            far_horizon: None,
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             qualified_cache: std::sync::OnceLock::new(),
@@ -1895,6 +1954,14 @@ impl Program {
         // value itself and the gate never consults it).
         if artifact.can_add_risk()? {
             artifact.restricted_value = Some(artifact.solve_restricted(&self.numerical)?);
+        }
+        // A fixed-T release carries the certified long-run rate bounds that
+        // admit decisions before its window (`qvi_runtime::FarHorizon`).
+        if artifact.clock.is_none() {
+            artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
+                &artifact.value,
+                artifact.restricted_value.as_ref(),
+            )?);
         }
         artifact.validate()?;
         Ok(Compiled {
