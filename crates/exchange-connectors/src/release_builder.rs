@@ -1801,18 +1801,13 @@ pub fn calibrate(
             .copied()
             .flatten();
         let mut path = Vec::with_capacity(observed.len() + 1);
-        match (initial, observed.first()) {
-            (Some(x), _) => path.push((sequence.start, vec![x])),
-            (None, Some((_, first))) => {
-                // Unobserved at the sequence start: held back from the first
-                // record (counted in the caveats).
-                path.push((sequence.start, first.clone()));
-            }
-            (None, None) => {
-                return Err("a sequence has no observed depth imbalance: re-export".into());
-            }
+        if let Some(x) = initial {
+            path.push((sequence.start, vec![x]));
         }
         path.extend(observed);
+        if path.is_empty() {
+            return Err("a sequence has no observed depth imbalance: re-export".into());
+        }
         paths.push(path);
     }
     if paths.len() != request.windows.len() {
@@ -1820,8 +1815,22 @@ pub fn calibrate(
     }
     request.covariates = 1;
     for (window, path) in request.windows.iter_mut().zip(paths) {
+        // Review of #132 (P0-D): no covariate value is moved back in time.
+        // Where the imbalance is first observed after the sequence start,
+        // the window's likelihood exposure starts there; the trades before
+        // it only warm the memory (`EventWindow::warmup`).
+        let first = path[0].0;
+        if first > window.start {
+            let (before, after): (Vec<_>, Vec<_>) =
+                window.events.iter().copied().partition(|e| e.0 < first);
+            window.warmup.extend(before);
+            window.events = after;
+            window.start = first.min(window.end);
+        }
         window.covariates = path;
     }
+    // A window whose covariate appears only at its end has no exposure.
+    request.windows.retain(|w| w.end > w.start);
     let held_back = dataset
         .sequences
         .iter()
@@ -1836,7 +1845,7 @@ pub fn calibrate(
         .count();
     if held_back > 0 {
         caveats.push(format!(
-            "{held_back} sequences start without an observed depth imbalance: their first observed value is held back to the start"
+            "{held_back} sequences start without an observed depth imbalance: their Hawkes likelihood starts at its first observation (earlier trades only warm the memory)"
         ));
     }
     let hawkes = fitting::fit_hawkes(&request)?;
