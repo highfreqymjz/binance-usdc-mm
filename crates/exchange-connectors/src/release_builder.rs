@@ -2065,8 +2065,14 @@ pub fn calibrate(
             let (name, rest) = trade[0].split_once('=').ok_or("bad trade token")?;
             let bin = rest.rsplit_once(":v").ok_or("bad trade bin")?.1;
             batch_labels.insert(signature.clone(), Some(format!("{name}:v{bin}")));
-        } else {
+        } else if mm_core::contracts::conditioning_only(kinds) {
+            // A conditioned update: survival and conditioning, no event.
             batch_labels.insert(signature.clone(), None);
+        } else {
+            // No released law (book invalid, historical trade, private,
+            // cash...): left unlabelled, so online it is unknown and the
+            // posterior freezes and is re-filtered.
+            caveats.push(format!("no observation law (unknown online): {signature}"));
         }
     }
     let mut report = Report {

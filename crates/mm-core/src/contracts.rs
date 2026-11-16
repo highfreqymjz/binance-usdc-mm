@@ -544,6 +544,32 @@ impl SupportDomain {
     }
 }
 
+/// Fact kinds of a conditioning-only batch (review of #132 P0-A): public
+/// book, ticker, mark, reference and funding-forecast updates carry no event
+/// of the released model. Their likelihood is the no-arrival survival of the
+/// model's events up to the batch and the conditioning of the observed
+/// coordinates, which is what an unlabelled (`None`) batch means online.
+/// Trades, fills, receipts, cash and gaps are not in this set: each needs a
+/// released likelihood label, or is unknown (absent: the posterior freezes
+/// and is re-filtered).
+pub const CONDITIONING_KINDS: &[&str] = &[
+    "mark",
+    "reference",
+    "ticker",
+    "book_snapshot",
+    "book_delta",
+    "funding_forecast",
+];
+/// Whether a batch of these fact kinds is conditioning-only.
+pub fn conditioning_only(kinds: &str) -> bool {
+    kinds.split('+').all(|kind| {
+        CONDITIONING_KINDS.contains(&kind)
+            || matches!(
+                kind,
+                "health" | "request_counters" | "deadman" | "system_health" | ""
+            )
+    })
+}
 /// 已发布批次签名命名完整的接收批次（包含重复性），而非将每个事实视为独立似然。
 pub fn batch_signature(facts: &[Fact]) -> String {
     let mut names: Vec<&str> = facts
@@ -1065,11 +1091,7 @@ impl ModelRelease {
         // = unknown), which is the safe reading; an artificial rate would be
         // an unidentified missingness law (review of #132).
         for (signature, label) in &self.batch_labels {
-            if label.is_none()
-                && !crate::observation::kinds(signature)
-                    .split('+')
-                    .all(|kind| matches!(kind, "health" | "request_counters" | "deadman" | ""))
-            {
+            if label.is_none() && !conditioning_only(crate::observation::kinds(signature)) {
                 return Err(
                     "stochastic market/account batch requires its released likelihood label".into(),
                 );
