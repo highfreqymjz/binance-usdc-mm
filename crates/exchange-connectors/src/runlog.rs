@@ -202,6 +202,26 @@ pub enum Reason {
     // Added with ingress queue and WAL commit observability.
     LatencyWalCommit,
     IngressBatch,
+    /// Book construction completed (decode→book boundary).
+    LatencyBook,
+    /// Posterior (Hawkes + Bayesian) update completed (belief boundary).
+    LatencyBelief,
+    /// QVI candidate decision computed (qvi boundary).
+    LatencyQvi,
+    /// Proposal finalized (proposal boundary).
+    LatencyProposal,
+    /// Admission/readiness gate evaluated (admit boundary).
+    LatencyAdmit,
+    /// Command durable-before-send gate passed (durable boundary).
+    LatencyDurable,
+    /// Command entered actual network send (send boundary).
+    LatencySend,
+    /// Venue ACK received (ack boundary).
+    LatencyAck,
+    /// Venue private event observed (private boundary).
+    LatencyPrivate,
+    /// Order/account reconciled with venue truth (reconciled boundary).
+    LatencyReconciled,
     // Added with core checkpoints and archive retention.
     CoreCheckpoint,
     CoreCheckpointFailed,
@@ -440,6 +460,16 @@ const REASON_CODES: &[(Reason, &str)] = &[
     ),
     (Reason::LatencyWalCommit, "latency_wal_commit"),
     (Reason::IngressBatch, "ingress_batch"),
+    (Reason::LatencyBook, "latency_book"),
+    (Reason::LatencyBelief, "latency_belief"),
+    (Reason::LatencyQvi, "latency_qvi"),
+    (Reason::LatencyProposal, "latency_proposal"),
+    (Reason::LatencyAdmit, "latency_admit"),
+    (Reason::LatencyDurable, "latency_durable"),
+    (Reason::LatencySend, "latency_send"),
+    (Reason::LatencyAck, "latency_ack"),
+    (Reason::LatencyPrivate, "latency_private"),
+    (Reason::LatencyReconciled, "latency_reconciled"),
     (Reason::CoreCheckpoint, "core_checkpoint"),
     (Reason::CoreCheckpointFailed, "core_checkpoint_failed"),
     (Reason::ResumeCheckpoint, "resume_checkpoint"),
@@ -1294,14 +1324,44 @@ pub enum Stage {
     EvidenceAppend,
     SessionApply,
     DriverTick,
+    /// Canonical book construction completed (decode→book stage boundary).
+    Book,
+    /// Posterior (Hawkes + Bayesian) update completed (belief stage boundary).
+    Belief,
+    /// QVI candidate decision computed (qvi stage boundary).
+    QVI,
+    /// Proposal finalized (proposal stage boundary).
+    Proposal,
+    /// Admission/readiness gate evaluated (admit stage boundary).
+    Admit,
+    /// Command durable-before-send gate passed (durable stage boundary).
+    Durable,
+    /// Command entered actual network send (send stage boundary).
+    Send,
+    /// Venue ACK received (ack stage boundary).
+    Ack,
+    /// Venue private event observed (private stage boundary).
+    Private,
+    /// Order/account reconciled with venue truth (reconciled stage boundary).
+    Reconciled,
     /// The end-of-turn group commit of both WALs (fsync included).
     WalCommit,
 }
-const STAGES: [(Stage, Reason); 5] = [
+const STAGES: [(Stage, Reason); 15] = [
     (Stage::IngressLag, Reason::LatencyIngressLag),
     (Stage::EvidenceAppend, Reason::LatencyEvidenceAppend),
     (Stage::SessionApply, Reason::LatencySessionApply),
     (Stage::DriverTick, Reason::LatencyDriverTick),
+    (Stage::Book, Reason::LatencyBook),
+    (Stage::Belief, Reason::LatencyBelief),
+    (Stage::QVI, Reason::LatencyQvi),
+    (Stage::Proposal, Reason::LatencyProposal),
+    (Stage::Admit, Reason::LatencyAdmit),
+    (Stage::Durable, Reason::LatencyDurable),
+    (Stage::Send, Reason::LatencySend),
+    (Stage::Ack, Reason::LatencyAck),
+    (Stage::Private, Reason::LatencyPrivate),
+    (Stage::Reconciled, Reason::LatencyReconciled),
     (Stage::WalCommit, Reason::LatencyWalCommit),
 ];
 

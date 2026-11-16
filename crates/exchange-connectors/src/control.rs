@@ -55,10 +55,10 @@ impl Server {
             Err(e) => return Err(e.to_string()),
         };
         stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
+            .set_read_timeout(Some(Duration::from_millis(10)))
             .map_err(|e| e.to_string())?;
         stream
-            .set_write_timeout(Some(Duration::from_millis(100)))
+            .set_write_timeout(Some(Duration::from_millis(10)))
             .map_err(|e| e.to_string())?;
         let response = (|| -> Result<serde_json::Value> {
             let mut bytes = Vec::new();

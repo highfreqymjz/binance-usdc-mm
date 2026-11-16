@@ -1,0 +1,226 @@
+//! Independent read-only status ingress.
+//!
+//! `StatusServer` binds a Unix Socket (`<instance>/status.sock`, mode `0o600`)
+//! and answers `GetStatus` requests with the latest published core status
+//! snapshot. It never touches `Engine`, never accepts control commands
+//! (`Frame`/`Event`/`OrderEvidence`/`Trip`), and cannot send an order.
+//!
+//! The snapshot is published by the service main loop into a shared
+//! `Arc<Mutex<Option<PublishedSnapshot>>>`; this server only reads the most
+//! recent immutable copy. If no snapshot has been published yet, it reports
+//! `snapshot_not_ready` instead of fabricating a healthy state.
+//!
+//! Socket path convention: `<instance_dir>/status.sock` (Shadow and Real each
+//! bind their own instance directory). `control.sock` remains the separate,
+//! higher-privilege endpoint and is never opened by Shadow.
+use crate::Result;
+use mm_core::{
+    status::{self, Status},
+    Result as CoreResult,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{Read, Write},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    thread,
+    time::Duration,
+};
+/// One publishable core status snapshot, immutable once written.
+#[derive(Debug, Clone)]
+pub struct PublishedSnapshot {
+    pub published_ns: u64,
+    pub status: Status,
+}
+
+/// A read-only status server. `snapshot` is the shared publish unit owned by
+/// the service main loop; this server never writes it.
+pub struct StatusServer {
+    listener: UnixListener,
+    path: PathBuf,
+    snapshot: Arc<Mutex<Option<PublishedSnapshot>>>,
+}
+impl StatusServer {
+    /// Bind `path` (unlinking any stale file first), set `0o600` permissions,
+    /// and make the socket nonblocking.
+    pub fn bind(path: &Path, snapshot: Arc<Mutex<Option<PublishedSnapshot>>>) -> Result<Self> {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        let listener = UnixListener::bind(path).map_err(|e| format!("status socket bind: {e}"))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("status socket permissions: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| format!("status socket nonblock: {e}"))?;
+        Ok(Self {
+            listener,
+            path: path.to_owned(),
+            snapshot,
+        })
+    }
+    /// The bound socket path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Accept one connection, read a single newline-terminated request,
+    /// respond with the latest snapshot (or `snapshot_not_ready`), then close.
+    /// Returns `true` when a request was served, `false` when no connection
+    /// was waiting.
+    pub fn poll_once(&self) -> Result<bool> {
+        let (mut stream, _) = match self.listener.accept() {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        let mut b = [0u8; 1];
+        while bytes.len() <= 65_536 {
+            match stream.read(&mut b) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    bytes.push(b[0]);
+                }
+                Err(_) => return Err("status input incomplete or timed out".into()),
+            }
+        }
+        let request: Request = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid status request: {e}"))?;
+        let response = self.handle(&request);
+        let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+        out.push(b'\n');
+        let _ = stream.write_all(&out);
+        Ok(true)
+    }
+    /// Only `GetStatus` is permitted. There is no control command type.
+    fn handle(&self, request: &Request) -> serde_json::Value {
+        match request {
+            Request::GetStatus => {
+                let snapshot = self.snapshot.lock().unwrap().clone();
+                match snapshot {
+                    Some(s) => serde_json::json!({
+                        "ok": true,
+                        "published_ns": s.published_ns,
+                        "stale_ms": None::<u64>,
+                        "status": s.status,
+                    }),
+                    None => serde_json::json!({
+                        "ok": false,
+                        "error": "snapshot_not_ready",
+                        "stale": true,
+                    }),
+                }
+            }
+        }
+    }
+}
+impl Drop for StatusServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+/// The only request type the status socket accepts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Request {
+    GetStatus,
+}
+/// Publish a freshly computed core status snapshot into the shared unit.
+pub fn publish(
+    snapshot: &Arc<Mutex<Option<PublishedSnapshot>>>,
+    now_ns: u64,
+    compute: impl FnOnce() -> CoreResult<Status>,
+) {
+    match compute() {
+        Ok(status) => {
+            let _ = snapshot.lock().unwrap().replace(PublishedSnapshot {
+                published_ns: now_ns,
+                status,
+            });
+        }
+        Err(reason) => {
+            // A status computation failure is itself diagnostic: record it as
+            // an unavailable snapshot rather than fabricating health.
+            let status = status::Status {
+                model_version: None,
+                calibration_version: None,
+                model_fault: Some(reason.clone()),
+                model_unavailable: Some(reason.clone()),
+                model_outages: 0,
+                unknown_model_errors: vec![reason],
+                authority_faults: std::collections::BTreeMap::new(),
+                authority_sources: std::collections::BTreeMap::new(),
+                missing_public_sources: vec![],
+                missing_authority_sources: vec![],
+                public_sources: std::collections::BTreeMap::new(),
+                funding_forecast: None,
+                official_mark: None,
+                sequence: 0,
+                clock_ns: 0,
+                identity: mm_core::joint::controller::Identity {
+                    venue: String::new(),
+                    account: String::new(),
+                    instrument: String::new(),
+                    settlement_currency: String::new(),
+                    rules_version: 0,
+                    model_version: 0,
+                    mandate_version: 0,
+                },
+                position: 0,
+                equivalent_cash: 0,
+                marked_wealth: None,
+                missing_fees: 0,
+                active_orders: 0,
+                pending_commands: 0,
+                unknown_commands: 0,
+                book_epoch: 0,
+                book_sequence: 0,
+                book_valid: false,
+                public_age_ns: 0,
+                health_remaining_ns: None,
+                deadman_armed: false,
+                consumed_loss: 0,
+                consumed_experiment: 0,
+                recovery_issues: vec!["status_computation_failed".into()],
+                halt_reasons: vec!["status_computation_failed".into()],
+                continuous_model_hash: None,
+                continuous_time: None,
+                risk_resources: vec![],
+                supported_value_nodes: None,
+                last_action_readiness: None,
+                readiness_disposition: None,
+                semantic: status::StatusSemantic::ProcessAlive,
+                snapshot_ns: now_ns,
+                stale_ms: None,
+            };
+            let _ = snapshot.lock().unwrap().replace(PublishedSnapshot {
+                published_ns: now_ns,
+                status,
+            });
+        }
+    }
+}
+/// Spawn a background thread that repeatedly calls `poll_once` on the server,
+/// so the service main loop never blocks on a status reader.
+pub fn spawn_worker(
+    server: StatusServer,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<thread::JoinHandle<std::result::Result<(), String>>> {
+    thread::Builder::new()
+        .name("status-server".into())
+        .spawn(move || -> std::result::Result<(), String> {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = server.poll_once();
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })
+}

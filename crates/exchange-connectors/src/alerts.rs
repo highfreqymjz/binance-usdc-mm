@@ -100,12 +100,38 @@ pub enum Kind {
     FeeScheduleExpired,
 }
 
+/// Alert severity: how urgently the operator must act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Service cannot safely add risk; operator must respond immediately.
+    Critical,
+    /// Protection or model is degraded; operator should respond soon.
+    High,
+    /// Degraded but not immediately dangerous; operator should plan a fix.
+    Warning,
+    /// Informational; no operator action required.
+    Info,
+}
+impl Severity {
+    /// Default severity for a `Kind`, when the caller does not override it.
+    pub fn default_for(kind: Kind) -> Self {
+        match kind {
+            Kind::Halt | Kind::StopExit | Kind::UncleanRestart | Kind::ServiceError => Critical,
+            Kind::Fault | Kind::Overload | Kind::WalBudget | Kind::ClockJump => High,
+            Kind::Reconciliation | Kind::CooldownCleared | Kind::FeeScheduleExpired => Warning,
+        }
+    }
+}
+
 /// One alert line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     pub seq: u64,
     pub wall_ms: u64,
     pub kind: Kind,
+    /// Alert severity: how urgently the operator must act.
+    pub severity: Severity,
     /// Halt reason, fault text or error, redacted.
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,9 +181,16 @@ impl Alerts {
     }
     /// Never blocks and never fails; a full queue counts a drop.
     pub fn emit(&self, kind: Kind, reason: &str, wal_seq: Option<u64>) {
-        self.send(kind, reason, wal_seq, false);
+        self.send(kind, Severity::default_for(kind), reason, wal_seq, false);
     }
-    fn send(&self, kind: Kind, reason: &str, wal_seq: Option<u64>, initial: bool) {
+    fn send(
+        &self,
+        kind: Kind,
+        severity: Severity,
+        reason: &str,
+        wal_seq: Option<u64>,
+        initial: bool,
+    ) {
         let Some((tx, shared)) = &self.inner else {
             return;
         };
@@ -165,6 +198,7 @@ impl Alerts {
             seq: shared.seq.fetch_add(1, Ordering::Relaxed),
             wall_ms: wall_ms(),
             kind,
+            severity,
             reason: crate::runlog::redact(reason),
             wal_seq,
             initial,

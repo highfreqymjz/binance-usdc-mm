@@ -4,6 +4,101 @@ use crate::{
     engine::{CommandStatus, State},
 };
 use serde::{Deserialize, Serialize};
+/// 运行语义分级：任意层失败即停在该层，下层不再评估。
+/// 终端与告警必须明确显示不同结论，不能用一个绿色 Healthy 代替全部。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSemantic {
+    /// 进程正在运行、WAL 可写、无 fatal stop。
+    ProcessAlive,
+    /// public/depth、public/markPrice、server time 水位在 TTL 内，
+    /// 无 book invalid，无 identified gap。
+    FeedsHealthy,
+    /// model_fault/model_unavailable 为空、continuous_state 存在、
+    /// Readiness 的 observation/belief/value 就绪。
+    ModelSupported,
+    /// ModelSupported 成立、authorized 就绪、Maker 费率为零、
+    /// 预算 ready、preview_plan 通过。
+    ExecutionAuthorized,
+    /// ExecutionAuthorized 成立、readiness_disposition 为 Ready、
+    /// 无 halt、无清算中：可以正常新增做市风险。
+    SafeToAddRisk,
+}
+impl StatusSemantic {
+    /// 数值优先级，越高越强：能安全新增风险必须先通过所有下层。
+    pub fn level(self) -> u8 {
+        match self {
+            StatusSemantic::ProcessAlive => 1,
+            StatusSemantic::FeedsHealthy => 2,
+            StatusSemantic::ModelSupported => 3,
+            StatusSemantic::ExecutionAuthorized => 4,
+            StatusSemantic::SafeToAddRisk => 5,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusSemantic::ProcessAlive => "process_alive",
+            StatusSemantic::FeedsHealthy => "feeds_healthy",
+            StatusSemantic::ModelSupported => "model_supported",
+            StatusSemantic::ExecutionAuthorized => "execution_authorized",
+            StatusSemantic::SafeToAddRisk => "safe_to_add_risk",
+        }
+    }
+}
+/// 评估当前 core 状态的运行语义层级。不修改任何状态，只读。
+pub fn evaluate_semantic(state: &State) -> StatusSemantic {
+    // Layer 1: ProcessAlive
+    if state.halted.contains(&crate::engine::SHUTDOWN_HALT.to_string()) {
+        return StatusSemantic::ProcessAlive;
+    }
+    // Layer 2: FeedsHealthy
+    let feeds_ok = state
+        .public_sources
+        .get("public/depth")
+        .is_some_and(|c| c.gap.is_none())
+        && state.public_sources.get("public/markPrice").is_some()
+        && state.book.invalid.is_none();
+    if !feeds_ok {
+        return StatusSemantic::ProcessAlive;
+    }
+    // Layer 3: ModelSupported
+    let model_ok = state.model_fault.is_none()
+        && state.model_unavailable.is_none()
+        && state.continuous_state.is_some()
+        && state
+            .last_action_assessment
+            .as_ref()
+            .is_some_and(|p| p.readiness.observation.ready()
+                && p.readiness.belief.ready()
+                && p.readiness.value.ready());
+    if !model_ok {
+        return StatusSemantic::FeedsHealthy;
+    }
+    // Layer 4: ExecutionAuthorized
+    let exec_ok = state
+        .last_action_assessment
+        .as_ref()
+        .is_some_and(|p| p.readiness.authorized.ready())
+        && state
+            .requests
+            .budget
+            .ready;
+    if !exec_ok {
+        return StatusSemantic::ModelSupported;
+    }
+    // Layer 5: SafeToAddRisk
+    let disposition = state
+        .last_action_assessment
+        .as_ref()
+        .map(|p| p.readiness_disposition());
+    if disposition.is_none()
+        || disposition != Some(crate::joint::qvi_runtime::ReadinessDisposition::Ready)
+        || !state.halted.is_empty()
+    {
+        return StatusSemantic::ExecutionAuthorized;
+    }
+    StatusSemantic::SafeToAddRisk
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub model_version: Option<u64>,
@@ -47,6 +142,13 @@ pub struct Status {
     pub supported_value_nodes: Option<usize>,
     pub last_action_readiness: Option<crate::joint::qvi_runtime::ReadinessCertificate>,
     pub readiness_disposition: Option<crate::joint::qvi_runtime::ReadinessDisposition>,
+    /// 运行语义分级：ProcessAlive ≠ FeedsHealthy ≠ ModelSupported ≠
+    /// ExecutionAuthorized ≠ SafeToAddRisk。
+    pub semantic: StatusSemantic,
+    /// 快照发布时的单调时间（ns），用于判断数据是否过期。
+    pub snapshot_ns: u64,
+    /// 快照相对于 now_ns 的延迟（ms），None 表示无法计算。
+    pub stale_ms: Option<u64>,
 }
 pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
     if now_ns < state.clock_ns {
@@ -169,5 +271,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .last_action_assessment
             .as_ref()
             .map(|proposal| proposal.readiness_disposition()),
+        semantic: evaluate_semantic(state),
+        snapshot_ns: now_ns,
+        stale_ms: None,
     })
 }

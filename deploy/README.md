@@ -75,6 +75,76 @@ sudo systemctl enable --now mm-watchdog@binance-BTCUSDC-real
 
 它使用独立 emergency WALs（`/var/lib/mm/binance-BTCUSDC-real/emergency/`），不能续期 primary 的 dead-man，也不能扩大敞口或启动第二策略。
 
+## 运维接口：mm status / mm monitor / mm incidents
+
+服务器主进程在后台运行，不需要终端保持打开。SSH 只用于操作、查看和诊断；关闭终端、离开或网络中断，不应停止服务器进程或使订单失去保护。
+
+所有命令通过 `deploy/bin/mm` shell 脚本暴露（`exec exchange-connectors "$@"`），或直接调用 `exchange-connectors` 二进制的子命令。
+
+### mm status
+
+单次查询，连接实例的只读状态 Socket（`<instance>/status.sock`），打印核心状态快照并立即退出。查看器**只能读**，不获得任何控制权限；Shadow 仅开放 status.sock，不开放 control.sock。
+
+```sh
+/opt/mm/current/bin/exchange-connectors status --socket /var/lib/mm/binance-BTCUSDC/status.sock
+```
+
+输出包含六个固定区域：
+
+| 区域 | 内容 |
+|---|---|
+| Process | 语义层级（ProcessAlive → FeedsHealthy → ModelSupported → ExecutionAuthorized → SafeToAddRisk）、序列号、时钟 |
+| Market | Book 有效性、公共数据年龄、健康剩余时间 |
+| Model | 版本、校准版本、故障/不可用原因、Readiness 三项就绪 |
+| Trading | 活跃/待处理/未知订单数、持仓、等价现金、标记财富 |
+| Risk & Protection | Deadman 武装、暂停原因、恢复问题 |
+| Performance | 快照发布时间、过期延迟 |
+
+### mm monitor
+
+持续刷新的只读终端面板，按 `q` 退出，按 `r` 手动刷新。**退出只关闭查看器，不会停止交易进程。**
+
+```sh
+/opt/mm/current/bin/exchange-connectors monitor --socket /var/lib/mm/binance-BTCUSDC/status.sock --interval-ms 1000
+```
+
+任何数据过期都显示 `Stale`，绝不填零；没有健康快照时显示 `snapshot_not_ready`，绝不展示绿色假健康。
+
+### mm incidents
+
+列出 Runlog 目录中 Incident Ring 的事故记录和证据引用：
+
+```sh
+/opt/mm/current/bin/exchange-connectors incidents --runlog-dir /var/lib/mm/binance-BTCUSDC/logs/rolling
+```
+
+## 告警分级
+
+告警通过 `alerts.rs` 已有命令接口发送到本地文件，并按严重度分级：
+
+| 等级 | 示例 | 处理 |
+|---|---|---|
+| Critical | 未知活动订单且失去核账能力、WAL 不可持久化、独立保护不可用 | 立刻冻结新风险，执行合法保护 |
+| High | 私有源断裂、账户费率失效、重启后状态未核对 | 阻止相关风险动作并通知 |
+| Warning | 尾延迟持续恶化、CPU Burst 额度不足、存储保留时间趋近下限 | 提前告警，安排处理 |
+| Info | 发布完成、Shadow 正常启动 | 不主动刷屏，状态查询可见 |
+
+`EconomicWait` 本身不是故障；Shadow 无真实自有订单时出现 `ModelUnavailable` 可能是符合预期的状态；但 Real 持有未决订单且保护机制无法正常运行，必须按风险处理。
+
+## 部署目录合同（最终）
+
+```
+/opt/mm/releases/<sha>/bin/          不可变二进制（交易所 SHA 命名）
+/opt/mm/current                      原子 symlink -> releases/<sha>/
+/etc/mm/<instance>.env               凭据（mode 0600，mm 所有，不入 Git/日志）
+/var/lib/mm/<instance>/config.json   实例配置（含 model_release_file）
+/var/lib/mm/<instance>/status.sock   只读状态 Socket（mm status/monitor）
+/var/lib/mm/<instance>/control.sock  控制 Socket（Real 仅高权限，Shadow 不开放）
+/var/lib/mm/model/release.json       经核验的模型 Release
+/var/lib/mm/state/<instance>/        耐久 WAL + 检查点
+/var/lib/mm/logs/{rolling,incidents,reports}/  60 秒 Debug / 事故证据 / 报告
+```
+
 ## 最终部署交付完成条件
 
 `mm-install.sh` 或其唯一替代物（已不再安装 `mm-sim`、第二套 Shadow 和 `RUNTIME_BOUNDARIES`）还需要：能安装不可变二进制、单 Shadow、受权 Real 与受限 watchdog，能安全停止/恢复/回滚，能输出实际延迟、资金和事故状态。**直到代码和目标服务器都满足，部署状态仍是 NotVerified。**

@@ -145,6 +145,7 @@ pub mod session;
 
 pub mod binance_account;
 
+pub mod status_server;
 pub mod stream;
 
 pub mod daemon;

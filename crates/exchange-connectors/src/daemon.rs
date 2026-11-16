@@ -76,6 +76,10 @@ pub struct ConfigFile {
     pub evidence_wal_retained_segments: Option<usize>,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
+    /// Read-only status socket (`<instance>/status.sock`). Absent: no status
+    /// endpoint is served; `mm status`/`mm monitor` cannot connect.
+    #[serde(default)]
+    pub status_socket: Option<PathBuf>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
     /// Discardable diagnostics log; never read back, never part of recovery.
@@ -1530,6 +1534,19 @@ pub(crate) fn run_stoppable(
         .as_ref()
         .map(|p| crate::control::Server::bind(p, config.maximum_record_bytes))
         .transpose()?;
+    // Shared status snapshot: the main loop publishes into it, the status
+    // socket server only reads. Never touches Engine from the status path.
+    let status_shared = Arc::new(Mutex::new(None::<crate::status_server::PublishedSnapshot>));
+    let status_socket = config
+        .status_socket
+        .as_ref()
+        .map(|p| crate::status_server::StatusServer::bind(p, status_shared.clone()))
+        .transpose()?;
+    let status_stop = Arc::new(AtomicBool::new(false));
+    let _status_worker = status_socket
+        .map(|s| crate::status_server::spawn_worker(s, status_stop.clone()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     // Nothing may reach the venue during a persisted rate-limit cooldown,
     // and the driver's startup requests are outside the request budget.
     if let Some(execution) = &config.execution {
@@ -1924,6 +1941,12 @@ pub(crate) fn run_stoppable(
             {
                 driver.invalidate_pending();
             }
+            // Publish the latest core status snapshot for the read-only status
+            // socket. This only reads committed state and writes to the shared
+            // publish unit; it never touches Engine, so it cannot block the hot
+            // path. The control socket read timeout was shortened to 10 ms so
+            // a local status viewer cannot hold up market processing.
+            crate::status_server::publish(&status_shared, now, || mm_core::status::snapshot(&engine.state(), now));
             // Drain a bounded batch of ingress records per turn. The batch is
             // bounded by maximum_batch_records so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
@@ -2509,6 +2532,7 @@ pub(crate) fn run_stoppable(
     })();
     note_overload(&runlog, &mut overload_pending, overload_dropped);
     stop.store(true, Ordering::Relaxed);
+    status_stop.store(true, Ordering::Relaxed);
     drop(budget_rx);
     drop(rx);
     let report = (|| -> Result<Report> {
