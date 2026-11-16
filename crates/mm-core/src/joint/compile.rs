@@ -200,6 +200,10 @@ pub struct Program {
     /// online decision reads are released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<qvi_runtime::Clock>,
+    /// The action domain the evidence supports (`qvi_runtime::
+    /// ActionSupportManifest`), copied into the artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_support: Option<qvi_runtime::ActionSupportManifest>,
 }
 /// Multiplier of the drift and variance of axis `axis` that is 0 exactly
 /// at `low` and `high` and `g / (g + eps)` elsewhere, with
@@ -2070,6 +2074,7 @@ impl Program {
             maximum_review_seconds: self.maximum_review_seconds,
             clock: self.clock.clone(),
             far_horizon: None,
+            action_support: self.action_support.clone(),
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             qualified_cache: std::sync::OnceLock::new(),

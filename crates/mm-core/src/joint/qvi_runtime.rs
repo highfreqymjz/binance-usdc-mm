@@ -423,6 +423,10 @@ pub struct Artifact {
     /// and checked by `validate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub far_horizon: Option<FarHorizon>,
+    /// The action domain the release's evidence supports (final design
+    /// §5.3): absent, no new-risk action is in the certified domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_support: Option<ActionSupportManifest>,
     /// The artifact's identity hash and its model's version, computed once
     /// (an installed artifact is never mutated): every decision used to
     /// serialize and hash the whole artifact and model again, which for a
@@ -454,6 +458,27 @@ pub struct Artifact {
 /// m·(max(u, 0) − min(l, 0)). Otherwise, or for any other model, the
 /// decision is `DecisionUnidentified` and takes the safe exit
 /// (`qvi::Decision::unidentified`).
+/// Final design §5.3: the domain in which the release's external market
+/// kernel is reused for an own action. Public data alone does not identify
+/// the outside order flow's response to an own quote that improves the best
+/// price or holds a large share of a thin level: those are outside the
+/// domain (`OutOfDomain`), not assumed to have no effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionSupportManifest {
+    /// Largest order (lots) a post or amend may carry.
+    pub maximum_order_lots: i64,
+    /// Command kinds supported ("post", "amend", "cancel").
+    pub kinds: Vec<String>,
+    /// Whether a quote may improve its side's best price (needs response
+    /// evidence; false for public-only data).
+    pub improve_best: bool,
+    /// Largest share (0..1) of the order in the book level it joins:
+    /// own lots / (level depth + own lots).
+    pub maximum_level_share: f64,
+    /// Evidence the domain was drawn from (dataset / report sha256).
+    pub evidence_sha256: String,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FarHorizon {

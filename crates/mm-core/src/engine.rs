@@ -1257,6 +1257,7 @@ impl State {
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
+            self.action_support_gate(action)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
             }
@@ -1306,6 +1307,72 @@ impl State {
             .ok_or("price overflow")?;
         if !band.admits(side, price, mark.price_atoms, gate.safety_margin_bp)? {
             return Err("quote outside the venue price band around the official mark".into());
+        }
+        Ok(())
+    }
+    /// The release's action support domain (§5.3) for a post or amend:
+    /// order size, command kind, best-price improvement and level share.
+    fn action_support_gate(&self, action: &Action) -> Result<()> {
+        let manifest = self
+            .continuous
+            .as_ref()
+            .and_then(|a| a.action_support.as_ref())
+            .ok_or("OutOfDomain: the release declares no action support domain")?;
+        let (kind, side, price, lots) = match action {
+            Action::Post {
+                side, price, lots, ..
+            } => ("post", i64::from(*side), *price, *lots),
+            Action::Amend {
+                key,
+                price,
+                total_lots,
+                ..
+            } => (
+                "amend",
+                self.orders
+                    .get(&key.id)
+                    .ok_or("unknown amend order")?
+                    .order
+                    .side,
+                *price,
+                *total_lots,
+            ),
+            _ => return Ok(()),
+        };
+        if !manifest.kinds.iter().any(|k| k == kind) || lots > manifest.maximum_order_lots {
+            return Err(format!(
+                "OutOfDomain: {kind} of {lots} lots outside the action support"
+            ));
+        }
+        let units = self.config.contract.units();
+        let atoms = price.checked_mul(units.tick).ok_or("price overflow")?;
+        let best = if side > 0 {
+            self.book.bids.last_key_value()
+        } else {
+            self.book.asks.first_key_value()
+        }
+        .map(|(p, _)| *p)
+        .ok_or("OutOfDomain: no best price to place against")?;
+        let improves = if side > 0 { atoms > best } else { atoms < best };
+        if improves && !manifest.improve_best {
+            return Err(
+                "OutOfDomain: a quote improving the best price has no response evidence".into(),
+            );
+        }
+        let depth = if side > 0 {
+            self.book.bids.get(&atoms)
+        } else {
+            self.book.asks.get(&atoms)
+        }
+        .copied()
+        .unwrap_or(0);
+        let own = lots.checked_mul(units.lot).ok_or("quantity overflow")?;
+        let share = own as f64 / (depth.saturating_add(own)).max(1) as f64;
+        if share > manifest.maximum_level_share {
+            return Err(format!(
+                "OutOfDomain: the order would be {share:.3} of its level (support {})",
+                manifest.maximum_level_share
+            ));
         }
         Ok(())
     }

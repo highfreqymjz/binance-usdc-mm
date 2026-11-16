@@ -126,6 +126,9 @@ pub struct Generator {
     /// public trade that caused it; checked online (a later one is a model
     /// fault).
     pub fill_notification_seconds: f64,
+    /// Largest share (0..1) an own order may hold of the book level it
+    /// joins inside the supported action domain (§5.3).
+    pub maximum_level_share: f64,
     /// The joint belief over own-execution parameters (review of #132,
     /// item 4): a finite grid of hypotheses θ_i, each scaling the declared
     /// queue-ahead and command delays, with its prior weight. They are the
@@ -217,6 +220,7 @@ impl Generator {
             .all(positive)
             || !positive(self.activation_seconds)
             || !positive(self.fill_notification_seconds)
+            || !(self.maximum_level_share > 0.0 && self.maximum_level_share <= 1.0)
             || self.activation_seconds > self.receipt_seconds
             // Every finite trade bin is one quantity (edges 2, 3, …, K): the
             // swept volume and the memory jump are then exact; only the
@@ -1257,7 +1261,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     let rank = orders.len();
                     let anchor = rank.checked_sub(1);
                     let offsets: Vec<i64> = match anchor {
-                        None => g.post_offsets.clone(),
+                        // Not ahead of the touch: improving the best price is
+                        // outside the supported action domain.
+                        None => g.post_offsets.iter().copied().filter(|o| *o <= 0).collect(),
                         Some(_) => {
                             let mut behind: Vec<i64> = g
                                 .post_offsets
@@ -1530,6 +1536,16 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         // and its probability bound enters the truncation term.
         edge_taper: vec![],
         clock: None,
+        // Public data cannot identify the outside flow's response to an own
+        // quote that improves the best price or holds much of a level
+        // (§5.3): the supported domain excludes both.
+        action_support: Some(mm_core::joint::qvi_runtime::ActionSupportManifest {
+            maximum_order_lots: *g.order_lots.last().ok_or("no order size")?,
+            kinds: vec!["post".into(), "amend".into(), "cancel".into()],
+            improve_best: false,
+            maximum_level_share: g.maximum_level_share,
+            evidence_sha256: fingerprint(&calibration_version)?,
+        }),
     };
     // The path-loss resource's terminal claim: the close-out of the worst
     // reachable inventory, the same cost the terminal value books
