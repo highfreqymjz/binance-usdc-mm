@@ -213,6 +213,11 @@ pub struct Catalog {
     /// full Cartesian product of every layer and command status.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structured_modes: Vec<CatalogState>,
+    /// Allowed spacings (ticks) of a side's later orders behind the
+    /// previous one (A1–D2 review, B1). Empty: spacing is not part of the
+    /// mode (every `gap_ticks` 0; a release then fixes it elsewhere).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<i64>,
 }
 /// Kind of an unresolved command in an execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -257,7 +262,17 @@ pub enum SideState {
         pending: OrderPending,
         #[serde(default)]
         reduce_only: bool,
+        /// Ticks this order sits behind the side's previous own order (0
+        /// for the side's first). A1–D2 review, B1: with a catalog
+        /// spacing set (`Catalog::gaps`) every later order's spacing is
+        /// part of the execution state, so a side's ladder is any vector
+        /// (d_1, …, d_{L−1}) of allowed spacings, not one fixed step.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        gap_ticks: i64,
     },
+}
+fn is_zero(x: &i64) -> bool {
+    *x == 0
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -304,6 +319,7 @@ impl SideState {
                 filled_lots,
                 pending,
                 reduce_only,
+                gap_ticks,
             } => {
                 let pending = match pending {
                     OrderPending::Resting => "resting".into(),
@@ -316,7 +332,11 @@ impl SideState {
                     OrderPending::Reduce(s) => format!("reduce-{}", status_name(s)),
                 };
                 let role = if *reduce_only { "reduce" } else { "maker" };
-                format!("{filled_lots}/{total_lots}-{role}-{pending}")
+                if *gap_ticks == 0 {
+                    format!("{filled_lots}/{total_lots}-{role}-{pending}")
+                } else {
+                    format!("{filled_lots}/{total_lots}-{role}-{pending}@{gap_ticks}")
+                }
             }
         }
     }
@@ -351,9 +371,16 @@ fn encode(
     inventory: Option<i64>,
     slots: &[SlotKey],
     mut pending: Vec<(&'static str, i8, CommandStatus)>,
+    gaps: &[(i64, usize, i64)],
 ) -> Result<String> {
     pending.sort_by_key(|(category, side, status)| format!("{category}{side}{status:?}"));
-    super::controller::fingerprint(&(inventory, slots, pending))
+    // Spacings enter only when some order has one, so the signatures of
+    // catalogs without spacing (and of releases built before) are unchanged.
+    if gaps.iter().all(|(_, _, g)| *g == 0) {
+        super::controller::fingerprint(&(inventory, slots, pending))
+    } else {
+        super::controller::fingerprint(&(inventory, slots, pending, gaps))
+    }
 }
 impl Catalog {
     pub fn structured(&self) -> bool {
@@ -399,6 +426,7 @@ impl Catalog {
                 filled_lots: 0,
                 pending: OrderPending::Place(Prepared),
                 reduce_only: false,
+                gap_ticks: 0,
             });
             // A protective reduce-only order: prepared, then like a place.
             states.push(SideState::Order {
@@ -406,6 +434,7 @@ impl Catalog {
                 filled_lots: 0,
                 pending: OrderPending::Reduce(Prepared),
                 reduce_only: true,
+                gap_ticks: 0,
             });
             for filled_lots in 0..total_lots {
                 for (pending, reduce_only) in [
@@ -425,6 +454,7 @@ impl Catalog {
                         filled_lots,
                         pending,
                         reduce_only,
+                        gap_ticks: 0,
                     });
                 }
                 // An amend of the order's quantity to another catalog size
@@ -442,6 +472,7 @@ impl Catalog {
                                 new_total_lots,
                             },
                             reduce_only: false,
+                            gap_ticks: 0,
                         });
                     }
                 }
@@ -461,6 +492,13 @@ impl Catalog {
             || self.minimum_inventory_lots > self.maximum_inventory_lots
             || self.minimum_inventory_lots < -1_000_000
             || self.maximum_inventory_lots > 1_000_000
+            || self.gaps.iter().any(|g| *g <= 0 || *g > 1_000)
+            || {
+                let mut g = self.gaps.clone();
+                g.sort_unstable();
+                g.dedup();
+                g.len() != self.gaps.len()
+            }
         {
             return Err("invalid execution mode catalog".into());
         }
@@ -480,6 +518,7 @@ impl Catalog {
         let mut ordered = sides.to_vec();
         ordered.sort_by_key(|(side, _)| *side);
         let mut ranks = std::collections::BTreeMap::<i8, usize>::new();
+        let mut gaps = Vec::new();
         for (side, state) in &ordered {
             if let Some((kind, status)) = state.command() {
                 pending.push((kind.name(), *side, status));
@@ -489,8 +528,10 @@ impl Catalog {
                 filled_lots,
                 pending: p,
                 reduce_only,
+                gap_ticks,
             } = state
             {
+                gaps.push((i64::from(*side), *ranks.get(side).unwrap_or(&0), *gap_ticks));
                 // Active orders are ranked by their relative order identity;
                 // empty catalog positions do not create gaps in that rank.
                 let rank = ranks.entry(*side).or_default();
@@ -521,7 +562,7 @@ impl Catalog {
                 ));
             }
         }
-        encode(Some(atoms(inventory_lots)?), &slots, pending)
+        encode(Some(atoms(inventory_lots)?), &slots, pending, &gaps)
     }
     fn name(inventory_lots: i64, sides: &[(i8, SideState)]) -> String {
         let mut name = format!("inv{inventory_lots}");
@@ -659,7 +700,40 @@ impl Catalog {
             }
             out
         }
-        let side_sets = |k: usize| -> Vec<Vec<SideState>> {
+        // Every allowed spacing of each later live order (rank ≥ 1) of a
+        // side's ordering; the first keeps 0 (B1).
+        let gaps = self.gaps.clone();
+        let spaced = move |set: Vec<SideState>| -> Vec<Vec<SideState>> {
+            let mut out = vec![set];
+            if gaps.is_empty() {
+                return out;
+            }
+            let ranks: Vec<usize> = out[0]
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s, SideState::Order { .. }))
+                .map(|(i, _)| i)
+                .skip(1)
+                .collect();
+            for i in ranks {
+                out = out
+                    .into_iter()
+                    .flat_map(|set| {
+                        gaps.iter()
+                            .map(|g| {
+                                let mut next = set.clone();
+                                if let SideState::Order { gap_ticks, .. } = &mut next[i] {
+                                    *gap_ticks = *g;
+                                }
+                                next
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+            }
+            out
+        };
+        let side_sets_plain = |k: usize| -> Vec<Vec<SideState>> {
             let mut sets = Vec::new();
             if k == 0 {
                 sets.push(Vec::new());
@@ -677,6 +751,10 @@ impl Catalog {
                 }
             }
             sets
+        };
+        let side_sets = |k: usize| -> Vec<Vec<SideState>> {
+            let sets = side_sets_plain(k);
+            sets.into_iter().flat_map(&spaced).collect()
         };
         // A post held before it is prepared becomes an order of up to the
         // largest catalog size: its reachable inventory counts that order,
@@ -883,7 +961,18 @@ impl Catalog {
         let mut sides = mode.sides.clone();
         for command in commands {
             match &command.action {
-                TemplateAction::Post { side, lots, .. } => {
+                TemplateAction::Post { side, lots, price } => {
+                    // B1: a post behind the side's previous own order sits
+                    // the template's offset behind it (side-relative).
+                    let gap_ticks = if self.gaps.is_empty() || price.behind_slot.is_none() {
+                        0
+                    } else {
+                        let gap = -i64::from(*side) * price.offset_ticks;
+                        if !self.gaps.contains(&gap) {
+                            return Err("post spacing outside the execution catalog".into());
+                        }
+                        gap
+                    };
                     if !self.order_lots.contains(lots) {
                         return Err("post template lots outside the execution catalog".into());
                     }
@@ -926,6 +1015,7 @@ impl Catalog {
                         filled_lots: 0,
                         pending: OrderPending::Place(CommandStatus::Prepared),
                         reduce_only: false,
+                        gap_ticks,
                     };
                 }
                 TemplateAction::Cancel { slot } => {
@@ -949,12 +1039,14 @@ impl Catalog {
                             filled_lots,
                             pending: OrderPending::Resting,
                             reduce_only,
+                            gap_ticks,
                         } => {
                             *state = SideState::Order {
                                 total_lots: *total_lots,
                                 filled_lots: *filled_lots,
                                 pending: OrderPending::Cancel(CommandStatus::Prepared),
                                 reduce_only: *reduce_only,
+                                gap_ticks: *gap_ticks,
                             };
                         }
                         _ => {
@@ -980,14 +1072,15 @@ impl Catalog {
                         .nth(slot.index)
                         .map(|(index, _)| index)
                         .ok_or("amend template side outside the execution catalog")?;
-                    let (old_total, filled, reduce_only) = match sides[target].1 {
+                    let (old_total, filled, reduce_only, gap_ticks) = match sides[target].1 {
                         SideState::Order {
                             total_lots,
                             filled_lots,
                             pending: OrderPending::Resting,
                             reduce_only,
+                            gap_ticks,
                         } if total_lots > filled_lots && total_lots >= 0 => {
-                            (total_lots, filled_lots, reduce_only)
+                            (total_lots, filled_lots, reduce_only, gap_ticks)
                         }
                         _ => {
                             return Err(
@@ -1046,6 +1139,7 @@ impl Catalog {
                             new_total_lots: *total_lots,
                         },
                         reduce_only,
+                        gap_ticks,
                     };
                 }
                 TemplateAction::Reduce { side, lots, .. } => {
@@ -1084,6 +1178,7 @@ impl Catalog {
                         filled_lots: 0,
                         pending: OrderPending::Reduce(CommandStatus::Prepared),
                         reduce_only: true,
+                        gap_ticks: 0,
                     };
                 }
             }
@@ -1416,12 +1511,30 @@ impl Execution {
         // Slot rank is deterministic within side. Economic prices/inventory must
         // bind continuous coordinates, so administrative ids do not multiply modes.
         let mut slots: Vec<SlotKey> = Vec::new();
+        // A1–D2 review, B1: with a spacing catalog the ticks each later
+        // order of a side sits behind the previous one are part of the mode.
+        let spaced = self.catalog.as_ref().is_some_and(|c| !c.gaps.is_empty());
+        let tick = state.config.contract.units().tick;
+        let mut gaps = Vec::new();
         for side in [-1, 1] {
+            let mut previous: Option<i64> = None;
             for (rank, (_, o)) in active
                 .iter()
                 .filter(|(_, o)| o.order.side == side)
                 .enumerate()
             {
+                let gap = match previous {
+                    Some(before) if spaced => {
+                        let behind = side * (before - o.price);
+                        if tick <= 0 || behind % tick != 0 {
+                            return Err("own order spacing off the tick grid".into());
+                        }
+                        behind / tick
+                    }
+                    _ => 0,
+                };
+                previous = Some(o.price);
+                gaps.push((side, rank, gap));
                 if !features.iter().any(|f| match f {
                     Feature::SlotPrice { side: s, index } => {
                         i64::from(*s) == side && *index == rank
@@ -1469,7 +1582,7 @@ impl Execution {
             };
             pending.push((category, side, c.status));
         }
-        encode(inventory, &slots, pending)
+        encode(inventory, &slots, pending, &gaps)
     }
     /// Index and name of the catalog mode of the authoritative execution
     /// state, or None without a catalog.
@@ -1695,6 +1808,7 @@ mod tests {
                 minimum_inventory_lots: -2,
                 maximum_inventory_lots: 2,
                 structured_modes: vec![],
+                gaps: vec![],
             }),
         }
     }

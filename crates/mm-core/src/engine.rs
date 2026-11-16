@@ -1102,17 +1102,21 @@ impl State {
     /// must sit `ladder_ticks` apart behind the first. Off the ladder the
     /// state is outside the release's domain (no new risk; cancels stay).
     fn ladder_gate(&self) -> Result<()> {
-        let Some(ladder) = self
+        let Some(manifest) = self
             .continuous
             .as_ref()
             .and_then(|a| a.action_support.as_ref())
-            .and_then(|m| m.ladder_ticks)
         else {
             return Ok(());
         };
-        let step = ladder
-            .checked_mul(self.config.contract.units().tick)
-            .ok_or("ladder overflow")?;
+        // B1: every consecutive spacing in the release's set (or exactly
+        // `ladder_ticks` for a fixed-ladder release).
+        let allowed: Vec<i64> = match (&manifest.ladder_spacings, manifest.ladder_ticks) {
+            (Some(set), _) => set.clone(),
+            (None, Some(ladder)) => vec![ladder],
+            (None, None) => return Ok(()),
+        };
+        let tick = self.config.contract.units().tick;
         for side in [1i64, -1] {
             let prices: Vec<i64> = self
                 .orders
@@ -1120,13 +1124,11 @@ impl State {
                 .filter(|o| !o.order.terminal && o.order.side == side)
                 .map(|o| o.price)
                 .collect();
-            if let Some(first) = prices.first()
-                && prices
-                    .iter()
-                    .enumerate()
-                    .any(|(i, p)| *p != first - side * step * i as i64)
-            {
-                return Err("OutOfDomain: own orders are off the release's price ladder".into());
+            for pair in prices.windows(2) {
+                let behind = side * (pair[0] - pair[1]);
+                if tick <= 0 || behind % tick != 0 || !allowed.contains(&(behind / tick)) {
+                    return Err("OutOfDomain: own orders are off the release's price ladder".into());
+                }
             }
         }
         Ok(())
