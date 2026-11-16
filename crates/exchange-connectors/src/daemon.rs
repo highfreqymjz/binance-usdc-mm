@@ -1919,7 +1919,7 @@ pub(crate) fn run_stoppable(
                 )
                 .ok_or("service clock overflow")?;
             if let Some(control) = &control
-                && control.poll(&mut engine, &session, now)?
+                && control.poll(&mut engine, &mut session, now)?
                 && let Some(driver) = &mut driver
             {
                 driver.invalidate_pending();

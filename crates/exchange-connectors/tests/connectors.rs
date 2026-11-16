@@ -380,7 +380,7 @@ fn control_cannot_forge_transport_admission() {
     let b = binding(Venue::Binance);
     let t = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&t.path().join("wal"), config(&b), 100000).unwrap();
-    let session = session::Session::new(b, &engine).unwrap();
+    let mut session = session::Session::new(b, &engine).unwrap();
     let before = engine.state().sequence;
     assert!(
         control::apply(
@@ -393,13 +393,13 @@ fn control_cannot_forge_transport_admission() {
                 }
             })),
             &mut engine,
-            &session,
+            &mut session,
             1
         )
         .is_err()
     );
     assert_eq!(engine.state().sequence, before);
-    let status = control::apply(control::Request::Status, &mut engine, &session, 1).unwrap();
+    let status = control::apply(control::Request::Status, &mut engine, &mut session, 1).unwrap();
     assert_eq!(status["position"], 0);
 }
 #[test]

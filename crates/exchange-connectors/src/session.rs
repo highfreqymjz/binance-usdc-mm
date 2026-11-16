@@ -215,6 +215,50 @@ impl Session {
         Ok(())
     }
 
+    /// Replaces the running model by an admitted `release` (final design
+    /// §7.6): the kernel refilters the recorded causal history with it
+    /// (`Engine::replace_model_refiltered`) and activates model and
+    /// posterior atomically, then this session reads the new release's
+    /// observation law. Refused (nothing changes: model, posterior, orders,
+    /// account, WAL) when the release is not admitted, belongs to another
+    /// contract, the history holds a decision under the previous model, or
+    /// an order or command is live.
+    pub fn replace_model(
+        &mut self,
+        engine: &mut Engine,
+        release: mm_core::contracts::ModelRelease,
+        now_ns: u64,
+    ) -> Result<u64> {
+        release.admit()?;
+        if release.artifact.contract_hash.as_ref()
+            != Some(&mm_core::joint::controller::fingerprint(
+                &engine.state().config.contract,
+            )?)
+        {
+            return Err("release contract identity mismatch".into());
+        }
+        release
+            .support
+            .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
+        self.binding.bind_engine(engine)?;
+        let sequence = engine.replace_model_refiltered(
+            release.artifact.clone(),
+            release.initial.clone(),
+            release.initial_flow.clone(),
+            now_ns,
+        )?;
+        self.model = Some(ModelIngress {
+            initial: release.initial,
+            prior_evidence_hash: release.prior_evidence_hash,
+            support: release.support,
+            batch_labels: release.batch_labels,
+            initial_flow: release.initial_flow,
+            maximum_market_age_ns: release.maximum_market_age_ns,
+            recovery: release.recovery,
+            observation_schema: release.observation_schema,
+        });
+        Ok(sequence)
+    }
     /// Binance: the private transport is up.
     pub fn private_ready(&self) -> bool {
         self.last_private_transport_ns != 0
