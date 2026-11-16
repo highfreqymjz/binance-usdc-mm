@@ -177,6 +177,10 @@ pub enum Query {
     Commission,
     /// Binance `GET /fapi/v1/time`.
     ServerTime,
+    /// Binance `GET /fapi/v1/openAlgoOrders`: the symbol's open conditional
+    /// (algo) orders (STOP/TAKE_PROFIT/TRAILING moved to the Algo Service on
+    /// 2025-12-09; `openOrders` no longer lists them).
+    OpenAlgoOrders,
 }
 #[derive(Clone)]
 pub struct Client {
@@ -399,6 +403,10 @@ impl Client {
                 ("GET", "/fapi/v1/commissionRate", true)
             }
             Query::ServerTime => ("GET", "/fapi/v1/time", false),
+            Query::OpenAlgoOrders => {
+                params.insert("symbol".into(), symbol.into());
+                ("GET", "/fapi/v1/openAlgoOrders", true)
+            }
             Query::Order => {
                 params.insert("symbol".into(), symbol.into());
                 params.insert(

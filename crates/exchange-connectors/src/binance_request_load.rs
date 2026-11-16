@@ -67,11 +67,14 @@ pub enum Work {
     Commission,
     /// One deadman renewal.
     Deadman,
+    /// A stop's venue sweep (cancel-all of ordinary and conditional orders).
+    Sweep,
 }
 const BINANCE_LIGHT: &[Read] = &[
     binance("GET /fapi/v3/account", 5),
     binance("GET /fapi/v3/positionRisk", 5),
     binance("GET /fapi/v1/openOrders (symbol)", 1),
+    binance("GET /fapi/v1/openAlgoOrders (symbol)", 1),
     binance("GET /fapi/v1/premiumIndex (symbol)", 1),
 ];
 const BINANCE_FULL: &[Read] = &[
@@ -81,6 +84,7 @@ const BINANCE_FULL: &[Read] = &[
     binance("GET /fapi/v3/account (before)", 5),
     binance("GET /fapi/v3/positionRisk (before)", 5),
     binance("GET /fapi/v1/openOrders (symbol)", 1),
+    binance("GET /fapi/v1/openAlgoOrders (symbol)", 1),
     binance("GET /fapi/v1/allOrders", 5),
     binance("GET /fapi/v1/userTrades", 5),
     binance("GET /fapi/v1/income", 30),
@@ -90,6 +94,10 @@ const BINANCE_FULL: &[Read] = &[
 ];
 const BINANCE_COMMISSION: &[Read] = &[binance("GET /fapi/v1/commissionRate", 20)];
 const BINANCE_DEADMAN: &[Read] = &[binance("POST /fapi/v1/countdownCancelAll", 10)];
+const BINANCE_SWEEP: &[Read] = &[
+    binance("DELETE /fapi/v1/allOpenOrders", 1),
+    binance("DELETE /fapi/v1/algoOpenOrders", 1),
+];
 /// The documented Binance reads for `work`, at their fewest.
 pub fn reads(work: Work) -> &'static [Read] {
     match work {
@@ -97,6 +105,7 @@ pub fn reads(work: Work) -> &'static [Read] {
         Work::Full => BINANCE_FULL,
         Work::Commission => BINANCE_COMMISSION,
         Work::Deadman => BINANCE_DEADMAN,
+        Work::Sweep => BINANCE_SWEEP,
     }
 }
 /// The Binance request-weight pool.

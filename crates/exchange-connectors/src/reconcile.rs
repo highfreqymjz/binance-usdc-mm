@@ -206,6 +206,32 @@ pub fn snapshot(
 /// Binance `GET /fapi/v1/openOrders` returns the active rows with `origQty`,
 /// `executedQty`, and `status`. Never interpret an empty history page as proof
 /// of no currently active orders.
+/// The symbol's open conditional (algo) orders in a Binance
+/// `GET /fapi/v1/openAlgoOrders` reply: an array of algo orders (`algoId`,
+/// `symbol`, `algoStatus`, ...). Every row of the symbol counts: the kernel
+/// never places one, so any is an order it does not manage and blocks new
+/// risk until a stop's sweep or the operator removes it.
+pub fn open_algo_orders(binding: &Binding, bytes: &[u8]) -> Result<u64> {
+    binding.validate()?;
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open algo orders JSON")?;
+    let rows = root
+        .as_array()
+        .or_else(|| root["orders"].as_array())
+        .ok_or("missing open algo order array")?;
+    let symbol = &binding.contract.identity.instrument;
+    let mut count = 0u64;
+    for row in rows {
+        if row["algoId"].is_null() {
+            return Err("open algo order without algoId".into());
+        }
+        match row["symbol"].as_str() {
+            Some(s) if s == symbol => count += 1,
+            Some(_) => {}
+            None => return Err("open algo order without symbol".into()),
+        }
+    }
+    Ok(count)
+}
 pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
     binding.validate()?;
     let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open orders JSON")?;

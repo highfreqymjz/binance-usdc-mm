@@ -60,6 +60,83 @@ pub fn validate_deadman_response(
     }
     Ok(())
 }
+/// A stop's venue sweep: `DELETE /fapi/v1/allOpenOrders` (`algo` false) or
+/// `DELETE /fapi/v1/algoOpenOrders` (`algo` true) for the bound symbol.
+pub fn sweep_request(binding: &Binding, algo: bool) -> Result<WireRequest> {
+    binding.validate()?;
+    Ok(WireRequest {
+        method: "DELETE".into(),
+        path: if algo {
+            "/fapi/v1/algoOpenOrders"
+        } else {
+            "/fapi/v1/allOpenOrders"
+        }
+        .into(),
+        parameters: BTreeMap::from([(
+            "symbol".into(),
+            binding.contract.identity.instrument.clone(),
+        )]),
+    })
+}
+/// Both cancel-alls answer `{"code": 200, "msg": "..."}` when done.
+pub fn validate_sweep_response(response: &Response) -> Result<()> {
+    if !response.complete || response.status != 200 {
+        return Err("incomplete venue cancel-all response".into());
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&response.body).map_err(|_| "invalid cancel-all response")?;
+    if v["code"].as_i64() != Some(200) {
+        return Err("venue cancel-all not confirmed".into());
+    }
+    Ok(())
+}
+/// One cancel-all of a stop's venue sweep (final design §13.2), journaled as
+/// a service write like the deadman; only a confirmed reply records it.
+/// Never a proof that nothing is open: the following reconciliation is.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_venue(
+    engine: &mut Engine,
+    binding: &Binding,
+    id: u64,
+    algo: bool,
+    client: &Client,
+    credentials: &Credentials,
+    options: DispatchOptions<'_>,
+    clock: &mut impl MonotonicClock,
+) -> Result<Response> {
+    binding.bind_engine(engine)?;
+    let wire = sweep_request(binding, algo)?;
+    let kind = if algo {
+        Kind::CancelAllAlgoOrders
+    } else {
+        Kind::CancelAllOrders
+    };
+    let response = dispatch_service(
+        engine,
+        binding,
+        id,
+        kind,
+        &wire,
+        client,
+        Some(credentials),
+        &options,
+        clock,
+    )?;
+    if let Err(reason) = validate_sweep_response(&response) {
+        engine.apply(Event::ServiceResult {
+            id,
+            evidence_hash: None,
+        })?;
+        return Err(reason);
+    }
+    engine.apply(Event::VenueCancelled {
+        id,
+        algo,
+        now_ns: clock.now_ns()?,
+        evidence_hash: hash(&response.body),
+    })?;
+    Ok(response)
+}
 /// No caller-supplied mutation routes: renewal is derived from the bound safety policy.
 pub fn renew_deadman(
     engine: &mut Engine,

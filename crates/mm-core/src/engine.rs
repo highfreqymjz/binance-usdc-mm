@@ -267,6 +267,20 @@ pub enum Event {
         countdown_ms: u64,
         evidence_hash: String,
     },
+    /// The venue confirmed a cancel-all (`algo`: of conditional orders) of
+    /// service attempt `id`.
+    VenueCancelled {
+        id: u64,
+        algo: bool,
+        now_ns: u64,
+        evidence_hash: String,
+    },
+    /// A reconciliation read `open` conditional (algo) orders of the symbol.
+    AlgoOrdersObserved {
+        open: u64,
+        now_ns: u64,
+        evidence_hash: String,
+    },
     ServiceAttempt(crate::service::Attempt),
     ServiceResponse {
         id: u64,
@@ -556,6 +570,30 @@ pub enum BeliefMigration {
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
+/// Conditional (algo) orders of the symbol are open at the venue: no new
+/// risk until a reconciliation sees none.
+pub const CONDITIONAL_ORDERS_HALT: &str = "conditional_orders_open";
+/// A watchdog's takeover of a failed primary (`watchdog`).
+pub const WATCHDOG_TAKEOVER_HALT: &str = "watchdog_takeover";
+/// Halts that start a venue sweep (§13.2, §15.3): a stop, and a watchdog's
+/// takeover.
+fn sweeps(halted: &BTreeSet<String>) -> bool {
+    halted.contains(SHUTDOWN_HALT) || halted.contains(WATCHDOG_TAKEOVER_HALT)
+}
+/// See `State::venue_sweep`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueSweep {
+    /// When the venue confirmed the cancel-all of ordinary orders in this
+    /// stop (None: not yet; reset when a stop begins).
+    pub ordinary_ns: Option<u64>,
+    /// When the venue confirmed the cancel-all of conditional orders.
+    pub algo_ns: Option<u64>,
+    /// Open conditional orders of the symbol at the last reconciliation,
+    /// and when it was read.
+    pub open_algo_orders: Option<u64>,
+    pub algo_checked_ns: Option<u64>,
+}
 /// The exact canonical observation watermarks seen by the last successful
 /// conditional update. Later raw facts may commit even if filtering fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -662,6 +700,12 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_ledger: Option<crate::joint::qvi_runtime::ResidualLedger>,
     pub safety: crate::safety::Safety,
+    /// The venue sweep of the current stop (final design §13.2: freeze new
+    /// risk, then cancel every ordinary and conditional order of the symbol
+    /// at the venue, then query and reconcile), and the conditional orders
+    /// the last reconciliation saw open.
+    #[serde(default)]
+    pub venue_sweep: VenueSweep,
     pub halted: BTreeSet<String>,
     pub sequence: u64,
     pub clock_ns: u64,
@@ -763,6 +807,7 @@ impl State {
             continuous_likelihood: None,
             continuous_sources: None,
             residual_ledger: None,
+            venue_sweep: VenueSweep::default(),
             safety,
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
@@ -1991,6 +2036,43 @@ impl State {
                     *id,
                     Some(evidence_hash),
                 )?;
+            }
+            Event::VenueCancelled {
+                id,
+                algo,
+                now_ns,
+                evidence_hash,
+            } => {
+                if !sweeps(&self.halted) {
+                    return Err("venue cancel-all outside a stop or takeover".into());
+                }
+                if *algo {
+                    self.venue_sweep.algo_ns = Some(*now_ns);
+                } else {
+                    self.venue_sweep.ordinary_ns = Some(*now_ns);
+                }
+                crate::service::finish(
+                    &mut self.services,
+                    &mut self.requests,
+                    *id,
+                    Some(evidence_hash),
+                )?;
+            }
+            Event::AlgoOrdersObserved {
+                open,
+                now_ns,
+                evidence_hash,
+            } => {
+                if evidence_hash.len() != 64 {
+                    return Err("conditional order snapshot without evidence".into());
+                }
+                self.venue_sweep.open_algo_orders = Some(*open);
+                self.venue_sweep.algo_checked_ns = Some(*now_ns);
+                if *open > 0 {
+                    self.halted.insert(CONDITIONAL_ORDERS_HALT.into());
+                } else {
+                    self.halted.remove(CONDITIONAL_ORDERS_HALT);
+                }
             }
             Event::ServiceResponse { id, raw } => {
                 if !self.services.contains_key(id) || raw.is_empty() {
@@ -3654,6 +3736,11 @@ impl State {
                     return Err("empty core halt reason".into());
                 }
                 self.halted.insert(reason.clone());
+                // A new stop or takeover sweeps the venue again.
+                if reason == SHUTDOWN_HALT || reason == WATCHDOG_TAKEOVER_HALT {
+                    self.venue_sweep.ordinary_ns = None;
+                    self.venue_sweep.algo_ns = None;
+                }
                 if matches!(event, Event::TripReduce { .. }) {
                     self.reduce_halts.insert(reason.clone());
                 }
@@ -5196,6 +5283,11 @@ pub enum Work {
     RefreshPublicBook,
     RefreshHealth,
     RenewDeadman,
+    /// A stop's venue sweep: cancel every ordinary (`algo` false) or
+    /// conditional (`algo` true) open order of the symbol.
+    CancelAllVenue {
+        algo: bool,
+    },
     DecideContinuous {
         at_ns: u64,
     },
@@ -5238,6 +5330,20 @@ impl Engine {
             });
         }
         let exit = exit.map(|(exit, _)| exit);
+        // A stop of a session that could have orders at the venue (a
+        // deadman was armed, or it ever had an order) sweeps the venue:
+        // the kernel's own cancels above, then every ordinary and every
+        // conditional order of the symbol, whoever placed them (§13.2).
+        if sweeps(&self.state.halted)
+            && (self.state.safety.confirmed.is_some() || !self.state.orders.is_empty())
+        {
+            if self.state.venue_sweep.ordinary_ns.is_none() {
+                return Ok(Work::CancelAllVenue { algo: false });
+            }
+            if self.state.venue_sweep.algo_ns.is_none() {
+                return Ok(Work::CancelAllVenue { algo: true });
+            }
+        }
         // Latched emergency with nothing to send now: report the residual.
         let idle = |exit: Option<SafeExit>| Work::Emergency {
             plan: Plan {
@@ -5511,7 +5617,7 @@ impl Engine {
         }
         engine.apply(Event::Restart)?;
         engine.apply(Event::Trip {
-            reason: "watchdog_takeover".into(),
+            reason: WATCHDOG_TAKEOVER_HALT.into(),
         })?;
         Ok((engine, torn))
     }

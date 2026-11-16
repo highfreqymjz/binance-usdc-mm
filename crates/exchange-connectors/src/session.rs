@@ -1797,6 +1797,24 @@ impl Session {
                 )?;
                 Ok(Step::Progress)
             }
+            Work::CancelAllVenue { algo } => {
+                let id = engine
+                    .state()
+                    .last_service_id
+                    .checked_add(1)
+                    .ok_or("service id overflow")?;
+                crate::service::sweep_venue(
+                    engine,
+                    &self.binding,
+                    id,
+                    algo,
+                    client,
+                    credentials,
+                    options,
+                    clock,
+                )?;
+                Ok(Step::Progress)
+            }
             Work::ExpireUnsent { at_ns } => {
                 engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(Step::Progress)

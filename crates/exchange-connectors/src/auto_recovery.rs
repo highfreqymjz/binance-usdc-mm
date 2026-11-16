@@ -322,6 +322,8 @@ pub struct Recovery {
     after: Answers,
     lookup_answers: Answers,
     open_orders_read: bool,
+    /// The symbol's open conditional (algo) orders were read this cycle.
+    algo_orders_read: bool,
     /// History pagers in flight, at most one per kind.
     pagers: Vec<Pager>,
     /// Evidence hashes of completed history shards, by plan position.
@@ -399,6 +401,7 @@ impl Recovery {
             after: vec![],
             lookup_answers: vec![],
             open_orders_read: false,
+            algo_orders_read: false,
             pagers: vec![],
             history_hashes: BTreeMap::new(),
             pager_slots: vec![],
@@ -834,6 +837,24 @@ impl Recovery {
                     }
                     return Ok(());
                 }
+                // Then the conditional orders, which `openOrders` does not
+                // list (§13.2): any open one blocks new risk.
+                if !self.algo_orders_read {
+                    match io.query(engine, binding, Query::OpenAlgoOrders, None) {
+                        Ok(response) => {
+                            let open = crate::reconcile::open_algo_orders(binding, &response.body)?;
+                            self.hashes.push(crate::hash(&response.body));
+                            engine.apply(Event::AlgoOrdersObserved {
+                                open,
+                                now_ns: io.now_ns()?,
+                                evidence_hash: crate::hash(&response.body),
+                            })?;
+                            self.algo_orders_read = true;
+                        }
+                        Err(reason) if reason == crate::service::READ_PENDING => return Ok(()),
+                        Err(reason) => return Err(reason),
+                    }
+                }
                 // One pager per kind at a time; each kind's shards in order.
                 let plan: Vec<_> = self
                     .plan
@@ -1262,6 +1283,9 @@ impl Refresh {
                     (Query::Positions, None),
                     (Query::OpenOrders, None),
                     (Query::Mark, None),
+                    // Conditional orders live in the Algo Service: `openOrders`
+                    // does not list them (§13.2).
+                    (Query::OpenAlgoOrders, None),
                 ];
                 let done = read_wave(engine, binding, io, &queries, &mut self.answers, |_| false)?;
                 // The private transport cursor once the account reads are
@@ -1288,6 +1312,14 @@ impl Refresh {
                 let r = answered(&self.answers, 3)?;
                 self.hashes.push(crate::hash(&r.body));
                 self.mark = Some(decode_mark(binding, &r.body)?);
+                let r = answered(&self.answers, 4)?;
+                let open = crate::reconcile::open_algo_orders(binding, &r.body)?;
+                self.hashes.push(crate::hash(&r.body));
+                engine.apply(Event::AlgoOrdersObserved {
+                    open,
+                    now_ns: now,
+                    evidence_hash: crate::hash(&r.body),
+                })?;
                 self.stage = RefreshStage::Commit;
             }
             RefreshStage::Commit => {

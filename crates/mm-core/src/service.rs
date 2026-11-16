@@ -13,6 +13,12 @@ pub enum Kind {
     PublicRead,
     ListenKey,
     Deadman,
+    /// `DELETE /fapi/v1/allOpenOrders`: every ordinary open order of the
+    /// symbol (final design §13.2, a stop's sweep).
+    CancelAllOrders,
+    /// `DELETE /fapi/v1/algoOpenOrders`: every open conditional (algo)
+    /// order of the symbol.
+    CancelAllAlgoOrders,
 }
 impl Kind {
     pub fn cost_key(self) -> &'static str {
@@ -23,6 +29,8 @@ impl Kind {
             Self::PublicRead => "public_read",
             Self::ListenKey => "listen_key",
             Self::Deadman => "deadman",
+            // Protective cancels: the same budget as an order cancel.
+            Self::CancelAllOrders | Self::CancelAllAlgoOrders => "cancel",
         }
     }
 }

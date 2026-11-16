@@ -3043,14 +3043,27 @@ pub fn shutdown_is_clean(
     funded: bool,
     workers_quiescent: bool,
 ) -> bool {
+    // A funded stop also swept the venue (both cancel-alls confirmed in
+    // this stop) and saw no conditional order open after the sweep (§13.2).
+    let sweep = &state.venue_sweep;
+    let swept = sweep
+        .ordinary_ns
+        .zip(sweep.algo_ns)
+        .is_some_and(|(o, a)| o >= started_ns && a >= started_ns)
+        && sweep.open_algo_orders == Some(0)
+        && sweep
+            .algo_checked_ns
+            .zip(sweep.algo_ns)
+            .is_some_and(|(checked, swept)| checked >= swept);
     shutdown_is_flat(state)
         && state.ledger.missing_fees() == 0
         && workers_quiescent
         && (!funded
-            || state
-                .recovery
-                .as_ref()
-                .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns))
+            || (swept
+                && state
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns)))
 }
 
 #[cfg(test)]
