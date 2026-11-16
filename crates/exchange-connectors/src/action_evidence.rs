@@ -545,10 +545,15 @@ pub fn score(
         let freshest = rows.iter().map(|row| row.mature_ns).max().unwrap_or(0);
         let stale = freshest > plan.valid_from_ns
             || plan.valid_from_ns.saturating_sub(freshest) > plan.maximum_evidence_age_ns;
+        let holdout_fills = holdout.iter().filter(|row| row.filled_quantity > 0).count();
         let refusal = if train.len() < plan.minimum_train_samples as usize {
             Some("insufficient identified training observations".to_string())
         } else if holdout.len() < plan.minimum_holdout_samples as usize {
             Some("insufficient identified held-out observations".to_string())
+        } else if train_fills == 0.0 {
+            Some("no identified training fill; fill probability not identified".to_string())
+        } else if holdout_fills == 0 {
+            Some("no identified held-out fill; qualification not identified".to_string())
         } else if stale {
             Some("own-order evidence is not fresh at qualification start".to_string())
         } else if log_likelihood < baseline {

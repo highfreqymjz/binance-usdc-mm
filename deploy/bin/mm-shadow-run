@@ -8,7 +8,7 @@
 # usage: mm-shadow-run INSTANCE
 #   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT (default live),
 #               optional TAIL_POLICY (strict | repair-torn, used only with --resume)
-#   MM_BIN (default /opt/mm/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
+#   MM_BIN (default /opt/mm/current/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
 #
 # Exit 78 (not restarted): config is not a no-send shadow config for this
 # instance. Exit 3 (not restarted): compliance_halt.json is present, i.e. the
@@ -23,7 +23,7 @@ esac
 : "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
 ENVIRONMENT=${ENVIRONMENT:-live}
 root=${MM_STATE_ROOT:-/var/lib/mm}
-bin=${MM_BIN:-/opt/mm/bin/exchange-connectors}
+bin=${MM_BIN:-/opt/mm/current/bin/exchange-connectors}
 dir=$root/$instance
 config=$dir/config.json
 

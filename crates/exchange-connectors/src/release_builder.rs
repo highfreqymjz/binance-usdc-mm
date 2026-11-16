@@ -174,6 +174,14 @@ pub struct Generator {
     pub support: SupportDomain,
     pub maximum_market_age_ns: u64,
     pub schema: Schema,
+    /// Official mark variance (ticks²/s) from the fitted edge law: scales the
+    /// edge OU diffusion under each hypothesis.
+    #[serde(default)]
+    pub mark_variance: f64,
+    /// Jacobi depth-imbalance law (κ, θ, σ²): scales the imbalance axis under
+    /// each hypothesis.
+    #[serde(default)]
+    pub imbalance: (f64, f64, f64),
 }
 /// One own-execution parameter hypothesis (see `Generator::hypotheses`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +193,14 @@ pub struct ExecutionHypothesis {
     /// Multiplies every declared command delay (prepare, send, receipt,
     /// activation).
     pub delay_multiplier: f64,
+    /// Multiplies the official mark variance used for the edge OU
+    /// dynamics, capturing uncertainty in mark dispersion that changes
+    /// fill/wealth ordering.
+    pub mark_variance_multiplier: f64,
+    /// Multiplies the Jacobi depth-imbalance law's reversion strength and
+    /// diffusion, capturing uncertainty in the imbalance axis that affects
+    /// action ordering.
+    pub imbalance_multiplier: f64,
     pub prior: f64,
 }
 impl Generator {
@@ -197,6 +213,8 @@ impl Generator {
                     || !ids.insert(h.id.clone())
                     || !(h.queue_multiplier.is_finite() && h.queue_multiplier >= 0.0)
                     || !(h.delay_multiplier.is_finite() && h.delay_multiplier > 0.0)
+                    || !(h.mark_variance_multiplier.is_finite() && h.mark_variance_multiplier > 0.0)
+                    || !(h.imbalance_multiplier.is_finite() && h.imbalance_multiplier > 0.0)
                     || !(h.prior.is_finite() && h.prior > 0.0)
             })
             || (total - 1.0).abs() > 1e-9
@@ -297,7 +315,8 @@ impl Generator {
     fn feature_index(&self, axis: usize) -> usize {
         axis - self.offset()
     }
-    /// The generator under hypothesis `h`: its queue-ahead and delays.
+    /// The generator under hypothesis `h`: its queue-ahead, delays, mark
+    /// variance and imbalance dynamics.
     fn under(&self, h: &ExecutionHypothesis) -> Generator {
         let mut g = self.clone();
         for a in &mut g.queue_ahead_lots {
@@ -307,6 +326,9 @@ impl Generator {
         g.send_seconds *= h.delay_multiplier;
         g.receipt_seconds *= h.delay_multiplier;
         g.activation_seconds *= h.delay_multiplier;
+        g.mark_variance *= h.mark_variance_multiplier;
+        g.imbalance.1 *= h.imbalance_multiplier;
+        g.imbalance.2 *= h.imbalance_multiplier;
         g
     }
     /// The prior posterior coordinates p_0, …, p_{H−2}.
@@ -781,8 +803,14 @@ struct Built {
 /// The whole program for `g` under `law` (no gap laws; those depend on
 /// the observation schema's signatures and are added by `calibrate`).
 pub fn generate(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<Program> {
+    // Market-fit values (mark variance, imbalance law) are not part of the
+    // user's evaluation mandate: they come from the fit and scale each
+    // execution hypothesis' Θ dimensions.
+    let mut g = g.clone();
+    g.mark_variance = law.mark_variance;
+    g.imbalance = law.imbalance;
     g.validate()?;
-    Ok(program(g, law, calibration_version)?.program)
+    Ok(program(&g, law, calibration_version)?.program)
 }
 fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<Built> {
     let d = g.dimension();

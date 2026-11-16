@@ -1369,7 +1369,12 @@ impl Program {
                 {
                     return Err("invalid failed-exit branch".into());
                 }
-                let exit = (1.0 - p) * accounting.exit_ticks + p * accounting.failed_exit_ticks;
+                // Conservative worst-case bound: we cannot bound the true
+                // post-T joint price/fill/liquidation path, so use the
+                // failure-branch ticks rather than an expected value that
+                // presumes a calibrated failure probability we cannot validate
+                // from public data alone (§4.2, §6.5).
+                let exit = accounting.failed_exit_ticks.max(accounting.exit_ticks);
                 Ok(worst * tick_lot * (exit + taker * accounting.maximum_mark_ticks))
             })
             .collect()

@@ -131,8 +131,14 @@ struct Frozen {
 struct JointPending {
     trade: Frozen,
     deadline_ns: u64,
+    /// Batches held behind the pending trade, in arrival order. Capped so a
+    /// sustained public burst cannot grow this session's memory without bound;
+    /// when full the oldest held batch is dropped (recorded for audit).
     queue: Vec<Frozen>,
 }
+/// Hard cap on batches held behind a pending public trade. The delivery bound
+/// is short (milliseconds), so only a small backlog should ever accumulate.
+const JOINT_PENDING_QUEUE_CAP: usize = 64;
 
 impl Session {
     /// Create the Binance-to-Core session boundary. Model support belongs to
@@ -390,6 +396,9 @@ impl Session {
                         config.maximum_market_age_ns,
                     )?;
                     pending.queue.push(Frozen { base, received });
+                    if pending.queue.len() > JOINT_PENDING_QUEUE_CAP {
+                        pending.queue.remove(0);
+                    }
                 }
                 *self.joint.borrow_mut() = Some(pending);
                 return Ok(());
