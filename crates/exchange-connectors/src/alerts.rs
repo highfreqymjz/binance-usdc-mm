@@ -117,9 +117,13 @@ impl Severity {
     /// Default severity for a `Kind`, when the caller does not override it.
     pub fn default_for(kind: Kind) -> Self {
         match kind {
-            Kind::Halt | Kind::StopExit | Kind::UncleanRestart | Kind::ServiceError => Critical,
-            Kind::Fault | Kind::Overload | Kind::WalBudget | Kind::ClockJump => High,
-            Kind::Reconciliation | Kind::CooldownCleared | Kind::FeeScheduleExpired => Warning,
+            Kind::Halt | Kind::StopExit | Kind::UncleanRestart | Kind::ServiceError => {
+                Self::Critical
+            }
+            Kind::Fault | Kind::Overload | Kind::WalBudget | Kind::ClockJump => Self::High,
+            Kind::Reconciliation | Kind::CooldownCleared | Kind::FeeScheduleExpired => {
+                Self::Warning
+            }
         }
     }
 }
@@ -418,7 +422,13 @@ impl Watch {
             } else {
                 Kind::Halt
             };
-            alerts.send(kind, halt, Some(state.sequence), initial);
+            alerts.send(
+                kind,
+                Severity::default_for(kind),
+                halt,
+                Some(state.sequence),
+                initial,
+            );
         }
         self.halted = state.halted.clone();
         let recovery = state
@@ -431,6 +441,7 @@ impl Watch {
             {
                 alerts.send(
                     Kind::Reconciliation,
+                    Severity::default_for(Kind::Reconciliation),
                     &format!("{} issues: {}", r.issues.len(), r.issues.join(", ")),
                     Some(state.sequence),
                     initial,

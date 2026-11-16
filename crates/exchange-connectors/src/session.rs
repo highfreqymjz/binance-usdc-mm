@@ -279,6 +279,7 @@ impl Session {
             maximum_market_age_ns: release.maximum_market_age_ns,
             recovery: release.recovery,
             observation_schema: release.observation_schema,
+            private_fill_delivery_ns: release.private_fill_delivery_ns,
         });
         Ok(sequence)
     }

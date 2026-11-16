@@ -107,6 +107,7 @@ sha=$( (sha256sum "$bin" 2>/dev/null || shasum -a 256 "$bin") | cut -d' ' -f1)
 release_dir=$prefix/releases/$sha
 current=$prefix/current
 
+mkdir_if_missing 0755 "$prefix/bin"
 mkdir_if_missing 0755 "$release_dir/bin"
 put 0755 "$bin" "$release_dir/bin/exchange-connectors"
 put 0755 "$offline_bin" "$release_dir/bin/exchange-offline"
@@ -116,7 +117,9 @@ done
 # Manifest: binds code SHA to this Release. The model SHA and risk mandate
 # identity are added at model installation time; this manifest records the
 # binary identity only.
-manifest=$tmp/MANIFEST
+manifest_dir=$(mktemp -d)
+trap 'rm -rf "$manifest_dir"' EXIT
+manifest=$manifest_dir/MANIFEST
 {
   echo "{"
   echo "  \"schema\": \"immutable-release-1\","
@@ -155,7 +158,7 @@ done
 
 mkdir_if_missing 0755 "$unit_dir"
 tmp_units=$(mktemp -d)
-trap 'rm -rf "$tmp_units"' EXIT
+trap 'rm -rf "$tmp_units" "$manifest_dir"' EXIT
 for unit in mm-shadow@.service mm-real@.service mm-watchdog@.service; do
   sed -e "s#/opt/mm#$prefix#g" -e "s#/var/lib/mm#$state_root#g" -e "s#/etc/mm#$config_dir#g" \
     -e "s#^User=mm\$#User=$user#" -e "s#^Group=mm\$#Group=$user#" \

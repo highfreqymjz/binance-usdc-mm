@@ -4,8 +4,8 @@ use exchange_connectors::{
     auth::Credentials,
     rest::{Client, Query},
 };
-use std::os::unix::net::UnixStream;
 use serde::Serialize;
+use std::os::unix::net::UnixStream;
 use std::{
     io::Write,
     path::PathBuf,
@@ -154,8 +154,16 @@ enum Mode {
     /// latest published core status snapshot and exit. The viewer never gains
     /// any control permission.
     Status {
-        #[arg(long)]
-        socket: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "state_dir",
+            conflicts_with = "state_dir"
+        )]
+        socket: Option<PathBuf>,
+        #[arg(long, required_unless_present = "socket")]
+        state_dir: Option<PathBuf>,
+        #[arg(long, requires = "state_dir")]
+        watch: bool,
     },
     /// Read-only terminal monitor: connect the instance status socket and
     /// refresh the status panel until `q`. Exiting closes only the viewer,
@@ -197,16 +205,6 @@ enum Mode {
         tail_policy: Option<TailPolicy>,
         #[arg(long)]
         seconds: Option<u64>,
-    },
-    /// Read-only status of a running service: its latest Core snapshot
-    /// (`status.json` in the state directory, refreshed at most once a
-    /// second). Never connects to the service or the venue.
-    Status {
-        #[arg(long)]
-        state_dir: PathBuf,
-        /// Keep printing every second (monitor).
-        #[arg(long)]
-        watch: bool,
     },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
     Query {
@@ -595,15 +593,22 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &result)
         }
-        Mode::Status { socket } => {
+        Mode::Status {
+            socket: Some(socket),
+            ..
+        } => {
             use std::io::BufRead;
-            let mut stream = UnixStream::connect(socket)
-                .map_err(|e| format!("status socket connect: {e}"))?;
+            let mut stream =
+                UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
             stream
                 .set_write_timeout(Some(Duration::from_secs(2)))
                 .map_err(|e| e.to_string())?;
-            stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
-            stream.write_all(b"{\"kind\":\"get_status\"}\n").map_err(|e| e.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(|e| e.to_string())?;
+            stream
+                .write_all(b"{\"kind\":\"get_status\"}\n")
+                .map_err(|e| e.to_string())?;
             let mut reader = std::io::BufReader::new(stream);
             let mut reply = Vec::new();
             std::io::Read::take(&mut reader, cli.maximum_bytes as u64 + 1)
@@ -621,20 +626,31 @@ fn run_cli(cli: Cli) -> Result<()> {
                     write_json(&mut std::io::stdout().lock(), &value)?;
                 }
             } else {
-                let error = value.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
-                let stale = value.get("stale").and_then(|v| v.as_bool()).unwrap_or(false);
+                let error = value
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let stale = value
+                    .get("stale")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 return Err(format!("status not available (stale={stale}): {error}").into());
             }
             Ok(())
         }
-        Mode::Monitor { socket, interval_ms } => {
+        Mode::Monitor {
+            socket,
+            interval_ms,
+        } => {
             use std::io::{BufRead, Write};
-            let mut stream = UnixStream::connect(socket)
-                .map_err(|e| format!("status socket connect: {e}"))?;
+            let mut stream =
+                UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
             stream
                 .set_write_timeout(Some(Duration::from_secs(2)))
                 .map_err(|e| e.to_string())?;
-            stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(|e| e.to_string())?;
             let interval = Duration::from_millis(*interval_ms);
             let mut first = true;
             loop {
@@ -642,7 +658,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                     std::thread::sleep(interval);
                 }
                 first = false;
-                stream.write_all(b"{\"kind\":\"get_status\"}\n").map_err(|e| e.to_string())?;
+                stream
+                    .write_all(b"{\"kind\":\"get_status\"}\n")
+                    .map_err(|e| e.to_string())?;
                 let mut reader = std::io::BufReader::new(&stream);
                 let mut reply = Vec::new();
                 match std::io::Read::take(&mut reader, cli.maximum_bytes as u64 + 1)
@@ -653,7 +671,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                         eprintln!("monitor: status read error: {e}; reconnecting...");
                         stream = UnixStream::connect(socket)
                             .map_err(|e| format!("status socket reconnect: {e}"))?;
-                        stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .map_err(|e| e.to_string())?;
                         continue;
                     }
                 }
@@ -663,13 +683,19 @@ fn run_cli(cli: Cli) -> Result<()> {
                 let value: serde_json::Value =
                     serde_json::from_slice(&reply).map_err(|_| "invalid status response")?;
                 if let Ok(status) = serde_json::from_value::<mm_core::status::Status>(
-                    value.get("status").cloned().unwrap_or(serde_json::Value::Null),
+                    value
+                        .get("status")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
                 ) {
                     print_monitor_panel(&status);
                 } else {
                     eprintln!("monitor: unable to parse status snapshot");
                 }
-                print!("q: quit viewer · r: refresh · interval {} ms\n> ", interval.as_millis());
+                print!(
+                    "q: quit viewer · r: refresh · interval {} ms\n> ",
+                    interval.as_millis()
+                );
                 std::io::stdout().flush().map_err(|e| e.to_string())?;
                 let mut line = String::new();
                 match std::io::stdin().read_line(&mut line) {
@@ -690,23 +716,22 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Mode::Incidents { runlog_dir } => {
             use std::fs;
-            let entries = fs::read_dir(runlog_dir)
-                .map_err(|e| format!("runlog dir read: {e}"))?;
+            let entries = fs::read_dir(runlog_dir).map_err(|e| format!("runlog dir read: {e}"))?;
             let mut files: Vec<_> = entries
                 .filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with("runlog-")
-                })
+                .filter(|e| e.file_name().to_string_lossy().starts_with("runlog-"))
                 .collect();
             files.sort_by_key(|e| e.file_name());
             for file in files.iter().rev().take(10) {
                 let path = file.path();
-                let content = fs::read_to_string(&path).map_err(|e| format!("read {path:?}: {e}"))?;
+                let content =
+                    fs::read_to_string(&path).map_err(|e| format!("read {path:?}: {e}"))?;
                 for line in content.lines() {
                     if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-                        let category = entry.get("category").and_then(|v| v.as_str()).unwrap_or("?");
+                        let category = entry
+                            .get("category")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?");
                         let reason = entry.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
                         let wal_seq = entry.get("wal_seq").and_then(|v| v.as_u64()).unwrap_or(0);
                         let detail = entry.get("detail").and_then(|v| v.as_str()).unwrap_or("");
@@ -783,7 +808,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::Status { state_dir, watch } => loop {
+        Mode::Status {
+            socket: None,
+            state_dir,
+            watch,
+        } => loop {
+            let state_dir = state_dir
+                .as_ref()
+                .ok_or("status requires --socket or --state-dir")?;
             let path = state_dir.join("status.json");
             let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let status: serde_json::Value =
@@ -1105,30 +1137,61 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
     println!("============================================================");
     println!("  SCHERIA MM  —  STATUS MONITOR  (read-only, no control)");
     println!("============================================================");
-    println!("  Process        : semantic={}  sequence={}  clock_ns={}",
-        status.semantic.label(), status.sequence, status.clock_ns);
-    println!("  Model          : version={:?}  calibration={:?}",
-        status.model_version, status.calibration_version);
+    println!(
+        "  Process        : semantic={}  sequence={}  clock_ns={}",
+        status.semantic.label(),
+        status.sequence,
+        status.clock_ns
+    );
+    println!(
+        "  Model          : version={:?}  calibration={:?}",
+        status.model_version, status.calibration_version
+    );
     println!("  Model fault    : {:?}", status.model_fault);
     println!("  Model unavailable: {:?}", status.model_unavailable);
-    println!("  Market         : book_valid={}  public_age_ns={}  health_remaining_ns={:?}",
-        status.book_valid, status.public_age_ns, status.health_remaining_ns);
-    println!("  Position       : {}  cash={}  marked_wealth={:?}",
-        status.position, status.equivalent_cash, status.marked_wealth);
-    println!("  Orders         : active={}  pending={}  unknown={}",
-        status.active_orders, status.pending_commands, status.unknown_commands);
-    println!("  Readiness      : observation={:?}  belief={:?}  value={:?}",
-        status.last_action_readiness.as_ref().map(|r| r.observation.ready()),
-        status.last_action_readiness.as_ref().map(|r| r.belief.ready()),
-        status.last_action_readiness.as_ref().map(|r| r.value.ready()));
+    println!(
+        "  Market         : book_valid={}  public_age_ns={}  health_remaining_ns={:?}",
+        status.book_valid, status.public_age_ns, status.health_remaining_ns
+    );
+    println!(
+        "  Position       : {}  cash={}  marked_wealth={:?}",
+        status.position, status.equivalent_cash, status.marked_wealth
+    );
+    println!(
+        "  Orders         : active={}  pending={}  unknown={}",
+        status.active_orders, status.pending_commands, status.unknown_commands
+    );
+    println!(
+        "  Readiness      : observation={:?}  belief={:?}  value={:?}",
+        status
+            .last_action_readiness
+            .as_ref()
+            .map(|r| r.observation.ready()),
+        status
+            .last_action_readiness
+            .as_ref()
+            .map(|r| r.belief.ready()),
+        status
+            .last_action_readiness
+            .as_ref()
+            .map(|r| r.value.ready())
+    );
     println!("  Disposition    : {:?}", status.readiness_disposition);
-    println!("  Authorized     : {:?}", status.last_action_readiness.as_ref().map(|r| r.authorized.ready()));
+    println!(
+        "  Authorized     : {:?}",
+        status
+            .last_action_readiness
+            .as_ref()
+            .map(|r| r.authorized.ready())
+    );
     println!("  Deadman armed  : {}", status.deadman_armed);
     println!("  Halt reasons   : {:?}", status.halt_reasons);
     println!("  Recovery issues: {:?}", status.recovery_issues);
     println!("  Resource risks : {:?}", status.risk_resources);
-    println!("  Snapshot       : snapshot_ns={}  stale_ms={:?}",
-        status.snapshot_ns, status.stale_ms);
+    println!(
+        "  Snapshot       : snapshot_ns={}  stale_ms={:?}",
+        status.snapshot_ns, status.stale_ms
+    );
     println!("------------------------------------------------------------");
 }
 

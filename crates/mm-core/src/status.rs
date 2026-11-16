@@ -48,7 +48,10 @@ impl StatusSemantic {
 /// 评估当前 core 状态的运行语义层级。不修改任何状态，只读。
 pub fn evaluate_semantic(state: &State) -> StatusSemantic {
     // Layer 1: ProcessAlive
-    if state.halted.contains(&crate::engine::SHUTDOWN_HALT.to_string()) {
+    if state
+        .halted
+        .contains(&crate::engine::SHUTDOWN_HALT.to_string())
+    {
         return StatusSemantic::ProcessAlive;
     }
     // Layer 2: FeedsHealthy
@@ -65,12 +68,11 @@ pub fn evaluate_semantic(state: &State) -> StatusSemantic {
     let model_ok = state.model_fault.is_none()
         && state.model_unavailable.is_none()
         && state.continuous_state.is_some()
-        && state
-            .last_action_assessment
-            .as_ref()
-            .is_some_and(|p| p.readiness.observation.ready()
+        && state.last_action_assessment.as_ref().is_some_and(|p| {
+            p.readiness.observation.ready()
                 && p.readiness.belief.ready()
-                && p.readiness.value.ready());
+                && p.readiness.value.ready()
+        });
     if !model_ok {
         return StatusSemantic::FeedsHealthy;
     }
@@ -79,10 +81,7 @@ pub fn evaluate_semantic(state: &State) -> StatusSemantic {
         .last_action_assessment
         .as_ref()
         .is_some_and(|p| p.readiness.authorized.ready())
-        && state
-            .requests
-            .budget
-            .ready;
+        && state.requests.budget.ready;
     if !exec_ok {
         return StatusSemantic::ModelSupported;
     }

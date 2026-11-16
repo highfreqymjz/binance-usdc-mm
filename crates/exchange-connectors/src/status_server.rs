@@ -15,15 +15,18 @@
 //! higher-privilege endpoint and is never opened by Shadow.
 use crate::Result;
 use mm_core::{
-    status::{self, Status},
     Result as CoreResult,
+    status::{self, Status},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -51,7 +54,9 @@ impl StatusServer {
         let listener = UnixListener::bind(path).map_err(|e| format!("status socket bind: {e}"))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("status socket permissions: {e}"))?;
-        listener.set_nonblocking(true).map_err(|e| format!("status socket nonblock: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("status socket nonblock: {e}"))?;
         Ok(Self {
             listener,
             path: path.to_owned(),
@@ -92,8 +97,8 @@ impl StatusServer {
                 Err(_) => return Err("status input incomplete or timed out".into()),
             }
         }
-        let request: Request = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("invalid status request: {e}"))?;
+        let request: Request =
+            serde_json::from_slice(&bytes).map_err(|e| format!("invalid status request: {e}"))?;
         let response = self.handle(&request);
         let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         out.push(b'\n');
@@ -214,13 +219,13 @@ pub fn spawn_worker(
     server: StatusServer,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<thread::JoinHandle<std::result::Result<(), String>>> {
-    thread::Builder::new()
-        .name("status-server".into())
-        .spawn(move || -> std::result::Result<(), String> {
+    thread::Builder::new().name("status-server".into()).spawn(
+        move || -> std::result::Result<(), String> {
             while !stop.load(Ordering::Relaxed) {
                 let _ = server.poll_once();
                 thread::sleep(Duration::from_millis(5));
             }
             Ok(())
-        })
+        },
+    )
 }

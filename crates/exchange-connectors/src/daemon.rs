@@ -1955,7 +1955,9 @@ pub(crate) fn run_stoppable(
             // publish unit; it never touches Engine, so it cannot block the hot
             // path. The control socket read timeout was shortened to 10 ms so
             // a local status viewer cannot hold up market processing.
-            crate::status_server::publish(&status_shared, now, || mm_core::status::snapshot(&engine.state(), now));
+            crate::status_server::publish(&status_shared, now, || {
+                mm_core::status::snapshot(&engine.state(), now)
+            });
             // Drain a bounded batch of ingress records per turn. The batch is
             // bounded by maximum_batch_records so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,

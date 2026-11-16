@@ -44,7 +44,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/systemd"
 install -m 0755 "$target/release/exchange-connectors" "$stage/bin/exchange-connectors"
 install -m 0755 "$target/release/exchange-offline" "$stage/bin/exchange-offline"
-for f in mm-shadow-run mm-shadow-stop mm-real-run mm-mkconfig.py mm-report.py mm-preflight.sh; do
+for f in mm-shadow-run mm-shadow-stop mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm mm-mkconfig.py mm-report.py mm-preflight.sh; do
   install -m 0755 "$repo/deploy/bin/$f" "$stage/bin/$f"
 done
 for u in "$repo"/deploy/systemd/*.service; do
