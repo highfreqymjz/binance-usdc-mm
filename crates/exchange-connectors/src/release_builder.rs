@@ -1692,8 +1692,12 @@ pub fn calibrate(
         "live own orders' edges move with one common mark factor; an empty rank's best edge follows its own fitted OU law, independent of the mark factor".to_string(),
         "public gap and delayed historical-trade batches have no released law: online they freeze the posterior until it is re-filtered (gap = unknown)".to_string(),
         "queue/delay/action-offset/parameter re-solves are sensitivity scenarios, recorded in the unknown error terms' reasons, not error bounds".to_string(),
-        "path-loss resource: every own fill consumes its adverse-selection bound and the close-out of the worst reachable inventory must fit at T; the mark-path drawdown of the held position is not a coordinate (charged only through the drift bound in the reward), so drawdown first-crossing is not enforced".to_string(),
-        "terminal G_g: a completed taker exit at exit_ticks from the mark after every live and in-flight order filled; failed or delayed exits, liquidation and ADL are not modelled".to_string(),
+        "path-loss resource (A1–D2 review, D1): the recursion r' = r − c(fill) is time-consistent, but it charges fill costs only; the mark-path loss of the held position is not a coordinate (charged only through the drift bound in the reward), so no bound on total path wealth risk or drawdown first-crossing is claimed (NotVerified)".to_string(),
+        "terminal G_g (A1–D2 review, D2): the worst-reachable-inventory close-out at exit_ticks (and failed_exit_ticks on the failed branch) is a declared exit law, not a proven conservative bound on the realized exit cost; delayed exits, liquidation and ADL are not modelled (NotVerified)".to_string(),
+        "fixed ladder (A1–D2 review, B1): one price axis per side is an exact state representation of the ladder policy class (prefix/suffix removal only); it is a subset of all legal spacings, and its optimality gap against arbitrary spacings is unbounded without reward bounds, so action_restriction stays Unknown".to_string(),
+        "command effectiveness (A1–D2 review, B3): an unacknowledged place is live with the time-average r/(a + r) (a cancel's order a/(a + r)); the conditional P(live | sent t ago, no receipt) = 1 − e^(−t/a) depends on the command's age, which the state does not carry, so the replacement is a belief compression with no computed bound (belief_compression Unknown)".to_string(),
+        "joint public/private labelling (A1–D2 review, B2): a public trade that may contain an own fill is held until its private fill or the declared notification bound; overlapping, multi-fill, out-of-order and ambiguous associations and the value lost while decisions wait are not covered by a proof (NotVerified)".to_string(),
+        "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
         "protective reduce: not a value action (no executable-depth law for an IOC's partial, rejected or better-price outcomes); a reduce the kernel's safety exit sends leaves the state outside the value's model".to_string(),
         "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
@@ -1799,6 +1803,19 @@ pub fn calibrate(
         .parameters
         .clone()
         .ok_or_else(|| format!("Hawkes fit: {}", hawkes.status))?;
+    // A1–D2 review, C1: the compensator is exact; the Collatz–Wielandt
+    // certificate bounds the spectral radius of the integrated kernel
+    // Σ_k A_ejk (≥ the branching matrix, g < 1), so the linear Hawkes
+    // dominating the capped queue-reactive intensity is stable. That is not
+    // joint stationarity or ergodicity of (depth imbalance, memory, events):
+    // the baseline covariate is fitted as an exogenous Jacobi path.
+    {
+        let (radius, _) =
+            mm_core::joint::numeric::stability_certificate(&parameters.integrated(), 1e-6, 10_000)?;
+        caveats.push(format!(
+            "Hawkes: spectral radius of the integrated kernel certified ≤ {radius:e} < 1 (dominating linear process stable); joint stationarity/ergodicity with the depth-imbalance covariate is not proven and estimator consistency is not claimed"
+        ));
+    }
     // Memory jump of a tail trade (q ≥ K): Δh = β·q/(q + κ) ∈ [β·K/(K + κ),
     // β), so the representative quantity is off by at most β·κ/(K + κ) per
     // tail trade (review of #132, item 5). Finite bins are exact.
@@ -1861,6 +1878,28 @@ pub fn calibrate(
         edge_mesh[si] = mesh(&mut values, g.edge_points)?;
         mean_reverting.push((axis, fit));
     }
+    // A1–D2 review, A1: the mark factor loads both sides' edge axes (±1).
+    // Its Kushner step must land on a mesh level of both at once (no
+    // interpolation, which is monotone but inconsistent along a diagonal),
+    // so both meshes share one spacing: the larger span over the same
+    // number of cells, each mesh keeping its own lower end.
+    {
+        let cells = (g.edge_points.max(2) - 1) as f64;
+        let span = edge_mesh
+            .iter()
+            .map(|m| m[m.len() - 1] - m[0])
+            .fold(0.0_f64, f64::max);
+        let spacing = span / cells;
+        if !(spacing.is_finite() && spacing > 0.0) {
+            return Err("edge meshes: degenerate common spacing".into());
+        }
+        for m in &mut edge_mesh {
+            let lo = m[0];
+            *m = (0..=cells as usize)
+                .map(|k| lo + spacing * k as f64)
+                .collect();
+        }
+    }
     // Depth imbalance: a Jacobi law dx = κ(θ − x)dt + σ·sqrt(1 − x²)dW on
     // [−1, 1]. κ and θ from the mean-reverting fit; σ² from its average
     // instantaneous variance, σ²_OU = σ²·E[1 − x²] over the training values.
@@ -1888,6 +1927,28 @@ pub fn calibrate(
         }
         let theta = fit.theta.clamp(-1.0, 1.0);
         let law = (fit.kappa, theta, fit.variance / room);
+        // A1–D2 review, B5. With κ > 0 and |θ| ≤ 1 the closed interval
+        // [−1, 1] is invariant (diffusion 0 and drift inward at ±1), which is
+        // all the solve uses (the mesh contains ±1). The endpoints are
+        // unattainable from the interior only under Feller's condition
+        // κ(1 ± θ) ≥ σ² (Y = (x + 1)/2 is the standard [0, 1] Jacobi
+        // diffusion); otherwise the fitted law reaches them. σ²_OU/E[1 − x²]
+        // → σ² holds for a stationary ergodic Jacobi path sampled at a fixed
+        // interval; the resampled book imbalance (last value before each
+        // sample) of a jump process is not that, so no consistency is claimed.
+        let (kappa, sigma2) = (law.0, law.2);
+        let feller = [kappa * (1.0 + theta), kappa * (1.0 - theta)];
+        caveats.push(if feller.iter().all(|f| *f >= sigma2) {
+            format!(
+                "depth imbalance Jacobi law: Feller condition holds (κ(1+θ) = {:e}, κ(1−θ) = {:e} ≥ σ² = {sigma2:e}): ±1 unattainable from the interior; estimator consistency not claimed (resampled jump observations)",
+                feller[0], feller[1]
+            )
+        } else {
+            format!(
+                "depth imbalance Jacobi law: Feller condition fails (κ(1+θ) = {:e}, κ(1−θ) = {:e}, σ² = {sigma2:e}): an endpoint is attainable; the closed interval stays invariant (the mesh contains ±1) but no boundary-unattainability is assumed; estimator consistency not claimed (resampled jump observations)",
+                feller[0], feller[1]
+            )
+        });
         let mut mesh = mesh(&mut values, g.imbalance_points)?;
         let last = mesh.len() - 1;
         mesh[0] = -1.0;
