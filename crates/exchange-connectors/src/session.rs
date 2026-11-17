@@ -10,7 +10,7 @@ use crate::{
 };
 use mm_core::{
     contracts::{self, ModelRecovery, ModelRelease, SupportDomain},
-    engine::{CommandStatus, Engine, Event, Receipt, Work},
+    engine::{CommandStatus, Engine, Event, Receipt, ReceiptOutcome, Work},
     handoff::{MonotonicClock, Outcome},
     input::Frame,
     joint::control::Action,
@@ -330,36 +330,7 @@ impl Session {
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
-        self.configure_model_inner(engine, release, true)
-    }
-
-    /// Install a deliberately synthetic release for connector state-machine
-    /// tests. This entry point is absent from optimized production builds and
-    /// is never reachable from service configuration or CLI input.
-    #[cfg(debug_assertions)]
-    pub fn configure_model_for_test(
-        &mut self,
-        engine: &mut Engine,
-        release: ModelRelease,
-    ) -> Result<()> {
-        self.configure_model_inner(engine, release, false)
-    }
-
-    fn configure_model_inner(
-        &mut self,
-        engine: &mut Engine,
-        release: ModelRelease,
-        production_admission: bool,
-    ) -> Result<()> {
-        // Production admission is the Core's (`ModelRelease::admit`, the
-        // same check the release was built and verified with). Startup
-        // fails closed; it does not install a reduced model or claim that a
-        // Recorder is a Decision Shadow.
-        if production_admission {
-            release.admit()?;
-        } else {
-            release.validate()?;
-        }
+        release.admit()?;
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
                 &engine.state().config.contract,
@@ -912,7 +883,8 @@ impl Session {
         signature: Option<&str>,
     ) -> Result<mm_core::input::JointFrame> {
         use mm_core::joint::belief_qvi::{
-            DeliveredCommandCompletion, DeliveredFillLeg, JointObservation, ObservationIdentity,
+            CommandCompletionKind, DeliveredCommandCompletion, DeliveredFillLeg, JointObservation,
+            ObservationIdentity,
         };
         let config = self
             .model
@@ -965,23 +937,55 @@ impl Session {
                     total,
                     filled,
                     status,
-                    ..
+                    receipt,
                 } = fact
                 else {
                     return None;
                 };
+                let amend_cancelled = receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::AmendCancelled);
+                if amend_cancelled {
+                    // The outcome is correlated to the old target, never the
+                    // amendment's uninstalled result generation. The model
+                    // supplies the observation label; no generic ACK fallback.
+                    let labels: std::collections::BTreeSet<_> = artifact
+                        .joint
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|runtime| &runtime.law.events)
+                        .filter_map(|event| event.completion.as_ref())
+                        .filter(|completion| {
+                            matches!(completion.kind, CommandCompletionKind::AmendCancelled)
+                        })
+                        .map(|completion| completion.label.as_str())
+                        .collect();
+                    if labels.len() != 1 {
+                        return Some(Err(
+                            "amend cancellation lacks a unique released completion label".into(),
+                        ));
+                    }
+                    return Some(Ok(DeliveredCommandCompletion {
+                        order: order.clone(),
+                        label: (*labels.first().expect("one completion label")).to_owned(),
+                        total_atoms: *total,
+                        filled_atoms: *filled,
+                    }));
+                }
                 state
                     .orders
                     .get(&order.id)
                     .filter(|managed| managed.reduce_only)
-                    .map(|_| DeliveredCommandCompletion {
-                        order: order.clone(),
-                        label: status.clone(),
-                        total_atoms: *total,
-                        filled_atoms: *filled,
+                    .map(|_| {
+                        Ok(DeliveredCommandCompletion {
+                            order: order.clone(),
+                            label: status.clone(),
+                            total_atoms: *total,
+                            filled_atoms: *filled,
+                        })
                     })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let observation = if !legs.is_empty() || !completions.is_empty() {
             if matches!(
                 frame.source.as_str(),
@@ -1568,7 +1572,7 @@ impl Session {
                         )? {
                             receipt = Some(Receipt {
                                 command_id,
-                                accepted: false,
+                                outcome: ReceiptOutcome::AmendCancelled,
                                 total,
                                 filled,
                                 terminal: true,
@@ -1578,7 +1582,7 @@ impl Session {
                     }
                     if status == "REJECTED" {
                         if let Some(receipt) = &mut receipt {
-                            receipt.accepted = false;
+                            receipt.outcome = ReceiptOutcome::Rejected;
                         }
                     }
                     facts.push(mm_core::input::Fact::OrderTerminal {
@@ -2743,6 +2747,9 @@ fn correlated_cancelled_amendment(
             CommandStatus::Attempted | CommandStatus::Unknown
         ) || intent.request_serial.is_none()
             || receive_ns < intent.created_ns
+            || intent
+                .attempted_ns
+                .is_none_or(|attempted| receive_ns < attempted)
         {
             continue;
         }
@@ -2755,7 +2762,7 @@ fn correlated_cancelled_amendment(
         else {
             continue;
         };
-        if key.id != order_id {
+        if key.id != order_id || key.generation != order.generation {
             continue;
         }
         let requested_total = total_lots
@@ -3170,7 +3177,8 @@ mod recovery_continuity_tests {
             panic!("amend rejection and cancellation must share one canonical terminal");
         };
         assert_eq!(receipt.command_id, 8);
-        assert!(!receipt.accepted && receipt.terminal);
+        assert_eq!(receipt.outcome, ReceiptOutcome::AmendCancelled);
+        assert!(receipt.terminal);
         assert_eq!((receipt.total, receipt.filled), (3, 0));
         // The exchange order id is independent of the stable local client id.
         // A different old price or an event predating the intent is not proof.
@@ -3273,7 +3281,14 @@ mod recovery_continuity_tests {
                 .as_ref()
                 .expect("intervening public clock must not discard private command evidence");
             assert_eq!(receipt.evidence, evidence.evidence_hash);
-            assert_eq!(receipt.accepted, status != "REJECTED");
+            assert_eq!(
+                receipt.outcome,
+                if status == "REJECTED" {
+                    ReceiptOutcome::Rejected
+                } else {
+                    ReceiptOutcome::Accepted
+                }
+            );
             assert!(receipt.terminal);
             assert!(
                 crate::reconcile::receipt(&session.binding, &state, 7, &evidence.orders[0], 10)

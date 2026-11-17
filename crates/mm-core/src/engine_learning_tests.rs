@@ -19,6 +19,7 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
     let prior = JointPosterior {
         known_mode: 0,
         known_order_keys: vec![],
+        known_commands: vec![],
         known_coordinates: vec![],
         time: 10.0 / 1e9,
         branches: vec![],
@@ -84,7 +85,7 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
 #[test]
 fn repeated_model_refilter_covers_the_same_original_prior_and_exact_wal_head() {
     let (_, fixture) =
-        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
+        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
             .unwrap();
     let mut artifact = (**fixture.continuous.as_ref().unwrap()).clone();
     artifact.binding.observation =
@@ -519,7 +520,7 @@ fn zero_fill_terminal_rejection_resolves_placement_without_refunding_attempt() {
     );
     let receipt = Receipt {
         command_id: 7,
-        accepted: false,
+        outcome: ReceiptOutcome::Rejected,
         total: 3,
         filled: 0,
         terminal: true,
@@ -641,7 +642,7 @@ fn early_terminal_then_ack_then_fills_preserves_receipt_and_recovers() {
     );
     let terminal = Receipt {
         command_id: 7,
-        accepted: true,
+        outcome: ReceiptOutcome::Accepted,
         total: 3,
         filled: 2,
         terminal: true,
@@ -650,7 +651,7 @@ fn early_terminal_then_ack_then_fills_preserves_receipt_and_recovers() {
     early_report(&mut state, Some(terminal));
     let ack = Receipt {
         command_id: 7,
-        accepted: true,
+        outcome: ReceiptOutcome::Accepted,
         total: 3,
         filled: 0,
         terminal: false,
@@ -697,7 +698,7 @@ fn terminal_and_fills_wait_for_amend_rejection_without_releasing_debt() {
         early_report(&mut state, None);
         let rejected = Event::Receipt(Receipt {
             command_id: 7,
-            accepted: false,
+            outcome: ReceiptOutcome::Rejected,
             total: 3,
             filled: 0,
             terminal: false,
@@ -747,7 +748,7 @@ fn accepted_amend_never_rolls_back_fill_to_fit_an_old_terminal_claim() {
     state
         .apply_inner(&Event::Receipt(Receipt {
             command_id: 7,
-            accepted: true,
+            outcome: ReceiptOutcome::Accepted,
             total: 4,
             filled: 0,
             terminal: false,
@@ -772,6 +773,78 @@ fn accepted_amend_never_rolls_back_fill_to_fit_an_old_terminal_claim() {
             .as_ref()
             .is_some_and(|s| s.contains("terminal settlement"))
     );
+}
+
+#[test]
+fn amendment_cancellation_preserves_old_generation_and_waits_for_real_fills() {
+    for terminal_first in [false, true] {
+        let mut state = State::new(config()).unwrap();
+        order(&mut state, 7);
+        let old_price = state.orders[&7].price;
+        let key = crate::joint::market::OrderKey {
+            id: 7,
+            generation: 1,
+        };
+        state.orders.get_mut(&7).unwrap().order.pending = Pending::UnknownAmend { new_total: 1 };
+        attempted_terminal_command(
+            &mut state,
+            Action::Amend {
+                key: key.clone(),
+                new_generation: 2,
+                price: 200_001,
+                total_lots: 1,
+            },
+        );
+        state.commands.get_mut(&7).unwrap().previous_price = Some(old_price);
+        state.orders.get_mut(&7).unwrap().price = old_price + state.config.contract.units().tick;
+        let receipt = Receipt {
+            command_id: 7,
+            outcome: ReceiptOutcome::AmendCancelled,
+            total: 3,
+            filled: 2,
+            terminal: true,
+            evidence: "c".repeat(64),
+        };
+        let report = TerminalReport {
+            order: key,
+            total: 3,
+            filled: 2,
+            status: "CANCELED".into(),
+            receipt: Some(receipt.clone()),
+            evidence: "c".repeat(64),
+        };
+        if terminal_first {
+            state.record_terminal_report(report.clone(), false).unwrap();
+            assert_eq!(state.ledger.position, 0);
+            assert_eq!(state.commands[&7].status, CommandStatus::Attempted);
+            assert!(!state.orders[&7].order.terminal);
+            let bytes = crate::checkpoint::encode(&state, state.sequence, [3; 32]).unwrap();
+            state = crate::checkpoint::decode_checked(&bytes).unwrap().1;
+        }
+        for id in [11, 12] {
+            state
+                .apply_inner(&Event::Fill {
+                    order_id: 7,
+                    trade: trade(id, Some(0)),
+                })
+                .unwrap();
+        }
+        if !terminal_first {
+            state.record_terminal_report(report.clone(), false).unwrap();
+        }
+        let cash = state.ledger.cash_product_atoms;
+        state.record_terminal_report(report, false).unwrap();
+        state.apply_inner(&Event::Receipt(receipt)).unwrap();
+        assert_eq!(state.ledger.position, 2);
+        assert_eq!(state.ledger.cash_product_atoms, cash);
+        assert_eq!(state.orders[&7].generation, 1);
+        assert_eq!(state.orders[&7].price, old_price);
+        assert_eq!(state.orders[&7].order.total, 3);
+        assert!(state.orders[&7].order.terminal);
+        assert_eq!(state.commands[&7].status, CommandStatus::Confirmed);
+        assert_eq!(state.orders[&7].order.remaining_bound(), 0);
+        assert_eq!(state.requests.budget.usage["account"][&0].attempted, 1);
+    }
 }
 
 #[test]
@@ -888,7 +961,7 @@ fn current_checkpoint_requires_each_state_field_and_explicit_nullable_risk() {
             "missing {field} accepted"
         );
     }
-    assert_eq!(STATE_VERSION, 23);
+    assert_eq!(STATE_VERSION, 25);
     let bytes = crate::checkpoint::encode(&state, 1, [7; 32]).unwrap();
     let (header, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
     assert_eq!(header.state_version, STATE_VERSION);
@@ -1032,6 +1105,7 @@ fn installed_kernel_freezes_then_scores_the_actual_next_observation_once() {
             maximum_inventory_lots: 0,
             gaps: vec![],
             structured_modes: vec![crate::joint::parametric::CatalogState {
+                commands: vec![],
                 inventory_lots: 0,
                 sides: vec![(1, crate::joint::parametric::SideState::Empty)],
             }],
@@ -1043,18 +1117,25 @@ fn installed_kernel_freezes_then_scores_the_actual_next_observation_once() {
     let signature = artifact.execution_signature(engine.state()).unwrap();
     artifact.binding.mode_signatures = vec![signature.clone()];
     artifact.expires_ns = 2_000_000_000;
+    let dimension = artifact.model.dimension;
     let runtime = artifact.joint.as_mut().unwrap();
     runtime.price_atoms_per_tick = engine.state().config.contract.units().tick;
     runtime.options.end = 2.0;
     runtime.options.maximum_depth = 32;
     runtime.law.catalog[0].signature = signature;
     runtime.law.catalog[0].sides = vec![(1, crate::joint::parametric::SideState::Empty)];
+    runtime.law.order_price_fields[0] = vec![crate::joint::belief_qvi::Affine {
+        intercept: 0.0,
+        coefficients: vec![0.0; dimension],
+        nonlinear: vec![],
+    }];
     runtime.law.events[0].destination_slots = vec![None];
     posterior.known_order_keys = vec![None];
     posterior.known_coordinates[0] = received.cash;
     for branch in &mut posterior.branches {
         branch.state.coordinates[0] = received.cash;
         branch.order_keys = vec![None];
+        branch.order_priority = vec![None];
     }
     let information = artifact.model.known_projection(&posterior).unwrap();
     let continuation = artifact

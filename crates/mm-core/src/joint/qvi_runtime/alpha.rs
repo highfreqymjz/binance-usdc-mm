@@ -263,9 +263,11 @@ impl AlphaInformationModel for Policy<'_> {
             .collect();
         let mut actions = Vec::new();
         if !indices.is_empty() {
-            let destination = kernel
-                .alpha_subchart(chart, &indices)?
-                .with_time(time + remaining)?;
+            let subchart = kernel.alpha_subchart(chart, &indices)?;
+            let destination =
+                kernel.alpha_absorbed_chart(&subchart, time + remaining, |posterior| {
+                    exit.resolved(posterior)
+                })?;
             actions.push(qvi::AlphaAction {
                 key: "resolved-disposal".into(),
                 id: "resolved-disposal".into(),

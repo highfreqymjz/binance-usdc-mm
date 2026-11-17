@@ -409,6 +409,7 @@ pub struct Plan {
     pub hawkes: Option<HawkesPlan>,
     #[serde(default)]
     pub latency: Vec<LatencyPlan>,
+    /// Dense diagnostic rate fitting only; never qualifies a Joint program.
     #[serde(default)]
     pub observed: Option<ObservedPlan>,
 }
@@ -451,7 +452,14 @@ pub struct Report {
     pub caveats: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ObservedScoreContract {
+    DenseDiagnostic,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgramFitSummary {
+    /// Required on the wire so an old unlabelled score cannot claim the
+    /// current scoring contract. No variant grants Joint market authority.
+    pub score_contract: ObservedScoreContract,
     pub status: String,
     pub train_records: usize,
     pub holdout_records: usize,
@@ -465,6 +473,7 @@ pub struct ProgramFitSummary {
 impl From<&ProgramFit> for ProgramFitSummary {
     fn from(f: &ProgramFit) -> Self {
         Self {
+            score_contract: ObservedScoreContract::DenseDiagnostic,
             status: f.status.clone(),
             train_records: f.train_records,
             holdout_records: f.holdout_records,
@@ -762,6 +771,16 @@ pub fn calibrate(
     dataset_bytes: &[u8],
     action_evidence_bytes: Option<&[u8]>,
 ) -> Result<(ReleaseBuild, Report)> {
+    if plan.observed.is_some()
+        && plan.template.as_ref().is_some_and(|build| {
+            build.program.joint.is_some() || build.program.joint_seed.is_some()
+        })
+    {
+        return Err(
+            "Joint calibration cannot use Dense observed-program diagnostics as market qualification"
+                .into(),
+        );
+    }
     let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
@@ -977,6 +996,10 @@ pub fn calibrate(
 
     let mut observed = None;
     if let Some(o) = &plan.observed {
+        caveats.push(
+            "observed-program scores use the Dense diagnostic state and grant no Joint market qualification"
+                .into(),
+        );
         let fit = fitting::fit_program(&ProgramFitRequest {
             program: build.program.clone(),
             data: dataset.sequences.clone(),
@@ -1027,6 +1050,8 @@ pub fn calibrate(
         caveats,
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+    // fit-v5: Dense observed-program diagnostics cannot fit Joint programs
+    // or emit a live market component qualification.
     // fit-v4: a fixed origin and exact integer source timestamps determine
     // the observed source grid, independently of relative clock coordinates.
     // fit-v3: the timestamp resolution was the decade times the common
@@ -1037,7 +1062,7 @@ pub fn calibrate(
     // it (HawkesPlan.execution_latency_seconds, HawkesFit.tie_imputation).
     // fit-v1 fits had neither.
     report.calibration_version = format!(
-        "fit-v4:dataset={}:plan={}:report={}",
+        "fit-v5:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]
@@ -1101,11 +1126,11 @@ pub fn verify_calibration(
 }
 
 /// The release's component qualifications (final design §9.4), from the
-/// held-out part of this calibration's own fits: every fitted component
-/// with a held-out log-likelihood, against its declared baseline where the
-/// fit has one (Hawkes: the Poisson rates; a delay hazard: its prior; the
-/// observed program: the template). Mean-reverting fits report held-out
-/// coverage, not a likelihood, and are not listed. A component that scores
+/// held-out part of this calibration's own market/delivery component fits,
+/// against their declared baseline where present (Hawkes: the Poisson rates;
+/// a delay hazard: its prior). Dense observed-program diagnostics do not
+/// certify the Joint filter and are excluded. Mean-reverting fits report
+/// held-out coverage, not a likelihood, and are not listed. A component that scores
 /// worse than its baseline fails the calibration here, before a release
 /// is built. Public data cannot qualify own-order execution; that is the
 /// per-action qualification, which this calibration never writes.
@@ -1194,14 +1219,9 @@ pub fn qualifications(
             Some(("prior", fit.holdout_prior_log_likelihood)),
         );
     }
-    if let Some(fit) = &report.observed {
-        push(
-            "market:observed_program".into(),
-            fit.holdout_records,
-            fit.holdout_log_likelihood,
-            Some(("template", fit.holdout_template_log_likelihood)),
-        );
-    }
+    // `observed` is explicitly a Dense diagnostic score. Even a finite,
+    // improved held-out likelihood is not evidence for the Joint filter.
+    // Keep it in the report, never mint a market component qualification.
     if !unknown.is_empty() {
         return Err(format!(
             "calibration: declared baselines without a held-out score (Unknown): {}",
@@ -1217,6 +1237,45 @@ pub fn qualifications(
 #[cfg(test)]
 mod timestamp_tests {
     use super::*;
+
+    #[test]
+    fn dense_observed_scores_never_mint_joint_market_qualification() {
+        // Fixed metadata tests the former promotion path, without generating
+        // market observations or claiming these numbers as statistical evidence.
+        let summary = serde_json::json!({
+            "score_contract": "DenseDiagnostic", "status": "fitted",
+            "train_records": 10, "holdout_records": 5,
+            "train_log_likelihood": -2.0, "holdout_log_likelihood": -1.0,
+            "holdout_template_log_likelihood": -3.0, "holdout_labels": {},
+            "converged": true, "parameters": []
+        });
+        let mut legacy = summary.clone();
+        legacy.as_object_mut().unwrap().remove("score_contract");
+        assert!(serde_json::from_value::<ProgramFitSummary>(legacy).is_err());
+        let report = Report {
+            time_origin_ns: 0,
+            dataset_sha256: "a".repeat(64),
+            plan_sha256: "b".repeat(64),
+            calibration_version: "diagnostic-check".into(),
+            split_time: Some(1.0),
+            diffusion: vec![],
+            mark_diffusion: None,
+            mean_reverting: vec![],
+            hawkes: None,
+            hawkes_marks: vec![],
+            latency: vec![],
+            observed: Some(serde_json::from_value(summary).unwrap()),
+            action_evidence_sha256: None,
+            action_scores: vec![],
+            no_data: vec![],
+            caveats: vec![],
+        };
+        assert!(
+            qualifications(&report, &"c".repeat(64), &"d".repeat(64), 1.0)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn hawkes_refit_updates_nested_intensity_and_refuses_shared_other_basis() {

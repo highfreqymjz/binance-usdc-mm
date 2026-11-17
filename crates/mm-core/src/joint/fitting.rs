@@ -1193,10 +1193,18 @@ fn label_calibration(
     }
     Ok(out)
 }
-/// Fits rate fields of a compiler program on the training part of each
-/// sequence, recompiling the model (with its memory and joint-wealth
-/// attachments) for every candidate, then scores the held-out part.
+/// Fits a Dense diagnostic program on the training part of each sequence.
+/// This scorer carries only `qvi::State`, including its posterior prefix;
+/// it cannot retain the physical branches, complete theta measure, delivery
+/// evidence or source-specific filtering of a Joint program. Its scores are
+/// diagnostics and cannot qualify the live Joint observation law.
 pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
+    if request.program.joint.is_some() || request.program.joint_seed.is_some() {
+        return Err(
+            "observed program fitting supports Dense diagnostics only; Joint requires its complete prior and source-specific joint observation scorer"
+                .into(),
+        );
+    }
     check_fraction(request.holdout_fraction)?;
     if request.parameters.is_empty() || !request.ridge.is_finite() || request.ridge < 0.0 {
         return Err("invalid program fitting parameters or regularizer".into());
@@ -1237,7 +1245,7 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
             holdout_log_likelihood: None,
             holdout_template_log_likelihood: None,
             holdout_labels: BTreeMap::new(),
-            note: "no training records: template parameters kept".into(),
+            note: "Dense diagnostic only; no training records: template parameters kept".into(),
         });
     }
     let mut probe = request.program.clone();
@@ -1349,13 +1357,85 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
         holdout_log_likelihood: holdout,
         holdout_template_log_likelihood: template_holdout,
         holdout_labels: labels,
-        note: String::new(),
+        note: "Dense diagnostic only; not a Joint observation-law qualification".into(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_observed_fit_rejects_joint_law_and_joint_prior_before_scoring() {
+        // Schema-only inputs: no observations, simulated fills or likelihood
+        // samples. The representation boundary must fail before model fitting.
+        let program = serde_json::json!({
+            "time_origin_ns": 0, "joint": null, "joint_seed": null,
+            "identity": {
+                "venue": "schema", "account": "schema", "instrument": "schema",
+                "settlement_currency": "schema", "rules_version": 1,
+                "model_version": 1, "mandate_version": 1
+            },
+            "feature_version": "schema", "observation_version": "schema",
+            "calibration_version": "schema", "dimension": 0, "hidden_states": 1,
+            "action_evidence_summaries": [], "modes": [], "risk_budgets": [], "memory": [],
+            "domain": {"axes": [], "modes": 0, "maximum_nodes": 1},
+            "numerical": {"start": 0.0, "end": 1.0, "time_step": 0.1,
+                "maximum_steps": 10, "maximum_actions": 1, "maximum_branches": 1, "cfl": 0.5},
+            "refinement": null,
+            "binding": {"features": [], "mode_signatures": [], "observation": []},
+            "baseline_action": "schema", "expires_ns": 1, "maximum_review_seconds": 0.1
+        });
+        let joint = serde_json::json!({
+            "source_axes": [], "price_atoms_per_tick": 1,
+            "law": {
+                "path_risk": null, "lot_atoms": 1, "catalog": [], "other_events": [],
+                "interventions": [], "schema": 4, "maximum_branches": 1,
+                "maximum_pending": 1, "maximum_observations": 1,
+                "delivery": {"evidence_sha256": "", "physical_calibration_sha256": "",
+                    "private_echo_policy": "Reject", "private_sizes": [], "hypotheses": []},
+                "events": [], "command_activations": [], "local_execution": [], "order_price_fields": [],
+                "command_price_fields": []
+            },
+            "propagation": {"maximum_step": 0.1, "maximum_steps": 10, "tolerance": 0.001},
+            "options": {"end": 1.0, "maximum_states": 1, "maximum_actions": 1,
+                "maximum_outcomes": 1, "maximum_depth": 1},
+            "mark_wealth": null, "exit": null, "continuation": null
+        });
+        let prior = serde_json::json!({
+            "known_mode": 0, "known_order_keys": [], "known_commands": [],
+            "known_coordinates": [], "time": 0.0, "branches": [], "consumed": [],
+            "confirmed_fills": [], "received_fills": [], "completed_commands": [],
+            "confirmed_completions": [], "terminal_claims": []
+        });
+        let fit = |program| {
+            fit_program(&ProgramFitRequest {
+                program: serde_json::from_value(program).unwrap(),
+                data: vec![],
+                parameters: vec![],
+                propagation: super::super::belief_qvi::Propagation {
+                    maximum_step: 0.1,
+                    maximum_steps: 10,
+                    tolerance: 0.001,
+                },
+                maximum_intervals: 1,
+                options: options(),
+                ridge: 0.0,
+                holdout_fraction: 0.2,
+                split_time: None,
+            })
+            .unwrap_err()
+        };
+        assert_eq!(
+            fit(program.clone()),
+            "invalid program fitting parameters or regularizer"
+        );
+        for (field, value) in [("joint", joint), ("joint_seed", prior)] {
+            let mut forbidden = program.clone();
+            forbidden[field] = value;
+            assert!(fit(forbidden).contains("supports Dense diagnostics only"));
+        }
+    }
 
     fn options() -> FitOptions {
         FitOptions {

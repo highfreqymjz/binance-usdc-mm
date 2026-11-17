@@ -193,3 +193,197 @@ impl LinearWealth {
         )
     }
 }
+
+/// Analytic enclosure produced only by inspecting a joint flow's coefficients.
+/// This type has no public fields or Deserialize implementation: a supplied
+/// pair of safe endpoints is not a whole-path proof.
+#[derive(Debug, Clone)]
+pub struct DeterministicPathEnclosure {
+    initial: crate::risk::PathRiskState,
+    end_seconds: f64,
+    endpoint_wealth: crate::risk::PathInterval,
+    whole_path_wealth: crate::risk::PathInterval,
+    whole_path_margin: Option<crate::risk::PathInterval>,
+}
+impl DeterministicPathEnclosure {
+    pub(crate) fn matches(&self, state: &crate::risk::PathRiskState) -> bool {
+        &self.initial == state
+    }
+    pub(crate) fn end_seconds(&self) -> f64 {
+        self.end_seconds
+    }
+    pub(crate) fn endpoint_wealth(&self) -> crate::risk::PathInterval {
+        self.endpoint_wealth
+    }
+    pub(crate) fn whole_path_wealth(&self) -> crate::risk::PathInterval {
+        self.whole_path_wealth
+    }
+    pub(crate) fn whole_path_margin(&self) -> Option<crate::risk::PathInterval> {
+        self.whole_path_margin
+    }
+}
+/// All inputs refer to one actual conditional-theta branch and the same flow
+/// used by K, before a segment with no physical jump. `physical_axis_start`
+/// excludes only the posterior simplex coordinates, which are held fixed on
+/// this conditional physical branch. A physical jump must split the segment.
+pub struct DeterministicPathInput<'a> {
+    pub flow: &'a super::belief_qvi::FlowSpec,
+    pub coordinates: &'a [f64],
+    pub physical_axis_start: usize,
+    pub hidden: usize,
+    pub inventory_lots: i64,
+    pub lot_atoms: i64,
+    pub mark_wealth: Option<&'a super::belief_qvi::JointMarkWealth>,
+    pub initial: &'a crate::risk::PathRiskState,
+    pub end_seconds: f64,
+}
+/// Prove a whole continuous segment under the supplied joint model. Constant
+/// physical drift and identically zero diffusion imply x(s)=x(0)+b*s. The
+/// running cash rate must be affine and independent of moving coordinates,
+/// so both cash and marked wealth are affine in time. The hull of their
+/// analytically derived endpoints therefore encloses the entire path.
+///
+/// Returns None for a nonconstant drift, nonzero diffusion, nonlinear cash
+/// law, or cash depending on a moving coordinate. Checking variance only at
+/// the starting point would not prove zero diffusion and is never used here.
+/// Statistical adequacy and the splitter's approximation error remain
+/// separate obligations. Margin can be propagated without an account margin
+/// law only when every physical coordinate and cash are proved stationary.
+pub fn enclose_deterministic_path(
+    input: DeterministicPathInput<'_>,
+) -> Result<Option<DeterministicPathEnclosure>> {
+    use crate::risk::{PathInterval, add_interval, integer_interval, mul_interval, sub_interval};
+    let DeterministicPathInput {
+        flow,
+        coordinates,
+        physical_axis_start,
+        hidden,
+        inventory_lots,
+        lot_atoms,
+        mark_wealth,
+        initial,
+        end_seconds,
+    } = input;
+    let dimension = coordinates.len();
+    if physical_axis_start > dimension
+        || flow.drift.len() != dimension
+        || flow.variance.len() != dimension
+        || coordinates.iter().any(|v| !v.is_finite())
+        || !end_seconds.is_finite()
+        || end_seconds < initial.at_seconds
+        || lot_atoms <= 0
+        || inventory_lots.checked_mul(lot_atoms) != Some(initial.quantity_atoms)
+    {
+        return Err("deterministic path input does not match physical branch".into());
+    }
+    initial.wealth.validate()?;
+    if let Some(margin) = initial.margin_buffer {
+        margin.validate()?;
+    }
+    fn valid(field: &Affine, dimension: usize) -> Result<()> {
+        if field.coefficients.len() != dimension
+            || !field.intercept.is_finite()
+            || field.coefficients.iter().any(|v| !v.is_finite())
+        {
+            return Err("invalid deterministic path coefficient".into());
+        }
+        Ok(())
+    }
+    fn constant(field: &Affine) -> bool {
+        field.nonlinear.is_empty() && field.coefficients.iter().all(|v| *v == 0.0)
+    }
+    for field in flow.variance.iter().chain(&flow.drift) {
+        valid(field, dimension)?;
+    }
+    if flow
+        .variance
+        .iter()
+        .any(|field| !constant(field) || field.intercept != 0.0)
+    {
+        return Ok(None);
+    }
+    for factor in &flow.factors {
+        valid(&factor.variance, dimension)?;
+        if factor.loadings.len() != dimension || factor.loadings.iter().any(|v| !v.is_finite()) {
+            return Err("invalid deterministic path diffusion factor".into());
+        }
+        if factor.loadings.iter().any(|v| *v != 0.0)
+            && (!constant(&factor.variance) || factor.variance.intercept != 0.0)
+        {
+            return Ok(None);
+        }
+    }
+    if flow.drift[physical_axis_start..]
+        .iter()
+        .any(|field| !constant(field))
+    {
+        return Ok(None);
+    }
+    let cash = flow
+        .wealth_rate
+        .get(hidden)
+        .ok_or("missing deterministic cash rate")?;
+    valid(cash, dimension)?;
+    if !cash.nonlinear.is_empty()
+        || cash.coefficients.iter().enumerate().any(|(axis, value)| {
+            axis >= physical_axis_start && *value != 0.0 && flow.drift[axis].intercept != 0.0
+        })
+    {
+        return Ok(None);
+    }
+    let mut cash_rate = PathInterval::point(cash.intercept);
+    for (coefficient, coordinate) in cash.coefficients.iter().zip(coordinates) {
+        cash_rate = add_interval(
+            cash_rate,
+            mul_interval(
+                PathInterval::point(*coefficient),
+                PathInterval::point(*coordinate),
+            )?,
+        )?;
+    }
+    let mut wealth_rate = cash_rate;
+    if let Some(mark) = mark_wealth {
+        if mark.mark_axis < physical_axis_start
+            || mark.mark_axis >= dimension
+            || !mark.tick_lot_value.is_finite()
+            || mark.tick_lot_value <= 0.0
+        {
+            return Err("invalid deterministic mark wealth map".into());
+        }
+        let mark_rate = mul_interval(
+            integer_interval(i128::from(inventory_lots)),
+            mul_interval(
+                PathInterval::point(mark.tick_lot_value),
+                PathInterval::point(flow.drift[mark.mark_axis].intercept),
+            )?,
+        )?;
+        wealth_rate = add_interval(wealth_rate, mark_rate)?;
+    } else if inventory_lots != 0 {
+        // A nonzero physical inventory without its mark mapping omits wealth.
+        return Ok(None);
+    }
+    let duration = sub_interval(
+        PathInterval::point(end_seconds),
+        PathInterval::point(initial.at_seconds),
+    )?;
+    let endpoint_wealth = add_interval(initial.wealth, mul_interval(wealth_rate, duration)?)?;
+    let whole_path_wealth = PathInterval {
+        lower: initial.wealth.lower.min(endpoint_wealth.lower),
+        upper: initial.wealth.upper.max(endpoint_wealth.upper),
+    };
+    let stationary = flow.drift[physical_axis_start..]
+        .iter()
+        .all(|field| field.intercept == 0.0)
+        && cash_rate == PathInterval::point(0.0);
+    Ok(Some(DeterministicPathEnclosure {
+        initial: initial.clone(),
+        end_seconds,
+        endpoint_wealth,
+        whole_path_wealth,
+        whole_path_margin: if stationary {
+            initial.margin_buffer
+        } else {
+            None
+        },
+    }))
+}

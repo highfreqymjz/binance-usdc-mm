@@ -29,14 +29,6 @@ impl JointAlphaChart {
     pub fn basis_len(&self) -> usize {
         self.atoms.len()
     }
-    pub fn with_time(&self, time: f64) -> Result<Self> {
-        if !time.is_finite() || time < self.template.time {
-            return Err("invalid alpha chart time advance".into());
-        }
-        let mut chart = self.clone();
-        chart.template.time = time;
-        Ok(chart)
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +52,7 @@ fn branch_key(branch: &JointBranch, prefix: usize, erase_hidden: bool) -> Result
     b.mass = 1.0;
     if erase_hidden {
         b.state.coordinates[..prefix].fill(0.0);
+        b.theta.masses.fill(0.0);
     }
     serde_json::to_vec(&b).map_err(|e| e.to_string())
 }
@@ -120,6 +113,63 @@ fn reset_independent(reset: &Reset, prefix: usize, preserve_hidden: bool) -> boo
 }
 
 impl JointKernel<'_> {
+    /// Advance the stopped, economically resolved process. This is never a
+    /// propagation proof for an ordinary physical no-message interval.
+    pub fn alpha_absorbed_chart<F>(
+        &self,
+        chart: &JointAlphaChart,
+        end: f64,
+        resolved: F,
+    ) -> Result<JointAlphaChart>
+    where
+        F: Fn(&JointPosterior) -> Result<bool>,
+    {
+        if !end.is_finite() || end < chart.time() {
+            return Err("invalid absorbing alpha clock".into());
+        }
+        for index in 0..chart.atoms.len() {
+            let posterior = self.alpha_atom(chart, index)?;
+            if !resolved(&posterior)?
+                || self.law.catalog[posterior.known_mode].inventory_lots != 0
+                || posterior.known_order_keys.iter().any(Option::is_some)
+                || !posterior.known_commands.is_empty()
+                || !posterior.terminal_claims.is_empty()
+                || posterior.branches.iter().any(|b| {
+                    self.law.catalog[b.state.mode].inventory_lots != 0
+                        || !b.pending.is_empty()
+                        || !b.commands.is_empty()
+                        || b.order_keys.iter().any(Option::is_some)
+                })
+            {
+                return Err(
+                    "alpha absorption requires resolved flat execution and terminal evidence"
+                        .into(),
+                );
+            }
+        }
+        let mut next = chart.clone();
+        next.template.time = end;
+        for branch in next
+            .atoms
+            .iter_mut()
+            .map(|a| &mut a.branch)
+            .chain(next.template.branches.iter_mut())
+        {
+            if let Some(risk) = &mut branch.path_risk {
+                if risk.quantity_atoms != 0 {
+                    return Err("absorbed risk resource retains inventory".into());
+                }
+                risk.at_seconds = end;
+                risk.validate(
+                    self.law
+                        .path_risk
+                        .as_ref()
+                        .ok_or("absorbed risk contract absent")?,
+                )?;
+            }
+        }
+        Ok(next)
+    }
     fn alpha_domain(&self) -> Result<()> {
         let prefix = self
             .model
@@ -173,6 +223,24 @@ impl JointKernel<'_> {
                 }
             }
         }
+        if self
+            .law
+            .order_price_fields
+            .iter()
+            .flatten()
+            .chain(self.law.command_price_fields.iter().flatten().flatten())
+            .any(|field| !independent(field, prefix))
+        {
+            return Err("alpha operator has posterior-dependent physical price priority".into());
+        }
+        if self
+            .law
+            .local_execution
+            .iter()
+            .any(|binding| !reset_independent(&binding.reset, prefix, true))
+        {
+            return Err("alpha operator has posterior-dependent local execution reset".into());
+        }
         Ok(())
     }
 
@@ -191,7 +259,7 @@ impl JointKernel<'_> {
         }
         let mut groups = BTreeMap::new();
         for branch in &posterior.branches {
-            let probabilities = self.model.probabilities(&branch.state)?;
+            let probabilities = branch.theta.probabilities()?;
             let support: Vec<_> = probabilities
                 .iter()
                 .enumerate()
@@ -208,7 +276,7 @@ impl JointKernel<'_> {
         let mut mass = Vec::new();
         let mut atom_keys = BTreeSet::new();
         for (group, ((physical, _), branch)) in groups.into_iter().enumerate() {
-            let probabilities = self.model.probabilities(&branch.state)?;
+            let probabilities = branch.theta.probabilities()?;
             for (hidden, probability) in probabilities.into_iter().enumerate() {
                 if probability == 0.0 && physical_counts[&physical] != 1 {
                     continue;
@@ -222,7 +290,7 @@ impl JointKernel<'_> {
                     hidden,
                     branch: atom,
                 });
-                mass.push(branch.mass * probability);
+                mass.push(positive_product(branch.mass, probability)?);
             }
         }
         if atoms.len() > self.law.maximum_branches {
@@ -259,7 +327,10 @@ impl JointKernel<'_> {
         for (mut branch, hidden) in groups.into_values() {
             let sum: f64 = hidden.iter().sum();
             branch.mass = sum / total;
-            store_posterior(&mut branch.state, &hidden)?;
+            if branch.mass == 0.0 {
+                return Err("alpha group normalization loses positive support".into());
+            }
+            branch.set_theta(ThetaMeasure::new(hidden)?)?;
             p.branches.push(branch);
         }
         let known = self.model.known_projection(&p)?;
@@ -288,12 +359,7 @@ impl JointKernel<'_> {
         let mut incoming_groups = BTreeSet::new();
         for branch in &posterior.branches {
             let mut input_group = None;
-            for (hidden, p) in self
-                .model
-                .probabilities(&branch.state)?
-                .into_iter()
-                .enumerate()
-            {
+            for (hidden, p) in branch.theta.probabilities()?.into_iter().enumerate() {
                 if p == 0.0 {
                     continue;
                 }
@@ -309,7 +375,7 @@ impl JointKernel<'_> {
                     return Err("alpha mass changes conditional physical grouping".into());
                 }
                 input_group = Some(group);
-                mass[index] += branch.mass * p;
+                mass[index] += positive_product(branch.mass, p)?;
             }
             if let Some(group) = input_group {
                 if !incoming_groups.insert(group) {
@@ -454,13 +520,10 @@ impl JointKernel<'_> {
                     );
                 }
                 for branch in posterior.branches {
-                    for (hidden, probability) in self
-                        .model
-                        .probabilities(&branch.state)?
-                        .into_iter()
-                        .enumerate()
+                    for (hidden, probability) in
+                        branch.theta.probabilities()?.into_iter().enumerate()
                     {
-                        let weight = branch.mass * probability;
+                        let weight = positive_product(branch.mass, probability)?;
                         if weight == 0.0 {
                             continue;
                         }
@@ -549,11 +612,7 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
         for atom in &chart.atoms {
             if atom.hidden >= self.model.hidden_states
                 || atom.branch.mass != 1.0
-                || self
-                    .model
-                    .probabilities(&atom.branch.state)?
-                    .get(atom.hidden)
-                    != Some(&1.0)
+                || atom.branch.theta.probabilities()?.get(atom.hidden) != Some(&1.0)
                 || !keys.insert((
                     atom.group,
                     branch_key(&atom.branch, self.model.hidden_states - 1, false)?,
@@ -620,10 +679,11 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
             for source in &support {
                 let prior = self.alpha_row_prior(chart, *source);
                 maximum_sequence = maximum_sequence.max(next_planned_sequence(&prior)?);
-                if !self.model.modes[chart.atoms[*source].branch.state.mode]
-                    .interventions
-                    .iter()
-                    .any(|a| a.id == key.id)
+                if !self.law.command_intervention(chart.known_mode(), &key.id)
+                    && !self.model.modes[chart.atoms[*source].branch.state.mode]
+                        .interventions
+                        .iter()
+                        .any(|a| a.id == key.id)
                 {
                     common = false;
                     continue;
@@ -660,19 +720,7 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
             }
             common && duration == review
         };
-        let mut physical_groups = BTreeSet::new();
-        if !fixed
-            || support
-                .iter()
-                .any(|source| !physical_groups.insert(chart.atoms[*source].group))
-        {
-            // alpha_posterior stores only n-1 theta coordinates. For a mixed
-            // group, division and remainder reconstruction can erase a tiny
-            // supported theta or manufacture a positive final theta. Therefore
-            // even an exact fixed-support MassBox does not certify the runtime
-            // review-hazard support. Single-theta groups reconstruct exact 0/1.
-            // A full mass/support representation or a proved floating bridge is
-            // required before extending this finite certificate to mixed groups.
+        if !fixed {
             return Ok(None);
         }
         Ok(Some(if legal && risk_legal {
@@ -708,36 +756,7 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
         let mut illegal = !risk_legal;
         let groups: BTreeSet<_> = support.iter().map(|i| chart.atoms[*i].group).collect();
         for group in groups {
-            let members: Vec<_> = support
-                .iter()
-                .copied()
-                .filter(|source| chart.atoms[*source].group == group)
-                .collect();
             for budget in &self.model.risk_budgets {
-                if members.len() > 1 {
-                    let first = &chart.atoms[members[0]];
-                    let mut all_zero = true;
-                    // Include every theta, even a zero-mass final theta: the
-                    // n-1 floating representation can recreate its mass. If
-                    // every loss is exactly zero, all runtime products/sums are
-                    // exactly zero for any reconstructed probability vector.
-                    for loss in &budget.terminal_loss[first.branch.state.mode] {
-                        let value = loss.at(&first.branch.state.coordinates)?;
-                        if !value.is_finite() {
-                            return Err("invalid terminal risk loss".into());
-                        }
-                        all_zero &= value == 0.0;
-                    }
-                    if !all_zero {
-                        // Exact linear mass inequalities do not bound the
-                        // separate floating normalization/remainder/expectation
-                        // path. In particular seven equal masses and loss=r=0.1
-                        // produce runtime expectation 0.10000000000000002.
-                        // This is an unproved bridge, not a widened tolerance.
-                        unresolved = true;
-                        continue;
-                    }
-                }
                 let mut loss_coefficients = vec![Interval::point(0.0); chart.atoms.len()];
                 let mut excess_coefficients = loss_coefficients.clone();
                 for source in support.iter().filter(|i| chart.atoms[**i].group == group) {
@@ -787,7 +806,7 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
             return Ok(false);
         }
         for branch in &posterior.branches {
-            if !self.model.viable(time, &branch.state, true)? {
+            if !self.model.joint_viable(branch, true)? {
                 return Ok(false);
             }
         }
@@ -828,12 +847,14 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
             else {
                 return Ok(false);
             };
-            if !posterior.branches.iter().all(|b| {
-                self.model.modes[b.state.mode]
-                    .interventions
-                    .iter()
-                    .any(|a| a.id == key.id)
-            }) {
+            if !self.law.command_intervention(posterior.known_mode, &key.id)
+                && !posterior.branches.iter().all(|b| {
+                    self.model.modes[b.state.mode]
+                        .interventions
+                        .iter()
+                        .any(|a| a.id == key.id)
+                })
+            {
                 return Ok(false);
             }
             self.model.joint_apply_intervention(
@@ -929,10 +950,13 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
                 let mut paths = Vec::new();
                 for (source, atom) in chart.atoms.iter().enumerate() {
                     let prior = self.alpha_row_prior(chart, source);
-                    let legal = self.model.modes[atom.branch.state.mode]
-                        .interventions
-                        .iter()
-                        .any(|a| a.id == impulse.id)
+                    let legal = (self
+                        .law
+                        .command_intervention(chart.known_mode(), &impulse.id)
+                        || self.model.modes[atom.branch.state.mode]
+                            .interventions
+                            .iter()
+                            .any(|a| a.id == impulse.id))
                         && next_planned_sequence(&prior)? <= *sequence;
                     source_legal.push(legal);
                     if !legal {

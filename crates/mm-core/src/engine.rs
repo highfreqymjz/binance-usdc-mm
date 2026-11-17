@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 23;
+pub const STATE_VERSION: u32 = 25;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -195,10 +195,25 @@ pub struct ManagedOrder {
     pub price: i64,
     pub reduce_only: bool,
 }
+/// Authoritative command result; amendment cancellation preserves the old
+/// order generation and price while confirming the command's terminal effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptOutcome {
+    Accepted,
+    Rejected,
+    AmendCancelled,
+}
+impl ReceiptOutcome {
+    pub fn confirms_command(self) -> bool {
+        matches!(self, Self::Accepted | Self::AmendCancelled)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub command_id: u64,
-    pub accepted: bool,
+    pub outcome: ReceiptOutcome,
     /// Authoritative cumulative order evidence in quantity atoms.
     pub total: i64,
     pub filled: i64,
@@ -934,11 +949,11 @@ impl State {
                     && old.filled == report.filled
                     && old.status == report.status
                     && old.receipt.as_ref().is_some_and(|r| {
-                        r.command_id == receipt.command_id && r.accepted == receipt.accepted
+                        r.command_id == receipt.command_id && r.outcome == receipt.outcome
                     })
             }) && intent.receipt.as_ref().is_some_and(|r| {
                 r.command_id == receipt.command_id
-                    && r.accepted == receipt.accepted
+                    && r.outcome == receipt.outcome
                     && r.total == receipt.total
                     && r.filled == receipt.filled
                     && r.terminal == receipt.terminal
@@ -955,22 +970,31 @@ impl State {
             {
                 return Err("terminal receipt identity mismatch".into());
             }
+            if receipt.outcome == ReceiptOutcome::AmendCancelled
+                && (report.status != "CANCELED"
+                    || !matches!(&intent.command.action, Action::Amend { key, .. }
+                        if key == &report.order))
+            {
+                return Err(
+                    "amendment cancellation must identify the original cancelled order".into(),
+                );
+            }
             let expected_total = match &intent.command.action {
                 Action::Post { lots, .. } | Action::Reduce { lots, .. } => {
                     lots.checked_mul(self.config.contract.units().lot)
                 }
-                Action::Amend { total_lots, .. } if receipt.accepted => {
+                Action::Amend { total_lots, .. } if receipt.outcome == ReceiptOutcome::Accepted => {
                     total_lots.checked_mul(self.config.contract.units().lot)
                 }
                 _ => Some(managed.order.total),
             };
             if expected_total != Some(report.total)
-                || !receipt.accepted
+                || receipt.outcome == ReceiptOutcome::Rejected
                     && !matches!(
                         intent.command.action,
                         Action::Amend { .. } | Action::Post { .. } | Action::Reduce { .. }
                     )
-                || !receipt.accepted
+                || receipt.outcome == ReceiptOutcome::Rejected
                     && matches!(
                         intent.command.action,
                         Action::Post { .. } | Action::Reduce { .. }
@@ -983,7 +1007,11 @@ impl State {
         let has_missing_fills = managed.order.filled < report.filled;
         let supported_pending = joint_frame
             && managed.order.total == report.total
-            && managed.reduce_only
+            && (managed.reduce_only
+                || report
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::AmendCancelled))
             && self.continuous_joint.is_some();
         if let Some(previous) = self.terminal_reports.get_mut(&id) {
             if previous.order != report.order
@@ -994,7 +1022,7 @@ impl State {
                     .receipt
                     .as_ref()
                     .zip(report.receipt.as_ref())
-                    .is_some_and(|(a, b)| a.command_id != b.command_id || a.accepted != b.accepted)
+                    .is_some_and(|(a, b)| a.command_id != b.command_id || a.outcome != b.outcome)
             {
                 return Err("conflicting cumulative terminal evidence".into());
             }
@@ -1072,7 +1100,7 @@ impl State {
             ) {
                 self.apply_scoped(&Event::Receipt(receipt), joint_frame)?;
             } else if intent.status == CommandStatus::Confirmed
-                && receipt.accepted
+                && receipt.outcome.confirms_command()
                 && managed.order.pending == Pending::None
             {
                 // A nonterminal ACK/query can confirm the command between
@@ -1090,7 +1118,7 @@ impl State {
                 )?;
             } else if !managed.order.terminal
                 || managed.order.total != report.total
-                || (intent.status == CommandStatus::Rejected) == receipt.accepted
+                || (intent.status == CommandStatus::Rejected) == receipt.outcome.confirms_command()
             {
                 return Err("resolved command conflicts with terminal report".into());
             }
@@ -1264,7 +1292,7 @@ impl State {
             .execution
             .as_ref()
             .ok_or("joint action lacks execution catalog")?
-            .bind_joint_orders(self, &artifact.binding.features, &mut posterior)?;
+            .bind_joint_execution(self, &artifact.binding.features, &mut posterior)?;
         artifact
             .model
             .validate_live_joint(&runtime.law, &posterior)?;
@@ -2073,6 +2101,22 @@ impl State {
                 / 10_f64.powi(i32::from(self.config.contract.money_decimals));
             if !expected.is_finite() || expected <= 0.0 || wealth.tick_lot_value != expected {
                 return Err("joint mark wealth units do not match current contract".into());
+            }
+        }
+        if let Some(risk) = artifact
+            .joint
+            .as_ref()
+            .and_then(|joint| joint.law.path_risk.as_ref())
+        {
+            risk.validate()?;
+            if risk.time_origin_ns != artifact.time_origin_ns
+                || risk.mandate.expires_ns != Some(artifact.expires_ns)
+                || risk.money_decimals != self.config.contract.money_decimals
+                || risk.initial_cash_product_atoms != self.config.initial_cash
+                || crate::joint::controller::fingerprint(&risk.mandate)?
+                    != crate::joint::controller::fingerprint(&self.config.mandate)?
+            {
+                return Err("joint physical risk contract differs from current account mandate, money units or fixed T".into());
             }
         }
         if artifact.joint.is_some()
@@ -3099,17 +3143,73 @@ impl State {
                 _ => {}
             }
         }
+        // Local durable lifecycle facts are not random exchange messages.
+        // An unsupported transition must retain the authoritative command and
+        // stop model-based new risk, rather than rolling back a real attempt.
+        let mut local_transported = false;
+        if !joint_frame
+            && matches!(
+                event,
+                Event::Attempt { .. }
+                    | Event::Timeout { .. }
+                    | Event::ExpireUnsent { .. }
+                    | Event::WithdrawUnsent { .. }
+                    | Event::Health(_)
+            )
+            && self.model_fault.is_none()
+            && self.model_unavailable.is_none()
+            && let (Some(artifact), Some(prior)) =
+                (self.continuous.clone(), self.continuous_joint.as_ref())
+        {
+            let update = (|| -> Result<Option<(crate::joint::belief_qvi::JointPosterior, crate::joint::qvi::State)>> {
+                let law = &artifact.joint.as_ref().ok_or("joint lifecycle law missing")?.law;
+                let mode = law.catalog.get(prior.known_mode).ok_or("joint lifecycle mode missing")?;
+                let changed = mode.commands.len() != prior.known_commands.len()
+                    || mode.commands.iter().zip(&prior.known_commands).any(|(catalog, known)| {
+                    let crate::joint::belief_qvi::JointCommandIdentity::Canonical(id) = known.identity else { return true };
+                    self.commands.get(&id).is_none_or(|actual| actual.status != catalog.status)
+                });
+                if !changed { return Ok(None); }
+                // A local event cannot manufacture coverage of the interval
+                // since the latest source-aware filter watermark.
+                if prior.time != artifact.model_time(self.clock_ns)? {
+                    return Err("local execution needs causal filtering through its durable timestamp".into());
+                }
+                let mut posterior = prior.clone();
+                artifact.apply_local_execution(self, &mut posterior)?;
+                artifact.execution.as_ref().ok_or("joint lifecycle catalog missing")?
+                    .bind_joint_execution(self, &artifact.binding.features, &mut posterior)?;
+                artifact.model.validate_live_joint(law, &posterior)?;
+                let information = artifact.model.known_projection(&posterior)?;
+                Ok(Some((posterior, information)))
+            })();
+            match update {
+                Ok(Some((posterior, information))) => {
+                    self.continuous_state = Some(information);
+                    self.continuous_time = Some(posterior.time);
+                    self.continuous_joint = Some(posterior);
+                    local_transported = true;
+                }
+                Ok(None) => {}
+                Err(reason) => self.apply_event(&Event::ModelUnavailable {
+                    reason: format!("local execution transport: {reason}"),
+                    now_ns: self.clock_ns,
+                })?,
+            }
+        }
         // The posterior watermark is a committed State boundary, not a WAL
         // record number or a nested fact's pre-transition sequence. Frame
         // sources are only complete after all of the frame has applied.
-        let filtered = matches!(
-            event,
-            Event::ObservedPrior { .. }
-                | Event::ContinuousEvidence { .. }
-                | Event::JointEvidence { .. }
-                | Event::ReactivateContinuous { .. }
-                | Event::ReplaceObservedModel { .. }
-        ) || matches!(event, Event::EvidenceFrame(frame) if frame.continuous.is_some())
+        let filtered = local_transported
+            || matches!(
+                event,
+                Event::ObservedPrior { .. }
+                    | Event::ContinuousEvidence { .. }
+                    | Event::JointEvidence { .. }
+                    | Event::ReactivateContinuous { .. }
+                    | Event::ReplaceObservedModel { .. }
+            )
+            || matches!(event, Event::EvidenceFrame(frame) if frame.continuous.is_some())
             || matches!(event, Event::EvidenceApplied { joint: Some(_), .. });
         if filtered
             && self.model_fault.is_none()
@@ -4146,8 +4246,8 @@ impl State {
                             .into(),
                     );
                 }
-                artifact.model.probabilities(&refiltered.information)?;
                 if artifact.joint.is_none() {
+                    artifact.model.probabilities(&refiltered.information)?;
                     artifact
                         .dense_value()?
                         .domain
@@ -4298,8 +4398,8 @@ impl State {
                 {
                     return Err("observed prior model identity or expiry mismatch".into());
                 }
-                artifact.model.probabilities(initial)?;
                 if artifact.joint.is_none() {
+                    artifact.model.probabilities(initial)?;
                     artifact.dense_value()?.domain.weights(initial)?;
                     artifact.dense_value()?.value(
                         received.time,
@@ -4434,8 +4534,8 @@ impl State {
                 {
                     return Err("statistical reactivation clock/resource mismatch".into());
                 }
-                artifact.model.probabilities(information)?;
                 if artifact.joint.is_none() {
+                    artifact.model.probabilities(information)?;
                     artifact.dense_value()?.domain.weights(information)?;
                     artifact.dense_value()?.value(
                         *model_time,
@@ -5131,7 +5231,7 @@ impl State {
                 }
                 let id = Self::target(&intent.command)?;
                 let order = self.orders.get_mut(&id).ok_or("receipt order absent")?;
-                if receipt.accepted {
+                if receipt.outcome == ReceiptOutcome::Accepted {
                     let expected_total = match &intent.command.action {
                         Action::Post { lots, .. } | Action::Reduce { lots, .. } => lots
                             .checked_mul(self.config.contract.units().lot)
@@ -5161,6 +5261,29 @@ impl State {
                             .checked_mul(self.config.contract.units().tick)
                             .ok_or("price overflow")?;
                     }
+                } else if receipt.outcome == ReceiptOutcome::AmendCancelled {
+                    let Action::Amend { key, .. } = &intent.command.action else {
+                        return Err("amendment cancellation applied to another command kind".into());
+                    };
+                    if !receipt.terminal
+                        || key.generation != order.generation
+                        || receipt.total != order.order.total
+                        || !matches!(
+                            order.order.pending,
+                            Pending::Amend { .. } | Pending::UnknownAmend { .. }
+                        )
+                    {
+                        return Err(
+                            "amendment cancellation changes the original order identity".into()
+                        );
+                    }
+                    // This confirms the command's cancellation effect, without
+                    // installing its requested price, total or new generation.
+                    // reconcile requires every individual execution to be booked.
+                    order.order.reconcile(receipt.total, receipt.filled, true)?;
+                    order.price = intent
+                        .previous_price
+                        .ok_or("amendment cancellation lacks original price")?;
                 } else {
                     let terminal_rejection_matches = match intent.command.action {
                         Action::Amend { .. } => {
@@ -5193,12 +5316,14 @@ impl State {
                     .commands
                     .get_mut(&receipt.command_id)
                     .ok_or("missing receipt command")?;
-                item.status = if receipt.accepted {
+                item.status = if receipt.outcome.confirms_command() {
                     CommandStatus::Confirmed
                 } else {
                     CommandStatus::Rejected
                 };
-                if receipt.accepted && matches!(intent.command.action, Action::Reduce { .. }) {
+                if receipt.outcome.confirms_command()
+                    && matches!(intent.command.action, Action::Reduce { .. })
+                {
                     self.reduce_refusals = 0;
                     self.reduce_retry_ns = 0;
                 }
@@ -7273,6 +7398,43 @@ impl Engine {
         path: &Path,
         max_record: usize,
         policy: TailPolicy,
+        visit: F,
+    ) -> Result<State>
+    where
+        F: FnMut(u64, &State, &Event, &State) -> Result<()>,
+    {
+        Self::inspect_history_to(path, max_record, policy, None, visit)
+    }
+    /// Inspect the same Core event path through an exact durable chain cut.
+    /// The cutoff record is validated and applied, but no subsequent frame is
+    /// decoded. A later append or incomplete tail cannot change this result.
+    /// This authenticates the supplied prefix; it says nothing about its tail.
+    pub fn inspect_history_through<F>(
+        path: &Path,
+        max_record: usize,
+        sequence: u64,
+        chain_hash: [u8; 32],
+        visit: F,
+    ) -> Result<State>
+    where
+        F: FnMut(u64, &State, &Event, &State) -> Result<()>,
+    {
+        if sequence == 0 {
+            return Err("causal history cut precedes Core initialization".into());
+        }
+        Self::inspect_history_to(
+            path,
+            max_record,
+            TailPolicy::Strict,
+            Some((sequence, chain_hash)),
+            visit,
+        )
+    }
+    fn inspect_history_to<F>(
+        path: &Path,
+        max_record: usize,
+        policy: TailPolicy,
+        cut: Option<(u64, [u8; 32])>,
         mut visit: F,
     ) -> Result<State>
     where
@@ -7286,7 +7448,7 @@ impl Engine {
         }
         let mut reader = Journal::reader_with_policy(path, max_record, policy)?;
         let mut replay = Replay::scratch();
-        for row in reader.by_ref() {
+        while let Some(row) = reader.next() {
             let row = row?;
             let before = replay.state.clone();
             let event = unwire(replay.state.as_ref(), &row.payload)?;
@@ -7298,6 +7460,17 @@ impl Engine {
             if let Some(before) = before.as_ref() {
                 visit(row.sequence, before, &event, after)?;
             }
+            if let Some((sequence, expected_hash)) = cut
+                && row.sequence == sequence
+            {
+                if reader.head().1 != expected_hash {
+                    return Err("causal history cut belongs to a different Core WAL chain".into());
+                }
+                return replay.finish(reader.head()).map(|(state, _)| state);
+            }
+        }
+        if cut.is_some() {
+            return Err("causal history cut is not retained in the Core WAL".into());
         }
         replay.finish(reader.head()).map(|(state, _)| state)
     }
@@ -7887,7 +8060,7 @@ mod wire_tests {
     #[test]
     fn immutable_artifact_clone_preserves_checkpoint_and_hash_identity() {
         let (_, state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
                 .unwrap();
         let copy = state.clone();
         let artifact = state.continuous.as_ref().unwrap();
@@ -7911,7 +8084,7 @@ mod wire_tests {
     #[test]
     fn risk_send_deadline_respects_fixed_terminal_time_and_expiry() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
                 .unwrap();
         let artifact = Arc::make_mut(state.continuous.as_mut().unwrap());
         artifact.time_origin_ns = 0;
@@ -8064,7 +8237,7 @@ mod wire_tests {
     #[test]
     fn restart_does_not_relabel_retained_outage_evidence_as_current() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
                 .unwrap();
         state
             .apply_inner(&Event::ModelUnavailable {
@@ -8096,7 +8269,7 @@ mod wire_tests {
     #[test]
     fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
                 .unwrap();
         // A fixed in-flight FSM boundary, not a fabricated venue outcome.
         state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;

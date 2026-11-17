@@ -4,7 +4,7 @@
 //! all be present in one causally replayable Core history.
 use crate::Result;
 use mm_core::{
-    engine::{Engine, Event, State},
+    engine::{Engine, Event, Receipt, ReceiptOutcome, State},
     input::Fact,
     joint::{control::Action, controller, qvi::Choice, qvi_runtime::ActionEvidenceSummary},
     journal::TailPolicy,
@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-pub const FORMAT: &str = "mm-action-evidence-v2";
+pub const FORMAT: &str = "mm-action-evidence-v3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +27,25 @@ pub enum Censoring {
     Closed,
     ActiveAtMaturity,
     Rejected,
+    AmendCancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutcome {
+    Accepted,
+    Rejected,
+    AmendCancelled,
+}
+
+impl From<ReceiptOutcome> for CommandOutcome {
+    fn from(value: ReceiptOutcome) -> Self {
+        match value {
+            ReceiptOutcome::Accepted => Self::Accepted,
+            ReceiptOutcome::Rejected => Self::Rejected,
+            ReceiptOutcome::AmendCancelled => Self::AmendCancelled,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +66,7 @@ pub struct Observation {
     pub decision_ns: u64,
     pub expires_ns: u64,
     pub command_ids: Vec<u64>,
+    pub command_outcomes: Vec<(u64, CommandOutcome)>,
     pub order_ids: Vec<u64>,
     pub prepare_ns: Option<u64>,
     pub first_attempt_ns: Option<u64>,
@@ -116,6 +136,8 @@ struct Episode {
     prepare_ns: Option<u64>,
     attempts: BTreeMap<u64, u64>,
     receipts: BTreeMap<u64, u64>,
+    receipt_candidates: BTreeMap<u64, (Receipt, Option<u64>)>,
+    outcomes: BTreeMap<u64, CommandOutcome>,
     resolved: BTreeSet<u64>,
     accepted: bool,
     rejected: bool,
@@ -325,6 +347,8 @@ pub fn export(
                             prepare_ns,
                             attempts: BTreeMap::new(),
                             receipts: BTreeMap::new(),
+                            receipt_candidates: BTreeMap::new(),
+                            outcomes: BTreeMap::new(),
                             resolved: BTreeSet::new(),
                             accepted: false,
                             rejected: false,
@@ -398,7 +422,13 @@ pub fn export(
                 for fact in &frame.facts {
                     match fact {
                         Fact::Fill { order_id, trade } => fills.push((*order_id, trade.id)),
-                        Fact::Receipt(receipt) => receipts.push(receipt),
+                        Fact::Receipt(receipt) => {
+                            receipts.push((receipt, Some(frame.receive_ns)));
+                        }
+                        Fact::OrderTerminal {
+                            receipt: Some(receipt),
+                            ..
+                        } => receipts.push((receipt, Some(frame.receive_ns))),
                         Fact::OfficialMark(mark) => marks.push(mark),
                         _ => {}
                     }
@@ -406,37 +436,54 @@ pub fn export(
             } else {
                 match event {
                     Event::Fill { order_id, trade } => fills.push((*order_id, trade.id)),
-                    Event::Receipt(receipt) => receipts.push(receipt),
+                    Event::Receipt(receipt) => receipts.push((receipt, None)),
                     Event::OfficialMark(mark) => marks.push(mark),
                     _ => {}
                 }
             }
-            for receipt in receipts {
-                if before
-                    .commands
-                    .get(&receipt.command_id)
-                    .and_then(|c| c.receipt.as_ref())
-                    == after
-                        .commands
-                        .get(&receipt.command_id)
-                        .and_then(|c| c.receipt.as_ref())
-                {
-                    continue;
-                }
+            for (receipt, receive_ns) in receipts {
                 if let Some(episode) = command_episode
                     .get(&receipt.command_id)
                     .and_then(|id| episodes.get_mut(id))
                 {
-                    // Processing time cannot substitute for delivery time.
-                    if let Some(frame) = frame {
-                        episode
-                            .receipts
-                            .entry(receipt.command_id)
-                            .or_insert(frame.receive_ns);
+                    episode
+                        .receipt_candidates
+                        .entry(receipt.command_id)
+                        .and_modify(|candidate| {
+                            if &candidate.0 == receipt && candidate.1.is_none() {
+                                candidate.1 = receive_ns;
+                            }
+                        })
+                        .or_insert((receipt.clone(), receive_ns));
+                }
+            }
+            // A terminal cumulative receipt may arrive before its reported
+            // executions are individually booked. Resolve only after Core has
+            // installed the same receipt as canonical command state.
+            for episode in episodes.values_mut() {
+                let matched: Vec<_> = episode
+                    .receipt_candidates
+                    .iter()
+                    .filter_map(|(command_id, (candidate, receive_ns))| {
+                        let canonical = after
+                            .commands
+                            .get(command_id)
+                            .and_then(|command| command.receipt.as_ref());
+                        (canonical == Some(candidate)).then_some((
+                            *command_id,
+                            candidate.outcome,
+                            *receive_ns,
+                        ))
+                    })
+                    .collect();
+                for (command_id, outcome, receive_ns) in matched {
+                    episode.resolved.insert(command_id);
+                    episode.outcomes.insert(command_id, outcome.into());
+                    episode.accepted |= outcome == ReceiptOutcome::Accepted;
+                    episode.rejected |= outcome == ReceiptOutcome::Rejected;
+                    if let Some(receive_ns) = receive_ns {
+                        episode.receipts.entry(command_id).or_insert(receive_ns);
                     }
-                    episode.resolved.insert(receipt.command_id);
-                    episode.accepted |= receipt.accepted;
-                    episode.rejected |= !receipt.accepted;
                 }
             }
             let mut seen_fills = BTreeSet::new();
@@ -584,6 +631,13 @@ pub fn export(
                         Censoring::Filled
                     } else if active {
                         Censoring::ActiveAtMaturity
+                    } else if episode
+                        .outcomes
+                        .values()
+                        .any(|outcome| *outcome == CommandOutcome::AmendCancelled)
+                        && !episode.accepted
+                    {
+                        Censoring::AmendCancelled
                     } else if episode.rejected && !episode.accepted {
                         Censoring::Rejected
                     } else {
@@ -619,6 +673,7 @@ pub fn export(
                         decision_ns: episode.decision_ns,
                         expires_ns: episode.expires_ns,
                         command_ids: episode.command_ids,
+                        command_outcomes: episode.outcomes.into_iter().collect(),
                         order_ids: episode.order_ids,
                         prepare_ns: episode.prepare_ns,
                         first_attempt_ns,
@@ -844,6 +899,7 @@ fn outcome_classes(component: Component) -> Vec<String> {
             "closed_by_maturity",
             "active_at_maturity",
             "rejected",
+            "amend_cancelled",
         ],
         Component::PartialQuantity => &[
             "zero_observed_quantity",
@@ -893,6 +949,7 @@ fn component_outcome(row: &Observation, component: Component) -> Result<Option<u
             Censoring::Closed => 1,
             Censoring::ActiveAtMaturity => 2,
             Censoring::Rejected => 3,
+            Censoring::AmendCancelled => 4,
         }),
         Component::PartialQuantity => Some(if row.filled_quantity == 0 {
             0
@@ -1054,6 +1111,14 @@ pub fn score(
         BTreeMap::new();
     let mut identities = BTreeSet::new();
     for observation in &dataset.observations {
+        let mut outcome_commands = BTreeSet::new();
+        if observation.command_outcomes.iter().any(|(command_id, _)| {
+            !observation.command_ids.contains(command_id) || !outcome_commands.insert(*command_id)
+        }) || observation.commands_resolved
+            && outcome_commands.len() != observation.command_ids.len()
+        {
+            return Err("action evidence command outcomes do not match command identities".into());
+        }
         let mut fill_ids = BTreeSet::new();
         let mut actual_quantity = 0i64;
         let mut actual_fee = 0i128;
@@ -1231,6 +1296,7 @@ mod tests {
             decision_ns,
             expires_ns: decision_ns + 5,
             command_ids: vec![sequence],
+            command_outcomes: vec![(sequence, CommandOutcome::Accepted)],
             order_ids: vec![sequence],
             prepare_ns: Some(decision_ns),
             first_attempt_ns: Some(decision_ns),

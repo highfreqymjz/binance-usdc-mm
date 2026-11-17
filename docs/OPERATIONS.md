@@ -79,7 +79,7 @@ JointExitContract 在同 K 下选择固定可观察 g。dispose_until=Tg 是有�
 - ReplaceObservedModel 从保留因果历史以新模型亲自重滤，再验证当前状态及原 T/g 后原子替换。待发普通风险命令必须先按原决策完成或撤回；现有订单/UNKNOWN、已用资源及观察身份必须迁移相容。无法相容则拒绝，保护职责继续。
 - 不能改 checkpoint/release 的版本号、删 WAL、清 prior 或等待固定 warmup 来获得资格。旧 schema 原始证据保留；完整历史重过滤或严格有界迁移有依据后才处理升级。
 
-当前常量为 State schema 23 / Release schema 10 / Joint law schema 3 / builder v10，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
+当前工作树常量为 State schema 25 / Release schema 11 / Joint law schema 4 / builder v11，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
 
 模型故障、源缺口、未知历史、OutOfDomain、ComputeDeadline、AuthorizationDenied、EconomicWait 和 ProtectiveActionRequired 分别记录；不能把零新单统称无机会。更换文件、配置或重连不会自动清除 ModelFault。
 

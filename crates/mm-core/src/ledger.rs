@@ -694,13 +694,14 @@ mod cash_residual_tests {
         let back: Ledger = serde_json::from_str(&serde_json::to_string(&ledger).unwrap()).unwrap();
         assert_eq!(back.fee_residual(), -residual);
         assert_eq!(back, ledger);
-        // Without a residual nothing new is serialized.
+        // The current strict schema always serializes the residual map, even
+        // when it is empty.
         let mut plain = Ledger::new("BTCUSDC".into(), 1_000);
         plain.cash_event("funding".into(), -3, 0).unwrap();
         assert!(
-            !serde_json::to_string(&plain)
+            serde_json::to_string(&plain)
                 .unwrap()
-                .contains("cash_residuals")
+                .contains("\"cash_residuals\":{}")
         );
     }
 }

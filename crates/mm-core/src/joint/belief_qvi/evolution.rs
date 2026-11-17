@@ -79,6 +79,25 @@ impl JointKernel<'_> {
             return Ok(transition);
         }
         project(&mut transition.posterior)?;
+        let source_label = match observation {
+            JointObservation::Public { label, .. } => Some(format!("public:{label}")),
+            JointObservation::Other { label, .. } => Some(format!("other:{label}")),
+            JointObservation::Private { .. }
+            | JointObservation::Reconciliation { .. }
+            | JointObservation::NoMessage { .. } => Some("silent".into()),
+            JointObservation::Side { .. } => None,
+        };
+        if let Some(label) = source_label {
+            let allowed =
+                self.observation
+                    .axes_for_source(self.model, &transition.posterior, &label)?;
+            if observed.iter().any(|(axis, _)| !allowed.contains(axis)) {
+                return Err("received coordinate is not observed by this source".into());
+            }
+        }
+        if transition.posterior.known_mode != known_mode {
+            return Err("projected local command facts differ from canonical known mode".into());
+        }
         // Evolution has already included every continuous increment and its
         // self-financing wealth. A zero-duration projection only selects the
         // actually received endpoint; it cannot advance either a second time.
@@ -87,6 +106,35 @@ impl JointKernel<'_> {
         conditioned.log_likelihood += transition.log_likelihood;
         conditioned.error = None;
         Ok(conditioned)
+    }
+
+    pub(super) fn latent_continuous_endpoint(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        end: f64,
+        duration: f64,
+    ) -> Result<JointPosterior> {
+        let mut endpoint = prior.clone();
+        endpoint.time = end;
+        self.observation
+            .advance_known_clocks(self.model, &mut endpoint, flow, duration)?;
+        let mut raw = self.diffusion_raw_for_axes(&endpoint, flow, duration, &[])?;
+        if raw.len() != 1 {
+            return Err("joint latent continuous step lacks a single observation group".into());
+        }
+        Ok(raw.pop().ok_or("joint continuous group absent")?.1)
+    }
+    pub(super) fn endpoint_hazard(&self, endpoint: &JointPosterior, flow: &str) -> Result<f64> {
+        let mut maximum: f64 = 0.0;
+        for branch in &endpoint.branches {
+            for (hidden, mass) in branch.theta.probabilities()?.iter().enumerate() {
+                if *mass > 0.0 {
+                    maximum = maximum.max(self.model.joint_hazard(self.law, branch, flow, hidden)?);
+                }
+            }
+        }
+        Ok(maximum)
     }
 
     /// Evolve without exposing numerical substep coordinates to the strategy.
@@ -130,14 +178,14 @@ impl JointKernel<'_> {
             // depend on prices, ages, or parameter-specific Hawkes memory.
             let mut hazard: f64 = 0.0;
             for branch in &posterior.branches {
-                for (hidden, mass) in self.model.probabilities(&branch.state)?.iter().enumerate() {
+                for (hidden, mass) in branch.theta.probabilities()?.iter().enumerate() {
                     if *mass > 0.0 {
                         hazard =
                             hazard.max(self.model.joint_hazard(self.law, branch, flow, hidden)?);
                     }
                 }
             }
-            let dt = options
+            let mut dt = options
                 .maximum_step
                 .min(duration - elapsed)
                 .min(if hazard > 0.0 {
@@ -145,41 +193,34 @@ impl JointKernel<'_> {
                 } else {
                     f64::INFINITY
                 });
-            let next_elapsed = (elapsed + dt).min(duration);
-            let next_time = if next_elapsed == duration {
-                end
-            } else {
-                prior.time + next_elapsed
-            };
-            if next_elapsed <= elapsed
-                || next_time <= posterior.time
-                || next_time > end
-                || next_elapsed < duration && next_time == end
-            {
-                return Err("joint hybrid step exceeds timestamp precision".into());
-            }
-            let point_next = if unobserved {
-                // The duration is already within the same positive generator
-                // bound. Exactly one point step retains the existing lost
-                // fill / completion / public notification semantics.
-                let one = Propagation {
-                    maximum_step: dt,
-                    maximum_steps: 1,
-                    tolerance: options.tolerance,
+            let mut accepted = None;
+            for _ in 0..options.maximum_steps {
+                let next_elapsed = (elapsed + dt).min(duration);
+                let next_time = if next_elapsed == duration {
+                    end
+                } else {
+                    prior.time + next_elapsed
                 };
-                point
-                    .joint_unobserved_duration(self.law, &posterior, flow, next_time, dt, &one)?
-                    .posterior
-            } else {
-                point.joint_silent_step_at(self.law, &posterior, flow, dt, next_time)?
-            };
-            // Empty observation axes group *all* cubature paths. Never
-            // normalize individual paths or reveal their numerical draws.
-            let mut raw = self.diffusion_raw_for_axes(&point_next, flow, dt, &[])?;
-            if raw.len() != 1 {
-                return Err("joint latent continuous step lacks a single observation group".into());
+                if next_elapsed <= elapsed
+                    || next_time <= posterior.time
+                    || next_time > end
+                    || next_elapsed < duration && next_time == end
+                {
+                    return Err("joint hybrid step exceeds timestamp precision".into());
+                }
+                let endpoint = self.latent_continuous_endpoint(&posterior, flow, next_time, dt)?;
+                if dt * self.endpoint_hazard(&endpoint, flow)? <= 0.5 {
+                    accepted = Some((endpoint, next_elapsed, next_time));
+                    break;
+                }
+                dt *= 0.5;
             }
-            let mut next = raw.pop().ok_or("joint continuous group absent")?.1;
+            let (endpoint, next_elapsed, next_time) = accepted.ok_or(qvi::COMPUTE_DEADLINE)?;
+            let mut next = if unobserved {
+                point.joint_unobserved_step_at(self.law, &endpoint, flow, dt, next_time)?
+            } else {
+                point.joint_silent_step_at(self.law, &endpoint, flow, dt, next_time)?
+            };
             let mass = normalize_joint(&mut next)?;
             if unobserved {
                 if (mass - 1.0).abs() > 1e-10 {

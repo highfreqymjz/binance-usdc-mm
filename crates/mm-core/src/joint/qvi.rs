@@ -4578,6 +4578,157 @@ impl ValueFunction {
     }
 }
 
+/// The continuation used by every Q in a decision report. These labels describe
+/// the comparison, and do not certify its model or executable policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionContinuation {
+    JointGated,
+    DenseUnconstrained,
+    DenseRestricted,
+    DenseGated,
+    Boundary,
+}
+
+pub(crate) fn required_report_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionCandidateBound {
+    /// Full action key, including its duration/sequence when applicable.
+    pub key: String,
+    #[serde(deserialize_with = "required_report_option")]
+    pub estimate: Option<f64>,
+    /// Upper bound for the declared continuation, never a finite-coefficient
+    /// bound promoted to the continuous physical problem.
+    #[serde(deserialize_with = "required_report_option")]
+    pub upper: Option<f64>,
+    /// Whether this evaluation was eligible for this decision's selection.
+    /// This does not assert exchange authorization or production qualification.
+    pub selectable: bool,
+}
+
+/// Candidate comparison and omitted-action uncertainty are separate from the
+/// paired V-W advantage and from the random-review residual ledger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionErrorReport {
+    pub continuation: DecisionContinuation,
+    pub candidates: Vec<DecisionCandidateBound>,
+    /// None when the selected exit/boundary has different continuation
+    /// semantics from the evaluated candidates.
+    #[serde(deserialize_with = "required_report_option")]
+    pub chosen_candidate: Option<String>,
+    #[serde(deserialize_with = "required_report_option")]
+    pub chosen_executable_lower: Option<f64>,
+    /// max_a Q_upper(a) - J_lower(chosen), rounded upwards, over ALL reported
+    /// candidates. Unknown if any upper or the same-semantics policy lower is
+    /// absent. This is not a global optimality or production certificate.
+    #[serde(deserialize_with = "required_report_option")]
+    pub candidate_gap: Option<f64>,
+    #[serde(deserialize_with = "required_report_option")]
+    pub candidate_gap_unknown: Option<String>,
+    /// No full lawful-action coverage verifier exists; current construction
+    /// always leaves this unknown, including for a single supplied candidate.
+    #[serde(deserialize_with = "required_report_option")]
+    pub scope_gap: Option<f64>,
+    pub omissions: Vec<String>,
+}
+
+impl DecisionErrorReport {
+    pub(crate) fn from_bounds(
+        continuation: DecisionContinuation,
+        candidates: Vec<DecisionCandidateBound>,
+        chosen_candidate: Option<String>,
+        chosen_executable_lower: Option<f64>,
+        omissions: Vec<String>,
+    ) -> Result<Self> {
+        let mut keys = std::collections::BTreeSet::new();
+        for candidate in &candidates {
+            if candidate.key.is_empty()
+                || !keys.insert(&candidate.key)
+                || candidate
+                    .estimate
+                    .into_iter()
+                    .chain(candidate.upper)
+                    .any(|v| !v.is_finite())
+            {
+                return Err("invalid decision candidate report".into());
+            }
+        }
+        if chosen_executable_lower.is_some_and(|v| !v.is_finite())
+            || omissions.is_empty()
+            || omissions.iter().any(String::is_empty)
+        {
+            return Err("invalid decision bound or missing scope explanation".into());
+        }
+        let chosen = chosen_candidate
+            .as_ref()
+            .and_then(|key| candidates.iter().find(|c| &c.key == key));
+        if chosen_candidate.is_some() && chosen.is_none_or(|c| !c.selectable)
+            || chosen_executable_lower.is_some() && chosen.is_none()
+            || chosen
+                .and_then(|c| c.upper)
+                .zip(chosen_executable_lower)
+                .is_some_and(|(upper, lower)| lower > upper)
+        {
+            return Err("decision lower bound has no matching selectable candidate".into());
+        }
+        let (candidate_gap, candidate_gap_unknown) = if candidates.is_empty() {
+            (
+                None,
+                Some("no candidate comparison at this boundary".into()),
+            )
+        } else if chosen.is_none() {
+            (
+                None,
+                Some("selected exit has no same-continuation candidate bound".into()),
+            )
+        } else if chosen_executable_lower.is_none() {
+            (
+                None,
+                Some("selected executable-policy lower bound is unknown".into()),
+            )
+        } else if candidates.iter().any(|c| c.upper.is_none()) {
+            (
+                None,
+                Some("at least one candidate Q upper bound is unknown".into()),
+            )
+        } else {
+            let upper = candidates
+                .iter()
+                .filter_map(|c| c.upper)
+                .max_by(f64::total_cmp)
+                .ok_or("empty candidate upper bound")?;
+            let gap = cell_enclosure::Interval::point(upper)
+                .sub(cell_enclosure::Interval::point(
+                    chosen_executable_lower.ok_or("missing chosen lower")?,
+                ))?
+                .upper
+                .max(0.0);
+            (Some(gap), None)
+        };
+        Ok(Self {
+            continuation,
+            candidates,
+            chosen_candidate,
+            chosen_executable_lower,
+            candidate_gap,
+            candidate_gap_unknown,
+            scope_gap: None,
+            omissions,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Decision {
     pub time: f64,
@@ -4593,6 +4744,9 @@ pub struct Decision {
     /// Certified B_V + B_W for the paired advantage, or None when a
     /// component is missing or only supported by empirical estimates.
     pub epsilon_a: Option<f64>,
+    /// Required in serialized decisions; legacy output without a scope report
+    /// cannot silently acquire a new completeness claim.
+    pub error_report: DecisionErrorReport,
     /// Algebraic residual rho = T - Qhat_T of the numerical candidate.
     /// Cumulative error at random review times and an unresolved stopping
     /// shortfall are separate; this is not a global policy-loss certificate.
@@ -5025,6 +5179,13 @@ impl ValueFunction {
                 next_review: end,
                 advantage: None,
                 epsilon_a: None,
+                error_report: DecisionErrorReport::from_bounds(
+                    DecisionContinuation::Boundary,
+                    vec![],
+                    None,
+                    None,
+                    vec!["boundary value supplies no full lawful-action coverage proof".into()],
+                )?,
                 residual: None,
                 unidentified: false,
             });
@@ -5345,6 +5506,44 @@ impl ValueFunction {
             .fold(f64::NEG_INFINITY, f64::max);
         let (index, value, _) = best.ok_or("no admissible online action")?;
         finite(value)?;
+        let gated_table = gate.gated.is_some_and(|u| std::ptr::eq(table, u));
+        let report_candidates = choice_set
+            .iter()
+            .enumerate()
+            .map(|(i, (choice, estimate, review, supported))| {
+                let name = id(choice).ok_or("candidate without an action identity")?;
+                let risky = name != gate.baseline && (gate.increases_risk)(&name)?;
+                Ok(DecisionCandidateBound {
+                    key: serde_json::to_string(&(choice, review, i)).map_err(|e| e.to_string())?,
+                    estimate: (*supported && estimate.is_finite()).then_some(*estimate),
+                    // A table-wide value error does not establish a bound on
+                    // each online action or its executable stopping policy.
+                    upper: None,
+                    selectable: *supported
+                        && estimate.is_finite()
+                        && (!risky || gated_table && admitted.contains(&name)),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let chosen_candidate = exit.is_none().then(|| report_candidates[index].key.clone());
+        let error_report = DecisionErrorReport::from_bounds(
+            if std::ptr::eq(table, self) {
+                DecisionContinuation::DenseUnconstrained
+            } else if gated_table {
+                DecisionContinuation::DenseGated
+            } else {
+                DecisionContinuation::DenseRestricted
+            },
+            report_candidates,
+            chosen_candidate,
+            None,
+            vec![
+                "supplied model flows, batches and interventions only; full price/quantity/layer action coverage is unverified".into(),
+                "flows use the numerical review step; omitted review times have no Q upper bound".into(),
+                "unsupported batches may be absent; unsupported or admission-excluded listed candidates remain explicit and have no inferred upper bound".into(),
+                "dense value budgets and stopping values do not supply same-semantics per-action/executable-policy bounds".into(),
+            ],
+        )?;
         let (choice, value, next_review) = match exit {
             Some(exit) => exit,
             None => {
@@ -5377,6 +5576,7 @@ impl ValueFunction {
             next_review,
             advantage,
             epsilon_a: epsilon,
+            error_report,
             residual,
             unidentified,
         })
@@ -6259,6 +6459,106 @@ fn unsupported_operator(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decision_gap_requires_every_upper_and_the_selected_policy_lower() {
+        let candidates = vec![
+            super::DecisionCandidateBound {
+                key: "keep:0.1".into(),
+                estimate: Some(1.5),
+                upper: Some(2.0),
+                selectable: true,
+            },
+            super::DecisionCandidateBound {
+                key: "cancel:now".into(),
+                estimate: Some(2.5),
+                upper: Some(3.0),
+                selectable: true,
+            },
+        ];
+        let report = |rows, chosen, lower| {
+            super::DecisionErrorReport::from_bounds(
+                super::DecisionContinuation::JointGated,
+                rows,
+                chosen,
+                lower,
+                vec!["uncovered prices, sizes and review times".into()],
+            )
+        };
+        let bounded = report(candidates.clone(), Some("keep:0.1".into()), Some(1.0)).unwrap();
+        assert!(bounded.candidate_gap.unwrap() >= 2.0);
+        assert!(bounded.scope_gap.is_none());
+        assert!(bounded.candidate_gap_unknown.is_none());
+        let mut incomplete = candidates.clone();
+        incomplete[1].upper = None;
+        incomplete[1].selectable = false;
+        let unknown = report(incomplete, Some("keep:0.1".into()), Some(1.0)).unwrap();
+        assert!(unknown.candidate_gap.is_none());
+        assert!(unknown.candidate_gap_unknown.unwrap().contains("upper"));
+        assert!(
+            report(candidates.clone(), Some("keep:0.1".into()), None)
+                .unwrap()
+                .candidate_gap
+                .is_none()
+        );
+        assert!(
+            report(candidates.clone(), None, None)
+                .unwrap()
+                .candidate_gap
+                .is_none()
+        );
+        assert!(report(candidates.clone(), None, Some(1.0)).is_err());
+        assert!(report(candidates, Some("keep:0.1".into()), Some(4.0)).is_err());
+    }
+
+    #[test]
+    fn decision_serialization_requires_explicit_unknown_scope_and_bounds() {
+        let decision = super::Decision {
+            time: 0.0,
+            state: super::State {
+                mode: 0,
+                coordinates: vec![],
+            },
+            choice: super::Choice::Boundary,
+            value: 0.0,
+            continuation_value: 0.0,
+            next_review: 1.0,
+            advantage: None,
+            epsilon_a: None,
+            residual: None,
+            unidentified: true,
+            error_report: super::DecisionErrorReport::from_bounds(
+                super::DecisionContinuation::Boundary,
+                vec![],
+                None,
+                None,
+                vec!["no lawful-action coverage proof".into()],
+            )
+            .unwrap(),
+        };
+        let encoded = serde_json::to_value(&decision).unwrap();
+        assert!(encoded["error_report"]["scope_gap"].is_null());
+        assert!(serde_json::from_value::<super::Decision>(encoded.clone()).is_ok());
+        let mut legacy = encoded.clone();
+        legacy.as_object_mut().unwrap().remove("error_report");
+        assert!(serde_json::from_value::<super::Decision>(legacy).is_err());
+        for required in [
+            "candidate_gap",
+            "scope_gap",
+            "chosen_executable_lower",
+            "candidate_gap_unknown",
+        ] {
+            let mut incomplete = encoded.clone();
+            incomplete["error_report"]
+                .as_object_mut()
+                .unwrap()
+                .remove(required);
+            assert!(
+                serde_json::from_value::<super::Decision>(incomplete).is_err(),
+                "{required}"
+            );
+        }
+    }
+
     use super::*;
 
     fn simplex_domain(cells: usize, prefix: usize) -> Domain {

@@ -8,7 +8,7 @@ use crate::{
 };
 use mm_core::{
     contracts::Contract,
-    engine::{CommandStatus, Engine, Event, Receipt, State},
+    engine::{CommandStatus, Engine, Event, Receipt, ReceiptOutcome, State},
     fencing::Authority,
     handoff::{self, MonotonicClock},
     joint::{
@@ -550,7 +550,7 @@ pub(crate) fn settle(
 fn refusal(command_id: u64, evidence: String) -> Receipt {
     Receipt {
         command_id,
-        accepted: false,
+        outcome: ReceiptOutcome::Rejected,
         total: 0,
         filled: 0,
         terminal: false,

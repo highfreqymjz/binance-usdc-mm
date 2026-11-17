@@ -202,6 +202,18 @@
         "query": {
           "account": 1
         },
+        "ws_connect": {
+          "account": 1
+        },
+        "ws_message": {
+          "account": 1
+        },
+        "public_read": {
+          "account": 1
+        },
+        "listen_key": {
+          "account": 1
+        },
         "deadman": {
           "account": 1
         }

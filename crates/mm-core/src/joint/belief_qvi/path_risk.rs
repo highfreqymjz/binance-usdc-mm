@@ -1,0 +1,91 @@
+//! Branch-local physical resource accounting. Receipt conditioning only
+//! transports this state; a delayed notification never books its fill twice.
+use super::*;
+use crate::risk::{PathInterval, PathRiskContract, PathRiskInitial, PathRiskState};
+
+pub(super) fn initial(
+    law: &JointLaw,
+    value: Option<PathRiskInitial>,
+) -> Result<Option<PathRiskState>> {
+    match (&law.path_risk, value) {
+        (None, None) => Ok(None),
+        (Some(contract), Some(value)) => Ok(Some(PathRiskState::new(contract, value)?)),
+        _ => Err("joint path risk contract and initial resources must both be supplied".into()),
+    }
+}
+
+fn contract_state<'a>(
+    law: &'a JointLaw,
+    branch: &'a mut JointBranch,
+) -> Result<Option<(&'a PathRiskContract, &'a mut PathRiskState)>> {
+    match (&law.path_risk, &mut branch.path_risk) {
+        (None, None) => Ok(None),
+        (Some(contract), Some(state)) => Ok(Some((contract, state))),
+        _ => Err("joint path risk contract and branch resources disagree".into()),
+    }
+}
+
+pub(super) fn quantity(law: &JointLaw, mode: usize) -> Result<i64> {
+    law.catalog
+        .get(mode)
+        .ok_or("joint risk physical mode absent")?
+        .inventory_lots
+        .checked_mul(law.lot_atoms)
+        .ok_or_else(|| "joint risk physical quantity overflow".into())
+}
+
+impl JointBranch {
+    pub(super) fn advance_path(
+        &mut self,
+        law: &JointLaw,
+        end: f64,
+        wealth_delta: f64,
+    ) -> Result<()> {
+        self.advance_path_interval(law, end, PathInterval::point(wealth_delta))
+    }
+    pub(super) fn advance_path_interval(
+        &mut self,
+        law: &JointLaw,
+        end: f64,
+        wealth_delta: PathInterval,
+    ) -> Result<()> {
+        if let Some((contract, state)) = contract_state(law, self)? {
+            state.advance_segment(contract, end, wealth_delta)?;
+        }
+        Ok(())
+    }
+    pub(super) fn physical_path_jump(&mut self, law: &JointLaw, wealth_delta: f64) -> Result<()> {
+        let quantity = quantity(law, self.state.mode)?;
+        if let Some((contract, state)) = contract_state(law, self)? {
+            if state.quantity_atoms == quantity && wealth_delta == 0.0 {
+                // A send/ACK or another pure receipt reset has no physical
+                // cash/inventory jump to book or to invalidate a second time.
+                return Ok(());
+            }
+            // The joint marked wealth law does not prove an exchange margin
+            // balance. Missing margin remains explicit after this jump.
+            state.apply_physical_jump(
+                contract,
+                quantity,
+                PathInterval::point(wealth_delta),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+    pub(super) fn validate_path(&self, law: &JointLaw, time: f64) -> Result<()> {
+        match (&law.path_risk, &self.path_risk) {
+            (None, None) => Ok(()),
+            (Some(contract), Some(state)) => {
+                state.validate(contract)?;
+                if state.at_seconds != time
+                    || state.quantity_atoms != quantity(law, self.state.mode)?
+                {
+                    return Err("joint path risk clock or physical inventory disagrees".into());
+                }
+                Ok(())
+            }
+            _ => Err("joint path risk contract and branch resources disagree".into()),
+        }
+    }
+}

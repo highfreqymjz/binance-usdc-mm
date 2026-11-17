@@ -9,33 +9,18 @@
 //!
 //! # Model
 //!
-//! - Execution: `levels` order slots per side, one order size, inventory
-//!   within ±`maximum_inventory_lots`, reachable modes under the sequential
-//!   policy (`Catalog::sequential_modes`: at most one command in flight per
-//!   side). A transition that physically happens (a fill, a command
-//!   receipt) and leaves the catalog is an error: the catalog is closed by
-//!   construction. A command whose destination is outside is not offered.
-//! - Coordinates: one mark-relative first-order price axis per side,
-//!   with later ranks represented by their ladder gaps, and buy/sell Hawkes
-//!   memory, depth imbalance and a loss resource. A live own order's edge
-//!   moves with the official mark through one shared factor. An empty side
-//!   uses the fitted best-edge Ornstein–Uhlenbeck law. Joint observations
-//!   condition the finite operator only when their common coordinate map
-//!   and atom support are explicit; a receipt is not a free value override.
-//! - Market events: public trades of each aggressor side in the schema's
-//!   quantity bins, a marked Hawkes process fitted on the training part.
-//! - Own execution (not identified by public data, §6.3): one aggressive
-//!   trade fills, in one jump, every live resting order of the side it hits
-//!   whose declared queue-ahead threshold its quantity passes (shared
-//!   sweep: inventory changes once, every fill is booked once). Command
-//!   delays are declared priors. No action qualification is written: a
-//!   release built from public data is diagnostic (Readiness blocks new
-//!   risk) until real own-order evidence qualifies its actions.
-//! - Errors: parameter, queue, delay and action perturbations provide
-//!   diagnostic sensitivity results only. They are not certified value
-//!   error bounds. The finite joint kernel does not obtain continuous
-//!   observation, interpolation, terminal-execution or statistical
-//!   qualification from those diagnostics.
+//! Reachability starts from the supplied actual posterior catalog and closes
+//! every supported physical sweep, command DAG transition and joint action.
+//! Each active order and priced unresolved command has its own frozen price.
+//! Theta indexes statistical hypotheses only; sparse per-command effects and
+//! explicit physical activation priority remain in the joint branch state.
+//! Shared sweeps are guarded by actual price ordering and FIFO, then book each
+//! fill once through the Core's self-financing wealth compiler. Construction
+//! capacities are explicit: exhausting one fails, never truncates support.
+//!
+//! Market fits and declared execution priors do not qualify own-action
+//! counterfactuals. Public-only releases remain diagnostic until real evidence
+//! qualifies their model and actions. No network send occurs in this builder.
 use crate::{
     Result,
     release_calibration::{
@@ -53,20 +38,21 @@ use mm_core::{
             Nonlinear, Reset, RiskBudget,
         },
         compile::{
-            AdverseSelection, AdverseSelectionReset, EdgeAccounting, EdgeFill, EdgePath,
-            EdgeWealthAttachment, ErrorEstimation, Estimate, MemoryAttachment, ModeSpec, Program,
+            AdverseSelection, AdverseSelectionReset, EdgeAccounting, ErrorEstimation, Estimate,
+            JointWealthAttachment, LocalPath, MemoryAttachment, ModeSpec, Program,
         },
         control::Plan as CommandPlan,
         fitting::{self, DiffusionRequest},
         hawkes::{EventKind, Mark, MarkContext, Parameters},
         numeric::FitOptions,
         parametric::{
-            Catalog, CatalogMode, CommandKind, Execution, OrderPending, Price, SideState, Slot,
-            Template, TemplateAction, TemplateCommand, WealthLink, execution_label,
+            Catalog, CatalogCommand, CatalogCommandAction, CatalogMode, CatalogOrderRef,
+            CatalogState, CatalogTransport, Execution, OrderPending, Price, SideState, Slot,
+            Template, TemplateAction, TemplateCommand, execution_label,
         },
         qvi::{Domain, Options, State},
         qvi_runtime::{Binding, Feature, FeatureObservation},
-        wealth::Liquidity,
+        wealth::{FillLeg, LinearWealth, Liquidity},
     },
     observation::Schema,
 };
@@ -88,6 +74,19 @@ pub const FLOW: &str = "market";
 pub struct JointGeneration {
     /// Actual posterior seed; no generated or simulated order identities are accepted.
     pub seed: mm_core::joint::belief_qvi::JointPosterior,
+    /// Exact source structures indexed by the supplied posterior modes.
+    pub seed_catalog: Vec<CatalogState>,
+    /// Required for any filtered history, active orders, unresolved commands or pending notifications.
+    #[serde(deserialize_with = "required_nullable")]
+    pub seed_law: Option<SeedLaw>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub path_risk: Option<mm_core::risk::PathRiskContract>,
+    /// Explicit response law for requests whose target already physically ended.
+    /// A missing law does not mean such requests never receive a response.
+    #[serde(deserialize_with = "required_nullable")]
+    pub terminal_target_receipts: Option<TerminalTargetReceipts>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub amend_cancellation: Option<AmendCancellationGeneration>,
     /// Jointly identified physical-time Hawkes law; never the public receive-time fit.
     pub physical_hawkes: Parameters,
     pub delivery: mm_core::joint::belief_qvi::NotificationLaw,
@@ -102,6 +101,363 @@ pub struct JointGeneration {
     /// Explicit IOC outcome law from identified own-action evidence; null offers no Reduce action.
     #[serde(deserialize_with = "required_nullable")]
     pub reduce: Option<ReduceGeneration>,
+}
+
+/// The exact source law of an already filtered posterior. Event references
+/// are semantic digests, so catalog/BFS numbering is never treated as identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedLaw {
+    pub time_origin_ns: u64,
+    pub model: mm_core::joint::belief_qvi::Model,
+    pub law: mm_core::joint::belief_qvi::JointLaw,
+    pub events: Vec<SeedEventReference>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedEventReference {
+    pub source_event: usize,
+    pub semantic_sha256: String,
+}
+/// Stable identity includes every physical kernel/wealth/reset and notification
+/// field, with structural mode identities substituted for ephemeral indices.
+pub fn seed_event_identity(
+    model: &mm_core::joint::belief_qvi::Model,
+    law: &mm_core::joint::belief_qvi::JointLaw,
+    event: usize,
+) -> Result<String> {
+    let mut binding = law
+        .events
+        .get(event)
+        .ok_or("seed source event absent")?
+        .clone();
+    let source = binding.mode;
+    let mode = model
+        .modes
+        .get(source)
+        .ok_or("seed event source mode absent")?;
+    let flow = mode
+        .flows
+        .iter()
+        .find(|flow| flow.id == binding.flow)
+        .ok_or("seed event source flow absent")?;
+    let mut observation = flow
+        .observations
+        .iter()
+        .find(|observation| observation.label == binding.label)
+        .ok_or("seed event physical observation absent")?
+        .clone();
+    let destination = observation.reset.mode;
+    let source_catalog = law
+        .catalog
+        .get(source)
+        .ok_or("seed event source structure absent")?;
+    let destination_catalog = law
+        .catalog
+        .get(destination)
+        .ok_or("seed event destination structure absent")?;
+    binding.mode = 0;
+    observation.reset.mode = 0;
+    fingerprint(&(
+        "physical-event-semantic-v1",
+        &model.identity,
+        model.dimension,
+        model.hidden_states,
+        &model.hypotheses,
+        law.lot_atoms,
+        &law.path_risk,
+        &law.delivery,
+        (&source_catalog.signature, &destination_catalog.signature),
+        (&binding, &observation),
+        (
+            law.order_price_fields.get(source),
+            law.command_price_fields.get(source),
+        ),
+        (
+            law.order_price_fields.get(destination),
+            law.command_price_fields.get(destination),
+        ),
+    ))
+}
+
+fn seed_mode_dynamics_identity(
+    model: &mm_core::joint::belief_qvi::Model,
+    law: &mm_core::joint::belief_qvi::JointLaw,
+    mode: usize,
+) -> Result<String> {
+    let mut flows = model
+        .modes
+        .get(mode)
+        .ok_or("seed dynamics mode absent")?
+        .flows
+        .clone();
+    flows.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut destinations = Vec::new();
+    for flow in &mut flows {
+        flow.observations.sort_by(|a, b| a.label.cmp(&b.label));
+        if let Some(scheduled) = &mut flow.scheduled {
+            scheduled.observations.sort_by(|a, b| a.label.cmp(&b.label));
+        }
+        for observation in flow
+            .observations
+            .iter_mut()
+            .chain(flow.scheduled.iter_mut().flat_map(|s| &mut s.observations))
+        {
+            destinations.push(
+                law.catalog
+                    .get(observation.reset.mode)
+                    .ok_or("seed dynamics destination absent")?
+                    .signature
+                    .clone(),
+            );
+            observation.reset.mode = 0;
+        }
+    }
+    let mut physical = law
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.mode == mode)
+        .map(|(i, _)| seed_event_identity(model, law, i))
+        .collect::<Result<Vec<_>>>()?;
+    physical.sort();
+    let mut activation = law
+        .command_activations
+        .iter()
+        .filter(|a| a.mode == mode)
+        .cloned()
+        .collect::<Vec<_>>();
+    for item in &mut activation {
+        item.mode = 0;
+    }
+    activation.sort_by_key(|a| a.command);
+    let mut others = law
+        .other_events
+        .iter()
+        .filter(|a| a.mode == mode)
+        .cloned()
+        .collect::<Vec<_>>();
+    for item in &mut others {
+        item.mode = 0;
+    }
+    others.sort_by(|a, b| (&a.flow, &a.label).cmp(&(&b.flow, &b.label)));
+    let mut local = law
+        .local_execution
+        .iter()
+        .filter(|a| a.mode == mode)
+        .cloned()
+        .collect::<Vec<_>>();
+    local.sort_by_key(|a| (a.command, format!("{:?}", a.status)));
+    let mut local_destinations = Vec::with_capacity(local.len());
+    for item in &mut local {
+        local_destinations.push(
+            law.catalog
+                .get(item.reset.mode)
+                .ok_or("seed local execution destination absent")?
+                .signature
+                .clone(),
+        );
+        item.mode = 0;
+        item.reset.mode = 0;
+    }
+    fingerprint(&(
+        flows,
+        destinations,
+        physical,
+        activation,
+        others,
+        local,
+        local_destinations,
+    ))
+}
+
+fn validate_seed_mode_dynamics(
+    old_model: &mm_core::joint::belief_qvi::Model,
+    old_law: &mm_core::joint::belief_qvi::JointLaw,
+    old_mode: usize,
+    new_model: &mm_core::joint::belief_qvi::Model,
+    new_law: &mm_core::joint::belief_qvi::JointLaw,
+    new_mode: usize,
+) -> Result<()> {
+    if seed_mode_dynamics_identity(old_model, old_law, old_mode)?
+        != seed_mode_dynamics_identity(new_model, new_law, new_mode)?
+    {
+        return Err(
+            "RequiresCausalRefilter: physical, observation or silent-flow dynamics changed".into(),
+        );
+    }
+    Ok(())
+}
+fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program) -> Result<()> {
+    let joint = g.joint.as_ref().ok_or("joint generation absent")?;
+    let Some(source) = &joint.seed_law else {
+        if !joint.seed.consumed.is_empty()
+            || !joint.seed.confirmed_fills.is_empty()
+            || !joint.seed.received_fills.is_empty()
+            || !joint.seed.completed_commands.is_empty()
+            || !joint.seed.confirmed_completions.is_empty()
+            || !joint.seed.terminal_claims.is_empty()
+            || !joint.seed.known_commands.is_empty()
+            || joint.seed.known_order_keys.iter().any(Option::is_some)
+            || joint.seed.branches.iter().any(|branch| {
+                !branch.pending.is_empty()
+                    || !branch.commands.is_empty()
+                    || branch.order_keys.iter().any(Option::is_some)
+            })
+        {
+            return Err("RequiresCausalRefilter: active posterior needs its original seed_law and semantic event references".into());
+        }
+        return Ok(());
+    };
+    if source.time_origin_ns != g.time_origin_ns {
+        return Err("RequiresCausalRefilter: seed model time origin changed".into());
+    }
+    source.model.validate()?;
+    source.law.validate(&source.model)?;
+    source.model.validate_joint(&source.law, &joint.seed)?;
+    let seed_modes = seed_catalog(g)?.modes(g.contract.units().lot)?;
+    if source.law.catalog.len() != seed_modes.len()
+        || source
+            .law
+            .catalog
+            .iter()
+            .zip(&seed_modes)
+            .any(|(a, b)| a.signature != b.signature)
+    {
+        return Err("seed_catalog is not the original posterior law catalog".into());
+    }
+    let model = program.model()?;
+    let runtime = program.joint.as_ref().ok_or("new joint runtime absent")?;
+    let law = &runtime.law;
+    if source.model.dimension != model.dimension
+        || source.model.hidden_states != model.hidden_states
+        || fingerprint(&source.model.hypotheses)? != fingerprint(&model.hypotheses)?
+        || fingerprint(&source.law.delivery)? != fingerprint(&law.delivery)?
+        || fingerprint(&source.law.path_risk)? != fingerprint(&law.path_risk)?
+    {
+        return Err(
+            "RequiresCausalRefilter: posterior parameter, delivery or risk law changed".into(),
+        );
+    }
+    // A coordinate only survives migration when it retains its original field.
+    for (old, new) in seed_map.iter().copied().enumerate() {
+        validate_seed_mode_dynamics(&source.model, &source.law, old, &model, law, new)?;
+        if fingerprint(&(
+            source.law.order_price_fields.get(old),
+            source.law.command_price_fields.get(old),
+        ))? != fingerprint(&(
+            law.order_price_fields.get(new),
+            law.command_price_fields.get(new),
+        ))? {
+            return Err("RequiresCausalRefilter: seed price coordinate semantics changed".into());
+        }
+    }
+    let needed: std::collections::BTreeSet<_> = joint
+        .seed
+        .branches
+        .iter()
+        .flat_map(|branch| branch.pending.iter().map(|pending| pending.event))
+        .collect();
+    let mut supplied = BTreeMap::new();
+    for reference in &source.events {
+        if !needed.contains(&reference.source_event)
+            || supplied
+                .insert(reference.source_event, reference.semantic_sha256.clone())
+                .is_some()
+            || seed_event_identity(&source.model, &source.law, reference.source_event)?
+                != reference.semantic_sha256
+        {
+            return Err(
+                "seed event references must identify exactly the pending source events".into(),
+            );
+        }
+    }
+    if supplied.len() != needed.len() {
+        return Err("pending seed notification lacks a required semantic source reference".into());
+    }
+    let mut targets: BTreeMap<String, usize> = BTreeMap::new();
+    for event in 0..law.events.len() {
+        let identity = seed_event_identity(&model, law, event)?;
+        if targets.insert(identity, event).is_some() {
+            return Err("new law has ambiguous physical event semantic identity".into());
+        }
+    }
+    let mut mapping = BTreeMap::new();
+    for (event, identity) in supplied {
+        let target = targets.get(&identity).ok_or("RequiresCausalRefilter: pending event kernel/reset/wealth/delivery changed; re-filter real causal evidence under the new law")?;
+        mapping.insert(event, *target);
+    }
+    let seed = program.joint_seed.as_mut().ok_or("generated seed absent")?;
+    for branch in &mut seed.branches {
+        for pending in &mut branch.pending {
+            pending.event = *mapping
+                .get(&pending.event)
+                .ok_or("pending event migration absent")?;
+        }
+    }
+    model.validate_joint(law, seed)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalTargetReceipts {
+    pub evidence_sha256: String,
+    pub cancel_rejection_rates_per_theta: Vec<f64>,
+    pub amend_rejection_rates_per_theta: Vec<f64>,
+}
+impl TerminalTargetReceipts {
+    fn validate(&self, hypotheses: usize) -> Result<()> {
+        if self.evidence_sha256.len() != 64
+            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || [
+                &self.cancel_rejection_rates_per_theta,
+                &self.amend_rejection_rates_per_theta,
+            ]
+            .iter()
+            .any(|rates| {
+                rates.len() != hypotheses || rates.iter().any(|r| !r.is_finite() || *r <= 0.0)
+            })
+        {
+            return Err("invalid identified terminal-target rejection law".into());
+        }
+        Ok(())
+    }
+}
+
+/// Identified timing law for a post-only amendment's physical effect and its
+/// terminal cancellation receipt. Venue rules fix the quantity/price trigger;
+/// these rates must come from real evidence, never from a fabricated delay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmendCancellationGeneration {
+    pub evidence_sha256: String,
+    pub activation_rates_per_theta: Vec<f64>,
+    pub receipt_label: String,
+    pub arrival_policy: mm_core::joint::belief_qvi::CompletionArrivalPolicy,
+    pub receipt_rates_per_second: Vec<Vec<f64>>,
+}
+impl AmendCancellationGeneration {
+    fn validate(&self, hypotheses: usize, phases: usize) -> Result<()> {
+        if self.evidence_sha256.len() != 64
+            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.receipt_label.is_empty()
+            || self.activation_rates_per_theta.len() != hypotheses
+            || self
+                .activation_rates_per_theta
+                .iter()
+                .any(|r| !r.is_finite() || *r <= 0.0)
+            || self.receipt_rates_per_second.len() != hypotheses
+            || self.receipt_rates_per_second.iter().any(|row| {
+                row.len() != phases
+                    || row.iter().any(|r| !r.is_finite() || *r < 0.0)
+                    || !row.iter().any(|r| *r > 0.0)
+            })
+        {
+            return Err("invalid identified amendment effect/completion law".into());
+        }
+        Ok(())
+    }
 }
 
 /// Finite IOC law, with all rates in inverse seconds and quantities in contract lots.
@@ -271,6 +627,8 @@ pub struct Generator {
     pub maximum_review_seconds: f64,
     /// Order slots per side.
     pub levels: usize,
+    /// Independent unresolved-command capacity, including waiting DAG children.
+    pub maximum_commands: usize,
     /// Order sizes (lots) a post, an amend or a reduce may use.
     pub order_lots: Vec<i64>,
     pub maximum_inventory_lots: i64,
@@ -294,25 +652,11 @@ pub struct Generator {
     /// effect at the venue, and the post-fill mark displacement (bp,
     /// positive in the order's favour).
     pub queue_ahead_lots: Vec<i64>,
-    pub prepare_seconds: f64,
-    pub send_seconds: f64,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
     /// Largest share (0..1) an own order may hold of the book level it
     /// joins inside the supported action domain (§5.3).
     pub maximum_level_share: f64,
-    /// Ticks between a side's consecutive own orders (final design §1.4,
-    /// §19.2: the scale representation). A side's first order is placed from
-    /// the book's best; each later one exactly this far behind the previous,
-    /// so all of them are priced from one axis per side (the first order's
-    /// edge) and the value domain does not grow with the levels.
-    pub ladder_ticks: i64,
-    /// A1–D2 review, B1: the allowed spacings (ticks) of each later order
-    /// of a side behind the previous one. Every spacing vector (d_1, …,
-    /// d_{L−1}) over this set is an execution state (`SideState::Order::
-    /// gap_ticks`), priced from the side's one axis. Empty: `[ladder_ticks]`.
-    #[serde(default)]
-    pub ladder_spacings: Vec<i64>,
     /// The joint belief over own-execution parameters (review of #132,
     /// item 4): a finite grid of hypotheses θ_i, each scaling the declared
     /// queue-ahead and command delays, with its prior weight. They are the
@@ -368,8 +712,8 @@ pub struct ExecutionHypothesis {
     pub id: String,
     /// Multiplies every rank's declared market volume ahead.
     pub queue_multiplier: f64,
-    /// Multiplies every declared command delay (prepare, send, receipt,
-    /// activation).
+    /// Multiplies declared physical activation and receipt delays. Local
+    /// preparation/send transitions are authoritative deterministic facts.
     pub delay_multiplier: f64,
     /// Multiplies the official mark variance used for the edge OU
     /// dynamics, capturing uncertainty in mark dispersion that changes
@@ -404,8 +748,16 @@ impl Generator {
         {
             return Err("invalid execution hypotheses".into());
         }
+        if self
+            .hypotheses
+            .iter()
+            .any(|h| h.mark_variance_multiplier != 1.0 || h.imbalance_multiplier != 1.0)
+        {
+            return Err("NotIdentified: theta-dependent mark/depth diffusion is not represented by the common diffusion operator".into());
+        }
         let positive = |x: f64| x.is_finite() && x > 0.0;
         if self.levels == 0
+            || self.maximum_commands == 0
             || self.order_lots.is_empty()
             || self.order_lots.iter().any(|l| *l <= 0)
             || self.order_lots.windows(2).any(|w| w[0] >= w[1])
@@ -422,23 +774,9 @@ impl Generator {
             || !positive(self.time_step_seconds)
             || !positive(self.maximum_review_seconds)
             || !positive(self.edge_sampling_seconds)
-            || ![
-                self.prepare_seconds,
-                self.send_seconds,
-                self.receipt_seconds,
-            ]
-            .into_iter()
-            .all(positive)
+            || !positive(self.receipt_seconds)
             || !positive(self.activation_seconds)
             || !(self.maximum_level_share > 0.0 && self.maximum_level_share <= 1.0)
-            || self.ladder_ticks < 1
-            || self.spacings().iter().any(|d| *d < 1)
-            || {
-                let mut d = self.spacings();
-                d.sort_unstable();
-                d.dedup();
-                d.len() != self.spacings().len()
-            }
             || self.activation_seconds > self.receipt_seconds
             // Every finite trade bin is one quantity (edges 2, 3, …, K): the
             // swept volume and the memory jump are then exact; only the
@@ -462,88 +800,51 @@ impl Generator {
         {
             return Err("invalid release generator".into());
         }
+        if let Some(law) = self
+            .joint
+            .as_ref()
+            .and_then(|joint| joint.terminal_target_receipts.as_ref())
+        {
+            law.validate(self.hypotheses.len())?;
+        }
         if let Some(reduce) = self.joint.as_ref().and_then(|joint| joint.reduce.as_ref()) {
             reduce.validate(self)?;
         }
         Ok(())
     }
-    /// Hidden states and the posterior coordinates in front of the
-    /// features. A1–D2 review, B3: the effectiveness of an unacknowledged
-    /// command is a hidden execution state, not the time average r/(a + r)
-    /// (P(live | sent t ago, no receipt) = 1 − e^(−t/a) depends on the
-    /// command's age). Each state k is (hypothesis θ_i, bid bit, ask bit):
-    /// a side's bit is 1 once its in-flight place or cancel has taken effect
-    /// at the venue (hidden transition at rate 1/a), and 0 whenever the
-    /// side has no such command (canonical, `canonical`). The sweep fills a
-    /// latent order exactly when its state says it is live, so a public
-    /// trade with no own fill moves the posterior toward "not yet live".
+    /// Theta is statistical uncertainty only. Command effects live sparsely in branches.
     fn hidden(&self) -> usize {
-        self.hypotheses.len() * 4
-    }
-    /// The hypothesis of hidden state `k`.
-    fn hypothesis_of(k: usize) -> usize {
-        k / 4
-    }
-    /// Effectiveness bit of `side`'s in-flight command in hidden state `k`.
-    fn latent_bit(k: usize, side: i8) -> bool {
-        if side > 0 { k & 2 != 0 } else { k & 1 != 0 }
-    }
-    fn with_bit(k: usize, side: i8, bit: bool) -> usize {
-        let mask = if side > 0 { 2 } else { 1 };
-        if bit { k | mask } else { k & !mask }
-    }
-    /// Hidden state `k` in `mode`: the bit of a side with no in-flight place
-    /// or cancel is cleared (it describes nothing).
-    fn canonical(k: usize, mode: &CatalogMode) -> usize {
-        let mut out = k;
-        for side in [1i8, -1] {
-            if !latent_side(mode, side) {
-                out = Self::with_bit(out, side, false);
-            }
-        }
-        out
+        self.hypotheses.len()
     }
     fn offset(&self) -> usize {
         self.hidden() - 1
     }
     fn dimension(&self) -> usize {
-        self.offset() + 9
+        self.offset() + 2 * self.levels + self.maximum_commands + 7
     }
-    /// Official mark in ticks from Binance markPrice receipts, independent of
-    /// physical order existence. It shares one factor with live quote edges.
-    fn mark_axis(&self) -> usize {
-        self.offset() + 6
+    fn price_axis(&self, side: i8, rank: usize) -> usize {
+        self.offset() + if side > 0 { rank } else { self.levels + rank }
     }
-    fn best_price_axis(&self, side: i8) -> usize {
-        self.offset() + if side > 0 { 7 } else { 8 }
-    }
-    /// Axis of the path-loss resource (`Feature::RiskBudget { index: 0 }`).
-    fn loss_axis(&self) -> usize {
-        self.offset() + 5
-    }
-    /// The one price axis of `side` (its first own order's edge, or the
-    /// book's best edge while it has none); every rank is priced from it,
-    /// rank `r` at `r · ladder_ticks` behind (`EdgeFill::edge_offset_ticks`).
-    fn edge_axis(&self, side: i8, _rank: usize) -> usize {
-        self.offset() + if side > 0 { 0 } else { 1 }
-    }
-    /// The allowed spacings of a side's later orders (B1).
-    fn spacings(&self) -> Vec<i64> {
-        if self.ladder_spacings.is_empty() {
-            vec![self.ladder_ticks]
-        } else {
-            self.ladder_spacings.clone()
-        }
+    fn command_axis(&self, index: usize) -> usize {
+        self.offset() + 2 * self.levels + index
     }
     fn buy_memory(&self) -> usize {
-        self.offset() + 2
+        self.offset() + 2 * self.levels + self.maximum_commands
     }
     fn sell_memory(&self) -> usize {
-        self.offset() + 3
+        self.buy_memory() + 1
     }
-    /// Axis of the book's depth imbalance (`Feature::DepthImbalance`).
     fn imbalance_axis(&self) -> usize {
-        self.offset() + 4
+        self.buy_memory() + 2
+    }
+    fn loss_axis(&self) -> usize {
+        self.buy_memory() + 3
+    }
+    fn mark_axis(&self) -> usize {
+        self.buy_memory() + 4
+    }
+    fn best_price_axis(&self, side: i8) -> usize {
+        self.buy_memory() + if side > 0 { 5 } else { 6 }
     }
     /// Index of an axis among the bound features (the dataset's columns).
     fn feature_index(&self, axis: usize) -> usize {
@@ -556,8 +857,6 @@ impl Generator {
         for a in &mut g.queue_ahead_lots {
             *a = (*a as f64 * h.queue_multiplier).round() as i64;
         }
-        g.prepare_seconds *= h.delay_multiplier;
-        g.send_seconds *= h.delay_multiplier;
         g.receipt_seconds *= h.delay_multiplier;
         g.activation_seconds *= h.delay_multiplier;
         g.mark_variance *= h.mark_variance_multiplier;
@@ -572,57 +871,52 @@ impl Generator {
             .map(|_| (0..=c).map(|k| k as f64 / c as f64).collect())
             .collect()
     }
-    /// The bound coordinates, in axis order.
+    /// Every submitted order and command retains an independent fixed price.
     pub fn features(&self) -> Vec<Feature> {
         let mut features = Vec::new();
-        for side in [1i8, -1] {
-            features.push(Feature::QuoteEdge { side, rank: 0 });
+        for side in [1, -1] {
+            for index in 0..self.levels {
+                features.push(Feature::SlotPrice { side, index });
+            }
         }
-        features.push(Feature::ObservedMemory {
-            channel: 0,
-            basis: 0,
-        });
-        features.push(Feature::ObservedMemory {
-            channel: 1,
-            basis: 0,
-        });
-        features.push(Feature::DepthImbalance {
-            levels: self.imbalance_levels,
-        });
-        features.push(Feature::RiskBudget { index: 0 });
-        features.push(Feature::MarkPrice);
-        features.push(Feature::BestBid);
-        features.push(Feature::BestAsk);
+        for index in 0..self.maximum_commands {
+            features.push(Feature::CommandPrice { index });
+        }
+        features.extend([
+            Feature::ObservedMemory {
+                channel: 0,
+                basis: 0,
+            },
+            Feature::ObservedMemory {
+                channel: 1,
+                basis: 0,
+            },
+            Feature::DepthImbalance {
+                levels: self.imbalance_levels,
+            },
+            Feature::RiskBudget { index: 0 },
+            Feature::MarkPrice,
+            Feature::BestBid,
+            Feature::BestAsk,
+        ]);
         features
     }
     fn observation(&self) -> Vec<FeatureObservation> {
-        let mut rules = vec![FeatureObservation::Conditioned; 2];
-        rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
-        rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
-        rules.push(FeatureObservation::Conditioned);
-        rules.push(FeatureObservation::Predicted { tolerance: 0.0 });
-        rules.push(FeatureObservation::Conditioned);
-        rules.push(FeatureObservation::Conditioned);
-        rules.push(FeatureObservation::Conditioned);
+        let mut rules =
+            vec![FeatureObservation::Conditioned; 2 * self.levels + self.maximum_commands];
+        rules.extend([
+            FeatureObservation::Predicted { tolerance: 0.0 },
+            FeatureObservation::Predicted { tolerance: 0.0 },
+            FeatureObservation::Conditioned,
+            FeatureObservation::Predicted { tolerance: 0.0 },
+            FeatureObservation::Conditioned,
+            FeatureObservation::Conditioned,
+            FeatureObservation::Conditioned,
+        ]);
         rules
     }
     fn catalog(&self) -> Result<Catalog> {
-        let mut sides = vec![1i8; self.levels];
-        sides.extend(vec![-1i8; self.levels]);
-        let mut catalog = Catalog {
-            sides,
-            order_lots: self.order_lots.clone(),
-            minimum_inventory_lots: -self.maximum_inventory_lots,
-            maximum_inventory_lots: self.maximum_inventory_lots,
-            structured_modes: vec![],
-            gaps: if self.levels > 1 {
-                self.spacings()
-            } else {
-                vec![]
-            },
-        };
-        catalog.structured_modes = catalog.sequential_modes()?;
-        Ok(catalog)
+        Ok(build_graph(self)?.catalog)
     }
     /// Identity of the declared post-fill displacement prior the release
     /// books its own fills with (`compile::AdverseSelection`).
@@ -672,11 +966,12 @@ impl Generator {
             .ok_or("joint generation contract missing")?
             .seed;
         mm_core::joint::belief_qvi::model_instant_ns(self.time_origin_ns, seed.time)?;
-        let modes = self.catalog()?.modes(self.contract.units().lot)?;
+        let modes = seed_catalog(self)?.modes(self.contract.units().lot)?;
         let tick = self.contract.units().tick as f64;
         let check = |mode: usize,
                      coordinates: &[f64],
-                     keys: &[Option<mm_core::joint::belief_qvi::JointOrderBinding>]|
+                     keys: &[Option<mm_core::joint::belief_qvi::JointOrderBinding>],
+                     commands: &[mm_core::joint::belief_qvi::JointCommandBinding]|
          -> Result<()> {
             if coordinates.len() != self.dimension()
                 || coordinates.iter().any(|x| !x.is_finite())
@@ -695,28 +990,49 @@ impl Generator {
             }
             let catalog = modes.get(mode).ok_or("joint seed mode outside catalog")?;
             for side in [1_i8, -1] {
-                let orders = live(catalog, side);
-                let implied = coordinates[self.mark_axis()]
-                    - f64::from(side) * coordinates[self.edge_axis(side, 0)];
-                let expected = if let Some((slot, _)) = orders.first() {
+                for (rank, (slot, _)) in live(catalog, side).iter().enumerate() {
                     let binding = keys
                         .get(*slot)
                         .and_then(Option::as_ref)
-                        .ok_or("joint seed live quote identity absent")?;
-                    binding.price_atoms.map(|price| price as f64 / tick)
-                } else {
-                    Some(coordinates[self.best_price_axis(side)])
-                };
-                if implied <= 0.0
-                    || expected.is_some_and(|price| {
-                        (price - implied).abs()
-                            > 32.0 * f64::EPSILON * price.abs().max(implied.abs()).max(1.0)
-                    })
-                {
-                    return Err(
-                        "joint seed quote edge disagrees with submitted limit or independent BBO"
-                            .into(),
-                    );
+                        .ok_or("joint seed active order identity absent")?;
+                    let atoms = binding
+                        .price_atoms
+                        .ok_or("joint seed submitted price absent")?;
+                    let actual = coordinates[self.price_axis(side, rank)];
+                    if atoms <= 0
+                        || atoms % self.contract.units().tick != 0
+                        || atoms.unsigned_abs() > (1_u64 << 53)
+                        || actual != atoms as f64 / tick
+                    {
+                        return Err(
+                            "joint seed independent order price disagrees with submitted limit"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            if commands.len() != catalog.commands.len() {
+                return Err("joint seed command bindings differ from catalog".into());
+            }
+            for (index, command) in catalog.commands.iter().enumerate() {
+                if command.action.has_price() {
+                    let result = commands[index]
+                        .result
+                        .as_ref()
+                        .ok_or("joint seed priced command result identity absent")?;
+                    let atoms = result
+                        .price_atoms
+                        .ok_or("joint seed frozen command price absent")?;
+                    let actual = coordinates[self.command_axis(index)];
+                    if atoms <= 0
+                        || atoms % self.contract.units().tick != 0
+                        || atoms.unsigned_abs() > (1_u64 << 53)
+                        || actual != atoms as f64 / tick
+                    {
+                        return Err(
+                            "joint seed command price differs from immutable result limit".into(),
+                        );
+                    }
                 }
             }
             Ok(())
@@ -725,12 +1041,14 @@ impl Generator {
             seed.known_mode,
             &seed.known_coordinates,
             &seed.known_order_keys,
+            &seed.known_commands,
         )?;
         for branch in &seed.branches {
             check(
                 branch.state.mode,
                 &branch.state.coordinates,
                 &branch.order_keys,
+                &branch.commands,
             )?;
         }
         Ok(())
@@ -787,9 +1105,6 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
     Ok(sha256(
         &serde_json::to_vec(value).map_err(|e| e.to_string())?,
     ))
-}
-fn side_tag(side: i8) -> &'static str {
-    if side > 0 { "bid" } else { "ask" }
 }
 
 /// What the generator takes from the fits.
@@ -904,242 +1219,1261 @@ fn live(mode: &CatalogMode, side: i8) -> Vec<(usize, SideState)> {
         .map(|(i, (_, state))| (i, *state))
         .collect()
 }
-fn side_busy(mode: &CatalogMode, side: i8) -> bool {
-    mode.sides
-        .iter()
-        .any(|(s, state)| *s == side && state.command().is_some())
+use mm_core::joint::belief_qvi::{CommandActivationBinding, CommandEffect};
+
+fn seed_catalog(g: &Generator) -> Result<Catalog> {
+    let joint = g
+        .joint
+        .as_ref()
+        .ok_or("joint generation contract missing")?;
+    if joint.seed_catalog.is_empty() {
+        return Err("explicit actual seed catalog missing".into());
+    }
+    let mut sides = vec![1; g.levels];
+    sides.extend(vec![-1; g.levels]);
+    let catalog = Catalog {
+        sides,
+        order_lots: g.order_lots.clone(),
+        minimum_inventory_lots: -g.maximum_inventory_lots,
+        maximum_inventory_lots: g.maximum_inventory_lots,
+        structured_modes: joint.seed_catalog.clone(),
+        gaps: vec![],
+    };
+    catalog.modes(g.contract.units().lot)?;
+    Ok(catalog)
 }
-/// Whether `side` has an in-flight place or cancel whose venue effect is
-/// hidden (the state the B3 effectiveness bit describes).
-fn latent_side(mode: &CatalogMode, side: i8) -> bool {
-    mode.sides.iter().any(|(s, state)| {
-        *s == side
-            && matches!(
-                state,
-                SideState::Order {
-                    pending: OrderPending::Place(CommandStatus::Attempted)
-                        | OrderPending::Cancel(CommandStatus::Attempted),
-                    ..
+fn affine_axis(g: &Generator, axis: usize) -> Affine {
+    let mut a = constant(0.0, g.dimension());
+    a.coefficients[axis] = 1.0;
+    a
+}
+fn mode_state(mode: &CatalogMode) -> CatalogState {
+    mm_core::joint::parametric::catalog_mode_state(mode)
+}
+fn order_slot(state: &CatalogState, order: &CatalogOrderRef) -> Option<usize> {
+    mm_core::joint::parametric::catalog_order_slot(state, order)
+}
+#[derive(Clone)]
+struct Transition {
+    state: CatalogState,
+    slots: Vec<Option<usize>>,
+    commands: Vec<Option<usize>>,
+    order_prices: Vec<Option<Affine>>,
+    command_prices: Vec<Option<Affine>>,
+    source_price_axes: Vec<usize>,
+}
+impl Transition {
+    fn new(g: &Generator, mode: &CatalogMode) -> Self {
+        let mut prices = vec![None; mode.sides.len()];
+        for side in [1, -1] {
+            for (rank, (slot, _)) in live(mode, side).iter().enumerate() {
+                prices[*slot] = Some(affine_axis(g, g.price_axis(side, rank)));
+            }
+        }
+        Self {
+            source_price_axes: prices
+                .iter()
+                .filter_map(Option::as_ref)
+                .flat_map(|price| {
+                    price
+                        .coefficients
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| (*v != 0.0).then_some(i))
+                })
+                .chain(
+                    mode.commands
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| c.action.has_price().then_some(g.command_axis(i))),
+                )
+                .collect(),
+            state: mode_state(mode),
+            slots: (0..mode.sides.len())
+                .map(|i| matches!(mode.sides[i].1, SideState::Order { .. }).then_some(i))
+                .collect(),
+            commands: (0..mode.commands.len()).map(Some).collect(),
+            order_prices: prices,
+            command_prices: mode
+                .commands
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    c.action
+                        .has_price()
+                        .then(|| affine_axis(g, g.command_axis(i)))
+                })
+                .collect(),
+        }
+    }
+    fn mutate(
+        &mut self,
+        f: impl FnOnce(&mut mm_core::joint::parametric::CatalogTransport) -> Result<()>,
+    ) -> Result<()> {
+        use mm_core::joint::parametric::{CatalogPriceSource, CatalogTransport};
+        let mode = CatalogMode {
+            name: String::new(),
+            signature: String::new(),
+            inventory_lots: self.state.inventory_lots,
+            sides: self.state.sides.clone(),
+            commands: self.state.commands.clone(),
+        };
+        let mut transport = CatalogTransport::from_mode(&mode);
+        f(&mut transport)?;
+        let resolve = |source: Option<CatalogPriceSource>| {
+            source.and_then(|source| match source {
+                CatalogPriceSource::OrderSlot(index) => {
+                    self.order_prices.get(index).cloned().flatten()
                 }
-            )
-    })
-}
-/// Whether an order of this state is live at the venue when a trade
-/// arrives, given its side's hidden effectiveness bit (A1–D2 review, B3;
-/// the time average r/(a + r) it replaces is not the conditional
-/// probability at a given command age). A sent place is live once it has
-/// taken effect, a sent cancel's order until the cancel has. A prepared
-/// place is not sent; a resting order, one with an amend in flight (live
-/// at its old quantity) and one whose cancel is not sent are live. A
-/// reduce is a reduce-only IOC: it trades on arrival (`program`'s taker
-/// fill) and never rests, so no aggressor sweeps it.
-fn is_live(state: &SideState, effective: bool) -> bool {
-    match state {
-        SideState::Order { pending, .. } => match pending {
-            OrderPending::Resting
-            | OrderPending::Amend { .. }
-            | OrderPending::Cancel(CommandStatus::Waiting | CommandStatus::Prepared) => true,
-            OrderPending::Place(CommandStatus::Attempted) => effective,
-            OrderPending::Cancel(CommandStatus::Attempted) => !effective,
-            _ => false,
-        },
-        _ => false,
+                CatalogPriceSource::Command(index) => {
+                    self.command_prices.get(index).cloned().flatten()
+                }
+                CatalogPriceSource::NewCommand(_) => None,
+            })
+        };
+        let order_prices = transport
+            .order_price_sources
+            .iter()
+            .map(|source| resolve(*source))
+            .collect();
+        let command_prices = transport
+            .command_price_sources
+            .iter()
+            .map(|source| resolve(*source))
+            .collect();
+        self.order_prices = order_prices;
+        self.command_prices = command_prices;
+        self.slots = transport
+            .destination_slots
+            .iter()
+            .map(|from| from.and_then(|i| self.slots[i]))
+            .collect();
+        self.commands = transport
+            .destination_commands
+            .iter()
+            .map(|from| from.and_then(|i| self.commands[i]))
+            .collect();
+        self.state = transport.state;
+        Ok(())
+    }
+    fn remove_order(&mut self, slot: usize) -> Result<()> {
+        self.mutate(|transport| transport.remove_order(slot))
+    }
+    fn normalize(&mut self) {
+        self.mutate(|transport| {
+            transport.normalize();
+            Ok(())
+        })
+        .expect("normalization has no failure branch");
+    }
+    fn set_status(&mut self, index: usize, status: CommandStatus) -> Result<()> {
+        self.mutate(|transport| transport.set_status(index, status))
+    }
+    fn prepare(&mut self, index: usize) -> Result<()> {
+        self.mutate(|transport| transport.prepare(index))
+    }
+    fn confirm(&mut self, index: usize) -> Result<()> {
+        self.mutate(|transport| transport.confirm(index))
+    }
+    fn abandon(&mut self, index: usize) -> Result<()> {
+        self.mutate(|transport| transport.abandon(index))
+    }
+    fn reject(&mut self, index: usize) -> Result<()> {
+        self.mutate(|transport| transport.reject(index))
+    }
+    fn reset(&self, g: &Generator, destination: usize) -> Reset {
+        let d = g.dimension();
+        let mut reset = identity(destination, d);
+        reset.couplings = vec![vec![0.0; d]; d];
+        for axis in &self.source_price_axes {
+            reset.scale[*axis] = 0.0;
+        }
+        let mut assign = |axis: usize, value: Option<&Affine>| {
+            let Some(value) = value else { return };
+            reset.scale[axis] = 0.0;
+            reset.shift[axis] = value.intercept;
+            reset.couplings[axis] = value.coefficients.clone();
+        };
+        for side in [1, -1] {
+            for (rank, (slot, _)) in self
+                .state
+                .sides
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, _))| *s == side)
+                .enumerate()
+            {
+                assign(g.price_axis(side, rank), self.order_prices[slot].as_ref());
+            }
+        }
+        for i in 0..g.maximum_commands {
+            assign(
+                g.command_axis(i),
+                self.command_prices.get(i).and_then(Option::as_ref),
+            );
+        }
+        reset
     }
 }
-fn remaining_lots(state: &SideState) -> i64 {
-    match state {
-        SideState::Order {
-            total_lots,
-            filled_lots,
-            ..
-        } => total_lots - filled_lots,
-        _ => 0,
-    }
+#[derive(Clone)]
+struct ActionDraft {
+    id: String,
+    commands: Vec<TemplateCommand>,
+    transition: Transition,
+    destination: usize,
 }
-/// One aggressor volume v of trade bin `bin` swept across the own orders
-/// of the side it hits, once (review of #132, item 3): order r starts to
-/// fill when v passes c_r = (market volume ahead of its rank) + (remaining
-/// lots of the live own orders at better ranks) and takes f_r = min(q_r,
-/// (v − c_r)⁺). A latent order (an unacknowledged command, at most one per
-/// side under the sequential catalog) is live as the side's hidden
-/// effectiveness bit `effective` says (`is_live`); one not live neither
-/// fills nor consumes volume. Returns every fill vector (lots per rank)
-/// with its probability given that hidden state (the no-fill vector
-/// included).
-#[allow(clippy::too_many_arguments)]
-fn sweep(
-    g: &Generator,
-    p: &Parameters,
+#[derive(Clone)]
+struct ProgressDraft {
+    label: String,
+    transition: Transition,
+    destination: usize,
+    rates: Vec<f64>,
+    guard: Vec<(usize, CommandEffect)>,
+}
+#[derive(Clone)]
+struct LocalDraft {
+    command: usize,
+    status: CommandStatus,
+    transition: Transition,
+    destination: usize,
+}
+#[derive(Clone)]
+struct PhysicalDraft {
+    label: String,
+    base: String,
     channel: usize,
     bin: usize,
-    orders: &[(usize, SideState)],
-    side: i8,
-    inventory: i64,
-    effective: bool,
-) -> Result<Vec<(Vec<i64>, f64)>> {
-    let edges = &g.schema.trade_lots;
-    let latent = orders
-        .iter()
-        .filter(|(_, st)| is_live(st, true) != is_live(st, false))
-        .count();
-    if latent > 1 {
-        return Err("more than one unacknowledged command on one side".into());
+    transition: Transition,
+    destination: usize,
+    guard: Vec<(usize, CommandEffect)>,
+    priority: Vec<usize>,
+    fills: Vec<(usize, i64, Option<usize>)>,
+    probabilities: Vec<f64>,
+    ioc: Option<(usize, usize, ReduceOutcome)>,
+    amend_cancel: Option<(usize, usize)>,
+    price_guard: Vec<mm_core::joint::belief_qvi::JointPriceGuard>,
+}
+struct ReachableGraph {
+    catalog: Catalog,
+    modes: Vec<CatalogMode>,
+    actions: Vec<Vec<ActionDraft>>,
+    progress: Vec<Vec<ProgressDraft>>,
+    physical: Vec<Vec<PhysicalDraft>>,
+    local: Vec<Vec<LocalDraft>>,
+    seed_map: Vec<usize>,
+}
+fn bounded_push<T>(out: &mut Vec<T>, item: T, maximum: usize, kind: &str) -> Result<()> {
+    if out.len() >= maximum {
+        return Err(format!(
+            "{kind} capacity {maximum} exceeded; full supported domain was not truncated"
+        ));
     }
-    let combos: Vec<(Vec<bool>, f64)> = vec![(
-        orders
+    out.push(item);
+    Ok(())
+}
+fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result<Vec<ActionDraft>> {
+    let joint = g
+        .joint
+        .as_ref()
+        .ok_or("joint generation contract missing")?;
+    let available = g
+        .maximum_commands
+        .checked_sub(mode.commands.len())
+        .ok_or("seed unresolved command capacity exceeded")?;
+    if available == 0
+        || mode
+            .commands
             .iter()
-            .map(|(_, st)| is_live(st, effective))
-            .collect(),
-        1.0,
-    )];
-    // P(v ≥ x) under the bin's law.
-    let survival = |x: i64| -> f64 {
-        if x <= 1 {
-            1.0
-        } else {
-            passes(p, channel, bin, edges, x - 1)
-        }
-    };
-    let mut out: BTreeMap<Vec<i64>, f64> = BTreeMap::new();
-    for (live_now, weight) in combos {
-        let mut ahead_own = 0;
-        // A reduce-only order fills only up to the inventory it reduces
-        // (the venue refuses the rest), shared by the side's reduce orders.
-        let mut reducible = (-i64::from(side) * inventory).max(0);
-        let mut starts: Vec<Option<(i64, i64)>> = vec![None; orders.len()];
-        for (r, (_, state)) in orders.iter().enumerate() {
-            if !live_now[r] {
-                continue;
-            }
-            let mut q = remaining_lots(state);
-            if matches!(
-                state,
-                SideState::Order {
-                    reduce_only: true,
-                    ..
-                }
-            ) {
-                q = q.min(reducible);
-                reducible -= q;
-            }
-            starts[r] = Some((g.queue_ahead_lots[r] + ahead_own, q));
-            ahead_own += q;
-        }
-        let mut breaks: Vec<i64> = starts
-            .iter()
-            .flatten()
-            .flat_map(|&(c, q)| (1..=q).map(move |k| c + k))
-            .collect();
-        breaks.sort_unstable();
-        breaks.dedup();
-        let fills_at = |v: i64| -> Vec<i64> {
-            starts
-                .iter()
-                .map(|s| s.map_or(0, |(c, q)| (v - c).clamp(0, q)))
-                .collect()
-        };
-        // v below the first break: nothing fills.
-        let mut lower = 1_i64;
-        let mut segments = vec![(lower, breaks.first().copied())];
-        for (i, &x) in breaks.iter().enumerate() {
-            lower = x;
-            segments.push((lower, breaks.get(i + 1).copied()));
-        }
-        for (from, to) in segments {
-            let mass = survival(from) - to.map_or(0.0, survival);
-            if mass > 0.0 {
-                *out.entry(fills_at(from)).or_insert(0.0) += weight * mass;
-            }
-        }
-    }
-    Ok(out.into_iter().collect())
-}
-/// Price-axis reset of `side` after the live orders at the listed ranks
-/// leave: survivors move up, the vacated ranks take the departing first
-/// rank's edge (the level just traded through; the next batch conditions
-/// them on the real touch).
-/// Price-axis reset of `side` after the live orders at the listed ranks
-/// leave (ladder: one axis per side, the first order's edge). Orders leave
-/// from the front (fills take price priority) or the back (a cancel of the
-/// last); survivors keep their ladder. After `j` front orders leave, the
-/// new first order is `j · ladder_ticks` behind: the axis moves by that.
-/// When every order leaves, the axis keeps the departing first order's
-/// edge (the next batch conditions it on the book). Any other removal would
-/// break the ladder: an error.
-fn remap(
-    g: &Generator,
-    reset: &mut Reset,
-    side: i8,
-    orders: &[(usize, SideState)],
-    gone: &[usize],
-) -> Result<()> {
-    let live_count = orders.len();
-    let axis = g.edge_axis(side, 0);
-    let mut sorted = gone.to_vec();
-    sorted.sort_unstable();
-    let prefix = sorted.iter().enumerate().all(|(i, r)| i == *r);
-    let suffix = sorted
-        .iter()
-        .rev()
-        .enumerate()
-        .all(|(i, r)| *r + 1 + i == live_count);
-    if prefix && sorted.len() < live_count {
-        reset.shift[axis] += rank_offsets(orders)[sorted.len()] as f64;
-        Ok(())
-    } else if prefix || suffix {
-        Ok(())
-    } else {
-        Err("an order left the middle of a ladder".into())
-    }
-}
-
-/// Ticks each live order of a side (in rank order) sits behind the side's
-/// first: the running sum of the later orders' spacings (B1).
-fn rank_offsets(orders: &[(usize, SideState)]) -> Vec<i64> {
-    let mut total = 0;
-    orders
-        .iter()
-        .enumerate()
-        .map(|(rank, (_, state))| {
-            if rank > 0
-                && let SideState::Order { gap_ticks, .. } = state
-            {
-                total += gap_ticks;
-            }
-            total
-        })
-        .collect()
-}
-/// After the live orders at ranks `gone` leave, the first survivor becomes
-/// the side's first order: its spacing is 0 (the axis moved by its offset,
-/// `remap`); every later survivor keeps its spacing behind its neighbour.
-fn rebase(sides: &mut [(i8, SideState)], orders: &[(usize, SideState)], gone: &[usize]) {
-    if let Some((slot, _)) = orders
-        .iter()
-        .enumerate()
-        .find(|(rank, _)| !gone.contains(rank))
-        .map(|(_, o)| *o)
-        && let SideState::Order { gap_ticks, .. } = &mut sides[slot].1
+            .any(|command| command.status == CommandStatus::Unknown)
     {
-        *gap_ticks = 0;
+        return Ok(vec![]);
     }
-}
-
-fn align_empty_quote_edges(g: &Generator, destination: &CatalogMode, reset: &mut Reset) {
-    for side in [1i8, -1] {
-        if !live(destination, side).is_empty() {
+    let cmd = |action| TemplateCommand {
+        after_ack: vec![],
+        action,
+        wealth_links: vec![],
+    };
+    let prices = |side| {
+        g.post_offsets
+            .iter()
+            .map(|offset| Price {
+                axis: g.best_price_axis(side),
+                offset_ticks: i64::from(side) * offset,
+                behind_slot: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut groups: Vec<Vec<Vec<TemplateCommand>>> = Vec::new();
+    for side in [1, -1] {
+        let orders = live(mode, side);
+        for (rank, (_, state)) in orders.iter().enumerate() {
+            let SideState::Order {
+                filled_lots,
+                pending: OrderPending::Resting,
+                reduce_only,
+                ..
+            } = state
+            else {
+                continue;
+            };
+            let slot = Slot { side, index: rank };
+            let cancel = cmd(TemplateAction::Cancel { slot: slot.clone() });
+            let mut choices = vec![vec![], vec![cancel.clone()]];
+            if !reduce_only {
+                for lots in &g.order_lots {
+                    for price in prices(side) {
+                        if *lots > *filled_lots {
+                            choices.push(vec![cmd(TemplateAction::Amend {
+                                slot: slot.clone(),
+                                price: price.clone(),
+                                total_lots: *lots,
+                            })]);
+                        }
+                        let mut post = cmd(TemplateAction::Post {
+                            side,
+                            price: price.clone(),
+                            lots: *lots,
+                        });
+                        post.after_ack = vec![0];
+                        choices.push(vec![cancel.clone(), post]);
+                        if orders.len() < g.levels {
+                            choices.push(vec![
+                                cmd(TemplateAction::Post {
+                                    side,
+                                    price,
+                                    lots: *lots,
+                                }),
+                                cancel.clone(),
+                            ]);
+                        }
+                    }
+                }
+                for lots in &g.order_lots {
+                    if *lots > *filled_lots {
+                        choices.push(vec![cmd(TemplateAction::Amend {
+                            slot: slot.clone(),
+                            price: Price {
+                                axis: g.price_axis(side, rank),
+                                offset_ticks: 0,
+                                behind_slot: None,
+                            },
+                            total_lots: *lots,
+                        })]);
+                    }
+                }
+            }
+            groups.push(choices);
+        }
+        for _ in orders.len()..g.levels {
+            let mut choices = vec![vec![]];
+            for lots in &g.order_lots {
+                for price in prices(side) {
+                    choices.push(vec![cmd(TemplateAction::Post {
+                        side,
+                        price,
+                        lots: *lots,
+                    })]);
+                }
+            }
+            if let Some(reduce) = &joint.reduce {
+                for scope in reduce.scopes.iter().filter(|scope| {
+                    scope.inventory_lots == mode.inventory_lots && scope.side == side
+                }) {
+                    choices.push(vec![cmd(TemplateAction::Reduce {
+                        side,
+                        lots: scope.order_lots,
+                        price: Price {
+                            axis: g.best_price_axis(side),
+                            offset_ticks: i64::from(side) * g.reduce_cross_ticks,
+                            behind_slot: None,
+                        },
+                    })]);
+                }
+            }
+            groups.push(choices);
+        }
+    }
+    let mut plans = vec![Vec::<TemplateCommand>::new()];
+    for choices in groups {
+        let mut next = Vec::new();
+        for prefix in &plans {
+            for choice in &choices {
+                if prefix.len() + choice.len() > available {
+                    continue;
+                }
+                let mut plan = prefix.clone();
+                let offset = plan.len();
+                plan.extend(choice.iter().cloned().map(|mut c| {
+                    for dependency in &mut c.after_ack {
+                        *dependency += offset;
+                    }
+                    c
+                }));
+                bounded_push(
+                    &mut next,
+                    plan,
+                    joint
+                        .options
+                        .maximum_actions
+                        .checked_add(1)
+                        .ok_or("action capacity overflow")?,
+                    "joint action enumeration",
+                )?;
+            }
+        }
+        plans = next;
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for commands in plans {
+        if commands.is_empty() {
             continue;
         }
-        let edge = g.edge_axis(side, 0);
-        if reset.couplings.is_empty() {
-            reset.couplings = vec![vec![0.0; g.dimension()]; g.dimension()];
+        let key = fingerprint(&commands)?;
+        if !seen.insert(key.clone()) {
+            continue;
         }
-        reset.scale[edge] = 0.0;
-        reset.shift[edge] = 0.0;
-        reset.couplings[edge].fill(0.0);
-        reset.couplings[edge][g.mark_axis()] = f64::from(side);
-        reset.couplings[edge][g.best_price_axis(side)] = -f64::from(side);
+        let state = match catalog.after(mode, &commands) {
+            Ok(state) => state,
+            Err(error)
+                if error.contains("no empty slot")
+                    || error.contains("beyond the execution catalog inventory")
+                    || error.contains("combined same-side orders") =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let mut transition = Transition::new(g, mode);
+        transition.state = state;
+        for (index, command) in commands.iter().enumerate() {
+            let absolute = mode.commands.len() + index;
+            let price = match &command.action {
+                TemplateAction::Post { price, .. }
+                | TemplateAction::Amend { price, .. }
+                | TemplateAction::Reduce { price, .. } => {
+                    let mut a = affine_axis(g, price.axis);
+                    a.intercept = price.offset_ticks as f64;
+                    Some(a)
+                }
+                _ => None,
+            };
+            transition.commands.push(None);
+            transition.command_prices.push(price.clone());
+            if let Some(slot) = order_slot(
+                &transition.state,
+                transition.state.commands[absolute].action.order(),
+            ) {
+                if matches!(
+                    command.action,
+                    TemplateAction::Post { .. } | TemplateAction::Reduce { .. }
+                ) && command.after_ack.is_empty()
+                {
+                    transition.slots[slot] = None;
+                    transition.order_prices[slot] = price;
+                }
+            }
+        }
+        transition.normalize();
+        bounded_push(
+            &mut out,
+            ActionDraft {
+                id: format!("joint-{}", &key[..24]),
+                commands,
+                transition,
+                destination: 0,
+            },
+            joint.options.maximum_actions,
+            "joint action",
+        )?;
     }
+    Ok(out)
+}
+fn local_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<LocalDraft>> {
+    let mut out = Vec::new();
+    for (command, intent) in mode.commands.iter().enumerate() {
+        if matches!(
+            intent.status,
+            CommandStatus::Waiting | CommandStatus::Prepared
+        ) {
+            let mut transition = Transition::new(g, mode);
+            transition.abandon(command)?;
+            out.push(LocalDraft {
+                command,
+                status: CommandStatus::Abandoned,
+                transition,
+                destination: 0,
+            });
+        }
+        let mut transition = Transition::new(g, mode);
+        let status = match intent.status {
+            CommandStatus::Waiting if intent.after_ack.is_empty() => {
+                transition.prepare(command)?;
+                CommandStatus::Prepared
+            }
+            CommandStatus::Prepared => {
+                transition.set_status(command, CommandStatus::Attempted)?;
+                CommandStatus::Attempted
+            }
+            CommandStatus::Attempted => {
+                transition.set_status(command, CommandStatus::Unknown)?;
+                CommandStatus::Unknown
+            }
+            _ => continue,
+        };
+        transition.normalize();
+        out.push(LocalDraft {
+            command,
+            status,
+            transition,
+            destination: 0,
+        });
+    }
+    Ok(out)
+}
+fn amend_price_guard(
+    g: &Generator,
+    command: usize,
+    crosses: bool,
+) -> mm_core::joint::belief_qvi::JointPriceGuard {
+    mm_core::joint::belief_qvi::JointPriceGuard::CommandCrossesBook {
+        command,
+        best_bid_axis: g.best_price_axis(1),
+        best_ask_axis: g.best_price_axis(-1),
+        crosses,
+    }
+}
+fn amendment_below_physical_fills(mode: &CatalogMode, command: &CatalogCommand) -> bool {
+    let CatalogCommandAction::Amend { total_lots, .. } = command.action else {
+        return false;
+    };
+    order_slot(&mode_state(mode), command.action.order()).is_some_and(|slot| {
+        matches!(mode.sides[slot].1, SideState::Order { filled_lots, .. } if total_lots <= filled_lots)
+    })
+}
+fn progress_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<ProgressDraft>> {
+    let mut out = Vec::new();
+    let joint = g.joint.as_ref().ok_or("joint generation contract absent")?;
+    for (index, command) in mode.commands.iter().enumerate() {
+        if !matches!(
+            command.status,
+            CommandStatus::Attempted | CommandStatus::Unknown
+        ) || matches!(command.action, CatalogCommandAction::Reduce { .. })
+        {
+            continue;
+        }
+        let terminal_target = matches!(command.action.order(), CatalogOrderRef::Absent { .. })
+            && matches!(
+                command.action,
+                CatalogCommandAction::Cancel { .. } | CatalogCommandAction::Amend { .. }
+            );
+        let filled_amend = amendment_below_physical_fills(mode, command);
+        if filled_amend {
+            // Binance terminates this amendment's old order at physical effect;
+            // its completion event, not a rejection, owns the eventual receipt.
+            continue;
+        }
+        if terminal_target {
+            let law = joint.terminal_target_receipts.as_ref().ok_or("NotIdentified: reachable terminal-target request lacks an explicit rejection receipt law")?;
+            let rates = if matches!(command.action, CatalogCommandAction::Cancel { .. }) {
+                law.cancel_rejection_rates_per_theta.clone()
+            } else {
+                law.amend_rejection_rates_per_theta.clone()
+            };
+            let mut transition = Transition::new(g, mode);
+            transition.reject(index)?;
+            out.push(ProgressDraft {
+                label: format!("rejected-{index}"),
+                transition,
+                destination: 0,
+                rates,
+                guard: vec![(index, CommandEffect::NotEffective)],
+            });
+            let mut success = Transition::new(g, mode);
+            success.confirm(index)?;
+            out.push(ProgressDraft {
+                label: format!("receipt-{index}"),
+                transition: success,
+                destination: 0,
+                rates: g
+                    .hypotheses
+                    .iter()
+                    .map(|theta| 1.0 / (g.receipt_seconds * theta.delay_multiplier))
+                    .collect(),
+                guard: vec![(index, CommandEffect::Effective)],
+            });
+        } else {
+            let mut transition = Transition::new(g, mode);
+            transition.confirm(index)?;
+            out.push(ProgressDraft {
+                label: format!("receipt-{index}"),
+                transition,
+                destination: 0,
+                rates: g
+                    .hypotheses
+                    .iter()
+                    .map(|theta| 1.0 / (g.receipt_seconds * theta.delay_multiplier))
+                    .collect(),
+                guard: vec![(index, CommandEffect::Effective)],
+            });
+        }
+    }
+    Ok(out)
+}
+/// Internal closure for a known request targeting an order that completed
+/// physically before its notification. These states expose no extra actions.
+fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<CatalogState>> {
+    let joint = g.joint.as_ref().ok_or("joint generation contract absent")?;
+    if mode.commands.len() >= g.maximum_commands {
+        return Ok(vec![]);
+    }
+    let absent = mode
+        .commands
+        .iter()
+        .filter_map(|c| match c.action.order() {
+            CatalogOrderRef::Absent { index } => Some(index + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for side in [1, -1] {
+        for (rank, (slot, _)) in live(mode, side).iter().enumerate() {
+            let SideState::Order {
+                filled_lots,
+                pending: OrderPending::Resting,
+                ..
+            } = mode.sides[*slot].1
+            else {
+                continue;
+            };
+            for total_lots in g
+                .order_lots
+                .iter()
+                .copied()
+                .filter(|total| *total <= filled_lots)
+            {
+                let command = CatalogCommand {
+                    action: CatalogCommandAction::Amend {
+                        order: CatalogOrderRef::Active { side, index: rank },
+                        side,
+                        generation_offset: 0,
+                        new_generation_offset: 1,
+                        total_lots,
+                    },
+                    status: CommandStatus::Prepared,
+                    after_ack: vec![],
+                };
+                let mut transport = CatalogTransport::from_mode(mode);
+                transport.append_commands(&[command])?;
+                bounded_push(
+                    &mut out,
+                    transport.state,
+                    joint.options.maximum_actions,
+                    "filled-target amendment closure",
+                )?;
+            }
+        }
+        if joint.terminal_target_receipts.is_none() {
+            continue;
+        }
+        for target in 0..=absent {
+            let order = CatalogOrderRef::Absent { index: target };
+            if mode
+                .commands
+                .iter()
+                .any(|command| command.action.order() == &order && command.action.side() != side)
+            {
+                continue;
+            }
+            let cancel = CatalogCommand {
+                action: CatalogCommandAction::Cancel {
+                    order: order.clone(),
+                    side,
+                    generation_offset: 0,
+                },
+                status: CommandStatus::Prepared,
+                after_ack: vec![],
+            };
+            let mut bundles = vec![vec![cancel.clone()]];
+            for lots in &g.order_lots {
+                bundles.push(vec![CatalogCommand {
+                    action: CatalogCommandAction::Amend {
+                        order: order.clone(),
+                        side,
+                        generation_offset: 0,
+                        new_generation_offset: 1,
+                        total_lots: *lots,
+                    },
+                    status: CommandStatus::Prepared,
+                    after_ack: vec![],
+                }]);
+                if mode.commands.len() + 2 <= g.maximum_commands {
+                    bundles.push(vec![
+                        cancel.clone(),
+                        CatalogCommand {
+                            action: CatalogCommandAction::Post {
+                                order: CatalogOrderRef::Absent {
+                                    index: absent + usize::from(target == absent),
+                                },
+                                side,
+                                lots: *lots,
+                            },
+                            status: CommandStatus::Waiting,
+                            after_ack: vec![mode.commands.len()],
+                        },
+                    ]);
+                }
+            }
+            for commands in bundles {
+                let mut transport = CatalogTransport::from_mode(mode);
+                transport.append_commands(&commands)?;
+                bounded_push(
+                    &mut out,
+                    transport.state,
+                    joint.options.maximum_actions,
+                    "terminal-target command closure",
+                )?;
+            }
+        }
+    }
+    Ok(out)
+}
+fn permutations(values: &[usize], maximum: usize) -> Result<Vec<Vec<usize>>> {
+    fn visit(
+        rest: &[usize],
+        prefix: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+        maximum: usize,
+    ) -> Result<()> {
+        if rest.is_empty() {
+            return bounded_push(out, prefix.clone(), maximum, "physical priority regions");
+        }
+        for (i, value) in rest.iter().enumerate() {
+            prefix.push(*value);
+            let mut next = rest.to_vec();
+            next.remove(i);
+            visit(&next, prefix, out, maximum)?;
+            prefix.pop();
+        }
+        Ok(())
+    }
+    let mut out = vec![];
+    visit(values, &mut vec![], &mut out, maximum)?;
+    Ok(out)
+}
+fn physical_quantity(
+    mode: &CatalogMode,
+    slot: usize,
+    guard: &[(usize, CommandEffect)],
+) -> Result<(i64, Option<usize>)> {
+    let SideState::Order {
+        total_lots,
+        filled_lots,
+        pending,
+        ..
+    } = mode.sides[slot].1
+    else {
+        return Ok((0, None));
+    };
+    let command = mode.commands.iter().enumerate().find(|(_, c)| {
+        c.status != CommandStatus::Waiting
+            && order_slot(&mode_state(mode), c.action.order()) == Some(slot)
+    });
+    let effective = command.is_some_and(|(i, _)| guard.contains(&(i, CommandEffect::Effective)));
+    let (total, result) = match pending {
+        OrderPending::Place(CommandStatus::Attempted | CommandStatus::Unknown) if effective => {
+            (total_lots, None)
+        }
+        OrderPending::Place(_) | OrderPending::Reduce(_) => (0, None),
+        OrderPending::Cancel(CommandStatus::Attempted | CommandStatus::Unknown) if effective => {
+            (0, None)
+        }
+        OrderPending::Amend { new_total_lots, .. } if effective => {
+            (new_total_lots, command.map(|(i, _)| i))
+        }
+        _ => (total_lots, None),
+    };
+    Ok(((total - filled_lots).max(0), result))
+}
+fn completion_binding(
+    g: &Generator,
+    event: &PhysicalDraft,
+) -> Result<Option<mm_core::joint::belief_qvi::CommandCompletionBinding>> {
+    let joint = g
+        .joint
+        .as_ref()
+        .ok_or("joint generation contract missing")?;
+    if let Some((command, slot)) = event.amend_cancel {
+        let cancellation = joint
+            .amend_cancellation
+            .as_ref()
+            .ok_or("amend cancellation draft lacks its identified receipt law")?;
+        return Ok(Some(mm_core::joint::belief_qvi::CommandCompletionBinding {
+            kind: mm_core::joint::belief_qvi::CommandCompletionKind::AmendCancelled,
+            source_slot: slot,
+            source_command: Some(command),
+            label: cancellation.receipt_label.clone(),
+            arrival_policy: cancellation.arrival_policy,
+            rates_per_second: cancellation.receipt_rates_per_second.clone(),
+            fill_probability: cancellation
+                .receipt_rates_per_second
+                .iter()
+                .map(|row| vec![0.0; row.len()])
+                .collect(),
+        }));
+    }
+    Ok(event.ioc.as_ref().map(|(command, slot, outcome)| {
+        mm_core::joint::belief_qvi::CommandCompletionBinding {
+            kind: mm_core::joint::belief_qvi::CommandCompletionKind::Reduce,
+            source_slot: *slot,
+            source_command: Some(*command),
+            label: outcome.receipt_label.clone(),
+            arrival_policy: outcome.arrival_policy,
+            rates_per_second: outcome.receipt_rates_per_second.clone(),
+            fill_probability: outcome.fill_probability.clone(),
+        }
+    }))
+}
+fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraft>> {
+    let joint = g
+        .joint
+        .as_ref()
+        .ok_or("joint generation contract missing")?;
+    let limit = joint.options.maximum_outcomes;
+    let mut out = Vec::new();
+    for (command, intent) in mode.commands.iter().enumerate() {
+        if !matches!(
+            intent.status,
+            CommandStatus::Attempted | CommandStatus::Unknown
+        ) || !matches!(intent.action, CatalogCommandAction::Amend { .. })
+        {
+            continue;
+        }
+        let Some(slot) = order_slot(&mode_state(mode), intent.action.order()) else {
+            continue;
+        };
+        let cancellation = joint.amend_cancellation.as_ref()
+            .ok_or("NotIdentified: reachable amendment requires explicit physical effect and cancellation receipt law")?;
+        let phases = joint
+            .delivery
+            .hypotheses
+            .first()
+            .ok_or("amend cancellation delivery phases absent")?
+            .initial
+            .len();
+        cancellation.validate(g.hidden(), phases)?;
+        let quantity_trigger = amendment_below_physical_fills(mode, intent);
+        let mut transition = Transition::new(g, mode);
+        transition.remove_order(slot)?;
+        transition.normalize();
+        bounded_push(
+            &mut out,
+            PhysicalDraft {
+                label: format!(
+                    "amend-cancelled-{command}-{}",
+                    if quantity_trigger {
+                        "quantity"
+                    } else {
+                        "crossing"
+                    }
+                ),
+                base: String::new(),
+                channel: 0,
+                bin: 0,
+                transition,
+                destination: 0,
+                guard: vec![(command, CommandEffect::NotEffective)],
+                priority: vec![],
+                fills: vec![],
+                probabilities: cancellation.activation_rates_per_theta.clone(),
+                ioc: None,
+                amend_cancel: Some((command, slot)),
+                price_guard: if quantity_trigger {
+                    vec![]
+                } else {
+                    vec![amend_price_guard(g, command, true)]
+                },
+            },
+            limit,
+            "post-only amendment terminal outcomes",
+        )?;
+    }
+    Ok(out)
+}
+fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraft>> {
+    let joint = g
+        .joint
+        .as_ref()
+        .ok_or("joint generation contract missing")?;
+    let limit = joint.options.maximum_outcomes;
+    let p = &joint.physical_hawkes;
+    let mut out = Vec::new();
+    for (channel, name, side) in [(0, "tb", -1), (1, "ts", 1)] {
+        let relevant: Vec<_> = mode
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.action.side() == side
+                    && matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                    && !matches!(c.action, CatalogCommandAction::Reduce { .. })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let mut guards = vec![vec![]];
+        for command in relevant {
+            let mut next = vec![];
+            for guard in guards {
+                for effect in [CommandEffect::NotEffective, CommandEffect::Effective] {
+                    let mut value = guard.clone();
+                    value.push((command, effect));
+                    bounded_push(&mut next, value, limit, "sparse command effect regions")?;
+                }
+            }
+            guards = next;
+        }
+        for guard in guards {
+            let eligible: Vec<_> = live(mode, side)
+                .iter()
+                .filter_map(|(slot, _)| {
+                    physical_quantity(mode, *slot, &guard)
+                        .ok()
+                        .filter(|(q, _)| *q > 0)
+                        .map(|_| *slot)
+                })
+                .collect();
+            for priority in permutations(&eligible, limit)? {
+                for bin in 0..=g.schema.trade_lots.len() {
+                    let mut merged: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
+                    for theta in 0..g.hidden() {
+                        let under = g.under(&g.hypotheses[theta]);
+                        let mut ahead = 0i64;
+                        let mut reducible = (-i64::from(side) * mode.inventory_lots).max(0);
+                        let mut starts = Vec::new();
+                        for (rank, slot) in priority.iter().enumerate() {
+                            let (mut quantity, _) = physical_quantity(mode, *slot, &guard)?;
+                            if matches!(
+                                mode.sides[*slot].1,
+                                SideState::Order {
+                                    reduce_only: true,
+                                    ..
+                                }
+                            ) {
+                                quantity = quantity.min(reducible);
+                                reducible -= quantity;
+                            }
+                            starts.push((
+                                under.queue_ahead_lots[rank]
+                                    .checked_add(ahead)
+                                    .ok_or("queue volume overflow")?,
+                                quantity,
+                            ));
+                            ahead = ahead
+                                .checked_add(quantity)
+                                .ok_or("own sweep volume overflow")?;
+                        }
+                        let mut breaks = vec![1];
+                        for (ahead, quantity) in &starts {
+                            for step in 1..=*quantity {
+                                breaks.push(
+                                    ahead.checked_add(step).ok_or("sweep threshold overflow")?,
+                                );
+                            }
+                        }
+                        breaks.sort_unstable();
+                        breaks.dedup();
+                        let survival = |volume| {
+                            if volume <= 1 {
+                                1.0
+                            } else {
+                                passes(p, channel, bin, &g.schema.trade_lots, volume - 1)
+                            }
+                        };
+                        for (i, from) in breaks.iter().enumerate() {
+                            let probability =
+                                survival(*from) - breaks.get(i + 1).map_or(0.0, |v| survival(*v));
+                            if probability <= 0.0 {
+                                continue;
+                            }
+                            let fills = starts
+                                .iter()
+                                .map(|(ahead, quantity)| (*from - *ahead).clamp(0, *quantity))
+                                .collect();
+                            merged.entry(fills).or_insert_with(|| vec![0.0; g.hidden()])[theta] +=
+                                probability;
+                        }
+                    }
+                    for (fills, probabilities) in merged {
+                        let mut transition = Transition::new(g, mode);
+                        let mut legs = Vec::new();
+                        let mut removals = Vec::new();
+                        for (rank, filled) in fills.iter().enumerate() {
+                            if *filled == 0 {
+                                continue;
+                            }
+                            let slot = priority[rank];
+                            let (quantity, command) = physical_quantity(mode, slot, &guard)?;
+                            legs.push((slot, *filled, command));
+                            transition.state.inventory_lots = transition
+                                .state
+                                .inventory_lots
+                                .checked_add(i64::from(side) * filled)
+                                .ok_or("fill inventory overflow")?;
+                            if *filled == quantity {
+                                removals.push(slot);
+                            } else if let SideState::Order { filled_lots, .. } =
+                                &mut transition.state.sides[slot].1
+                            {
+                                *filled_lots += filled;
+                            }
+                        }
+                        for slot in removals {
+                            transition.remove_order(slot)?;
+                        }
+                        transition.normalize();
+                        let base = format!("{name}:v{bin}");
+                        let label = format!(
+                            "{base}:physical:{}",
+                            &fingerprint(&(&guard, &priority, &fills))?[..24]
+                        );
+                        bounded_push(
+                            &mut out,
+                            PhysicalDraft {
+                                label,
+                                base,
+                                channel,
+                                bin,
+                                transition,
+                                destination: 0,
+                                guard: guard.clone(),
+                                priority: priority.clone(),
+                                fills: legs,
+                                probabilities,
+                                ioc: None,
+                                amend_cancel: None,
+                                price_guard: vec![],
+                            },
+                            limit,
+                            "physical sweep outcomes",
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    for event in amend_cancellation_drafts(g, mode)? {
+        bounded_push(&mut out, event, limit, "joint physical outcomes")?;
+    }
+    if let Some(reduce) = &joint.reduce {
+        for (command, intent) in mode.commands.iter().enumerate() {
+            if !matches!(
+                intent.status,
+                CommandStatus::Attempted | CommandStatus::Unknown
+            ) {
+                continue;
+            }
+            let CatalogCommandAction::Reduce {
+                side, lots, order, ..
+            } = &intent.action
+            else {
+                continue;
+            };
+            let Some(slot) = order_slot(&mode_state(mode), order) else {
+                continue;
+            };
+            let scope = reduce
+                .scopes
+                .iter()
+                .find(|scope| {
+                    scope.inventory_lots == mode.inventory_lots
+                        && scope.side == *side
+                        && scope.order_lots == *lots
+                })
+                .ok_or("active IOC physical inventory has no identified outcome law")?;
+            for outcome in &scope.outcomes {
+                let mut transition = Transition::new(g, mode);
+                transition.state.inventory_lots = mode
+                    .inventory_lots
+                    .checked_add(i64::from(*side) * outcome.filled_lots)
+                    .ok_or("IOC inventory overflow")?;
+                transition.remove_order(slot)?;
+                transition.normalize();
+                bounded_push(
+                    &mut out,
+                    PhysicalDraft {
+                        label: format!("ioc-{command}-{}", outcome.id),
+                        base: outcome.public_label.clone().unwrap_or_default(),
+                        channel: 0,
+                        bin: 0,
+                        transition,
+                        destination: 0,
+                        guard: vec![(command, CommandEffect::Effective)],
+                        priority: vec![],
+                        fills: if outcome.filled_lots > 0 {
+                            vec![(slot, outcome.filled_lots, Some(command))]
+                        } else {
+                            vec![]
+                        },
+                        probabilities: outcome.intensity_per_second.clone(),
+                        ioc: Some((command, slot, outcome.clone())),
+                        amend_cancel: None,
+                        price_guard: vec![],
+                    },
+                    limit,
+                    "joint IOC outcomes",
+                )?;
+            }
+        }
+    }
+    Ok(out)
+}
+fn build_graph(g: &Generator) -> Result<ReachableGraph> {
+    let seed = seed_catalog(g)?;
+    let joint = g
+        .joint
+        .as_ref()
+        .ok_or("joint generation contract missing")?;
+    let lot = g.contract.units().lot;
+    let mut catalog = seed.clone();
+    catalog.structured_modes.clear();
+    let mut modes = Vec::new();
+    let mut ids = BTreeMap::new();
+    fn intern(
+        catalog: &mut Catalog,
+        modes: &mut Vec<CatalogMode>,
+        ids: &mut BTreeMap<String, usize>,
+        state: CatalogState,
+        lot: i64,
+        maximum: usize,
+    ) -> Result<usize> {
+        let single = Catalog {
+            sides: catalog.sides.clone(),
+            order_lots: catalog.order_lots.clone(),
+            minimum_inventory_lots: catalog.minimum_inventory_lots,
+            maximum_inventory_lots: catalog.maximum_inventory_lots,
+            structured_modes: vec![state.clone()],
+            gaps: catalog.gaps.clone(),
+        };
+        let mode = single.modes(lot)?.remove(0);
+        if let Some(id) = ids.get(&mode.signature) {
+            return Ok(*id);
+        }
+        if modes.len() >= maximum {
+            return Err(format!(
+                "reachable catalog capacity {maximum} exceeded; closure incomplete"
+            ));
+        }
+        let id = modes.len();
+        ids.insert(mode.signature.clone(), id);
+        catalog.structured_modes.push(state);
+        modes.push(mode);
+        Ok(id)
+    }
+    let mut seed_map = Vec::new();
+    for state in seed.structured_modes {
+        seed_map.push(intern(
+            &mut catalog,
+            &mut modes,
+            &mut ids,
+            state,
+            lot,
+            joint.options.maximum_states,
+        )?);
+    }
+    let mut actions = Vec::new();
+    let mut progress = Vec::new();
+    let mut physical = Vec::new();
+    let mut local = Vec::new();
+    let mut index = 0;
+    while index < modes.len() {
+        let mode = modes[index].clone();
+        let mut a = action_drafts(g, &catalog, &mode)?;
+        let mut c = progress_drafts(g, &mode)?;
+        let mut p = physical_drafts(g, &mode)?;
+        let mut l = local_drafts(g, &mode)?;
+        for state in terminal_target_states(g, &mode)? {
+            intern(
+                &mut catalog,
+                &mut modes,
+                &mut ids,
+                state,
+                lot,
+                joint.options.maximum_states,
+            )?;
+        }
+        for item in &mut l {
+            item.destination = intern(
+                &mut catalog,
+                &mut modes,
+                &mut ids,
+                item.transition.state.clone(),
+                lot,
+                joint.options.maximum_states,
+            )?;
+        }
+        for item in &mut a {
+            item.destination = intern(
+                &mut catalog,
+                &mut modes,
+                &mut ids,
+                item.transition.state.clone(),
+                lot,
+                joint.options.maximum_states,
+            )?;
+        }
+        for item in &mut c {
+            item.destination = intern(
+                &mut catalog,
+                &mut modes,
+                &mut ids,
+                item.transition.state.clone(),
+                lot,
+                joint.options.maximum_states,
+            )?;
+        }
+        for item in &mut p {
+            item.destination = intern(
+                &mut catalog,
+                &mut modes,
+                &mut ids,
+                item.transition.state.clone(),
+                lot,
+                joint.options.maximum_states,
+            )?;
+            if let Some(command) = item
+                .ioc
+                .as_ref()
+                .map(|(command, _, _)| *command)
+                .or_else(|| item.amend_cancel.map(|(command, _)| command))
+            {
+                let mut acknowledged = item.transition.clone();
+                acknowledged.confirm(command)?;
+                intern(
+                    &mut catalog,
+                    &mut modes,
+                    &mut ids,
+                    acknowledged.state,
+                    lot,
+                    joint.options.maximum_states,
+                )?;
+            }
+        }
+        actions.push(a);
+        progress.push(c);
+        physical.push(p);
+        local.push(l);
+        index += 1;
+    }
+    Ok(ReachableGraph {
+        catalog,
+        modes,
+        actions,
+        progress,
+        physical,
+        local,
+        seed_map,
+    })
 }
 
 struct Built {
@@ -1163,724 +2497,369 @@ pub fn generate(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Re
     Ok(program(&g, law, calibration_version)?.program)
 }
 fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<Built> {
+    use mm_core::joint::belief_qvi::{
+        JointInterventionBinding, JointOtherBinding, NotificationLeg, PhysicalEventBinding,
+    };
     let joint = g
         .joint
         .as_ref()
         .ok_or("joint generation contract missing")?;
     let physical_hawkes = &joint.physical_hawkes;
     if fingerprint(physical_hawkes)? != joint.delivery.physical_calibration_sha256 {
-        return Err("physical Hawkes calibration identity disagrees with notification law".into());
+        return Err("physical calibration identity disagrees with delivery law".into());
     }
-    if joint.options.end != mm_core::joint::belief_qvi::model_time(g.time_origin_ns, g.expires_ns)?
-    {
+    let end = mm_core::joint::belief_qvi::model_time(g.time_origin_ns, g.expires_ns)?;
+    if joint.options.end != end {
         return Err("joint solver must retain absolute authorization endpoint".into());
     }
+    if let Some(risk) = &joint.path_risk {
+        risk.validate()?;
+        if risk.time_origin_ns != g.time_origin_ns
+            || risk.money_decimals != g.contract.money_decimals
+            || risk.mandate.expires_ns != Some(g.expires_ns)
+        {
+            return Err("path risk and model T/origin/money units disagree".into());
+        }
+    }
     g.validate_joint_seed_prices()?;
-    let mut joint_events = Vec::new();
-    let mut joint_interventions = Vec::new();
-    let mut joint_other_events = Vec::new();
+    let graph = build_graph(g)?;
+    let modes = &graph.modes;
     let d = g.dimension();
     let h = g.hidden();
     let units = g.contract.units();
-    let tick_lot = g.contract.notional(units.tick, units.lot)? as f64
+    let lot = units.lot;
+    let tick_lot = g.contract.notional(units.tick, lot)? as f64
         / 10_f64.powi(i32::from(g.contract.money_decimals));
-    let adverse_cost = |inventory: i64| -> f64 {
-        inventory.unsigned_abs() as f64 * (-g.displacement_bp).max(0.0) / 1e4
-            * law.maximum_mark_ticks
-            * tick_lot
+    let wealth = LinearWealth {
+        tick_lot_value: tick_lot,
+        mark_axis: g.mark_axis(),
+        inventory: modes.iter().map(|m| vec![m.inventory_lots; h]).collect(),
     };
-    let lot = g.contract.units().lot;
-    let catalog = g.catalog()?;
-    let modes = catalog.modes(lot)?;
-    let find =
-        |inventory: i64, sides: &[(i8, SideState)]| catalog.find(lot, &modes, inventory, sides);
-    let channels = [(0usize, "tb", -1i8), (1usize, "ts", 1i8)]; // buy aggressors hit asks
-    let bins = g.schema.trade_lots.len() + 1;
-    let mut specs = Vec::with_capacity(modes.len());
-    let mut memory = Vec::with_capacity(modes.len());
-    let mut edge_wealth = Vec::new();
-    let mut resets = Vec::new();
+    let mut specs = Vec::new();
+    let mut memory = Vec::new();
+    let mut joint_wealth = Vec::new();
     let mut fill_labels = Vec::new();
-    // A fill attachment per (side, rank) for the post templates' links.
-    let mut fill_link: BTreeMap<(i8, usize, i64), WealthLink> = BTreeMap::new();
-    let mut reduce_links: BTreeMap<(i64, i8, i64), Vec<WealthLink>> = BTreeMap::new();
-    // The memory jump of a trade label: the bin's one quantity for a
-    // finite bin (exact, edges 2, 3, …, K), the training mean for the
-    // geometric tail (its jump error is bounded in the calibration caveats).
-    let edges = &g.schema.trade_lots;
-    let mark_of = |label: &str, _channel: usize| -> i64 {
-        let bin: usize = label
-            .rsplit_once(":v")
-            .and_then(|(_, b)| b.parse().ok())
-            .unwrap_or(usize::MAX);
-        if bin < edges.len() {
-            if bin == 0 { 1 } else { edges[bin - 1] }
-        } else {
-            law.marks
-                .iter()
-                .find(|m| m.label == label)
-                .map_or(*edges.last().unwrap_or(&1), |m| m.quantity.max(1))
-                .max(*edges.last().unwrap_or(&1))
-        }
-    };
+    let mut physical = Vec::new();
+    let mut others = Vec::new();
+    let mut interventions = Vec::new();
+    let mut activations = Vec::new();
+    let mut templates = Vec::new();
+    let mut local_execution = Vec::new();
+    let mut adverse_resets = Vec::new();
+    let mut order_price_fields = Vec::new();
+    let mut command_price_fields = Vec::new();
     for (mi, mode) in modes.iter().enumerate() {
-        // Edge dynamics.
         let mut drift = vec![constant(0.0, d); d];
         let mut variance = vec![constant(0.0, d); d];
-        let mut loadings = vec![0.0; d];
-        let mut book_factors = Vec::new();
-        loadings[g.mark_axis()] = 1.0;
-        for (si, side) in [1i8, -1].into_iter().enumerate() {
-            let axis = g.edge_axis(side, 0);
+        let mut factors = Vec::new();
+        let mut mark_loadings = vec![0.0; d];
+        mark_loadings[g.mark_axis()] = 1.0;
+        for (si, side) in [1, -1].into_iter().enumerate() {
             let best = g.best_price_axis(side);
             let (kappa, theta, var) = law.ou[si];
-            // The fitted process is E_side = side*(Mark-BBO), observed
-            // independently of own orders. BBO = Mark-side*E_side.
-            let mut book_drift = constant(-f64::from(side) * kappa * theta, d);
-            book_drift.coefficients[g.mark_axis()] = kappa;
-            book_drift.coefficients[best] = -kappa;
-            drift[best] = book_drift;
-            loadings[best] = 1.0;
-            let mut book_noise = vec![0.0; d];
-            book_noise[best] = -f64::from(side);
-            if live(mode, side).is_empty() {
-                let mut edge_drift = constant(kappa * theta, d);
-                edge_drift.coefficients[g.mark_axis()] = -kappa * f64::from(side);
-                edge_drift.coefficients[best] = kappa * f64::from(side);
-                drift[axis] = edge_drift;
-                book_noise[axis] = 1.0;
-            } else {
-                loadings[axis] = f64::from(side);
-            }
+            let mut mean = constant(-f64::from(side) * kappa * theta, d);
+            mean.coefficients[g.mark_axis()] = kappa;
+            mean.coefficients[best] = -kappa;
+            drift[best] = mean;
+            mark_loadings[best] = 1.0;
+            let mut loading = vec![0.0; d];
+            loading[best] = -f64::from(side);
             if var > 0.0 {
-                book_factors.push(FactorSpec {
-                    loadings: book_noise,
+                factors.push(FactorSpec {
+                    loadings: loading,
                     variance: constant(var, d),
                 });
             }
         }
-        // Depth imbalance: the fitted Jacobi law, the same in every mode
-        // (own orders are not counted in the public book's law here).
-        {
-            let axis = g.imbalance_axis();
-            let (kappa, theta, sigma2) = law.imbalance;
-            let mut mean = constant(kappa * theta, d);
-            mean.coefficients[axis] = -kappa;
-            drift[axis] = mean;
-            let mut x = constant(0.0, d);
-            x.coefficients[axis] = 1.0;
-            let mut minus = constant(0.0, d);
-            minus.coefficients[axis] = -sigma2;
-            let mut v = constant(sigma2, d);
-            v.nonlinear.push(Nonlinear::Product {
-                left: Box::new(minus),
-                right: Box::new(x),
-            });
-            variance[axis] = v;
-        }
+        factors.push(FactorSpec {
+            loadings: mark_loadings,
+            variance: constant(law.mark_variance, d),
+        });
+        let axis = g.imbalance_axis();
+        let (kappa, theta, sigma2) = law.imbalance;
+        drift[axis] = constant(kappa * theta, d);
+        drift[axis].coefficients[axis] = -kappa;
+        let x = affine_axis(g, axis);
+        let mut minus = x.clone();
+        minus.coefficients[axis] = -sigma2;
+        let mut v = constant(sigma2, d);
+        v.nonlinear.push(Nonlinear::Product {
+            left: Box::new(minus),
+            right: Box::new(x),
+        });
+        variance[axis] = v;
         let mut observations = Vec::new();
         let mut received = Vec::new();
-        // Market trades: one aggressor volume swept once across the own
-        // orders of the side it hits (`sweep`): partial fills, latent
-        // venue effectiveness, one shared price/wealth path per outcome.
-        for (channel, name, hit) in channels {
-            let orders = live(mode, hit);
-            for bin in 0..bins {
-                let base = format!("{name}:v{bin}");
-                let rate = bin_rate(g, physical_hawkes, channel, bin, 1.0)?;
-                let quantity = mark_of(&base, channel);
-                // Each hidden state's sweep (its hypothesis' queue prior and
-                // its effectiveness bit of the hit side), merged by fill
-                // vector: the outcome's probability under every state k (0
-                // where it cannot happen). Only canonical states of this
-                // mode carry mass; the others are skipped.
-                let mut merged: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
-                for k in 0..h {
-                    if Generator::canonical(k, mode) != k {
-                        continue;
-                    }
-                    let gi = g.under(&g.hypotheses[Generator::hypothesis_of(k)]);
-                    for (fills, p) in sweep(
-                        &gi,
-                        physical_hawkes,
-                        channel,
-                        bin,
-                        &orders,
-                        hit,
-                        mode.inventory_lots,
-                        Generator::latent_bit(k, hit),
-                    )? {
-                        merged.entry(fills).or_insert_with(|| vec![0.0; h])[k] += p;
-                    }
-                }
-                for (fills, ps) in merged {
-                    if ps.iter().all(|p| *p <= 0.0) {
-                        continue;
-                    }
-                    if fills.iter().all(|f| *f == 0) {
-                        // No own fill: the public trade alone.
-                        if let Some(existing) = observations
-                            .iter_mut()
-                            .find(|o: &&mut MarkedObservation| o.label == base)
-                        {
-                            for (i, p) in ps.iter().enumerate() {
-                                existing.kernel[i][i] =
-                                    add(&existing.kernel[i][i], &scaled(&rate, *p));
-                            }
-                        } else {
-                            observations.push(MarkedObservation {
-                                label: base.clone(),
-                                kernel: diagonal(h, d, |i| scaled(&rate, ps[i])),
-                                wealth: zeros(h, d),
-                                reset: identity(mi, d),
-                            });
-                            joint_events.push(mm_core::joint::belief_qvi::PhysicalEventBinding {
-                                mode: mi,
-                                flow: FLOW.into(),
-                                label: base.clone(),
-                                public_label: Some(base.clone()),
-                                completion: None,
-                                fill_legs: vec![],
-                                destination_slots: (0..mode.sides.len()).map(Some).collect(),
-                            });
-                            received.push((
-                                base.clone(),
-                                channel,
-                                Mark {
-                                    quantity,
-                                    offset: 0,
-                                },
-                            ));
-                        }
-                        continue;
-                    }
-                    let mut sides = mode.sides.clone();
-                    let mut gone = Vec::new();
-                    for (r, &f) in fills.iter().enumerate() {
-                        if f == 0 {
-                            continue;
-                        }
-                        let (slot, state) = orders[r];
-                        let SideState::Order {
-                            total_lots,
-                            filled_lots,
-                            pending,
-                            reduce_only,
-                            gap_ticks,
-                        } = state
-                        else {
-                            return Err("fill of a slot without an order".into());
-                        };
-                        let filled = filled_lots + f;
-                        sides[slot].1 = if filled < total_lots {
-                            // A partial fill: the rest keeps its rank and
-                            // its pending command.
-                            SideState::Order {
-                                total_lots,
-                                filled_lots: filled,
-                                pending,
-                                reduce_only,
-                                gap_ticks,
-                            }
-                        } else {
-                            gone.push(r);
-                            // A fill before the command's receipt leaves the
-                            // command unresolved: its receipt still arrives.
-                            match pending {
-                                OrderPending::Cancel(status) => {
-                                    SideState::Orphan(CommandKind::Cancel, status)
-                                }
-                                OrderPending::Place(status) => {
-                                    SideState::Orphan(CommandKind::Post, status)
-                                }
-                                OrderPending::Amend { status, .. } => {
-                                    SideState::Orphan(CommandKind::Amend, status)
-                                }
-                                OrderPending::Reduce(status) => {
-                                    SideState::Orphan(CommandKind::Reduce, status)
-                                }
-                                OrderPending::Resting => SideState::Empty,
-                            }
-                        };
-                    }
-                    let lots: i64 = fills.iter().sum();
-                    let inventory = mode.inventory_lots + i64::from(hit) * lots;
-                    rebase(&mut sides, &orders, &gone);
-                    let dest = find(inventory, &sides)?.ok_or_else(|| {
-                        format!(
-                            "catalog not closed: a {name} trade filling {fills:?} from mode {} leaves the catalog",
-                            mode.name
-                        )
-                    })?;
-                    let label = execution_label(&base, &modes[dest].name);
-                    let mut reset = identity(dest, d);
-                    remap(g, &mut reset, hit, &orders, &gone)?;
-                    // The fill consumes the path-loss resource by its
-                    // adverse-selection bound: the post-fill inventory
-                    // revalued at the displaced mark's worse end.
-                    reset.shift[g.loss_axis()] = -adverse_cost(inventory);
-                    observations.push(MarkedObservation {
-                        label: label.clone(),
-                        kernel: zeros(h, d),
-                        wealth: zeros(h, d),
-                        reset,
-                    });
-                    received.push((
-                        label.clone(),
-                        channel,
-                        Mark {
-                            quantity,
-                            offset: 0,
-                        },
-                    ));
-                    let mut destination_slots = vec![None; mode.sides.len()];
-                    for side in [1i8, -1] {
-                        let source = live(mode, side)
-                            .into_iter()
-                            .filter(|(slot, _)| {
-                                side != hit
-                                    || !orders
-                                        .iter()
-                                        .enumerate()
-                                        .any(|(rank, (s, _))| s == slot && gone.contains(&rank))
-                            })
-                            .collect::<Vec<_>>();
-                        let destination = live(&modes[dest], side);
-                        if source.len() != destination.len() {
-                            return Err("physical slot transport cardinality mismatch".into());
-                        }
-                        for ((old, _), (new, _)) in source.iter().zip(destination) {
-                            destination_slots[new] = Some(*old);
-                        }
-                    }
-                    joint_events.push(mm_core::joint::belief_qvi::PhysicalEventBinding {
-                        mode: mi,
-                        flow: FLOW.into(),
-                        label: label.clone(),
-                        public_label: Some(base.clone()),
-                        completion: None,
-                        fill_legs: fills
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, f)| **f > 0)
-                            .map(|(r, f)| {
-                                Ok(mm_core::joint::belief_qvi::NotificationLeg {
-                                    slot: orders[r].0,
-                                    quantity_atoms: f
-                                        .checked_mul(lot)
-                                        .ok_or("physical fill atom overflow")?,
-                                    price_offset_atoms: 0,
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                        destination_slots,
-                    });
-                    let filled: Vec<(usize, i64)> = fills
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| **f > 0)
-                        .map(|(r, f)| (r, *f))
-                        .collect();
-                    // One path per hidden state under which the outcome can
-                    // happen: θ is static; a side's effectiveness bit stays
-                    // while its command is still in flight (a fill of a
-                    // sent place proves it live, of a sent cancel's order
-                    // that the cancel has not taken effect) and is cleared
-                    // once the side has none (`canonical`).
-                    let fill_list: Vec<EdgeFill> = filled
-                        .iter()
-                        .map(|&(r, f)| EdgeFill {
-                            liquidity: Liquidity::Maker,
-                            side: hit,
-                            lots: f,
-                            edge_axis: g.edge_axis(hit, r),
-                            edge_offset_ticks: rank_offsets(&orders)[r],
-                        })
-                        .collect();
-                    let paths: Vec<EdgePath> = ps
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| **p > 0.0)
-                        .map(|(k, p)| EdgePath {
-                            source: k,
-                            destination: Generator::canonical(k, &modes[dest]),
-                            weight: scaled(&rate, *p),
-                            fills: fill_list.clone(),
-                        })
-                        .collect();
-                    let first_path = paths.first().map_or(0, |_| 0);
-                    edge_wealth.push(EdgeWealthAttachment {
-                        mode: mi,
-                        flow: FLOW.into(),
-                        label: label.clone(),
-                        paths,
-                    });
-                    resets.push(AdverseSelectionReset {
-                        mode: mi,
-                        flow: FLOW.into(),
-                        label: label.clone(),
-                        side: hit,
-                        displacement_bp: g.displacement_bp,
-                    });
-                    fill_labels.push((label.clone(), mi));
-                    // A post, amend or reduce of `lots` at a rank links the
-                    // path on which a whole fresh order of that size fills
-                    // at once (the template proof books its lots).
-                    for (k, &(r, f)) in filled.iter().enumerate() {
-                        let fresh = matches!(
-                            orders[r].1,
-                            SideState::Order { total_lots, filled_lots: 0, .. } if total_lots == f
-                        );
-                        if !fresh {
-                            continue;
-                        }
-                        fill_link.entry((hit, r, f)).or_insert(WealthLink {
-                            mode: mi,
-                            flow: FLOW.into(),
-                            label: label.clone(),
-                            path: first_path,
-                            fill: k,
-                        });
-                    }
-                }
+        let mut fields = vec![constant(0.0, d); mode.sides.len()];
+        for side in [1, -1] {
+            for (rank, (slot, _)) in live(mode, side).iter().enumerate() {
+                fields[*slot] = affine_axis(g, g.price_axis(side, rank));
             }
         }
-        // An IOC result is one hidden physical event: execute its identified
-        // quantity at the submitted limit or better, cancel its unfilled remainder,
-        // and retain the original order identity only in the delivery queue.
-        if let Some(reduce) = &joint.reduce {
-            for (slot, (side, state)) in mode.sides.iter().enumerate() {
-                let SideState::Order {
-                    total_lots,
-                    filled_lots: 0,
-                    pending: OrderPending::Reduce(CommandStatus::Attempted),
-                    reduce_only: true,
-                    ..
-                } = state
-                else {
-                    continue;
-                };
-                if mode
-                    .sides
-                    .iter()
-                    .enumerate()
-                    .any(|(other, (_, state))| other != slot && *state != SideState::Empty)
-                {
-                    continue;
-                }
-                let Some(scope) = reduce.scopes.iter().find(|scope| {
-                    scope.inventory_lots == mode.inventory_lots
-                        && scope.side == *side
-                        && scope.order_lots == *total_lots
-                }) else {
-                    continue;
-                };
-                for outcome in &scope.outcomes {
-                    let mut sides = mode.sides.clone();
-                    sides[slot].1 = SideState::Empty;
-                    let inventory = mode
-                        .inventory_lots
-                        .checked_add(i64::from(*side) * outcome.filled_lots)
-                        .ok_or("IOC inventory overflow")?;
-                    let destination = find(inventory, &sides)?
-                        .ok_or("IOC physical result leaves released catalog")?;
-                    let label = execution_label(
-                        &format!("ioc-{}-{slot}-{}", side_tag(*side), outcome.id),
-                        &modes[destination].name,
-                    );
-                    let mut kernel = zeros(h, d);
-                    let mut paths = Vec::new();
-                    for k in 0..h {
-                        if Generator::canonical(k, mode) != k {
-                            continue;
-                        }
-                        let rate = outcome.intensity_per_second[Generator::hypothesis_of(k)];
-                        if rate == 0.0 {
-                            continue;
-                        }
-                        let target = Generator::canonical(k, &modes[destination]);
-                        if outcome.filled_lots == 0 {
-                            kernel[k][target] = constant(rate, d);
+        order_price_fields.push(fields);
+        command_price_fields.push(
+            mode.commands
+                .iter()
+                .enumerate()
+                .map(|(index, command)| {
+                    command
+                        .action
+                        .has_price()
+                        .then(|| affine_axis(g, g.command_axis(index)))
+                })
+                .collect(),
+        );
+        for (index, command) in mode.commands.iter().enumerate() {
+            if matches!(
+                command.status,
+                CommandStatus::Attempted | CommandStatus::Unknown
+            ) {
+                activations.push(CommandActivationBinding {
+                    mode: mi,
+                    command: index,
+                    rates_per_theta: g
+                        .hypotheses
+                        .iter()
+                        .enumerate()
+                        .map(|(theta_index, theta)| {
+                            if matches!(command.action.order(), CatalogOrderRef::Absent { .. })
+                                || amendment_below_physical_fills(mode, command)
+                            {
+                                Ok(0.0)
+                            } else if matches!(command.action, CatalogCommandAction::Amend { .. }) {
+                                joint
+                                    .amend_cancellation
+                                    .as_ref()
+                                    .and_then(|c| c.activation_rates_per_theta.get(theta_index))
+                                    .copied()
+                                    .ok_or_else(|| {
+                                        "NotIdentified: amendment activation law absent".to_string()
+                                    })
+                            } else {
+                                Ok(1.0 / (g.activation_seconds * theta.delay_multiplier))
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    price_guard: if matches!(command.action, CatalogCommandAction::Amend { .. })
+                        && !matches!(command.action.order(), CatalogOrderRef::Absent { .. })
+                        && !amendment_below_physical_fills(mode, command)
+                    {
+                        vec![amend_price_guard(g, index, false)]
+                    } else {
+                        vec![]
+                    },
+                });
+            }
+        }
+        for event in &graph.physical[mi] {
+            let rate = if event.ioc.is_some() || event.amend_cancel.is_some() {
+                constant(1.0, d)
+            } else {
+                bin_rate(g, physical_hawkes, event.channel, event.bin, 1.0)?
+            };
+            let label = execution_label(&event.label, &modes[event.destination].name);
+            let mut reset = event.transition.reset(g, event.destination);
+            if !event.fills.is_empty() {
+                reset.shift[g.loss_axis()] = -(event.transition.state.inventory_lots.unsigned_abs()
+                    as f64)
+                    * (-g.displacement_bp).max(0.0)
+                    / 1e4
+                    * law.maximum_mark_ticks
+                    * tick_lot;
+            }
+            let fills = event
+                .fills
+                .iter()
+                .map(|(slot, lots, command)| {
+                    let side = mode.sides[*slot].0;
+                    let rank = live(mode, side)
+                        .iter()
+                        .position(|(s, _)| s == slot)
+                        .ok_or("fill source rank absent")?;
+                    Ok(FillLeg {
+                        liquidity: Some(if event.ioc.is_some() {
+                            Liquidity::Taker
                         } else {
-                            paths.push(EdgePath {
-                                source: k,
-                                destination: target,
-                                weight: constant(rate, d),
-                                fills: vec![EdgeFill {
-                                    liquidity: Liquidity::Taker,
-                                    side: *side,
-                                    lots: outcome.filled_lots,
-                                    edge_axis: g.edge_axis(*side, 0),
-                                    edge_offset_ticks: outcome.price_improvement_ticks,
-                                }],
-                            });
-                        }
-                    }
-                    observations.push(MarkedObservation {
-                        label: label.clone(),
-                        kernel,
-                        wealth: zeros(h, d),
-                        reset: identity(destination, d),
-                    });
-                    let offset = outcome
-                        .price_improvement_ticks
-                        .checked_mul(units.tick)
-                        .and_then(|n| n.checked_mul(-i64::from(*side)))
-                        .ok_or("IOC execution price offset overflow")?;
-                    joint_events.push(mm_core::joint::belief_qvi::PhysicalEventBinding {
-                        mode: mi,
-                        flow: FLOW.into(),
-                        label: label.clone(),
-                        public_label: outcome.public_label.clone(),
-                        completion: Some(mm_core::joint::belief_qvi::CommandCompletionBinding {
-                            source_slot: slot,
-                            label: outcome.receipt_label.clone(),
-                            arrival_policy: outcome.arrival_policy,
-                            rates_per_second: (0..h)
-                                .map(|k| {
-                                    outcome.receipt_rates_per_second[Generator::hypothesis_of(k)]
-                                        .clone()
-                                })
-                                .collect(),
-                            fill_probability: (0..h)
-                                .map(|k| {
-                                    outcome.fill_probability[Generator::hypothesis_of(k)].clone()
-                                })
-                                .collect(),
+                            Liquidity::Maker
                         }),
-                        fill_legs: if outcome.filled_lots > 0 {
-                            vec![mm_core::joint::belief_qvi::NotificationLeg {
-                                slot,
-                                quantity_atoms: outcome
-                                    .filled_lots
-                                    .checked_mul(lot)
-                                    .ok_or("IOC fill atom overflow")?,
-                                price_offset_atoms: offset,
-                            }]
-                        } else {
-                            vec![]
-                        },
-                        destination_slots: vec![None; mode.sides.len()],
-                    });
-                    if !paths.is_empty() {
-                        let links = reduce_links
-                            .entry((mode.inventory_lots, *side, *total_lots))
-                            .or_default();
-                        for index in 0..paths.len() {
-                            links.push(WealthLink {
-                                mode: mi,
-                                flow: FLOW.into(),
-                                label: label.clone(),
-                                path: index,
-                                fill: 0,
-                            });
-                        }
-                        edge_wealth.push(EdgeWealthAttachment {
-                            mode: mi,
-                            flow: FLOW.into(),
-                            label,
-                            paths,
-                        });
-                    }
-                }
-            }
-        }
-        // Command progress (declared delay priors).
-        for (slot, (side, state)) in mode.sides.iter().enumerate() {
-            let tag = format!("{}{}", side_tag(*side), slot);
-            let gap = match state {
-                SideState::Order { gap_ticks, .. } => *gap_ticks,
-                _ => 0,
-            };
-            let order = |pending, total_lots, filled_lots, reduce_only| SideState::Order {
-                total_lots,
-                filled_lots,
-                pending,
-                reduce_only,
-                gap_ticks: gap,
-            };
-            let largest = *g.order_lots.last().ok_or("no order size")?;
-            let (prepare, send, receipt) = (
-                1.0 / g.prepare_seconds,
-                1.0 / g.send_seconds,
-                1.0 / g.receipt_seconds,
-            );
-            let mut moves: Vec<(String, SideState, f64, bool)> = Vec::new();
-            match *state {
-                // A held post's size is not in the state: the largest, as
-                // the catalog counts it.
-                SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => moves.push((
-                    format!("prepare-{tag}"),
-                    order(
-                        OrderPending::Place(CommandStatus::Prepared),
-                        largest,
-                        0,
-                        false,
-                    ),
-                    prepare,
-                    false,
-                )),
-                SideState::Orphan(CommandKind::Cancel, CommandStatus::Waiting) => moves.push((
-                    format!("prepare-{tag}"),
-                    SideState::Orphan(CommandKind::Cancel, CommandStatus::Prepared),
-                    prepare,
-                    false,
-                )),
-                SideState::Orphan(kind, CommandStatus::Prepared) => moves.push((
-                    format!("send-{tag}"),
-                    SideState::Orphan(kind, CommandStatus::Attempted),
-                    send,
-                    false,
-                )),
-                // A completed IOC is observed through its original pending
-                // physical outcome, never an unrelated generic receipt hazard.
-                SideState::Orphan(CommandKind::Reduce, CommandStatus::Attempted) => {}
-                SideState::Orphan(_, CommandStatus::Attempted) => {
-                    moves.push((format!("receipt-{tag}"), SideState::Empty, receipt, false))
-                }
-                SideState::Order {
-                    total_lots,
-                    filled_lots,
-                    pending,
-                    reduce_only,
-                    ..
-                } => {
-                    let same = |pending| order(pending, total_lots, filled_lots, reduce_only);
-                    match pending {
-                        OrderPending::Place(CommandStatus::Prepared) => moves.push((
-                            format!("send-{tag}"),
-                            same(OrderPending::Place(CommandStatus::Attempted)),
-                            send,
-                            false,
-                        )),
-                        OrderPending::Reduce(CommandStatus::Prepared) => moves.push((
-                            format!("send-{tag}"),
-                            same(OrderPending::Reduce(CommandStatus::Attempted)),
-                            send,
-                            false,
-                        )),
-                        OrderPending::Place(CommandStatus::Attempted) => moves.push((
-                            format!("receipt-{tag}"),
-                            same(OrderPending::Resting),
-                            receipt,
-                            false,
-                        )),
-                        // IOC results and terminal receipts use the explicit
-                        // joint physical/notification law constructed above.
-                        OrderPending::Reduce(CommandStatus::Attempted) => {}
-                        OrderPending::Amend {
-                            status: CommandStatus::Prepared,
-                            new_total_lots,
-                        } => moves.push((
-                            format!("send-{tag}"),
-                            same(OrderPending::Amend {
-                                status: CommandStatus::Attempted,
-                                new_total_lots,
-                            }),
-                            send,
-                            false,
-                        )),
-                        // The amend's receipt: the order now has its new
-                        // quantity at the same price.
-                        OrderPending::Amend {
-                            status: CommandStatus::Attempted,
-                            new_total_lots,
-                        } => moves.push((
-                            format!("receipt-{tag}"),
-                            order(
-                                OrderPending::Resting,
-                                new_total_lots,
-                                filled_lots,
-                                reduce_only,
-                            ),
-                            receipt,
-                            false,
-                        )),
-                        OrderPending::Cancel(CommandStatus::Waiting) => moves.push((
-                            format!("prepare-{tag}"),
-                            same(OrderPending::Cancel(CommandStatus::Prepared)),
-                            prepare,
-                            false,
-                        )),
-                        OrderPending::Cancel(CommandStatus::Prepared) => moves.push((
-                            format!("send-{tag}"),
-                            same(OrderPending::Cancel(CommandStatus::Attempted)),
-                            send,
-                            false,
-                        )),
-                        OrderPending::Cancel(CommandStatus::Attempted) => {
-                            moves.push((format!("receipt-{tag}"), SideState::Empty, receipt, true))
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-            for (base, next, rate, removes) in moves {
-                let mut sides = mode.sides.clone();
-                sides[slot].1 = next;
-                let orders = live(mode, *side);
-                let removed = if removes {
-                    let rank = orders
-                        .iter()
-                        .position(|(s, _)| *s == slot)
-                        .ok_or("cancelled order has no rank")?;
-                    rebase(&mut sides, &orders, &[rank]);
-                    Some(rank)
+                        price_axis: Some(
+                            command.map_or(g.price_axis(side, rank), |i| g.command_axis(i)),
+                        ),
+                        fee_rate: None,
+                        side,
+                        lots: *lots,
+                        price_ticks: event.ioc.as_ref().map_or(0.0, |(_, _, outcome)| {
+                            -f64::from(side) * outcome.price_improvement_ticks as f64
+                        }),
+                        fee: 0.0,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let paths = event
+                .probabilities
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| **p > 0.0)
+                .map(|(theta, probability)| LocalPath {
+                    source: theta,
+                    destination: theta,
+                    weight: scaled(&rate, *probability),
+                    fills: fills.clone(),
+                    settled_cash: 0.0,
+                })
+                .collect();
+            joint_wealth.push(JointWealthAttachment {
+                mode: mi,
+                flow: FLOW.into(),
+                label: label.clone(),
+                wealth: wealth.clone(),
+                paths,
+            });
+            observations.push(MarkedObservation {
+                label: label.clone(),
+                kernel: zeros(h, d),
+                wealth: zeros(h, d),
+                reset,
+            });
+            let quantity = if event.bin < g.schema.trade_lots.len() {
+                if event.bin == 0 {
+                    1
                 } else {
+                    g.schema.trade_lots[event.bin - 1]
+                }
+            } else {
+                law.marks
+                    .iter()
+                    .find(|m| m.label == event.base)
+                    .map_or(*g.schema.trade_lots.last().unwrap_or(&1), |m| {
+                        m.quantity.max(1)
+                    })
+            };
+            if event.ioc.is_none() && event.amend_cancel.is_none() {
+                received.push((
+                    label.clone(),
+                    event.channel,
+                    Mark {
+                        quantity,
+                        offset: 0,
+                    },
+                ));
+            }
+            physical.push(PhysicalEventBinding {
+                mode: mi,
+                flow: FLOW.into(),
+                label: label.clone(),
+                public_label: if let Some((_, _, outcome)) = &event.ioc {
+                    outcome.public_label.clone()
+                } else if event.amend_cancel.is_some() {
                     None
-                };
-                let dest = find(mode.inventory_lots, &sides)?.ok_or_else(|| {
-                    format!(
-                        "catalog not closed: {base} from mode {} leaves the catalog",
-                        mode.name
-                    )
-                })?;
-                let mut reset = identity(dest, d);
-                if let Some(rank) = removed {
-                    remap(g, &mut reset, *side, &orders, &[rank])?;
-                }
-                // The delay's rate under each hidden state (its hypothesis'
-                // delays scaled), from the canonical states of this mode to
-                // their canonical image in the destination: a receipt ends
-                // the side's hidden effect, a send starts it at "not yet".
-                let mut kernel = zeros(h, d);
-                for k in 0..h {
-                    if Generator::canonical(k, mode) != k {
-                        continue;
-                    }
-                    kernel[k][Generator::canonical(k, &modes[dest])] = constant(
-                        rate / g.hypotheses[Generator::hypothesis_of(k)].delay_multiplier,
-                        d,
-                    );
-                }
-                let mut destination_slots = vec![None; mode.sides.len()];
-                for mapped_side in [-1i8, 1] {
-                    let source = live(mode, mapped_side)
-                        .into_iter()
-                        .filter(|(old, _)| matches!(sides[*old].1, SideState::Order { .. }))
-                        .collect::<Vec<_>>();
-                    let destination = live(&modes[dest], mapped_side);
-                    if source.len() != destination.len() {
-                        return Err("command receipt slot transport mismatch".into());
-                    }
-                    for ((old, _), (new, _)) in source.into_iter().zip(destination) {
-                        destination_slots[new] = Some(old);
-                    }
-                }
-                joint_other_events.push(mm_core::joint::belief_qvi::JointOtherBinding {
+                } else {
+                    Some(event.base.clone())
+                },
+                completion: completion_binding(g, event)?,
+                fill_legs: event
+                    .fills
+                    .iter()
+                    .map(|(slot, quantity, command)| {
+                        Ok(NotificationLeg {
+                            slot: *slot,
+                            command: *command,
+                            quantity_atoms: quantity
+                                .checked_mul(lot)
+                                .ok_or("fill atom overflow")?,
+                            price_offset_atoms: if let Some((_, _, outcome)) = &event.ioc {
+                                outcome
+                                    .price_improvement_ticks
+                                    .checked_mul(units.tick)
+                                    .and_then(|offset| {
+                                        offset.checked_mul(-i64::from(mode.sides[*slot].0))
+                                    })
+                                    .ok_or("IOC price offset overflow")?
+                            } else {
+                                0
+                            },
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                destination_slots: event.transition.slots.clone(),
+                destination_commands: event.transition.commands.clone(),
+                effect_guard: event.guard.clone(),
+                priority_guard: event.priority.clone(),
+                price_guard: event.price_guard.clone(),
+            });
+            if !event.fills.is_empty() {
+                fill_labels.push((label.clone(), mi));
+                adverse_resets.push(AdverseSelectionReset {
                     mode: mi,
                     flow: FLOW.into(),
-                    label: execution_label(&base, &modes[dest].name),
-                    destination_slots,
-                });
-                observations.push(MarkedObservation {
-                    label: execution_label(&base, &modes[dest].name),
-                    kernel,
-                    wealth: zeros(h, d),
-                    reset,
+                    label,
+                    side: mode.sides[event.fills[0].0].0,
+                    displacement_bp: g.displacement_bp,
                 });
             }
+        }
+        for event in &graph.local[mi] {
+            local_execution.push(mm_core::joint::belief_qvi::JointLocalExecutionBinding {
+                mode: mi,
+                command: event.command,
+                status: event.status,
+                reset: event.transition.reset(g, event.destination),
+                destination_slots: event.transition.slots.clone(),
+                destination_commands: event.transition.commands.clone(),
+            });
+        }
+        for event in &graph.progress[mi] {
+            let label = execution_label(&event.label, &modes[event.destination].name);
+            observations.push(MarkedObservation {
+                label: label.clone(),
+                kernel: diagonal(h, d, |theta| constant(event.rates[theta], d)),
+                wealth: zeros(h, d),
+                reset: event.transition.reset(g, event.destination),
+            });
+            others.push(JointOtherBinding {
+                mode: mi,
+                flow: FLOW.into(),
+                label,
+                destination_slots: event.transition.slots.clone(),
+                destination_commands: event.transition.commands.clone(),
+                effect_guard: event.guard.clone(),
+            });
+        }
+        let mut impulses = Vec::new();
+        for action in &graph.actions[mi] {
+            let reset = action.transition.reset(g, action.destination);
+            let new_slots = action
+                .transition
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, origin)| {
+                    (origin.is_none()
+                        && matches!(
+                            action.transition.state.sides[slot].1,
+                            SideState::Order { .. }
+                        ))
+                    .then_some((slot, action.transition.state.sides[slot].0))
+                })
+                .collect();
+            interventions.push(JointInterventionBinding {
+                mode: mi,
+                action: action.id.clone(),
+                destination_slots: action.transition.slots.clone(),
+                new_slots,
+                destination_commands: action.transition.commands.clone(),
+            });
+            impulses.push(InterventionSpec {
+                id: action.id.clone(),
+                plan: CommandPlan::default(),
+                reset,
+                wealth: constant(0.0, d),
+            });
+            templates.push(Template {
+                mode: mi,
+                action_id: action.id.clone(),
+                commands: action.commands.clone(),
+            });
         }
         memory.push(MemoryAttachment {
             mode: mi,
@@ -1890,348 +2869,90 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             received_marks: received,
         });
         specs.push(ModeSpec {
-            resource_rank: 64 - mode.commands() as u64,
+            resource_rank: (g.maximum_commands - mode.commands.len()) as u64,
             flows: vec![FlowSpec {
                 scheduled: None,
                 id: FLOW.into(),
-                plan: CommandPlan { commands: vec![] },
-                // θ is a static parameter; the only hidden transitions are
-                // the venue effects of in-flight commands (B3): a side's
-                // bit 0 → 1 at rate 1/a (a its hypothesis' activation
-                // delay), with no observable event.
-                hidden_rates: {
-                    let mut rates = zeros(h, d);
-                    for k in 0..h {
-                        if Generator::canonical(k, mode) != k {
-                            continue;
-                        }
-                        let a = g.activation_seconds
-                            * g.hypotheses[Generator::hypothesis_of(k)].delay_multiplier;
-                        for side in [1i8, -1] {
-                            if latent_side(mode, side) && !Generator::latent_bit(k, side) {
-                                rates[k][Generator::with_bit(k, side, true)] = constant(1.0 / a, d);
-                            }
-                        }
-                    }
-                    rates
-                },
+                plan: CommandPlan::default(),
+                hidden_rates: zeros(h, d),
                 hidden_wealth: zeros(h, d),
                 drift,
                 variance,
-                factors: {
-                    if loadings.iter().any(|u| *u != 0.0) {
-                        book_factors.push(FactorSpec {
-                            loadings,
-                            variance: constant(law.mark_variance, d),
-                        });
-                    }
-                    book_factors
-                },
+                factors,
                 wealth_rate: vec![constant(0.0, d); h],
                 observations,
             }],
-            interventions: vec![],
+            interventions: impulses,
             terminal: vec![constant(0.0, d); h],
             resolved_boundary: None,
         });
     }
-    // Interventions under the sequential policy: only on a side with no
-    // unresolved command; a post appends the next rank, a cancel withdraws
-    // a resting order.
-    let mut templates = Vec::new();
-    for (mi, mode) in modes.iter().enumerate() {
-        for side in [1i8, -1] {
-            if side_busy(mode, side) {
-                continue;
-            }
-            let orders = live(mode, side);
-            let mut actions: Vec<(
-                String,
-                TemplateCommand,
-                Vec<(i8, SideState)>,
-                // (axis, shift, anchor axis of a post behind an own order)
-                Option<(usize, f64, Option<usize>)>,
-            )> = Vec::new();
-            let empty_slot = mode
-                .sides
-                .iter()
-                .position(|(s, state)| *s == side && *state == SideState::Empty);
-            // Active Reduce is offered only inside an explicit inventory,
-            // side and size scope with no unresolved order on either side.
-            // JointKernel additionally requires this same action to be legal
-            // in every positive physical branch before it can be selected.
-            if mode
-                .sides
-                .iter()
-                .all(|(_, state)| *state == SideState::Empty)
-                && let (Some(slot), Some(reduce)) = (empty_slot, joint.reduce.as_ref())
-            {
-                for scope in reduce.scopes.iter().filter(|scope| {
-                    scope.inventory_lots == mode.inventory_lots && scope.side == side
-                }) {
-                    let mut sides = mode.sides.clone();
-                    sides[slot].1 = SideState::Order {
-                        total_lots: scope.order_lots,
-                        filled_lots: 0,
-                        pending: OrderPending::Reduce(CommandStatus::Prepared),
-                        reduce_only: true,
-                        gap_ticks: 0,
-                    };
-                    let axis = g.edge_axis(side, 0);
-                    let offset_ticks = i64::from(side)
-                        .checked_mul(g.reduce_cross_ticks)
-                        .ok_or("IOC price offset overflow")?;
-                    actions.push((
-                        format!("reduce-{}x{}", side_tag(side), scope.order_lots),
-                        TemplateCommand {
-                            action: TemplateAction::Reduce {
-                                side,
-                                lots: scope.order_lots,
-                                price: Price {
-                                    axis,
-                                    offset_ticks,
-                                    behind_slot: None,
-                                },
-                            },
-                            wealth_links: reduce_links
-                                .get(&(mode.inventory_lots, side, scope.order_lots))
-                                .cloned()
-                                .unwrap_or_default(),
-                        },
-                        sides,
-                        Some((axis, -(g.reduce_cross_ticks as f64), None)),
-                    ));
-                }
-            }
-            // Posts: every size and offset at the next rank.
-            if orders.len() < g.levels
-                && let Some(slot) = empty_slot
-            {
-                for &lots in &g.order_lots {
-                    let Some(link) = fill_link.get(&(side, orders.len(), lots)) else {
-                        continue;
-                    };
-                    // Price-time order (review of #132 P0-C): the first order
-                    // of a side is placed from the book's best; every later
-                    // one strictly behind the side's previous own order, so
-                    // identity rank is price rank and no two own orders of
-                    // a side share a price (FIFO and amend priority loss
-                    // then never reorder them).
-                    let rank = orders.len();
-                    let anchor = rank.checked_sub(1);
-                    let offsets: Vec<i64> = match anchor {
-                        // Not ahead of the touch: improving the best price is
-                        // outside the supported action domain.
-                        None => g.post_offsets.iter().copied().filter(|o| *o <= 0).collect(),
-                        // B1: any allowed spacing behind the previous own
-                        // order (side-relative).
-                        Some(_) => g.spacings().iter().map(|d| -d).collect(),
-                    };
-                    for &offset in &offsets {
-                        let mut sides = mode.sides.clone();
-                        sides[slot].1 = SideState::Order {
-                            total_lots: lots,
-                            filled_lots: 0,
-                            pending: OrderPending::Place(CommandStatus::Prepared),
-                            reduce_only: false,
-                            gap_ticks: if anchor.is_some() { -offset } else { 0 },
-                        };
-                        let axis = g.edge_axis(side, rank);
-                        // `post_offsets` are side-relative (negative behind
-                        // the touch: a lower bid, a higher ask); the template
-                        // price offset is in absolute price ticks.
-                        let price_offset = i64::from(side) * offset;
-                        actions.push((
-                            format!(
-                                "post-{}{}x{lots}{}",
-                                side_tag(side),
-                                orders.len(),
-                                if offset == 0 {
-                                    String::new()
-                                } else {
-                                    format!("{offset:+}")
-                                }
-                            ),
-                            TemplateCommand {
-                                action: TemplateAction::Post {
-                                    side,
-                                    price: Price {
-                                        axis,
-                                        offset_ticks: price_offset,
-                                        behind_slot: anchor,
-                                    },
-                                    lots,
-                                },
-                                wealth_links: vec![link.clone()],
-                            },
-                            sides,
-                            // The first order moves the side's axis to its
-                            // edge; a ladder order leaves the axis (the
-                            // first order's edge) unchanged.
-                            Some((
-                                axis,
-                                if anchor.is_some() {
-                                    0.0
-                                } else {
-                                    -(f64::from(side) * price_offset as f64)
-                                },
-                                None,
-                            )),
-                        ));
-                    }
-                }
-            }
-            // Amends: a resting order's quantity to another size above its
-            // fills, at the same price.
-            for (rank, (slot, state)) in orders.iter().enumerate() {
-                if let SideState::Order {
-                    total_lots,
-                    filled_lots,
-                    pending: OrderPending::Resting,
-                    reduce_only: false,
-                    gap_ticks,
-                } = *state
-                {
-                    for &lots in &g.order_lots {
-                        if lots == total_lots || lots <= filled_lots {
-                            continue;
-                        }
-                        let Some(link) = fill_link.get(&(side, rank, lots)) else {
-                            continue;
-                        };
-                        let mut sides = mode.sides.clone();
-                        sides[*slot].1 = SideState::Order {
-                            total_lots,
-                            filled_lots,
-                            pending: OrderPending::Amend {
-                                status: CommandStatus::Prepared,
-                                new_total_lots: lots,
-                            },
-                            reduce_only: false,
-                            gap_ticks,
-                        };
-                        let axis = g.edge_axis(side, rank);
-                        actions.push((
-                            format!("amend-{}{rank}x{lots}", side_tag(side)),
-                            TemplateCommand {
-                                action: TemplateAction::Amend {
-                                    slot: Slot { side, index: rank },
-                                    price: Price {
-                                        axis,
-                                        offset_ticks: 0,
-                                        // At the amended order's own price.
-                                        behind_slot: Some(rank),
-                                    },
-                                    total_lots: lots,
-                                },
-                                wealth_links: vec![link.clone()],
-                            },
-                            sides,
-                            Some((axis, 0.0, None)),
-                        ));
-                    }
-                }
-            }
-            for (rank, (slot, state)) in orders.iter().enumerate() {
-                // Only the first or the last order: a cancel in the middle
-                // would break the ladder the one axis prices.
-                if rank != 0 && rank + 1 != orders.len() {
-                    continue;
-                }
-                if let SideState::Order {
-                    total_lots,
-                    filled_lots,
-                    pending: OrderPending::Resting,
-                    reduce_only,
-                    gap_ticks,
-                } = *state
-                {
-                    let mut sides = mode.sides.clone();
-                    sides[*slot].1 = SideState::Order {
-                        total_lots,
-                        filled_lots,
-                        pending: OrderPending::Cancel(CommandStatus::Prepared),
-                        reduce_only,
-                        gap_ticks,
-                    };
-                    actions.push((
-                        format!("cancel-{}{rank}", side_tag(side)),
-                        TemplateCommand {
-                            action: TemplateAction::Cancel {
-                                slot: Slot { side, index: rank },
-                            },
-                            wealth_links: vec![],
-                        },
-                        sides,
-                        None,
-                    ));
-                }
-            }
-            for (id, command, sides, shift) in actions {
-                let Some(dest) = find(mode.inventory_lots, &sides)? else {
-                    // Outside the catalog: not offered (policy restriction).
-                    continue;
-                };
-                let mut reset = identity(dest, d);
-                if let Some((axis, by, anchor)) = shift {
-                    if let Some(anchor) = anchor {
-                        // The new order's edge is the anchor order's edge
-                        // plus the shift.
-                        if reset.couplings.is_empty() {
-                            reset.couplings = vec![vec![0.0; d]; d];
-                        }
-                        reset.scale[axis] = 0.0;
-                        reset.couplings[axis] = vec![0.0; d];
-                        reset.couplings[axis][anchor] = 1.0;
-                    }
-                    reset.shift[axis] = by;
-                }
-                let mut destination_slots = vec![None; mode.sides.len()];
-                let mut new_slots = Vec::new();
-                for mapped_side in [-1i8, 1] {
-                    let source = live(mode, mapped_side);
-                    let destination = live(&modes[dest], mapped_side);
-                    for (rank, (slot, _)) in destination.iter().enumerate() {
-                        if let Some((old, _)) = source.get(rank) {
-                            destination_slots[*slot] = Some(*old);
-                        } else {
-                            new_slots.push((*slot, mapped_side));
-                        }
-                    }
-                }
-                joint_interventions.push(mm_core::joint::belief_qvi::JointInterventionBinding {
-                    mode: mi,
-                    action: id.clone(),
-                    destination_slots,
-                    new_slots,
-                });
-                specs[mi].interventions.push(InterventionSpec {
-                    id: id.clone(),
-                    plan: CommandPlan { commands: vec![] },
-                    reset,
-                    wealth: constant(0.0, d),
-                });
-                templates.push(Template {
-                    mode: mi,
-                    action_id: id,
-                    commands: vec![command],
-                });
-            }
+    let maximum_actions = specs
+        .iter()
+        .map(|m| m.interventions.len() + m.flows.len())
+        .max()
+        .unwrap_or(1);
+    let price_domain = |side: i8| {
+        let edge = &law.edge_mesh[if side > 0 { 0 } else { 1 }];
+        let lo = edge.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = edge.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if side > 0 {
+            vec![law.minimum_mark_ticks - hi, law.maximum_mark_ticks - lo]
+        } else {
+            vec![law.minimum_mark_ticks + lo, law.maximum_mark_ticks + hi]
         }
+    };
+    let mut prices = vec![0.0];
+    prices.extend(price_domain(1));
+    prices.extend(price_domain(-1));
+    let offsets = g
+        .post_offsets
+        .iter()
+        .copied()
+        .chain([g.reduce_cross_ticks])
+        .map(i64::unsigned_abs)
+        .max()
+        .unwrap_or(0) as f64;
+    let min = prices
+        .iter()
+        .copied()
+        .filter(|v| *v > 0.0)
+        .fold(f64::INFINITY, f64::min)
+        - offsets;
+    let max = prices.iter().copied().fold(f64::NEG_INFINITY, f64::max) + offsets;
+    if !min.is_finite() || min <= 0.0 || !max.is_finite() {
+        return Err("generated submitted-price support includes nonpositive prices".into());
     }
-    // The separate delivery physical-calibration hash still names Hawkes;
-    // model hypotheses also bind the explicit IOC law and its provenance.
-    for mode in &mut specs {
-        for flow in &mut mode.flows {
-            for event in &mut flow.observations {
-                align_empty_quote_edges(g, &modes[event.reset.mode], &mut event.reset);
-            }
-        }
-        for action in &mut mode.interventions {
-            align_empty_quote_edges(g, &modes[action.reset.mode], &mut action.reset);
-        }
-    }
-    let parameter_sha256 = fingerprint(&(physical_hawkes, &joint.reduce))?;
+    prices = vec![0.0, min, max];
+    let domain = Domain {
+        axes: g
+            .posterior_axes()
+            .into_iter()
+            .chain((0..2 * g.levels + g.maximum_commands).map(|_| prices.clone()))
+            .chain([
+                law.memory_mesh.clone(),
+                law.memory_mesh.clone(),
+                law.imbalance_mesh.clone(),
+                (0..g.loss_points)
+                    .map(|k| g.loss_budget * k as f64 / (g.loss_points - 1) as f64)
+                    .collect(),
+                vec![law.minimum_mark_ticks, law.maximum_mark_ticks],
+                price_domain(1),
+                price_domain(-1),
+            ])
+            .collect(),
+        modes: modes.len(),
+        simplex_prefix: g.offset(),
+        maximum_nodes: g.maximum_nodes,
+    };
+    let support_sha256 = fingerprint(&domain.axes)?;
+    let parameter_sha256 = fingerprint(&(
+        physical_hawkes,
+        &joint.reduce,
+        &joint.path_risk,
+        &joint.terminal_target_receipts,
+        &joint.amend_cancellation,
+    ))?;
     let memory_basis_sha256 = fingerprint(&(
         &physical_hawkes.beta,
         physical_hawkes
@@ -2240,106 +2961,91 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             .map(|c| (c.kind, c.mark_scale))
             .collect::<Vec<_>>(),
     ))?;
-    let domain = Domain {
-        axes: g
-            .posterior_axes()
-            .into_iter()
-            .chain((0..2).map(|i| law.edge_mesh[i].clone()))
-            .chain([
-                law.memory_mesh.clone(),
-                law.memory_mesh.clone(),
-                law.imbalance_mesh.clone(),
-                (0..g.loss_points)
-                    .map(|k| g.loss_budget * k as f64 / (g.loss_points - 1) as f64)
-                    .collect(),
-            ])
-            .chain([vec![law.minimum_mark_ticks, law.maximum_mark_ticks]])
-            .chain([1i8, -1].into_iter().enumerate().map(|(index, side)| {
-                let edges = &law.edge_mesh[index];
-                let lo = edges.iter().copied().fold(f64::INFINITY, f64::min);
-                let hi = edges.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let (minimum, maximum) = if side > 0 {
-                    (law.minimum_mark_ticks - hi, law.maximum_mark_ticks - lo)
-                } else {
-                    (law.minimum_mark_ticks + lo, law.maximum_mark_ticks + hi)
-                };
-                vec![minimum, maximum]
-            }))
-            .collect(),
-        modes: modes.len(),
-        simplex_prefix: g.offset(),
-        maximum_nodes: g.maximum_nodes,
-    };
-    if [g.mark_axis(), g.best_price_axis(1), g.best_price_axis(-1)]
-        .iter()
-        .any(|axis| {
-            domain.axes[*axis]
-                .iter()
-                .any(|price| !price.is_finite() || *price <= 0.0)
-        })
-    {
-        return Err(
-            "independent market-price domain extends outside positive price support".into(),
-        );
+    let mut seed = joint.seed.clone();
+    seed.known_mode = *graph
+        .seed_map
+        .get(seed.known_mode)
+        .ok_or("known seed mode not declared")?;
+    for branch in &mut seed.branches {
+        branch.state.mode = *graph
+            .seed_map
+            .get(branch.state.mode)
+            .ok_or("branch seed mode not declared")?;
     }
-    let support_sha256 = fingerprint(&domain.axes)?;
-    let end = mm_core::joint::belief_qvi::model_time(g.time_origin_ns, g.expires_ns)?;
+    let mut source_labels = std::collections::BTreeSet::new();
+    for event in &physical {
+        if let Some(label) = &event.public_label {
+            source_labels.insert(format!("public:{label}"));
+        }
+    }
+    for event in &others {
+        source_labels.insert(format!(
+            "other:{}",
+            event.label.split("=>").next().ok_or("empty event label")?
+        ));
+    }
+    let source_axes = source_labels
+        .into_iter()
+        .map(|label| mm_core::joint::belief_qvi::JointSourceAxes {
+            label,
+            axes: vec![],
+        })
+        .collect();
     let mut program = Program {
         time_origin_ns: g.time_origin_ns,
-        joint_seed: g.joint.as_ref().map(|joint| joint.seed.clone()),
-        joint: g
-            .joint
-            .as_ref()
-            .map(|joint| mm_core::joint::qvi_runtime::JointRuntime {
-                law: mm_core::joint::belief_qvi::JointLaw {
-                    lot_atoms: lot,
-                    catalog: modes.clone(),
-                    other_events: joint_other_events,
-                    interventions: joint_interventions,
-                    schema: 3,
-                    maximum_branches: joint.maximum_branches,
-                    maximum_pending: joint.maximum_pending,
-                    maximum_observations: joint.maximum_observations,
-                    delivery: joint.delivery.clone(),
-                    events: joint_events,
-                },
-                propagation: joint.propagation.clone(),
-                price_atoms_per_tick: units.tick,
-                mark_wealth: Some(mm_core::joint::belief_qvi::JointMarkWealth {
-                    mark_axis: g.mark_axis(),
-                    tick_lot_value: tick_lot,
-                }),
-                options: joint.options.clone(),
-                exit: joint.exit.clone(),
-                continuation: None,
+        joint_seed: Some(seed),
+        joint: Some(mm_core::joint::qvi_runtime::JointRuntime {
+            source_axes,
+            law: mm_core::joint::belief_qvi::JointLaw {
+                path_risk: joint.path_risk.clone(),
+                lot_atoms: lot,
+                catalog: modes.clone(),
+                other_events: others,
+                interventions,
+                schema: 4,
+                maximum_branches: joint.maximum_branches,
+                maximum_pending: joint.maximum_pending,
+                maximum_observations: joint.maximum_observations,
+                delivery: joint.delivery.clone(),
+                events: physical,
+                command_activations: activations,
+                local_execution,
+                order_price_fields,
+                command_price_fields,
+            },
+            propagation: joint.propagation.clone(),
+            price_atoms_per_tick: units.tick,
+            mark_wealth: Some(mm_core::joint::belief_qvi::JointMarkWealth {
+                mark_axis: g.mark_axis(),
+                tick_lot_value: tick_lot,
             }),
+            options: joint.options.clone(),
+            exit: joint.exit.clone(),
+            continuation: None,
+        }),
         execution: Some(Execution {
             maximum_slots: 2 * g.levels,
+            maximum_commands: g.maximum_commands,
             templates,
-            catalog: Some(catalog.clone()),
+            catalog: Some(graph.catalog),
         }),
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v10:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}+official-mark+independent-bbo",
-            g.levels, g.imbalance_levels
+            "builder-v11:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
+            2 * g.levels,
+            g.maximum_commands,
+            g.imbalance_levels
         ),
-        observation_version:
-            "builder-v10:source-receipts+causal-joint+official-mark+independent-bbo".into(),
+        observation_version: "builder-v11:source-receipts+command-dag+physical-priority".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
-        // One hidden state per (execution hypothesis, bid effect, ask
-        // effect); the market (Hawkes) parameters and their memory basis
-        // are shared.
-        hypotheses: (0..h)
-            .map(|k| HiddenHypothesis {
-                id: format!(
-                    "{}|bid{}ask{}",
-                    g.hypotheses[Generator::hypothesis_of(k)].id,
-                    u8::from(Generator::latent_bit(k, 1)),
-                    u8::from(Generator::latent_bit(k, -1))
-                ),
+        hypotheses: g
+            .hypotheses
+            .iter()
+            .map(|theta| HiddenHypothesis {
+                id: theta.id.clone(),
                 parameter_sha256: parameter_sha256.clone(),
                 memory_basis_sha256: memory_basis_sha256.clone(),
                 memory_axes: vec![g.buy_memory(), g.sell_memory()],
@@ -2350,10 +3056,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         modes: specs,
         risk_budgets: vec![],
         memory,
-        joint_wealth: vec![],
+        joint_wealth,
         adverse_selection: Some(AdverseSelection {
             estimate_sha256: g.displacement_estimate_sha256()?,
-            resets,
+            resets: adverse_resets,
         }),
         domain,
         numerical: Options {
@@ -2361,17 +3067,8 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             end,
             time_step: g.time_step_seconds,
             maximum_steps: g.maximum_steps,
-            // Per side: posts (sizes × offsets), reduces (sizes), amends
-            // (ranks × sizes) and cancels (ranks); plus the flows.
-            maximum_actions: {
-                let sizes = g.order_lots.len();
-                2 * (sizes * g.post_offsets.len().max(g.spacings().len())
-                    + sizes
-                    + g.levels * sizes
-                    + g.levels)
-                    + 4
-            },
-            maximum_branches: 64,
+            maximum_actions,
+            maximum_branches: joint.maximum_branches,
             cfl: 0.5,
         },
         refinement: None,
@@ -2383,7 +3080,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         baseline_action: FLOW.into(),
         expires_ns: g.expires_ns,
         maximum_review_seconds: g.maximum_review_seconds,
-        edge_wealth,
+        edge_wealth: vec![],
         edge_accounting: Some(EdgeAccounting {
             minimum_mark_ticks: law.minimum_mark_ticks,
             maximum_mark_ticks: law.maximum_mark_ticks,
@@ -2392,34 +3089,34 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             failed_exit_probability: g.failed_exit_probability,
             failed_exit_ticks: g.failed_exit_ticks,
         }),
-        // No taper (review of #132, item 2): the edge axes are truncated
-        // axes; a move past a mesh end is an exit valued with the close-out,
-        // and its probability bound enters the truncation term.
         edge_taper: vec![],
-        // Public data cannot identify the outside flow's response to an own
-        // quote that improves the best price or holds much of a level
-        // (§5.3): the supported domain excludes both.
         action_support: Some(mm_core::joint::qvi_runtime::ActionSupportManifest {
-            maximum_order_lots: *g.order_lots.last().ok_or("no order size")?,
-            kinds: vec!["post".into(), "amend".into(), "cancel".into()],
-            improve_best: false,
+            maximum_order_lots: *g.order_lots.last().ok_or("no order sizes")?,
+            kinds: if joint.reduce.is_some() {
+                vec![
+                    "post".into(),
+                    "amend".into(),
+                    "cancel".into(),
+                    "reduce".into(),
+                ]
+            } else {
+                vec!["post".into(), "amend".into(), "cancel".into()]
+            },
+            improve_best: g.post_offsets.iter().any(|v| *v > 0),
             maximum_level_share: g.maximum_level_share,
             evidence_sha256: fingerprint(&calibration_version)?,
-            ladder_ticks: Some(g.ladder_ticks),
+            ladder_ticks: None,
             exit_ticks: Some(g.exit_ticks),
-            ladder_spacings: Some(g.spacings()),
+            ladder_spacings: None,
         }),
     };
-    // This coordinate is the declared fill-cost budget, not a certificate
-    // of first-passage marked-wealth loss. Joint g is solved with the same K;
-    // only its fully reconciled flat absorbing state has no remaining claim.
-    // The old exit-tick surrogate is not used as its terminal risk boundary.
     program.risk_budgets = vec![RiskBudget {
         axis: g.loss_axis(),
         terminal_loss: vec![vec![constant(0.0, d); h]; program.modes.len()],
         minimum: 0.0,
         maximum: g.loss_budget,
     }];
+    migrate_seed_events(g, &graph.seed_map, &mut program)?;
     Ok(Built {
         program,
         fill_labels,
@@ -2437,15 +3134,6 @@ fn diagonal(h: usize, d: usize, f: impl Fn(usize) -> Affine) -> Vec<Vec<Affine>>
 }
 fn zeros(h: usize, d: usize) -> Vec<Vec<Affine>> {
     vec![vec![constant(0.0, d); h]; h]
-}
-fn add(a: &Affine, b: &Affine) -> Affine {
-    let mut out = a.clone();
-    out.intercept += b.intercept;
-    for (x, y) in out.coefficients.iter_mut().zip(&b.coefficients) {
-        *x += y;
-    }
-    out.nonlinear.extend(b.nonlinear.iter().cloned());
-    out
 }
 
 fn quantile(values: &mut [f64], q: f64) -> Option<f64> {
@@ -2584,11 +3272,11 @@ pub fn calibrate(
         "production generation builds the reachable joint value from its actual posterior seed; dense queue/delay/action sensitivity solves are not run or treated as error bounds".to_string(),
         "path-loss resource (A1–D2 review, D1): the recursion r' = r − c(fill) is time-consistent and charges fill costs only; the total marked-wealth risk is bounded by the Core instead: after every event it latches liquidation_loss_limit (a Reduce exit) at the first crossing of the mandate's maximum loss by marked loss plus the contract's exit reserve on the open position; the exit reserve is declared, not a proven bound on the realized exit".to_string(),
         "terminal G_g uses the supplied fixed disposal policy through the same joint kernel until its disposal endpoint and accepts only fully reconciled flat absorption; a missing or unfinished policy is unsupported. Current-book exit_ticks remains a separate admission constraint, not a future disposal guarantee".to_string(),
-        "ladder spacing (A1–D2 review, B1): a side's later orders sit any vector (d_1, …, d_{L−1}) over the declared spacing set behind each other, each spacing part of the execution state, all priced from the side's one axis (exact: the mark moves every order alike, prefix/suffix removal rebases the axis by the new first's offset); spacings outside the set, middle cancels and price amends remain outside the action set, and each rank keeps its declared queue-ahead prior whatever its spacing, so action_restriction stays Unknown".to_string(),
-        "command effectiveness (A1–D2 review, B3): hidden execution states {sent not yet effective, effective not acknowledged, acknowledged}: a side's in-flight place or cancel takes effect at rate 1/a, a latent order fills only in the effective state, and a public trade with no own fill updates the posterior by Bayes; exact for the declared exponential activation delay, independent of the receipt (the activation-delay law itself is a declared prior)".to_string(),
+        "independent submitted prices: each active order and each unresolved priced command has its own immutable price coordinate. Middle cancellations, price amendments, simultaneous commands and serial/overlap replacements are represented. Physical sweeps use guarded price ordering and explicit activation-time FIFO; the queue-ahead priors and finite price/size action scope remain empirically unqualified".to_string(),
+        "command effectiveness: every attempted command has its own sparse NotEffective/Effective state, activation hazard and exact target/result identity. Waiting dependencies retain their original action and price. Receipt and sweep hazards are guarded by actual effects; activation and delivery priors remain unqualified without own-order evidence".to_string(),
         "joint public/private notification law: explicit physical-time calibration, pending physical inventory, notification phases and partial quantities feed one joint posterior and fixed-T value kernel; public/private deliveries condition the same physical event and never repeat its wealth. Source identities and correlation survive WAL. Declared phase parameters are not statistical evidence; finite branch-dependent covariance and received-atom likelihood share the same positive operator; continuous observation density, continuation-domain approximation and certified total errors remain NotVerified".to_string(),
         "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
-        "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; concurrent-order IOC and unidentified private batch laws remain unsupported".to_string(),
+        "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; every reachable concurrent-order inventory requires an explicit IOC scope, and unidentified private batch laws remain unsupported".to_string(),
         "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
     // Hawkes of aggressor trades.
@@ -2612,7 +3300,11 @@ pub fn calibrate(
             parameter_tolerance: 1e-6,
             objective_tolerance: 1e-9,
         },
-        execution_latency_seconds: g.send_seconds,
+        execution_latency_seconds: plan
+            .hawkes
+            .as_ref()
+            .ok_or("generated fit requires explicit deployment latency in Hawkes calibration plan")?
+            .execution_latency_seconds,
     };
     let mut request = hawkes_request(&hawkes_plan, &dataset, g.holdout_fraction)?;
     request.split_time = Some(split);
@@ -2746,7 +3438,7 @@ pub fn calibrate(
     let mut ou = [(0.0, 0.0, 0.0); 2];
     let mut edge_mesh = [vec![], vec![]];
     for (si, side) in [1i8, -1].into_iter().enumerate() {
-        let axis = g.feature_index(g.edge_axis(side, 0));
+        let axis = g.feature_index(g.best_price_axis(side));
         let book_edge = |end: f64| {
             book_edge_series(
                 &dataset,
@@ -3011,7 +3703,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v10:dataset={}:plan={}:report={}",
+        "builder-v11:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

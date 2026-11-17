@@ -185,16 +185,29 @@ mod tests {
                 Costs::from([("x-mbx-used-weight-1m".into(), 40)]),
             )]),
         };
+        let time = TimeRange {
+            lower_ms: 1,
+            upper_ms: 2,
+        };
         requests
             .budget
-            .open_exclusive_windows(
-                TimeRange {
-                    lower_ms: 1,
-                    upper_ms: 2,
-                },
-                0,
+            .reconcile(
+                time,
+                &[
+                    crate::request_budget::CounterSnapshot {
+                        dimension: "x-mbx-used-weight-1m".into(),
+                        window_start_ms: 0,
+                        used: 0,
+                    },
+                    crate::request_budget::CounterSnapshot {
+                        dimension: "x-mbx-used-weight-10s".into(),
+                        window_start_ms: 0,
+                        used: 0,
+                    },
+                ],
             )
             .unwrap();
+        requests.budget.open_exclusive_windows(time, 0).unwrap();
         requests
             .budget
             .protect(Costs::from([("x-mbx-used-weight-1m".into(), 50)]))

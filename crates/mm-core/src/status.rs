@@ -259,6 +259,10 @@ pub struct Status {
     pub risk_resources: Vec<f64>,
     pub supported_value_nodes: Option<usize>,
     pub last_action_readiness: Option<crate::joint::qvi_runtime::ReadinessCertificate>,
+    /// Historical report at last_action_readiness.checked_ns, not a renewed
+    /// certificate for this status snapshot's clock or current account state.
+    #[serde(deserialize_with = "crate::joint::qvi::required_report_option")]
+    pub last_decision_error_report: Option<crate::joint::qvi::DecisionErrorReport>,
     pub readiness_disposition: Option<crate::joint::qvi_runtime::ReadinessDisposition>,
     /// 运行语义分级：ProcessAlive ≠ FeedsHealthy ≠ ModelSupported ≠
     /// ExecutionAuthorized ≠ SafeToAddRisk。
@@ -403,6 +407,10 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .last_action_assessment
             .as_ref()
             .map(|proposal| proposal.readiness.clone()),
+        last_decision_error_report: state
+            .last_action_assessment
+            .as_ref()
+            .map(|proposal| proposal.decision.error_report.clone()),
         readiness_disposition: state.last_action_assessment.as_ref().and_then(|proposal| {
             if !assessment_current(state, proposal, now_ns).unwrap_or(false) {
                 return None;
@@ -637,6 +645,14 @@ mod safety_invariants {
                 next_review: UNTIL as f64 / 1e9,
                 advantage: None,
                 epsilon_a: None,
+                error_report: qvi::DecisionErrorReport::from_bounds(
+                    qvi::DecisionContinuation::JointGated,
+                    vec![],
+                    None,
+                    None,
+                    vec!["status invariant fixture supplies no action bounds".into()],
+                )
+                .unwrap(),
                 residual: None,
                 unidentified: false,
             },
@@ -647,6 +663,18 @@ mod safety_invariants {
     #[test]
     fn historical_readiness_cannot_outlive_facts_resources_or_review_deadline() {
         let state = assessed();
+        let reported = snapshot(&state, NOW).unwrap();
+        let error_report = reported.last_decision_error_report.unwrap();
+        assert_eq!(
+            error_report,
+            state
+                .last_action_assessment
+                .as_ref()
+                .unwrap()
+                .decision
+                .error_report
+        );
+        assert!(error_report.scope_gap.is_none());
         assert!(
             assessment_current(&state, state.last_action_assessment.as_ref().unwrap(), NOW)
                 .unwrap()

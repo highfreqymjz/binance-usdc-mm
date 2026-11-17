@@ -1145,6 +1145,23 @@ mod protection_tests {
             10,
         )
         .unwrap();
+        budget
+            .reconcile(
+                time,
+                &[
+                    CounterSnapshot {
+                        dimension: "orders".into(),
+                        window_start_ms: 0,
+                        used: 0,
+                    },
+                    CounterSnapshot {
+                        dimension: "weight".into(),
+                        window_start_ms: 0,
+                        used: 0,
+                    },
+                ],
+            )
+            .unwrap();
         budget.open_exclusive_windows(time, 0).unwrap();
         budget
             .protect(Costs::from([("weight".into(), 20)]))
@@ -1194,6 +1211,23 @@ mod protection_tests {
             10,
         )
         .unwrap();
+        budget
+            .reconcile(
+                time,
+                &[
+                    CounterSnapshot {
+                        dimension: "orders".into(),
+                        window_start_ms: 0,
+                        used: 0,
+                    },
+                    CounterSnapshot {
+                        dimension: "weight".into(),
+                        window_start_ms: 0,
+                        used: 0,
+                    },
+                ],
+            )
+            .unwrap();
         budget.open_exclusive_windows(time, 0).unwrap();
         budget
             .protect(Costs::from([("weight".into(), 20)]))

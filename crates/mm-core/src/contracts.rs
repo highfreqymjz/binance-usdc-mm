@@ -799,7 +799,7 @@ pub struct ModelRecovery {
 ///   units, and action evidence summaries that confer no economic permission.
 /// - 7: atomic private completion/Fill, immutable disposal identity and finite
 ///   absorbing tail contracts; explicit current observation and price units.
-pub const RELEASE_SCHEMA_VERSION: u32 = 10;
+pub const RELEASE_SCHEMA_VERSION: u32 = 11;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -1046,7 +1046,6 @@ impl ModelRelease {
         {
             return Err("incomplete or incompatible fixed model release".into());
         }
-        self.artifact.model.probabilities(&self.initial)?;
         if let Some(seed) = &self.program.joint_seed {
             if crate::joint::controller::fingerprint(&self.artifact.model.known_projection(seed)?)?
                 != crate::joint::controller::fingerprint(&self.initial)?

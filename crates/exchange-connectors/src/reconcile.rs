@@ -2,7 +2,7 @@
 //! mean rejected orders, and balances never silently become economic cash.
 use crate::{Result, decimal, execution::Binding, hash, private::Order};
 use mm_core::{
-    engine::{CommandStatus, Receipt, State},
+    engine::{CommandStatus, Receipt, ReceiptOutcome, State},
     joint::control::Action,
     recovery::{OrderFact, Snapshot},
 };
@@ -158,7 +158,7 @@ fn matched_receipt(
     }
     Ok(Receipt {
         command_id,
-        accepted: true,
+        outcome: ReceiptOutcome::Accepted,
         total: order.total,
         filled: order.filled,
         terminal: order.terminal,

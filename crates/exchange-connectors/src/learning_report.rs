@@ -34,10 +34,7 @@ fn verify_core_history(
     core_wal: &Path,
     maximum_record_bytes: usize,
 ) -> Result<Value> {
-    use mm_core::{
-        engine::Engine,
-        journal::{Journal, TailPolicy},
-    };
+    use mm_core::engine::Engine;
     if maximum_record_bytes == 0 {
         return Err("learning verification needs a positive Core record capacity".into());
     }
@@ -57,27 +54,13 @@ fn verify_core_history(
     let mut checked = 0u64;
     let mut scored = 0u64;
     let mut predictions = 0u64;
-    let mut covered_contract = None;
-    let state = Engine::inspect_history(
+    let state = Engine::inspect_history_through(
         core_wal,
         maximum_record_bytes,
-        TailPolicy::Strict,
+        watermark.sequence,
+        mm_core::journal::parse_hex(&watermark.chain_hash)
+            .ok_or("invalid learning Core chain hash")?,
         |wal_sequence, before, event, after| {
-            // Preserve the initialization contract even if the archive cut is
-            // record 1. Later live contract updates beyond the cut are unrelated
-            // to the archived evidence being reported.
-            if covered_contract.is_none() {
-                covered_contract = Some(before.config.contract.clone());
-            }
-            if wal_sequence > watermark.sequence {
-                if expected.is_some() {
-                    return Err(
-                        "learning archive contains records beyond its frozen Core cut".into(),
-                    );
-                }
-                return Ok(());
-            }
-            covered_contract = Some(after.config.contract.clone());
             // inspect_history applies the original State::apply_inner, including
             // apply_joint_evidence -> condition_joint_observation. The scores and
             // posterior below therefore come from executing the installed law
@@ -109,13 +92,13 @@ fn verify_core_history(
         },
     )?;
     if expected.is_some() {
-        return Err("learning archive contains records absent from retained Core history".into());
+        return Err("learning archive contains records beyond its frozen Core cut".into());
     }
     if archive.sha256() != archive_sha256 || archive.watermark() != Some(&watermark) {
         return Err("learning archive changed between cut capture and Core recomputation".into());
     }
     // The report's units must describe the account whose Core chain was used.
-    let actual = covered_contract.as_ref().unwrap_or(&state.config.contract);
+    let actual = &state.config.contract;
     if contract.identity != actual.identity
         || serde_json::to_value(contract.units()).map_err(|e| e.to_string())?
             != serde_json::to_value(actual.units()).map_err(|e| e.to_string())?
@@ -125,28 +108,6 @@ fn verify_core_history(
         return Err(
             "learning report contract disagrees with canonical Core identity or money units".into(),
         );
-    }
-    // Bind the archive's coverage endpoint to the actual chain, including when
-    // its final batch had no semantic records. Journal handles normal rotation;
-    // strict reading never repairs or writes any part of the source history.
-    let mut chain =
-        Journal::reader_with_policy(core_wal, maximum_record_bytes, TailPolicy::Strict)?;
-    let mut matched = false;
-    while let Some(record) = chain.next() {
-        let record = record?;
-        if record.sequence == watermark.sequence {
-            let hash: String = chain.head().1.iter().map(|b| format!("{b:02x}")).collect();
-            if hash != watermark.chain_hash {
-                return Err(
-                    "learning coverage watermark belongs to a different Core WAL chain".into(),
-                );
-            }
-            matched = true;
-            break;
-        }
-    }
-    if !matched {
-        return Err("learning coverage watermark is not retained in the Core WAL".into());
     }
     Ok(json!({
         "archive_sha256":archive_sha256,
@@ -747,7 +708,7 @@ mod tests {
     fn report_recomputes_core_records_at_the_archive_cut_and_refuses_changed_evidence() {
         use mm_core::engine::{Engine, Event};
         let (_, fixture) = mm_core::checkpoint::decode_checked(include_bytes!(
-            "../../mm-core/tests/fixtures/state-v23.ckpt"
+            "../../mm-core/tests/fixtures/state-v25.ckpt"
         ))
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -852,6 +813,37 @@ mod tests {
         engine.learning_watermark().unwrap();
         assert!(report(&fixture.config.contract, &archive, &wal, 1 << 20).is_ok());
 
+        // A damaged post-cut append is irrelevant to the authenticated prefix.
+        // Reading the whole history still rejects it; no repair is performed.
+        let torn = directory.path().join("post-cut-torn.wal");
+        std::fs::copy(&wal, &torn).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&torn)
+            .unwrap()
+            .write_all(&[1, 2, 3])
+            .unwrap();
+        assert!(report(&fixture.config.contract, &archive, &torn, 1 << 20).is_ok());
+        assert!(
+            Engine::inspect_history(
+                &torn,
+                1 << 20,
+                mm_core::journal::TailPolicy::Strict,
+                |_, _, _, _| Ok(())
+            )
+            .is_err()
+        );
+        let wrong_chain = directory.path().join("wrong-chain");
+        let mut wrong_store = crate::learning_store::Store::open(wrong_chain.clone(), 1).unwrap();
+        let mut wrong_cut = cut.clone();
+        wrong_cut.chain_hash = "0".repeat(64);
+        wrong_store.append_through(&rows, None, &wrong_cut).unwrap();
+        assert!(
+            report(&fixture.config.contract, &wrong_chain, &wal, 1 << 20)
+                .unwrap_err()
+                .contains("different Core WAL chain")
+        );
+
         let mut other_contract = fixture.config.contract.clone();
         other_contract.identity.account = "another-account".into();
         if let Some(fees) = other_contract.fee_schedule.as_mut() {
@@ -896,8 +888,10 @@ mod tests {
             "schema":1,"semantics":mm_core::learning::PREDICTION_SEMANTICS,
             "artifact_sha256":"a".repeat(64),"model_version":"b".repeat(64),
             "value_sha256":null,"terminal_time":10.0,"terminal_contract_sha256":"c".repeat(64),
-            "flow_id":"wait","posterior":{"known_mode":0,"known_order_keys":[],"known_coordinates":[],
+            "flow_id":"wait","posterior":{"known_mode":0,"known_order_keys":[],"known_commands":[],"known_coordinates":[],
                 "time":1.0,"branches":[{"mass":1.0,"state":{"mode":0,"coordinates":[]},
+                    "theta":{"masses":[1.0]},"path_risk":null,
+                    "commands":[],"command_effects":[],"order_priority":[],"next_priority":0,
                     "pending":[],"order_keys":[],"accrued_wealth":0.0}],
                 "consumed":[],"confirmed_fills":[],"received_fills":[],"completed_commands":[],"confirmed_completions":[],"terminal_claims":[]},
             "information":{"mode":0,"coordinates":[]},"risk_resources":[],
@@ -940,7 +934,7 @@ mod tests {
         };
         assert!(future.consume(&record).is_err());
         let (_, fixture) = mm_core::checkpoint::decode_checked(include_bytes!(
-            "../../mm-core/tests/fixtures/state-v23.ckpt"
+            "../../mm-core/tests/fixtures/state-v25.ckpt"
         ))
         .unwrap();
         let mut causal = PredictionReport {
