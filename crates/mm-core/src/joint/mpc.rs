@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Slot {
     pub side: i8,
     pub existing: Option<OrderKey>,
@@ -18,6 +19,7 @@ pub struct Slot {
     pub maximum_lots: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Domain {
     pub rules: LimitRules,
     pub command_id_start: u64,
@@ -26,17 +28,21 @@ pub struct Domain {
 impl Domain {
     pub fn axes(&self) -> Result<Vec<IntegerAxis>> {
         self.rules.validate()?;
-        if self.slots.is_empty() {
-            return Err("empty action domain".into());
-        }
         let mut ids = BTreeSet::new();
         let mut existing = BTreeSet::new();
         let mut axes = Vec::new();
+        axes.try_reserve_exact(
+            self.slots
+                .len()
+                .checked_mul(3)
+                .ok_or("action axis cardinality overflow")?,
+        )
+        .map_err(|_| "action axis allocation failed")?;
         for s in &self.slots {
             if ![-1, 1].contains(&s.side)
                 || s.minimum_price_tick <= 0
                 || s.maximum_price_tick < s.minimum_price_tick
-                || s.maximum_lots <= 0
+                || s.maximum_lots < 0
                 || !ids.insert(s.replacement_id)
                 || s.existing
                     .as_ref()
@@ -85,7 +91,12 @@ impl Domain {
             }
             let command_id = self
                 .command_id_start
-                .checked_add((i as u64).checked_mul(2).ok_or("command id overflow")?)
+                .checked_add(
+                    u64::try_from(i)
+                        .map_err(|_| "command index overflow")?
+                        .checked_mul(2)
+                        .ok_or("command id overflow")?,
+                )
                 .ok_or("command id overflow")?;
             if mode == 1 && s.existing.is_some() {
                 commands.push(Command {

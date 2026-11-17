@@ -1,7 +1,7 @@
 //! Adverse selection of passive fills (audit C3): the conditional
 //! distribution of the mid-price move after a resting order is filled.
 //!
-//! A [`Sample`] is one (hypothetical or real) passive fill with its cell
+//! A [`Sample`] describes one observed passive fill with its cell
 //! (side, price relative to the touch, touch spread, top-of-book imbalance,
 //! size of the trade that filled it, external reference deviation, hidden
 //! state) and, for every declared horizon, two signed displacements in basis
@@ -9,10 +9,8 @@
 //! buy):
 //!
 //! - `from_placement`: mid at fill + h against the mid when the order was
-//!   admitted. The admission gate sees exactly that mid, and the per-fill
-//!   edge before fees is then the half spread it computes plus this
-//!   displacement (`edge = (mid(t+h) - p) * side = (mid0 - p) * side +
-//!   (mid(t+h) - mid0) * side`): nothing is counted twice.
+//!   admitted. This is a descriptive markout statistic; economic action
+//!   selection uses the unique joint QVI.
 //! - `from_fill`: mid at fill + h against the mid at the fill. The model
 //!   books the fill against its own mark at the fill, so this is the reset
 //!   displacement of the mark after an own fill.
@@ -22,7 +20,7 @@
 //! declared conservative prior (non-positive: unknown is never favourable),
 //! and the lower bound `shrunk - z * se`. A cell with fewer than
 //! `minimum_blocks` time blocks has no lower bound and is therefore unusable
-//! (the gate refuses it). Samples within one block (default 300 s) are
+//! for model qualification. Samples within one block (default 300 s) are
 //! treated as one cluster, since markouts of orders placed seconds apart
 //! overlap. Held-out calibration splits the samples by time: cells are
 //! fitted on the earlier part and the later part reports how many of its
@@ -40,7 +38,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Millibasis points per basis point (fee rates use the same unit).
-pub const MILLIBP_PER_BP: f64 = 1_000.0;
 
 /// Cell of one fill. Gate cells leave `volume_bin`, `reference_bin` and
 /// `hidden` at `None`: the admission gate cannot know the size of the trade
@@ -543,189 +540,6 @@ pub fn calibrate(samples: &[Sample], measure: Measure, options: &Options) -> Res
         horizons,
     })
 }
-
-/// Admission gate cell: the most adverse lower bound over the horizons,
-/// in millibasis points, rounded down (toward the adverse side).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GateCell {
-    pub side: i8,
-    pub level_ticks: i64,
-    pub spread_ticks: i64,
-    pub imbalance_bin: usize,
-    /// Signed, positive in the order's favour (displacement from the mid
-    /// at admission).
-    pub lower_millibp: i64,
-}
-/// What the kernel's fee gate subtracts besides the maker fee: the
-/// conservative post-fill displacement of the quote's cell. A quote whose
-/// cell is absent is withheld.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GateTable {
-    /// sha256 of the estimate file the cells come from (it names the data).
-    pub estimate_sha256: String,
-    pub bins: GateBins,
-    pub cells: Vec<GateCell>,
-}
-/// The integer part of [`Bins`] the kernel needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GateBins {
-    pub imbalance_permille: Vec<i64>,
-    pub spread_cap: i64,
-}
-impl GateTable {
-    pub fn validate(&self) -> Result<()> {
-        let bins = Bins {
-            imbalance_permille: self.bins.imbalance_permille.clone(),
-            spread_cap: self.bins.spread_cap,
-            volume_lots: vec![],
-            reference_bp: vec![],
-            since_change_ms: vec![],
-        };
-        bins.validate()?;
-        let hex = self.estimate_sha256.len() == 64
-            && self
-                .estimate_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        let mut keys = std::collections::BTreeSet::new();
-        if !hex
-            || self.cells.iter().any(|c| {
-                !matches!(c.side, 1 | -1)
-                    || c.spread_ticks < 1
-                    || c.spread_ticks > self.bins.spread_cap
-                    || c.imbalance_bin > self.bins.imbalance_permille.len()
-                    || c.lower_millibp.abs() > 10_000_000
-                    || !keys.insert((c.side, c.level_ticks, c.spread_ticks, c.imbalance_bin))
-            })
-        {
-            return Err("invalid adverse selection gate table".into());
-        }
-        Ok(())
-    }
-    /// The cell of a quote of `side` at `price` (any integer price unit)
-    /// on a touch `bid`/`ask` with quantities `bid_quantity`/`ask_quantity`.
-    pub fn lookup(
-        &self,
-        side: i64,
-        price: i128,
-        tick: i128,
-        bid: (i128, i128),
-        ask: (i128, i128),
-    ) -> Option<&GateCell> {
-        if tick <= 0 {
-            return None;
-        }
-        let touch = if side > 0 { bid.0 } else { ask.0 };
-        let level = side as i128 * (price - touch);
-        if level % tick != 0 || (ask.0 - bid.0) % tick != 0 {
-            return None;
-        }
-        let level = i64::try_from(level / tick).ok()?;
-        let spread = i64::try_from((ask.0 - bid.0) / tick).ok()?;
-        let bins = Bins {
-            imbalance_permille: self.bins.imbalance_permille.clone(),
-            spread_cap: self.bins.spread_cap,
-            volume_lots: vec![],
-            reference_bp: vec![],
-            since_change_ms: vec![],
-        };
-        let imbalance = bins.imbalance_bin(bid.1 as f64, ask.1 as f64)?;
-        let spread = bins.spread_bin(spread);
-        self.cells.iter().find(|c| {
-            i64::from(c.side) == side
-                && c.level_ticks == level
-                && c.spread_ticks == spread
-                && c.imbalance_bin == imbalance
-        })
-    }
-}
-/// Gate cells of a from-placement table: every gate cell with a lower
-/// bound at every horizon. Cells without one are left out (withheld).
-pub fn gate_table(table: &Table, bins: &Bins, estimate_sha256: &str) -> Result<GateTable> {
-    if table.measure != Measure::FromPlacement {
-        return Err("the admission gate needs displacements from the admission mid".into());
-    }
-    let cells = table
-        .gate_cells
-        .iter()
-        .filter_map(|c| {
-            let lower = c.worst_lower_bp()?;
-            Some(GateCell {
-                side: c.key.side,
-                level_ticks: c.key.level_ticks,
-                spread_ticks: c.key.spread_ticks,
-                imbalance_bin: c.key.imbalance_bin,
-                lower_millibp: (lower * MILLIBP_PER_BP).floor() as i64,
-            })
-        })
-        .collect();
-    let gate = GateTable {
-        estimate_sha256: estimate_sha256.into(),
-        bins: GateBins {
-            imbalance_permille: bins.imbalance_permille.clone(),
-            spread_cap: bins.spread_cap,
-        },
-        cells,
-    };
-    gate.validate()?;
-    Ok(gate)
-}
-
-/// The kernel's quote admission arithmetic (`engine::State::fee_gate`), as
-/// one function so that offline replays apply exactly the same gate: the
-/// quote's cell must exist in `table`, and half the round-trip spread it
-/// quotes around the touch mid must strictly exceed, on both legs, the
-/// maker fee plus `margin` minus the cell's conservative displacement.
-/// Prices, `tick` and the touch are in one integer price unit; quantities
-/// in one integer (or consistent) unit.
-#[allow(clippy::too_many_arguments)]
-pub fn admit_passive_quote(
-    maker_fee_millibp: i64,
-    margin_millibp: i64,
-    table: Option<&GateTable>,
-    side: i64,
-    price: i128,
-    tick: i128,
-    bid: (i128, i128),
-    ask: (i128, i128),
-) -> Result<()> {
-    let cell = table
-        .ok_or("no adverse selection estimate: new quotes withheld")?
-        .lookup(side, price, tick, bid, ask)
-        .ok_or("no adverse selection estimate for this quote's cell: new quotes withheld")?;
-    let side = i128::from(side);
-    // Twice the distance from the mid, in whole ticks (rounded down).
-    let twice_edge = side * (bid.0 + ask.0 - 2 * price);
-    let spread_ticks = twice_edge / tick;
-    if spread_ticks <= 0 {
-        return Err("quote at or through the mid earns no spread".into());
-    }
-    // The fee is charged on the lower leg of the implied round trip.
-    let lower = if side > 0 {
-        price
-    } else {
-        price - spread_ticks * tick
-    };
-    // The displacement is charged on both legs like the fee: the leg edge
-    // is half spread + displacement - fee, so the fee rate is raised by it.
-    let fee = maker_fee_millibp
-        .checked_add(margin_millibp)
-        .and_then(|f| f.checked_sub(cell.lower_millibp))
-        .ok_or("fee gate margin overflow")?;
-    if !crate::contracts::half_spread_covers_maker_fee(
-        fee,
-        i64::try_from(tick).map_err(|_| "fee gate tick overflow")?,
-        i64::try_from(lower).map_err(|_| "fee gate price overflow")?,
-        i64::try_from(spread_ticks).map_err(|_| "fee gate spread overflow")?,
-    )? {
-        return Err("expected spread capture below maker fee, margin and adverse selection".into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

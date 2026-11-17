@@ -674,9 +674,8 @@ pub struct ArtifactData {
     /// are). Risk-increasing candidates must beat it by more than the error
     /// bound.
     pub baseline_action: String,
-    /// sha256 of the adverse selection estimate the model books its own
-    /// fills with (`compile::AdverseSelection`); the kernel installs the
-    /// model only while its fee gate table names the same estimate.
+    /// Immutable identity of the post-fill predictive model used by this
+    /// release. Its economic effects belong to the joint value kernel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adverse_selection_sha256: Option<String>,
     pub expires_ns: u64,
@@ -773,16 +772,6 @@ pub struct ActionSupportManifest {
     pub maximum_level_share: f64,
     /// Evidence the domain was drawn from (dataset / report sha256).
     pub evidence_sha256: String,
-    /// A side's own orders form a ladder `ladder_ticks` apart behind its
-    /// first (the release prices all of them from one axis per side):
-    /// online, live orders off the ladder are outside the domain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ladder_ticks: Option<i64>,
-    /// A1–D2 review, B1: the allowed spacings of a side's later orders
-    /// behind the previous one; with it every consecutive spacing must be
-    /// one of them (instead of exactly `ladder_ticks`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ladder_spacings: Option<Vec<i64>>,
     /// The terminal close-out distance (ticks from the mark) the release's
     /// G_g books (A1–D2 review, D2). It is a declared exit law, not a
     /// proven bound, so online new risk is admitted only while the live

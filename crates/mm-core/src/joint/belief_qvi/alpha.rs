@@ -506,6 +506,21 @@ impl JointKernel<'_> {
         let mut outcomes = Vec::new();
         for (observable_key, rows) in observations {
             let mut template = rows.first().ok_or("empty alpha observation")?.1.clone();
+            // The first local receipt ends this outcome before the requested
+            // review. Silent quadrature nodes are not observable outcomes.
+            let outcome_duration = if template.time == chart.template.time + duration {
+                duration
+            } else {
+                template.time - chart.template.time
+            };
+            if !outcome_duration.is_finite()
+                || outcome_duration < 0.0
+                || outcome_duration > duration
+                || impulse && outcome_duration != 0.0
+                || !impulse && outcome_duration == 0.0
+            {
+                return Err("alpha first-arrival duration outside requested review".into());
+            }
             template.branches.clear();
             strip_audits(&mut template, prefix);
             let known_key = template_key(&template, prefix)?;
@@ -575,7 +590,7 @@ impl JointKernel<'_> {
             }
             outcomes.push(qvi::AlphaOutcome {
                 observable_key,
-                duration,
+                duration: outcome_duration,
                 chart: JointAlphaChart { template, atoms },
                 entries: entries
                     .into_iter()
@@ -710,8 +725,8 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
             let mut common = known.flows.iter().any(|f| f.id == key.id);
             for source in &support {
                 let prior = self.alpha_row_prior(chart, *source);
-                // This evaluates all actual hazard fields and propagates
-                // invalid coefficients instead of treating them as illegality.
+                // Review time is a strategy opportunity. Hazard positivity
+                // controls only the latent internal propagation mesh.
                 review = review.min(self.review_duration(&prior, remaining)?);
                 common &= self.model.modes[chart.atoms[*source].branch.state.mode]
                     .flows
@@ -761,15 +776,23 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
                 let mut excess_coefficients = loss_coefficients.clone();
                 for source in support.iter().filter(|i| chart.atoms[**i].group == group) {
                     let atom = &chart.atoms[*source];
-                    let loss = budget.terminal_loss[atom.branch.state.mode][atom.hidden]
-                        .at(&atom.branch.state.coordinates)?;
-                    if !loss.is_finite() {
-                        return Err("invalid terminal risk loss".into());
-                    }
+                    let coordinates: Vec<_> = atom
+                        .branch
+                        .state
+                        .coordinates
+                        .iter()
+                        .copied()
+                        .map(Interval::point)
+                        .collect();
+                    let enclosure::FieldEnclosure::Known(loss) = budget.terminal_loss
+                        [atom.branch.state.mode][atom.hidden]
+                        .enclose(&coordinates)?
+                    else {
+                        return Ok(None);
+                    };
                     let resource = atom.branch.state.coordinates[budget.axis];
-                    loss_coefficients[*source] = Interval::point(loss);
-                    excess_coefficients[*source] =
-                        Interval::point(loss).sub(Interval::point(resource))?;
+                    loss_coefficients[*source] = loss;
+                    excess_coefficients[*source] = loss.sub(Interval::point(resource))?;
                 }
                 // Do not normalize each theta atom or pool distinct physical
                 // groups. Positive group mass permits multiplying the exact
@@ -914,13 +937,33 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
                 if !source_legal.iter().any(|legal| *legal) {
                     continue;
                 }
+                // Freeze one quadrature mesh on the whole released chart
+                // support before extracting any pure-theta row. A row-specific
+                // adaptive timestamp would falsely reveal its hidden source.
+                // Include every legal atom, irrespective of its current mass.
+                let mut mesh_prior = chart.template.clone();
+                mesh_prior.branches = chart
+                    .atoms
+                    .iter()
+                    .enumerate()
+                    .filter(|(source, _)| source_legal[*source])
+                    .map(|(_, atom)| {
+                        let mut branch = atom.branch.clone();
+                        branch.mass = 1.0;
+                        branch
+                    })
+                    .collect();
+                normalize_joint(&mut mesh_prior)?;
+                let mesh = self.first_arrival_mesh(&mesh_prior, &flow.id, duration)?;
                 let mut paths = Vec::new();
                 for (source, legal) in source_legal.iter().enumerate() {
                     if !legal {
                         continue;
                     }
                     let prior = self.alpha_row_prior(chart, source);
-                    for (key, posterior) in self.wait_action_raw(&prior, &flow.id, duration)? {
+                    for (key, posterior) in
+                        self.wait_action_raw_on_mesh(&prior, &flow.id, duration, &mesh)?
+                    {
                         paths.push((source, key, posterior));
                     }
                 }

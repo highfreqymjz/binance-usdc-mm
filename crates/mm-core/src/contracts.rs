@@ -272,56 +272,6 @@ impl FeeSchedule {
     }
 }
 
-/// `spread_ticks * tick * (D - f) > 2 * f * bid_price`, both sides exact.
-fn passive_round_trip_sides(
-    maker_fee_millibp: i64,
-    tick: i64,
-    bid_price: i64,
-) -> Result<(i128, i128)> {
-    if tick <= 0
-        || bid_price <= 0
-        || !(-MAXIMUM_FEE_MILLIBP + 1..MAXIMUM_FEE_MILLIBP).contains(&maker_fee_millibp)
-    {
-        return Err("invalid passive spread gate operands".into());
-    }
-    let fee = i128::from(maker_fee_millibp);
-    let per_tick = i128::from(tick) * (FEE_RATE_DENOMINATOR - fee);
-    let fees = 2 * fee * i128::from(bid_price);
-    Ok((per_tick, fees))
-}
-/// Smallest touch spread, in ticks, at which a passive buy at `bid_price` and
-/// a passive sell one spread higher is strictly profitable after the maker fee
-/// on both legs. Linear contracts only: fee = rate * price * quantity, with
-/// `tick` and `bid_price` in the same integer price units. Per-fill fee
-/// rounding, funding and adverse selection are not covered.
-pub fn minimum_profitable_passive_spread_ticks(
-    maker_fee_millibp: i64,
-    tick: i64,
-    bid_price: i64,
-) -> Result<i64> {
-    let (per_tick, fees) = passive_round_trip_sides(maker_fee_millibp, tick, bid_price)?;
-    // A spread is at least one tick; zero or negative fees are covered by it.
-    let ticks = if fees <= 0 { 1 } else { fees / per_tick + 1 };
-    i64::try_from(ticks).map_err(|_| "passive spread gate overflow".into())
-}
-/// Whether half of a `spread_ticks` touch spread strictly exceeds the average
-/// maker fee per leg, i.e. the round trip above earns more than it pays.
-pub fn half_spread_covers_maker_fee(
-    maker_fee_millibp: i64,
-    tick: i64,
-    bid_price: i64,
-    spread_ticks: i64,
-) -> Result<bool> {
-    if spread_ticks <= 0 {
-        return Err("spread must be at least one tick".into());
-    }
-    let (per_tick, fees) = passive_round_trip_sides(maker_fee_millibp, tick, bid_price)?;
-    let earned = i128::from(spread_ticks)
-        .checked_mul(per_tick)
-        .ok_or("passive spread gate overflow")?;
-    Ok(earned > fees)
-}
-
 /// 可观测域：应用到已提交 canonical 状态前的准入检查，与计算边界。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

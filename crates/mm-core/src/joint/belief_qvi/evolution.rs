@@ -172,27 +172,10 @@ impl JointKernel<'_> {
             if elapsed == duration {
                 break;
             }
-            // Reevaluate on every physical branch after the previous
-            // continuous step. A hazard bound frozen at the packet's initial
-            // coordinate gives the wrong no-message evidence when rates
-            // depend on prices, ages, or parameter-specific Hawkes memory.
-            let mut hazard: f64 = 0.0;
-            for branch in &posterior.branches {
-                for (hidden, mass) in branch.theta.probabilities()?.iter().enumerate() {
-                    if *mass > 0.0 {
-                        hazard =
-                            hazard.max(self.model.joint_hazard(self.law, branch, flow, hidden)?);
-                    }
-                }
-            }
-            let mut dt = options
-                .maximum_step
-                .min(duration - elapsed)
-                .min(if hazard > 0.0 {
-                    0.5 / hazard
-                } else {
-                    f64::INFINITY
-                });
+            // Use the same receipt-time quadrature mesh as wait_action_raw.
+            // Endpoint hazard is re-evaluated after each continuous step;
+            // rejected steps are halved in both filtering and control.
+            let mut dt = options.maximum_step.min(duration - elapsed);
             let mut accepted = None;
             for _ in 0..options.maximum_steps {
                 let next_elapsed = (elapsed + dt).min(duration);

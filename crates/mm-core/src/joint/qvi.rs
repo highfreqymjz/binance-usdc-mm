@@ -213,6 +213,8 @@ pub trait AlphaInformationModel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlphaTerminal {
     pub coefficients: Vec<f64>,
+    /// Uniform per-atom absolute error of executable terminal wealth in the
+    /// chart's certified domain; absence leaves operator bounds unidentified.
     pub error_by_atom: Option<Vec<f64>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +241,10 @@ pub struct AlphaAction<C> {
     pub source_legal: Vec<bool>,
     pub outcomes: Vec<AlphaOutcome<C>>,
     pub reward_by_atom: Vec<f64>,
+    /// Conditional absolute Bellman residual by source atom, uniformly over
+    /// the admitted successor value family and whole certified guard domain.
+    /// A refinement difference or a reward-only error does not satisfy this
+    /// contract. The producer must cover kernel/quadrature/compression errors.
     pub local_error_by_atom: Option<Vec<f64>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +318,9 @@ pub struct AlphaActionValue {
     pub upper: Option<f64>,
     /// Separate represented-finite-family result, never a production error.
     pub finite_bounds: Option<AlphaFiniteBounds>,
+    /// Conditional Bellman enclosure from supplied local/terminal errors.
+    /// This is not an action-domain, statistical or production certificate.
+    pub operator_bounds: Option<AlphaOperatorBounds>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlphaFiniteTarget {
@@ -325,6 +334,17 @@ pub struct AlphaFiniteBounds {
     pub target: AlphaFiniteTarget,
     pub normalized_value: cell_enclosure::Interval,
 }
+/// Enclosure of the optimal value of this guarded family under the supplied
+/// conditional Bellman residuals. Every reachable terminal/operator must supply
+/// its error and every reachable guard must be decided on the mass enclosure.
+/// The lower endpoint concerns the family optimum; it is NOT an executable
+/// lower bound for the floating-point policy chosen by the point evaluator.
+/// Kernel support, continuous state/action coverage and statistical validity
+/// remain separate obligations of the producer of those residuals.
+#[derive(Debug, Clone)]
+pub struct AlphaOperatorBounds {
+    pub normalized_value: cell_enclosure::Interval,
+}
 #[derive(Debug, Clone)]
 pub struct AlphaEvaluation {
     pub value: f64,
@@ -336,6 +356,9 @@ pub struct AlphaEvaluation {
     pub lower: Option<f64>,
     pub upper: Option<f64>,
     pub finite_bounds: Option<AlphaFiniteBounds>,
+    /// Conditional Bellman enclosure from supplied local/terminal errors.
+    /// This is not an action-domain, statistical or production certificate.
+    pub operator_bounds: Option<AlphaOperatorBounds>,
 }
 
 fn alpha_vector(values: &[f64], dimension: usize, nonnegative: bool) -> Result<()> {
@@ -1067,6 +1090,7 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                     lower: None,
                     upper: None,
                     finite_bounds: None,
+                    operator_bounds: None,
                 }))
             } else {
                 Some(None)
@@ -1083,6 +1107,7 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                     lower: None,
                     upper: None,
                     finite_bounds: None,
+                    operator_bounds: None,
                 });
                 frame.current = None;
                 None
@@ -1138,6 +1163,7 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                 lower: None,
                 upper: None,
                 finite_bounds: None,
+                operator_bounds: None,
             }))
         };
         if let Some(completed) = completed {
@@ -1152,11 +1178,20 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                         mass,
                         maximum_evaluations.saturating_sub(evaluations),
                     )? {
+                        value.operator_bounds = bounds
+                            .operator
+                            .map(|normalized_value| AlphaOperatorBounds { normalized_value });
                         value.finite_bounds = Some(AlphaFiniteBounds {
                             target: AlphaFiniteTarget::RepresentedFiniteFamily,
                             normalized_value: bounds.value,
                         });
                         for action in &mut value.actions {
+                            action.operator_bounds = bounds
+                                .operator_actions
+                                .get(&action.key)
+                                .copied()
+                                .flatten()
+                                .map(|normalized_value| AlphaOperatorBounds { normalized_value });
                             action.finite_bounds =
                                 bounds
                                     .actions
@@ -1193,6 +1228,8 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
 struct FiniteAlphaNode {
     value: cell_enclosure::Interval,
     actions: std::collections::BTreeMap<String, cell_enclosure::Interval>,
+    operator: Option<cell_enclosure::Interval>,
+    operator_actions: std::collections::BTreeMap<String, Option<cell_enclosure::Interval>>,
 }
 enum FiniteAlphaResult {
     Known(FiniteAlphaNode),
@@ -1203,6 +1240,7 @@ struct FiniteAlphaActionWork {
     action: usize,
     outcome: usize,
     children: Vec<cell_enclosure::Interval>,
+    operator_children: Vec<Option<cell_enclosure::Interval>>,
     pending_probability: cell_enclosure::Interval,
 }
 struct FiniteAlphaWork {
@@ -1212,6 +1250,7 @@ struct FiniteAlphaWork {
     next_action: usize,
     current: Option<FiniteAlphaActionWork>,
     values: std::collections::BTreeMap<String, cell_enclosure::Interval>,
+    operator_values: std::collections::BTreeMap<String, Option<cell_enclosure::Interval>>,
 }
 fn finite_alpha_work(node: usize, mass: cell_enclosure::MassBox) -> Result<FiniteAlphaWork> {
     Ok(FiniteAlphaWork {
@@ -1221,6 +1260,7 @@ fn finite_alpha_work(node: usize, mass: cell_enclosure::MassBox) -> Result<Finit
         next_action: 0,
         current: None,
         values: std::collections::BTreeMap::new(),
+        operator_values: std::collections::BTreeMap::new(),
     })
 }
 
@@ -1294,6 +1334,7 @@ fn finite_alpha_action_value(
     frame: &FiniteAlphaWork,
     action: &AlphaFamilyAction,
     children: &[cell_enclosure::Interval],
+    errors: Option<&[f64]>,
 ) -> Result<cell_enclosure::Interval> {
     use cell_enclosure::{Interval, MassBox, mass_box_extrema};
     let mut by_source = Vec::with_capacity(frame.support.len());
@@ -1305,6 +1346,12 @@ fn finite_alpha_action_value(
         let mut probabilities = Vec::new();
         let mut values = Vec::new();
         let mut reward = Interval::point(action.reward_by_atom[source]);
+        if let Some(errors) = errors {
+            reward = reward.add(Interval {
+                lower: -errors[source],
+                upper: errors[source],
+            })?;
+        }
         for (edge, child) in action.outcomes.iter().zip(children) {
             reward = reward.add(Interval::point(edge.reward_by_atom[source]))?;
             for entry in edge.entries.iter().filter(|entry| entry.source == source) {
@@ -1365,6 +1412,25 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                             .collect::<Vec<_>>(),
                     )?,
                     actions: std::collections::BTreeMap::new(),
+                    operator: terminal
+                        .error_by_atom
+                        .as_ref()
+                        .map(|errors| {
+                            let coefficients = terminal
+                                .coefficients
+                                .iter()
+                                .zip(errors)
+                                .map(|(value, error)| {
+                                    Interval::point(*value).add(Interval {
+                                        lower: -*error,
+                                        upper: *error,
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            mass_box_extrema(&frame.mass, &coefficients)
+                        })
+                        .transpose()?,
+                    operator_actions: std::collections::BTreeMap::new(),
                 })),
                 Some(Guard::Illegal) => Some(FiniteAlphaResult::Infeasible),
                 Some(Guard::MayLegal) | None => Some(FiniteAlphaResult::Unidentified),
@@ -1376,8 +1442,22 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                 .ok_or("missing finite alpha action")?;
             let action = &node.actions[current.action];
             if current.outcome == action.outcomes.len() {
-                let value = finite_alpha_action_value(frame, action, &current.children)?;
+                let value = finite_alpha_action_value(frame, action, &current.children, None)?;
+                let operator = if let Some(errors) = action.local_error_by_atom.as_deref() {
+                    current
+                        .operator_children
+                        .iter()
+                        .copied()
+                        .collect::<Option<Vec<_>>>()
+                        .map(|children| {
+                            finite_alpha_action_value(frame, action, &children, Some(errors))
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
                 frame.values.insert(action.key.clone(), value);
+                frame.operator_values.insert(action.key.clone(), operator);
                 frame.current = None;
                 None
             } else {
@@ -1397,6 +1477,7 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                     stack.push(finite_alpha_work(edge.child, child)?);
                 } else {
                     current.children.push(Interval::point(0.0));
+                    current.operator_children.push(Some(Interval::point(0.0)));
                 }
                 None
             }
@@ -1414,6 +1495,7 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                             action: action_index,
                             outcome: 0,
                             children: vec![],
+                            operator_children: vec![],
                             pending_probability: Interval::point(0.0),
                         });
                         None
@@ -1437,6 +1519,22 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                         .map(|v| v.upper)
                         .fold(f64::NEG_INFINITY, f64::max),
                 },
+                operator: frame
+                    .operator_values
+                    .values()
+                    .copied()
+                    .collect::<Option<Vec<_>>>()
+                    .map(|values| Interval {
+                        lower: values
+                            .iter()
+                            .map(|v| v.lower)
+                            .fold(f64::NEG_INFINITY, f64::max),
+                        upper: values
+                            .iter()
+                            .map(|v| v.upper)
+                            .fold(f64::NEG_INFINITY, f64::max),
+                    }),
+                operator_actions: std::mem::take(&mut frame.operator_values),
                 actions: std::mem::take(&mut frame.values),
             }))
         };
@@ -1449,12 +1547,14 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                 });
             };
             match completed {
-                FiniteAlphaResult::Known(child) => parent
-                    .current
-                    .as_mut()
-                    .ok_or("missing finite alpha parent")?
-                    .children
-                    .push(child.value),
+                FiniteAlphaResult::Known(child) => {
+                    let current = parent
+                        .current
+                        .as_mut()
+                        .ok_or("missing finite alpha parent")?;
+                    current.children.push(child.value);
+                    current.operator_children.push(child.operator);
+                }
                 FiniteAlphaResult::Unidentified => return Ok(None),
                 FiniteAlphaResult::Infeasible => {
                     if parent

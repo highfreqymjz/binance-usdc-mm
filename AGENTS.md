@@ -27,5 +27,5 @@
 
 - Owner 依 AGENT_IMPLEMENTATION_PLAN.md 第 2 节；交叉修改由总控 #107 先冻结唯一 API 签名和合并顺序，必要时串行。PR 只改自身文件，不能在同一提交中同时搬文件、重做数学和变更 WAL schema。
 - 数学/架构新增核心：每 θ 的 Hawkes H^(θ) 与静默后验生成元、QR-Hawkes 全支持域次临界/有界 baseline、随机事件 Bellman 残差、信念可行域非凸性、唯一固定 T/g 的财富与退出、有效域内不可变共享 Artifact、WAL durable-before-send、现有 Fencing Term 和 Release 实际激活资格。
-- binance_account::binance_mode 已核查 isAutoAddMargin=false 与 auto_recovery 查询；该项补运行中变化/保证金币种验收而非重写。#145 仍为独立 PR，不可用标题充当数学完成证书。
+- binance_account::binance_mode 已核查 isAutoAddMargin=false 与 auto_recovery 查询；该项补运行中变化/保证金币种验收而非重写。#145 已关闭，采用的局部改动已随 #146 合并；不可用历史 PR 状态或标题充当数学完成证书。
 - 每个 PR/Issue 交付代码 SHA、唯一 owner、设计章节、关键不变量/反例、真实执行过的人工定向核验、最新模型/后验/价值/风险/账户身份及剩余 Unknown。不得运行 CI、策略模拟器或未经批准真实交易。

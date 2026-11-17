@@ -923,22 +923,6 @@ impl Generator {
     pub fn displacement_estimate_sha256(&self) -> Result<String> {
         fingerprint(&("declared-displacement-prior", self.displacement_bp))
     }
-    /// The kernel's fee-gate table for this release: it names the same
-    /// estimate and has no cell, so the quote gate withholds every quote
-    /// (no own-order displacement has been measured). Installed into the
-    /// service config beside the release.
-    pub fn gate_table(&self) -> Result<mm_core::joint::adverse_selection::GateTable> {
-        let table = mm_core::joint::adverse_selection::GateTable {
-            estimate_sha256: self.displacement_estimate_sha256()?,
-            bins: mm_core::joint::adverse_selection::GateBins {
-                imbalance_permille: vec![],
-                spread_cap: self.support.maximum_spread_ticks.max(1),
-            },
-            cells: vec![],
-        };
-        table.validate()?;
-        Ok(table)
-    }
     /// Reachable-state construction capacities; actual node and transition
     /// counts come from the compiled SparseSolution, never a Cartesian guess.
     pub fn size(&self) -> Result<GeneratorCapacity> {
@@ -1237,7 +1221,6 @@ fn seed_catalog(g: &Generator) -> Result<Catalog> {
         minimum_inventory_lots: -g.maximum_inventory_lots,
         maximum_inventory_lots: g.maximum_inventory_lots,
         structured_modes: joint.seed_catalog.clone(),
-        gaps: vec![],
     };
     catalog.modes(g.contract.units().lot)?;
     Ok(catalog)
@@ -1499,7 +1482,6 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             .map(|offset| Price {
                 axis: g.best_price_axis(side),
                 offset_ticks: i64::from(side) * offset,
-                behind_slot: None,
             })
             .collect::<Vec<_>>()
     };
@@ -1555,7 +1537,6 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                             price: Price {
                                 axis: g.price_axis(side, rank),
                                 offset_ticks: 0,
-                                behind_slot: None,
                             },
                             total_lots: *lots,
                         })]);
@@ -1585,7 +1566,6 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                         price: Price {
                             axis: g.best_price_axis(side),
                             offset_ticks: i64::from(side) * g.reduce_cross_ticks,
-                            behind_slot: None,
                         },
                     })]);
                 }
@@ -2353,7 +2333,6 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
             minimum_inventory_lots: catalog.minimum_inventory_lots,
             maximum_inventory_lots: catalog.maximum_inventory_lots,
             structured_modes: vec![state.clone()],
-            gaps: catalog.gaps.clone(),
         };
         let mode = single.modes(lot)?.remove(0);
         if let Some(id) = ids.get(&mode.signature) {
@@ -3032,12 +3011,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v11:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
+            "builder-v12:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
             2 * g.levels,
             g.maximum_commands,
             g.imbalance_levels
         ),
-        observation_version: "builder-v11:source-receipts+command-dag+physical-priority".into(),
+        observation_version: "builder-v12:source-receipts+command-dag+physical-priority".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -3105,9 +3084,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             improve_best: g.post_offsets.iter().any(|v| *v > 0),
             maximum_level_share: g.maximum_level_share,
             evidence_sha256: fingerprint(&calibration_version)?,
-            ladder_ticks: None,
             exit_ticks: Some(g.exit_ticks),
-            ladder_spacings: None,
         }),
     };
     program.risk_budgets = vec![RiskBudget {
@@ -3703,7 +3680,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v11:dataset={}:plan={}:report={}",
+        "builder-v12:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

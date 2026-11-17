@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-pub const FORMAT: &str = "mm-action-evidence-v3";
+pub const FORMAT: &str = "mm-action-evidence-v4";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +62,11 @@ pub struct Observation {
     pub support_sha256: String,
     pub decision_state_sha256: String,
     pub frozen_proposal_sha256: String,
+    /// Installed joint law and complete posterior from the committed state
+    /// immediately BEFORE this decision. The selected action is in the frozen
+    /// proposal; this prior is not a forecast of unobserved counterfactual fills.
+    #[serde(deserialize_with = "present_predictor")]
+    pub pre_action_predictor: Option<mm_core::learning::FrozenPredictor>,
     pub proposal_sequence: u64,
     pub decision_ns: u64,
     pub expires_ns: u64,
@@ -91,6 +96,17 @@ pub struct Observation {
     /// Legacy all-component completeness summary. Component diagnostics use
     /// their own observation requirements; this flag is never qualification.
     pub identified: bool,
+}
+
+// A missing v4 predictor field is a schema error; explicit null means the
+// installed prior was unavailable. Old evidence is never silently upgraded.
+fn present_predictor<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<mm_core::learning::FrozenPredictor>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<mm_core::learning::FrozenPredictor>::deserialize(deserializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +144,7 @@ struct Episode {
     support_sha256: String,
     decision_state_sha256: String,
     frozen_proposal_sha256: String,
+    pre_action_predictor: Option<mm_core::learning::FrozenPredictor>,
     proposal_sequence: u64,
     decision_ns: u64,
     expires_ns: u64,
@@ -339,6 +356,7 @@ pub fn export(
                                 &proposal.decision.state,
                             )?,
                             frozen_proposal_sha256: controller::fingerprint(proposal)?,
+                            pre_action_predictor: mm_core::learning::frozen_predictor(before)?,
                             proposal_sequence: sequence,
                             decision_ns: proposal.now_ns,
                             expires_ns: proposal.expires_ns,
@@ -669,6 +687,7 @@ pub fn export(
                         support_sha256: episode.support_sha256,
                         decision_state_sha256: episode.decision_state_sha256,
                         frozen_proposal_sha256: episode.frozen_proposal_sha256,
+                        pre_action_predictor: episode.pre_action_predictor,
                         proposal_sequence: episode.proposal_sequence,
                         decision_ns: episode.decision_ns,
                         expires_ns: episode.expires_ns,
@@ -738,7 +757,7 @@ pub fn export(
         caveats: vec![
             "qualification evidence is real Core WAL history; it is not public queue inference, synthetic fill, replayed execution or simulated PnL".into(),
             "active orders at maturity retain an administrative endpoint category, not a certified at-risk survival likelihood; UNKNOWN intervals remain explicit and each component uses its own completeness requirements".into(),
-            "proposal values and hashes are not frozen component distributions; economic qualification and future-loss bounds are Unknown".into(),
+            "the pre-action joint predictor is recovered from the committed prior; proposal values and hashes do not identify selected-action component distributions, censoring or future-loss bounds, which remain Unknown".into(),
         ],
     })
 }
@@ -1090,8 +1109,9 @@ fn component_report(
 /// of success on a marginal endpoint comparison can create action economics.
 /// Each exact causal support is separate; training labels crossing the first
 /// held-out decision are purged, and overlapping held-out intervals reported.
-/// No source forecasts/future risk certificate exist in this schema, so its
-/// evidence_summary is necessarily None until the scored report is durably bound.
+/// The source active-flow prior is retained, but it is not a selected-action
+/// component forecast or a future risk certificate. The summary stays absent
+/// until those substantive contracts, not only a report hash, are verified.
 pub fn score(
     dataset: &Dataset,
     holdout_fraction: f64,
@@ -1111,6 +1131,14 @@ pub fn score(
         BTreeMap::new();
     let mut identities = BTreeSet::new();
     for observation in &dataset.observations {
+        if let Some(predictor) = &observation.pre_action_predictor {
+            predictor.validate()?;
+            if predictor.artifact_sha256 != observation.source_artifact_sha256
+                || predictor.information.mode != observation.mode
+            {
+                return Err("action evidence predictor differs from decision model or mode".into());
+            }
+        }
         let mut outcome_commands = BTreeSet::new();
         if observation.command_outcomes.iter().any(|(command_id, _)| {
             !observation.command_ids.contains(command_id) || !outcome_commands.insert(*command_id)

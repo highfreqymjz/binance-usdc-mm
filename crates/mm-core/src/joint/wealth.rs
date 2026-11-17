@@ -204,6 +204,8 @@ pub struct DeterministicPathEnclosure {
     endpoint_wealth: crate::risk::PathInterval,
     whole_path_wealth: crate::risk::PathInterval,
     whole_path_margin: Option<crate::risk::PathInterval>,
+    endpoint_coordinates: Vec<crate::risk::PathInterval>,
+    numerical_endpoint: Vec<f64>,
 }
 impl DeterministicPathEnclosure {
     pub(crate) fn matches(&self, state: &crate::risk::PathRiskState) -> bool {
@@ -221,6 +223,12 @@ impl DeterministicPathEnclosure {
     pub(crate) fn whole_path_margin(&self) -> Option<crate::risk::PathInterval> {
         self.whole_path_margin
     }
+    pub(crate) fn endpoint_coordinates(&self) -> &[crate::risk::PathInterval] {
+        &self.endpoint_coordinates
+    }
+    pub(crate) fn numerical_endpoint(&self) -> &[f64] {
+        &self.numerical_endpoint
+    }
 }
 /// All inputs refer to one actual conditional-theta branch and the same flow
 /// used by K, before a segment with no physical jump. `physical_axis_start`
@@ -237,21 +245,19 @@ pub struct DeterministicPathInput<'a> {
     pub initial: &'a crate::risk::PathRiskState,
     pub end_seconds: f64,
 }
-/// Prove a whole continuous segment under the supplied joint model. Constant
-/// physical drift and identically zero diffusion imply x(s)=x(0)+b*s. The
-/// running cash rate must be affine and independent of moving coordinates,
-/// so both cash and marked wealth are affine in time. The hull of their
-/// analytically derived endpoints therefore encloses the entire path.
-///
-/// Returns None for a nonconstant drift, nonzero diffusion, nonlinear cash
-/// law, or cash depending on a moving coordinate. Checking variance only at
-/// the starting point would not prove zero diffusion and is never used here.
-/// Statistical adequacy and the splitter's approximation error remain
-/// separate obligations. Margin can be propagated without an account margin
-/// law only when every physical coordinate and cash are proved stationary.
+/// Enclose a deterministic affine-drift segment of the actual joint flow.
+/// A Picard inclusion establishes a physical state tube over the entire time
+/// interval. Endpoint coordinate uncertainty is carried into the next segment;
+/// an uncertified jump/reset invalidates that tube instead of restarting it
+/// from a numerical point. Nonzero diffusion and nonaffine drift remain Unknown.
+/// The cash law is enclosed on that same tube and the mark increment is booked
+/// with the same physical inventory as K. An exchange margin functional is a
+/// separate obligation: only completely stationary physical/cash dynamics can
+/// preserve the initial margin without one.
 pub fn enclose_deterministic_path(
     input: DeterministicPathInput<'_>,
 ) -> Result<Option<DeterministicPathEnclosure>> {
+    use super::belief_qvi::enclosure::FieldEnclosure;
     use crate::risk::{PathInterval, add_interval, integer_interval, mul_interval, sub_interval};
     let DeterministicPathInput {
         flow,
@@ -275,6 +281,9 @@ pub fn enclose_deterministic_path(
         || inventory_lots.checked_mul(lot_atoms) != Some(initial.quantity_atoms)
     {
         return Err("deterministic path input does not match physical branch".into());
+    }
+    if initial.physical_coordinate_tube_unknown {
+        return Ok(None);
     }
     initial.wealth.validate()?;
     if let Some(margin) = initial.margin_buffer {
@@ -313,10 +322,92 @@ pub fn enclose_deterministic_path(
             return Ok(None);
         }
     }
+    // Affine fields are globally Lipschitz. A finite inclusion tube therefore
+    // proves existence/uniqueness throughout the segment, including when a
+    // moving coordinate enters another coordinate's drift.
     if flow.drift[physical_axis_start..]
         .iter()
-        .any(|field| !constant(field))
+        .any(|field| !field.nonlinear.is_empty())
     {
+        return Ok(None);
+    }
+    if initial.physical_coordinate_tube.is_some()
+        && initial
+            .physical_coordinate_reference
+            .as_ref()
+            .is_none_or(|reference| {
+                reference.len() != dimension
+                    || reference[physical_axis_start..] != coordinates[physical_axis_start..]
+            })
+    {
+        // Slot transport, command projection and other coordinate resets
+        // require their own certified interval reset; never reuse an old tube
+        // merely because its dimensions still fit the destination mode.
+        return Ok(None);
+    }
+    let mut start = match &initial.physical_coordinate_tube {
+        Some(tube) if tube.len() == dimension => tube.clone(),
+        Some(_) => return Err("carried physical tube dimension differs from joint flow".into()),
+        None => coordinates
+            .iter()
+            .copied()
+            .map(PathInterval::point)
+            .collect(),
+    };
+    // The diagnostic theta prefix is conditioned separately on this actual
+    // latent-theta branch; it is never evolved as a physical coordinate.
+    for axis in 0..physical_axis_start {
+        start[axis] = PathInterval::point(coordinates[axis]);
+    }
+    for coordinate in &start {
+        coordinate.validate()?;
+    }
+    let duration = sub_interval(
+        PathInterval::point(end_seconds),
+        PathInterval::point(initial.at_seconds),
+    )?;
+    let all_times = PathInterval {
+        lower: 0.0,
+        upper: duration.upper,
+    };
+    let mut tube = start.clone();
+    let mut endpoint = start.clone();
+    let mut enclosed = false;
+    for _ in 0..64 {
+        let mut image = start.clone();
+        for axis in physical_axis_start..dimension {
+            let FieldEnclosure::Known(rate) = flow.drift[axis].enclose(&tube)? else {
+                return Ok(None);
+            };
+            image[axis] = add_interval(start[axis], mul_interval(all_times, rate)?)?;
+            endpoint[axis] = add_interval(start[axis], mul_interval(duration, rate)?)?;
+        }
+        if (physical_axis_start..dimension).all(|axis| {
+            image[axis].lower >= tube[axis].lower && image[axis].upper <= tube[axis].upper
+        }) {
+            enclosed = true;
+            break;
+        }
+        // Inflation only proposes a candidate. The subsequent interval
+        // inclusion is the proof; neither iteration count nor point samples
+        // provide a path certificate. Failure to contain returns Unknown.
+        for axis in physical_axis_start..dimension {
+            let lo = tube[axis].lower.min(image[axis].lower);
+            let hi = tube[axis].upper.max(image[axis].upper);
+            let padding = ((hi - lo) * 0.125)
+                .max(lo.abs().max(hi.abs()) * 1e-14)
+                .max(1e-14);
+            let candidate = PathInterval {
+                lower: (lo - padding).next_down(),
+                upper: (hi + padding).next_up(),
+            };
+            if !candidate.lower.is_finite() || !candidate.upper.is_finite() {
+                return Ok(None);
+            }
+            tube[axis] = candidate;
+        }
+    }
+    if !enclosed {
         return Ok(None);
     }
     let cash = flow
@@ -324,24 +415,11 @@ pub fn enclose_deterministic_path(
         .get(hidden)
         .ok_or("missing deterministic cash rate")?;
     valid(cash, dimension)?;
-    if !cash.nonlinear.is_empty()
-        || cash.coefficients.iter().enumerate().any(|(axis, value)| {
-            axis >= physical_axis_start && *value != 0.0 && flow.drift[axis].intercept != 0.0
-        })
-    {
+    let FieldEnclosure::Known(cash_rate) = cash.enclose(&tube)? else {
         return Ok(None);
-    }
-    let mut cash_rate = PathInterval::point(cash.intercept);
-    for (coefficient, coordinate) in cash.coefficients.iter().zip(coordinates) {
-        cash_rate = add_interval(
-            cash_rate,
-            mul_interval(
-                PathInterval::point(*coefficient),
-                PathInterval::point(*coordinate),
-            )?,
-        )?;
-    }
-    let mut wealth_rate = cash_rate;
+    };
+    let mut endpoint_delta = mul_interval(cash_rate, duration)?;
+    let mut path_delta = mul_interval(cash_rate, all_times)?;
     if let Some(mark) = mark_wealth {
         if mark.mark_axis < physical_axis_start
             || mark.mark_axis >= dimension
@@ -350,30 +428,32 @@ pub fn enclose_deterministic_path(
         {
             return Err("invalid deterministic mark wealth map".into());
         }
-        let mark_rate = mul_interval(
+        let quantity_value = mul_interval(
             integer_interval(i128::from(inventory_lots)),
+            PathInterval::point(mark.tick_lot_value),
+        )?;
+        endpoint_delta = add_interval(
+            endpoint_delta,
             mul_interval(
-                PathInterval::point(mark.tick_lot_value),
-                PathInterval::point(flow.drift[mark.mark_axis].intercept),
+                quantity_value,
+                sub_interval(endpoint[mark.mark_axis], start[mark.mark_axis])?,
             )?,
         )?;
-        wealth_rate = add_interval(wealth_rate, mark_rate)?;
+        path_delta = add_interval(
+            path_delta,
+            mul_interval(
+                quantity_value,
+                sub_interval(tube[mark.mark_axis], start[mark.mark_axis])?,
+            )?,
+        )?;
     } else if inventory_lots != 0 {
-        // A nonzero physical inventory without its mark mapping omits wealth.
         return Ok(None);
     }
-    let duration = sub_interval(
-        PathInterval::point(end_seconds),
-        PathInterval::point(initial.at_seconds),
-    )?;
-    let endpoint_wealth = add_interval(initial.wealth, mul_interval(wealth_rate, duration)?)?;
-    let whole_path_wealth = PathInterval {
-        lower: initial.wealth.lower.min(endpoint_wealth.lower),
-        upper: initial.wealth.upper.max(endpoint_wealth.upper),
-    };
+    let endpoint_wealth = add_interval(initial.wealth, endpoint_delta)?;
+    let whole_path_wealth = add_interval(initial.wealth, path_delta)?;
     let stationary = flow.drift[physical_axis_start..]
         .iter()
-        .all(|field| field.intercept == 0.0)
+        .all(|field| constant(field) && field.intercept == 0.0)
         && cash_rate == PathInterval::point(0.0);
     Ok(Some(DeterministicPathEnclosure {
         initial: initial.clone(),
@@ -385,5 +465,18 @@ pub fn enclose_deterministic_path(
         } else {
             None
         },
+        endpoint_coordinates: endpoint,
+        numerical_endpoint: coordinates
+            .iter()
+            .enumerate()
+            .map(|(axis, value)| {
+                if axis < physical_axis_start {
+                    Ok(*value)
+                } else {
+                    Ok(*value
+                        + (end_seconds - initial.at_seconds) * flow.drift[axis].at(coordinates)?)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?,
     }))
 }
