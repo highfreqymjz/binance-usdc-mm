@@ -101,9 +101,90 @@ pub struct JointGeneration {
     /// Explicit same-kernel disposal policy; absence never invents an exit law.
     #[serde(deserialize_with = "required_nullable")]
     pub exit: Option<mm_core::joint::qvi_runtime::JointExitContract>,
+    /// The mandate's disposal policy g generated on the generated catalog
+    /// (exactly one of `exit` and this): at and after T cancel every quoting
+    /// order, then close inventory with the identified reduce-only IOC,
+    /// waiting for receipts while commands are unresolved (final design §4.2).
+    #[serde(default)]
+    pub generated_exit: Option<GeneratedExit>,
     /// Explicit IOC outcome law from identified own-action evidence; null offers no Reduce action.
     #[serde(deserialize_with = "required_nullable")]
     pub reduce: Option<ReduceGeneration>,
+}
+
+/// Horizon and capacities of the generated disposal policy g.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedExit {
+    /// Seconds after T by which g must be resolved (or continue on the tail).
+    pub dispose_seconds: f64,
+    /// Capacities; `end` is set to the disposal deadline.
+    pub options: mm_core::joint::qvi::SparseOptions,
+    #[serde(deserialize_with = "required_nullable")]
+    pub tail: Option<mm_core::joint::qvi_runtime::JointExitTailContract>,
+}
+
+/// The g action of one generated mode. With an unresolved command: wait for
+/// its receipt. With quoting orders: the concurrent cancellation of the most
+/// of them the command capacity allows. Then, with inventory: the largest
+/// identified reduce-only IOC on the closing side. Otherwise: wait.
+fn exit_action(mode: &CatalogMode, drafts: &[ActionDraft]) -> String {
+    if !mode.commands.is_empty() {
+        return FLOW.into();
+    }
+    let mut quoting = std::collections::BTreeSet::new();
+    for side in [1i8, -1] {
+        for (rank, (_, state)) in live(mode, side).iter().enumerate() {
+            if let SideState::Order {
+                reduce_only: false,
+                pending: OrderPending::Resting,
+                ..
+            } = state
+            {
+                quoting.insert((side, rank));
+            }
+        }
+    }
+    if !quoting.is_empty() {
+        return drafts
+            .iter()
+            .filter_map(|draft| {
+                let mut slots = std::collections::BTreeSet::new();
+                for command in &draft.commands {
+                    match &command.action {
+                        TemplateAction::Cancel { slot } if command.after_ack.is_empty() => {
+                            if !quoting.contains(&(slot.side, slot.index)) {
+                                return None;
+                            }
+                            slots.insert((slot.side, slot.index));
+                        }
+                        _ => return None,
+                    }
+                }
+                Some((slots.len(), draft))
+            })
+            .max_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.id.cmp(&x.id)))
+            .map_or_else(|| FLOW.into(), |(_, draft)| draft.id.clone());
+    }
+    if mode.inventory_lots != 0 {
+        let side = -mode.inventory_lots.signum() as i8;
+        return drafts
+            .iter()
+            .filter_map(|draft| match draft.commands.as_slice() {
+                [command] => match &command.action {
+                    TemplateAction::Reduce { side: s, lots, .. }
+                        if *s == side && *lots <= mode.inventory_lots.abs() =>
+                    {
+                        Some((*lots, draft))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .max_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.id.cmp(&x.id)))
+            .map_or_else(|| FLOW.into(), |(_, draft)| draft.id.clone());
+    }
+    FLOW.into()
 }
 
 /// The exact source law of an already filtered posterior. Event references
@@ -2662,7 +2743,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let mut adverse_resets = Vec::new();
     let mut order_price_fields = Vec::new();
     let mut command_price_fields = Vec::new();
+    let mut exit_rules = Vec::new();
     for (mi, mode) in modes.iter().enumerate() {
+        exit_rules.push(mm_core::joint::qvi_runtime::JointExitRule {
+            mode: mi,
+            action_id: exit_action(mode, &graph.actions[mi]),
+        });
         let mut drift = vec![constant(0.0, d); d];
         let mut variance = vec![constant(0.0, d); d];
         let mut factors = Vec::new();
@@ -3134,7 +3220,28 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 tick_lot_value: tick_lot,
             }),
             options: joint.options.clone(),
-            exit: joint.exit.clone(),
+            exit: match (&joint.exit, &joint.generated_exit) {
+                (Some(exit), None) => Some(exit.clone()),
+                (None, Some(generated)) => {
+                    let dispose_until = end + generated.dispose_seconds;
+                    if !generated.dispose_seconds.is_finite()
+                        || generated.dispose_seconds <= 0.0
+                        || dispose_until <= end
+                    {
+                        return Err("invalid generated disposal horizon".into());
+                    }
+                    Some(mm_core::joint::qvi_runtime::JointExitContract {
+                        dispose_until,
+                        rules: exit_rules,
+                        options: mm_core::joint::qvi::SparseOptions {
+                            end: dispose_until,
+                            ..generated.options.clone()
+                        },
+                        tail: generated.tail.clone(),
+                    })
+                }
+                _ => return Err("exactly one of joint.exit and joint.generated_exit".into()),
+            },
             continuation: None,
             // Filled with the migrated causal seed below; every decision is
             // then solved from the live posterior (#107 item 1).
