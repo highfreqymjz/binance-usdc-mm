@@ -7,6 +7,7 @@
 - 当前集成基线为 main `fb83c800`（PR #159 已合并；此前 #155–#158）。
 - **2026-11-17 剩余缺口（对应总控 #107 与 Jacky 的清单，均未闭合）：**
   1. 一般连续 t/X/b/r 价值：rooted window 已从实际后验求解，但窗口末端上界所需的价值增长率 U 未认证（`joint_window_continuation_rate`）。
+  1b. 价值增长率 U 的证明进度：已实现并认证 `hawkes::Memory::expected_events_upper`，即任意协变量与控制下 [W, W+τ] 的期望事件数 ≤ (I−B)⁻¹(cap·τ + Σ A·h/β)（簇表示 + 稳定性见证 w 的 Neumann 级数界，全程向上舍入）。未闭合的另一半：每个成交事件的财富 W_ij = v·lots·side·(m − p) 依赖订单价与 mark 的距离，模型中该距离（OU 边际 + 盘口/mark 差）没有确定上界且与强度相关，所以需要 Hawkes 二阶矩或经证明的支持域约束（例如在线强制的 |mark − touch| 上界及其在模型路径上的保持）。在此之前 `value_rate_upper` 保持 None。
   2. 总误差证书：联合等待算子 `local_error` 仍为 None，`finite_operator_errors_complete` 为 false；连续到达积分、算子分裂、后验压缩、截断与终端误差未形成证书。
   3. 完整合法动作域：已有命令全排序、ACK 依赖 DAG、换侧 Cancel→Post、已识别 Reduce 和复核计划 δ=D/2^k；仍受已校准价量与模板支持限制，未来多波、一般跨订单依赖、多档多量完整覆盖未证。
   4. 候选外绝对 Q 上界：scope gap 为 Unknown，只能讨论已评估候选。

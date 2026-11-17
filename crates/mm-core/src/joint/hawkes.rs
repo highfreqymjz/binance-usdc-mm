@@ -1,4 +1,6 @@
-use super::numeric::{nonnegative_add_upper, positive_mass, sigmoid, stability_certificate};
+use super::numeric::{
+    nonnegative_add_upper, nonnegative_product_upper, positive_mass, sigmoid, stability_certificate,
+};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -375,6 +377,64 @@ impl Memory {
                     Err("Hawkes history-error bound overflow".into())
                 }
             })
+            .collect()
+    }
+    /// Certified upper bound on the expected number of events of every
+    /// channel in the next `tau` seconds, whatever the covariates and the
+    /// controller do (#107 item 2):
+    ///
+    ///   E[N(tau)] <= (I - B)^-1 (cap tau + c(h)),  c_e = sum_jk A_ejk h_jk / beta_k,
+    ///
+    /// with B the dominating integrated kernel sum_k A_ejk (marks g < 1).
+    /// Cluster argument: each baseline immigrant (rate <= cap, as
+    /// baseline = cap·sigmoid) and the decaying current memory create
+    /// direct offspring with expected counts B and c(h); counting every
+    /// descendant, including those after tau, only adds nonnegative terms.
+    /// The Neumann series is bounded through the stability witness w with
+    /// B w <= rho w, rho < 1: (I - B)^-1 u <= max_e(u_e / w_e) / (1 - rho) w.
+    /// All arithmetic rounds upward.
+    pub fn expected_events_upper(&self, p: &Parameters, tau: f64) -> Result<Vec<f64>> {
+        self.validate(p)?;
+        if !tau.is_finite() || tau < 0.0 {
+            return Err("invalid expected-event horizon".into());
+        }
+        let n = p.channels.len();
+        let mut u = Vec::with_capacity(n);
+        for (e, channel) in p.channels.iter().enumerate() {
+            let mut value = nonnegative_product_upper(channel.cap, tau)?;
+            for (j, row) in p.excitation[e].iter().enumerate() {
+                for (k, a) in row.iter().enumerate() {
+                    let h = self.h[j][k];
+                    if !h.is_finite() || h < 0.0 {
+                        return Err("negative or nonfinite Hawkes memory".into());
+                    }
+                    let direct = nonnegative_product_upper(*a, h)?;
+                    let direct = if direct == 0.0 {
+                        0.0
+                    } else {
+                        (direct / p.beta[k]).next_up()
+                    };
+                    value = nonnegative_add_upper(value, direct)?;
+                }
+            }
+            u.push(value);
+        }
+        let (rho, witness) = stability_certificate(&p.integrated()?, 0.0, 10_000)?;
+        if !(rho < 1.0) {
+            return Err("Hawkes kernel is not certified subcritical".into());
+        }
+        let scale = u
+            .iter()
+            .zip(&witness)
+            .map(|(a, w)| if *a == 0.0 { 0.0 } else { (a / w).next_up() })
+            .fold(0.0, f64::max);
+        let factor = (scale / (1.0 - rho).next_down()).next_up();
+        if !factor.is_finite() {
+            return Err("expected-event bound overflow".into());
+        }
+        witness
+            .iter()
+            .map(|w| nonnegative_product_upper(factor, *w))
             .collect()
     }
     pub fn rates(&self, p: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
