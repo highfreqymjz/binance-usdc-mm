@@ -14,6 +14,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 mod alpha;
+mod continuation_bound;
 mod window;
 use super::belief_qvi::JointAlphaChart;
 
@@ -4113,7 +4114,9 @@ impl Artifact {
                     missing.push("joint_path_risk");
                 }
                 missing.push("joint_adl_and_exit_branches");
-                if window.value_rate_upper.is_none() {
+                if window.value_rate_upper.is_none()
+                    && continuation_bound::ContinuationBound::derive(self, joint).is_err()
+                {
                     missing.push("joint_window_continuation_rate");
                 }
                 missing.push("joint_finite_operator_error");
