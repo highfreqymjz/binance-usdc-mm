@@ -5733,7 +5733,15 @@ impl JointKernel<'_> {
                 return Ok(mesh);
             }
             let dt = step.min(duration - elapsed);
-            let next_elapsed = (elapsed + dt).min(duration);
+            // The last step lands on `duration` exactly: elapsed + (duration
+            // - elapsed) can round one ulp short, and at model times of 1e5 s
+            // start + that sum already rounds to `end`, which the check below
+            // would refuse as a precision failure.
+            let next_elapsed = if dt >= duration - elapsed {
+                duration
+            } else {
+                (elapsed + dt).min(duration)
+            };
             let now = if elapsed == 0.0 {
                 start
             } else {
