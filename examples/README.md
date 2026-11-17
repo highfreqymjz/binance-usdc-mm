@@ -4,13 +4,13 @@
 
 ## 文件用途和清理裁决
 
-| 文件 | 当前用途 | 最终处理 |
-|---|---|---|
-| `binance-shadow.json` | `mm-mkconfig.py` 的模板：唯一 Shadow，无私有/发送权限；缺模型报告 `ModelUnavailable` | 已合并进唯一 Shadow |
-| `binance-service.json` | 公开服务与 schema 演示，含合成数字和关闭的交易能力 | **移除重复内容**；不得变为真实资金模板 |
-| `binance-connection.json` | Binance 连接/协议入口样例 | 仅保留真正用于唯一 Connector 的配置字段 |
-| `binance-demo-execution.json` | 合成 demo 应急/配置夹具，**不代表受权 Real** | 完成真实产品/账户能力与保护配置后清理 |
-| `control-status-request.json` | 只读控制消息示例 | 可保留并由唯一运维入口提供 |
+| 文件 | 当前用途 |
+|---|---|
+| `binance-shadow.json` | 唯一运行配置生成器模板，必须用真实官方规则生成；缺合格模型为 `ModelUnavailable` |
+| `control-status-request.json` | 唯一运维入口的只读控制请求 |
+| `binance-real.env.example` | 凭据环境变量名称说明，不包含授权或密钥 |
+
+旧 service、demo-execution 和 connection 配置入口已删除，不保留旧路径兼容。必要固定输入移到 `tests/fixtures/`，只供现有协议、账务、WAL 和恢复不变量检查，不得作为运行配置。
 
 `observed-local-model.json`、`fit-observed-local.json`、`finite-belief.json`、`observable-smdp.json`、`account-economics-synthetic.json` 已删除；上表其余行是现存文件及后续清理目标。真实市场模型须使用 Shadow 的真实可观测来源、实际证据与支持域；只有获授权发送的 Real 订单能产生自身 Fill/删失/后续价格证据。**同一模型合同 M 下的 b(Z,Θ) 随真实观察即时更新，不逐笔重发已认证 V^M(t,X,b,r)**；非热模型语义/覆盖域变更才需要相容价值/旧单后验迁移与受控原子发布。不能从模板取虚拟费率、延迟或自有 Fill。
 
