@@ -2810,7 +2810,9 @@ impl Artifact {
                         || b.order_keys.iter().any(Option::is_some)
                         || b.state.mode != seed.known_mode
                 });
-            if hidden_execution || time < seed.time {
+            // Own fills consume the path-loss resource r; carrying the seed
+            // past any would reset r to the seed's amount (§4.3).
+            if hidden_execution || time < seed.time || state.ledger.trade_count() > 0 {
                 return Err(qvi::OUTSIDE_SUPPORT.into());
             }
             let mut p = seed.clone();

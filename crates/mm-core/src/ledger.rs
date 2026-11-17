@@ -171,6 +171,10 @@ impl TryFrom<LedgerWire> for Ledger {
     }
 }
 impl Ledger {
+    /// Number of own trades the ledger has booked (each own fill is one).
+    pub fn trade_count(&self) -> usize {
+        self.trades.len()
+    }
     pub fn new(symbol: String, cash: i128) -> Self {
         Self {
             symbol,

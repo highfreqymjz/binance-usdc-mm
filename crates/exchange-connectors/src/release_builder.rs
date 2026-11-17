@@ -3657,7 +3657,16 @@ pub fn joint_seed_from_state(
         coordinates.push(match (value, feature) {
             (Some(x), _) => x,
             (None, Feature::ObservedMemory { .. }) => 0.0,
-            (None, Feature::RiskBudget { .. }) => request.loss_budget,
+            // The path-loss resource is consumed only by own fills: a
+            // lineage with none still holds the full budget; one with fills
+            // must carry its consumed resource by refiltering (§4.3: r is
+            // never reset to its initial amount).
+            (None, Feature::RiskBudget { .. }) if state.ledger.trade_count() == 0 => {
+                request.loss_budget
+            }
+            (None, Feature::RiskBudget { .. }) => {
+                return Err("RequiresCausalRefilter: the recorded lineage has own fills; its consumed path-loss resource cannot be reset to the full budget".into());
+            }
             // No order or command occupies the axis (live orders and
             // unresolved commands are refused above): the generated catalog
             // resets an empty price axis to 0, so the seed uses the same.
