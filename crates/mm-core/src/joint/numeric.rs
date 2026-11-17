@@ -134,7 +134,7 @@ pub(crate) fn nonnegative_add_upper(a: f64, b: f64) -> Result<f64> {
     }
 }
 
-fn nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
+pub(crate) fn nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
     let value = if a == 0.0 || b == 0.0 {
         0.0
     } else {
