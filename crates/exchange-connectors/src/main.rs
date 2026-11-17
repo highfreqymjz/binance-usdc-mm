@@ -623,6 +623,20 @@ fn run_cli(cli: Cli) -> Result<()> {
                 if state.config.contract.identity != last.config.contract.identity {
                     return Err("core WAL changed contract identity".into());
                 }
+                // The seed state precedes the WAL's end only by market
+                // invalidation: account, ledger, orders and commands must be
+                // the final ones, or the seed would be stale (refilter).
+                let account = |s: &mm_core::engine::State| {
+                    mm_core::joint::controller::fingerprint(&(
+                        &s.ledger,
+                        &s.orders,
+                        &s.commands,
+                        &s.health,
+                    ))
+                };
+                if account(&state)? != account(&last)? {
+                    return Err("account, orders or commands changed after the last delivered market state: the seed would be stale; refilter the lineage".into());
+                }
                 if state.config.contract.identity != config.binding.contract.identity {
                     return Err("core WAL belongs to another contract identity".into());
                 }

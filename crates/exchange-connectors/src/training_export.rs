@@ -712,6 +712,7 @@ impl Exporter {
             canonical_quantity_decimals: units.quantity_decimals,
             canonical_money_decimals: state.config.contract.money_decimals,
             encoding,
+            clock_offset_ms: None,
         })
     }
     fn observe(&mut self, now_ns: u64, raw: Option<&[u8]>) -> Result<()> {
@@ -1157,7 +1158,18 @@ pub fn replay_evidence_wal(
                     // Its receipt is built now, against the coverage the
                     // kernel had when it applied it, not after later frames.
                     let applied = exporter.engine.state().clock_ns;
+                    let before = exporter.receipt_audit.len();
                     exporter.observe(applied, None)?;
+                    // The clock query's receipt carries its offset bounds:
+                    // the evidence that turns receive − exchange time into
+                    // a delivery delay (#96).
+                    if let Some(offset) = offset {
+                        for receipt in &mut exporter.receipt_audit[before..] {
+                            if receipt.source == "official/fapi/v1/time" {
+                                receipt.clock_offset_ms = Some(offset);
+                            }
+                        }
+                    }
                 }
                 "official_unavailable" => {
                     exporter.official_clock(input.receive_ns);
@@ -1252,6 +1264,7 @@ mod source_evidence_checks {
             encoding: SourceEncoding::RawJson {
                 sha256: raw_hash.clone(),
             },
+            clock_offset_ms: None,
         };
         let spec: Spec = serde_json::from_value(serde_json::json!({
             "time_origin_ns":0, "prior_time":1.1,

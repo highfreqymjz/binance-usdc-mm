@@ -128,9 +128,9 @@ pub struct GeneratedExit {
 /// its receipt. With quoting orders: the concurrent cancellation of the most
 /// of them the command capacity allows. Then, with inventory: the largest
 /// identified reduce-only IOC on the closing side. Otherwise: wait.
-fn exit_action(mode: &CatalogMode, drafts: &[ActionDraft]) -> String {
+fn exit_action(mode: &CatalogMode, drafts: &[ActionDraft]) -> Result<String> {
     if !mode.commands.is_empty() {
-        return FLOW.into();
+        return Ok(FLOW.into());
     }
     let mut quoting = std::collections::BTreeSet::new();
     for side in [1i8, -1] {
@@ -164,7 +164,13 @@ fn exit_action(mode: &CatalogMode, drafts: &[ActionDraft]) -> String {
                 Some((slots.len(), draft))
             })
             .max_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.id.cmp(&x.id)))
-            .map_or_else(|| FLOW.into(), |(_, draft)| draft.id.clone());
+            .map(|(_, draft)| draft.id.clone())
+            .ok_or_else(|| {
+                format!(
+                    "disposal g cannot cancel the quoting orders of mode {}: no generated cancellation",
+                    mode.name
+                )
+            });
     }
     if mode.inventory_lots != 0 {
         let side = -mode.inventory_lots.signum() as i8;
@@ -182,9 +188,15 @@ fn exit_action(mode: &CatalogMode, drafts: &[ActionDraft]) -> String {
                 _ => None,
             })
             .max_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.id.cmp(&x.id)))
-            .map_or_else(|| FLOW.into(), |(_, draft)| draft.id.clone());
+            .map(|(_, draft)| draft.id.clone())
+            .ok_or_else(|| {
+                format!(
+                    "disposal g cannot reduce inventory {} lots of mode {}: no identified reduce-only IOC",
+                    mode.inventory_lots, mode.name
+                )
+            });
     }
-    FLOW.into()
+    Ok(FLOW.into())
 }
 
 /// The exact source law of an already filtered posterior. Event references
@@ -2753,7 +2765,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     for (mi, mode) in modes.iter().enumerate() {
         exit_rules.push(mm_core::joint::qvi_runtime::JointExitRule {
             mode: mi,
-            action_id: exit_action(mode, &graph.actions[mi]),
+            action_id: if joint.generated_exit.is_some() {
+                exit_action(mode, &graph.actions[mi])?
+            } else {
+                String::new()
+            },
         });
         let mut drift = vec![constant(0.0, d); d];
         let mut variance = vec![constant(0.0, d); d];
@@ -3774,9 +3790,26 @@ fn physical_hawkes_request(
 }
 /// Mean public delivery delay (s): local receive minus exchange event time
 /// of every public trade record carrying an exchange time. None without one.
-fn public_trade_delivery_seconds(dataset: &Dataset) -> Result<Option<f64>> {
+/// Public trade delivery delay with the clock offset (#96). For a public
+/// trade, receive (local wall) − exchange time = delay − (server − local), so
+/// with the dataset's `/fapi/v1/time` bounds (L, H) on server − local each
+/// sample's delay lies in [raw + L, raw + H]. Every sample is kept (a
+/// negative raw value is clock offset, not an outlier to drop).
+fn public_trade_delivery(
+    dataset: &Dataset,
+) -> Result<Option<crate::release_calibration::PublicDelivery>> {
+    let mut offset: Option<(i64, i64)> = None;
+    for receipt in &dataset.receipt_audit {
+        if let Some((lo, hi)) = receipt.clock_offset_ms {
+            offset = Some(offset.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+        }
+    }
+    let Some(offset_ms) = offset else {
+        return Ok(None);
+    };
     let mut sum = 0.0;
-    let mut count = 0u64;
+    let mut samples = 0u64;
+    let mut negative_raw = 0u64;
     for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
         for (record, note) in sequence.received.iter().zip(notes) {
             let (Some(exchange), Some(content)) = (record.receipt.exchange_time_ns, &note.content)
@@ -3786,14 +3819,29 @@ fn public_trade_delivery_seconds(dataset: &Dataset) -> Result<Option<f64>> {
             if content.trades.iter().all(Option::is_none) {
                 continue;
             }
-            let delay = record.receipt.receive_ns as f64 - exchange as f64;
-            if delay.is_finite() && delay >= 0.0 {
-                sum += delay / 1e9;
-                count += 1;
+            let raw = (i128::from(record.receipt.receive_ns) - i128::from(exchange)) as f64 / 1e9;
+            if !raw.is_finite() {
+                return Err("nonfinite public delivery sample".into());
             }
+            negative_raw += u64::from(raw < 0.0);
+            sum += raw;
+            samples += 1;
         }
     }
-    Ok((count > 0).then(|| sum / count as f64))
+    if samples == 0 {
+        return Ok(None);
+    }
+    let raw_mean_seconds = sum / samples as f64;
+    Ok(Some(crate::release_calibration::PublicDelivery {
+        samples,
+        negative_raw,
+        raw_mean_seconds,
+        offset_ms,
+        mean_delay_seconds: (
+            raw_mean_seconds + offset_ms.0 as f64 / 1e3,
+            raw_mean_seconds + offset_ms.1 as f64 / 1e3,
+        ),
+    }))
 }
 pub fn calibrate(
     plan: &Plan,
@@ -4248,7 +4296,7 @@ pub fn calibrate(
     // the public trades the physical events are matched to: the public
     // phase rate of a single-phase delivery law. Private delivery has no
     // own-order evidence here and stays the mandate's Θ prior.
-    let public_delay = public_trade_delivery_seconds(&dataset)?;
+    let public_delay = public_trade_delivery(&dataset)?;
     let mut physical_generator = g.clone();
     {
         let j = physical_generator
@@ -4258,21 +4306,28 @@ pub fn calibrate(
         j.delivery.physical_calibration_sha256 = fingerprint(&physical_parameters)?;
         j.physical_hawkes = Some(physical_parameters);
         let single_phase = j.delivery.hypotheses.iter().all(|h| h.initial.len() == 1);
-        match public_delay {
-            Some(mean) if single_phase && mean > 0.0 => {
+        match &public_delay {
+            Some(d) if single_phase && d.mean_delay_seconds.0 > 0.0 => {
+                let (lo, hi) = d.mean_delay_seconds;
+                let mean = 0.5 * (lo + hi);
                 for h in &mut j.delivery.hypotheses {
                     h.public_rates = vec![1.0 / mean];
                 }
                 caveats.push(format!(
-                    "public delivery: single-phase rate 1/{mean:e} s measured from public trade receive − exchange time; private delivery phases remain the mandate's Θ prior (no own-order evidence)"
+                    "public delivery: single-phase rate 1/{mean:e} s; the mean delay is only enclosed in [{lo:e}, {hi:e}] s by the clock-offset bounds {:?} ms of the dataset's server-time queries ({} samples, {} with receive before exchange time, all kept); the width is clock evidence, not a fitted error; private delivery phases remain the mandate's Θ prior (no own-order evidence)",
+                    d.offset_ms, d.samples, d.negative_raw
                 ));
             }
+            Some(d) if single_phase => caveats.push(format!(
+                "public delivery: NotIdentified — mean delay enclosure [{:e}, {:e}] s (clock offset {:?} ms) is not positive; declared public rates kept",
+                d.mean_delay_seconds.0, d.mean_delay_seconds.1, d.offset_ms
+            )),
             Some(_) => caveats.push(
                 "public delivery: multi-phase law kept as declared; only a single-phase public rate is estimated from receive − exchange time"
                     .into(),
             ),
             None => caveats.push(
-                "public delivery: no public trade with an exchange time in the dataset; declared public rates kept"
+                "public delivery: no public trade with an exchange time, or no server-time clock bound, in the dataset; declared public rates kept"
                     .into(),
             ),
         }

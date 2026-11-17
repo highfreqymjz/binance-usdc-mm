@@ -246,11 +246,10 @@ fn path_admissible(
             if branch.mass <= 0.0 {
                 continue;
             }
+            // The one path-risk status: any hit or any unknown resource,
+            // history, coordinate tube or margin is not admissible.
             match &branch.path_risk {
-                Some(risk)
-                    if risk.first_hits.is_empty()
-                        && !risk.boundary_unknown
-                        && !risk.continuous_path_unknown => {}
+                Some(risk) if risk.status() == crate::risk::PathRiskStatus::Clear => {}
                 _ => return false,
             }
         }

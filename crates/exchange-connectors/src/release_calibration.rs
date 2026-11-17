@@ -444,9 +444,9 @@ pub struct Report {
     /// release whose mandate left `physical_hawkes` null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_hawkes: Option<HawkesFit>,
-    /// Mean public trade delivery delay (s), receive − exchange time.
+    /// Public trade delivery delay with its clock-offset enclosure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_delivery_seconds: Option<f64>,
+    pub public_delivery_seconds: Option<PublicDelivery>,
     pub hawkes_marks: Vec<MarkQuantity>,
     pub latency: Vec<(String, LatencyFit)>,
     pub observed: Option<ProgramFitSummary>,
@@ -1483,4 +1483,22 @@ mod timestamp_tests {
         let error = calibrate(&plan, &serde_json::to_vec(&old_dataset).unwrap(), None).unwrap_err();
         assert_eq!(error, "unknown training dataset format");
     }
+}
+
+/// Public trade delivery delay with the clock offset (#96). For a public
+/// trade, receive (local wall) − exchange time = delay − (server − local), so
+/// with the dataset's `/fapi/v1/time` bounds (L, H) on server − local each
+/// sample's delay lies in [raw + L, raw + H]. Every sample is kept (a
+/// negative raw value is clock offset, not an outlier to drop).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicDelivery {
+    pub samples: u64,
+    /// Samples with receive − exchange < 0 (offset evidence, retained).
+    pub negative_raw: u64,
+    pub raw_mean_seconds: f64,
+    /// Envelope of server − local bounds over the dataset's clock queries.
+    pub offset_ms: (i64, i64),
+    /// Enclosure of the mean delivery delay.
+    pub mean_delay_seconds: (f64, f64),
 }

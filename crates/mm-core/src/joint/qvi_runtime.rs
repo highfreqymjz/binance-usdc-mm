@@ -1080,7 +1080,11 @@ pub fn account_path_risk(
             at_seconds,
             quantity_atoms: state.ledger.position,
             wealth: contract.money_interval(wealth)?,
-            holding_age_seconds: None,
+            // Flat: the current holding age is exactly zero. Otherwise it
+            // started before this state and is unknown. Cumulative exposure
+            // before this state is never known from one snapshot.
+            holding_age_seconds: (state.ledger.position == 0)
+                .then_some(crate::risk::PathInterval::point(0.0)),
             exposure_atom_seconds: None,
             margin_buffer,
         },
