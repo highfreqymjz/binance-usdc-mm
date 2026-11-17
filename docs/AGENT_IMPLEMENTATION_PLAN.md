@@ -5,7 +5,7 @@
 ## 0. 统一基线与不得逾越的约束
 
 - 起始审查：main 00cde1428e5fb771acdcb0cf405b1c7ddabd004c；文档更新提交 3e81256721150f5a69fd67df18d5b8d517a2b0f3。**Agent 开工必须重新获取最新 main/PR/Issue 和实际 SHA**，以上 SHA 仅为本次文档组织时的来源身份。
-- #145 fix/math-a1-d2 尚未合并，已同时修改 qvi.rs、qvi_runtime.rs、release_builder.rs、session.rs、engine.rs 等。任何 Agent 不得假定其内容已在 main；有重叠文件时先由 #107 决定 PR 串行顺序、rebase 与合并，不能互相 cherry-pick 过期版本。
+- 2026-11-17 集成更新：#146 已合并至 `fbf5ac9c5bfc43ae918eab68d0242fce65bd774d`，#145 已关闭；采用的局部修复已进入 main。以下 #145 冲突说明保留为原始组织背景，不再表示当前远端仍有该冲突。新的共享文件写入仍由 #107 串行协调，不 cherry-pick 过期版本。
 - 唯一生产产品：两个 crate mm-core 与 exchange-connectors；一个联合 K、同一 b(Z,Θ)、一个净财富 Bellman/QVI、固定绝对 T/g、一个实际订单 FSM/WAL，Shadow/Real 两种模式。Maker=0 等真实权限、真实资金学习授权、真实账户/交易所协议是额外准入，不得通过代码或 Issue 自动放开。
 - 不新增 CI/Actions、Replay/Paper、自制假撮合、模拟利润、第三 crate 或第二经济策略。允许设计 §14.3 限定的确定性 Core/协议/WAL 必要检查及真实目标 Linux Shadow/账户安全验收。不运行不请求的 CI；无目标环境时标 NotVerified。
 - **每个文件只有一个同时写入的 Agent。** 共用 Schema/API 先约定契约和签名，调用方 Agent 可以先在自己的路径做适配，但不得私改归属方的文件。共享文件改变需先通知 #107；单个 PR 不同时做数学重建、文件搬迁和 WAL schema 迁移。

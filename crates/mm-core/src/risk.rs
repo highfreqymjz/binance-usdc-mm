@@ -333,6 +333,11 @@ pub struct PathRiskState {
     pub continuous_path_unknown: bool,
     pub boundary_unknown: bool,
     pub history_unknown: bool,
+    /// Verified physical-coordinate tube carried across continuous segments.
+    /// A jump without certified reset transport invalidates this support.
+    pub(crate) physical_coordinate_tube: Option<Vec<PathInterval>>,
+    pub(crate) physical_coordinate_reference: Option<Vec<f64>>,
+    pub(crate) physical_coordinate_tube_unknown: bool,
 }
 
 // Exact integer conversion is proved from its significant bit count, without
@@ -473,6 +478,9 @@ impl PathRiskState {
                 || initial.holding_age_seconds.is_none()
                 || initial.exposure_atom_seconds.is_none(),
             history_unknown: initial.at_seconds > 0.0,
+            physical_coordinate_tube: None,
+            physical_coordinate_reference: None,
+            physical_coordinate_tube_unknown: initial.at_seconds > 0.0,
         };
         state.validate(contract)?;
         state.check_boundaries(contract, 0.0)?;
@@ -489,6 +497,26 @@ impl PathRiskState {
             return Err("physical path risk state/contract mismatch".into());
         }
         self.wealth.validate()?;
+        if let Some(tube) = &self.physical_coordinate_tube {
+            if tube.is_empty() || self.physical_coordinate_tube_unknown {
+                return Err("invalid carried physical coordinate tube".into());
+            }
+            for coordinate in tube {
+                coordinate.validate()?;
+            }
+            if self
+                .physical_coordinate_reference
+                .as_ref()
+                .is_none_or(|reference| {
+                    reference.len() != tube.len()
+                        || reference.iter().any(|value| !value.is_finite())
+                })
+            {
+                return Err("physical coordinate tube lacks its numerical reference".into());
+            }
+        } else if self.physical_coordinate_reference.is_some() {
+            return Err("physical coordinate reference lacks a verified tube".into());
+        }
         if let Some(margin) = self.margin_buffer {
             margin.validate()?;
         }
@@ -522,6 +550,7 @@ impl PathRiskState {
         } else if self.continuous_path_unknown
             || self.boundary_unknown
             || self.history_unknown
+            || self.physical_coordinate_tube_unknown
             || self.holding_age_seconds.is_none()
             || self.exposure_atom_seconds.is_none()
             || self.margin_buffer.is_none()
@@ -695,10 +724,12 @@ impl PathRiskState {
         let mut next = self.clone();
         next.advance_resource_clock(enclosure.end_seconds())?;
         next.wealth = enclosure.endpoint_wealth();
+        next.physical_coordinate_tube = Some(enclosure.endpoint_coordinates().to_vec());
+        next.physical_coordinate_reference = Some(enclosure.numerical_endpoint().to_vec());
         next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
         next.margin_buffer = enclosure.whole_path_margin();
         if next.at_seconds > start && next.margin_buffer.is_none() {
-            // An affine wealth proof cannot substitute for an account margin
+            // A physical wealth tube cannot substitute for an account margin
             // path law. Only the compiler's stationary case preserves margin.
             next.continuous_path_unknown = true;
         }
@@ -715,8 +746,9 @@ impl PathRiskState {
             contract.money(contract.initial_cash_product_atoms)?,
             contract.money(contract.mandate.maximum_loss_product_atoms)?,
         )?;
-        // Safe endpoints suffice here only because the compiler proved the
-        // entire wealth path affine and constructed its hull from that law.
+        // Check the whole verified tube, including excursions between safe
+        // endpoints. A possible crossing remains Unknown unless an endpoint
+        // or another independent enclosure proves the hit.
         if path_wealth.lower < floor.upper || path_wealth.lower < loss_floor.upper {
             next.boundary_unknown = true;
         }
@@ -743,12 +775,18 @@ impl PathRiskState {
         next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
         if end_seconds > start {
             next.continuous_path_unknown = true;
+            next.invalidate_physical_coordinates();
             next.margin_buffer = None;
         }
         next.check_boundaries(contract, start)?;
         next.validate(contract)?;
         *self = next;
         Ok(())
+    }
+    pub(crate) fn invalidate_physical_coordinates(&mut self) {
+        self.physical_coordinate_tube = None;
+        self.physical_coordinate_reference = None;
+        self.physical_coordinate_tube_unknown = true;
     }
     /// A physical fill/fee/funding/liquidation/ADL/cash jump. Delivery of its
     /// private notification must not call this again. Losses are retained even
@@ -771,6 +809,7 @@ impl PathRiskState {
             next.holding_age_seconds = Some(PathInterval::point(0.0));
         }
         next.quantity_atoms = new_quantity_atoms;
+        next.invalidate_physical_coordinates();
         next.wealth = add_interval(next.wealth, wealth_delta)?;
         next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
         next.margin_buffer = margin_buffer;

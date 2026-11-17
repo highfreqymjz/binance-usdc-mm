@@ -47,7 +47,7 @@ cargo build --locked --release -p exchange-connectors --no-default-features --fe
 ~~~
 
 ~~~text
-exchange-offline release-plan --service config.json --mandate mandate.json --spec spec.json --plan plan.json --gate gate.json
+exchange-offline release-plan --service config.json --mandate mandate.json --spec spec.json --plan plan.json
 exchange-offline export-training --service config.json --spec spec.json --evidence-wal evidence.wal --output dataset.json --scratch tmp/
 exchange-offline calibrate-release --plan plan.json --dataset dataset.json --output build.json --report report.json
 exchange-offline build-release --input build.json --output release.json
@@ -58,7 +58,7 @@ exchange-offline verify-release --input release.json --dataset dataset.json --pl
 
 训练导出使用 dataset v3：保留逐包 source/epoch/receive/apply/交易所时间语义、覆盖游标、本次真实观测字段，以及有容量限制的原始 JSON 内容表。CanonicalOnly 明确原始字面编码不可得；不能补写默认精度。每段初始 canonical 快照与真实来源时间独立于模型 `prior_time` 和首包新观测。需要模型先验的评分要求初值时刻与序列开始一致，不能把旧 seed 随分段平移。市场拟合只消费实际收到的字段；Mark/BBO 差值是各自最近收到值构成的异步信息坐标，其拟合不证明同步物理价格或连续观测密度已识别。
 
-可配置 order_lots、层级/价格支持、ladder_spacings 等并不证明全合法动作覆盖；节点/容量不足不得缩成一手或删正概率 outcome。joint.reduce 仅在所声明 scope 下生成受限 IOC 减险 law；参数 provenance 不构成未来经济资格。旧 exit_ticks/failed_exit_probability/failed_exit_ticks 的诊断字段不构成 Joint 的终端 g。
+可配置 order_lots、独立订单价格与层级支持等并不证明全合法动作覆盖；节点/容量不足不得缩成一手或删正概率 outcome。joint.reduce 仅在所声明 scope 下生成受限 IOC 减险 law；参数 provenance 不构成未来经济资格。旧 exit_ticks/failed_exit_probability/failed_exit_ticks 的诊断字段不构成 Joint 的终端 g。
 
 ActionEvidenceSummary 是诊断证据引用，不能授予新风险。真实留出评分、模型 SHA 或 build/verify 成功不能替代连续域、完整 action-conditioned 未来 law、路径风险和退出价值界。当前生成程序明确保留相关 Unknown，不能手工填零或放宽 ModelRelease::admit。
 

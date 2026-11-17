@@ -229,7 +229,10 @@ impl FrozenPredictor {
     }
 }
 
-fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
+/// Capture the installed predictor at this canonical state. Offline consumers
+/// must obtain the state from the retained Core history before the outcome;
+/// this identity alone does not prove action-conditional component support.
+pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
     use crate::joint::controller::fingerprint;
     if state.model_unavailable.is_some() || state.model_fault.is_some() {
         return Ok(None);

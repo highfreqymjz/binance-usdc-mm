@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 25;
+pub const STATE_VERSION: u32 = 27;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -42,6 +42,7 @@ fn check_operator_note(note: &str, what: &str) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub contract: Contract,
     pub mandate: RiskMandate,
@@ -55,9 +56,6 @@ pub struct Config {
     pub maximum_commands: usize,
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
-    /// Static fee gate on quote admission (#61).
-    #[serde(default)]
-    pub fee_gate: FeeGate,
     /// Venue price band check on quote admission (`Contract::price_band`).
     #[serde(default)]
     pub price_band_gate: PriceBandGate,
@@ -66,7 +64,7 @@ pub struct Config {
 /// admitted, and sent, only while its price lies inside the band around the
 /// official mark, narrowed by `safety_margin_bp`, and that mark was received
 /// at most `maximum_mark_age_ms` before. Otherwise it is withheld like a
-/// quote that fails the fee gate: it waits and lapses unsent, or, prepared,
+/// quote that loses its official eligibility: it waits and lapses unsent, or, prepared,
 /// is withdrawn. Cancels and reduces are never gated; a contract without a
 /// band is not gated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,31 +92,6 @@ impl PriceBandGate {
             return Err("invalid price band gate".into());
         }
         Ok(())
-    }
-}
-/// A risk-increasing post or amend needs spread capture plus the conservative
-/// post-fill displacement to exceed its maker fee and margin. A versioned
-/// adverse-selection table is required for such a quote; missing cells withhold it.
-/// A quote that can only reduce inventory preserves the single-leg comparison
-/// against taking the opposite touch, including taker fees. The model separately
-/// prices adverse selection and holding inventory for that reducing decision.
-/// Cancels and emergency reduces remain available independently of this gate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct FeeGate {
-    pub enabled: bool,
-    /// Added to the maker fee rate, in 1/1000 bp (100 = 0.1 bp).
-    pub safety_margin_millibp: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adverse_selection: Option<crate::joint::adverse_selection::GateTable>,
-}
-impl Default for FeeGate {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            safety_margin_millibp: 100,
-            adverse_selection: None,
-        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -540,9 +513,8 @@ pub enum Event {
     ExpireUnsent {
         now_ns: u64,
     },
-    /// A prepared post or amend whose half spread no longer covers the maker
-    /// fee and margin (`State::fee_gate`, checked again at the send) is
-    /// withdrawn unsent. Refused while the quote still passes the gate.
+    /// A prepared post or amend that no longer satisfies official eligibility
+    /// or execution safety is withdrawn unsent. Refused while the quote passes.
     WithdrawUnsent {
         command_id: u64,
         now_ns: u64,
@@ -1315,9 +1287,6 @@ impl State {
         config.contract.validate()?;
         config.mandate.validate()?;
         config.price_band_gate.validate()?;
-        if let Some(table) = &config.fee_gate.adverse_selection {
-            table.validate()?;
-        }
         if config.maximum_orders == 0
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
@@ -1642,42 +1611,6 @@ impl State {
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
         Ok(())
     }
-    /// A ladder release (`ActionSupportManifest::ladder_ticks`) prices a
-    /// side's own orders from one axis: its live orders, in identity order,
-    /// must sit `ladder_ticks` apart behind the first. Off the ladder the
-    /// state is outside the release's domain (no new risk; cancels stay).
-    fn ladder_gate(&self) -> Result<()> {
-        let Some(manifest) = self
-            .continuous
-            .as_ref()
-            .and_then(|a| a.action_support.as_ref())
-        else {
-            return Ok(());
-        };
-        // B1: every consecutive spacing in the release's set (or exactly
-        // `ladder_ticks` for a fixed-ladder release).
-        let allowed: Vec<i64> = match (&manifest.ladder_spacings, manifest.ladder_ticks) {
-            (Some(set), _) => set.clone(),
-            (None, Some(ladder)) => vec![ladder],
-            (None, None) => return Ok(()),
-        };
-        let tick = self.config.contract.units().tick;
-        for side in [1i64, -1] {
-            let prices: Vec<i64> = self
-                .orders
-                .values()
-                .filter(|o| !o.order.terminal && o.order.side == side)
-                .map(|o| o.price)
-                .collect();
-            for pair in prices.windows(2) {
-                let behind = side * (pair[0] - pair[1]);
-                if tick <= 0 || behind % tick != 0 || !allowed.contains(&(behind / tick)) {
-                    return Err("OutOfDomain: own orders are off the release's price ladder".into());
-                }
-            }
-        }
-        Ok(())
-    }
     /// Current-book liquidity support check, independent of terminal value.
     /// It verifies both reachable inventory extremes against observed depth
     /// with own orders excluded. The released distance is a support limit,
@@ -1829,7 +1762,6 @@ impl State {
         {
             return Err("position held beyond the mandate's holding limit: no new risk".into());
         }
-        self.ladder_gate()?;
         let h = self.marked(self.healthy(now)?)?;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
@@ -2040,29 +1972,6 @@ impl State {
         }
         Ok(())
     }
-    /// A model that books adverse selection must book the estimate the fee
-    /// gate admits quotes with: otherwise the decision and the admission
-    /// would disagree about the same fills.
-    fn check_adverse_selection_estimate(
-        &self,
-        artifact: &crate::joint::qvi_runtime::Artifact,
-    ) -> Result<()> {
-        let Some(estimate) = &artifact.adverse_selection_sha256 else {
-            return Ok(());
-        };
-        let gate = self
-            .config
-            .fee_gate
-            .adverse_selection
-            .as_ref()
-            .map(|t| &t.estimate_sha256);
-        if gate != Some(estimate) {
-            return Err(
-                "model release and fee gate name different adverse selection estimates".into(),
-            );
-        }
-        Ok(())
-    }
     /// Bind physical mark wealth to the currently authoritative contract.
     /// A matching hash label alone does not prove that a serialized model's
     /// numeric tick/lot conversion was built from those exact units.
@@ -2129,10 +2038,8 @@ impl State {
         }
         Ok(())
     }
-    /// Both quote admission gates (`fee_gate`, `price_band_gate`) for a
-    /// post or amend at `now_ns`: checked when it is activated, when it is
-    /// sent and by the scheduler, which withdraws a prepared quote that
-    /// fails either.
+    /// Official eligibility and execution safety for a quote, rechecked at
+    /// activation and send. Economic action selection belongs to the joint QVI.
     pub(crate) fn check_model_available(&self) -> Result<()> {
         if let Some(reason) = self
             .model_fault
@@ -2164,7 +2071,7 @@ impl State {
                 return Err("risk mandate does not authorize quoting this side".into());
             }
         }
-        self.fee_gate(action)?;
+        self.passive_quote_eligibility(action, now_ns)?;
         self.price_band_gate(action, now_ns)
     }
     /// Exchange capacities are upper bounds on the configured local budget.
@@ -2315,7 +2222,6 @@ impl State {
             .as_ref()
             .and_then(|a| a.action_support.as_ref())
             .ok_or("OutOfDomain: the release declares no action support domain")?;
-        self.ladder_gate()?;
         let (kind, side, price, lots) = match action {
             Action::Post {
                 side, price, lots, ..
@@ -2374,116 +2280,40 @@ impl State {
         }
         Ok(())
     }
-    /// The static fee gate (`FeeGate`) for a post or amend at its price.
-    pub fn fee_gate(&self, action: &Action) -> Result<()> {
-        let gate = &self.config.fee_gate;
-        if !gate.enabled {
-            return Ok(());
-        }
-        let Some((side, price)) = self.quote_side_price(action)? else {
+    /// Fees are authoritative eligibility facts and QVI wealth inputs. This
+    /// boundary checks lawful passive execution without a second economic policy.
+    pub fn passive_quote_eligibility(&self, action: &Action, now_ns: u64) -> Result<()> {
+        let Some((side, price_ticks)) = self.quote_side_price(action)? else {
             return Ok(());
         };
-        let schedule = self
-            .config
+        self.config
             .contract
             .fee_schedule
             .as_ref()
-            .filter(|f| f.eligible)
-            .ok_or("no eligible fee schedule: new quotes withheld")?;
-        let tick = self.config.contract.units().tick;
-        let price = i128::from(price)
-            .checked_mul(i128::from(tick))
-            .ok_or("price overflow")?;
-        let bid = i128::from(
-            *self
-                .book
-                .bids
-                .last_key_value()
-                .ok_or("missing canonical bid")?
-                .0,
-        );
-        let ask = i128::from(
-            *self
-                .book
-                .asks
-                .first_key_value()
-                .ok_or("missing canonical ask")?
-                .0,
-        );
-        // Twice the distance from the mid, in price atoms.
-        let twice_edge = i128::from(side) * (bid + ask - 2 * price);
-        let fee = schedule
-            .maker_fee_millibp
-            .checked_add(gate.safety_margin_millibp)
-            .ok_or("fee gate margin overflow")?;
-        if self.quote_only_reduces(action, i128::from(side))? {
-            // The leg that opened the inventory is already paid; this one
-            // pays one maker fee. It is admitted while it is passive and
-            // worth more than exiting now, crossing the half spread and
-            // paying the taker fee at the touch it would take:
-            // 2*side*(mid - p) - 2*fee*p > -(ask - bid) - 2*taker*touch,
-            // in fee-rate units. Whether it is worth more than holding
-            // (the inventory's marginal value) is the model's to decide.
-            let passive = if side > 0 { price < ask } else { price > bid };
-            if !passive {
-                return Err("reducing quote at or through the opposite touch".into());
-            }
-            let denominator = crate::contracts::FEE_RATE_DENOMINATOR;
-            let touch = if side > 0 { ask } else { bid };
-            let value = twice_edge
-                .checked_mul(denominator)
-                .and_then(|v| v.checked_sub(2 * i128::from(fee) * price))
-                .ok_or("fee gate overflow")?;
-            let exit = (ask - bid)
-                .checked_mul(denominator)
-                .and_then(|v| v.checked_add(2 * i128::from(schedule.taker_fee_millibp) * touch))
-                .ok_or("fee gate overflow")?;
-            if value > -exit {
-                return Ok(());
-            }
-            return Err("reducing quote worth less than exiting at the touch".into());
+            .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
+            .ok_or("no eligible official fee schedule: new quotes withheld")?;
+        let price = price_ticks
+            .checked_mul(self.config.contract.units().tick)
+            .ok_or("quote price overflow")?;
+        if self.book.invalid.is_some() {
+            return Err("passive quote requires valid canonical book".into());
         }
-        let quantity = |level: Option<(&i64, &i64)>| level.map_or(0, |(_, q)| i128::from(*q));
-        crate::joint::adverse_selection::admit_passive_quote(
-            schedule.maker_fee_millibp,
-            gate.safety_margin_millibp,
-            gate.adverse_selection.as_ref(),
-            side,
-            price,
-            i128::from(tick),
-            (bid, quantity(self.book.bids.last_key_value())),
-            (ask, quantity(self.book.asks.first_key_value())),
-        )
-    }
-    /// Whether a post or amend on `side` can only reduce the inventory:
-    /// it is against the position, and with every other live order on its
-    /// side fully filled the position does not reach past zero.
-    fn quote_only_reduces(&self, action: &Action, side: i128) -> Result<bool> {
-        let position = i128::from(self.ledger.position);
-        if side * position >= 0 {
-            return Ok(false);
+        let bid = *self
+            .book
+            .bids
+            .last_key_value()
+            .ok_or("missing canonical bid")?
+            .0;
+        let ask = *self
+            .book
+            .asks
+            .first_key_value()
+            .ok_or("missing canonical ask")?
+            .0;
+        if bid >= ask || (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+            return Err("post-only quote at or through opposite touch".into());
         }
-        let lot = i128::from(self.config.contract.units().lot);
-        let (own, quantity) = match action {
-            Action::Post { key, lots, .. } => (key.id, i128::from(*lots) * lot),
-            Action::Amend {
-                key, total_lots, ..
-            } => {
-                let order = &self.orders.get(&key.id).ok_or("unknown amend order")?.order;
-                (
-                    key.id,
-                    i128::from(*total_lots) * lot - i128::from(order.filled),
-                )
-            }
-            Action::Cancel { .. } | Action::Reduce { .. } => return Ok(false),
-        };
-        let others: i128 = self
-            .orders
-            .iter()
-            .filter(|(id, o)| **id != own && i128::from(o.order.side) == side)
-            .map(|(_, o)| i128::from(o.order.remaining_bound()))
-            .sum();
-        Ok(quantity > 0 && quantity + others <= position.abs())
+        Ok(())
     }
     fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
         if now >= intent.expires_ns {
@@ -2661,7 +2491,7 @@ impl State {
     /// its socket) still passes, at `now_ns` and on this state, every check
     /// its `Event::Attempt` made: the intent unexpired under the same rules;
     /// a reduce still opposing confirmed inventory; a post or amend within
-    /// the risk mandate on reconciled, usable facts, through the fee gate
+    /// the risk mandate on reconciled, usable facts, with official fee eligibility
     /// and the price band at the current book and mark, not crossing the
     /// current canonical book (post-only), with the independent health and
     /// deadman gate armed and loss budget left. Nothing is reserved again.
@@ -4166,7 +3996,6 @@ impl State {
                 }) {
                     return Err("model replacement requires unresolved unsent quotes to be withdrawn or completed under their original decision".into());
                 }
-                self.check_adverse_selection_estimate(artifact)?;
                 if *previous_posterior_hash
                     != crate::joint::controller::fingerprint(&(
                         &self.continuous_state,
@@ -4452,7 +4281,6 @@ impl State {
             } => {
                 artifact.validate()?;
                 self.check_artifact_contract(artifact)?;
-                self.check_adverse_selection_estimate(artifact)?;
                 if !artifact
                     .model
                     .identity
@@ -7945,7 +7773,6 @@ impl Engine {
         Ok((engine, torn))
     }
 }
-
 #[cfg(test)]
 mod journal_class_tests {
     use super::*;

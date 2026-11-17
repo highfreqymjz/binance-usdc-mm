@@ -63,7 +63,10 @@ pub fn compile_candidates(
     let rules = &domain.rules;
     let tick = i128::from(rules.units.tick);
     let lot = i128::from(rules.units.lot);
-    let mut choices = Vec::with_capacity(domain.slots.len());
+    let mut choices = Vec::new();
+    choices
+        .try_reserve_exact(domain.slots.len())
+        .map_err(|_| "action choices allocation failed")?;
     let mut count = 1usize;
     for slot in &domain.slots {
         // Keep and Cancel do not depend on price or quantity. Enumerate each
@@ -77,7 +80,7 @@ pub fn compile_candidates(
         }
         let maximum_lots = slot.maximum_lots.min(rules.max_quantity / rules.units.lot);
         let minimum_lots = ceil(i128::from(rules.min_quantity), lot);
-        if i128::from(maximum_lots) >= minimum_lots {
+        if maximum_lots > 0 && i128::from(maximum_lots) >= minimum_lots {
             let maximum_quantity = lot * i128::from(maximum_lots);
             // Below this exact notional threshold no quantity in the slot
             // can pass the venue rules. Avoid scanning arbitrarily many
@@ -123,6 +126,9 @@ pub fn compile_candidates(
                     if next > maximum_points {
                         return Err("candidate compilation capacity exceeded".into());
                     }
+                    points
+                        .try_reserve(next - points.len())
+                        .map_err(|_| "action choices allocation failed")?;
                     for lots in minimum..=maximum {
                         for mode in modes {
                             points.push([*mode, price, lots]);
@@ -142,7 +148,10 @@ pub fn compile_candidates(
         }
         choices.push(points);
     }
-    let mut candidates = Vec::with_capacity(count);
+    let mut candidates = Vec::new();
+    candidates
+        .try_reserve_exact(count)
+        .map_err(|_| "action candidate allocation failed")?;
     let mut seen = std::collections::BTreeSet::new();
     for index in 0..count {
         let mut digits = index;

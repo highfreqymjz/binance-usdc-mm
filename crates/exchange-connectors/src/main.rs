@@ -108,9 +108,6 @@ enum Mode {
         spec: PathBuf,
         #[arg(long)]
         plan: PathBuf,
-        /// The fee-gate table naming the release's displacement estimate.
-        #[arg(long)]
-        gate: PathBuf,
     },
     /// Offline and read-only: derive real own-order lifecycle evidence from
     /// the causal Core WAL. Never repairs the WAL, authenticates or sends.
@@ -552,7 +549,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             mandate,
             spec,
             plan,
-            gate,
         } => {
             use exchange_connectors::{release_builder::Generator, release_calibration::Plan};
             let config = exchange_connectors::daemon::load(service, cli.maximum_bytes)?;
@@ -570,7 +566,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 serde_json::from_value(value).map_err(|e| format!("{}: {e}", mandate.display()))?;
             let capacity = generator.size()?;
             write_new_json(spec, &generator.spec()?)?;
-            write_new_json(gate, &generator.gate_table()?)?;
             write_new_json(
                 plan,
                 &Plan {

@@ -57,6 +57,10 @@ impl JointBranch {
     pub(super) fn physical_path_jump(&mut self, law: &JointLaw, wealth_delta: f64) -> Result<()> {
         let quantity = quantity(law, self.state.mode)?;
         if let Some((contract, state)) = contract_state(law, self)? {
+            // Even a zero-cash reset may change physical coordinates. Until
+            // the actual reset transports the interval support, do not restart
+            // a later path proof from its approximate point destination.
+            state.invalidate_physical_coordinates();
             if state.quantity_atoms == quantity && wealth_delta == 0.0 {
                 // A send/ACK or another pure receipt reset has no physical
                 // cash/inventory jump to book or to invalidate a second time.
@@ -70,6 +74,80 @@ impl JointBranch {
                 PathInterval::point(wealth_delta),
                 None,
             )?;
+        }
+        Ok(())
+    }
+    /// Transport a proved pre-jump tube through the actual affine reset and
+    /// enclose its actual wealth expression. Slot/command projections that
+    /// differ from this reset require a separate map and remain Unknown.
+    pub(super) fn physical_path_reset(
+        &mut self,
+        law: &JointLaw,
+        source: &JointBranch,
+        reset: &Reset,
+        wealth: &Affine,
+        numerical_wealth: f64,
+    ) -> Result<()> {
+        use super::enclosure::FieldEnclosure;
+        let Some(initial) = source.path_risk.as_ref() else {
+            return self.physical_path_jump(law, numerical_wealth);
+        };
+        let prefix = self.theta.probabilities()?.len() - 1;
+        let dimension = source.state.coordinates.len();
+        if initial.physical_coordinate_tube_unknown
+            || self.path_risk.as_ref().is_none_or(|risk| {
+                risk.at_seconds != initial.at_seconds || risk.wealth != initial.wealth
+            })
+            || initial.physical_coordinate_tube.is_some()
+                && initial
+                    .physical_coordinate_reference
+                    .as_ref()
+                    .is_none_or(|reference| {
+                        reference.len() != dimension
+                            || reference[prefix..] != source.state.coordinates[prefix..]
+                    })
+        {
+            return self.physical_path_jump(law, numerical_wealth);
+        }
+        let mut coordinates = initial.physical_coordinate_tube.clone().unwrap_or_else(|| {
+            source
+                .state
+                .coordinates
+                .iter()
+                .copied()
+                .map(PathInterval::point)
+                .collect()
+        });
+        if coordinates.len() != dimension || self.state.coordinates.len() != dimension {
+            return Err("physical reset tube dimension mismatch".into());
+        }
+        for axis in 0..prefix {
+            coordinates[axis] = PathInterval::point(source.state.coordinates[axis]);
+        }
+        let FieldEnclosure::Known(wealth_delta) = wealth.enclose(&coordinates)? else {
+            return self.physical_path_jump(law, numerical_wealth);
+        };
+        // joint_point selects the destination theta before applying Reset;
+        // wealth is evaluated on the source theta, as in the joint operator.
+        let mut point_source = source.state.clone();
+        for axis in 0..prefix {
+            coordinates[axis] = PathInterval::point(self.state.coordinates[axis]);
+            point_source.coordinates[axis] = self.state.coordinates[axis];
+        }
+        let point_destination = reset.apply(&point_source)?;
+        if point_destination.mode != self.state.mode
+            || point_destination.coordinates[prefix..] != self.state.coordinates[prefix..]
+        {
+            return self.physical_path_jump(law, numerical_wealth);
+        }
+        let image = reset.enclose(&coordinates)?;
+        let quantity = quantity(law, self.state.mode)?;
+        let reference = self.state.coordinates.clone();
+        if let Some((contract, state)) = contract_state(law, self)? {
+            state.apply_physical_jump(contract, quantity, wealth_delta, None)?;
+            state.physical_coordinate_tube = Some(image.coordinates);
+            state.physical_coordinate_reference = Some(reference);
+            state.physical_coordinate_tube_unknown = false;
         }
         Ok(())
     }

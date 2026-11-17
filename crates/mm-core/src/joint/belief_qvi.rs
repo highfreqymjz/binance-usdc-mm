@@ -8,6 +8,7 @@ use super::{
 };
 mod alpha;
 mod commands;
+pub mod enclosure;
 mod evolution;
 mod path_risk;
 mod theta;
@@ -3257,7 +3258,7 @@ impl Model {
         let wealth_delta = mark.wealth[i][j].at(&b.state.coordinates)?;
         base.advance_path(law, time, 0.0)?;
         base.accrued_wealth += wealth_delta;
-        base.physical_path_jump(law, wealth_delta)?;
+        base.physical_path_reset(law, b, &mark.reset, &mark.wealth[i][j], wealth_delta)?;
         let fills = e
             .fill_legs
             .iter()
@@ -4373,7 +4374,13 @@ impl Model {
                         next.set_theta(ThetaMeasure::new(posterior)?)?;
                         let wealth_delta = mark.wealth[i][j].at(&branch.state.coordinates)?;
                         next.accrued_wealth += wealth_delta;
-                        next.physical_path_jump(law, wealth_delta)?;
+                        next.physical_path_reset(
+                            law,
+                            branch,
+                            &mark.reset,
+                            &mark.wealth[i][j],
+                            wealth_delta,
+                        )?;
                         branches.push(next);
                     }
                 }
@@ -4858,7 +4865,13 @@ impl Model {
                 &canonical_new_indices,
             )?;
             project_theta(&mut branch.state, &branch.theta)?;
-            branch.physical_path_jump(law, wealth_delta)?;
+            branch.physical_path_reset(
+                law,
+                &source,
+                &action.reset,
+                &action.wealth,
+                wealth_delta,
+            )?;
         }
         let known_action = self.modes[prior.known_mode]
             .interventions
@@ -5285,7 +5298,13 @@ impl JointKernel<'_> {
             }
             let reward = mark.wealth[0][0].at(&branch.state.coordinates)?;
             next.branches[0].accrued_wealth += reward;
-            next.branches[0].physical_path_jump(self.law, reward)?;
+            next.branches[0].physical_path_reset(
+                self.law,
+                branch,
+                &mark.reset,
+                &mark.wealth[0][0],
+                reward,
+            )?;
             self.model.validate_joint(self.law, &next)?;
             total_rate += rate;
             rates.push(FiniteJointRate {
@@ -5404,56 +5423,14 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint review horizon".into());
         }
-        let mut maximum: f64 = 0.0;
-        for branch in &state.branches {
-            for flow in &self.model.modes[branch.state.mode].flows {
-                for (i, p) in branch.theta.probabilities()?.iter().enumerate() {
-                    if *p > 0.0 {
-                        maximum =
-                            maximum.max(self.model.joint_hazard(self.law, branch, &flow.id, i)?);
-                    }
-                }
-            }
+        // A requested review is an information decision, not a numerical
+        // positivity step. Hidden-state rates may refine the internal mesh,
+        // but cannot create extra controller observation opportunities.
+        let duration = remaining.min(self.maximum_review_seconds);
+        if !state.time.is_finite() || state.time + duration <= state.time {
+            return Err("joint control time underflow".into());
         }
-        let mut duration = remaining
-            .min(self.maximum_review_seconds)
-            .min(self.propagation.maximum_step)
-            .min(if maximum > 0.0 {
-                0.5 / maximum
-            } else {
-                f64::INFINITY
-            });
-        for _ in 0..self.propagation.maximum_steps {
-            if state.time + duration == state.time {
-                return Err("joint control time underflow".into());
-            }
-            let mut positive = true;
-            for flow in &self.model.modes[state.known_mode].flows {
-                if !state.branches.iter().all(|b| {
-                    self.model.modes[b.state.mode]
-                        .flows
-                        .iter()
-                        .any(|f| f.id == flow.id)
-                }) {
-                    continue;
-                }
-                let endpoint = self.latent_continuous_endpoint(
-                    state,
-                    &flow.id,
-                    state.time + duration,
-                    duration,
-                )?;
-                if duration * self.endpoint_hazard(&endpoint, &flow.id)? > 0.5 {
-                    positive = false;
-                    break;
-                }
-            }
-            if positive {
-                return Ok(duration);
-            }
-            duration *= 0.5;
-        }
-        Err(qvi::COMPUTE_DEADLINE.into())
+        Ok(duration)
     }
     fn predicted_emissions(
         &self,
@@ -5597,7 +5574,13 @@ impl JointKernel<'_> {
                         next.set_theta(ThetaMeasure::new(hidden)?)?;
                         let wealth_delta = mark.wealth[i][j].at(&branch.state.coordinates)?;
                         next.accrued_wealth += wealth_delta;
-                        next.physical_path_jump(self.law, wealth_delta)?;
+                        next.physical_path_reset(
+                            self.law,
+                            branch,
+                            &mark.reset,
+                            &mark.wealth[i][j],
+                            wealth_delta,
+                        )?;
                         groups
                             .entry(format!("other:{}", observed_joint_label(&mark.label)))
                             .or_default()
@@ -5679,9 +5662,17 @@ impl JointKernel<'_> {
             let probability = normalize_joint(&mut posterior)?;
             self.model.validate_joint(self.law, &posterior)?;
             let reward = joint_wealth(&posterior) - before;
+            let duration = if posterior.time == state.time + dt {
+                dt
+            } else {
+                posterior.time - state.time
+            };
+            if !duration.is_finite() || duration <= 0.0 || duration > dt {
+                return Err("first-arrival duration outside requested review".into());
+            }
             outcomes.push(qvi::SparseOutcome {
                 probability,
-                duration: dt,
+                duration,
                 state: posterior,
                 reward,
             });
@@ -5696,29 +5687,175 @@ impl JointKernel<'_> {
             local_error: None,
         })
     }
-    /// Unnormalized paths from the same positive split used by wait_action.
-    /// Keep observation labels and raw mass until all latent source rows have
-    /// been combined; alpha extraction consumes these paths directly.
+    /// First local arrival of the same killed hybrid law used by filtering.
+    /// Only silent mass advances to the next quadrature bin; an emitted path
+    /// stops immediately and can never receive another event in this action.
+    /// Intermediate silent coordinates are latent, never decision epochs.
+    ///
+    /// Internal bins are bounded by the propagation mesh and hazard positivity;
+    /// they do not shorten the requested strategy review. This is a positive
+    /// first-arrival quadrature, not an exact continuous arrival-time density;
+    /// time discretization, splitting and compression errors remain Unknown.
+    /// Raw subprobability masses are retained for alpha extraction.
     fn wait_action_raw(
         &self,
         state: &JointPosterior,
         flow: &str,
         dt: f64,
     ) -> Result<Vec<(String, JointPosterior)>> {
-        // Continuous latent evolution first, then endpoint point events.
-        // Both runtime filtering and finite control use this same ordering.
-        // Splitting and continuous-domain errors remain unproved.
-        let endpoint = self.latent_continuous_endpoint(state, flow, state.time + dt, dt)?;
-        let point_model = self.model.joint_point_model();
-        let silent =
-            point_model.joint_silent_step_at(self.law, &endpoint, flow, dt, endpoint.time)?;
-        let mut raw = vec![("silent".to_string(), silent.branches)];
-        for (label, mut branches) in self.predicted_emissions(&endpoint, flow)? {
-            for b in &mut branches {
-                b.mass = positive_product(b.mass, dt)?;
-            }
-            raw.push((label, branches));
+        let mesh = self.first_arrival_mesh(state, flow, dt)?;
+        self.wait_action_raw_on_mesh(state, flow, dt, &mesh)
+    }
+    fn first_arrival_mesh(&self, state: &JointPosterior, flow: &str, dt: f64) -> Result<Vec<f64>> {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || !self.propagation.maximum_step.is_finite()
+            || self.propagation.maximum_step <= 0.0
+            || self.propagation.maximum_steps == 0
+        {
+            return Err("invalid first-arrival interval or propagation capacity".into());
         }
+        let end = state.time + dt;
+        if !end.is_finite() || end <= state.time {
+            return Err("first-arrival interval exceeds timestamp precision".into());
+        }
+        let point = self.model.joint_point_model();
+        let mut survivor = state.clone();
+        let mut elapsed = 0.0;
+        let mut mesh = Vec::new();
+        let mesh_step = self.propagation.maximum_step;
+        for _ in 0..self.propagation.maximum_steps {
+            if elapsed == dt {
+                break;
+            }
+            let mut step = mesh_step.min(dt - elapsed);
+            let mut accepted = None;
+            for _ in 0..self.propagation.maximum_steps {
+                let next_elapsed = (elapsed + step).min(dt);
+                let next_time = if next_elapsed == dt {
+                    end
+                } else {
+                    state.time + next_elapsed
+                };
+                if next_elapsed <= elapsed
+                    || next_time <= survivor.time
+                    || next_time > end
+                    || next_elapsed < dt && next_time == end
+                {
+                    return Err("first-arrival mesh exceeds timestamp precision".into());
+                }
+                let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
+                if step * self.endpoint_hazard(&endpoint, flow)? <= 0.5 {
+                    accepted = Some((endpoint, next_elapsed));
+                    break;
+                }
+                step *= 0.5;
+            }
+            let (endpoint, next_elapsed) = accepted.ok_or(qvi::COMPUTE_DEADLINE)?;
+            let mut silent =
+                point.joint_silent_step_at(self.law, &endpoint, flow, step, endpoint.time)?;
+            normalize_joint(&mut silent)?;
+            self.model.validate_joint(self.law, &silent)?;
+            mesh.push(step);
+            survivor = silent;
+            elapsed = next_elapsed;
+        }
+        if elapsed != dt {
+            return Err(qvi::COMPUTE_DEADLINE.into());
+        }
+        Ok(mesh)
+    }
+    fn wait_action_raw_on_mesh(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        mesh: &[f64],
+    ) -> Result<Vec<(String, JointPosterior)>> {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || !self.propagation.maximum_step.is_finite()
+            || self.propagation.maximum_step <= 0.0
+            || self.propagation.maximum_steps == 0
+        {
+            return Err("invalid first-arrival interval or propagation capacity".into());
+        }
+        let end = state.time + dt;
+        if !end.is_finite() || end <= state.time {
+            return Err("first-arrival interval exceeds timestamp precision".into());
+        }
+        if mesh.is_empty() || mesh.len() > self.propagation.maximum_steps {
+            return Err(qvi::COMPUTE_DEADLINE.into());
+        }
+        let point = self.model.joint_point_model();
+        let mut survivor = state.clone();
+        let mut survival_mass = 1.0;
+        let mut elapsed = 0.0;
+        let mut outcomes = Vec::new();
+        for step in mesh.iter().copied() {
+            if !step.is_finite() || step <= 0.0 || elapsed >= dt {
+                return Err("invalid frozen first-arrival mesh".into());
+            }
+            let next_elapsed = (elapsed + step).min(dt);
+            let next_time = if next_elapsed == dt {
+                end
+            } else {
+                state.time + next_elapsed
+            };
+            let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
+            if next_time <= survivor.time || step * self.endpoint_hazard(&endpoint, flow)? > 0.5 {
+                return Err("frozen first-arrival mesh violates clock or positivity".into());
+            }
+            let mut silent =
+                point.joint_silent_step_at(self.law, &endpoint, flow, step, endpoint.time)?;
+            let mut emissions = self.predicted_emissions(&endpoint, flow)?;
+            let emitted_mass: f64 = emissions
+                .iter()
+                .flat_map(|(_, branches)| branches)
+                .map(|branch| branch.mass * step)
+                .sum();
+            let silent_mass = normalize_joint(&mut silent)?;
+            if !emitted_mass.is_finite()
+                || emitted_mass < 0.0
+                || (silent_mass + emitted_mass - 1.0).abs() > 1e-9
+            {
+                return Err("first-arrival split does not conserve probability".into());
+            }
+            for (_, branches) in &mut emissions {
+                for branch in branches {
+                    branch.mass =
+                        positive_product(branch.mass, positive_product(step, survival_mass)?)?;
+                }
+            }
+            outcomes.extend(self.project_first_arrival(&survivor, &endpoint, flow, emissions)?);
+            if outcomes.len() > self.law.maximum_observations {
+                return Err(qvi::COMPUTE_DEADLINE.into());
+            }
+            survival_mass = positive_product(survival_mass, silent_mass)?;
+            self.model.validate_joint(self.law, &silent)?;
+            survivor = silent;
+            elapsed = next_elapsed;
+        }
+        if elapsed != dt || survivor.time != end {
+            return Err(qvi::COMPUTE_DEADLINE.into());
+        }
+        for branch in &mut survivor.branches {
+            branch.mass = positive_product(branch.mass, survival_mass)?;
+        }
+        let silent = vec![("silent".to_string(), survivor.branches.clone())];
+        outcomes.extend(self.project_first_arrival(state, &survivor, flow, silent)?);
+        if outcomes.len() > self.law.maximum_observations {
+            return Err(qvi::COMPUTE_DEADLINE.into());
+        }
+        Ok(outcomes)
+    }
+    fn project_first_arrival(
+        &self,
+        state: &JointPosterior,
+        endpoint: &JointPosterior,
+        flow: &str,
+        raw: Vec<(String, Vec<JointBranch>)>,
+    ) -> Result<Vec<(String, JointPosterior)>> {
         let mut outcomes = Vec::new();
         for (observation, branches) in raw {
             if branches.is_empty() {
@@ -5776,9 +5913,15 @@ impl JointKernel<'_> {
             for (coordinates, mut posterior) in
                 self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes)?
             {
-                posterior.time = state.time + dt;
-                let key = serde_json::to_string(&(observation.clone(), coordinates))
-                    .map_err(|e| e.to_string())?;
+                // Receipt time belongs to the observable sigma-field. Keep
+                // different first-arrival times distinct in alpha extraction.
+                posterior.time = endpoint.time;
+                let key = serde_json::to_string(&(
+                    endpoint.time.to_bits(),
+                    observation.clone(),
+                    coordinates,
+                ))
+                .map_err(|e| e.to_string())?;
                 outcomes.push((key, posterior));
             }
         }
@@ -6080,6 +6223,12 @@ impl JointKernel<'_> {
                         (&proof, &self.law.path_risk, &mut candidate.path_risk)
                     {
                         risk.advance_enclosed_segment(contract, proof)?;
+                        // Bind the carried true-coordinate enclosure to the
+                        // numerical branch representation that produced it.
+                        // Any later uncertified coordinate reset breaks this
+                        // binding rather than reusing a stale physical tube.
+                        risk.physical_coordinate_reference =
+                            Some(candidate.state.coordinates.clone());
                     } else {
                         candidate.advance_path_interval(self.law, state.time, path_delta)?;
                     }
@@ -6576,7 +6725,6 @@ fn update_predicted_known_fill(
         filled_lots,
         pending,
         reduce_only,
-        gap_ticks,
     } = *state
     else {
         return Err("known fill refers to non-order slot".into());
@@ -6593,7 +6741,6 @@ fn update_predicted_known_fill(
             filled_lots: filled,
             pending,
             reduce_only,
-            gap_ticks,
         }
     } else {
         match pending {
@@ -6626,13 +6773,8 @@ fn update_predicted_known_fill(
             })
             .collect();
         ordered.sort_by_key(|(state, _)| !matches!(state, SideState::Order { .. }));
-        let mut first = true;
         for (destination, (mut state, key)) in side_slots.into_iter().zip(ordered) {
-            if let SideState::Order { gap_ticks, .. } = &mut state {
-                if first {
-                    *gap_ticks = 0;
-                    first = false;
-                }
+            if let SideState::Order { .. } = &mut state {
                 transported[destination] = key.clone();
             }
             if matches!(state, SideState::Orphan(CommandKind::Reduce, _)) {
@@ -10718,7 +10860,13 @@ impl Model {
                         emitted.set_theta(ThetaMeasure::new(hidden)?)?;
                         let wealth_delta = mark.wealth[i][j].at(&source.state.coordinates)?;
                         emitted.accrued_wealth += wealth_delta;
-                        emitted.physical_path_jump(law, wealth_delta)?;
+                        emitted.physical_path_reset(
+                            law,
+                            &source,
+                            &mark.reset,
+                            &mark.wealth[i][j],
+                            wealth_delta,
+                        )?;
                         next.branches.push(emitted);
                     }
                 }

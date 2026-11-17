@@ -1,11 +1,11 @@
-# 实施状态与证据分级（2026-11-16）
+# 实施状态与证据分级（2026-11-17）
 
 唯一目标规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)；文件所有权见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)，总控 #107。本页记录当前实现和已取得证据，不改变设计，不授予真实账户交易权限。
 
 ## 1. 代码身份与交付结论
 
-- 审查基线 HEAD 为 5ca348292f7e6221bcb4f99f0a3462f71316572f，提交说明为 merge: integrate PR145 mathematical and causal observation fixes。#145 的既有修复已进入本地集成基线；不能继续写成全部未合并。
-- 已推送实现包含 `53f24463…`、`0e17025f6c067d1fceb894925a70e5422197e45e` 与 `84dcc9b0813eb115edcdcf2b2089af2876a822bb`。`a5b16861386cf20fb267ef496309a934820e0322` 已推送；后续连续演化接线与条件区间核心见 [本批核验](evidence/2026-11-16-hybrid-cell-checks.md)。此前将生产 JointContinuation 迁移为同核 guarded alpha family，证据见 [联合信念求值记录](evidence/2026-11-16-alpha-family-checks.md)。#107 仍 OPEN；PR #145 仍 OPEN/CONFLICTING；本地集成不表示该远端 PR 已合并。统一交付仍在草稿 PR #146。
+- 当前集成基线为 `fbf5ac9c5bfc43ae918eab68d0242fce65bd774d`（PR #146 已合并）。本次工作树在该基线上继续实现；确切交付提交以本次 PR 为准。
+- PR #145 已关闭，其已采用改动已随此前集成进入 main；它不再是待合并冲突。关闭该历史 PR 不表示其全部数学前提已经证明。
 - **最终设计 §16 尚未全部闭合。** 联合核、固定 T/g、有限可计算续值、事实/账务/恢复和发布保护已实质改进；连续域、未来统计/动作支持、完整路径风险、一般退出以及最新目标机与经济证据仍有明确缺口。
 - 已推送 `5047844` 修复连续演化接线；随后 Artifact 派生缓存改为父对象私有、任意可变借用统一失效，证据见 [缓存核验](evidence/2026-11-16-artifact-cache-checks.md)。
 - 当前普通新增风险仍被真实资格检查拒绝。ModelUnavailable 是对缺失证据的正确处置，不能被计作“整个生产系统已完成”。
@@ -15,9 +15,21 @@
 
 
 - 本轮联合表示迁移：完整 θ 质量、逐命令 DAG/隐藏生效、实际激活优先级、独立订单/命令价格与路径资源。删除 θ×双侧生效位、共享阶梯定价假设和本地 prepare/send 指数等待；本地执行事实由 Core 状态驱动。来源掩码与确定性已知时钟分开，静默/私有通知不凭空观察新行情。详见 [本轮集成记录](evidence/2026-11-16-command-path-integration.md)。该批仍在集成，不能把源码存在视为全部验收。
-- 本轮继续接入改单因果终态：`ReceiptOutcome` 显式区分 Accepted、Rejected、AmendCancelled；取消确认保留旧订单 generation/价格，缺失逐笔成交继续作为债务等待核实；Connector 学习证据按原命令回执身份和原接收时间归档。State schema 升至 25，Action evidence 格式升至 v3；由旧固定输入经 Rust State 反序列化和 checkpoint 编码器生成新的 `state-v25.ckpt`，没有保留旧回执解码兼容。Core 仍有联合取消路径用例失败，Connector 接线待全树编译和测试。
-- 最新只读差距审计再次确认：有限 alpha chart 不等于一般连续时间/价格/资源域 evaluator；Catalog 仍不证明全部合法整组价量/档位/管理动作覆盖；路径风险当前仅在特定可证明连续段给出 enclosure；真实自有订单的动作条件未来经济统计不足以资格普通新增风险。对应候选外 scope gap、joint_path_risk、joint_statistical_scope 保持 Unknown，禁止新增风险是正确拒绝行为而非完成证据。旧 `Catalog.gaps`、`SideState.gap_ticks`、`Price.behind_slot` 仍需先查完身份/投影/导出调用再迁移删除。
+- 本轮继续接入改单因果终态：`ReceiptOutcome` 显式区分 Accepted、Rejected、AmendCancelled；取消确认保留旧订单 generation/价格，缺失逐笔成交继续作为债务等待核实；Connector 学习证据按原命令回执身份和原接收时间归档。当时 State schema 升至 25、Action evidence 升至 v3；相关固定输入检查属于历史记录。本次迁移见第 3 节，不沿用历史 all-targets 通过结论。
+- 最新只读差距审计再次确认：有限 alpha chart 不等于一般连续时间/价格/资源域 evaluator；Catalog 仍不证明全部合法整组价量/档位/管理动作覆盖；路径风险当前仅在特定可证明连续段给出 enclosure；真实自有订单的动作条件未来经济统计不足以资格普通新增风险。对应候选外 scope gap、joint_path_risk、joint_statistical_scope 保持 Unknown，禁止新增风险是正确拒绝行为而非完成证据。生产 `Catalog.gaps`、`SideState.gap_ticks`、`Price.behind_slot`、FeeGate/GateTable 已删除，独立订单价格及 QVI 经济判断保留。历史测试仍有旧构造器，按用户要求本轮不修改或运行测试，不能宣称全仓库旧引用已经清零。
 - 旧 Dense observed 拟合不能给 Joint Program 打分或铸造 `market:observed_program` 资格；移除零调用的 Session 测试安装旁路，所有配置安装走同一 admit。
+
+### 2026-11-17 本次实现
+
+详细代码范围、核验及未闭合条件见 [本次实现记录](evidence/2026-11-17-first-arrival-and-legacy-cleanup.md)。
+
+- 策略复核期限与内部正性网格分离；同核静默质量逐步传播，观察路径在首次数值到达停止，并携带实际到达时间。仍缺连续到达积分和分裂误差证书。
+- 联合表达式与 Reset 使用向外舍入区间；不以浮点端点值代替整域字段界。字段包围不等于连续转移、观察分区或完整价值证书。
+- Alpha 同一 DAG 递推已接入输入的逐源局部残差和终端误差；缺一项则 Unknown。这是有前提的 family optimum 界，不是浮点选中策略的可执行下界。
+- 确定性仿射漂移段采用 Picard 包含验证，端点物理区间跨段保存；实际 Reset 搬运区间与跳跃财富，扩散、无证明的映射与一般首次越界仍不获资格。
+- 新增从 Core 快照推导被动整数动作域的接口及容量检查；当前尚未接入生产决策，Reduce/跨槽依赖/连续复核与候选外证书仍缺失。
+- 真实动作证据导出保留已提交 Core 状态中的决策前联合 predictor；它是当时活动 flow 的先验，不是选中动作的完整分量预测或未来收益证明。
+- 生产 FeeGate/GateTable、固定档距字段及 `release-plan --gate` 删除；当前手续费新鲜度、严格被动报价和执行安全门保留。
 
 ## 2. 当前代码能力与剩余验收
 
@@ -40,7 +52,9 @@ risk_actions_qualified 不再把样本 hash、样本数、50–50 评分或历�
 
 ## 3. Schema 与兼容性
 
-当前工作树迁移为 State schema 25 / Release schema 11 / Joint law schema 4 / builder v11；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验，包含显式 ReceiptOutcome 与决策误差报告。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
+当前工作树为 **State schema 27 / Release schema 11 / Joint law schema 4 / builder v12 / Action evidence v4**。State27 新增持久物理坐标区间及不确定性状态；旧 FeeGate/档距字段删除并严格拒绝。Action evidence v4 必填决策前 predictor 字段，显式 null 表示不可用，不能把缺失字段当旧版兼容。保留原 WAL/资金证据；没有重写旧证据或提供永久兼容壳。
+
+本轮没有迁移测试及 checkpoint fixture，也没有运行测试/CI。历史测试中仍有已删除字段的构造器；当前不声称 `--all-targets` 编译通过。
 
 State22 曾引入 Intent.attempted_ns、confirmed_completions 和 pending.queried；Reconciliation 支持终态，State25 fixture 由校验旧 fixture 内容后经正式 Rust State decode/encode/digest 生成；旧 fixture 不再有运行时代码兼容。固定历史状态缺 attempt 时间则显式 null，查询不能凭创建时间放行。
 
@@ -59,7 +73,7 @@ Joint 与 Dense 是不同的 ValueRepresentation；生产 Release 要求 Joint�
 - State21/早到终态/保守舍入/完整候选的本轮检查见 [终态与数值核验](evidence/2026-11-16-terminal-numerics-checks.md)：Core 45/45、联合通知26/26、稳定性3/3、Hawkes5/5、稀疏Bellman9/9、runtime17/17、候选2/2、safe_exit12/12、Session7/7、学习报告7/7、校准4/4；最终 all-targets check、fmt 和 diff check 通过。下面是前一提交的历史检查，不能替代本轮记录。
 
 - 固定时间原点迁移后的最终定向检查：联合通知 23/23、runtime 17/17、状态安全 4/4、Core 学习 14/14、财富 21/21、Session 恢复 7/7、学习报告 7/7、safe_exit 12/12 均通过。旧浮点时间兼容检查已删除，财富组数量由23变为21；新的 epoch/整数 duration/截止检查在联合通知与 runtime 组覆盖。稀疏 Bellman 8/8 此前通过，其源码随后未再改动。
-- 最新 whole-tree `cargo check --workspace --all-targets --features offline-tools --locked --offline` 已通过；本机为 Darwin arm64 / rustc 1.99.1。精确命令和适用边界见 [本轮检查记录](evidence/2026-11-16-implementation-checks.md)。这不是目标 Linux 运行证据。
+- **历史提交** whole-tree `cargo check --workspace --all-targets --features offline-tools --locked --offline` 已通过；本机为 Darwin arm64 / rustc 1.99.1。精确命令和适用边界见 [本轮检查记录](evidence/2026-11-16-implementation-checks.md)。这不是目标 Linux 运行证据。
 - 保护/执行安全定向检查 44 项、授权 18 项、发布清单 12 项、mandate schema 2 项、配置生成固定输入 25 项已有通过记录；没有运行 CI 或交易仿真。
 - 最新目标机 `ubuntu@13.114.88.41` 已成功只读访问。当前运行旧代码 `7a101e15…`，没有 ModelRelease，实际状态包含 `public_ingress_overload` 和 `reconciliation_required`，不能计作完整 QVI Shadow。身份、资源和样本计数见 [目标机审计](evidence/2026-11-16-target-audit.md)。
 - 目标实例 2 vCPU/约 1.86 GiB RAM/无 swap。`a5b1686…`（State23/Release10）的两份不可变 Linux 二进制已构建并通过目标机 manifest、ABI 和 `--help` 加载；详见 [Linux 记录](evidence/2026-11-16-linux-release-check.md)。未切换服务；这不覆盖后续连续演化改动，也不是完整 QVI Shadow。现有检查点 State15，不能直接用新 schema 恢复。
@@ -70,7 +84,7 @@ Joint 与 Dense 是不同的 ValueRepresentation；生产 Release 要求 Joint�
 1. 连续过滤/价值 evaluator、法定动作边界、时间/状态域和局部到全局误差形成可重算证书。
 2. 统一 K 下的路径风险及一般处置失败/延迟/通知结局建模，连接真实执行 g 和独立授权身份。
 3. 冻结按时间顺序的真实预测/自身订单证据；识别完整动作条件未来 law，证明支持内置信范围及支持外差。
-4. 最终源码/schema/fixture 串行检查后提交；用精确 Rust 工具链在匹配架构/ABI 的 Linux 构建不可变 release。
+4. 最终生产源码/schema 串行检查后提交；历史测试/fixture 的迁移未在本轮执行；用精确 Rust 工具链在匹配架构/ABI 的 Linux 构建不可变 release。
 5. 在已确认目标机验证最新无发送 Shadow、P99.9/峰值资源、WAL/恢复/保护。Real 账户、交易对、资金/损失/动作和 T/g 必须另外明确批准。
 
 ## 6. 历史目标机记录：仅限 2026-11-15
