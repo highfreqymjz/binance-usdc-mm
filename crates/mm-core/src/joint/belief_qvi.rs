@@ -6207,6 +6207,7 @@ impl JointKernel<'_> {
                                 mark_wealth: self.mark_wealth,
                                 initial,
                                 end_seconds: state.time,
+                                contract: self.law.path_risk.as_ref(),
                             },
                         )
                     })
@@ -8605,6 +8606,7 @@ mod joint_notification_invariants {
             time_origin_ns: 0,
             initial_cash_product_atoms: 10_000,
             money_decimals: 2,
+            isolated_margin: None,
         };
         prior.branches[0].path_risk = Some(
             PathRiskState::new(

@@ -2627,6 +2627,13 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         {
             return Err("path risk and model T/origin/money units disagree".into());
         }
+        if let Some(law) = &risk.isolated_margin
+            && (law.brackets != g.contract.maintenance
+                || law.price_atoms_per_tick != g.contract.units().tick
+                || law.notional_multiplier != g.contract.notional_multiplier()?)
+        {
+            return Err("isolated margin law differs from the venue contract".into());
+        }
     }
     g.validate_joint_seed_prices()?;
     let graph = build_graph(g)?;
@@ -3438,6 +3445,14 @@ pub struct SeedRequest {
     pub hypotheses: Vec<ExecutionHypothesis>,
     pub support: SupportDomain,
     pub maximum_market_age_ns: u64,
+    #[serde(default)]
+    pub joint: Option<SeedJoint>,
+}
+/// The part of the mandate's joint contract the seed needs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SeedJoint {
+    #[serde(default)]
+    pub path_risk: Option<mm_core::risk::PathRiskContract>,
 }
 /// The actual causal posterior seed at the end of a real Core WAL (#96):
 /// every bound coordinate is the live session's own observed feature at the
@@ -3508,7 +3523,12 @@ pub fn joint_seed_from_state(
     let branch = JointBranch {
         mass: 1.0,
         theta: ThetaMeasure::new(priors)?,
-        path_risk: None,
+        path_risk: request
+            .joint
+            .as_ref()
+            .and_then(|j| j.path_risk.as_ref())
+            .map(|contract| mm_core::joint::qvi_runtime::account_path_risk(contract, state, time))
+            .transpose()?,
         state: State {
             mode: 0,
             coordinates: coordinates.clone(),

@@ -220,6 +220,49 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     }
 }
 
+/// Same-kernel path risk of a risk-adding root action (final design §6.5):
+/// every node the solved policy reaches after it, with every branch of
+/// positive mass, must carry path resources with no boundary hit and no
+/// unknown crossing, margin or continuous-path latch. Without a path
+/// contract the risk is unknown and the action is not admitted.
+fn path_admissible(
+    runtime: &JointRuntime,
+    solution: &qvi::SparseSolution<JointPosterior>,
+    action: &qvi::SparseActionValue,
+) -> bool {
+    if runtime.law.path_risk.is_none() {
+        return false;
+    }
+    let mut stack: Vec<usize> = action.successors.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(index) = stack.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        let Some(node) = solution.nodes.get(index) else {
+            return false;
+        };
+        for branch in &node.state.branches {
+            if branch.mass <= 0.0 {
+                continue;
+            }
+            match &branch.path_risk {
+                Some(risk)
+                    if risk.first_hits.is_empty()
+                        && !risk.boundary_unknown
+                        && !risk.continuous_path_unknown => {}
+                _ => return false,
+            }
+        }
+        if let Some(choice) = &node.choice
+            && let Some(next) = node.actions.iter().find(|a| &a.id == choice)
+        {
+            stack.extend(next.successors.iter().copied());
+        }
+    }
+    true
+}
+
 /// The joint decision at the live posterior: full and no-new-risk window
 /// solves from the actual state, the gate between them, and the report.
 pub(super) fn decision(
@@ -275,6 +318,7 @@ pub(super) fn decision(
                 .lower
                 .zip(safe_upper)
                 .is_some_and(|(lower, upper)| lower > upper)
+                && path_admissible(runtime, &full, action)
         {
             eligible.push(action);
         }
