@@ -252,6 +252,23 @@ def rebuild_request_limits(requests, live):
             if cost:
                 preserved[dimension] = cost
         command_costs[command] = preserved
+    # Public WebSocket capabilities the Core charges (mm_core::service::Kind
+    # WsConnect/WsMessage; daemon startup refuses a config without them).
+    # Binance USD-M publishes them as connection-scope limits, not
+    # exchangeInfo rateLimits: 300 connection attempts per 5 minutes per IP
+    # and 10 incoming messages per second per connection. A template's own
+    # stricter local window is kept; an absent one gets the published limit.
+    for command, dimension, window_ms, capacity in (
+            ("ws_connect", "ws-connect-5m", 300000, 300),
+            ("ws_message", "ws-message-1s", 1000, 10)):
+        costs = command_costs.setdefault(command, {})
+        if not any(not k.startswith("x-mbx-") for k in costs):
+            costs[dimension] = 1
+        for key in costs:
+            if not key.startswith("x-mbx-") and key not in budget["limits"]:
+                if key != dimension:
+                    raise Refused("request cost for %s names absent window: %s" % (command, key))
+                budget["limits"][key] = {"window_ms": window_ms, "capacity": capacity}
 
 
 def percent_price(f):

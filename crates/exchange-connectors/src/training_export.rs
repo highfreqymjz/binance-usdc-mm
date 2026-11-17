@@ -553,6 +553,15 @@ impl Exporter {
         self.replayed += 1;
         Ok(())
     }
+    /// An official (rules/time/unavailable) record. Its response is read on
+    /// the request path and journaled after stream frames received later, so
+    /// its receive time may precede the replay clock; the live Session
+    /// applies it at `max(receive_ns, kernel clock)` in WAL order
+    /// (`Session::official_at_with_validity`), and so does the export.
+    fn official_clock(&mut self, receive_ns: u64) {
+        self.last_receive_ns = self.last_receive_ns.max(receive_ns);
+        self.replayed += 1;
+    }
     /// One raw public message, applied at its receive time.
     pub fn public(&mut self, raw: &[u8], receive_ns: u64) -> Result<()> {
         self.public_provenance(raw, receive_ns, None, None)
@@ -1133,7 +1142,7 @@ pub fn replay_evidence_wal(
                             Some(crate::rest::binance_clock_offset(sent, received, body)?),
                         )
                     };
-                    exporter.clock(input.receive_ns)?;
+                    exporter.official_clock(input.receive_ns);
                     if let Err(reason) = exporter.session.official_at_with_validity(
                         &mut exporter.engine,
                         endpoint,
@@ -1145,9 +1154,13 @@ pub fn replay_evidence_wal(
                     ) {
                         count(&mut exporter.refused, &reason);
                     }
+                    // Its receipt is built now, against the coverage the
+                    // kernel had when it applied it, not after later frames.
+                    let applied = exporter.engine.state().clock_ns;
+                    exporter.observe(applied, None)?;
                 }
                 "official_unavailable" => {
-                    exporter.clock(input.receive_ns)?;
+                    exporter.official_clock(input.receive_ns);
                     exporter
                         .engine
                         .apply(mm_core::engine::Event::AuthorityUnavailable {
