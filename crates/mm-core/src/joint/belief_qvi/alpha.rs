@@ -937,24 +937,9 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
                 if !source_legal.iter().any(|legal| *legal) {
                     continue;
                 }
-                // Freeze one quadrature mesh on the whole released chart
-                // support before extracting any pure-theta row. A row-specific
-                // adaptive timestamp would falsely reveal its hidden source.
-                // Include every legal atom, irrespective of its current mass.
-                let mut mesh_prior = chart.template.clone();
-                mesh_prior.branches = chart
-                    .atoms
-                    .iter()
-                    .enumerate()
-                    .filter(|(source, _)| source_legal[*source])
-                    .map(|(_, atom)| {
-                        let mut branch = atom.branch.clone();
-                        branch.mass = 1.0;
-                        branch
-                    })
-                    .collect();
-                normalize_joint(&mut mesh_prior)?;
-                let mesh = self.first_arrival_mesh(&mesh_prior, &flow.id, duration)?;
+                // Every latent row, including zero-current-mass atoms, uses
+                // the released clock. Rows verify but cannot refine positivity.
+                let mesh = self.first_arrival_mesh(&chart.template, &flow.id, duration)?;
                 let mut paths = Vec::new();
                 for (source, legal) in source_legal.iter().enumerate() {
                     if !legal {

@@ -4,7 +4,7 @@
 
 ## 1. 代码身份与交付结论
 
-- 当前集成基线为 `fbf5ac9c5bfc43ae918eab68d0242fce65bd774d`（PR #146 已合并）。本次工作树在该基线上继续实现；确切交付提交以本次 PR 为准。
+- 当前集成基线为 `4fdcdb12ef8befa5278cebcbcf130ad22bc3d449`（PR #147 已合并）。本次工作树在该基线上继续实现；确切交付提交以本次 PR 为准。
 - PR #145 已关闭，其已采用改动已随此前集成进入 main；它不再是待合并冲突。关闭该历史 PR 不表示其全部数学前提已经证明。
 - **最终设计 §16 尚未全部闭合。** 联合核、固定 T/g、有限可计算续值、事实/账务/恢复和发布保护已实质改进；连续域、未来统计/动作支持、完整路径风险、一般退出以及最新目标机与经济证据仍有明确缺口。
 - 已推送 `5047844` 修复连续演化接线；随后 Artifact 派生缓存改为父对象私有、任意可变借用统一失效，证据见 [缓存核验](evidence/2026-11-16-artifact-cache-checks.md)。
@@ -52,7 +52,7 @@ risk_actions_qualified 不再把样本 hash、样本数、50–50 评分或历�
 
 ## 3. Schema 与兼容性
 
-当前工作树为 **State schema 27 / Release schema 11 / Joint law schema 4 / builder v12 / Action evidence v4**。State27 新增持久物理坐标区间及不确定性状态；旧 FeeGate/档距字段删除并严格拒绝。Action evidence v4 必填决策前 predictor 字段，显式 null 表示不可用，不能把缺失字段当旧版兼容。保留原 WAL/资金证据；没有重写旧证据或提供永久兼容壳。
+当前工作树为 **State schema 27 / Release schema 11 / Joint law schema 4 / builder v13 / Action evidence v5**。State27 新增持久物理坐标区间及不确定性状态；旧 FeeGate/档距字段删除并严格拒绝。Action evidence v4 必填决策前 predictor 字段，显式 null 表示不可用，不能把缺失字段当旧版兼容。保留原 WAL/资金证据；没有重写旧证据或提供永久兼容壳。
 
 本轮没有迁移测试及 checkpoint fixture，也没有运行测试/CI。历史测试中仍有已删除字段的构造器；当前不声称 `--all-targets` 编译通过。
 
@@ -96,3 +96,14 @@ Joint 与 Dense 是不同的 ValueRepresentation；生产 Release 要求 Joint�
 - 当时修复公开快照判定和 RepairTorn 恢复路径；公开流 5 分钟内单连接、无重连，启动曾有 snapshot bridge missing。
 - latency_session_apply p50 0.13 ms、p99 4.2 ms；这是没有模型时的局部处理延迟，**不是 Receive→Proposal P99.9**。
 - 历史存储约 10 GB/天，上限配置约 36 GB；不代表当前长期学习/完整模型的磁盘或资源需求。
+
+## 2026-11-17 后续代码集成（尚未完整验收）
+
+- Alpha 点求值保留公共观察策略 trace，条件区间分别包围实际选中策略及 family optimum；动作优势的减法和误差均向外舍入。局部残差、终端误差或整域合法性缺失仍为 Unknown，不代表一般连续 t/X/b/r 完成。
+- 过滤与控制使用相同的发布传播网格，网格不依赖隐藏支持；正性不满足则拒绝。确定性 Picard 路径允许已验证局部 Lipschitz 的非线性表达式。缺少账户保证金演化合同的正时间段不再沿用初始保证金安全界。
+- 既有动作模板扩展命令拓扑顺序、ACK 依赖组合、换侧 Cancel→Post 和已识别 ReduceScope；容量超限明确失败。完整连续动作域、多波动作和候选外绝对 Q 界仍未完成。
+- 选中动作预测从真实已提交状态冻结，离线按同核展开下一观察/复核分支；Action evidence v5 校验模型与命令身份。这不是整个成熟期 Fill/删失或普通新增风险的统计资格。
+- Query 输出带请求身份、接收时间、耗时和响应哈希；单次响应不冒充原子账户快照、有效期或交易许可。
+- 生产检查：`cargo check --workspace --features offline-tools --locked --offline` 及 `git diff --check`。没有修改或运行测试/CI；历史测试旧接口未迁移。
+- 一并保存此前本地已有的 Kani/TLA 文件及配置，未运行验证，不构成形式化证明或生产验收证据。
+- 最新完整 Linux Decision Shadow、P99.9、峰值内存、恢复保护与目标账户私有证据仍 NotVerified；相关 Issue 不关闭。

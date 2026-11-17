@@ -461,6 +461,45 @@ fn queue_probability(
 }
 
 impl Affine {
+    /// Sufficient, recursively checked regularity on an open neighbourhood of
+    /// this box. This proves local ODE uniqueness for the smooth expression
+    /// grammar; a finite interval value alone would not prove regularity.
+    pub(crate) fn locally_lipschitz_on(&self, coordinates: &[Interval]) -> Result<bool> {
+        if self.coefficients.len() != coordinates.len() {
+            return Err("regularity coordinate dimension mismatch".into());
+        }
+        for term in &self.nonlinear {
+            let regular = match term {
+                Nonlinear::Product { left, right } => {
+                    left.locally_lipschitz_on(coordinates)?
+                        && right.locally_lipschitz_on(coordinates)?
+                }
+                Nonlinear::Quotient {
+                    numerator,
+                    denominator,
+                } => {
+                    numerator.locally_lipschitz_on(coordinates)?
+                        && denominator.locally_lipschitz_on(coordinates)?
+                        && matches!(denominator.enclose(coordinates)?, FieldEnclosure::Known(value) if value.lower > 0.0)
+                }
+                Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
+                    field.locally_lipschitz_on(coordinates)?
+                }
+                // Piecewise hazards and discrete queue support require a
+                // stratum-aware regularity proof, not a finite value box.
+                Nonlinear::Queue { .. }
+                | Nonlinear::Hazard { .. }
+                | Nonlinear::HawkesMark { .. } => false,
+            };
+            if !regular {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Affine {
     /// Uniform enclosure on a Cartesian physical cell. All operands are exact
     /// stored binary coefficients; this includes every nested nonlinear term.
     /// Unknown is contagious and must not be converted to a point or zero.

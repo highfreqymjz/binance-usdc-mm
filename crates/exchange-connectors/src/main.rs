@@ -913,33 +913,52 @@ fn run_cli(cli: Cli) -> Result<()> {
                 Duration::from_millis(cli.timeout_ms),
                 cli.maximum_bytes,
             )?;
-            // Public reads (instruments, book, mark, server time) never load
-            // credentials; the wire table says which queries are signed.
-            let credentials = if client
-                .query_wire(*query, &cli.symbol, client_id.as_deref())?
-                .1
-            {
+            // Preserve the exact unsigned request identity with the response;
+            // credentials and signatures must never enter this evidence.
+            let (wire, private) = client.query_wire(*query, &cli.symbol, client_id.as_deref())?;
+            let credentials = if private {
                 Some(Credentials::from_env(cli.venue)?)
             } else {
                 None
             };
+            let requested_ms = now_ms()?;
+            let started = Instant::now();
             let r = client.query(
                 *query,
                 &cli.symbol,
                 credentials.as_ref(),
-                now_ms()?,
+                requested_ms,
                 client_id.as_deref(),
             )?;
+            let received_ms = now_ms()?;
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos())
+                .map_err(|_| "query elapsed time overflow")?;
+            let body_sha256 = exchange_connectors::hash(&r.body);
             let payload: serde_json::Value =
                 serde_json::from_slice(&r.body).map_err(|_| "non-JSON REST response")?;
+            let accepted = (200..300).contains(&r.status)
+                && payload.get("error").is_none()
+                && payload["result"] != "error"
+                && !payload["code"].as_i64().is_some_and(|code| code < 0);
             write_json(
                 &mut std::io::stdout().lock(),
-                &serde_json::json!({"venue":cli.venue,"environment":cli.environment,"status":r.status,"counters":r.counters,"payload":payload}),
+                &serde_json::json!({
+                    "schema":"mm-query-evidence-v1",
+                    "venue":cli.venue,"environment":cli.environment,"symbol":cli.symbol,
+                    "status":r.status,"counters":r.counters,"payload":payload,
+                    "accepted":accepted,
+                    "source":{
+                        "method":wire.method,"path":wire.path,"parameters":wire.parameters,
+                        "authenticated":private,"requested_at_ms":requested_ms,
+                        "received_at_ms":received_ms,"round_trip_ns":elapsed_ns,
+                        "body_sha256":body_sha256,
+                        "exchange_effective_time":null,"valid_until_ms":null,
+                        "completeness":"one_response_only_no_atomic_snapshot_or_history_coverage"
+                    },
+                    "qualification":"observation_only_no_model_or_trading_authorization"
+                }),
             )?;
-            if !(200..300).contains(&r.status)
-                || payload.get("error").is_some()
-                || payload["result"] == "error"
-            {
+            if !accepted {
                 return Err("REST query rejected".into());
             }
             Ok(())

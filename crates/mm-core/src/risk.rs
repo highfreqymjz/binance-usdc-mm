@@ -730,7 +730,7 @@ impl PathRiskState {
         next.margin_buffer = enclosure.whole_path_margin();
         if next.at_seconds > start && next.margin_buffer.is_none() {
             // A physical wealth tube cannot substitute for an account margin
-            // path law. Only the compiler's stationary case preserves margin.
+            // path law. An initial observation does not certify a positive interval.
             next.continuous_path_unknown = true;
         }
         if let Some(margin) = next.margin_buffer {
