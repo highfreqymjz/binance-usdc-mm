@@ -434,8 +434,15 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(feature = "offline-tools")]
-    if matches!(
-        &cli.command,
+    if offline_command(&cli.command) {
+        return Err("offline commands are available only through exchange-offline".into());
+    }
+    run_cli(cli)
+}
+#[cfg(feature = "offline-tools")]
+fn offline_command(command: &Mode) -> bool {
+    matches!(
+        command,
         Mode::BuildRelease { .. }
             | Mode::VerifyRelease { .. }
             | Mode::CalibrateRelease { .. }
@@ -447,26 +454,12 @@ fn run() -> Result<()> {
             | Mode::EvidenceReport { .. }
             | Mode::LearningReport { .. }
             | Mode::WalBench { .. }
-    ) {
-        return Err("offline commands are available only through exchange-offline".into());
-    }
-    run_cli(cli)
+    )
 }
 #[cfg(feature = "offline-tools")]
 pub fn run_offline() -> Result<()> {
     let cli = Cli::parse();
-    if !matches!(
-        &cli.command,
-        Mode::BuildRelease { .. }
-            | Mode::VerifyRelease { .. }
-            | Mode::CalibrateRelease { .. }
-            | Mode::ReleasePlan { .. }
-            | Mode::ExportTraining { .. }
-            | Mode::WalVerify { .. }
-            | Mode::WalCheckpoint { .. }
-            | Mode::EvidenceReport { .. }
-            | Mode::WalBench { .. }
-    ) {
+    if !offline_command(&cli.command) {
         return Err("exchange-offline accepts only offline commands".into());
     }
     run_cli(cli)

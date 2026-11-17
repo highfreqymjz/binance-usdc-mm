@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 21;
+pub const STATE_VERSION: u32 = 22;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -166,6 +166,10 @@ pub struct Intent {
     pub command: Command,
     pub status: CommandStatus,
     pub created_ns: u64,
+    /// Local monotonic time of the durable send attempt. Creation/preparation
+    /// is not an attempt; query causality is checked against this timestamp.
+    #[serde(deserialize_with = "required_attempted_ns")]
+    pub attempted_ns: Option<u64>,
     pub expires_ns: u64,
     pub rule_version: u64,
     pub account_version: u64,
@@ -173,6 +177,11 @@ pub struct Intent {
     pub receipt: Option<Receipt>,
     pub request_serial: Option<u64>,
     pub previous_price: Option<i64>,
+}
+fn required_attempted_ns<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(deserializer)
 }
 fn required_decision_certificate<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1219,7 +1228,7 @@ impl State {
                 Some(label.clone())
             }
             JointObservation::Private { .. } => Some("private-fill".into()),
-            JointObservation::Reconciliation { .. } => Some("reconciled-fill".into()),
+            JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
             JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
         };
         self.continuous_likelihood = Some(LikelihoodRecord {
@@ -1945,6 +1954,7 @@ impl State {
                     command: command.clone(),
                     status: CommandStatus::Waiting,
                     created_ns: now,
+                    attempted_ns: None,
                     expires_ns: expires,
                     rule_version: self.config.contract.identity.rules_version,
                     account_version: version,
@@ -3742,7 +3752,7 @@ impl State {
                             status,
                             receipt,
                         } => {
-                            self.record_terminal_report(
+                            if let Err(reason) = self.record_terminal_report(
                                 TerminalReport {
                                     order: order.clone(),
                                     total: *total,
@@ -3752,7 +3762,19 @@ impl State {
                                     evidence: frame.evidence_hash.clone(),
                                 },
                                 joint_frame,
-                            )?;
+                            ) {
+                                // Individual executions in this same batch
+                                // remain authoritative even if its cumulative
+                                // claim conflicts with an earlier report. The
+                                // WAL retains both reports for reconciliation.
+                                self.position_confirmed = false;
+                                self.health = None;
+                                self.safety.health = None;
+                                self.halted.insert("account_refresh_required".into());
+                                self.apply_inner(&Event::ModelFault {
+                                    reason: format!("terminal evidence conflict: {reason}"),
+                                })?;
+                            }
                             continue;
                         }
                         Fact::Cash {
@@ -5079,6 +5101,7 @@ impl State {
                 )?;
                 let command = self.commands.get_mut(command_id).ok_or("missing command")?;
                 command.status = CommandStatus::Attempted;
+                command.attempted_ns = Some(*now_ns);
                 command.request_serial = Some(serial);
             }
             Event::Timeout { command_id } => {
@@ -7779,6 +7802,7 @@ mod journal_class_tests {
             },
             status: CommandStatus::Prepared,
             created_ns: 0,
+            attempted_ns: None,
             expires_ns: 1,
             rule_version: 0,
             account_version: 0,
@@ -7877,7 +7901,7 @@ mod wire_tests {
     #[test]
     fn immutable_artifact_clone_preserves_checkpoint_and_hash_identity() {
         let (_, state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
                 .unwrap();
         let copy = state.clone();
         let artifact = state.continuous.as_ref().unwrap();
@@ -7901,7 +7925,7 @@ mod wire_tests {
     #[test]
     fn risk_send_deadline_respects_fixed_terminal_time_and_expiry() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
                 .unwrap();
         let artifact = Arc::make_mut(state.continuous.as_mut().unwrap());
         artifact.time_origin_ns = 0;
@@ -8054,7 +8078,7 @@ mod wire_tests {
     #[test]
     fn restart_does_not_relabel_retained_outage_evidence_as_current() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
                 .unwrap();
         state
             .apply_inner(&Event::ModelUnavailable {
@@ -8086,7 +8110,7 @@ mod wire_tests {
     #[test]
     fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
                 .unwrap();
         // A fixed in-flight FSM boundary, not a fabricated venue outcome.
         state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;

@@ -2295,7 +2295,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     catalog: modes.clone(),
                     other_events: joint_other_events,
                     interventions: joint_interventions,
-                    schema: 2,
+                    schema: 3,
                     maximum_branches: joint.maximum_branches,
                     maximum_pending: joint.maximum_pending,
                     maximum_observations: joint.maximum_observations,
@@ -2320,10 +2320,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v6:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}+official-mark+independent-bbo",
+            "builder-v7:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}+official-mark+independent-bbo",
             g.levels, g.imbalance_levels
         ),
-        observation_version: "builder-v6:causal-joint+official-mark+independent-bbo".into(),
+        observation_version: "builder-v7:causal-joint+official-mark+independent-bbo".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -2984,7 +2984,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v6:dataset={}:plan={}:report={}",
+        "builder-v7:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

@@ -2017,10 +2017,12 @@ pub enum JointObservation {
         identity: ObservationIdentity,
         label: String,
     },
-    /// Authoritative historical fills queried independently of arrival timing.
+    /// Positive authoritative historical facts queried independently of stream
+    /// arrival timing. Missing records or nonterminal status prove no absence.
     Reconciliation {
         identity: ObservationIdentity,
         legs: Vec<DeliveredFillLeg>,
+        completions: Vec<DeliveredCommandCompletion>,
     },
     NoMessage {
         receive_ns: u64,
@@ -2196,6 +2198,9 @@ pub struct PendingCommandCompletion {
     pub order: JointOrderBinding,
     pub total_atoms: i64,
     pub filled_atoms: i64,
+    /// Authoritative query revealed this physical terminal outcome without
+    /// consuming the first stream notification or its hazard.
+    pub queried: bool,
     pub received: bool,
     pub lost: bool,
 }
@@ -2250,6 +2255,9 @@ pub struct JointPosterior {
     pub received_fills: Vec<DeliveredFillLeg>,
     /// Stable order generation and terminal label; retries are not new arrivals.
     pub completed_commands: Vec<DeliveredCommandCompletion>,
+    /// Positive terminal facts confirmed by query or stream, distinct from
+    /// completed_commands, which records first stream delivery only.
+    pub confirmed_completions: Vec<DeliveredCommandCompletion>,
     pub terminal_claims: Vec<KnownTerminalClaim>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2263,7 +2271,7 @@ pub struct JointTransition {
 }
 impl JointLaw {
     pub fn validate(&self, model: &Model) -> Result<()> {
-        if self.schema != 2
+        if self.schema != 3
             || model.hidden_states == 0
             || self.lot_atoms <= 0
             || self.catalog.len() != model.modes.len()
@@ -2533,6 +2541,7 @@ impl Model {
             confirmed_fills: vec![],
             received_fills: vec![],
             completed_commands: vec![],
+            confirmed_completions: vec![],
             terminal_claims: vec![],
         };
         self.validate_joint(law, &p)?;
@@ -2552,6 +2561,7 @@ impl Model {
             || p.confirmed_fills.len() > law.maximum_observations
             || p.received_fills.len() > law.maximum_observations
             || p.completed_commands.len() > law.maximum_observations
+            || p.confirmed_completions.len() > law.maximum_observations
             || p.terminal_claims.len() > law.maximum_observations
         {
             return Err(qvi::COMPUTE_DEADLINE.into());
@@ -2642,6 +2652,34 @@ impl Model {
                         );
                     }
                 }
+                if let Some(completion) = pending.completion.as_ref().filter(|c| c.queried) {
+                    if p.known_order_keys
+                        .iter()
+                        .flatten()
+                        .any(|o| o.key == completion.order.key)
+                    {
+                        return Err("queried terminal remains an observable live order".into());
+                    }
+                    let residue = b
+                        .pending
+                        .iter()
+                        .flat_map(|notification| &notification.fills)
+                        .filter(|f| f.order.key == completion.order.key)
+                        .try_fold(0_i64, |sum, f| {
+                            sum.checked_add(available_fill_atoms(f)?)
+                                .ok_or_else(|| "queried terminal residue overflow".to_string())
+                        })?;
+                    if residue > 0
+                        && !p.terminal_claims.iter().any(|claim| {
+                            claim.order == completion.order
+                                && claim.total_atoms == completion.total_atoms
+                                && claim.filled_atoms == completion.filled_atoms
+                                && claim.filled_atoms - claim.accounted_atoms == residue
+                        })
+                    {
+                        return Err("queried terminal lacks its unresolved accounting claim".into());
+                    }
+                }
                 if pending.fills.len() != event.fill_legs.len() {
                     return Err("pending physical leg count differs from its event".into());
                 }
@@ -2703,22 +2741,30 @@ impl Model {
                 }
             }
         }
-        let mut completed = std::collections::BTreeSet::new();
-        for completion in &p.completed_commands {
-            if completion.label.trim().is_empty()
-                || completion.total_atoms <= 0
-                || completion.filled_atoms < 0
-                || completion.filled_atoms > completion.total_atoms
-                || !completed.insert(completion.order.clone())
-                || !law.events.iter().any(|event| {
-                    event
-                        .completion
-                        .as_ref()
-                        .is_some_and(|c| c.label == completion.label)
-                })
-            {
-                return Err("invalid or duplicate completed command record".into());
+        for records in [&p.completed_commands, &p.confirmed_completions] {
+            let mut completed = std::collections::BTreeSet::new();
+            for completion in records {
+                if completion.label.trim().is_empty()
+                    || completion.total_atoms <= 0
+                    || completion.filled_atoms < 0
+                    || completion.filled_atoms > completion.total_atoms
+                    || !completed.insert(completion.order.clone())
+                    || !law.events.iter().any(|event| {
+                        event
+                            .completion
+                            .as_ref()
+                            .is_some_and(|c| c.label == completion.label)
+                    })
+                {
+                    return Err("invalid or duplicate completed command record".into());
+                }
             }
+        }
+        if p.completed_commands
+            .iter()
+            .any(|c| !p.confirmed_completions.contains(c))
+        {
+            return Err("received terminal lacks matching authoritative confirmation".into());
         }
         let mut claim_keys = Vec::new();
         for claim in &p.terminal_claims {
@@ -2749,7 +2795,7 @@ impl Model {
                             .ok_or("terminal accounted quantity overflow")
                     })?;
                 if accounted > claim.accounted_atoms
-                    || p.completed_commands.iter().any(|r| {
+                    || p.confirmed_completions.iter().any(|r| {
                         &r.order == key
                             && (r.total_atoms != claim.total_atoms
                                 || r.filled_atoms != claim.filled_atoms)
@@ -2905,6 +2951,7 @@ impl Model {
                                 .ok_or("IOC completion lacks stable order identity")?,
                             total_atoms: completion_quantities(law, event)?.0,
                             filled_atoms: completion_quantities(law, event)?.1,
+                            queried: false,
                             received: false,
                             lost: false,
                         })
@@ -3194,6 +3241,33 @@ pub fn model_instant_ns(time_origin_ns: u64, time: f64) -> Result<u64> {
     result.ok_or_else(|| "model timestamp is not an exact integer receipt projection".into())
 }
 
+fn validate_completion_records(
+    prior: &JointPosterior,
+    completions: &[DeliveredCommandCompletion],
+) -> Result<()> {
+    let mut orders = std::collections::BTreeSet::new();
+    if completions.iter().any(|c| !orders.insert(c.order.clone())) {
+        return Err("duplicate terminal fields inside one evidence packet".into());
+    }
+    for completion in completions {
+        if completion.label.trim().is_empty()
+            || completion.total_atoms <= 0
+            || completion.filled_atoms < 0
+            || completion.filled_atoms > completion.total_atoms
+        {
+            return Err("invalid terminal receipt label or cumulative quantity".into());
+        }
+        if prior
+            .confirmed_completions
+            .iter()
+            .any(|old| old.order == completion.order && old != completion)
+        {
+            return Err("conflicting duplicate command completion".into());
+        }
+    }
+    Ok(())
+}
+
 /// A repeated private receipt carries no new event-time likelihood. This
 /// shared predicate also validates immutable fill/status evidence before the
 /// runtime decides whether to skip its continuous and no-message operators.
@@ -3210,22 +3284,7 @@ pub fn private_notification_consumed(
     if completions.len() > 1 || legs.is_empty() && completions.is_empty() {
         return Err("private completion batch outside single-order joint arrival support".into());
     }
-    for completion in completions {
-        if completion.label.trim().is_empty()
-            || completion.total_atoms <= 0
-            || completion.filled_atoms < 0
-            || completion.filled_atoms > completion.total_atoms
-        {
-            return Err("invalid terminal receipt label or cumulative quantity".into());
-        }
-        if prior
-            .completed_commands
-            .iter()
-            .any(|old| old.order == completion.order && old != completion)
-        {
-            return Err("conflicting duplicate command completion".into());
-        }
-    }
+    validate_completion_records(prior, completions)?;
     for leg in legs {
         validate_fill_record(leg)?;
         if prior
@@ -3962,11 +4021,21 @@ impl Model {
             | JointObservation::Reconciliation { legs, .. } => {
                 let reconciliation = matches!(observation, JointObservation::Reconciliation { .. });
                 let completions = match observation {
-                    JointObservation::Private { completions, .. } => completions.as_slice(),
+                    JointObservation::Private { completions, .. }
+                    | JointObservation::Reconciliation { completions, .. } => {
+                        completions.as_slice()
+                    }
                     _ => &[],
                 };
+                validate_completion_records(posterior, completions)?;
                 let (fresh_legs, fresh_completions) = if reconciliation {
-                    (legs.iter().collect::<Vec<_>>(), Vec::new())
+                    (
+                        legs.iter().collect::<Vec<_>>(),
+                        completions
+                            .iter()
+                            .filter(|c| !posterior.confirmed_completions.contains(c))
+                            .collect::<Vec<_>>(),
+                    )
                 } else {
                     private_innovation(law, posterior, legs, completions)?
                 };
@@ -3998,7 +4067,11 @@ impl Model {
                         }
                     }
                 }
-                let completion = fresh_completions.first().copied();
+                let completion = if reconciliation {
+                    None
+                } else {
+                    fresh_completions.first().copied()
+                };
                 if fresh_legs.is_empty() {
                     if let Some(receipt) = completion {
                         posterior.branches =
@@ -4029,16 +4102,26 @@ impl Model {
                         posterior.received_fills.push(leg.clone());
                     }
                 }
-                if let Some(receipt) = completion {
-                    let order = known_order_binding(posterior, &receipt.order)?.clone();
-                    update_predicted_known_completion(
-                        law,
-                        posterior,
-                        &order,
-                        receipt.total_atoms,
-                        receipt.filled_atoms,
-                    )?;
-                    posterior.completed_commands.push(receipt.clone());
+                for receipt in fresh_completions {
+                    if reconciliation {
+                        posterior.branches =
+                            self.joint_reconcile_completion(law, posterior, receipt)?;
+                        transition.log_likelihood += normalize_joint(posterior)?.ln();
+                    }
+                    if !posterior.confirmed_completions.contains(receipt) {
+                        let order = known_order_binding(posterior, &receipt.order)?.clone();
+                        update_predicted_known_completion(
+                            law,
+                            posterior,
+                            &order,
+                            receipt.total_atoms,
+                            receipt.filled_atoms,
+                        )?;
+                        posterior.confirmed_completions.push(receipt.clone());
+                    }
+                    if !reconciliation {
+                        posterior.completed_commands.push(receipt.clone());
+                    }
                 }
                 if posterior.known_mode != known_mode {
                     return Err(
@@ -4473,6 +4556,7 @@ impl JointKernel<'_> {
         value.confirmed_fills.clear();
         value.received_fills.clear();
         value.completed_commands.clear();
+        value.confirmed_completions.clear();
         serde_json::to_string(&value).map_err(|e| e.to_string())
     }
 
@@ -4658,7 +4742,12 @@ impl JointKernel<'_> {
                             .as_mut()
                             .ok_or("completion state absent")?
                             .received = true;
-                        Some((label.clone(), terminal.total_atoms, terminal.filled_atoms))
+                        Some((
+                            label.clone(),
+                            terminal.total_atoms,
+                            terminal.filled_atoms,
+                            terminal.queried,
+                        ))
                     } else {
                         None
                     };
@@ -4825,12 +4914,12 @@ impl JointKernel<'_> {
                     JointOrderBinding,
                     i64,
                     i64,
-                    Option<(String, i64, i64)>,
+                    Option<(String, i64, i64, bool)>,
                 ) = serde_json::from_str(&observation).map_err(|e| e.to_string())?;
                 if kind == "private" {
                     update_predicted_known_fill(self.law, &mut destination, &order, quantity)?;
                 }
-                if let Some((_label, total, filled)) = completion {
+                if let Some((_label, total, filled, false)) = completion {
                     update_predicted_known_completion(
                         self.law,
                         &mut destination,
@@ -4843,17 +4932,19 @@ impl JointKernel<'_> {
                 let (_, order, completion): (
                     String,
                     JointOrderBinding,
-                    Option<(String, i64, i64)>,
+                    Option<(String, i64, i64, bool)>,
                 ) = serde_json::from_str(&observation).map_err(|e| e.to_string())?;
-                let (_label, total, filled) =
+                let (_label, total, filled, queried) =
                     completion.ok_or("predicted terminal receipt absent")?;
-                update_predicted_known_completion(
-                    self.law,
-                    &mut destination,
-                    &order,
-                    total,
-                    filled,
-                )?;
+                if !queried {
+                    update_predicted_known_completion(
+                        self.law,
+                        &mut destination,
+                        &order,
+                        total,
+                        filled,
+                    )?;
+                }
             } else if let Some(label) = observation.strip_prefix("other:") {
                 let source_mode = destination.known_mode;
                 let f = self.model.joint_flow(
@@ -5672,7 +5763,7 @@ mod joint_notification_invariants {
             catalog,
             other_events: vec![],
             interventions: vec![],
-            schema: 2,
+            schema: 3,
             maximum_branches: 1000,
             maximum_pending: 10,
             maximum_observations: 100,
@@ -6457,6 +6548,266 @@ mod joint_notification_invariants {
         without_claim.terminal_claims.clear();
         assert_ne!(key, kernel.value_state_key(&without_claim).unwrap());
     }
+    fn terminal_query(sequence: u64, fill: bool, cumulative: i64) -> JointObservation {
+        let JointObservation::Private {
+            identity,
+            legs,
+            mut completions,
+        } = ioc_private(sequence, true, fill)
+        else {
+            unreachable!()
+        };
+        completions[0].filled_atoms = cumulative;
+        completions[0].label = if cumulative == 2 { "FILLED" } else { "EXPIRED" }.into();
+        JointObservation::Reconciliation {
+            identity,
+            legs,
+            completions,
+        }
+    }
+
+    #[test]
+    fn terminal_query_conditions_physical_fact_without_consuming_stream_arrival() {
+        let (model, law, mut prior, propagation) = early_terminal_fixture();
+        let mut unexecuted = model
+            .joint_prior(
+                &law,
+                State {
+                    mode: 0,
+                    coordinates: vec![8.0],
+                },
+                0.0,
+                prior.known_order_keys.clone(),
+            )
+            .unwrap()
+            .branches
+            .remove(0);
+        unexecuted.mass = 0.6;
+        prior.branches[0].mass = 0.4;
+        prior.branches.push(unexecuted);
+        let queried = model
+            .condition_joint(
+                &law,
+                &prior,
+                "wait",
+                &terminal_query(1, false, 2),
+                0,
+                4,
+                &propagation,
+            )
+            .unwrap();
+        assert!((queried.log_likelihood - 0.4_f64.ln()).abs() < 1e-12);
+        assert_eq!(queried.expected_wealth, 7.0);
+        assert_eq!(queried.posterior.confirmed_completions.len(), 1);
+        assert!(queried.posterior.completed_commands.is_empty());
+        let completion = queried.posterior.branches[0].pending[0]
+            .completion
+            .as_ref()
+            .unwrap();
+        assert!(completion.queried && !completion.received && !completion.lost);
+        assert_eq!(queried.posterior.terminal_claims[0].accounted_atoms, 0);
+        // Query evidence does not depend on the stream arrival hazard.
+        let mut changed_rate = law.clone();
+        changed_rate.events[0]
+            .completion
+            .as_mut()
+            .unwrap()
+            .rates_per_second[0][0] = 37.0;
+        let changed = model
+            .condition_joint(
+                &changed_rate,
+                &prior,
+                "wait",
+                &terminal_query(1, false, 2),
+                0,
+                4,
+                &propagation,
+            )
+            .unwrap();
+        assert_eq!(changed.log_likelihood, queried.log_likelihood);
+        let streamed = model
+            .condition_joint(
+                &law,
+                &queried.posterior,
+                "wait",
+                &full_ioc_receipt(2, false),
+                0,
+                4,
+                &propagation,
+            )
+            .unwrap();
+        assert_eq!(streamed.log_likelihood, 5.0_f64.ln());
+        assert_eq!(
+            streamed.posterior.terminal_claims,
+            queried.posterior.terminal_claims
+        );
+        assert_eq!(streamed.posterior.confirmed_completions.len(), 1);
+        assert_eq!(streamed.posterior.completed_commands.len(), 1);
+        assert_eq!(streamed.expected_wealth, 7.0);
+        let queried_again = model
+            .condition_joint(
+                &law,
+                &streamed.posterior,
+                "wait",
+                &terminal_query(3, false, 2),
+                0,
+                4,
+                &propagation,
+            )
+            .unwrap();
+        assert_eq!(queried_again.log_likelihood, 0.0);
+        assert_eq!(
+            queried_again.posterior.terminal_claims,
+            streamed.posterior.terminal_claims
+        );
+        let mut conflict = terminal_query(4, false, 2);
+        if let JointObservation::Reconciliation { completions, .. } = &mut conflict {
+            completions[0].total_atoms = 3;
+        }
+        assert!(
+            model
+                .condition_joint(
+                    &law,
+                    &queried_again.posterior,
+                    "wait",
+                    &conflict,
+                    0,
+                    4,
+                    &propagation,
+                )
+                .unwrap_err()
+                .contains("conflicting duplicate command")
+        );
+    }
+
+    #[test]
+    fn query_fill_and_terminal_then_stream_and_reverse_are_idempotent() {
+        let (model, law, initial, propagation) = ioc_fixture(1, 0.25);
+        for query_first in [true, false] {
+            let first = if query_first {
+                terminal_query(1, true, 1)
+            } else {
+                ioc_private(1, true, true)
+            };
+            let first = model
+                .condition_joint(&law, &initial, "wait", &first, 0, 2, &propagation)
+                .unwrap();
+            assert_eq!(first.log_likelihood, 0.0);
+            assert_eq!(first.posterior.confirmed_fills.len(), 1);
+            assert_eq!(first.posterior.confirmed_completions.len(), 1);
+            assert_eq!(
+                first.posterior.received_fills.len(),
+                usize::from(!query_first)
+            );
+            assert_eq!(
+                first.posterior.completed_commands.len(),
+                usize::from(!query_first)
+            );
+            assert!(first.posterior.terminal_claims.is_empty());
+            if query_first {
+                let kernel = JointKernel {
+                    model: &model,
+                    law: &law,
+                    propagation: &propagation,
+                    mark_wealth: None,
+                    maximum_review_seconds: 0.01,
+                    observation: JointObservationMap {
+                        direct_axes: vec![],
+                        order_relative_axes: vec![],
+                        quote_edges: vec![],
+                    },
+                };
+                // Query has already removed the known quote and booked the
+                // authoritative fill. Forecasted first notifications do neither again.
+                let action = kernel.wait_action(&first.posterior, "wait", 0.01).unwrap();
+                assert!(
+                    (action.outcomes.iter().map(|o| o.probability).sum::<f64>() - 1.0).abs()
+                        < 1e-12
+                );
+                for outcome in &action.outcomes {
+                    assert_eq!(outcome.state.known_mode, 2);
+                    assert!(outcome.state.terminal_claims.is_empty());
+                    assert!(outcome.reward.abs() < 1e-12);
+                }
+            }
+            let second = if query_first {
+                ioc_private(2, true, true)
+            } else {
+                terminal_query(2, true, 1)
+            };
+            let done = model
+                .condition_joint(&law, &first.posterior, "wait", &second, 0, 2, &propagation)
+                .unwrap();
+            assert_eq!(done.log_likelihood, 0.0);
+            assert_eq!(done.expected_wealth, 7.0);
+            assert_eq!(done.posterior.confirmed_fills.len(), 1);
+            assert_eq!(done.posterior.received_fills.len(), 1);
+            assert_eq!(done.posterior.confirmed_completions.len(), 1);
+            assert_eq!(done.posterior.completed_commands.len(), 1);
+            assert!(done.posterior.branches[0].pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn terminal_query_after_source_gap_preserves_lost_vs_not_yet_delivered() {
+        let (model, law, initial, propagation) = early_terminal_fixture();
+        let gap = model
+            .joint_unobserved(&law, &initial, "wait", 0.01, &propagation)
+            .unwrap();
+        let mut query = terminal_query(1, false, 2);
+        if let JointObservation::Reconciliation { identity, .. } = &mut query {
+            identity.receive_ns = 10_000_000;
+        }
+        let queried = model
+            .condition_joint(&law, &gap.posterior, "wait", &query, 0, 4, &propagation)
+            .unwrap();
+        assert!(queried.log_likelihood.abs() < 1e-12);
+        assert_eq!(
+            queried.posterior.branches.len(),
+            gap.posterior.branches.len()
+        );
+        for (before, after) in gap
+            .posterior
+            .branches
+            .iter()
+            .zip(&queried.posterior.branches)
+        {
+            let old = before.pending[0].completion.as_ref().unwrap();
+            let new = after.pending[0].completion.as_ref().unwrap();
+            assert_eq!((new.received, new.lost), (old.received, old.lost));
+            assert!(new.queried);
+        }
+        let not_lost: f64 = queried
+            .posterior
+            .branches
+            .iter()
+            .filter(|b| !b.pending[0].completion.as_ref().unwrap().lost)
+            .map(|b| b.mass)
+            .sum();
+        assert!(not_lost > 0.0 && not_lost < 1.0);
+        let mut stream = full_ioc_receipt(2, false);
+        if let JointObservation::Private { identity, .. } = &mut stream {
+            identity.receive_ns = 10_000_000;
+        }
+        let arrived = model
+            .condition_joint(
+                &law,
+                &queried.posterior,
+                "wait",
+                &stream,
+                0,
+                4,
+                &propagation,
+            )
+            .unwrap();
+        assert!((arrived.log_likelihood - (5.0 * not_lost).ln()).abs() < 1e-12);
+        assert_eq!(arrived.posterior.terminal_claims[0].accounted_atoms, 0);
+        assert!((arrived.expected_wealth - 7.0).abs() < 1e-12);
+        assert!(arrived.posterior.branches.iter().all(|b| {
+            let c = b.pending[0].completion.as_ref().unwrap();
+            c.queried && c.received && !c.lost
+        }));
+    }
     #[test]
     fn finite_generator_extracts_actual_rates_and_rejects_hidden_motion() {
         let (mut model, mut law, prior, propagation) = fixture();
@@ -6803,7 +7154,11 @@ mod joint_notification_invariants {
                 &law,
                 &transition.posterior,
                 "wait",
-                &JointObservation::Reconciliation { identity: id, legs },
+                &JointObservation::Reconciliation {
+                    identity: id,
+                    legs,
+                    completions: vec![],
+                },
                 0,
                 1,
                 &propagation,
@@ -6840,6 +7195,7 @@ mod joint_notification_invariants {
                 &JointObservation::Reconciliation {
                     identity: identity(1),
                     legs,
+                    completions: vec![],
                 },
                 0,
                 1,
@@ -6927,6 +7283,7 @@ mod joint_notification_invariants {
                 &JointObservation::Reconciliation {
                     identity: identity(2),
                     legs,
+                    completions: vec![],
                 },
                 0,
                 2,
@@ -7477,6 +7834,43 @@ impl Model {
             error: None,
         })
     }
+    /// A positive authoritative terminal query selects already-occurred
+    /// physical outcomes. It does not assert stream delivery or an arrival
+    /// time, and contributes no standalone notification hazard.
+    fn joint_reconcile_completion(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        receipt: &DeliveredCommandCompletion,
+    ) -> Result<Vec<JointBranch>> {
+        let mut branches = Vec::new();
+        for branch in &prior.branches {
+            let candidates: Vec<_> = branch
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(_, pending)| completion_matches(pending, law, receipt))
+                .map(|(index, _)| index)
+                .collect();
+            if candidates.len() > 1 {
+                return Err("terminal query has ambiguous physical-event association".into());
+            }
+            if let Some(&index) = candidates.first() {
+                let mut next = branch.clone();
+                next.pending[index]
+                    .completion
+                    .as_mut()
+                    .ok_or("completion state absent")?
+                    .queried = true;
+                branches.push(next);
+            }
+        }
+        if branches.is_empty() {
+            return Err("terminal query outside occurred physical outcome support".into());
+        }
+        Ok(branches)
+    }
+
     /// Authoritative historical records reveal physical fills independently of
     /// notification arrival hazards. No synthetic fee, trade ID or wealth is
     /// generated. Ambiguous physical association requires richer evidence.

@@ -121,6 +121,36 @@ fn history_fill_observation(facts: &[mm_core::input::Fact]) -> bool {
             .iter()
             .all(|fact| matches!(fact, mm_core::input::Fact::Fill { .. }))
 }
+/// A positive immutable terminal is query evidence. Nonterminal snapshots
+/// and empty pages do not establish absence of unseen execution.
+fn terminal_query_observation(
+    state: &mm_core::engine::State,
+    facts: &[mm_core::input::Fact],
+) -> bool {
+    !facts.is_empty()
+        && facts.iter().all(|fact| match fact {
+            mm_core::input::Fact::Fill { .. } => true,
+            mm_core::input::Fact::OrderTerminal { order, .. } => {
+                state.orders.get(&order.id).is_some_and(|managed| {
+                    managed.reduce_only && managed.generation == order.generation
+                })
+            }
+            _ => false,
+        })
+        && facts
+            .iter()
+            .any(|fact| matches!(fact, mm_core::input::Fact::OrderTerminal { .. }))
+}
+fn unsupported_query(state: &mm_core::engine::State, frame: &Frame) -> bool {
+    match frame.source.as_str() {
+        "private/order-query" => !terminal_query_observation(state, &frame.facts),
+        "private/history" => {
+            !history_fill_observation(&frame.facts)
+                && !terminal_query_observation(state, &frame.facts)
+        }
+        _ => false,
+    }
+}
 
 /// Audit the entire suffix before calling the survival/event filter. A fresh
 /// snapshot or a cleared halt describes current health; neither fills an older
@@ -189,8 +219,7 @@ fn recovery_history_problem(
             _ => None,
         };
         if frame.is_some_and(|frame| {
-            frame.source == "private/order-query"
-                || frame.source == "private/history" && !history_fill_observation(&frame.facts)
+            unsupported_query(before, frame)
         }) {
             problem = Some(format!(
                 "recovery event {sequence}: authoritative query lacks a complete joint query observation contract"
@@ -918,9 +947,7 @@ impl Session {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if frame.source == "private/order-query"
-            || frame.source == "private/history" && !history_fill_observation(&frame.facts)
-        {
+        if unsupported_query(state, frame) {
             return Err(
                 "historical query is not a live notification or a no-fill observation".into(),
             );
@@ -952,8 +979,15 @@ impl Session {
             })
             .collect::<Vec<_>>();
         let observation = if !legs.is_empty() || !completions.is_empty() {
-            if frame.source == "private/history" {
-                JointObservation::Reconciliation { identity, legs }
+            if matches!(
+                frame.source.as_str(),
+                "private/history" | "private/order-query"
+            ) {
+                JointObservation::Reconciliation {
+                    identity,
+                    legs,
+                    completions,
+                }
             } else {
                 JointObservation::Private {
                     identity,
@@ -1031,8 +1065,7 @@ impl Session {
         // Historical query arrival is exogenous. Only positive fill records
         // have an implemented reconciliation likelihood; an empty page, cash
         // or order snapshot does not certify absence of unreported fills.
-        let unsupported_query = frame.source == "private/order-query"
-            || frame.source == "private/history" && !history_fill_observation(&frame.facts);
+        let unsupported_query = unsupported_query(engine.state(), &frame);
         if unsupported_query {
             Self::suspend_query_model(
                 engine,
@@ -2386,7 +2419,7 @@ impl Session {
     /// query-start time proves causal freshness; the separate receive time is
     /// when the returned evidence actually became available to Core.
     pub fn confirm_order(
-        &self,
+        &mut self,
         engine: &mut Engine,
         command_id: u64,
         raw_status: &[u8],
@@ -2425,10 +2458,37 @@ impl Session {
             }
         }
         let receipt = receipt.ok_or("status does not prove command; UNKNOWN retained")?;
-        Self::suspend_query_model(
-            engine,
-            "queried order status lacks a joint query observation contract",
-        )?;
+        let facts = if receipt.terminal {
+            let intent = &engine.state().commands[&command_id];
+            let id = match &intent.command.action {
+                Action::Post { key, .. } | Action::Amend { key, .. } | Action::Cancel { key } => {
+                    key.id
+                }
+                Action::Reduce { .. } => command_id,
+            };
+            let managed = engine
+                .state()
+                .orders
+                .get(&id)
+                .ok_or("queried order is not managed")?;
+            let status: serde_json::Value =
+                serde_json::from_slice(raw_status).map_err(|e| e.to_string())?;
+            vec![mm_core::input::Fact::OrderTerminal {
+                order: mm_core::joint::market::OrderKey {
+                    id,
+                    generation: managed.generation,
+                },
+                total: receipt.total,
+                filled: receipt.filled,
+                status: status["status"]
+                    .as_str()
+                    .ok_or("terminal query has no status")?
+                    .into(),
+                receipt: Some(receipt),
+            }]
+        } else {
+            vec![mm_core::input::Fact::Receipt(receipt)]
+        };
         let source = "private/order-query";
         let sequence = engine
             .state()
@@ -2437,8 +2497,9 @@ impl Session {
             .map_or(Ok(1), |s| {
                 s.0.checked_add(1).ok_or("order query sequence overflow")
             })?;
-        engine.apply(Event::EvidenceApplied {
-            frame: Box::new(Frame {
+        self.apply_frame(
+            engine,
+            Frame {
                 epoch: 1,
                 run_id: self.binding.deployment.clone(),
                 identity: self.binding.contract.identity.clone(),
@@ -2448,14 +2509,13 @@ impl Session {
                 wall_time_ns: 0,
                 exchange_time_ns: None,
                 evidence_hash: crate::hash(raw_status),
-                facts: vec![mm_core::input::Fact::Receipt(receipt)],
+                facts,
                 delivered: None,
                 continuous: None,
-            }),
-            applied_ns: receive_ns,
-            public_transport: false,
-            joint: None,
-        })?;
+            },
+            receive_ns,
+            false,
+        )?;
         self.refresh_health(engine, receive_ns)?;
         Ok(())
     }
@@ -3069,6 +3129,7 @@ mod recovery_continuity_tests {
                 },
                 status: CommandStatus::Attempted,
                 created_ns: 1,
+                attempted_ns: Some(1),
                 expires_ns: 200,
                 rule_version: 1,
                 account_version: 1,
@@ -3150,6 +3211,7 @@ mod recovery_continuity_tests {
                     },
                     status: CommandStatus::Attempted,
                     created_ns: 1,
+                    attempted_ns: Some(1),
                     expires_ns: 200,
                     rule_version: 1,
                     account_version: 1,
@@ -3203,9 +3265,140 @@ mod recovery_continuity_tests {
             assert!(receipt.terminal);
             assert!(
                 crate::reconcile::receipt(&session.binding, &state, 7, &evidence.orders[0], 10)
+                    .is_ok()
+            );
+            assert!(
+                crate::reconcile::receipt(&session.binding, &state, 7, &evidence.orders[0], 0)
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn delayed_terminal_query_is_durable_without_fabricating_missing_fills() {
+        use mm_core::{
+            engine::{Intent, ManagedOrder},
+            joint::control::Command,
+            orders::Order,
+            request_budget::{CounterSnapshot, Purpose, TimeRange},
+        };
+        let (dir, mut engine, mut session) = fixture();
+        let pin = engine.checkpoint().unwrap();
+        let checkpoint = mm_core::checkpoint::load_checked(&pin.path).unwrap();
+        let mut state = engine.state().clone();
+        let time = TimeRange {
+            lower_ms: 1,
+            upper_ms: 1,
+        };
+        state
+            .requests
+            .budget
+            .reconcile(
+                time,
+                &[CounterSnapshot {
+                    dimension: "account".into(),
+                    window_start_ms: 0,
+                    used: 0,
+                }],
+            )
+            .unwrap();
+        let serial = state
+            .requests
+            .budget
+            .reserve(
+                "core/7",
+                1,
+                BTreeMap::from([("account".into(), 1)]),
+                time,
+                Purpose::Safety,
+            )
+            .unwrap();
+        state
+            .requests
+            .budget
+            .begin_attempt("core/7", 1, serial, time)
+            .unwrap();
+        state.orders.insert(
+            7,
+            ManagedOrder {
+                order: Order::new(1, 3).unwrap(),
+                generation: 1,
+                price: 1_000_000,
+                reduce_only: true,
+            },
+        );
+        state.commands.insert(
+            7,
+            Intent {
+                decision_certificate: None,
+                command: Command {
+                    id: 7,
+                    after_ack: vec![],
+                    action: Action::Reduce {
+                        side: 1,
+                        lots: 3,
+                        limit: Some(200_000),
+                    },
+                },
+                status: CommandStatus::Attempted,
+                created_ns: 1,
+                attempted_ns: Some(5),
+                expires_ns: 200,
+                rule_version: 1,
+                account_version: 1,
+                resolved_evidence: None,
+                receipt: None,
+                request_serial: Some(serial),
+                previous_price: None,
+            },
+        );
+        let bytes =
+            mm_core::checkpoint::encode(&state, pin.sequence, checkpoint.chain_hash().unwrap())
+                .unwrap();
+        drop(engine);
+        std::fs::write(&pin.path, bytes).unwrap();
+        let path = dir.path().join("core.wal");
+        let mut engine = Engine::resume(&path, 1 << 22).unwrap();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "symbol":"BTCUSDC", "clientOrderId":session.binding.client_id(7).unwrap(),
+            "orderId":9876543, "positionSide":"BOTH", "side":"BUY",
+            "price":"100000.0", "origQty":"0.003", "executedQty":"0.002", "status":"EXPIRED"
+        }))
+        .unwrap();
+        session
+            .confirm_order(&mut engine, 7, &raw, 10, 100)
+            .unwrap();
+        assert_eq!(engine.state().clock_ns, 100);
+        assert_eq!(engine.state().ledger.position, 0);
+        assert_eq!(engine.state().terminal_reports[&7].filled, 2);
+        assert!(!engine.state().orders[&7].order.terminal);
+        assert_eq!(engine.state().orders[&7].order.remaining_bound(), 3);
+        assert_eq!(engine.state().commands[&7].status, CommandStatus::Unknown);
+        assert_eq!(engine.state().commands[&7].attempted_ns, Some(5));
+        for id in [11, 12] {
+            engine
+                .apply(Event::Fill {
+                    order_id: 7,
+                    trade: mm_core::ledger::Trade {
+                        symbol: "BTCUSDC".into(),
+                        id,
+                        side: 1,
+                        quantity: 1,
+                        price: 1_000_000,
+                        fee: Some(0),
+                        fee_residual: 0,
+                    },
+                })
+                .unwrap();
+        }
+        assert_eq!(engine.state().ledger.position, 2);
+        assert!(engine.state().orders[&7].order.terminal);
+        assert_eq!(engine.state().commands[&7].status, CommandStatus::Confirmed);
+        drop(engine);
+        let recovered = Engine::resume(&path, 1 << 22).unwrap();
+        assert_eq!(recovered.state().ledger.position, 2);
+        assert!(recovered.state().orders[&7].order.terminal);
+        assert_eq!(recovered.state().commands[&7].attempted_ns, Some(5));
     }
 
     #[test]

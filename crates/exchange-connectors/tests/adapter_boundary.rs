@@ -118,6 +118,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
             command: command.clone(),
             status: mm_core::engine::CommandStatus::Prepared,
             created_ns: 0,
+            attempted_ns: None,
             expires_ns: 10_000_000,
             rule_version: 1,
             account_version: 1,

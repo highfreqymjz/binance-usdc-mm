@@ -26,6 +26,7 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
         confirmed_fills: vec![],
         received_fills: vec![],
         completed_commands: vec![],
+        confirmed_completions: vec![],
         terminal_claims: vec![],
     };
     assert!(
@@ -83,7 +84,7 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
 #[test]
 fn repeated_model_refilter_covers_the_same_original_prior_and_exact_wal_head() {
     let (_, fixture) =
-        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
+        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
             .unwrap();
     let mut artifact = (**fixture.continuous.as_ref().unwrap()).clone();
     artifact.binding.observation =
@@ -506,6 +507,7 @@ fn zero_fill_terminal_rejection_resolves_placement_without_refunding_attempt() {
             },
             status: CommandStatus::Attempted,
             created_ns: 1,
+            attempted_ns: Some(1),
             expires_ns: 100,
             rule_version: 1,
             account_version: 1,
@@ -593,6 +595,7 @@ fn attempted_terminal_command(state: &mut State, action: Action) {
             },
             status: CommandStatus::Attempted,
             created_ns: 1,
+            attempted_ns: Some(1),
             expires_ns: 100,
             rule_version: 1,
             account_version: 1,
@@ -806,6 +809,74 @@ fn framed_execution_charges_exposure_across_receive_and_apply_delay() {
 }
 
 #[test]
+fn conflicting_terminal_in_same_frame_cannot_erase_a_real_fill_from_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("terminal-conflict.wal");
+    let mut engine = Engine::create(&path, config(), MAX_RECORD).unwrap();
+    // Fixed canonical starting state, pinned by the real checkpoint codec.
+    order(&mut engine.state, 7);
+    engine.state.orders.get_mut(&7).unwrap().order.pending = Pending::None;
+    early_report(&mut engine.state, None);
+    for id in [11, 12] {
+        engine
+            .state
+            .apply_inner(&Event::Fill {
+                order_id: 7,
+                trade: trade(id, Some(0)),
+            })
+            .unwrap();
+    }
+    engine.checkpoint().unwrap();
+    let event = frame(
+        engine.state(),
+        1,
+        10,
+        vec![
+            Fact::Fill {
+                order_id: 7,
+                trade: trade(13, Some(0)),
+            },
+            Fact::OrderTerminal {
+                order: crate::joint::market::OrderKey {
+                    id: 7,
+                    generation: 1,
+                },
+                total: 3,
+                filled: 3,
+                status: "FILLED".into(),
+                receipt: None,
+            },
+        ],
+    );
+    engine.apply(event.clone()).unwrap();
+    assert_eq!(engine.state().ledger.position, 3);
+    assert_eq!(engine.state().terminal_reports[&7].filled, 2);
+    assert!(
+        engine
+            .state()
+            .model_fault
+            .as_ref()
+            .unwrap()
+            .contains("terminal evidence conflict")
+    );
+    assert!(engine.state().halted.contains("account_refresh_required"));
+    let cash = engine.state().ledger.cash_product_atoms;
+    engine.apply(event).unwrap();
+    assert_eq!(engine.state().ledger.cash_product_atoms, cash);
+    drop(engine);
+    let recovered = Engine::resume(&path, MAX_RECORD).unwrap();
+    assert_eq!(recovered.state().ledger.position, 3);
+    assert_eq!(recovered.state().ledger.cash_product_atoms, cash);
+    assert_eq!(recovered.state().terminal_reports[&7].filled, 2);
+    assert!(
+        recovered
+            .state()
+            .halted
+            .contains("account_refresh_required")
+    );
+}
+
+#[test]
 fn current_checkpoint_requires_each_state_field_and_explicit_nullable_risk() {
     let state = State::new(config()).unwrap();
     let current = serde_json::to_value(&state).unwrap();
@@ -817,7 +888,7 @@ fn current_checkpoint_requires_each_state_field_and_explicit_nullable_risk() {
             "missing {field} accepted"
         );
     }
-    assert_eq!(STATE_VERSION, 21);
+    assert_eq!(STATE_VERSION, 22);
     let bytes = crate::checkpoint::encode(&state, 1, [7; 32]).unwrap();
     let (header, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
     assert_eq!(header.state_version, STATE_VERSION);

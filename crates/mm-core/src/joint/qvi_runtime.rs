@@ -1310,6 +1310,7 @@ impl JointExitPolicy<'_> {
         state.branches[0].accrued_wealth = 0.0;
         state.consumed.clear();
         state.completed_commands.clear();
+        state.confirmed_completions.clear();
         Ok(state)
     }
     fn tail_graph(&self, state: &JointPosterior) -> Result<TailGraph> {
@@ -1781,6 +1782,7 @@ impl FiniteJointProof {
         normalized.branches[0].accrued_wealth = 0.0;
         normalized.consumed.clear();
         normalized.completed_commands.clear();
+        normalized.confirmed_completions.clear();
         kernel.validate_state(0.0, &normalized)?;
         Ok(Some(normalized))
     }
@@ -4606,7 +4608,7 @@ pub(crate) mod runtime_invariants {
             }],
             other_events: vec![],
             interventions: vec![],
-            schema: 2,
+            schema: 3,
             maximum_branches: 16,
             maximum_pending: 8,
             maximum_observations: 16,

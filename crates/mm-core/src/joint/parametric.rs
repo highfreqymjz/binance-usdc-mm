@@ -1896,6 +1896,15 @@ mod tests {
                 after_ack: vec![],
                 action,
             },
+            attempted_ns: matches!(
+                status,
+                CommandStatus::Attempted
+                    | CommandStatus::Unknown
+                    | CommandStatus::Confirmed
+                    | CommandStatus::Rejected
+                    | CommandStatus::Reconciled
+            )
+            .then_some(0),
             status,
             created_ns: 0,
             expires_ns: 1,

@@ -58,8 +58,16 @@ pub fn receipt(
     query_started_ns: u64,
 ) -> Result<Receipt> {
     binding.check_state(state)?;
-    if query_started_ns < state.clock_ns {
-        return Err("receipt query predates current state".into());
+    let attempted_ns = state
+        .commands
+        .get(&command_id)
+        .ok_or("unknown command")?
+        .attempted_ns
+        .ok_or("receipt has no durable attempt time")?;
+    // Query completion and unrelated facts can advance the state clock while
+    // REST is in flight. Causality depends on the command's durable attempt.
+    if query_started_ns < attempted_ns {
+        return Err("receipt query predates durable command attempt".into());
     }
     matched_receipt(binding, state, command_id, order)
 }
@@ -99,7 +107,7 @@ fn matched_receipt(
         intent.status,
         CommandStatus::Attempted | CommandStatus::Unknown
     ) {
-        return Err("receipt query predates current state or no attempt exists".into());
+        return Err("receipt has no unresolved command attempt".into());
     }
     let (id, total, price, terminal) = match intent.command.action.clone() {
         Action::Post {
@@ -382,6 +390,110 @@ pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
         return Err("duplicate active order identity".into());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod receipt_freshness_invariants {
+    use super::*;
+    use mm_core::{
+        engine::{Intent, ManagedOrder},
+        joint::{control::Command, market::OrderKey},
+    };
+
+    fn fixture() -> (Binding, State, Order) {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+        let mut state =
+            State::new(serde_json::from_value(fixture["core"].clone()).unwrap()).unwrap();
+        state.clock_ns = 100;
+        state.orders.insert(
+            7,
+            ManagedOrder {
+                order: mm_core::orders::Order::new(1, 3).unwrap(),
+                generation: 0,
+                price: 1_000_000,
+                reduce_only: false,
+            },
+        );
+        state.commands.insert(
+            7,
+            Intent {
+                decision_certificate: None,
+                command: Command {
+                    id: 7,
+                    after_ack: vec![],
+                    action: Action::Post {
+                        key: OrderKey {
+                            id: 7,
+                            generation: 0,
+                        },
+                        side: 1,
+                        price: 200_000,
+                        lots: 3,
+                    },
+                },
+                status: CommandStatus::Attempted,
+                created_ns: 1,
+                attempted_ns: Some(20),
+                expires_ns: 200,
+                rule_version: 1,
+                account_version: 1,
+                resolved_evidence: None,
+                receipt: None,
+                request_serial: Some(1),
+                previous_price: None,
+            },
+        );
+        let order = Order {
+            client_id: Some(binding.client_id(7).unwrap()),
+            exchange_order_id: "1234".into(),
+            symbol: binding.contract.identity.instrument.clone(),
+            price: Some(1_000_000),
+            side: 1,
+            total: 3,
+            filled: 0,
+            terminal: false,
+            evidence_hash: "a".repeat(64),
+        };
+        (binding, state, order)
+    }
+
+    #[test]
+    fn rest_latency_and_later_facts_do_not_stale_a_post_attempt_query() {
+        let (binding, mut state, order) = fixture();
+        for status in [CommandStatus::Attempted, CommandStatus::Unknown] {
+            state.commands.get_mut(&7).unwrap().status = status;
+            assert!(receipt(&binding, &state, 7, &order, 30).is_ok());
+            assert!(receipt(&binding, &state, 7, &order, 20).is_ok());
+            assert!(receipt(&binding, &state, 7, &order, 19).is_err());
+        }
+        state.commands.get_mut(&7).unwrap().attempted_ns = None;
+        assert!(receipt(&binding, &state, 7, &order, 100).is_err());
+    }
+
+    #[test]
+    fn fresh_queries_still_require_unresolved_attempt_and_exact_economic_identity() {
+        let (binding, mut state, order) = fixture();
+        for status in [CommandStatus::Prepared, CommandStatus::Confirmed] {
+            state.commands.get_mut(&7).unwrap().status = status;
+            assert!(receipt(&binding, &state, 7, &order, 30).is_err());
+        }
+        state.commands.get_mut(&7).unwrap().status = CommandStatus::Attempted;
+        let mut wrong_side = order.clone();
+        wrong_side.side = -1;
+        let mut wrong_total = order.clone();
+        wrong_total.total = 4;
+        let mut wrong_client = order.clone();
+        wrong_client.client_id = Some(binding.client_id(8).unwrap());
+        let mut wrong_price = order.clone();
+        wrong_price.price = Some(1_000_005);
+        for observed in [wrong_side, wrong_total, wrong_client, wrong_price] {
+            assert!(receipt(&binding, &state, 7, &observed, 30).is_err());
+        }
+    }
 }
 
 #[cfg(test)]
