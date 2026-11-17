@@ -321,6 +321,8 @@ pub struct AlphaActionValue {
     /// Conditional Bellman enclosure from supplied local/terminal errors.
     /// This is not an action-domain, statistical or production certificate.
     pub operator_bounds: Option<AlphaOperatorBounds>,
+    /// Enclosure for this action followed by the actually selected observable policy.
+    pub policy_bounds: Option<AlphaPolicyBounds>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlphaFiniteTarget {
@@ -345,6 +347,17 @@ pub struct AlphaFiniteBounds {
 pub struct AlphaOperatorBounds {
     pub normalized_value: cell_enclosure::Interval,
 }
+/// A common-observation policy chosen by the point pass, enclosed independently
+/// of whether floating comparisons chose the exact represented optimum.
+#[derive(Debug, Clone)]
+pub struct AlphaPolicyBounds {
+    pub normalized_value: cell_enclosure::Interval,
+}
+#[derive(Debug, Clone)]
+struct AlphaPolicyTrace {
+    choice: Option<String>,
+    actions: std::collections::BTreeMap<String, Vec<Option<std::sync::Arc<AlphaPolicyTrace>>>>,
+}
 #[derive(Debug, Clone)]
 pub struct AlphaEvaluation {
     pub value: f64,
@@ -359,6 +372,10 @@ pub struct AlphaEvaluation {
     /// Conditional Bellman enclosure from supplied local/terminal errors.
     /// This is not an action-domain, statistical or production certificate.
     pub operator_bounds: Option<AlphaOperatorBounds>,
+    pub policy_bounds: Option<AlphaPolicyBounds>,
+    // A trace is retained only during this bounded evaluation. It is neither a
+    // second released value representation nor selected by hidden-source row.
+    policy_trace: std::sync::Arc<AlphaPolicyTrace>,
 }
 
 fn alpha_vector(values: &[f64], dimension: usize, nonnegative: bool) -> Result<()> {
@@ -1030,7 +1047,13 @@ struct AlphaWork {
     node: usize,
     mass: Vec<f64>,
     next_action: usize,
-    current: Option<(usize, usize, Vec<f64>)>,
+    current: Option<(
+        usize,
+        usize,
+        Vec<f64>,
+        Vec<Option<std::sync::Arc<AlphaPolicyTrace>>>,
+    )>,
+    traces: std::collections::BTreeMap<String, Vec<Option<std::sync::Arc<AlphaPolicyTrace>>>>,
     values: Vec<AlphaActionValue>,
 }
 fn alpha_work(node: usize, mass: Vec<f64>) -> AlphaWork {
@@ -1039,6 +1062,7 @@ fn alpha_work(node: usize, mass: Vec<f64>) -> AlphaWork {
         mass,
         next_action: 0,
         current: None,
+        traces: std::collections::BTreeMap::new(),
         values: vec![],
     }
 }
@@ -1049,8 +1073,11 @@ fn alpha_work(node: usize, mass: Vec<f64>) -> AlphaWork {
 /// Local error vectors alone are not a complete rounding/guard-boundary proof.
 /// The optional finite-bound pass traverses this SAME immutable family and
 /// verifies exact represented row conservation plus whole-box guards. Its
-/// normalized finite target is separate from `error/lower/upper`, which remain
-/// Unknown for the actual joint process.
+/// normalized finite target remains distinct from actual-process error. When
+/// every used terminal/operator supplies its uniform residual and all guards
+/// are certified on the mass boxes, a selected-policy trace supplies the lower
+/// bound and the guarded family supplies the upper bound. Otherwise those
+/// bounds remain Unknown. Continuous support and statistics are separate.
 pub fn evaluate_alpha_family<M: AlphaInformationModel>(
     model: &M,
     family: &AlphaFamily<M::Chart>,
@@ -1091,11 +1118,16 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                     upper: None,
                     finite_bounds: None,
                     operator_bounds: None,
+                    policy_bounds: None,
+                    policy_trace: std::sync::Arc::new(AlphaPolicyTrace {
+                        choice: None,
+                        actions: std::collections::BTreeMap::new(),
+                    }),
                 }))
             } else {
                 Some(None)
             }
-        } else if let Some((action_index, outcome_index, alpha)) = &mut frame.current {
+        } else if let Some((action_index, outcome_index, alpha, children)) = &mut frame.current {
             let action = &node.actions[*action_index];
             if *outcome_index == action.outcomes.len() {
                 frame.values.push(AlphaActionValue {
@@ -1108,7 +1140,11 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                     upper: None,
                     finite_bounds: None,
                     operator_bounds: None,
+                    policy_bounds: None,
                 });
+                frame
+                    .traces
+                    .insert(action.key.clone(), std::mem::take(children));
                 frame.current = None;
                 None
             } else {
@@ -1131,6 +1167,8 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                         return Err(COMPUTE_DEADLINE.into());
                     }
                     stack.push(alpha_work(edge.child, child_mass));
+                } else {
+                    children.push(None);
                 }
                 None
             }
@@ -1145,7 +1183,7 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                 .any(|(p, legal)| *p > 0.0 && !legal)
                 && model.admissible(node.time, &node.chart, &action.key, &frame.mass)?
             {
-                frame.current = Some((index, 0, action.reward_by_atom.clone()));
+                frame.current = Some((index, 0, action.reward_by_atom.clone(), vec![]));
             }
             None
         } else {
@@ -1164,6 +1202,11 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                 upper: None,
                 finite_bounds: None,
                 operator_bounds: None,
+                policy_bounds: None,
+                policy_trace: std::sync::Arc::new(AlphaPolicyTrace {
+                    choice: Some(best.key.clone()),
+                    actions: frame.traces.clone(),
+                }),
             }))
         };
         if let Some(completed) = completed {
@@ -1176,8 +1219,21 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                         family,
                         root_node,
                         mass,
+                        value.policy_trace.clone(),
                         maximum_evaluations.saturating_sub(evaluations),
                     )? {
+                        value.policy_bounds = bounds
+                            .policy
+                            .map(|normalized_value| AlphaPolicyBounds { normalized_value });
+                        apply_alpha_error_bounds(
+                            value.value,
+                            mass,
+                            bounds.policy,
+                            bounds.operator,
+                            &mut value.lower,
+                            &mut value.upper,
+                            &mut value.error,
+                        )?;
                         value.operator_bounds = bounds
                             .operator
                             .map(|normalized_value| AlphaOperatorBounds { normalized_value });
@@ -1186,6 +1242,20 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                             normalized_value: bounds.value,
                         });
                         for action in &mut value.actions {
+                            let policy = bounds.policy_actions.get(&action.key).copied().flatten();
+                            let operator =
+                                bounds.operator_actions.get(&action.key).copied().flatten();
+                            action.policy_bounds = policy
+                                .map(|normalized_value| AlphaPolicyBounds { normalized_value });
+                            apply_alpha_error_bounds(
+                                action.value,
+                                mass,
+                                policy,
+                                operator,
+                                &mut action.lower,
+                                &mut action.upper,
+                                &mut action.error,
+                            )?;
                             action.operator_bounds = bounds
                                 .operator_actions
                                 .get(&action.key)
@@ -1207,10 +1277,11 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                 return Ok(completed);
             };
             if let Some(child) = completed {
-                let (action, next_outcome, alpha) = parent
+                let (action, next_outcome, alpha, children) = parent
                     .current
                     .as_mut()
                     .ok_or("missing alpha parent continuation")?;
+                children.push(Some(child.policy_trace.clone()));
                 let edge = &family.nodes[parent.node].actions[*action].outcomes[*next_outcome - 1];
                 for entry in &edge.entries {
                     alpha[entry.source] = finite(
@@ -1225,11 +1296,47 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
     }
 }
 
+/// Convert normalized certificates to the evaluator's exact binary input mass.
+/// Upper bounds cover the guarded family optimum; lower bounds belong to the
+/// selected executable observation policy. Error includes floating arithmetic.
+fn apply_alpha_error_bounds(
+    estimate: f64,
+    mass: &[f64],
+    policy: Option<cell_enclosure::Interval>,
+    optimum: Option<cell_enclosure::Interval>,
+    lower: &mut Option<f64>,
+    upper: &mut Option<f64>,
+    error: &mut Option<f64>,
+) -> Result<()> {
+    use cell_enclosure::Interval;
+    let Some((policy, optimum)) = policy.zip(optimum) else {
+        return Ok(());
+    };
+    let total = mass.iter().try_fold(Interval::point(0.0), |sum, value| {
+        sum.add(Interval::point(*value))
+    })?;
+    let lo = policy.mul(total)?.lower;
+    let hi = optimum.mul(total)?.upper;
+    if lo > hi {
+        return Err("selected alpha policy exceeds certified family upper bound".into());
+    }
+    let distance = Interval::point(estimate).sub(Interval {
+        lower: lo,
+        upper: hi,
+    })?;
+    *lower = Some(lo);
+    *upper = Some(hi);
+    *error = Some(distance.lower.abs().max(distance.upper.abs()));
+    Ok(())
+}
+
 struct FiniteAlphaNode {
     value: cell_enclosure::Interval,
     actions: std::collections::BTreeMap<String, cell_enclosure::Interval>,
     operator: Option<cell_enclosure::Interval>,
     operator_actions: std::collections::BTreeMap<String, Option<cell_enclosure::Interval>>,
+    policy: Option<cell_enclosure::Interval>,
+    policy_actions: std::collections::BTreeMap<String, Option<cell_enclosure::Interval>>,
 }
 enum FiniteAlphaResult {
     Known(FiniteAlphaNode),
@@ -1241,6 +1348,7 @@ struct FiniteAlphaActionWork {
     outcome: usize,
     children: Vec<cell_enclosure::Interval>,
     operator_children: Vec<Option<cell_enclosure::Interval>>,
+    policy_children: Vec<Option<cell_enclosure::Interval>>,
     pending_probability: cell_enclosure::Interval,
 }
 struct FiniteAlphaWork {
@@ -1251,8 +1359,14 @@ struct FiniteAlphaWork {
     current: Option<FiniteAlphaActionWork>,
     values: std::collections::BTreeMap<String, cell_enclosure::Interval>,
     operator_values: std::collections::BTreeMap<String, Option<cell_enclosure::Interval>>,
+    policy_values: std::collections::BTreeMap<String, Option<cell_enclosure::Interval>>,
+    trace: Option<std::sync::Arc<AlphaPolicyTrace>>,
 }
-fn finite_alpha_work(node: usize, mass: cell_enclosure::MassBox) -> Result<FiniteAlphaWork> {
+fn finite_alpha_work(
+    node: usize,
+    mass: cell_enclosure::MassBox,
+    trace: Option<std::sync::Arc<AlphaPolicyTrace>>,
+) -> Result<FiniteAlphaWork> {
     Ok(FiniteAlphaWork {
         node,
         support: mass.possible_support()?,
@@ -1261,6 +1375,8 @@ fn finite_alpha_work(node: usize, mass: cell_enclosure::MassBox) -> Result<Finit
         current: None,
         values: std::collections::BTreeMap::new(),
         operator_values: std::collections::BTreeMap::new(),
+        policy_values: std::collections::BTreeMap::new(),
+        trace,
     })
 }
 
@@ -1373,6 +1489,7 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
     family: &AlphaFamily<M::Chart>,
     root: usize,
     mass: &[f64],
+    trace: std::sync::Arc<AlphaPolicyTrace>,
     maximum_evaluations: usize,
 ) -> Result<Option<FiniteAlphaNode>> {
     use cell_enclosure::{Guard, Interval, mass_box_extrema, normalized_mass_box};
@@ -1395,43 +1512,55 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
         return Err("finite alpha mass enclosure does not cover normalized binary input".into());
     }
     let mut evaluations = 1usize;
-    let mut stack = vec![finite_alpha_work(root, initial)?];
+    let mut stack = vec![finite_alpha_work(root, initial, Some(trace))?];
     loop {
         let frame = stack.last_mut().ok_or("missing finite alpha frame")?;
         let node = &family.nodes[frame.node];
         let completed = if let Some(terminal) = &node.terminal {
             match model.finite_terminal_admissible(node.time, &node.chart, &frame.mass)? {
-                Some(Guard::MustLegal) => Some(FiniteAlphaResult::Known(FiniteAlphaNode {
-                    value: mass_box_extrema(
-                        &frame.mass,
-                        &terminal
-                            .coefficients
-                            .iter()
-                            .copied()
-                            .map(Interval::point)
-                            .collect::<Vec<_>>(),
-                    )?,
-                    actions: std::collections::BTreeMap::new(),
-                    operator: terminal
-                        .error_by_atom
-                        .as_ref()
-                        .map(|errors| {
-                            let coefficients = terminal
+                Some(Guard::MustLegal) => {
+                    let mut result = FiniteAlphaNode {
+                        value: mass_box_extrema(
+                            &frame.mass,
+                            &terminal
                                 .coefficients
                                 .iter()
-                                .zip(errors)
-                                .map(|(value, error)| {
-                                    Interval::point(*value).add(Interval {
-                                        lower: -*error,
-                                        upper: *error,
+                                .copied()
+                                .map(Interval::point)
+                                .collect::<Vec<_>>(),
+                        )?,
+                        actions: std::collections::BTreeMap::new(),
+                        operator: terminal
+                            .error_by_atom
+                            .as_ref()
+                            .map(|errors| {
+                                let coefficients = terminal
+                                    .coefficients
+                                    .iter()
+                                    .zip(errors)
+                                    .map(|(value, error)| {
+                                        Interval::point(*value).add(Interval {
+                                            lower: -*error,
+                                            upper: *error,
+                                        })
                                     })
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            mass_box_extrema(&frame.mass, &coefficients)
-                        })
-                        .transpose()?,
-                    operator_actions: std::collections::BTreeMap::new(),
-                })),
+                                    .collect::<Result<Vec<_>>>()?;
+                                mass_box_extrema(&frame.mass, &coefficients)
+                            })
+                            .transpose()?,
+                        operator_actions: std::collections::BTreeMap::new(),
+                        policy: None,
+                        policy_actions: std::collections::BTreeMap::new(),
+                    };
+                    if frame
+                        .trace
+                        .as_ref()
+                        .is_some_and(|trace| trace.choice.is_none())
+                    {
+                        result.policy = result.operator;
+                    }
+                    Some(FiniteAlphaResult::Known(result))
+                }
                 Some(Guard::Illegal) => Some(FiniteAlphaResult::Infeasible),
                 Some(Guard::MayLegal) | None => Some(FiniteAlphaResult::Unidentified),
             }
@@ -1456,6 +1585,34 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                 } else {
                     None
                 };
+                let policy = if frame
+                    .trace
+                    .as_ref()
+                    .is_some_and(|trace| trace.actions.contains_key(&action.key))
+                {
+                    action
+                        .local_error_by_atom
+                        .as_deref()
+                        .and_then(|errors| {
+                            current
+                                .policy_children
+                                .iter()
+                                .copied()
+                                .collect::<Option<Vec<_>>>()
+                                .map(|children| {
+                                    finite_alpha_action_value(
+                                        frame,
+                                        action,
+                                        &children,
+                                        Some(errors),
+                                    )
+                                })
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
+                frame.policy_values.insert(action.key.clone(), policy);
                 frame.values.insert(action.key.clone(), value);
                 frame.operator_values.insert(action.key.clone(), operator);
                 frame.current = None;
@@ -1467,6 +1624,13 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                     .current
                     .as_mut()
                     .ok_or("missing finite alpha action")?;
+                let child_trace = frame
+                    .trace
+                    .as_ref()
+                    .and_then(|trace| trace.actions.get(&action.key))
+                    .and_then(|children| children.get(current.outcome))
+                    .cloned()
+                    .flatten();
                 current.outcome += 1;
                 current.pending_probability = probability;
                 if let Some(child) = child {
@@ -1474,10 +1638,11 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                     if evaluations > maximum_evaluations {
                         return Ok(None);
                     }
-                    stack.push(finite_alpha_work(edge.child, child)?);
+                    stack.push(finite_alpha_work(edge.child, child, child_trace)?);
                 } else {
                     current.children.push(Interval::point(0.0));
                     current.operator_children.push(Some(Interval::point(0.0)));
+                    current.policy_children.push(Some(Interval::point(0.0)));
                 }
                 None
             }
@@ -1496,6 +1661,7 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                             outcome: 0,
                             children: vec![],
                             operator_children: vec![],
+                            policy_children: vec![],
                             pending_probability: Interval::point(0.0),
                         });
                         None
@@ -1534,6 +1700,14 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                             .map(|v| v.upper)
                             .fold(f64::NEG_INFINITY, f64::max),
                     }),
+                policy: frame
+                    .trace
+                    .as_ref()
+                    .and_then(|trace| trace.choice.as_ref())
+                    .and_then(|key| frame.policy_values.get(key))
+                    .copied()
+                    .flatten(),
+                policy_actions: std::mem::take(&mut frame.policy_values),
                 operator_actions: std::mem::take(&mut frame.operator_values),
                 actions: std::mem::take(&mut frame.values),
             }))
@@ -1554,6 +1728,7 @@ fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
                         .ok_or("missing finite alpha parent")?;
                     current.children.push(child.value);
                     current.operator_children.push(child.operator);
+                    current.policy_children.push(child.policy);
                 }
                 FiniteAlphaResult::Unidentified => return Ok(None),
                 FiniteAlphaResult::Infeasible => {

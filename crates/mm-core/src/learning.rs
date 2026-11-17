@@ -143,6 +143,22 @@ pub fn records(
             }));
         }
     }
+    if let Event::ContinuousDecision { proposal, .. } = event {
+        match selected_action_predictor(after, proposal) {
+            Ok(Some(predictor)) => out.push(json!({
+                "kind": "selected_action_prediction_frozen", "schema": 1,
+                "seq": seq, "clock_ns": clock, "predictor": predictor,
+            })),
+            Ok(None) => out.push(json!({
+                "kind": "selected_action_prediction_unavailable", "schema": 1,
+                "seq": seq, "reason": "selected_joint_predictor_unavailable",
+            })),
+            Err(reason) => out.push(json!({
+                "kind": "learning_gap", "seq": seq,
+                "reason": format!("selected_action_prediction_failed: {reason}"),
+            })),
+        }
+    }
     prediction_records(before, event, after, &mut out);
     out
 }
@@ -324,6 +340,144 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
     Ok(Some(frozen))
 }
 
+/// A probability function frozen after the selected command bundle is prepared,
+/// before any subsequent exchange observation. Preparing an intent is known;
+/// venue effectiveness, fills and notifications remain latent in this posterior.
+/// No integration is performed on the event-processing path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedActionPredictor {
+    pub schema: u32,
+    pub proposal_sha256: String,
+    pub core_sequence: u64,
+    pub plan: crate::joint::control::Plan,
+    pub predictor: FrozenPredictor,
+    pub review_time: f64,
+    pub semantics: String,
+}
+
+pub fn selected_action_predictor(
+    after: &State,
+    proposal: &crate::joint::qvi_runtime::Proposal,
+) -> crate::Result<Option<SelectedActionPredictor>> {
+    use crate::joint::controller::fingerprint;
+    if proposal.engine_sequence.checked_add(1) != Some(after.sequence)
+        || after
+            .last_continuous
+            .as_ref()
+            .map(fingerprint)
+            .transpose()?
+            != Some(fingerprint(proposal)?)
+    {
+        return Err("selected-action predictor requires its committed decision state".into());
+    }
+    let Some(predictor) = frozen_predictor(after)? else {
+        return Ok(None);
+    };
+    if predictor.artifact_sha256 != proposal.artifact_hash
+        || predictor.posterior.time != proposal.decision.time
+        || !proposal.decision.next_review.is_finite()
+        || proposal.decision.next_review <= predictor.posterior.time
+        || proposal.decision.next_review > predictor.terminal_time
+    {
+        return Err("selected-action predictor has inconsistent model, time or review".into());
+    }
+    proposal.plan.validate()?;
+    Ok(Some(SelectedActionPredictor {
+        schema: 1,
+        proposal_sha256: fingerprint(proposal)?,
+        core_sequence: after.sequence,
+        plan: proposal.plan.clone(),
+        predictor,
+        review_time: proposal.decision.next_review,
+        semantics:
+            "selected_prepared_action_until_next_observation_review_or_local_command_change_v1"
+                .into(),
+    }))
+}
+
+/// Numerical joint distribution under the frozen selected action. Physical
+/// order quantities, latent partial fills, receipt/censoring state, prices,
+/// wealth and path risk remain in each posterior branch together; no product
+/// of separately fitted marginals is introduced. These are model predictions,
+/// never exchange fills or ledger facts, and not a terminal-g wealth forecast.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionForecastOutcome {
+    pub probability: f64,
+    pub duration: f64,
+    pub expected_incremental_wealth: f64,
+    pub posterior: crate::joint::belief_qvi::JointPosterior,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedActionForecast {
+    pub frozen: SelectedActionPredictor,
+    pub outcomes: Vec<ActionForecastOutcome>,
+    pub operator_error: Option<f64>,
+    pub coverage: String,
+}
+
+/// Expand only in the non-hot evidence consumer using the exact decision
+/// snapshot reconstructed from committed Core history. The future observations
+/// are not inputs. A fresh artifact or later state cannot be substituted.
+pub fn expand_selected_action(
+    after: &State,
+    proposal: &crate::joint::qvi_runtime::Proposal,
+) -> crate::Result<Option<SelectedActionForecast>> {
+    use crate::joint::qvi::SparseInformationModel;
+    let Some(frozen) = selected_action_predictor(after, proposal)? else {
+        return Ok(None);
+    };
+    let artifact = after
+        .continuous
+        .as_ref()
+        .ok_or("selected-action artifact absent")?;
+    let runtime = artifact
+        .joint
+        .as_ref()
+        .ok_or("selected-action joint runtime absent")?;
+    let mut kernel = artifact.joint_kernel(runtime);
+    let prior = &frozen.predictor.posterior;
+    let duration = frozen.review_time - prior.time;
+    kernel.maximum_review_seconds = duration;
+    kernel.validate_state(prior.time, prior)?;
+    let action = kernel.selected_action(prior.time, duration, prior, &frozen.predictor.flow_id)?;
+    if action.outcomes.is_empty() || action.outcomes.len() > runtime.law.maximum_observations {
+        return Err("selected-action forecast lacks bounded exhaustive outcomes".into());
+    }
+    let mut probability = 0.0;
+    let mut outcomes = Vec::new();
+    outcomes
+        .try_reserve_exact(action.outcomes.len())
+        .map_err(|_| "forecast allocation failed")?;
+    for outcome in action.outcomes {
+        if !outcome.probability.is_finite()
+            || outcome.probability <= 0.0
+            || !outcome.duration.is_finite()
+            || outcome.duration <= 0.0
+            || outcome.duration > duration
+            || !outcome.reward.is_finite()
+        {
+            return Err("invalid selected-action probability, duration or reward".into());
+        }
+        probability += outcome.probability;
+        outcomes.push(ActionForecastOutcome {
+            probability: outcome.probability,
+            duration: outcome.duration,
+            expected_incremental_wealth: outcome.reward,
+            posterior: outcome.state,
+        });
+    }
+    if !probability.is_finite() || (probability - 1.0).abs() > 1e-9 {
+        return Err("selected-action predictive distribution lost probability".into());
+    }
+    Ok(Some(SelectedActionForecast {
+        frozen, outcomes, operator_error: action.local_error,
+        coverage: "Numerical next-observation/review law conditional on no intervening local command transition; any actual Attempt/activation/control change invalidates this forecast. No continuous-observation matching certificate, future policy, terminal-g, statistical or economic qualification".into(),
+    }))
+}
+
 /// Do not extract another probability model from the outcomes. The only score
 /// is the one the installed K actually added to the canonical filter. These
 /// records are called after the event was appended to Core WAL; model, prior,
@@ -405,6 +559,9 @@ fn prediction_records(before: &State, event: &Event, after: &State, out: &mut Ve
                     "seq":after.sequence, "before_sequence":before.sequence,
                     "clock_ns":after.clock_ns, "predictor_sha256":prior_hash,
                     "semantics":PREDICTION_SEMANTICS, "observation_kind":kind,
+                    "selected_proposal_sha256":prior.proposal_sha256,
+                    "active_flow_id":prior.flow_id,
+                    "execution_state_sha256":prior.execution_state_sha256,
                     "observation_sha256":fingerprint(&(observation, raw_frame))?,
                     "observation":observation, "canonical_frame":raw_frame,
                     "from_model_time":prior.posterior.time, "to_model_time":score.time,

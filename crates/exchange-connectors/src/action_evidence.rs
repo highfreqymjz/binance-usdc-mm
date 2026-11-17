@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-pub const FORMAT: &str = "mm-action-evidence-v4";
+pub const FORMAT: &str = "mm-action-evidence-v5";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +67,9 @@ pub struct Observation {
     /// proposal; this prior is not a forecast of unobserved counterfactual fills.
     #[serde(deserialize_with = "present_predictor")]
     pub pre_action_predictor: Option<mm_core::learning::FrozenPredictor>,
+    /// Recomputed from the committed selected-action state, before outcomes.
+    /// An unavailable computation is explicit and cannot qualify the action.
+    pub selected_action_forecast: ActionForecast,
     pub proposal_sequence: u64,
     pub decision_ns: u64,
     pub expires_ns: u64,
@@ -98,7 +101,14 @@ pub struct Observation {
     pub identified: bool,
 }
 
-// A missing v4 predictor field is a schema error; explicit null means the
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ActionForecast {
+    Available(mm_core::learning::SelectedActionForecast),
+    Unavailable { reason: String },
+}
+
+// A missing v5 predictor field is a schema error; explicit null means the
 // installed prior was unavailable. Old evidence is never silently upgraded.
 fn present_predictor<'de, D>(
     deserializer: D,
@@ -145,6 +155,7 @@ struct Episode {
     decision_state_sha256: String,
     frozen_proposal_sha256: String,
     pre_action_predictor: Option<mm_core::learning::FrozenPredictor>,
+    selected_action_forecast: ActionForecast,
     proposal_sequence: u64,
     decision_ns: u64,
     expires_ns: u64,
@@ -357,6 +368,14 @@ pub fn export(
                             )?,
                             frozen_proposal_sha256: controller::fingerprint(proposal)?,
                             pre_action_predictor: mm_core::learning::frozen_predictor(before)?,
+                            selected_action_forecast:
+                                match mm_core::learning::expand_selected_action(after, proposal) {
+                                    Ok(Some(forecast)) => ActionForecast::Available(forecast),
+                                    Ok(None) => ActionForecast::Unavailable {
+                                        reason: "selected joint predictor unavailable".into(),
+                                    },
+                                    Err(reason) => ActionForecast::Unavailable { reason },
+                                },
                             proposal_sequence: sequence,
                             decision_ns: proposal.now_ns,
                             expires_ns: proposal.expires_ns,
@@ -688,6 +707,7 @@ pub fn export(
                         decision_state_sha256: episode.decision_state_sha256,
                         frozen_proposal_sha256: episode.frozen_proposal_sha256,
                         pre_action_predictor: episode.pre_action_predictor,
+                        selected_action_forecast: episode.selected_action_forecast,
                         proposal_sequence: episode.proposal_sequence,
                         decision_ns: episode.decision_ns,
                         expires_ns: episode.expires_ns,
@@ -757,7 +777,7 @@ pub fn export(
         caveats: vec![
             "qualification evidence is real Core WAL history; it is not public queue inference, synthetic fill, replayed execution or simulated PnL".into(),
             "active orders at maturity retain an administrative endpoint category, not a certified at-risk survival likelihood; UNKNOWN intervals remain explicit and each component uses its own completeness requirements".into(),
-            "the pre-action joint predictor is recovered from the committed prior; proposal values and hashes do not identify selected-action component distributions, censoring or future-loss bounds, which remain Unknown".into(),
+            "the selected-action numerical next-observation distribution is reconstructed from its committed decision snapshot before outcomes; full maturity/censoring likelihood, continuous observation matching, terminal-g and future-loss bounds remain Unknown".into(),
         ],
     })
 }
@@ -776,7 +796,8 @@ pub struct QualificationPlan {
 }
 
 /// A descriptive comparison is not a qualification of the installed kernel.
-/// The exporter has no durable component forecasts or future-loss proof yet.
+/// The numerical next-observation forecast is not the maturity endpoint law
+/// scored below; no future-loss proof or economic permission follows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Score {
@@ -1109,9 +1130,9 @@ fn component_report(
 /// of success on a marginal endpoint comparison can create action economics.
 /// Each exact causal support is separate; training labels crossing the first
 /// held-out decision are purged, and overlapping held-out intervals reported.
-/// The source active-flow prior is retained, but it is not a selected-action
-/// component forecast or a future risk certificate. The summary stays absent
-/// until those substantive contracts, not only a report hash, are verified.
+/// The selected-action next-observation forecast is retained separately from
+/// these maturity endpoint labels. Their horizons and observation measures are
+/// not interchangeable; a future risk certificate remains a separate contract.
 pub fn score(
     dataset: &Dataset,
     holdout_fraction: f64,
@@ -1137,6 +1158,57 @@ pub fn score(
                 || predictor.information.mode != observation.mode
             {
                 return Err("action evidence predictor differs from decision model or mode".into());
+            }
+        }
+        match &observation.selected_action_forecast {
+            ActionForecast::Unavailable { reason } if reason.is_empty() => {
+                return Err("action forecast unavailable without reason".into());
+            }
+            ActionForecast::Unavailable { .. } => {}
+            ActionForecast::Available(forecast) => {
+                let frozen = &forecast.frozen;
+                frozen.predictor.validate()?;
+                frozen.plan.validate()?;
+                if frozen.schema != 1
+                    || frozen.core_sequence != observation.proposal_sequence
+                    || frozen.proposal_sha256 != observation.frozen_proposal_sha256
+                    || frozen.predictor.artifact_sha256 != observation.source_artifact_sha256
+                    || frozen
+                        .plan
+                        .commands
+                        .iter()
+                        .map(|c| c.id)
+                        .collect::<Vec<_>>()
+                        != observation.command_ids
+                    || !frozen.review_time.is_finite()
+                    || frozen.review_time <= frozen.predictor.posterior.time
+                    || frozen.review_time > frozen.predictor.terminal_time
+                    || forecast.outcomes.is_empty()
+                    || forecast
+                        .operator_error
+                        .is_some_and(|e| !e.is_finite() || e < 0.0)
+                {
+                    return Err("selected-action forecast identity or support mismatch".into());
+                }
+                let duration = frozen.review_time - frozen.predictor.posterior.time;
+                let mut total = 0.0;
+                for outcome in &forecast.outcomes {
+                    if !outcome.probability.is_finite()
+                        || outcome.probability <= 0.0
+                        || !outcome.duration.is_finite()
+                        || outcome.duration <= 0.0
+                        || outcome.duration > duration
+                        || !outcome.expected_incremental_wealth.is_finite()
+                        || outcome.posterior.time <= frozen.predictor.posterior.time
+                        || outcome.posterior.time > frozen.review_time
+                    {
+                        return Err("invalid selected-action outcome".into());
+                    }
+                    total += outcome.probability;
+                }
+                if !total.is_finite() || (total - 1.0).abs() > 1e-9 {
+                    return Err("selected-action forecast mass does not sum to one".into());
+                }
             }
         }
         let mut outcome_commands = BTreeSet::new();

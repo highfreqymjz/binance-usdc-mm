@@ -2379,7 +2379,7 @@ impl Artifact {
         }
     }
 
-    fn joint_kernel<'a>(&'a self, runtime: &'a JointRuntime) -> JointKernel<'a> {
+    pub(crate) fn joint_kernel<'a>(&'a self, runtime: &'a JointRuntime) -> JointKernel<'a> {
         JointKernel {
             model: &self.model,
             law: &runtime.law,
@@ -3284,7 +3284,7 @@ impl Artifact {
             if !self.adds_risk_offline(posterior.known_mode, &action.id)?
                 || action
                     .lower
-                    .zip(safe.error.map(|e| safe.value + e))
+                    .zip(safe.upper)
                     .is_some_and(|(lower, upper)| lower > upper)
             {
                 eligible.push(action);
@@ -3330,8 +3330,18 @@ impl Artifact {
             .map(|action| action.value)
             .max_by(f64::total_cmp)
             .unwrap_or(chosen.value);
-        let advantage = (chosen.id != self.baseline_action).then_some(chosen.value - safe.value);
-        let epsilon_a = chosen.error.zip(safe.error).map(|(a, b)| a + b);
+        let rounded_advantage = chosen.value - safe.value;
+        let advantage = (chosen.id != self.baseline_action).then_some(rounded_advantage);
+        let epsilon_a = match (chosen.lower, chosen.upper, safe.lower, safe.upper) {
+            (Some(chosen_lower), Some(chosen_upper), Some(safe_lower), Some(safe_upper)) => {
+                use qvi::cell_enclosure::Interval;
+                let exact_difference = Interval { lower: chosen_lower, upper: chosen_upper }
+                    .sub(Interval { lower: safe_lower, upper: safe_upper })?;
+                let distance = Interval::point(rounded_advantage).sub(exact_difference)?;
+                Some(distance.lower.abs().max(distance.upper.abs()))
+            }
+            _ => None,
+        };
         if advantage.is_some_and(|v| !v.is_finite()) || epsilon_a.is_some_and(|v| !v.is_finite()) {
             return Err("joint paired action bound overflow".into());
         }

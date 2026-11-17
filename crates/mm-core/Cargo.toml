@@ -16,3 +16,6 @@ tempfile = "3"
 default = ["offline-model-tools"]
 offline-model-tools = []
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+

@@ -245,15 +245,15 @@ pub struct DeterministicPathInput<'a> {
     pub initial: &'a crate::risk::PathRiskState,
     pub end_seconds: f64,
 }
-/// Enclose a deterministic affine-drift segment of the actual joint flow.
+/// Enclose a deterministic locally Lipschitz segment of the actual joint flow.
 /// A Picard inclusion establishes a physical state tube over the entire time
 /// interval. Endpoint coordinate uncertainty is carried into the next segment;
 /// an uncertified jump/reset invalidates that tube instead of restarting it
-/// from a numerical point. Nonzero diffusion and nonaffine drift remain Unknown.
+/// from a numerical point. Nonzero diffusion and unproved regularity remain Unknown.
 /// The cash law is enclosed on that same tube and the mark increment is booked
 /// with the same physical inventory as K. An exchange margin functional is a
-/// separate obligation: only completely stationary physical/cash dynamics can
-/// preserve the initial margin without one.
+/// separate obligation: an initial margin observation alone cannot certify
+/// its evolution over a positive duration, even for stationary modeled flows.
 pub fn enclose_deterministic_path(
     input: DeterministicPathInput<'_>,
 ) -> Result<Option<DeterministicPathEnclosure>> {
@@ -322,15 +322,6 @@ pub fn enclose_deterministic_path(
             return Ok(None);
         }
     }
-    // Affine fields are globally Lipschitz. A finite inclusion tube therefore
-    // proves existence/uniqueness throughout the segment, including when a
-    // moving coordinate enters another coordinate's drift.
-    if flow.drift[physical_axis_start..]
-        .iter()
-        .any(|field| !field.nonlinear.is_empty())
-    {
-        return Ok(None);
-    }
     if initial.physical_coordinate_tube.is_some()
         && initial
             .physical_coordinate_reference
@@ -385,6 +376,14 @@ pub fn enclose_deterministic_path(
         if (physical_axis_start..dimension).all(|axis| {
             image[axis].lower >= tube[axis].lower && image[axis].upper <= tube[axis].upper
         }) {
+            // A value enclosure does not establish uniqueness. Verify the
+            // actual drift expression is locally Lipschitz throughout this
+            // tube (including strictly positive conditional denominators).
+            for field in &flow.drift[physical_axis_start..] {
+                if !field.locally_lipschitz_on(&tube)? {
+                    return Ok(None);
+                }
+            }
             enclosed = true;
             break;
         }
@@ -451,16 +450,12 @@ pub fn enclose_deterministic_path(
     }
     let endpoint_wealth = add_interval(initial.wealth, endpoint_delta)?;
     let whole_path_wealth = add_interval(initial.wealth, path_delta)?;
-    let stationary = flow.drift[physical_axis_start..]
-        .iter()
-        .all(|field| constant(field) && field.intercept == 0.0)
-        && cash_rate == PathInterval::point(0.0);
     Ok(Some(DeterministicPathEnclosure {
         initial: initial.clone(),
         end_seconds,
         endpoint_wealth,
         whole_path_wealth,
-        whole_path_margin: if stationary {
+        whole_path_margin: if end_seconds == initial.at_seconds {
             initial.margin_buffer
         } else {
             None

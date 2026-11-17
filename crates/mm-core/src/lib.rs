@@ -34,3 +34,6 @@ pub mod actions;
 pub mod status;
 
 pub mod service;
+
+#[cfg(kani)]
+mod kani_contracts;

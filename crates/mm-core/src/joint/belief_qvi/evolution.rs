@@ -168,37 +168,21 @@ impl JointKernel<'_> {
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
         let mut log_likelihood = 0.0;
-        for _ in 0..options.maximum_steps {
-            if elapsed == duration {
-                break;
+        // Same released clock as first-arrival control, independent of support.
+        for dt in self.propagation_mesh(prior.time, end, duration)? {
+            let next_elapsed = (elapsed + dt).min(duration);
+            let next_time = if next_elapsed == duration {
+                end
+            } else {
+                prior.time + next_elapsed
+            };
+            let endpoint = self.latent_continuous_endpoint(&posterior, flow, next_time, dt)?;
+            if dt * self.endpoint_hazard(&endpoint, flow)? > 0.5 {
+                return Err(
+                    "released propagation mesh violates positivity; refine model maximum_step"
+                        .into(),
+                );
             }
-            // Use the same receipt-time quadrature mesh as wait_action_raw.
-            // Endpoint hazard is re-evaluated after each continuous step;
-            // rejected steps are halved in both filtering and control.
-            let mut dt = options.maximum_step.min(duration - elapsed);
-            let mut accepted = None;
-            for _ in 0..options.maximum_steps {
-                let next_elapsed = (elapsed + dt).min(duration);
-                let next_time = if next_elapsed == duration {
-                    end
-                } else {
-                    prior.time + next_elapsed
-                };
-                if next_elapsed <= elapsed
-                    || next_time <= posterior.time
-                    || next_time > end
-                    || next_elapsed < duration && next_time == end
-                {
-                    return Err("joint hybrid step exceeds timestamp precision".into());
-                }
-                let endpoint = self.latent_continuous_endpoint(&posterior, flow, next_time, dt)?;
-                if dt * self.endpoint_hazard(&endpoint, flow)? <= 0.5 {
-                    accepted = Some((endpoint, next_elapsed, next_time));
-                    break;
-                }
-                dt *= 0.5;
-            }
-            let (endpoint, next_elapsed, next_time) = accepted.ok_or(qvi::COMPUTE_DEADLINE)?;
             let mut next = if unobserved {
                 point.joint_unobserved_step_at(self.law, &endpoint, flow, dt, next_time)?
             } else {

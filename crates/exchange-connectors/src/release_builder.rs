@@ -1454,6 +1454,93 @@ fn bounded_push<T>(out: &mut Vec<T>, item: T, maximum: usize, kind: &str) -> Res
     out.push(item);
     Ok(())
 }
+/// All topological send orders and acknowledgement DAG extensions of an
+/// already supported command bundle. Required replacement dependencies remain
+/// present. This expands execution semantics, not calibrated price/size scope.
+/// Exhaustion rejects the build rather than returning a truncated action set.
+fn command_schedules(
+    commands: &[TemplateCommand],
+    maximum: usize,
+) -> Result<Vec<Vec<TemplateCommand>>> {
+    if maximum == 0 {
+        return Err("zero command schedule capacity".into());
+    }
+    for (index, command) in commands.iter().enumerate() {
+        if command
+            .after_ack
+            .iter()
+            .any(|dependency| *dependency >= index)
+        {
+            return Err("source command DAG is not topologically ordered".into());
+        }
+        if !command.wealth_links.is_empty() {
+            return Err("command schedule expansion must precede wealth-link compilation".into());
+        }
+    }
+    let mut orders: Vec<Vec<usize>> = vec![vec![]];
+    for _ in 0..commands.len() {
+        let mut next = Vec::new();
+        for order in &orders {
+            for index in 0..commands.len() {
+                if order.contains(&index)
+                    || !commands[index]
+                        .after_ack
+                        .iter()
+                        .all(|dependency| order.contains(dependency))
+                {
+                    continue;
+                }
+                let mut extended = order.clone();
+                extended.push(index);
+                bounded_push(&mut next, extended, maximum, "command permutation")?;
+            }
+        }
+        orders = next;
+    }
+    let mut result = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for order in orders {
+        let mut positions = vec![0; commands.len()];
+        for (position, original) in order.iter().enumerate() {
+            positions[*original] = position;
+        }
+        let mut permuted = Vec::new();
+        for original in &order {
+            let mut command = commands[*original].clone();
+            command.after_ack = command.after_ack.iter().map(|i| positions[*i]).collect();
+            command.after_ack.sort_unstable();
+            permuted.push(command);
+        }
+        let mut dags = vec![permuted];
+        for child in 0..commands.len() {
+            for parent in 0..child {
+                if dags[0][child].after_ack.contains(&parent) {
+                    continue;
+                }
+                let existing = dags.len();
+                if existing.checked_mul(2).is_none_or(|n| n > maximum) {
+                    return Err(
+                        "command dependency capacity exceeded; DAG domain not truncated".into(),
+                    );
+                }
+                for index in 0..existing {
+                    let mut extended = dags[index].clone();
+                    extended[child].after_ack.push(parent);
+                    extended[child].after_ack.sort_unstable();
+                    dags.push(extended);
+                }
+            }
+        }
+        for dag in dags {
+            let identity = fingerprint(&dag)?;
+            if seen.insert(identity) {
+                bounded_push(&mut result, dag, maximum, "command DAG")?;
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result<Vec<ActionDraft>> {
     let joint = g
         .joint
@@ -1530,6 +1617,20 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                         }
                     }
                 }
+                // A replacement can change side. The cancellation and new
+                // passive order share a genuine acknowledgement dependency;
+                // the existing catalog transports it as a waiting command.
+                for lots in &g.order_lots {
+                    for price in prices(-side) {
+                        let mut opposite = cmd(TemplateAction::Post {
+                            side: -side,
+                            price,
+                            lots: *lots,
+                        });
+                        opposite.after_ack = vec![0];
+                        choices.push(vec![cancel.clone(), opposite]);
+                    }
+                }
                 for lots in &g.order_lots {
                     if *lots > *filled_lots {
                         choices.push(vec![cmd(TemplateAction::Amend {
@@ -1541,6 +1642,27 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                             total_lots: *lots,
                         })]);
                     }
+                }
+            }
+            // Protective IOC can be queued behind this actual cancellation
+            // even when all current slots are occupied. Its outcome law still
+            // comes exclusively from identified ReduceScope entries.
+            if let Some(reduce) = &joint.reduce {
+                for scope in reduce
+                    .scopes
+                    .iter()
+                    .filter(|scope| scope.inventory_lots == mode.inventory_lots)
+                {
+                    let mut reduce_command = cmd(TemplateAction::Reduce {
+                        side: scope.side,
+                        lots: scope.order_lots,
+                        price: Price {
+                            axis: g.best_price_axis(scope.side),
+                            offset_ticks: i64::from(scope.side) * g.reduce_cross_ticks,
+                        },
+                    });
+                    reduce_command.after_ack = vec![0];
+                    choices.push(vec![cancel.clone(), reduce_command]);
                 }
             }
             groups.push(choices);
@@ -1603,9 +1725,26 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
         }
         plans = next;
     }
+    let mut scheduled = Vec::new();
+    let mut schedule_ids = std::collections::BTreeSet::new();
+    for commands in plans {
+        if commands.is_empty() {
+            continue;
+        }
+        for commands in command_schedules(&commands, joint.options.maximum_actions)? {
+            if schedule_ids.insert(fingerprint(&commands)?) {
+                bounded_push(
+                    &mut scheduled,
+                    commands,
+                    joint.options.maximum_actions,
+                    "joint scheduled action",
+                )?;
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for commands in plans {
+    for commands in scheduled {
         if commands.is_empty() {
             continue;
         }
@@ -3011,12 +3150,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v12:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
+            "builder-v13:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
             2 * g.levels,
             g.maximum_commands,
             g.imbalance_levels
         ),
-        observation_version: "builder-v12:source-receipts+command-dag+physical-priority".into(),
+        observation_version: "builder-v13:source-receipts+command-dag+physical-priority".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -3680,7 +3819,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v12:dataset={}:plan={}:report={}",
+        "builder-v13:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

@@ -5692,8 +5692,8 @@ impl JointKernel<'_> {
     /// stops immediately and can never receive another event in this action.
     /// Intermediate silent coordinates are latent, never decision epochs.
     ///
-    /// Internal bins are bounded by the propagation mesh and hazard positivity;
-    /// they do not shorten the requested strategy review. This is a positive
+    /// Internal bins follow the released mesh; each row verifies positivity.
+    /// They do not shorten the requested strategy review. This is a positive
     /// first-arrival quadrature, not an exact continuous arrival-time density;
     /// time discretization, splitting and compression errors remain Unknown.
     /// Raw subprobability masses are retained for alpha extraction.
@@ -5706,64 +5706,62 @@ impl JointKernel<'_> {
         let mesh = self.first_arrival_mesh(state, flow, dt)?;
         self.wait_action_raw_on_mesh(state, flow, dt, &mesh)
     }
-    fn first_arrival_mesh(&self, state: &JointPosterior, flow: &str, dt: f64) -> Result<Vec<f64>> {
-        if !dt.is_finite()
-            || dt <= 0.0
-            || !self.propagation.maximum_step.is_finite()
-            || self.propagation.maximum_step <= 0.0
+    /// The released numerical clock is independent of hidden support and
+    /// posterior weights. Failed positivity requires a finer maximum_step;
+    /// it cannot silently create source-dependent receipt times.
+    fn first_arrival_mesh(&self, state: &JointPosterior, _flow: &str, dt: f64) -> Result<Vec<f64>> {
+        self.propagation_mesh(state.time, state.time + dt, dt)
+    }
+    fn propagation_mesh(&self, start: f64, end: f64, duration: f64) -> Result<Vec<f64>> {
+        let step = self.propagation.maximum_step;
+        if !start.is_finite()
+            || !end.is_finite()
+            || !duration.is_finite()
+            || duration < 0.0
+            || end < start
+            || (duration == 0.0) != (end == start)
+            || !step.is_finite()
+            || step <= 0.0
             || self.propagation.maximum_steps == 0
         {
-            return Err("invalid first-arrival interval or propagation capacity".into());
+            return Err("invalid released propagation mesh".into());
         }
-        let end = state.time + dt;
-        if !end.is_finite() || end <= state.time {
-            return Err("first-arrival interval exceeds timestamp precision".into());
-        }
-        let point = self.model.joint_point_model();
-        let mut survivor = state.clone();
-        let mut elapsed = 0.0;
         let mut mesh = Vec::new();
-        let mesh_step = self.propagation.maximum_step;
+        let mut elapsed = 0.0;
         for _ in 0..self.propagation.maximum_steps {
-            if elapsed == dt {
-                break;
+            if elapsed == duration {
+                return Ok(mesh);
             }
-            let mut step = mesh_step.min(dt - elapsed);
-            let mut accepted = None;
-            for _ in 0..self.propagation.maximum_steps {
-                let next_elapsed = (elapsed + step).min(dt);
-                let next_time = if next_elapsed == dt {
-                    end
-                } else {
-                    state.time + next_elapsed
-                };
-                if next_elapsed <= elapsed
-                    || next_time <= survivor.time
-                    || next_time > end
-                    || next_elapsed < dt && next_time == end
-                {
-                    return Err("first-arrival mesh exceeds timestamp precision".into());
-                }
-                let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
-                if step * self.endpoint_hazard(&endpoint, flow)? <= 0.5 {
-                    accepted = Some((endpoint, next_elapsed));
-                    break;
-                }
-                step *= 0.5;
+            let dt = step.min(duration - elapsed);
+            let next_elapsed = (elapsed + dt).min(duration);
+            let now = if elapsed == 0.0 {
+                start
+            } else {
+                start + elapsed
+            };
+            let next = if next_elapsed == duration {
+                end
+            } else {
+                start + next_elapsed
+            };
+            if !dt.is_finite()
+                || dt <= 0.0
+                || next_elapsed <= elapsed
+                || next <= now
+                || next > end
+                || (next_elapsed < duration && next == end)
+            {
+                return Err("released propagation mesh exceeds timestamp precision".into());
             }
-            let (endpoint, next_elapsed) = accepted.ok_or(qvi::COMPUTE_DEADLINE)?;
-            let mut silent =
-                point.joint_silent_step_at(self.law, &endpoint, flow, step, endpoint.time)?;
-            normalize_joint(&mut silent)?;
-            self.model.validate_joint(self.law, &silent)?;
-            mesh.push(step);
-            survivor = silent;
+            mesh.try_reserve(1).map_err(|_| qvi::COMPUTE_DEADLINE)?;
+            mesh.push(dt);
             elapsed = next_elapsed;
         }
-        if elapsed != dt {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+        if elapsed == duration {
+            Ok(mesh)
+        } else {
+            Err(qvi::COMPUTE_DEADLINE.into())
         }
-        Ok(mesh)
     }
     fn wait_action_raw_on_mesh(
         &self,
