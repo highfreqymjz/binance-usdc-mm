@@ -773,8 +773,22 @@ impl ModelRelease {
     /// artifact hash. Offline (`verify-release`): as costly as the build.
     #[cfg(feature = "offline-model-tools")]
     pub fn verify_rebuild(&self) -> Result<()> {
+        self.verify_rebuild_mode(false)
+    }
+    /// Recompute a diagnostic Joint release without claiming Real authority.
+    /// This still verifies its full structural/provenance identity.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn verify_rebuild_diagnostic(&self) -> Result<()> {
+        self.verify_rebuild_mode(true)
+    }
+    #[cfg(feature = "offline-model-tools")]
+    fn verify_rebuild_mode(&self, diagnostic_only: bool) -> Result<()> {
         self.validate()?;
-        let rebuilt = self.build_request().build()?;
+        let rebuilt = if diagnostic_only {
+            self.build_request().build_diagnostic()?
+        } else {
+            self.build_request().build()?
+        };
         if rebuilt.artifact_hash != self.artifact_hash {
             return Err(
                 "release does not rebuild from its own program and error inputs (value function \
@@ -1080,6 +1094,16 @@ pub struct ReleaseBuild {
 impl ReleaseBuild {
     #[cfg(feature = "offline-model-tools")]
     pub fn build(self) -> Result<ModelRelease> {
+        self.build_mode(false)
+    }
+    /// Compile the identical Joint kernel for no-send Shadow diagnostics.
+    /// Missing economic qualification remains visible and never authorizes Real.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn build_diagnostic(self) -> Result<ModelRelease> {
+        self.build_mode(true)
+    }
+    #[cfg(feature = "offline-model-tools")]
+    fn build_mode(self, diagnostic_only: bool) -> Result<ModelRelease> {
         if self.program.contract.is_none() {
             return Err("release requires explicit contract and units".into());
         }
@@ -1116,7 +1140,11 @@ impl ReleaseBuild {
             observation_schema: self.observation_schema,
             qualifications: self.qualifications,
         };
-        release.admit()?;
+        if diagnostic_only {
+            release.validate()?;
+        } else {
+            release.admit()?;
+        }
         Ok(release)
     }
 }
