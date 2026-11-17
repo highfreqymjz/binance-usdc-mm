@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 20;
+pub const STATE_VERSION: u32 = 21;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -194,6 +194,20 @@ pub struct Receipt {
     pub total: i64,
     pub filled: i64,
     pub terminal: bool,
+    pub evidence: String,
+}
+/// An authoritative terminal may precede individual execution notifications.
+/// This is a cumulative claim, never cash or a synthetic Fill. The ordinary
+/// order/command remains unresolved until every reported execution is booked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalReport {
+    pub order: crate::joint::market::OrderKey,
+    pub total: i64,
+    pub filled: i64,
+    pub status: String,
+    #[serde(deserialize_with = "required_option")]
+    pub receipt: Option<Receipt>,
     pub evidence: String,
 }
 /// How far a latched emergency may go. Cancelling and refusing new risk is
@@ -751,6 +765,7 @@ pub struct State {
     pub ledger: Ledger,
     pub book: crate::facts::Book,
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
+    pub terminal_reports: BTreeMap<u64, TerminalReport>,
     pub commands: imbl::OrdMap<u64, Intent>,
     #[serde(deserialize_with = "required_option")]
     pub health: Option<AccountHealth>,
@@ -879,6 +894,217 @@ pub const MAXIMUM_REDUCE_REFUSALS: u32 = 3;
 /// Backoff after the first refusal, doubled for each further one.
 pub const REDUCE_REFUSAL_BACKOFF_NS: u64 = 1_000_000_000;
 impl State {
+    fn record_terminal_report(&mut self, report: TerminalReport, joint_frame: bool) -> Result<()> {
+        let id = report.order.id;
+        let managed = self.orders.get(&id).ok_or("terminal order unknown")?;
+        if managed.generation != report.order.generation
+            || report.evidence.trim().is_empty()
+            || report.total <= 0
+            || report.total != managed.order.total
+                && !matches!(managed.order.pending,
+                Pending::Amend { new_total } | Pending::UnknownAmend { new_total } if new_total == report.total)
+            || report.filled < managed.order.filled
+            || report.filled > report.total
+            || !matches!(
+                report.status.as_str(),
+                "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED"
+            )
+            || report.status == "FILLED" && report.filled != report.total
+            || report.status == "REJECTED" && report.filled != 0
+        {
+            return Err("terminal evidence conflicts with managed order".into());
+        }
+        if let Some(receipt) = &report.receipt {
+            let intent = self
+                .commands
+                .get(&receipt.command_id)
+                .ok_or("terminal command unknown")?;
+            let repeated_receipt = self.terminal_reports.get(&id).is_some_and(|old| {
+                old.order == report.order
+                    && old.total == report.total
+                    && old.filled == report.filled
+                    && old.status == report.status
+                    && old.receipt.as_ref().is_some_and(|r| {
+                        r.command_id == receipt.command_id && r.accepted == receipt.accepted
+                    })
+            }) && intent.receipt.as_ref().is_some_and(|r| {
+                r.command_id == receipt.command_id
+                    && r.accepted == receipt.accepted
+                    && r.total == receipt.total
+                    && r.filled == receipt.filled
+                    && r.terminal == receipt.terminal
+            });
+            if receipt.total != report.total
+                || receipt.filled != report.filled
+                || !receipt.terminal
+                || receipt.evidence != report.evidence
+                || Self::target(&intent.command)? != id
+                || !matches!(
+                    intent.status,
+                    CommandStatus::Attempted | CommandStatus::Unknown
+                ) && !repeated_receipt
+            {
+                return Err("terminal receipt identity mismatch".into());
+            }
+            let expected_total = match &intent.command.action {
+                Action::Post { lots, .. } | Action::Reduce { lots, .. } => {
+                    lots.checked_mul(self.config.contract.units().lot)
+                }
+                Action::Amend { total_lots, .. } if receipt.accepted => {
+                    total_lots.checked_mul(self.config.contract.units().lot)
+                }
+                _ => Some(managed.order.total),
+            };
+            if expected_total != Some(report.total)
+                || !receipt.accepted
+                    && !matches!(
+                        intent.command.action,
+                        Action::Amend { .. } | Action::Post { .. } | Action::Reduce { .. }
+                    )
+                || !receipt.accepted
+                    && matches!(
+                        intent.command.action,
+                        Action::Post { .. } | Action::Reduce { .. }
+                    )
+                    && report.filled != 0
+            {
+                return Err("terminal receipt changes durable command".into());
+            }
+        }
+        let has_missing_fills = managed.order.filled < report.filled;
+        let supported_pending = joint_frame
+            && managed.order.total == report.total
+            && managed.reduce_only
+            && self.continuous_joint.is_some();
+        if let Some(previous) = self.terminal_reports.get_mut(&id) {
+            if previous.order != report.order
+                || previous.total != report.total
+                || previous.filled != report.filled
+                || previous.status != report.status
+                || previous
+                    .receipt
+                    .as_ref()
+                    .zip(report.receipt.as_ref())
+                    .is_some_and(|(a, b)| a.command_id != b.command_id || a.accepted != b.accepted)
+            {
+                return Err("conflicting cumulative terminal evidence".into());
+            }
+            if previous.receipt.is_none() {
+                previous.receipt = report.receipt;
+            }
+        } else {
+            self.terminal_reports.insert(id, report);
+        }
+        if has_missing_fills {
+            self.position_confirmed = false;
+            self.health = None;
+            self.safety.health = None;
+            self.halted.insert("account_refresh_required".into());
+            // The joint notification law can condition on a supported early
+            // IOC terminal while the canonical ledger waits for actual fills.
+            // It cannot repair another unsupported execution law by assertion.
+            if !supported_pending {
+                let reason = "private terminal requires supported execution claims".to_owned();
+                if self.continuous_state.is_some() {
+                    self.apply_inner(&Event::ModelUnavailable {
+                        reason,
+                        now_ns: self.clock_ns,
+                    })?;
+                } else {
+                    self.model_unavailable = Some(reason);
+                }
+            }
+        }
+        self.settle_terminal_after_fact(id, joint_frame)
+    }
+
+    fn settle_terminal_after_fact(&mut self, id: u64, joint_frame: bool) -> Result<()> {
+        if let Err(reason) = self.settle_terminal_report(id, joint_frame) {
+            // A delayed or ambiguous amendment can prevent matching a terminal
+            // claim to the current generation. Keep authoritative executions
+            // and receipts; reconciliation must resolve the conflict, never
+            // roll those financial facts back to preserve a model projection.
+            self.position_confirmed = false;
+            self.health = None;
+            self.safety.health = None;
+            self.halted.insert("account_refresh_required".into());
+            self.apply_inner(&Event::ModelFault {
+                reason: format!("terminal settlement: {reason}"),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn settle_terminal_report(&mut self, id: u64, joint_frame: bool) -> Result<()> {
+        let Some(report) = self.terminal_reports.get(&id).cloned() else {
+            return Ok(());
+        };
+        let managed = self.orders.get(&id).ok_or("terminal order disappeared")?;
+        if managed.generation != report.order.generation || managed.order.filled > report.filled {
+            return Err("execution exceeds reported terminal identity or quantity".into());
+        }
+        if managed.order.filled < report.filled {
+            return Ok(());
+        }
+        if managed.order.terminal
+            && managed.order.pending == Pending::None
+            && managed.order.total == report.total
+        {
+            return Ok(());
+        }
+        if let Some(receipt) = report.receipt {
+            let intent = self
+                .commands
+                .get(&receipt.command_id)
+                .ok_or("terminal command disappeared")?;
+            if matches!(
+                intent.status,
+                CommandStatus::Attempted | CommandStatus::Unknown
+            ) {
+                self.apply_scoped(&Event::Receipt(receipt), joint_frame)?;
+            } else if intent.status == CommandStatus::Confirmed
+                && receipt.accepted
+                && managed.order.pending == Pending::None
+            {
+                // A nonterminal ACK/query can confirm the command between
+                // the terminal notification and its late executions. Keep
+                // that command receipt, then close from the cumulative report.
+                self.apply_scoped(
+                    &Event::OrderClosed {
+                        order_id: id,
+                        generation: report.order.generation,
+                        total: report.total,
+                        filled: report.filled,
+                        evidence: report.evidence,
+                    },
+                    joint_frame,
+                )?;
+            } else if !managed.order.terminal
+                || managed.order.total != report.total
+                || (intent.status == CommandStatus::Rejected) == receipt.accepted
+            {
+                return Err("resolved command conflicts with terminal report".into());
+            }
+        } else if managed.order.pending == Pending::None {
+            self.apply_scoped(
+                &Event::OrderClosed {
+                    order_id: id,
+                    generation: report.order.generation,
+                    total: report.total,
+                    filled: report.filled,
+                    evidence: report.evidence,
+                },
+                joint_frame,
+            )?;
+        } else {
+            self.position_confirmed = false;
+            self.health = None;
+            self.safety.health = None;
+            self.halted.insert("account_refresh_required".into());
+        }
+        Ok(())
+    }
+
     pub fn apply_joint_evidence(
         &mut self,
         input: &crate::input::JointFrame,
@@ -962,11 +1188,11 @@ impl State {
             &runtime.propagation,
         )?;
         let mut posterior = transition.posterior;
-        posterior.known_order_keys = artifact
+        artifact
             .execution
             .as_ref()
             .ok_or("joint observation lacks execution catalog")?
-            .joint_order_bindings(self, &artifact.binding.features)?;
+            .bind_joint_orders(self, &artifact.binding.features, &mut posterior)?;
         let feature_log_likelihood = artifact.condition_joint_features(
             self,
             &mut posterior,
@@ -1100,6 +1326,7 @@ impl State {
             ledger,
             book,
             orders: imbl::OrdMap::new(),
+            terminal_reports: BTreeMap::new(),
             commands: imbl::OrdMap::new(),
             health: None,
             system_health: None,
@@ -3515,83 +3742,18 @@ impl State {
                             status,
                             receipt,
                         } => {
-                            let managed =
-                                self.orders.get(&order.id).ok_or("terminal order unknown")?;
-                            if managed.generation != order.generation
-                                || !matches!(
-                                    status.as_str(),
-                                    "FILLED"
-                                        | "CANCELED"
-                                        | "EXPIRED"
-                                        | "EXPIRED_IN_MATCH"
-                                        | "REJECTED"
-                                )
-                                || *filled < 0
-                                || *filled > *total
-                                || status == "FILLED" && filled != total
-                                || status == "REJECTED" && *filled != 0
-                            {
-                                return Err("terminal evidence conflicts with managed order".into());
-                            }
-                            // A cumulative terminal can arrive before its
-                            // individual fills. Preserve the factual frame,
-                            // retain reachable exposure/UNKNOWN, and demand
-                            // reconciliation; never invent the missing fills.
-                            if managed.order.filled != *filled || managed.order.total != *total {
-                                self.position_confirmed = false;
-                                self.health = None;
-                                self.halted.insert("account_refresh_required".into());
-                                let reason = "private terminal needs complete executions or correlated amendment".to_owned();
-                                if self.continuous_state.is_some() {
-                                    self.apply_inner(&Event::ModelUnavailable {
-                                        reason,
-                                        now_ns: frame.receive_ns,
-                                    })?;
-                                } else {
-                                    self.model_unavailable = Some(reason);
-                                }
-                                continue;
-                            }
-                            if let Some(receipt) = receipt {
-                                if receipt.total != *total
-                                    || receipt.filled != *filled
-                                    || !receipt.terminal
-                                    || receipt.evidence != frame.evidence_hash
-                                    || Self::target(
-                                        &self
-                                            .commands
-                                            .get(&receipt.command_id)
-                                            .ok_or("terminal command unknown")?
-                                            .command,
-                                    )? != order.id
-                                {
-                                    return Err("terminal receipt identity mismatch".into());
-                                }
-                                Event::Receipt(receipt.clone())
-                            } else if managed.order.pending == crate::orders::Pending::None {
-                                Event::OrderClosed {
-                                    order_id: order.id,
-                                    generation: order.generation,
+                            self.record_terminal_report(
+                                TerminalReport {
+                                    order: order.clone(),
                                     total: *total,
                                     filled: *filled,
+                                    status: status.clone(),
+                                    receipt: receipt.clone(),
                                     evidence: frame.evidence_hash.clone(),
-                                }
-                            } else {
-                                self.position_confirmed = false;
-                                self.health = None;
-                                self.halted.insert("account_refresh_required".into());
-                                let reason = "terminal status does not resolve the pending command"
-                                    .to_owned();
-                                if self.continuous_state.is_some() {
-                                    self.apply_inner(&Event::ModelUnavailable {
-                                        reason,
-                                        now_ns: frame.receive_ns,
-                                    })?;
-                                } else {
-                                    self.model_unavailable = Some(reason);
-                                }
-                                continue;
-                            }
+                                },
+                                joint_frame,
+                            )?;
+                            continue;
                         }
                         Fact::Cash {
                             id,
@@ -5041,6 +5203,7 @@ impl State {
                 )?;
                 self.health = None;
                 self.activate_ready(self.clock_ns)?;
+                self.settle_terminal_after_fact(id, joint_frame)?;
             }
             Event::OrderClosed {
                 order_id,
@@ -5112,6 +5275,7 @@ impl State {
                 }
                 self.health = None;
                 self.safety.health = None;
+                self.settle_terminal_after_fact(*order_id, joint_frame)?;
             }
             Event::Cash {
                 id,
@@ -7713,7 +7877,7 @@ mod wire_tests {
     #[test]
     fn immutable_artifact_clone_preserves_checkpoint_and_hash_identity() {
         let (_, state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v20.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
                 .unwrap();
         let copy = state.clone();
         let artifact = state.continuous.as_ref().unwrap();
@@ -7737,14 +7901,17 @@ mod wire_tests {
     #[test]
     fn risk_send_deadline_respects_fixed_terminal_time_and_expiry() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v20.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
                 .unwrap();
         let artifact = Arc::make_mut(state.continuous.as_mut().unwrap());
+        artifact.time_origin_ns = 0;
         artifact.dense_value_mut().unwrap().slices[0].time = 0.25;
         artifact.expires_ns = 300_000_000;
+        assert!(state.risk_send_deadline_ns().is_err());
+        Arc::make_mut(state.continuous.as_mut().unwrap()).expires_ns = 250_000_000;
         assert_eq!(state.risk_send_deadline_ns().unwrap(), 250_000_000);
         Arc::make_mut(state.continuous.as_mut().unwrap()).expires_ns = 200_000_000;
-        assert_eq!(state.risk_send_deadline_ns().unwrap(), 200_000_000);
+        assert!(state.risk_send_deadline_ns().is_err());
         state.continuous = None;
         assert!(state.risk_send_deadline_ns().is_err());
     }
@@ -7756,6 +7923,84 @@ mod wire_tests {
         ))
         .unwrap();
         State::new(serde_json::from_value(fixture["core"].clone()).unwrap()).unwrap()
+    }
+    #[test]
+    fn early_terminal_keeps_execution_debt_until_individual_fills_arrive() {
+        let mut state = state();
+        let mut order = Order::new(1, 3).unwrap();
+        order.reconcile(3, 0, false).unwrap();
+        state.orders.insert(
+            7,
+            ManagedOrder {
+                order,
+                generation: 1,
+                price: 1_000_000,
+                reduce_only: true,
+            },
+        );
+        let report = TerminalReport {
+            order: crate::joint::market::OrderKey {
+                id: 7,
+                generation: 1,
+            },
+            total: 3,
+            filled: 2,
+            status: "EXPIRED".into(),
+            receipt: None,
+            evidence: "a".repeat(64),
+        };
+        state.record_terminal_report(report.clone(), false).unwrap();
+        assert_eq!(state.ledger.position, 0);
+        assert_eq!(state.orders[&7].order.remaining_bound(), 3);
+        assert!(!state.orders[&7].order.terminal);
+        assert!(!state.position_confirmed);
+        let mut encoded = serde_json::to_value(&state).unwrap();
+        encoded.as_object_mut().unwrap().remove("terminal_reports");
+        assert!(serde_json::from_value::<State>(encoded).is_err());
+        let bytes = crate::checkpoint::encode(&state, state.sequence, [0; 32]).unwrap();
+        state = crate::checkpoint::decode_checked(&bytes).unwrap().1;
+        assert_eq!(state.terminal_reports[&7].filled, 2);
+        let trade = |id| Trade {
+            symbol: state.config.contract.identity.instrument.clone(),
+            id,
+            side: 1,
+            quantity: 1,
+            price: 1_000_000,
+            fee: Some(0),
+            fee_residual: 0,
+        };
+        let first = trade(11);
+        let second = trade(12);
+        state
+            .apply_inner(&Event::Fill {
+                order_id: 7,
+                trade: first,
+            })
+            .unwrap();
+        assert_eq!(state.ledger.position, 1);
+        assert!(!state.orders[&7].order.terminal);
+        state
+            .apply_inner(&Event::Fill {
+                order_id: 7,
+                trade: second.clone(),
+            })
+            .unwrap();
+        assert_eq!(state.ledger.position, 2);
+        assert!(state.orders[&7].order.terminal);
+        assert_eq!(state.orders[&7].order.remaining_bound(), 0);
+        let cash = state.ledger.cash_product_atoms;
+        state
+            .apply_inner(&Event::Fill {
+                order_id: 7,
+                trade: second,
+            })
+            .unwrap();
+        state.record_terminal_report(report.clone(), false).unwrap();
+        assert_eq!(state.ledger.position, 2);
+        assert_eq!(state.ledger.cash_product_atoms, cash);
+        let mut conflict = report;
+        conflict.filled = 3;
+        assert!(state.record_terminal_report(conflict, false).is_err());
     }
     fn frame(state: &State, wall: u64, fact_ns: u64) -> Frame {
         Frame {
@@ -7809,7 +8054,7 @@ mod wire_tests {
     #[test]
     fn restart_does_not_relabel_retained_outage_evidence_as_current() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v20.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
                 .unwrap();
         state
             .apply_inner(&Event::ModelUnavailable {
@@ -7841,7 +8086,7 @@ mod wire_tests {
     #[test]
     fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v20.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
                 .unwrap();
         // A fixed in-flight FSM boundary, not a fabricated venue outcome.
         state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;

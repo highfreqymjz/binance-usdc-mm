@@ -1120,6 +1120,33 @@ impl Catalog {
         Ok((mode.inventory_lots, sides))
     }
 }
+/// A received authoritative terminal report removes the quote from the
+/// observable catalog even while canonical accounting waits for its fills.
+fn known_terminal(state: &State, id: u64, order: &crate::engine::ManagedOrder) -> bool {
+    state
+        .terminal_reports
+        .get(&id)
+        .is_some_and(|report| report.order.id == id && report.order.generation == order.generation)
+}
+
+fn command_known_terminal(state: &State, command: &crate::engine::Intent) -> bool {
+    let key = match &command.command.action {
+        Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
+            Some(key.clone())
+        }
+        Action::Reduce { .. } => state.orders.get(&command.command.id).map(|order| OrderKey {
+            id: command.command.id,
+            generation: order.generation,
+        }),
+    };
+    key.is_some_and(|key| {
+        state
+            .terminal_reports
+            .get(&key.id)
+            .is_some_and(|report| report.order == key)
+    })
+}
+
 impl Slot {
     pub fn order<'a>(&self, state: &'a State) -> Result<(u64, &'a crate::engine::ManagedOrder)> {
         if ![-1, 1].contains(&self.side) {
@@ -1128,7 +1155,11 @@ impl Slot {
         state
             .orders
             .iter()
-            .filter(|(_, o)| !o.order.terminal && o.order.side == i64::from(self.side))
+            .filter(|(id, o)| {
+                !o.order.terminal
+                    && !known_terminal(state, **id, o)
+                    && o.order.side == i64::from(self.side)
+            })
             .nth(self.index)
             .map(|(id, o)| (*id, o))
             .ok_or_else(|| "active logical order slot absent".into())
@@ -1597,7 +1628,7 @@ impl Execution {
         let active: Vec<_> = state
             .orders
             .iter()
-            .filter(|(_, o)| !o.order.terminal)
+            .filter(|(id, o)| !o.order.terminal && !known_terminal(state, **id, o))
             .collect();
         if active.len() > self.maximum_slots {
             return Err("active execution slots outside released domain".into());
@@ -1657,10 +1688,11 @@ impl Execution {
         };
         let mut pending = Vec::new();
         for c in state.commands.values().filter(|c| {
-            !matches!(
-                c.status,
-                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-            )
+            !command_known_terminal(state, c)
+                && !matches!(
+                    c.status,
+                    CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+                )
         }) {
             let side_of = |id: u64| {
                 state
@@ -2243,7 +2275,11 @@ impl Execution {
             let orders: Vec<_> = state
                 .orders
                 .iter()
-                .filter(|(_, o)| !o.order.terminal && o.order.side == i64::from(side))
+                .filter(|(id, o)| {
+                    !o.order.terminal
+                        && !known_terminal(state, **id, o)
+                        && o.order.side == i64::from(side)
+                })
                 .collect();
             let slots: Vec<_> = modes[mode]
                 .sides
@@ -2282,6 +2318,7 @@ impl Execution {
                 .values()
                 .filter(|intent| {
                     matches!(intent.command.action, Action::Reduce { side: s, .. } if s == side)
+                        && !command_known_terminal(state, intent)
                         && !matches!(
                             intent.status,
                             CommandStatus::Confirmed
@@ -2322,6 +2359,48 @@ impl Execution {
         posterior: &mut super::belief_qvi::JointPosterior,
     ) -> Result<()> {
         let canonical = self.joint_order_bindings(state, features)?;
+        for claim in &posterior.terminal_claims {
+            let super::belief_qvi::JointOrderIdentity::Canonical(key) = &claim.order.key else {
+                return Err(
+                    "prepared terminal claim lacks an authoritative order generation".into(),
+                );
+            };
+            let managed = state
+                .orders
+                .get(&key.id)
+                .ok_or("terminal claim canonical order missing")?;
+            let report = state
+                .terminal_reports
+                .get(&key.id)
+                .ok_or("terminal claim report missing")?;
+            if report.order != *key
+                || managed.generation != key.generation
+                || report.total != claim.total_atoms
+                || report.filled != claim.filled_atoms
+                || managed.order.total != claim.total_atoms
+                || managed.order.filled != claim.accounted_atoms
+                || claim.order.side
+                    != i8::try_from(managed.order.side)
+                        .map_err(|_| "terminal order side invalid")?
+                || claim.order.price_atoms != Some(managed.price)
+            {
+                return Err("terminal claim and canonical accounting/report differ".into());
+            }
+        }
+        for (id, report) in &state.terminal_reports {
+            let Some(managed) = state.orders.get(id) else {
+                continue;
+            };
+            if managed.generation == report.order.generation
+                && managed.order.filled < report.filled
+                && !posterior.terminal_claims.iter().any(|claim| {
+                    claim.order.key
+                        == super::belief_qvi::JointOrderIdentity::Canonical(report.order.clone())
+                })
+            {
+                return Err("unaccounted terminal report lacks a joint claim".into());
+            }
+        }
         posterior.known_order_keys = canonical.clone();
         let catalog = self
             .catalog

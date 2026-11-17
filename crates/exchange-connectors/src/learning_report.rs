@@ -632,7 +632,7 @@ mod tests {
             "flow_id":"wait","posterior":{"known_mode":0,"known_order_keys":[],"known_coordinates":[],
                 "time":1.0,"branches":[{"mass":1.0,"state":{"mode":0,"coordinates":[]},
                     "pending":[],"order_keys":[],"accrued_wealth":0.0}],
-                "consumed":[],"confirmed_fills":[],"received_fills":[],"completed_commands":[]},
+                "consumed":[],"confirmed_fills":[],"received_fills":[],"completed_commands":[],"terminal_claims":[]},
             "information":{"mode":0,"coordinates":[]},"risk_resources":[],
             "resource_state_sha256":"d".repeat(64),"account_state_sha256":"e".repeat(64),
             "execution_state_sha256":"f".repeat(64),"observation_state_sha256":"0".repeat(64),
@@ -673,7 +673,7 @@ mod tests {
         };
         assert!(future.consume(&record).is_err());
         let (_, fixture) = mm_core::checkpoint::decode_checked(include_bytes!(
-            "../../mm-core/tests/fixtures/state-v20.ckpt"
+            "../../mm-core/tests/fixtures/state-v21.ckpt"
         ))
         .unwrap();
         let mut causal = PredictionReport {

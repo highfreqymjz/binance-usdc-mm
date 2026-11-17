@@ -19,7 +19,7 @@
 | 财富 | 同路径 Fill/费用/官方 Mark 增量；连续原子用物理分支库存；编译和安装核对货币单位 | 全路径首次越界、强平/ADL、极端跳跃与失联结局 |
 | QVI | 稀疏可观察图；按可观察信息选一次动作；随机 duration 误差递推；有限常系数生成元的局部金额界与 CTMC 尾残差；共享不可变 Artifact；V/Ŵ/Û 查表 | 连续 t/X/b/r evaluator/误差、完整动作域/候选外差；有限原子不是全域资格 |
 | 固定 T/g | 删除滚动经济时钟；同 K 固定 g 有限处置图；有限平稳闭合 tail 保留正 survival；授权 g 身份核对 | 一般多分支/pending/连续状态退出；真实可执行处置及失败分支统计界 |
-| 减险 IOC | 显式 law 支持部分/全部/拒绝 outcome、更优成交价和最后 Fill 同批终态 | 终态早于 Fill、并发 IOC、真实参数资格及目标账户执行证据 |
+| 减险 IOC | 显式 law 支持部分/全部/拒绝 outcome、更优成交价、Fill 同批终态及早到终态；缺失逐笔成交形成待核账 claim，不预记财富 | 并发 IOC、一般多新 Fill 报文、缺口重发律、真实参数资格及目标账户执行证据 |
 | 恢复/替换 | retained 统计与实际账务分别保存；显式 reactivate/refilter/原子替换；风险资源不重置 | 任意缺失历史/表示改变可迁移的证书；目标机断电/UNKNOWN 实测 |
 | 动态事实 | 官方规则/费用/账户/逐仓配置/限额等带来源和失效；未知保持未知 | 获授权账户的持续实际核验，不能由 fixture 推断 |
 | 长期学习 | 冻结决策预测、生命周期、真实 Fill/费用/成熟 mark、独立持久学习记录 | 真实自身样本及 action-conditioned 未来经济合同；诊断 summary 不授予风险 |
@@ -30,7 +30,7 @@ risk_actions_qualified 不再把样本 hash、样本数、50–50 评分或历�
 
 ## 3. Schema 与兼容性
 
-当前常量已升级 State schema 20 / Release schema 7；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验；时钟字段更新后重新编码。联合 pending/完成通知、wealth/tail/动作证据和 required price_atoms_per_tick 发生实质变化，旧版本没有固定时间原点的合同不能直接复用。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
+当前常量已升级 State schema 21 / Release schema 8 / Joint law schema 2 / builder v6；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验，包含最新订单状态签名；旧 state-v20 fixture 已删除。新增必填 terminal_reports、terminal_claims、总量/累计量、显式 echo/到达策略及 θ×phase 通知参数。联合 pending/完成通知、wealth/tail/动作证据和 required price_atoms_per_tick 发生实质变化，旧版本合同不能直接复用。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
 
 时间合同新增必填 `Artifact/Program.time_origin_ns`，以整数差投影模型时间，最大 offset `2^52 ns`；绝对授权 `expires_ns` 保持整数。`Delivered.received_ns` 保留真实观察时刻；恢复/重过滤保持原安装谱系的固定原点。训练 dataset v2 和生成/拟合输入必须提供同一原点，不能从已经失去纳秒精度的旧绝对浮点秒恢复。该上限属于显式数值支持域，超出拒绝，不能滚动原点延长 T。
 
@@ -39,6 +39,8 @@ Joint 与 Dense 是不同的 ValueRepresentation；生产 Release 要求 Joint�
 ## 4. 已执行检查与不能外推的范围
 
 本页只收录总控/owner 实际回报；最终统一记录仍须补最终 SHA 与完整命令：
+
+- State21/早到终态/保守舍入/完整候选的本轮检查见 [终态与数值核验](evidence/2026-11-16-terminal-numerics-checks.md)：Core 45/45、联合通知26/26、稳定性3/3、Hawkes5/5、稀疏Bellman9/9、runtime17/17、候选2/2、safe_exit12/12、Session7/7、学习报告7/7、校准4/4；最终 all-targets check、fmt 和 diff check 通过。下面是前一提交的历史检查，不能替代本轮记录。
 
 - 固定时间原点迁移后的最终定向检查：联合通知 23/23、runtime 17/17、状态安全 4/4、Core 学习 14/14、财富 21/21、Session 恢复 7/7、学习报告 7/7、safe_exit 12/12 均通过。旧浮点时间兼容检查已删除，财富组数量由23变为21；新的 epoch/整数 duration/截止检查在联合通知与 runtime 组覆盖。稀疏 Bellman 8/8 此前通过，其源码随后未再改动。
 - 最新 whole-tree `cargo check --workspace --all-targets --features offline-tools --locked --offline` 已通过；本机为 Darwin arm64 / rustc 1.99.1。精确命令和适用边界见 [本轮检查记录](evidence/2026-11-16-implementation-checks.md)。这不是目标 Linux 运行证据。

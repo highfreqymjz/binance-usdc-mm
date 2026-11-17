@@ -915,10 +915,9 @@ pub fn calibrate(
         let fit = fitting::fit_hawkes(&request)?;
         if let Some(t) = fit.tie_imputation.as_ref().filter(|t| t.tied_records > 0) {
             caveats.push(format!(
-                "Hawkes: {} records share timestamps at resolution {} s and were imputed inside their cells; approximate decay bias {:.1}% at beta*delta = {:.2}",
+                "Hawkes: {} records share timestamps at resolution {} s and were imputed inside their cells; decay bias is unverified at beta*delta = {:.2}",
                 t.tied_records,
                 t.time_resolution,
-                100.0 * t.approximate_decay_bias,
                 t.beta_times_resolution
             ));
         }

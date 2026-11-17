@@ -26,6 +26,7 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
         confirmed_fills: vec![],
         received_fills: vec![],
         completed_commands: vec![],
+        terminal_claims: vec![],
     };
     assert!(
         joint_evidence_already_consumed(
@@ -82,7 +83,7 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
 #[test]
 fn repeated_model_refilter_covers_the_same_original_prior_and_exact_wal_head() {
     let (_, fixture) =
-        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v20.ckpt"))
+        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v21.ckpt"))
             .unwrap();
     let mut artifact = (**fixture.continuous.as_ref().unwrap()).clone();
     artifact.binding.observation =
@@ -547,6 +548,229 @@ fn zero_fill_terminal_rejection_resolves_placement_without_refunding_attempt() {
     assert_eq!(state.requests.budget.usage["account"][&0].attempted, 1);
 }
 
+fn attempted_terminal_command(state: &mut State, action: Action) {
+    use crate::request_budget::{CounterSnapshot, Purpose, TimeRange};
+    let time = TimeRange {
+        lower_ms: 1,
+        upper_ms: 1,
+    };
+    state
+        .requests
+        .budget
+        .reconcile(
+            time,
+            &[CounterSnapshot {
+                dimension: "account".into(),
+                window_start_ms: 0,
+                used: 0,
+            }],
+        )
+        .unwrap();
+    let serial = state
+        .requests
+        .budget
+        .reserve(
+            "core/7",
+            1,
+            BTreeMap::from([("account".into(), 1)]),
+            time,
+            Purpose::Safety,
+        )
+        .unwrap();
+    state
+        .requests
+        .budget
+        .begin_attempt("core/7", 1, serial, time)
+        .unwrap();
+    state.commands.insert(
+        7,
+        Intent {
+            decision_certificate: None,
+            command: Command {
+                id: 7,
+                after_ack: vec![],
+                action,
+            },
+            status: CommandStatus::Attempted,
+            created_ns: 1,
+            expires_ns: 100,
+            rule_version: 1,
+            account_version: 1,
+            resolved_evidence: None,
+            receipt: None,
+            request_serial: Some(serial),
+            previous_price: None,
+        },
+    );
+}
+
+fn early_report(state: &mut State, receipt: Option<Receipt>) {
+    state
+        .record_terminal_report(
+            TerminalReport {
+                order: crate::joint::market::OrderKey {
+                    id: 7,
+                    generation: 1,
+                },
+                total: 3,
+                filled: 2,
+                status: "EXPIRED".into(),
+                receipt,
+                evidence: "a".repeat(64),
+            },
+            false,
+        )
+        .unwrap();
+}
+
+#[test]
+fn early_terminal_then_ack_then_fills_preserves_receipt_and_recovers() {
+    let mut state = State::new(config()).unwrap();
+    order(&mut state, 7);
+    state.orders.get_mut(&7).unwrap().reduce_only = true;
+    attempted_terminal_command(
+        &mut state,
+        Action::Reduce {
+            side: 1,
+            lots: 3,
+            limit: Some(200_000),
+        },
+    );
+    let terminal = Receipt {
+        command_id: 7,
+        accepted: true,
+        total: 3,
+        filled: 2,
+        terminal: true,
+        evidence: "a".repeat(64),
+    };
+    early_report(&mut state, Some(terminal));
+    let ack = Receipt {
+        command_id: 7,
+        accepted: true,
+        total: 3,
+        filled: 0,
+        terminal: false,
+        evidence: "b".repeat(64),
+    };
+    state.apply_inner(&Event::Receipt(ack.clone())).unwrap();
+    assert_eq!(state.commands[&7].status, CommandStatus::Confirmed);
+    assert!(!state.orders[&7].order.terminal);
+    let bytes = crate::checkpoint::encode(&state, state.sequence, [0; 32]).unwrap();
+    state = crate::checkpoint::decode_checked(&bytes).unwrap().1;
+    for id in [11, 12] {
+        state
+            .apply_inner(&Event::Fill {
+                order_id: 7,
+                trade: trade(id, Some(0)),
+            })
+            .unwrap();
+    }
+    assert_eq!(state.ledger.position, 2);
+    assert!(state.orders[&7].order.terminal);
+    assert_eq!(state.orders[&7].order.remaining_bound(), 0);
+    assert_eq!(state.commands[&7].receipt.as_ref(), Some(&ack));
+    assert_eq!(state.requests.budget.usage["account"][&0].attempted, 1);
+}
+
+#[test]
+fn terminal_and_fills_wait_for_amend_rejection_without_releasing_debt() {
+    for receipt_first in [false, true] {
+        let mut state = State::new(config()).unwrap();
+        order(&mut state, 7);
+        state.orders.get_mut(&7).unwrap().order.pending = Pending::UnknownAmend { new_total: 4 };
+        attempted_terminal_command(
+            &mut state,
+            Action::Amend {
+                key: crate::joint::market::OrderKey {
+                    id: 7,
+                    generation: 1,
+                },
+                new_generation: 2,
+                price: 200_001,
+                total_lots: 4,
+            },
+        );
+        early_report(&mut state, None);
+        let rejected = Event::Receipt(Receipt {
+            command_id: 7,
+            accepted: false,
+            total: 3,
+            filled: 0,
+            terminal: false,
+            evidence: "b".repeat(64),
+        });
+        if receipt_first {
+            state.apply_inner(&rejected).unwrap();
+        }
+        for id in [11, 12] {
+            state
+                .apply_inner(&Event::Fill {
+                    order_id: 7,
+                    trade: trade(id, Some(0)),
+                })
+                .unwrap();
+        }
+        if !receipt_first {
+            assert!(!state.orders[&7].order.terminal);
+            assert_eq!(state.orders[&7].order.remaining_bound(), 2);
+            state.apply_inner(&rejected).unwrap();
+        }
+        assert_eq!(state.commands[&7].status, CommandStatus::Rejected);
+        assert_eq!(state.orders[&7].generation, 1);
+        assert!(state.orders[&7].order.terminal);
+        assert_eq!(state.ledger.position, 2);
+    }
+}
+
+#[test]
+fn accepted_amend_never_rolls_back_fill_to_fit_an_old_terminal_claim() {
+    let mut state = State::new(config()).unwrap();
+    order(&mut state, 7);
+    state.orders.get_mut(&7).unwrap().order.pending = Pending::UnknownAmend { new_total: 4 };
+    attempted_terminal_command(
+        &mut state,
+        Action::Amend {
+            key: crate::joint::market::OrderKey {
+                id: 7,
+                generation: 1,
+            },
+            new_generation: 2,
+            price: 200_001,
+            total_lots: 4,
+        },
+    );
+    early_report(&mut state, None);
+    state
+        .apply_inner(&Event::Receipt(Receipt {
+            command_id: 7,
+            accepted: true,
+            total: 4,
+            filled: 0,
+            terminal: false,
+            evidence: "b".repeat(64),
+        }))
+        .unwrap();
+    state
+        .apply_inner(&Event::Fill {
+            order_id: 7,
+            trade: trade(11, Some(0)),
+        })
+        .unwrap();
+    assert_eq!(state.orders[&7].generation, 2);
+    assert_eq!(state.commands[&7].status, CommandStatus::Confirmed);
+    assert_eq!(state.ledger.position, 1);
+    assert!(!state.orders[&7].order.terminal);
+    assert_eq!(state.orders[&7].order.remaining_bound(), 3);
+    assert!(state.halted.contains("account_refresh_required"));
+    assert!(
+        state
+            .model_fault
+            .as_ref()
+            .is_some_and(|s| s.contains("terminal settlement"))
+    );
+}
+
 #[test]
 fn framed_execution_charges_exposure_across_receive_and_apply_delay() {
     for (before, side, receive, expected) in [(0, 1, 110, 90), (1, -1, 110, 10), (0, 1, 90, 110)] {
@@ -593,7 +817,7 @@ fn current_checkpoint_requires_each_state_field_and_explicit_nullable_risk() {
             "missing {field} accepted"
         );
     }
-    assert_eq!(STATE_VERSION, 20);
+    assert_eq!(STATE_VERSION, 21);
     let bytes = crate::checkpoint::encode(&state, 1, [7; 32]).unwrap();
     let (header, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
     assert_eq!(header.state_version, STATE_VERSION);

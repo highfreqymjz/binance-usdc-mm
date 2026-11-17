@@ -929,7 +929,14 @@ impl Session {
             .facts
             .iter()
             .filter_map(|fact| {
-                let mm_core::input::Fact::OrderTerminal { order, status, .. } = fact else {
+                let mm_core::input::Fact::OrderTerminal {
+                    order,
+                    total,
+                    filled,
+                    status,
+                    ..
+                } = fact
+                else {
                     return None;
                 };
                 state
@@ -939,6 +946,8 @@ impl Session {
                     .map(|_| DeliveredCommandCompletion {
                         order: order.clone(),
                         label: status.clone(),
+                        total_atoms: *total,
+                        filled_atoms: *filled,
                     })
             })
             .collect::<Vec<_>>();

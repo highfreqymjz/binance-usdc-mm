@@ -1,45 +1,6 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-/// Reproducible SplitMix64 stream. Independent seeds, not adjacent portions of a
-/// selected search stream, are used for held-out evaluation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Random {
-    state: u64,
-}
-impl Random {
-    pub fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    pub fn uniform(&mut self) -> f64 {
-        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^= z >> 31;
-        ((z >> 12) as f64 + 0.5) / 4503599627370496.0
-    }
-    pub fn categorical(&mut self, weights: &[f64]) -> Result<usize> {
-        let sum = positive_mass(weights)?;
-        let mut u = self.uniform() * sum;
-        for (i, w) in weights.iter().enumerate() {
-            u -= w;
-            if u < 0.0 {
-                return Ok(i);
-            }
-        }
-        weights
-            .iter()
-            .rposition(|w| *w > 0.0)
-            .ok_or("empty categorical law".into())
-    }
-    pub fn exponential(&mut self, rate: f64) -> Result<f64> {
-        if !rate.is_finite() || rate <= 0.0 {
-            return Err("invalid exponential rate".into());
-        }
-        Ok(-self.uniform().ln() / rate)
-    }
-}
 pub fn positive_mass(xs: &[f64]) -> Result<f64> {
     let z: f64 = xs.iter().sum();
     if xs.is_empty() || xs.iter().any(|x| !x.is_finite() || *x < 0.0) || !z.is_finite() || z <= 0.0
@@ -153,8 +114,44 @@ pub fn minimize(
     })
 }
 
-/// Collatz-Wielandt certificate with a strictly positive witness. Unlike a row
-/// sum test, this accepts stable nonsymmetric kernels whose row sums exceed one.
+/// Upper enclosure of a sum of nonnegative binary64 operands, including
+/// underflow. Exact zero is preserved; a non-finite bound is never a certificate.
+pub(crate) fn nonnegative_add_upper(a: f64, b: f64) -> Result<f64> {
+    if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
+        return Err("invalid nonnegative bound operand".into());
+    }
+    let value = if a == 0.0 {
+        b
+    } else if b == 0.0 {
+        a
+    } else {
+        (a + b).next_up()
+    };
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("nonnegative bound overflow".into())
+    }
+}
+
+fn nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
+    let value = if a == 0.0 || b == 0.0 {
+        0.0
+    } else {
+        (a * b).next_up()
+    };
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("nonnegative product bound overflow".into())
+    }
+}
+
+/// Collatz-Wielandt certificate with a strictly positive binary64 witness.
+/// Every dot product and ratio is enclosed upward; 1-margin is enclosed
+/// downward. Thus acceptance proves B w <= bound w < (1-margin) w in real
+/// arithmetic for the supplied nonnegative matrix, even next to criticality.
+/// The witness search itself need not be exact: any positive witness suffices.
 pub fn stability_certificate(
     matrix: &[Vec<f64>],
     margin: f64,
@@ -171,18 +168,27 @@ pub fn stability_certificate(
     {
         return Err("invalid common dominating kernel".into());
     }
+    let threshold = if margin == 0.0 {
+        1.0
+    } else {
+        (1.0 - margin).next_down()
+    };
     let mut witness = vec![1.0; n];
     for _ in 0..iterations {
         let product: Vec<f64> = matrix
             .iter()
-            .map(|r| r.iter().zip(&witness).map(|(a, b)| a * b).sum())
-            .collect();
+            .map(|r| {
+                r.iter().zip(&witness).try_fold(0.0, |sum, (&a, &b)| {
+                    nonnegative_add_upper(sum, nonnegative_product_upper(a, b)?)
+                })
+            })
+            .collect::<Result<_>>()?;
         let bound = product
             .iter()
             .zip(&witness)
-            .map(|(a, b)| a / b)
+            .map(|(a, b)| if *a == 0.0 { 0.0 } else { (a / b).next_up() })
             .fold(0.0, f64::max);
-        if bound.is_finite() && bound < 1.0 - margin {
+        if bound.is_finite() && bound < threshold {
             return Ok((bound, witness));
         }
         witness = product.iter().map(|v| 1.0 + v).collect();
@@ -191,4 +197,43 @@ pub fn stability_certificate(
         }
     }
     Err("common kernel stability not certified within budget".into())
+}
+
+#[cfg(test)]
+mod stability_tests {
+    use super::*;
+
+    #[test]
+    fn critical_matrix_cannot_hide_small_positive_coefficients_in_roundoff() {
+        // Each exact row sums to 1; sequential nearest rounding loses all
+        // four tiny terms and used to certify a strictly subcritical kernel.
+        let row = vec![
+            1.0 - 2.0_f64.powi(-52),
+            2.0_f64.powi(-54),
+            2.0_f64.powi(-54),
+            2.0_f64.powi(-54),
+            2.0_f64.powi(-54),
+        ];
+        assert!(row.iter().sum::<f64>() < 1.0);
+        assert!(stability_certificate(&vec![row; 5], 0.0, 100).is_err());
+    }
+
+    #[test]
+    fn positive_witness_certifies_nonsymmetric_and_zero_kernels() {
+        let (bound, witness) =
+            stability_certificate(&[vec![0.0, 2.0], vec![0.2, 0.0]], 0.1, 100).unwrap();
+        assert!(bound >= 0.4_f64.sqrt() && bound < 0.9);
+        assert!(witness.iter().all(|x| *x > 0.0 && x.is_finite()));
+        assert_eq!(stability_certificate(&[vec![0.0]], 0.0, 1).unwrap().0, 0.0);
+        assert!(stability_certificate(&[vec![f64::MAX]], 0.0, 2).is_err());
+    }
+
+    #[test]
+    fn positive_underflow_is_not_erased_from_a_bound() {
+        assert_eq!(
+            nonnegative_product_upper(f64::from_bits(1), 0.5).unwrap(),
+            f64::from_bits(1)
+        );
+        assert!(nonnegative_add_upper(f64::MAX, f64::MAX).is_err());
+    }
 }

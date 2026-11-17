@@ -20,6 +20,8 @@ pub struct DomainReport {
     pub core_sequence: u64,
     pub rules_version: u64,
     pub candidates: Vec<Candidate>,
+    /// Canonical integer points actually compiled after exact venue filtering.
+    /// Keep/Cancel each count once, independent of irrelevant price/lot axes.
     pub visited_integer_points: usize,
     pub rejected: Vec<(String, String)>,
     pub scope_hash: String,
@@ -43,19 +45,10 @@ pub fn compile(
         core_sequence: state.sequence,
         rules_version: domain.rules.version,
         candidates: Vec::new(),
-        visited_integer_points: 1,
+        visited_integer_points: candidates.len(),
         rejected: Vec::new(),
         scope_hash: super::joint::controller::fingerprint(domain)?,
     };
-    for axis in domain.axes()? {
-        result.visited_integer_points = result
-            .visited_integer_points
-            .checked_mul(
-                usize::try_from(i128::from(axis.upper) - i128::from(axis.lower) + 1)
-                    .map_err(|_| "action cardinality overflow")?,
-            )
-            .ok_or("action cardinality overflow")?;
-    }
     for candidate in candidates {
         match state.preview_plan(&candidate.plan, now_ns, expires_ns) {
             Ok(next) => {

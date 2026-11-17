@@ -110,9 +110,6 @@ pub struct JointGeneration {
 #[serde(deny_unknown_fields)]
 pub struct ReduceGeneration {
     pub evidence_sha256: String,
-    /// Restricted delivery support: completion follows all fills, or shares their final arrival.
-    /// This is an explicit model assumption, never an exchange ordering guarantee.
-    pub receipts_after_fills: bool,
     pub scopes: Vec<ReduceScope>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,9 +129,11 @@ pub struct ReduceOutcome {
     /// Competing physical result intensities, indexed by execution hypothesis (not effect bits).
     pub intensity_per_second: Vec<f64>,
     pub receipt_label: String,
-    pub receipt_rates_per_second: Vec<f64>,
-    /// Conditional mark probability on the final private fill arrival, not another hazard.
-    pub final_fill_probability: Vec<f64>,
+    pub arrival_policy: mm_core::joint::belief_qvi::CompletionArrivalPolicy,
+    /// Receipt intensities by execution hypothesis and delivery phase.
+    pub receipt_rates_per_second: Vec<Vec<f64>>,
+    /// Single-arrival terminal mark probabilities by hypothesis and phase.
+    pub fill_probability: Vec<Vec<f64>>,
     #[serde(deserialize_with = "required_nullable")]
     pub public_label: Option<String>,
 }
@@ -142,11 +141,17 @@ impl ReduceGeneration {
     fn validate(&self, g: &Generator) -> Result<()> {
         if self.evidence_sha256.len() != 64
             || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || !self.receipts_after_fills
             || self.scopes.is_empty()
         {
             return Err("incomplete explicit IOC outcome evidence or delivery scope".into());
         }
+        let phases = g
+            .joint
+            .as_ref()
+            .and_then(|j| j.delivery.hypotheses.first())
+            .ok_or("IOC law requires explicit notification phases")?
+            .initial
+            .len();
         let mut scopes = std::collections::BTreeSet::new();
         for scope in &self.scopes {
             if ![-1, 1].contains(&scope.side)
@@ -179,7 +184,15 @@ impl ReduceGeneration {
                         .is_some_and(|label| label.is_empty())
                     || outcome.intensity_per_second.len() != total.len()
                     || outcome.receipt_rates_per_second.len() != total.len()
-                    || outcome.final_fill_probability.len() != total.len()
+                    || outcome.fill_probability.len() != total.len()
+                    || outcome
+                        .receipt_rates_per_second
+                        .iter()
+                        .any(|row| row.len() != phases)
+                    || outcome
+                        .fill_probability
+                        .iter()
+                        .any(|row| row.len() != phases)
                     || outcome
                         .intensity_per_second
                         .iter()
@@ -188,13 +201,15 @@ impl ReduceGeneration {
                     || outcome
                         .receipt_rates_per_second
                         .iter()
+                        .flatten()
                         .any(|r| !r.is_finite() || *r < 0.0)
                     || outcome
-                        .final_fill_probability
+                        .fill_probability
                         .iter()
+                        .flatten()
                         .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
                     || outcome.filled_lots == 0
-                        && outcome.final_fill_probability.iter().any(|p| *p != 0.0)
+                        && outcome.fill_probability.iter().flatten().any(|p| *p != 0.0)
                 {
                     return Err(
                         "invalid IOC competing outcome quantity, price, status or rate".into(),
@@ -203,8 +218,10 @@ impl ReduceGeneration {
                 for (i, rate) in outcome.intensity_per_second.iter().enumerate() {
                     total[i] += rate;
                     if *rate > 0.0
-                        && outcome.receipt_rates_per_second[i] == 0.0
-                        && (outcome.filled_lots == 0 || outcome.final_fill_probability[i] != 1.0)
+                        && outcome.receipt_rates_per_second[i]
+                            .iter()
+                            .all(|r| *r == 0.0)
+                        && outcome.fill_probability[i].iter().all(|p| *p == 0.0)
                     {
                         return Err("IOC outcome has no completion arrival support".into());
                     }
@@ -1617,14 +1634,16 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         completion: Some(mm_core::joint::belief_qvi::CommandCompletionBinding {
                             source_slot: slot,
                             label: outcome.receipt_label.clone(),
+                            arrival_policy: outcome.arrival_policy,
                             rates_per_second: (0..h)
                                 .map(|k| {
                                     outcome.receipt_rates_per_second[Generator::hypothesis_of(k)]
+                                        .clone()
                                 })
                                 .collect(),
-                            final_fill_probability: (0..h)
+                            fill_probability: (0..h)
                                 .map(|k| {
-                                    outcome.final_fill_probability[Generator::hypothesis_of(k)]
+                                    outcome.fill_probability[Generator::hypothesis_of(k)].clone()
                                 })
                                 .collect(),
                         }),
@@ -2276,7 +2295,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     catalog: modes.clone(),
                     other_events: joint_other_events,
                     interventions: joint_interventions,
-                    schema: 1,
+                    schema: 2,
                     maximum_branches: joint.maximum_branches,
                     maximum_pending: joint.maximum_pending,
                     maximum_observations: joint.maximum_observations,
@@ -2301,10 +2320,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v5:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}+official-mark+independent-bbo",
+            "builder-v6:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}+official-mark+independent-bbo",
             g.levels, g.imbalance_levels
         ),
-        observation_version: "builder-v5:causal-joint+official-mark+independent-bbo".into(),
+        observation_version: "builder-v6:causal-joint+official-mark+independent-bbo".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -2538,7 +2557,7 @@ pub fn calibrate(
         "command effectiveness (A1–D2 review, B3): hidden execution states {sent not yet effective, effective not acknowledged, acknowledged}: a side's in-flight place or cancel takes effect at rate 1/a, a latent order fills only in the effective state, and a public trade with no own fill updates the posterior by Bayes; exact for the declared exponential activation delay, independent of the receipt (the activation-delay law itself is a declared prior)".to_string(),
         "joint public/private notification law: explicit physical-time calibration, pending physical inventory, notification phases and partial quantities feed one joint posterior and fixed-T value kernel; public/private deliveries condition the same physical event and never repeat its wealth. Source identities and correlation survive WAL. Declared phase parameters are not statistical evidence; finite branch-dependent covariance and received-atom likelihood share the same positive operator; continuous observation density, continuation-domain approximation and certified total errors remain NotVerified".to_string(),
         "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
-        "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and terminal delivery after fills or on their final arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; terminal-before-fill and concurrent-order IOC laws remain unsupported".to_string(),
+        "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; concurrent-order IOC and unidentified private batch laws remain unsupported".to_string(),
         "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
     // Hawkes of aggressor trades.
@@ -2650,8 +2669,11 @@ pub fn calibrate(
     // joint stationarity or ergodicity of (depth imbalance, memory, events):
     // the baseline covariate is fitted as an exogenous Jacobi path.
     {
-        let (radius, _) =
-            mm_core::joint::numeric::stability_certificate(&parameters.integrated(), 1e-6, 10_000)?;
+        let (radius, _) = mm_core::joint::numeric::stability_certificate(
+            &parameters.integrated()?,
+            1e-6,
+            10_000,
+        )?;
         caveats.push(format!(
             "Hawkes: baseline is bounded over the entire feature domain by channel caps {:?}; nonnegative normalized mark excitation is below 1 and the dominating integrated kernel has certified spectral radius ≤ {radius:e} < 1. Under finite initial memory this proves non-explosion and finite expected event counts, not a deterministic instantaneous-intensity ceiling. Joint stationarity/ergodicity with the depth-imbalance covariate is Unknown; estimator consistency is not claimed",
             parameters.channels.iter().map(|c| c.cap).collect::<Vec<_>>()
@@ -2962,7 +2984,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v5:dataset={}:plan={}:report={}",
+        "builder-v6:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

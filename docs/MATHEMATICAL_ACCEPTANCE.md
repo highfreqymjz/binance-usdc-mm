@@ -60,7 +60,7 @@ E[N_vector(h)] ≤ (I−B̄)^−1 (μ̄h+r_initial).
 
 源码：Parameters::baseline 使用 cap*sigmoid；Memory::excite 使用 q/(q+mark_scale)；Parameters::validate、validate_ensemble 调用 numeric::stability_certificate，后者返回正 witness 与 Collatz–Wielandt 比值。validate_ensemble 按不同 β 分别汇总支配系数；失败只表示未认证，不证明爆炸。
 
-状态：理想实数运算和完整假设下 ProvenUnderAssumptions。f64 witness 未用有向舍入区间，接近谱半径阈值时尚须浮点误差余量论证；真实全动作覆盖和整个联合过程平稳性 Unknown。拟合 likelihood 改善不是这些命题或盈利的证明。
+状态：完整假设下 ProvenUnderAssumptions。当前实现对非负核积分系数、支配核汇总、矩阵与正 witness 的乘积及 Collatz–Wielandt 比值向上包络，对 1−margin 向下包络；保留精确零，正下溢不抹零，溢出拒绝。正 witness 不必是精确 Perron 向量。固定反例每行 [1−2^-52,2^-54,2^-54,2^-54,2^-54] 的真实行和为 1，普通顺序浮点和却小于 1；当前认证拒绝该临界矩阵。此包络只针对输入 binary64 定义的系数，不界定真实参数识别误差；真实全动作覆盖和整个联合过程平稳性 Unknown。拟合 likelihood 改善不是这些命题或盈利的证明。
 
 ## 4. M3 / D1：跨期资源、CVaR 与首次越界
 

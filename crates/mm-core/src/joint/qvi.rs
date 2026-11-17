@@ -121,7 +121,8 @@ pub struct SparseActionValue {
     pub error: Option<f64>,
     pub lower: Option<f64>,
     pub upper: Option<f64>,
-    /// Expected number of reviews under the worst subsequent legal policy.
+    /// Upper bound on expected reviews under the worst subsequent legal policy,
+    /// using the exact normalization of the supplied floating weights.
     pub maximum_expected_reviews: f64,
     pub successors: Vec<usize>,
 }
@@ -301,6 +302,7 @@ pub fn validate_sparse<M: SparseInformationModel>(
                     return Err("invalid sparse continuation action".into());
                 }
                 let mut probability = 0.0;
+                let mut probability_lower = 0.0;
                 for outcome in &action.outcomes {
                     if !outcome.probability.is_finite()
                         || outcome.probability < 0.0
@@ -311,6 +313,8 @@ pub fn validate_sparse<M: SparseInformationModel>(
                         return Err("invalid sparse continuation outcome".into());
                     }
                     probability += outcome.probability;
+                    probability_lower =
+                        sparse_nonnegative_sum(probability_lower, outcome.probability, false)?;
                 }
                 if !probability.is_finite() || (probability - 1.0).abs() > 1e-12 {
                     return Err("sparse continuation mass is not conserved".into());
@@ -345,7 +349,12 @@ pub fn validate_sparse<M: SparseInformationModel>(
                         child.value,
                         child.error,
                     )?;
-                    reviews += mass * child.maximum_expected_reviews;
+                    sparse_accumulate_reviews(
+                        &mut reviews,
+                        outcome.probability,
+                        probability_lower,
+                        child.maximum_expected_reviews,
+                    )?;
                     successors.push(next);
                 }
                 let value = finite(value)?;
@@ -467,6 +476,61 @@ fn sparse_interval(value: f64, error: Option<f64>) -> Result<(Option<f64>, Optio
         None => Ok((None, None)),
     }
 }
+/// Directed nonnegative addition without inflating an exactly represented sum.
+/// With large=max(a,b), sum-large is exact by Sterbenz's lemma: both lie
+/// within a factor of two. Comparing that difference with small determines
+/// the rounding direction, including subnormal operands.
+fn sparse_nonnegative_sum(a: f64, b: f64, upward: bool) -> Result<f64> {
+    if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
+        return Err("invalid sparse count accumulation".into());
+    }
+    let sum = finite(a + b)?;
+    let remainder = sum - a.max(b);
+    let small = a.min(b);
+    finite(if upward && remainder < small {
+        sum.next_up()
+    } else if !upward && remainder > small {
+        sum.next_down()
+    } else {
+        sum
+    })
+}
+/// Count the complete conditional review tree using an upper bound on each
+/// exact normalized weight. Rounded Bellman weights alone can understate the
+/// count, even when their floating sum happens to equal one.
+fn sparse_accumulate_reviews(
+    reviews: &mut f64,
+    weight: f64,
+    weight_sum_lower: f64,
+    child_reviews: f64,
+) -> Result<()> {
+    if !weight.is_finite()
+        || weight < 0.0
+        || !weight_sum_lower.is_finite()
+        || weight_sum_lower <= 0.0
+        || !child_reviews.is_finite()
+        || child_reviews < 0.0
+    {
+        return Err("invalid sparse review count weights".into());
+    }
+    if weight == 0.0 || child_reviews == 0.0 {
+        return Ok(());
+    }
+    let mass_upper = if weight_sum_lower == 1.0 {
+        weight.min(1.0)
+    } else {
+        finite(weight / weight_sum_lower)?.next_up().min(1.0)
+    };
+    let future = if mass_upper == 1.0 {
+        child_reviews
+    } else if child_reviews == 1.0 {
+        mass_upper
+    } else {
+        finite(finite(mass_upper * child_reviews)?.next_up())?
+    };
+    *reviews = sparse_nonnegative_sum(*reviews, future, true)?;
+    Ok(())
+}
 struct SparseFrame<S> {
     index: usize,
     time: f64,
@@ -480,6 +544,7 @@ struct SparseFrame<S> {
 struct SparseEvaluation<S> {
     action: SparseAction<S>,
     probability: f64,
+    probability_lower: f64,
     outcome: usize,
     value: f64,
     error: Option<f64>,
@@ -576,6 +641,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                     continue;
                 };
                 let mut probability = 0.0;
+                let mut probability_lower = 0.0;
                 for outcome in &action.outcomes {
                     if !outcome.probability.is_finite()
                         || outcome.probability < 0.0
@@ -586,6 +652,8 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                         return Err("nonfinite or negative sparse outcome".into());
                     }
                     probability += outcome.probability;
+                    probability_lower =
+                        sparse_nonnegative_sum(probability_lower, outcome.probability, false)?;
                 }
                 // Normalize only partition roundoff, never missing positive
                 // mass or an invented continuation/exit for lost outcomes.
@@ -596,6 +664,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                     error: sparse_error(action.local_error)?,
                     action,
                     probability,
+                    probability_lower,
                     outcome: 0,
                     value: 0.0,
                     reviews: 1.0,
@@ -656,7 +725,12 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 child.value,
                 child.error,
             )?;
-            current.reviews += mass * child.maximum_expected_reviews;
+            sparse_accumulate_reviews(
+                &mut current.reviews,
+                outcome.probability,
+                current.probability_lower,
+                child.maximum_expected_reviews,
+            )?;
             current.successors.push(next);
             current.outcome += 1;
             stack.push(frame);
@@ -6225,5 +6299,82 @@ mod sparse_bellman_invariants {
                 .unwrap_err()
                 .contains("capacity")
         );
+    }
+
+    #[test]
+    fn rare_positive_review_branch_cannot_round_its_count_away() {
+        struct RareReview;
+        impl SparseInformationModel for RareReview {
+            type State = u8;
+            fn version(&self) -> Result<String> {
+                Ok("rare-review-count-invariant".into())
+            }
+            fn validate_state(&self, _: f64, state: &u8) -> Result<()> {
+                if *state <= 2 {
+                    Ok(())
+                } else {
+                    Err("invalid fixed review state".into())
+                }
+            }
+            fn terminal(&self, _: f64, _: &u8) -> Result<SparseTerminal> {
+                Ok(SparseTerminal {
+                    value: 0.0,
+                    error: Some(0.0),
+                })
+            }
+            fn actions(&self, _: f64, remaining: f64, state: &u8) -> Result<Vec<SparseAction<u8>>> {
+                let p = 2_f64.powi(-53);
+                let outcomes = if *state == 0 {
+                    vec![
+                        SparseOutcome {
+                            probability: 1.0 - p,
+                            duration: remaining,
+                            state: 2,
+                            reward: 0.0,
+                        },
+                        SparseOutcome {
+                            probability: p,
+                            duration: 1.0,
+                            state: 1,
+                            reward: 0.0,
+                        },
+                    ]
+                } else {
+                    vec![SparseOutcome {
+                        probability: 1.0,
+                        duration: remaining,
+                        state: 2,
+                        reward: 0.0,
+                    }]
+                };
+                Ok(vec![SparseAction {
+                    id: "review".into(),
+                    local_error: Some(0.0),
+                    outcomes,
+                }])
+            }
+        }
+        let options = options(2.0);
+        let mut solved = solve_sparse(&RareReview, 0.0, &0, &options).unwrap();
+        let root = &solved.nodes[solved.root];
+        // Exact E[N]=1+2^-53, which rounds to 1 with nearest-even addition.
+        assert_eq!(1.0 + 2_f64.powi(-53), 1.0);
+        assert_eq!(root.maximum_expected_reviews, 1.0_f64.next_up());
+        validate_sparse(&RareReview, &solved, &options).unwrap();
+        solved.nodes[solved.root].maximum_expected_reviews = 1.0;
+        solved.nodes[solved.root].actions[0].maximum_expected_reviews = 1.0;
+        assert!(validate_sparse(&RareReview, &solved, &options).is_err());
+
+        // Exact zero contributions stay zero, while the denominator uses a
+        // lower enclosure of the full weight sum rather than its rounded sum.
+        let mut reviews = 0.0;
+        sparse_accumulate_reviews(&mut reviews, 0.0, 1.0, 1.0).unwrap();
+        sparse_accumulate_reviews(&mut reviews, 1.0, 1.0, 0.0).unwrap();
+        assert_eq!(reviews, 0.0);
+        let lower = sparse_nonnegative_sum(1.0, 2_f64.powi(-53), false).unwrap();
+        assert_eq!(lower, 1.0);
+        sparse_accumulate_reviews(&mut reviews, 2_f64.powi(-53), lower, 1.0).unwrap();
+        assert_eq!(reviews, 2_f64.powi(-53));
+        assert_eq!(sparse_nonnegative_sum(1.0, 1.0, true).unwrap(), 2.0);
     }
 }

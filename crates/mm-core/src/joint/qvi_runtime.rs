@@ -210,7 +210,12 @@ pub fn observed_values(
             })),
             Feature::OrderUnfilledLots { order_id } => {
                 Some(state.orders.get(order_id).map_or(0.0, |o| {
-                    if o.order.terminal {
+                    if o.order.terminal
+                        || state
+                            .terminal_reports
+                            .get(order_id)
+                            .is_some_and(|r| r.order.generation == o.generation)
+                    {
                         0.0
                     } else {
                         (o.order.total - o.order.filled) as f64
@@ -302,9 +307,17 @@ fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
     let own = |side: i64, price: i64| -> Result<i128> {
         state
             .orders
-            .values()
-            .filter(|o| !o.order.terminal && o.order.side == side && o.price == price)
-            .try_fold(0_i128, |total, managed| {
+            .iter()
+            .filter(|(id, o)| {
+                !o.order.terminal
+                    && !state
+                        .terminal_reports
+                        .get(id)
+                        .is_some_and(|r| r.order.generation == o.generation)
+                    && o.order.side == side
+                    && o.price == price
+            })
+            .try_fold(0_i128, |total, (_, managed)| {
                 let order = &managed.order;
                 let possible_total = match order.pending {
                     crate::orders::Pending::Amend { new_total }
@@ -985,7 +998,12 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         })
         .map(|(id, c)| (*id, c.status))
         .collect();
-    controller::fingerprint(&(state.ledger.position, orders, commands))
+    controller::fingerprint(&(
+        state.ledger.position,
+        orders,
+        commands,
+        &state.terminal_reports,
+    ))
 }
 /// A model whose version is known: every operator is the model's, the
 /// version is the one computed once at the first decision.
@@ -1081,7 +1099,10 @@ impl JointExitPolicy<'_> {
                     .iter()
                     .all(|(_, s)| matches!(s, SideState::Empty)))
         };
-        if !flat(posterior.known_mode)? || posterior.known_order_keys.iter().any(Option::is_some) {
+        if !flat(posterior.known_mode)?
+            || posterior.known_order_keys.iter().any(Option::is_some)
+            || !posterior.terminal_claims.is_empty()
+        {
             return Ok(false);
         }
         for branch in &posterior.branches {
@@ -1275,6 +1296,7 @@ impl JointExitPolicy<'_> {
             || !state.branches[0].pending.is_empty()
             || !state.confirmed_fills.is_empty()
             || !state.received_fills.is_empty()
+            || !state.terminal_claims.is_empty()
             || state.known_mode != state.branches[0].state.mode
             || state.known_coordinates != state.branches[0].state.coordinates
             || state.known_order_keys != state.branches[0].order_keys
@@ -1747,6 +1769,7 @@ impl FiniteJointProof {
             || !state.branches[0].pending.is_empty()
             || !state.confirmed_fills.is_empty()
             || !state.received_fills.is_empty()
+            || !state.terminal_claims.is_empty()
             || state.known_mode != state.branches[0].state.mode
             || state.known_coordinates != state.branches[0].state.coordinates
             || state.known_order_keys != state.branches[0].order_keys
@@ -4583,11 +4606,12 @@ pub(crate) mod runtime_invariants {
             }],
             other_events: vec![],
             interventions: vec![],
-            schema: 1,
+            schema: 2,
             maximum_branches: 16,
             maximum_pending: 8,
             maximum_observations: 16,
             delivery: NotificationLaw {
+                private_echo_policy: super::super::belief_qvi::PrivateEchoPolicy::Reject,
                 evidence_sha256: "a".repeat(64),
                 physical_calibration_sha256: "b".repeat(64),
                 private_sizes: vec![NotificationSize {

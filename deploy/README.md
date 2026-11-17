@@ -6,7 +6,7 @@
 
 ## 最终部署合同
 
-- **Linux Release Build**：本地开发；在与目标服务器 CPU/ABI 一致的 Linux 构建环境使用锁定 Rust toolchain / Cargo.lock / Release profile 产生不可变二进制。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
+- **Linux Release Build**：使用锁定 Rust toolchain / Cargo.lock / Release profile，在原生 GNU Linux 或显式 Zig 交叉工具链中产生目标 Linux 二进制。交叉路径必须声明 CPU triple 与目标 glibc 上限，并检查实际 ELF 的加载器、共享依赖和 GLIBC 版本要求。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
 - **双 crate、双运行模式**：最终只安装 `mm-core` 嵌入的 `exchange-connectors` 主二进制。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三个策略。
 - **不可变 Release**：二进制 SHA、代码提交、配置 schema、不可变模型语义/后验表示/认证域与净财富继续价值一致的 SHA、绝对授权 T/处置 g、方向/持有时限及风险/学习委托、Binance 最新规则/费率身份与权限共同构成发布 manifest；交易所事实必须在启动时重新从 API 获取，不因 manifest 就认定永久有效。
 - **部署目录**：`/opt/mm/releases/<sha>/`、`/opt/mm/current`、`/etc/mm/`、`/var/lib/mm/model/`、`/var/lib/mm/state/`、`/var/lib/mm/logs/{rolling,incidents,reports}`；凭据最小权限，不入 Git 或日志。
@@ -63,7 +63,7 @@ sudo systemctl enable --now mm-shadow@binance-SOLUSDC
 
 ### 生产不可变发布与回滚
 
-在与目标服务器 CPU/ABI 相容的 Linux 构建机运行（`VERSION` 必须是已安装并批准的精确 Rust 版本）：
+在与目标服务器 CPU/ABI 相容的 GNU Linux 构建机运行（`VERSION` 必须是已安装并批准的精确 Rust 版本，需同工具链的 `llvm-tools`）：
 
 ```sh
 deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION --model-release /absolute/model-release.json
@@ -76,7 +76,17 @@ sudo systemctl daemon-reload
 deploy/bin/mm-release-install.sh --rollback <previous-sha>
 ```
 
-构建拒绝未提交或未跟踪源码，绑定精确工具链和显式 Linux target；manifest 覆盖全部二进制、启动器、systemd 与可选模型。安装在锁内核验 SHA 目录、完整文件集合、无链接/特殊文件、可执行位、模型 SHA 和实际 ELF 架构；临时目录拷贝后再核验、fsync、原子发布。已存在的版本也重新检查每个文件，绝不覆盖。回滚同样验证并恢复对应 unit，禁止活动服务期间切换；不会恢复旧授权、订单、账户或 WAL。ABI 相容性和最新模型资格仍须目标机验收，ELF 架构相符不等于 ABI 已验证。
+macOS 等开发机构建相同 GNU Linux 产物时，先在专用工具目录准备精确 Rust 版本、该版本的目标标准库和 `llvm-tools`、Zig、cargo-zigbuild。无需修改全局默认工具链。显式交叉命令为：
+
+```sh
+deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION \
+  --cross-zig --target x86_64-unknown-linux-gnu --glibc-version 2.39 \
+  --target-dir /absolute/linux-target --model-release /absolute/model-release.json
+```
+
+`2.39` 仅是已审计 Ubuntu 24.04 主机的实际 glibc；其他主机须先只读核验，不能把它作为通用默认值。脚本使用 `--locked --offline`，依赖必须已按 Cargo.lock 缓存。构建拒绝未提交或未跟踪源码，构建结束再次核对提交和工作树。`target_triple` 保持标准 Rust triple；Zig 的 glibc 后缀单独记录在 `build-provenance.json`，连同 host、Zig/cargo-zigbuild 版本一起被 manifest 覆盖。`abi.json` 从实际两份 ELF 读取 SHA、CPU、动态加载器、全部共享依赖及版本要求，并拒绝超过声明 glibc 上限的符号。
+
+manifest 覆盖全部二进制、启动器、systemd、构建/ABI 记录与可选模型。安装在锁内核验 SHA 目录、完整文件集合、无链接/特殊文件、可执行位、模型 SHA 和实际 ELF 架构；临时目录拷贝后再核验、fsync、原子发布。已存在的版本也重新检查每个文件，绝不覆盖。回滚同样验证并恢复对应 unit，禁止活动服务期间切换；不会恢复旧授权、订单、账户或 WAL。ABI 符号检查没有执行目标程序，也未证明目标主机具备全部依赖库；运行、最新模型资格和完整 Shadow 仍须目标机验收。省略 `--model-release` 会明确记录 `model_release_sha256=null`，不能把这类代码产物宣称为完整模型发布或完整 Shadow 验收。
 
 ### Real 启动授权文件
 

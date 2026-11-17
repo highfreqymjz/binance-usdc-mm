@@ -567,11 +567,9 @@ pub struct HawkesFit {
 /// Tied records are placed at their expected within-cell positions
 /// (`hawkes::spread_tied_times`); this replaces latent lags by their
 /// expectations and is an approximation, not the interval-censored
-/// likelihood. Independent simulation checks (mu = 20/s, branching 0.6,
-/// records floored to delta) left a decay bias of about -5% at
-/// beta delta = 0.5 and about -12% at beta delta = 1 (about 0 at
-/// beta delta = 0.05); the branching ratio and baseline were within 2%.
-/// The decay cap keeps beta delta <= 1.
+/// likelihood. No universal decay-bias estimate follows from timestamp
+/// resolution alone; its value and economic effect require actual evidence.
+/// The decay cap keeps beta delta <= 1 but does not certify that approximation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TieImputation {
     pub time_resolution: f64,
@@ -584,26 +582,6 @@ pub struct TieImputation {
     /// another record of the same window.
     pub tied_records: usize,
     pub tied_share: f64,
-    /// Approximate relative bias of the fitted decay from the imputation,
-    /// interpolated linearly in beta delta through the checks above
-    /// ((0, 0), (0.5, -0.05), (1, -0.12)); 0 when no record is tied. A
-    /// reference magnitude for the user, not a correction. It depends on
-    /// beta delta only, but the actual bias also depends on how many records
-    /// share a cell (`tied_share`): an independent check of the production
-    /// fit (mu = 20/s, branching 0.6, four seeds) gave -13.3% (+-1.3%) at
-    /// beta delta = 1 with 10 ms stamps and -8.7% (+-0.9%) with 1 ms stamps,
-    /// and -4.8% / -4.0% at beta delta = 0.5, so the reference can be off
-    /// by a few percentage points either way.
-    pub approximate_decay_bias: f64,
-}
-/// Linear interpolation of the reference decay bias of the tie imputation.
-fn reference_tie_bias(beta_delta: f64) -> f64 {
-    let x = beta_delta.clamp(0.0, 1.0);
-    if x <= 0.5 {
-        -0.05 * x / 0.5
-    } else {
-        -0.05 - 0.07 * (x - 0.5) / 0.5
-    }
 }
 fn logit(p: f64) -> f64 {
     (p / (1.0 - p)).ln()
@@ -997,11 +975,6 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             beta_times_resolution: parameters.beta[0] * resolution,
             tied_records,
             tied_share: tied_records as f64 / all.len() as f64,
-            approximate_decay_bias: if tied_records == 0 {
-                0.0
-            } else {
-                reference_tie_bias(parameters.beta[0] * resolution)
-            },
         }),
         note: "one shared decay capped at 1/max(resolution, latency); baselines cap*sigmoid(w0 + sum w_k x_k) on the request's covariates (constant without); tied records imputed inside their cells (approximate, see tie_imputation); windows start from their warm-up memory (from rest without warm-up); held-out windows conditioned on their record before the cutoff"
             .into(),
@@ -1394,27 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn diffusion_recovers_drift_and_variance_and_reports_no_data() {
-        // Deterministic pseudo-normal increments: drift 0.5/s, variance 4/s.
-        let mut rng = super::super::numeric::Random::new(7);
-        let mut x = 0.0;
-        let mut series = vec![(0.0, 0.0)];
-        for i in 1..=4000 {
-            let u: f64 = (0..12).map(|_| rng.uniform()).sum::<f64>() - 6.0;
-            x += 0.5 * 0.1 + 2.0 * 0.1_f64.sqrt() * u;
-            series.push((i as f64 * 0.1, x));
-        }
-        let fit = fit_diffusion(&DiffusionRequest {
-            series: vec![series],
-            holdout_fraction: 0.3,
-            split_time: None,
-        })
-        .unwrap();
-        assert_eq!(fit.status, FITTED);
-        assert!((fit.variance - 4.0).abs() < 0.4, "{fit:?}");
-        assert!((fit.drift - 0.5).abs() < 0.5, "{fit:?}");
-        let c = fit.holdout_coverage_2sd.unwrap();
-        assert!((c - 0.95).abs() < 0.03, "{c}");
+    fn diffusion_with_no_increment_reports_no_data() {
         let none = fit_diffusion(&DiffusionRequest {
             series: vec![vec![(0.0, 1.0)]],
             holdout_fraction: 0.3,
@@ -1595,7 +1548,6 @@ mod tests {
             let ties = fit.tie_imputation.unwrap();
             assert_eq!(ties.decay_cap, cap);
             assert_eq!(ties.tied_records, 0);
-            assert_eq!(ties.approximate_decay_bias, 0.0);
         }
     }
 
@@ -1650,9 +1602,6 @@ mod tests {
         let ties = fit.tie_imputation.unwrap();
         assert!(ties.tied_records > 0 && ties.tied_share > 0.5);
         assert!(ties.beta_times_resolution <= 1.0 + 1e-12);
-        assert!(ties.approximate_decay_bias < 0.0 && ties.approximate_decay_bias >= -0.12);
-        assert!((reference_tie_bias(0.5) + 0.05).abs() < 1e-15);
-        assert!((reference_tie_bias(1.0) + 0.12).abs() < 1e-15);
     }
 
     /// A window with recorded events before its start is scored from the

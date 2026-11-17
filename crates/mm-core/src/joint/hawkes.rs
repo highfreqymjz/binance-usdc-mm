@@ -1,4 +1,4 @@
-use super::numeric::{positive_mass, sigmoid, stability_certificate};
+use super::numeric::{nonnegative_add_upper, positive_mass, sigmoid, stability_certificate};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -170,13 +170,22 @@ impl Parameters {
                 return Err("invalid excitation tensor".into());
             }
         }
-        stability_certificate(&self.integrated(), margin, iterations)?;
+        stability_certificate(&self.integrated()?, margin, iterations)?;
         Ok(())
     }
-    pub fn integrated(&self) -> Vec<Vec<f64>> {
+    /// Upper enclosure of the integrated dominating kernel, not a rounded
+    /// point estimate. The full excitation tensor must be covered by M2.
+    pub fn integrated(&self) -> Result<Vec<Vec<f64>>> {
         self.excitation
             .iter()
-            .map(|r| r.iter().map(|a| a.iter().sum()).collect())
+            .map(|r| {
+                r.iter()
+                    .map(|a| {
+                        a.iter()
+                            .try_fold(0.0, |sum, &v| nonnegative_add_upper(sum, v))
+                    })
+                    .collect()
+            })
             .collect()
     }
     pub fn baseline(&self, features: &[f64]) -> Result<Vec<f64>> {
@@ -223,7 +232,7 @@ pub fn validate_ensemble(models: &[Parameters], margin: f64, iterations: usize) 
                 .or_insert_with(|| vec![vec![0.0; n]; n]);
             for (i, row) in m.excitation.iter().enumerate() {
                 for (j, a) in row.iter().enumerate() {
-                    at[i][j] += a[k];
+                    at[i][j] = nonnegative_add_upper(at[i][j], a[k])?;
                 }
             }
         }
@@ -240,7 +249,7 @@ pub fn validate_ensemble(models: &[Parameters], margin: f64, iterations: usize) 
     for upper in basis.values() {
         for (i, row) in upper.iter().enumerate() {
             for (j, coefficient) in row.iter().enumerate() {
-                dominating[i][j] += coefficient;
+                dominating[i][j] = nonnegative_add_upper(dominating[i][j], *coefficient)?;
             }
         }
     }
