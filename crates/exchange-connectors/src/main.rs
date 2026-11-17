@@ -595,12 +595,34 @@ fn run_cli(cli: Cli) -> Result<()> {
                 let request: exchange_connectors::release_builder::SeedRequest =
                     serde_json::from_value(value.clone())
                         .map_err(|e| format!("{}: {e}", mandate.display()))?;
-                let state = mm_core::engine::Engine::inspect_history(
+                // The seed is the last recorded state at which the canonical
+                // market was delivered (the same check online conditioning
+                // uses): a shutdown invalidates the book, so the final state
+                // of a stopped session is not a market state.
+                let mut live: Option<mm_core::engine::State> = None;
+                let last = mm_core::engine::Engine::inspect_history(
                     wal,
                     cli.maximum_bytes,
                     mm_core::journal::TailPolicy::Strict,
-                    |_, _, _, _| Ok(()),
+                    |_, _, _, next| {
+                        if mm_core::contracts::delivered(
+                            next,
+                            request.time_origin_ns,
+                            next.clock_ns,
+                            &request.support,
+                            request.maximum_market_age_ns,
+                        )
+                        .is_ok()
+                        {
+                            live = Some(next.clone());
+                        }
+                        Ok(())
+                    },
                 )?;
+                let state = live.ok_or("core WAL has no state with a delivered market")?;
+                if state.config.contract.identity != last.config.contract.identity {
+                    return Err("core WAL changed contract identity".into());
+                }
                 if state.config.contract.identity != config.binding.contract.identity {
                     return Err("core WAL belongs to another contract identity".into());
                 }

@@ -1621,6 +1621,26 @@ pub fn combine_transition(
     {
         return Err("transition aggregation dimension mismatch".into());
     }
+    let zero = |f: &Affine| {
+        f.intercept == 0.0 && f.coefficients.iter().all(|v| *v == 0.0) && f.nonlinear.is_empty()
+    };
+    // Exact simplifications of the rate-weighted reward (r0·w0 + r1·w1)/(r0 + r1):
+    // with both rewards zero it is zero; with no prior rate it is w1.
+    // Keeping them structural lets a zero-wealth transition stay provably zero.
+    if zero(reward) && zero(&additional_reward) || zero(rate) {
+        let keep_zero = zero(reward) && zero(&additional_reward);
+        let mut sum = rate.clone();
+        sum.intercept += additional_rate.intercept;
+        for (a, b) in sum.coefficients.iter_mut().zip(&additional_rate.coefficients) {
+            *a += b;
+        }
+        sum.nonlinear.extend(additional_rate.nonlinear.clone());
+        if !keep_zero {
+            *reward = additional_reward;
+        }
+        *rate = sum;
+        return Ok(());
+    }
     let old_rate = rate.clone();
     let old_reward = reward.clone();
     let mut sum = Affine {
@@ -2645,31 +2665,50 @@ impl JointLaw {
                         }
                         let quantity_cancels = requested <= *filled_lots;
                         let price_cancels = e.price_guard.iter().any(|g| matches!(g, JointPriceGuard::CommandCrossesBook { command: c, crosses: true, .. } if *c == command));
-                        if !matches!(
+                        let failure = if !matches!(
                             descriptor.status,
                             crate::engine::CommandStatus::Attempted
                                 | crate::engine::CommandStatus::Unknown
-                        ) || commands::command_slot(self, e.mode, descriptor.action.order())?
+                        ) {
+                            Some("command not in flight")
+                        } else if commands::command_slot(self, e.mode, descriptor.action.order())?
                             != Some(completion.source_slot)
-                            || !e
-                                .effect_guard
-                                .contains(&(command, CommandEffect::NotEffective))
-                            || !e.destination_commands.contains(&Some(command))
-                            || (!quantity_cancels && !price_cancels)
-                            || !e.fill_legs.is_empty()
-                            || e.public_label.is_some()
-                            || completion
-                                .fill_probability
-                                .iter()
-                                .flatten()
-                                .any(|p| *p != 0.0)
-                            || mark.wealth.iter().flatten().any(|w| {
-                                w.intercept != 0.0
-                                    || w.coefficients.iter().any(|v| *v != 0.0)
-                                    || !w.nonlinear.is_empty()
-                            })
                         {
-                            return Err("invalid physical amend cancellation contract".into());
+                            Some("command targets another slot")
+                        } else if !e
+                            .effect_guard
+                            .contains(&(command, CommandEffect::NotEffective))
+                        {
+                            Some("missing not-yet-effective guard")
+                        } else if !e.destination_commands.contains(&Some(command)) {
+                            Some("command not retained")
+                        } else if !quantity_cancels && !price_cancels {
+                            Some("neither quantity nor price cancels the order")
+                        } else if !e.fill_legs.is_empty() {
+                            Some("fill legs on a cancellation")
+                        } else if e.public_label.is_some() {
+                            Some("public label on a private cancellation")
+                        } else if completion
+                            .fill_probability
+                            .iter()
+                            .flatten()
+                            .any(|p| *p != 0.0)
+                        {
+                            Some("nonzero fill probability")
+                        } else if mark.wealth.iter().flatten().any(|w| {
+                            w.intercept != 0.0
+                                || w.coefficients.iter().any(|v| *v != 0.0)
+                                || !w.nonlinear.is_empty()
+                        }) {
+                            Some("nonzero wealth")
+                        } else {
+                            None
+                        };
+                        if let Some(failure) = failure {
+                            return Err(format!(
+                                "invalid physical amend cancellation contract ({failure}; mode {}, label {})",
+                                e.mode, e.label
+                            ));
                         }
                     }
                 }
