@@ -102,8 +102,10 @@ pub fn stamp(mark: Mark) {
     CURRENT.with(|c| {
         if let Some(m) = c.borrow_mut().as_mut() {
             let i = mark.index();
-            let elapsed = u64::try_from(m.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            m.at[i] = Some(m.lag_ns.saturating_add(elapsed));
+            if m.at[i].is_none() {
+                let elapsed = u64::try_from(m.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                m.at[i] = Some(m.lag_ns.saturating_add(elapsed));
+            }
         }
     });
 }
