@@ -11,6 +11,8 @@
 - 当前普通新增风险仍被真实资格检查拒绝。ModelUnavailable 是对缺失证据的正确处置，不能被计作“整个生产系统已完成”。
 - 同一 alpha family 已加入有限存储表示的可选守恒区间界，并接入 Full/Restricted/Gated 与固定 g；该界不替代连续过程总误差。七 θ 浮点重建反例暴露的一般 guard 桥接仍待完成。删除无调用旧 CTMC 后端及零引用 Dependencies，保留实际动作域。详见 [有限界与退役核验](evidence/2026-11-16-finite-alpha-bounds.md)。
 
+- 真实来源训练升级 dataset v3：原始包、source/clock/coverage、当包观测掩码与有来源的初始快照；先验时间不可静默平移。长期报告从原 Core WAL 重算并核对归档截止和全内容 SHA，零预测样本不报告已验证。详见 [来源与学习核验](evidence/2026-11-16-source-learning-checks.md)。这修复证据真实性，不等于真实未来经济资格。
+
 ## 2. 当前代码能力与剩余验收
 
 | 模块 | 当前实现 | 尚需证据或实现 |
@@ -32,11 +34,11 @@ risk_actions_qualified 不再把样本 hash、样本数、50–50 评分或历�
 
 ## 3. Schema 与兼容性
 
-当前常量已升级 State schema 23 / Release schema 10 / Joint law schema 3 / builder v9；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验，包含最新订单状态签名；旧 state-v20 fixture 已删除。新增必填 terminal_reports、terminal_claims、总量/累计量、显式 echo/到达策略及 θ×phase 通知参数。联合 pending/完成通知、wealth/tail/动作证据和 required price_atoms_per_tick 发生实质变化，旧版本合同不能直接复用。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
+当前常量已升级 State schema 23 / Release schema 10 / Joint law schema 3 / builder v10；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验，包含最新订单状态签名；旧 state-v20 fixture 已删除。新增必填 terminal_reports、terminal_claims、总量/累计量、显式 echo/到达策略及 θ×phase 通知参数。联合 pending/完成通知、wealth/tail/动作证据和 required price_atoms_per_tick 发生实质变化，旧版本合同不能直接复用。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
 
 State22 曾引入 Intent.attempted_ns、confirmed_completions 和 pending.queried；Reconciliation 支持终态，当前 State23 fixture 由实际校验的旧固定输入经正式 Rust encode/decode/digest 生成；旧 v22 已删除。固定历史状态缺 attempt 时间则显式 null，查询不能凭创建时间放行。
 
-时间合同新增必填 `Artifact/Program.time_origin_ns`，以整数差投影模型时间，最大 offset `2^52 ns`；绝对授权 `expires_ns` 保持整数。`Delivered.received_ns` 保留真实观察时刻；恢复/重过滤保持原安装谱系的固定原点。训练 dataset v2 和生成/拟合输入必须提供同一原点，不能从已经失去纳秒精度的旧绝对浮点秒恢复。该上限属于显式数值支持域，超出拒绝，不能滚动原点延长 T。
+时间合同新增必填 `Artifact/Program.time_origin_ns`，以整数差投影模型时间，最大 offset `2^52 ns`；绝对授权 `expires_ns` 保持整数。`Delivered.received_ns` 保留真实观察时刻；恢复/重过滤保持原安装谱系的固定原点。训练 dataset v3 和生成/拟合输入必须提供同一原点，不能从已经失去纳秒精度的旧绝对浮点秒恢复。该上限属于显式数值支持域，超出拒绝，不能滚动原点延长 T。
 
 Joint 与 Dense 是不同的 ValueRepresentation；生产 Release 要求 Joint。clock 滚动映射已从当前 runtime 删除。新的 alpha family 安装核验重新生成实际边/合法动作/终端；数据字段私有且仅提供只读访问，反序列化后必须再验。固定物理 chart 内后验质量变化不重新编译整个 T；一般连续 t/X/r 变化仍未覆盖，不能据此宣称完整在线连续域。
 

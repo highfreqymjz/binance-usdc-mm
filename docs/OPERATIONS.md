@@ -36,6 +36,8 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 
 长期自身学习从持久 Core 事件派生冻结决策预测、真实命令/订单生命周期、成交/费用和成熟 Mark。独立 LearningStore 保留索引/游标/段完整性，与恢复 WAL 和60秒 Debug 分开；存储失败锁存并阻断相关新风险，不能丢标签后重新起 prior。具体容量来自当前运行配置与实现，不能依赖本文件旧常量。没有真实自身订单则没有这些执行样本。
 
+`learning-report --config config.json --dir learning/` 使用配置中的 `core_wal`，要求从 Initialize 开始完整保留、当前格式的真实 Core 历史。报告先调用原 Core 状态转移重算，再逐项核对长期记录、预测分数和后验及归档截止的 WAL 链。正常轮转段会读取，缺段、旧格式、内容变更或错账户/单位均拒绝；检查点不能替代缺失的中间证据。归档截止之后追加的 WAL 不影响该截止核验。没有已评分预测时，`joint_prediction_recomputation_verified=false`；核验记录不授予统计或经济资格。
+
 ## 4. 离线构建与资格
 
 离线工具以 --no-default-features --features offline-tools 构建 exchange-offline，不含发送入口：
@@ -53,6 +55,8 @@ exchange-offline verify-release --input release.json --dataset dataset.json --pl
 ~~~
 
 输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
+
+训练导出使用 dataset v3：保留逐包 source/epoch/receive/apply/交易所时间语义、覆盖游标、本次真实观测字段，以及有容量限制的原始 JSON 内容表。CanonicalOnly 明确原始字面编码不可得；不能补写默认精度。每段初始 canonical 快照与真实来源时间独立于模型 `prior_time` 和首包新观测。需要模型先验的评分要求初值时刻与序列开始一致，不能把旧 seed 随分段平移。市场拟合只消费实际收到的字段；Mark/BBO 差值是各自最近收到值构成的异步信息坐标，其拟合不证明同步物理价格或连续观测密度已识别。
 
 可配置 order_lots、层级/价格支持、ladder_spacings 等并不证明全合法动作覆盖；节点/容量不足不得缩成一手或删正概率 outcome。joint.reduce 仅在所声明 scope 下生成受限 IOC 减险 law；参数 provenance 不构成未来经济资格。旧 exit_ticks/failed_exit_probability/failed_exit_ticks 的诊断字段不构成 Joint 的终端 g。
 
@@ -75,7 +79,7 @@ JointExitContract 在同 K 下选择固定可观察 g。dispose_until=Tg 是有�
 - ReplaceObservedModel 从保留因果历史以新模型亲自重滤，再验证当前状态及原 T/g 后原子替换。待发普通风险命令必须先按原决策完成或撤回；现有订单/UNKNOWN、已用资源及观察身份必须迁移相容。无法相容则拒绝，保护职责继续。
 - 不能改 checkpoint/release 的版本号、删 WAL、清 prior 或等待固定 warmup 来获得资格。旧 schema 原始证据保留；完整历史重过滤或严格有界迁移有依据后才处理升级。
 
-当前常量为 State schema 23 / Release schema 10 / Joint law schema 3 / builder v8，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
+当前常量为 State schema 23 / Release schema 10 / Joint law schema 3 / builder v10，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
 
 模型故障、源缺口、未知历史、OutOfDomain、ComputeDeadline、AuthorizationDenied、EconomicWait 和 ProtectiveActionRequired 分别记录；不能把零新单统称无机会。更换文件、配置或重连不会自动清除 ModelFault。
 

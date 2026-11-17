@@ -332,7 +332,8 @@ enum Mode {
     },
     /// Offline forward scoring and real-account KPIs (V_all, maker share,
     /// fees, net trading wealth, e_all, markouts) from the own-order
-    /// learning evidence in --dir; the contract comes from --config.
+    /// learning evidence in --dir, recomputed against the complete retained
+    /// Core WAL and account contract from --config.
     #[cfg(feature = "offline-tools")]
     LearningReport {
         #[arg(long)]
@@ -1038,8 +1039,12 @@ fn run_cli(cli: Cli) -> Result<()> {
         #[cfg(feature = "offline-tools")]
         Mode::LearningReport { config, dir } => {
             let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            let report =
-                exchange_connectors::learning_report::report(&config.binding.contract, dir)?;
+            let report = exchange_connectors::learning_report::report(
+                &config.binding.contract,
+                dir,
+                &config.core_wal,
+                config.maximum_record_bytes,
+            )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
         #[cfg(feature = "offline-tools")]

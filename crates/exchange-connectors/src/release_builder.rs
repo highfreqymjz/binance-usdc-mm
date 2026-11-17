@@ -746,6 +746,7 @@ impl Generator {
         self.validate_joint_seed_prices()?;
         Ok(Spec {
             time_origin_ns: self.time_origin_ns,
+            prior_time: joint.seed.time,
             features: self.features(),
             observation: self.observation(),
             initial: State {
@@ -2320,10 +2321,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v9:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}+official-mark+independent-bbo",
+            "builder-v10:quote-edge-ranks{}+hawkes-memory+depth-imbalance{}+official-mark+independent-bbo",
             g.levels, g.imbalance_levels
         ),
-        observation_version: "builder-v9:causal-joint+official-mark+independent-bbo".into(),
+        observation_version:
+            "builder-v10:source-receipts+causal-joint+official-mark+independent-bbo".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -2482,6 +2484,27 @@ fn series(dataset: &Dataset, axis: usize, split: f64) -> Vec<Vec<(f64, f64)>> {
         .collect()
 }
 
+/// A canonical initial value is usable as known context only when its source
+/// packets are retained and precede the snapshot. It is not a new receipt.
+fn initial_known_feature(
+    sequence: &mm_core::joint::observed_training::Sequence,
+    axis: usize,
+) -> Option<(u64, f64)> {
+    let snapshot = &sequence.initial_snapshot;
+    let sources = snapshot.sources.get(axis)?;
+    if sources.is_empty()
+        || sources
+            .iter()
+            .any(|source| source.receive_ns > snapshot.sampled_ns)
+    {
+        return None;
+    }
+    Some((
+        sources.iter().map(|source| source.receive_ns).max()?,
+        snapshot.canonical_values.get(axis).copied().flatten()?,
+    ))
+}
+
 fn book_edge_series(
     dataset: &Dataset,
     mark: usize,
@@ -2492,26 +2515,33 @@ fn book_edge_series(
     dataset
         .sequences
         .iter()
-        .zip(&dataset.annotations)
-        .map(|(sequence, notes)| {
-            sequence
-                .received
-                .iter()
-                .zip(notes)
-                .filter(|(record, note)| {
-                    record.end <= end
-                        && mm_core::observation::kinds(&note.signature)
-                            .split('+')
-                            .any(|kind| {
-                                kind == "mark" || kind == "book_delta" || kind == "book_snapshot"
-                            })
-                })
-                .filter_map(|(record, _)| {
-                    let mark = record.features.get(mark).copied().flatten()?;
-                    let best = record.features.get(best).copied().flatten()?;
-                    Some((record.end, f64::from(side) * (mark - best)))
-                })
-                .collect()
+        .map(|sequence| {
+            // This is the actual last-received information coordinate. Mark
+            // and depth packets arrive asynchronously; absence of an axis in
+            // a packet is not a fresh observation of its cached value. Never
+            // fill an earlier sample using a later packet or another segment.
+            // Its OU fit is not a simultaneous physical-price covariance law.
+            let mut last_mark = initial_known_feature(sequence, mark);
+            let mut last_best = initial_known_feature(sequence, best);
+            let mut path = Vec::new();
+            for record in sequence.received.iter().filter(|record| record.end <= end) {
+                let mark_update = record.features.get(mark).copied().flatten();
+                let best_update = record.features.get(best).copied().flatten();
+                if let Some(value) = mark_update {
+                    last_mark = Some((record.receipt.receive_ns, value));
+                }
+                if let Some(value) = best_update {
+                    last_best = Some((record.receipt.receive_ns, value));
+                }
+                if (mark_update.is_some() || best_update.is_some())
+                    && let (Some((mark_ns, mark)), Some((best_ns, best))) = (last_mark, last_best)
+                    && mark_ns <= record.receipt.receive_ns
+                    && best_ns <= record.receipt.receive_ns
+                {
+                    path.push((record.end, f64::from(side) * (mark - best)));
+                }
+            }
+            path
         })
         .collect()
 }
@@ -2532,6 +2562,7 @@ pub fn calibrate(
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
     }
+    dataset.validate()?;
     crate::release_calibration::validate_dataset_clock(&dataset)?;
     if dataset.spec.time_origin_ns != g.time_origin_ns {
         return Err("training dataset and generator have different fixed time origins".into());
@@ -2548,7 +2579,7 @@ pub fn calibrate(
         .ok_or("dataset too short for a train/held-out split")?;
     let mut caveats = vec![
         "own-order queue position and command delays are a finite hypothesis grid around declared priors (the hidden states; the online filter learns b(θ) from own fills, no-fill survival and receipts); the post-fill displacement is a declared prior; none is identified by public data, so the release is diagnostic and admits no new risk".to_string(),
-        "official Mark and independent BestBid/BestAsk persist in every execution mode; fitted book-edge OU dynamics transform into BBO with the same Mark factor. Live quote edges retain their submitted-price anchor; empty edges derive from Mark and BBO. Independent book-edge residual noise is an explicit declared-law assumption, not a full depth stochastic certificate".to_string(),
+        "book-edge fitting uses the causal last-received Mark/BBO information coordinate, updating only on an actual receipt of either source and never carrying across a coverage segment. Source timestamps remain in the dataset; this asynchronous series does not identify simultaneous latent prices, their covariance or a continuous physical observation law. The builder's OU/BBO and independent residual-noise assumptions remain unqualified. Live quote edges retain submitted-price anchors".to_string(),
         "source gaps are unknown evidence; survival cannot stand for missing observations, and historical reconstruction requires actual coverage or explicit unobserved propagation and reconciliation".to_string(),
         "production generation builds the reachable joint value from its actual posterior seed; dense queue/delay/action sensitivity solves are not run or treated as error bounds".to_string(),
         "path-loss resource (A1–D2 review, D1): the recursion r' = r − c(fill) is time-consistent and charges fill costs only; the total marked-wealth risk is bounded by the Core instead: after every event it latches liquidation_loss_limit (a Reduce exit) at the first crossing of the mandate's maximum loss by marked loss plus the contract's exit reserve on the open position; the exit reserve is declared, not a proven bound on the realized exit".to_string(),
@@ -2604,11 +2635,7 @@ pub fn calibrate(
                     .map(|x| (r.end, vec![x]))
             })
             .collect();
-        let initial = sequence
-            .initial_features
-            .get(imbalance_axis)
-            .copied()
-            .flatten();
+        let initial = initial_known_feature(sequence, imbalance_axis).map(|(_, value)| value);
         let mut path = Vec::with_capacity(observed.len() + 1);
         if let Some(x) = initial {
             path.push((sequence.start, vec![x]));
@@ -2984,7 +3011,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v9:dataset={}:plan={}:report={}",
+        "builder-v10:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

@@ -511,7 +511,7 @@ fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
 /// are never repaired by subtracting an origin after precision has been lost.
 pub(crate) fn validate_dataset_clock(dataset: &Dataset) -> Result<()> {
     use mm_core::joint::belief_qvi::model_instant_ns;
-    dataset.spec.validate()?;
+    dataset.validate()?;
     for sequence in &dataset.sequences {
         let mut previous = model_instant_ns(dataset.spec.time_origin_ns, sequence.start)?;
         for record in &sequence.received {
@@ -1366,6 +1366,7 @@ mod timestamp_tests {
         // Schema-only fixed inputs: no market samples, replay, or fit.
         let spec_json = serde_json::json!({
             "time_origin_ns": 1_800_000_000_000_000_000_u64,
+            "prior_time": 0.0,
             "features": [],
             "observation": [],
             "initial": {"mode": 0, "coordinates": []},
@@ -1390,7 +1391,9 @@ mod timestamp_tests {
         );
 
         let old_dataset = serde_json::json!({
-            "format": "mm-training-dataset-v1",
+            "format": "mm-training-dataset-v2",
+            "receipt_audit": [],
+            "wire_payloads": {},
             "source_kind": "schema-only",
             "symbol": "",
             "inputs": [],

@@ -2874,8 +2874,9 @@ impl Artifact {
     pub fn observation_rules(&self) -> &[FeatureObservation] {
         &self.binding.observation
     }
-    /// Received value of every bound feature; None for unobserved resources.
-    /// The offline exporter records exactly these values with each batch.
+    /// Current canonical value of every bound feature; None for latent resources.
+    /// The exporter retains this context separately and masks each packet's
+    /// actual measurements so cached source values are not scored again.
     pub fn observed_features(
         &self,
         state: &EngineState,

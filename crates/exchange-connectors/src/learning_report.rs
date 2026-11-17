@@ -6,13 +6,168 @@ use crate::Result;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader},
     path::Path,
 };
 const MAXIMUM_REPORT_IDENTITIES: usize = 262_144;
 
-pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Value> {
-    let files = crate::learning_store::files(dir)?;
+/// Recompute the retained evidence through the original Core transition path
+/// before reporting it. All Core WAL segments from Initialize are required;
+/// a checkpoint cannot reconstruct the observations omitted by a missing part.
+pub fn report(
+    contract: &mm_core::contracts::Contract,
+    dir: &Path,
+    core_wal: &Path,
+    maximum_record_bytes: usize,
+) -> Result<Value> {
+    let verified = verify_core_history(contract, dir, core_wal, maximum_record_bytes)?;
+    let mut report = summarize_archive(contract, dir)?;
+    if report["archive_sha256"] != verified["archive_sha256"] {
+        return Err("learning archive changed between Core recomputation and reporting".into());
+    }
+    report["core_recomputation"] = verified;
+    Ok(report)
+}
+
+fn verify_core_history(
+    contract: &mm_core::contracts::Contract,
+    dir: &Path,
+    core_wal: &Path,
+    maximum_record_bytes: usize,
+) -> Result<Value> {
+    use mm_core::{
+        engine::Engine,
+        journal::{Journal, TailPolicy},
+    };
+    if maximum_record_bytes == 0 {
+        return Err("learning verification needs a positive Core record capacity".into());
+    }
+    contract.validate()?;
+    // Freeze the complete archive's cut before replay. A batch can contain no
+    // semantic records, so the next record alone cannot identify its endpoint.
+    let mut frozen = crate::learning_store::RecordReader::open(dir)?;
+    while frozen.next_record()?.is_some() {}
+    let watermark = frozen
+        .watermark()
+        .cloned()
+        .ok_or("learning archive lacks a durable Core batch watermark")?;
+    let archive_sha256 = frozen.sha256();
+    let mut archive = crate::learning_store::RecordReader::open(dir)?;
+    let mut expected = archive.next_record()?;
+    let mut pending = Vec::new();
+    let mut checked = 0u64;
+    let mut scored = 0u64;
+    let mut predictions = 0u64;
+    let mut covered_contract = None;
+    let state = Engine::inspect_history(
+        core_wal,
+        maximum_record_bytes,
+        TailPolicy::Strict,
+        |wal_sequence, before, event, after| {
+            // Preserve the initialization contract even if the archive cut is
+            // record 1. Later live contract updates beyond the cut are unrelated
+            // to the archived evidence being reported.
+            if covered_contract.is_none() {
+                covered_contract = Some(before.config.contract.clone());
+            }
+            if wal_sequence > watermark.sequence {
+                if expected.is_some() {
+                    return Err(
+                        "learning archive contains records beyond its frozen Core cut".into(),
+                    );
+                }
+                return Ok(());
+            }
+            covered_contract = Some(after.config.contract.clone());
+            // inspect_history applies the original State::apply_inner, including
+            // apply_joint_evidence -> condition_joint_observation. The scores and
+            // posterior below therefore come from executing the installed law
+            // again, not from trusting any archived score or posterior hash.
+            for actual in mm_core::learning::records(before, event, after, &mut pending) {
+                let kind = actual["kind"].as_str().unwrap_or("unknown");
+                if kind == "learning_gap" {
+                    return Err(format!(
+                        "Core recomputation has an evidence gap at WAL record {wal_sequence}"
+                    ));
+                }
+                let saved = expected.take().ok_or_else(|| {
+                    format!("learning archive omits recomputed {kind} at WAL record {wal_sequence}")
+                })?;
+                if saved != actual {
+                    return Err(format!(
+                        "learning record differs from Core recomputation at WAL record {wal_sequence} ({kind})"
+                    ));
+                }
+                checked += 1;
+                predictions += u64::from(kind.starts_with("prediction_"));
+                scored += u64::from(kind == "prediction_scored");
+                expected = archive.next_record()?;
+            }
+            if wal_sequence == watermark.sequence && expected.is_some() {
+                return Err("learning archive contains records beyond its frozen Core cut".into());
+            }
+            Ok(())
+        },
+    )?;
+    if expected.is_some() {
+        return Err("learning archive contains records absent from retained Core history".into());
+    }
+    if archive.sha256() != archive_sha256 || archive.watermark() != Some(&watermark) {
+        return Err("learning archive changed between cut capture and Core recomputation".into());
+    }
+    // The report's units must describe the account whose Core chain was used.
+    let actual = covered_contract.as_ref().unwrap_or(&state.config.contract);
+    if contract.identity != actual.identity
+        || serde_json::to_value(contract.units()).map_err(|e| e.to_string())?
+            != serde_json::to_value(actual.units()).map_err(|e| e.to_string())?
+        || contract.money_decimals != actual.money_decimals
+        || contract.notional_multiplier()? != actual.notional_multiplier()?
+    {
+        return Err(
+            "learning report contract disagrees with canonical Core identity or money units".into(),
+        );
+    }
+    // Bind the archive's coverage endpoint to the actual chain, including when
+    // its final batch had no semantic records. Journal handles normal rotation;
+    // strict reading never repairs or writes any part of the source history.
+    let mut chain =
+        Journal::reader_with_policy(core_wal, maximum_record_bytes, TailPolicy::Strict)?;
+    let mut matched = false;
+    while let Some(record) = chain.next() {
+        let record = record?;
+        if record.sequence == watermark.sequence {
+            let hash: String = chain.head().1.iter().map(|b| format!("{b:02x}")).collect();
+            if hash != watermark.chain_hash {
+                return Err(
+                    "learning coverage watermark belongs to a different Core WAL chain".into(),
+                );
+            }
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        return Err("learning coverage watermark is not retained in the Core WAL".into());
+    }
+    Ok(json!({
+        "archive_sha256":archive_sha256,
+        "core_wal":core_wal,
+        "through":watermark,
+        "canonical_history_verified":true,
+        "recomputed_records":checked,
+        "recomputed_prediction_records":predictions,
+        "recomputed_scored_observations":scored,
+        "joint_prediction_recomputation_verified":scored > 0,
+        "model_qualification":"Unknown",
+        "economic_qualification":"Unknown",
+        "scope":"Exact retained Core event application and derived learning-record equality, including the installed joint likelihood and posterior. No new statistical, numerical, action-support or economic certificate is inferred."
+    }))
+}
+
+// Internal aggregation phase; the public entry point always requires the
+// canonical recomputation above before exposing a report.
+fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Value> {
+    let mut archive = crate::learning_store::RecordReader::open(dir)?;
+    let files = archive.file_count();
     let money = 10_f64.powi(i32::from(contract.money_decimals));
     let mut ledger = mm_core::ledger::Ledger::with_contract(contract, 0)?;
     let mut decisions: BTreeMap<u64, Value> = BTreeMap::new();
@@ -28,195 +183,166 @@ pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Val
     let mut v_all = 0i128;
     let mut last_mark: Option<(u64, i64)> = None;
     let mut last_fill_ns = 0;
-    let mut batches = crate::learning_store::BatchReader::default();
     let mut predictions = PredictionReport::default();
-    for file in &files {
-        let input = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        if input.metadata().map_err(|e| e.to_string())?.len()
-            > crate::learning_store::MAXIMUM_FILE_BYTES
-        {
-            return Err("learning report segment exceeds capacity".into());
-        }
-        let mut reader = BufReader::new(input);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if reader
-                .read_until(b'\n', &mut line)
-                .map_err(|e| e.to_string())?
-                == 0
-            {
-                break;
-            }
-            if line.last() != Some(&b'\n') {
-                return Err(format!("{}: torn learning evidence tail", file.display()));
-            }
-            let r: Value = serde_json::from_slice(&line)
-                .map_err(|e| format!("{}: invalid learning record: {e}", file.display()))?;
-            for r in batches.records(r)? {
-                records += 1;
-                predictions.consume(&r)?;
-                let seq = r["seq"].as_u64();
-                match r["kind"].as_str() {
-                    Some("decision") => {
-                        let seq = seq.ok_or("learning decision sequence missing")?;
-                        let d = json!({
-                            "value":r["proposal"]["decision"]["value"], "advantage":r["proposal"]["decision"]["advantage"],
-                            "choice":r["proposal"]["decision"]["choice"], "artifact":r["proposal"]["artifact_hash"],
-                        });
-                        if decisions.get(&seq).is_some_and(|old| old != &d) {
-                            return Err("conflicting learning decision identity".into());
-                        }
-                        decisions.insert(seq, d);
-                    }
-                    Some("command") => {
-                        let order = r["command"]["action"]
-                            .as_object()
-                            .and_then(|a| a.values().next())
-                            .and_then(|v| v["key"]["id"].as_u64());
-                        // A decision prepares its commands in the same committed
-                        // transition. Manual protection must not inherit the last
-                        // unrelated economic decision.
-                        if let (Some(order), Some(seq)) = (order, seq)
-                            && decisions.contains_key(&seq)
-                        {
-                            if order_decision
-                                .insert(order, seq)
-                                .is_some_and(|old| old != seq)
-                            {
-                                // A later amendment does not identify which of
-                                // two policies caused the same order's Fill.
-                                ambiguous_orders.insert(order);
-                            }
-                        }
-                    }
-                    Some("fill") | Some("fill_fee") => {
-                        let trade: mm_core::ledger::Trade =
-                            serde_json::from_value(r["trade"].clone())
-                                .map_err(|e| format!("invalid learning fill: {e}"))?;
-                        let order = r["order_id"]
-                            .as_u64()
-                            .ok_or("learning fill order missing")?;
-                        let received = r["receive_ns"]
-                            .as_u64()
-                            .ok_or("learning fill receive time missing")?;
-                        let old = trades.get(&trade.id);
-                        if old.is_none() && r["kind"] == "fill_fee" {
-                            return Err("learning fee update lacks original fill evidence".into());
-                        }
-                        if old.is_some_and(|(o, _)| *o != order) {
-                            return Err("learning fill changed order identity".into());
-                        }
-                        let delta = ledger.trade(trade.clone())?;
-                        if delta != 0 {
-                            trades.insert(trade.id, (order, received));
-                            last_fill_ns = last_fill_ns.max(received);
-                            v_all = v_all
-                                .checked_add(contract.notional(trade.price, trade.quantity)?)
-                                .ok_or("learning volume overflow")?;
-                            let decision = (!ambiguous_orders.contains(&order))
-                                .then(|| order_decision.get(&order).copied())
-                                .flatten();
-                            trade_decision.insert(trade.id, decision);
-                            if let Some(d) = decision {
-                                *decision_fills.entry(d).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                    Some("markout") | Some("markout_unavailable") => {
-                        let id = r["trade_id"]
-                            .as_u64()
-                            .ok_or("learning label trade missing")?;
-                        let h = r["horizon_s"]
-                            .as_u64()
-                            .ok_or("learning label horizon missing")?;
-                        if !mm_core::learning::MARKOUT_HORIZONS_S.contains(&h) {
-                            return Err("invalid learning label horizon".into());
-                        }
-                        if let Some(old) = labels.get(&(id, h)) {
-                            if old != &r {
-                                return Err("conflicting learning maturity label".into());
-                            }
-                            continue;
-                        }
-                        labels.insert((id, h), r.clone());
-                        if labels.len() > 4 * MAXIMUM_REPORT_IDENTITIES {
-                            return Err("learning report label capacity exceeded".into());
-                        }
-                        let &(order, filled_ns) = trades
-                            .get(&id)
-                            .ok_or("learning markout lacks fill evidence")?;
-                        if r["order_id"].as_u64() != Some(order) {
-                            return Err("learning label changed order identity".into());
-                        }
-                        if r["kind"] == "markout_unavailable" {
-                            unavailable += 1;
-                            continue;
-                        }
-                        let trade = ledger
-                            .recorded_trade(id)
-                            .ok_or("learning markout lacks ledger trade")?;
-                        let mark = r["mark_price_atoms"]
-                            .as_i64()
-                            .ok_or("learning mark price missing")?;
-                        let received = r["mark_receive_ns"]
-                            .as_u64()
-                            .ok_or("learning mark receive time missing")?;
-                        let due = filled_ns
-                            .checked_add(
-                                h.checked_mul(1_000_000_000)
-                                    .ok_or("markout horizon overflow")?,
-                            )
-                            .ok_or("markout time overflow")?;
-                        if mark <= 0
-                            || received < due
-                            || r["side"].as_i64() != Some(trade.side)
-                            || r["fill_price"].as_i64() != Some(trade.price)
-                            || r["order_id"].as_u64() != Some(order)
-                        {
-                            return Err("learning markout conflicts with its fill or time".into());
-                        }
-                        // Current labels must carry the complete timing identity.
-                        if r["due_ns"].as_u64() != Some(due)
-                            || r["observation_delay_ns"].as_u64() != Some(received - due)
-                            || r["sampling"] != "first_observed_mark_at_or_after_horizon"
-                        {
-                            return Err(
-                                "learning markout timing schema is incomplete or invalid".into()
-                            );
-                        }
-                        let bp = trade.side as f64 * (mark as f64 - trade.price as f64)
-                            / trade.price as f64
-                            * 1e4;
-                        let e = markouts.entry(h).or_insert((0.0, 0, 0));
-                        e.0 += bp;
-                        e.1 += 1;
-                        e.2 = e.2.max(received - due);
-                        if let Some(Some(d)) = trade_decision.get(&id) {
-                            // One trade's several horizons are correlated labels,
-                            // not repeated independent samples of one target.
-                            let e = fill_markouts.entry((*d, h)).or_insert((0.0, 0));
-                            e.0 += bp;
-                            e.1 += 1;
-                        }
-                        if last_mark.is_none_or(|(time, _)| received >= time) {
-                            last_mark = Some((received, mark));
-                        }
-                    }
-                    Some("learning_gap") => gaps += 1,
-                    _ => {}
+    while let Some(r) = archive.next_record()? {
+        records += 1;
+        predictions.consume(&r)?;
+        let seq = r["seq"].as_u64();
+        match r["kind"].as_str() {
+            Some("decision") => {
+                let seq = seq.ok_or("learning decision sequence missing")?;
+                let d = json!({
+                    "value":r["proposal"]["decision"]["value"], "advantage":r["proposal"]["decision"]["advantage"],
+                    "choice":r["proposal"]["decision"]["choice"], "artifact":r["proposal"]["artifact_hash"],
+                });
+                if decisions.get(&seq).is_some_and(|old| old != &d) {
+                    return Err("conflicting learning decision identity".into());
                 }
-                if trades.len() > MAXIMUM_REPORT_IDENTITIES
-                    || decisions.len() > MAXIMUM_REPORT_IDENTITIES
-                    || order_decision.len() > MAXIMUM_REPORT_IDENTITIES
-                    || labels.len() > 4 * MAXIMUM_REPORT_IDENTITIES
+                decisions.insert(seq, d);
+            }
+            Some("command") => {
+                let order = r["command"]["action"]
+                    .as_object()
+                    .and_then(|a| a.values().next())
+                    .and_then(|v| v["key"]["id"].as_u64());
+                // A decision prepares its commands in the same committed
+                // transition. Manual protection must not inherit the last
+                // unrelated economic decision.
+                if let (Some(order), Some(seq)) = (order, seq)
+                    && decisions.contains_key(&seq)
                 {
-                    return Err(
-                    "learning report identity capacity exceeded; select a bounded evidence period"
-                        .into(),
-                );
+                    if order_decision
+                        .insert(order, seq)
+                        .is_some_and(|old| old != seq)
+                    {
+                        // A later amendment does not identify which of
+                        // two policies caused the same order's Fill.
+                        ambiguous_orders.insert(order);
+                    }
                 }
             }
+            Some("fill") | Some("fill_fee") => {
+                let trade: mm_core::ledger::Trade = serde_json::from_value(r["trade"].clone())
+                    .map_err(|e| format!("invalid learning fill: {e}"))?;
+                let order = r["order_id"]
+                    .as_u64()
+                    .ok_or("learning fill order missing")?;
+                let received = r["receive_ns"]
+                    .as_u64()
+                    .ok_or("learning fill receive time missing")?;
+                let old = trades.get(&trade.id);
+                if old.is_none() && r["kind"] == "fill_fee" {
+                    return Err("learning fee update lacks original fill evidence".into());
+                }
+                if old.is_some_and(|(o, _)| *o != order) {
+                    return Err("learning fill changed order identity".into());
+                }
+                let delta = ledger.trade(trade.clone())?;
+                if delta != 0 {
+                    trades.insert(trade.id, (order, received));
+                    last_fill_ns = last_fill_ns.max(received);
+                    v_all = v_all
+                        .checked_add(contract.notional(trade.price, trade.quantity)?)
+                        .ok_or("learning volume overflow")?;
+                    let decision = (!ambiguous_orders.contains(&order))
+                        .then(|| order_decision.get(&order).copied())
+                        .flatten();
+                    trade_decision.insert(trade.id, decision);
+                    if let Some(d) = decision {
+                        *decision_fills.entry(d).or_insert(0) += 1;
+                    }
+                }
+            }
+            Some("markout") | Some("markout_unavailable") => {
+                let id = r["trade_id"]
+                    .as_u64()
+                    .ok_or("learning label trade missing")?;
+                let h = r["horizon_s"]
+                    .as_u64()
+                    .ok_or("learning label horizon missing")?;
+                if !mm_core::learning::MARKOUT_HORIZONS_S.contains(&h) {
+                    return Err("invalid learning label horizon".into());
+                }
+                if let Some(old) = labels.get(&(id, h)) {
+                    if old != &r {
+                        return Err("conflicting learning maturity label".into());
+                    }
+                    continue;
+                }
+                labels.insert((id, h), r.clone());
+                if labels.len() > 4 * MAXIMUM_REPORT_IDENTITIES {
+                    return Err("learning report label capacity exceeded".into());
+                }
+                let &(order, filled_ns) = trades
+                    .get(&id)
+                    .ok_or("learning markout lacks fill evidence")?;
+                if r["order_id"].as_u64() != Some(order) {
+                    return Err("learning label changed order identity".into());
+                }
+                if r["kind"] == "markout_unavailable" {
+                    unavailable += 1;
+                    continue;
+                }
+                let trade = ledger
+                    .recorded_trade(id)
+                    .ok_or("learning markout lacks ledger trade")?;
+                let mark = r["mark_price_atoms"]
+                    .as_i64()
+                    .ok_or("learning mark price missing")?;
+                let received = r["mark_receive_ns"]
+                    .as_u64()
+                    .ok_or("learning mark receive time missing")?;
+                let due = filled_ns
+                    .checked_add(
+                        h.checked_mul(1_000_000_000)
+                            .ok_or("markout horizon overflow")?,
+                    )
+                    .ok_or("markout time overflow")?;
+                if mark <= 0
+                    || received < due
+                    || r["side"].as_i64() != Some(trade.side)
+                    || r["fill_price"].as_i64() != Some(trade.price)
+                    || r["order_id"].as_u64() != Some(order)
+                {
+                    return Err("learning markout conflicts with its fill or time".into());
+                }
+                // Current labels must carry the complete timing identity.
+                if r["due_ns"].as_u64() != Some(due)
+                    || r["observation_delay_ns"].as_u64() != Some(received - due)
+                    || r["sampling"] != "first_observed_mark_at_or_after_horizon"
+                {
+                    return Err("learning markout timing schema is incomplete or invalid".into());
+                }
+                let bp = trade.side as f64 * (mark as f64 - trade.price as f64)
+                    / trade.price as f64
+                    * 1e4;
+                let e = markouts.entry(h).or_insert((0.0, 0, 0));
+                e.0 += bp;
+                e.1 += 1;
+                e.2 = e.2.max(received - due);
+                if let Some(Some(d)) = trade_decision.get(&id) {
+                    // One trade's several horizons are correlated labels,
+                    // not repeated independent samples of one target.
+                    let e = fill_markouts.entry((*d, h)).or_insert((0.0, 0));
+                    e.0 += bp;
+                    e.1 += 1;
+                }
+                if last_mark.is_none_or(|(time, _)| received >= time) {
+                    last_mark = Some((received, mark));
+                }
+            }
+            Some("learning_gap") => gaps += 1,
+            _ => {}
+        }
+        if trades.len() > MAXIMUM_REPORT_IDENTITIES
+            || decisions.len() > MAXIMUM_REPORT_IDENTITIES
+            || order_decision.len() > MAXIMUM_REPORT_IDENTITIES
+            || labels.len() > 4 * MAXIMUM_REPORT_IDENTITIES
+        {
+            return Err(
+                "learning report identity capacity exceeded; select a bounded evidence period"
+                    .into(),
+            );
         }
     }
     let mut fee_atoms = 0i128;
@@ -257,7 +383,7 @@ pub fn report(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Val
             "censored":Value::Null})
     }).collect();
     Ok(json!({
-        "files":files.len(),"records":records,
+        "files":files,"records":records,"archive_sha256":archive.sha256(),
         "kpi":{"fills":trades.len(),"maker_share":Value::Null,
             "maker_share_status":"NotVerified: learning records lack the venue maker flag",
             "v_all":volume,"fees":if ledger.missing_fees()==0 {Some(fee_atoms as f64/money+fee_residual as f64/1e18)} else {None},
@@ -617,6 +743,147 @@ impl PredictionReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn report_recomputes_core_records_at_the_archive_cut_and_refuses_changed_evidence() {
+        use mm_core::engine::{Engine, Event};
+        let (_, fixture) = mm_core::checkpoint::decode_checked(include_bytes!(
+            "../../mm-core/tests/fixtures/state-v23.ckpt"
+        ))
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let wal = directory.path().join("core.wal");
+        let mut engine = Engine::create(&wal, fixture.config.clone(), 1 << 20).unwrap();
+        let (sequence, chain_hash) = engine.learning_watermark().unwrap();
+        let initialization_cut = crate::learning_store::CoreWatermark {
+            sequence,
+            chain_hash,
+        };
+        // Zero-valued accounting inputs exercise the real durable Core path;
+        // they do not fabricate orders, fills, market samples or profitability.
+        engine
+            .apply(Event::Cash {
+                id: "fixed-accounting-identity".into(),
+                delta: 0,
+                residual: 0,
+                capital: false,
+            })
+            .unwrap();
+        let rows = engine.take_learning();
+        assert_eq!(rows.len(), 1);
+        let (sequence, chain_hash) = engine.learning_watermark().unwrap();
+        let cut = crate::learning_store::CoreWatermark {
+            sequence,
+            chain_hash,
+        };
+        let archive = directory.path().join("learning");
+        let mut store = crate::learning_store::Store::open(archive.clone(), 1).unwrap();
+        store.append_through(&rows, None, &cut).unwrap();
+        engine
+            .apply(Event::Cash {
+                id: "after-archive-cut".into(),
+                delta: 0,
+                residual: 0,
+                capital: false,
+            })
+            .unwrap();
+        engine.learning_watermark().unwrap();
+        let result = report(&fixture.config.contract, &archive, &wal, 1 << 20).unwrap();
+        assert_eq!(result["core_recomputation"]["recomputed_records"], 1);
+        assert_eq!(
+            result["core_recomputation"]["joint_prediction_recomputation_verified"],
+            false
+        );
+        assert_eq!(
+            result["core_recomputation"]["model_qualification"],
+            "Unknown"
+        );
+        // A complete empty archive covers only Initialize, even when the live
+        // history has later records. Putting those later cash rows into a
+        // checksummed early batch must never extend its declared coverage.
+        let empty = directory.path().join("initialization-only");
+        let mut empty_store = crate::learning_store::Store::open(empty.clone(), 1).unwrap();
+        empty_store
+            .append_through(&[], None, &initialization_cut)
+            .unwrap();
+        assert_eq!(
+            report(&fixture.config.contract, &empty, &wal, 1 << 20).unwrap()["core_recomputation"]
+                ["recomputed_records"],
+            0
+        );
+        let outside = directory.path().join("rows-beyond-cut");
+        let mut outside_store = crate::learning_store::Store::open(outside.clone(), 1).unwrap();
+        outside_store
+            .append_through(&rows, None, &initialization_cut)
+            .unwrap();
+        assert!(
+            report(&fixture.config.contract, &outside, &wal, 1 << 20)
+                .unwrap_err()
+                .contains("beyond its frozen Core cut")
+        );
+        // Empty terminal batches and exact duplicate batches add no sample.
+        store.append_through(&[], Some(&cut), &cut).unwrap();
+        let file = crate::learning_store::files(&archive).unwrap().remove(0);
+        let bytes = std::fs::read(&file).unwrap();
+        let last = bytes.split_inclusive(|b| *b == b'\n').last().unwrap();
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(last)
+            .unwrap();
+        assert_eq!(
+            report(&fixture.config.contract, &archive, &wal, 1 << 20).unwrap()["core_recomputation"]
+                ["recomputed_records"],
+            1
+        );
+
+        let mut later_contract = fixture.config.contract.clone();
+        later_contract.identity.rules_version += 1;
+        later_contract.limits.version = later_contract.identity.rules_version;
+        if let Some(limits) = later_contract.market_limits.as_mut() {
+            limits.version = later_contract.identity.rules_version;
+        }
+        engine
+            .apply(Event::ContractChanged {
+                contract: Box::new(later_contract),
+            })
+            .unwrap();
+        engine.learning_watermark().unwrap();
+        assert!(report(&fixture.config.contract, &archive, &wal, 1 << 20).is_ok());
+
+        let mut other_contract = fixture.config.contract.clone();
+        other_contract.identity.account = "another-account".into();
+        if let Some(fees) = other_contract.fee_schedule.as_mut() {
+            fees.account = other_contract.identity.account.clone();
+        }
+        assert!(report(&other_contract, &archive, &wal, 1 << 20).is_err());
+        assert!(
+            report(
+                &fixture.config.contract,
+                &archive,
+                &directory.path().join("missing.wal"),
+                1 << 20
+            )
+            .is_err()
+        );
+        for (name, records) in [
+            ("omitted", vec![]),
+            ("altered", {
+                let mut altered = rows.clone();
+                altered[0]["delta"] = json!(1);
+                altered
+            }),
+        ] {
+            let path = directory.path().join(name);
+            let mut store = crate::learning_store::Store::open(path.clone(), 1).unwrap();
+            // Fresh valid archive checksums cannot conceal semantic changes.
+            store.append_through(&records, None, &cut).unwrap();
+            let error = report(&fixture.config.contract, &path, &wal, 1 << 20).unwrap_err();
+            assert!(error.contains("recomput"), "{error}");
+        }
+    }
+
     fn contract() -> mm_core::contracts::Contract {
         let c: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/binance-core-config.json"
@@ -762,7 +1029,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let r = report(&contract(), dir.path()).unwrap();
+        let r = summarize_archive(&contract(), dir.path()).unwrap();
         assert_eq!(r["kpi"]["fills"], 1);
         assert_eq!(r["kpi"]["open_position_atoms"], "2");
         assert_eq!(r["kpi"]["unknown_fee_fills"], 0);
@@ -789,7 +1056,7 @@ mod tests {
         let mut store = crate::learning_store::Store::open(dir.path().into(), 1).unwrap();
         store.append_through(&[fill], None, &first).unwrap();
         store.append_through(&[fee], Some(&first), &next).unwrap();
-        let r = report(&contract(), dir.path()).unwrap();
+        let r = summarize_archive(&contract(), dir.path()).unwrap();
         assert_eq!(r["kpi"]["fills"], 1);
         assert_eq!(r["kpi"]["fees"], json!(0.0003));
         assert_eq!(r["records"], 2);
@@ -815,7 +1082,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            report(&contract(), dir.path())
+            summarize_archive(&contract(), dir.path())
                 .unwrap_err()
                 .contains("timing schema")
         );
@@ -832,7 +1099,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(report(&contract(), current.path()).is_ok());
+        assert!(summarize_archive(&contract(), current.path()).is_ok());
         use std::io::Write;
         std::fs::OpenOptions::new()
             .append(true)
@@ -840,7 +1107,7 @@ mod tests {
             .unwrap()
             .write_all(b"{")
             .unwrap();
-        assert!(report(&contract(), current.path()).is_err());
+        assert!(summarize_archive(&contract(), current.path()).is_err());
     }
     #[test]
     fn markout_horizons_and_amended_order_attribution_remain_separate() {
@@ -872,7 +1139,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let result = report(&contract(), dir.path()).unwrap();
+        let result = summarize_archive(&contract(), dir.path()).unwrap();
         let first = &result["decisions"][0];
         assert_eq!(first["fills"], 1);
         assert_eq!(

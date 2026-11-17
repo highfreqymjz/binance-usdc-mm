@@ -466,6 +466,92 @@ impl BatchReader {
         Ok(batch.records)
     }
 }
+/// Bounded, read-only traversal of the retained learning archive. Each file is
+/// read only through its observed length; batch identity/lineage is checked
+/// before any semantic record is exposed. No pending index is trusted as data.
+pub(crate) struct RecordReader {
+    paths: std::vec::IntoIter<PathBuf>,
+    file_count: usize,
+    current: Option<(PathBuf, BufReader<std::io::Take<File>>)>,
+    records: std::vec::IntoIter<serde_json::Value>,
+    batches: BatchReader,
+    hash: Sha256,
+    total_bytes: u64,
+}
+impl RecordReader {
+    pub(crate) fn open(directory: &Path) -> Result<Self> {
+        let paths = files(directory)?;
+        Ok(Self {
+            file_count: paths.len(),
+            paths: paths.into_iter(),
+            current: None,
+            records: Vec::new().into_iter(),
+            batches: BatchReader::default(),
+            hash: Sha256::new(),
+            total_bytes: 0,
+        })
+    }
+    pub(crate) fn file_count(&self) -> usize {
+        self.file_count
+    }
+    pub(crate) fn watermark(&self) -> Option<&CoreWatermark> {
+        self.batches.watermark.as_ref()
+    }
+    pub(crate) fn sha256(&self) -> String {
+        format!("{:x}", self.hash.clone().finalize())
+    }
+    pub(crate) fn next_record(&mut self) -> Result<Option<serde_json::Value>> {
+        loop {
+            if let Some(record) = self.records.next() {
+                return Ok(Some(record));
+            }
+            if self.current.is_none() {
+                let Some(path) = self.paths.next() else {
+                    return Ok(None);
+                };
+                let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let metadata = file.metadata().map_err(|e| e.to_string())?;
+                let bytes = metadata.len();
+                self.total_bytes = self
+                    .total_bytes
+                    .checked_add(bytes)
+                    .ok_or("learning archive size overflow")?;
+                if !metadata.is_file()
+                    || bytes > MAXIMUM_FILE_BYTES
+                    || self.total_bytes > MAXIMUM_TOTAL_BYTES
+                {
+                    return Err("learning archive file/type/byte capacity exceeded".into());
+                }
+                self.current = Some((path, BufReader::new(file.take(bytes))));
+            }
+            let (path, reader) = self.current.as_mut().unwrap();
+            let mut line = Vec::new();
+            if reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| e.to_string())?
+                == 0
+            {
+                // A concurrent truncation cannot turn missing committed bytes
+                // into a clean end of the retained archive.
+                if reader.get_ref().limit() != 0 {
+                    return Err(format!(
+                        "{}: learning archive shortened while reading",
+                        path.display()
+                    ));
+                }
+                self.current = None;
+                continue;
+            }
+            if line.last() != Some(&b'\n') {
+                return Err(format!("{}: torn learning evidence tail", path.display()));
+            }
+            let batch = serde_json::from_slice(&line)
+                .map_err(|e| format!("{}: invalid learning evidence: {e}", path.display()))?;
+            self.hash.update(&line);
+            self.records = self.batches.records(batch)?.into_iter();
+        }
+    }
+}
 /// Read-only recovery; old monotonic clocks do not establish restart continuity.
 pub fn pending_markouts(directory: &Path) -> Result<Vec<mm_core::learning::PendingMarkout>> {
     match std::fs::metadata(directory) {

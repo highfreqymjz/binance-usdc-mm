@@ -81,6 +81,10 @@ pub struct ObservationTap {
 #[cfg(feature = "offline-tools")]
 #[derive(Clone, Debug)]
 pub struct TappedBatch {
+    /// The actual canonical packet that produced this observation. Training
+    /// must retain its source/receive/coverage identity alongside the features.
+    pub frame: mm_core::input::Frame,
+    pub training_exclusion: Option<String>,
     pub signature: String,
     /// None when the batch content could not be quantized.
     pub content: Option<mm_core::observation::Content>,
@@ -1130,6 +1134,8 @@ impl Session {
         } else {
             None
         };
+        #[cfg(feature = "offline-tools")]
+        let tapped_frame = self.tap.as_ref().map(|_| frame.clone());
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
@@ -1140,29 +1146,35 @@ impl Session {
         if private_frame {
             crate::stage_marks::stamp(crate::stage_marks::Mark::Private);
         }
+        #[cfg(feature = "offline-tools")]
+        if let Some(tap) = &mut self.tap {
+            tap.batches.push(TappedBatch {
+                frame: tapped_frame.ok_or("observation tap frame missing")?,
+                training_exclusion: if unsupported_query {
+                    Some("historical query lacks a joint observation contract".into())
+                } else if metadata_only {
+                    Some("metadata or historical reconstruction is not a new model sample".into())
+                } else {
+                    None
+                },
+                signature: signature.clone().ok_or("observation tap schema missing")?,
+                content: _content,
+                apply_ns,
+                causal_gap: engine
+                    .state()
+                    .public_sources
+                    .iter()
+                    .find(|(_, cursor)| cursor.identified_gap())
+                    .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap)),
+            });
+        }
         if metadata_only || unsupported_query {
             self.refresh_health(engine, apply_ns)?;
             return Ok(sequence);
         }
-        if !repeated {
-            #[cfg(feature = "offline-tools")]
-            if let Some(tap) = &mut self.tap {
-                tap.batches.push(TappedBatch {
-                    signature: signature.clone().ok_or("observation tap schema missing")?,
-                    content: _content,
-                    apply_ns,
-                    causal_gap: engine
-                        .state()
-                        .public_sources
-                        .iter()
-                        .find(|(_, cursor)| cursor.identified_gap())
-                        .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap)),
-                });
-            }
-            self.refresh_health(engine, apply_ns)?;
-            self.observe_model(engine, signature.as_deref(), apply_ns)?;
-            self.refresh_health(engine, apply_ns)?;
-        }
+        self.refresh_health(engine, apply_ns)?;
+        self.observe_model(engine, signature.as_deref(), apply_ns)?;
+        self.refresh_health(engine, apply_ns)?;
         Ok(sequence)
     }
     /// Validity is supplied by the actual request/freshness contract. An
@@ -3499,6 +3511,14 @@ mod recovery_continuity_tests {
     fn queried_cash_and_empty_history_remain_durable_without_notification_likelihood() {
         for cash in [false, true] {
             let (dir, mut engine, mut session) = fixture();
+            #[cfg(feature = "offline-tools")]
+            session.set_observation_tap(Some(ObservationTap {
+                schema: serde_json::from_value(serde_json::json!({
+                    "version": "query-audit-check"
+                }))
+                .unwrap(),
+                batches: vec![],
+            }));
             let base = engine.state().sequence;
             let original_cash = engine.state().ledger.cash_product_atoms;
             let evidence = private::PrivateEvidence {
@@ -3526,6 +3546,15 @@ mod recovery_continuity_tests {
                 .apply_history(&mut engine, &evidence, extra, 11)
                 .unwrap();
             assert_eq!(engine.state().source_sequences["private/history"].0, 2);
+            #[cfg(feature = "offline-tools")]
+            {
+                let audit = session.take_tapped();
+                assert_eq!(audit.len(), 2);
+                assert!(audit.iter().all(|batch| batch.training_exclusion.is_some()));
+                assert_eq!(audit[0].frame.source, "private/history");
+                assert_eq!(audit[0].frame.receive_ns, 10);
+                assert_eq!(audit[1].frame.receive_ns, 11);
+            }
             assert_eq!(
                 engine.state().ledger.cash_product_atoms,
                 original_cash + if cash { 7 } else { 0 }
