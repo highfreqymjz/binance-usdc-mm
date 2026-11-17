@@ -1068,10 +1068,12 @@ pub fn account_path_risk(
                     .ok_or("position overflow")?,
             )?;
             let maintenance = crate::risk::maintenance(notional, &law.brackets)?;
-            Some(contract.money_interval(
-                own.checked_sub(maintenance)
-                    .ok_or("margin buffer overflow")?,
-            )?)
+            Some(
+                contract.money_interval(
+                    own.checked_sub(maintenance)
+                        .ok_or("margin buffer overflow")?,
+                )?,
+            )
         }
     };
     crate::risk::PathRiskState::new(
@@ -2946,6 +2948,104 @@ impl Artifact {
     /// One joint evidence update, including continuous evolution, point
     /// survival/receipt and the source-specific endpoint projection. There is
     /// no separate whole-interval diffusion after the event likelihood.
+    /// Re-observe the exchange margin buffer from an account fact received
+    /// in this very receipt (final design §6.5): on every branch whose
+    /// physical position is the reconciled account position and that has no
+    /// unresolved command or unnotified fill, the buffer becomes the venue's
+    /// isolatedWallet + unrealized − maintenance, carried from the account's
+    /// mark to the branch's mark by the same isolated margin law. Later
+    /// segments are then certified again; latched hits and unknown history
+    /// are never cleared by a later observation.
+    fn reanchor_account_margin(
+        &self,
+        runtime: &JointRuntime,
+        state: &EngineState,
+        posterior: &mut JointPosterior,
+    ) -> Result<()> {
+        use crate::risk::{PathInterval, integer_interval, mul_interval};
+        let Some(contract) = runtime.law.path_risk.as_ref() else {
+            return Ok(());
+        };
+        let Some(law) = contract.isolated_margin.as_ref() else {
+            return Ok(());
+        };
+        let Some(health) = state.health.as_ref() else {
+            return Ok(());
+        };
+        if health.observed_ns != state.clock_ns
+            || state.clock_ns > health.valid_until_ns
+            || health.reconciled_position != state.ledger.position
+        {
+            return Ok(());
+        }
+        let own = health
+            .position_equity
+            .ok_or("isolated margin law on a cross-margined account")?;
+        let mark = runtime
+            .mark_wealth
+            .as_ref()
+            .ok_or("margin re-observation requires the joint mark wealth map")?;
+        let notional = state.config.contract.notional(
+            health.mark_price,
+            state
+                .ledger
+                .position
+                .checked_abs()
+                .ok_or("position overflow")?,
+        )?;
+        let observed = contract.money_interval(
+            own.checked_sub(crate::risk::maintenance(notional, &law.brackets)?)
+                .ok_or("margin buffer overflow")?,
+        )?;
+        let account_mark =
+            PathInterval::point(health.mark_price as f64 / law.price_atoms_per_tick as f64);
+        for branch in &mut posterior.branches {
+            if !branch.pending.is_empty() || !branch.commands.is_empty() {
+                continue;
+            }
+            let lots = runtime
+                .law
+                .catalog
+                .get(branch.state.mode)
+                .ok_or("joint branch mode outside the catalog")?
+                .inventory_lots;
+            let quantity = lots
+                .checked_mul(runtime.law.lot_atoms)
+                .ok_or("joint quantity overflow")?;
+            if quantity != state.ledger.position {
+                continue;
+            }
+            let branch_mark = PathInterval::point(
+                *branch
+                    .state
+                    .coordinates
+                    .get(mark.mark_axis)
+                    .ok_or("joint mark axis outside the state")?,
+            );
+            let Some(risk) = branch.path_risk.as_mut() else {
+                continue;
+            };
+            if risk.quantity_atoms != quantity {
+                continue;
+            }
+            let equity = mul_interval(
+                mul_interval(
+                    integer_interval(i128::from(lots)),
+                    PathInterval::point(mark.tick_lot_value),
+                )?,
+                crate::risk::sub_interval(branch_mark, account_mark)?,
+            )?;
+            risk.margin_buffer = Some(law.segment_margin(
+                contract,
+                quantity,
+                observed,
+                account_mark,
+                branch_mark,
+                equity,
+            )?);
+        }
+        Ok(())
+    }
     pub(crate) fn condition_joint_observation(
         &self,
         state: &EngineState,
@@ -2973,6 +3073,7 @@ impl Artifact {
                         .as_ref()
                         .ok_or("joint observation lacks execution catalog")?
                         .bind_joint_execution(state, &self.binding.features, posterior)?;
+                    self.reanchor_account_margin(runtime, state, posterior)?;
                     let source = match observation {
                         JointObservation::Public { label, .. } => Some(format!("public:{label}")),
                         JointObservation::Other { label, .. } => Some(format!("other:{}", label.split_once("=>").map_or(label.as_str(), |(base, _)| base))),
