@@ -5650,6 +5650,46 @@ impl JointKernel<'_> {
             local_error: None,
         })
     }
+    /// The same flow with the controller's own review plan δ (final design
+    /// §8.1: a = (u, δ)): the next decision is at the first observation, δ,
+    /// or the remaining horizon, whichever comes first. δ is capped by the
+    /// release's maximum review and never shortens the internal mesh below
+    /// what the kernel would use; it only adds a timer observation.
+    pub fn selected_review(
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        flow: &str,
+        review: f64,
+    ) -> Result<qvi::SparseAction<JointPosterior>> {
+        if time != state.time || !remaining.is_finite() || remaining <= 0.0 {
+            return Err("joint review action clock mismatch".into());
+        }
+        if !review.is_finite() || review <= 0.0 || review > self.maximum_review_seconds {
+            return Err("joint review plan outside the release review range".into());
+        }
+        let known = self
+            .model
+            .modes
+            .get(state.known_mode)
+            .ok_or(qvi::OUTSIDE_SUPPORT)?;
+        if !known.flows.iter().any(|f| f.id == flow)
+            || !state.branches.iter().all(|branch| {
+                self.model.modes[branch.state.mode]
+                    .flows
+                    .iter()
+                    .any(|f| f.id == flow)
+            })
+        {
+            return Err(qvi::OUTSIDE_SUPPORT.into());
+        }
+        let dt = remaining.min(review);
+        if state.time + dt <= state.time {
+            return Err("joint control time underflow".into());
+        }
+        self.wait_action(state, flow, dt)
+    }
     fn wait_action(
         &self,
         state: &JointPosterior,
