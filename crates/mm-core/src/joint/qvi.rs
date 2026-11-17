@@ -4859,6 +4859,8 @@ impl ValueFunction {
 #[serde(rename_all = "snake_case")]
 pub enum DecisionContinuation {
     JointGated,
+    /// Fixed-T Bellman window solved from the live joint posterior.
+    JointRootedWindow,
     DenseUnconstrained,
     DenseRestricted,
     DenseGated,

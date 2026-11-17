@@ -14,6 +14,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 mod alpha;
+mod window;
 use super::belief_qvi::JointAlphaChart;
 
 fn is_first_rank(rank: &usize) -> bool {
@@ -495,6 +496,30 @@ pub struct JointRuntime {
     /// full-horizon rebuild or silently interpolate across a legal-set boundary.
     #[serde(deserialize_with = "required_continuation")]
     pub continuation: Option<JointContinuation>,
+    /// Online fixed-T Bellman window rooted at the live posterior
+    /// (`window`): with it every decision is solved from the actual b(Z,Θ),
+    /// X and r over [t, min(t + seconds, T)] and no exact seed-graph lookup
+    /// is used. Without it the exact alpha `continuation` is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rooted_window: Option<RootedWindowContract>,
+}
+/// The rooted-window contract (#107 item 1; final design §4.2, §7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootedWindowContract {
+    /// Business window length H of each online solve (seconds).
+    pub seconds: f64,
+    /// Capacities of each online solve; `end` is set per decision.
+    pub options: qvi::SparseOptions,
+    /// The actual causal posterior the release was built from; activation
+    /// refilters recorded history from it, it is never a fresh prior.
+    pub seed: JointPosterior,
+    /// Certified upper bound U on the rate (money per second) at which any
+    /// admissible continuation can add expected net wealth under M; the
+    /// window-end continuation is [J_g, J_g + U (T - W)]. None: unknown,
+    /// and every window value carries an unknown error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_rate_upper: Option<f64>,
 }
 /// Fixed observable disposal policy g under the same physical kernel K.
 /// This describes a model contract, not permission to send real commands.
@@ -2252,6 +2277,11 @@ impl Artifact {
         match &self.value {
             ValueRepresentation::Dense(value) => controller::fingerprint(value),
             ValueRepresentation::Joint => {
+                if let Some(runtime) = self.joint.as_ref().filter(|j| j.rooted_window.is_some()) {
+                    // Values are solved per decision from the live posterior:
+                    // the value identity is the contract that determines them.
+                    return self.joint_contract_hash(runtime);
+                }
                 let continuation = self
                     .joint
                     .as_ref()
@@ -2285,12 +2315,14 @@ impl Artifact {
                 .last()
                 .map(|slice| slice.time)
                 .ok_or_else(|| "missing value slices".into()),
-            ValueRepresentation::Joint => self
-                .joint
-                .as_ref()
-                .and_then(|joint| joint.continuation.as_ref())
-                .map(|continuation| continuation.full.start())
-                .ok_or_else(|| qvi::OUTSIDE_SUPPORT.into()),
+            ValueRepresentation::Joint => {
+                let joint = self.joint.as_ref().ok_or("joint runtime missing")?;
+                match (&joint.rooted_window, &joint.continuation) {
+                    (Some(window), _) => Ok(window.seed.time),
+                    (None, Some(continuation)) => Ok(continuation.full.start()),
+                    (None, None) => Err(qvi::OUTSIDE_SUPPORT.into()),
+                }
+            }
         }
     }
     fn joint_observation_map(&self, runtime: &JointRuntime) -> JointObservationMap {
@@ -2645,6 +2677,9 @@ impl Artifact {
             .as_ref()
             .ok_or("joint order posterior requires execution")?
             .joint_order_bindings(state, &self.binding.features)?;
+        if let Some(window) = &runtime.rooted_window {
+            return self.joint_initialize_rooted(runtime, window, information, &order_keys, time);
+        }
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
         if self.joint_index_cache.get().is_none() {
             return Err("joint continuation was not validated at installation".into());
@@ -2664,10 +2699,112 @@ impl Artifact {
         self.check_joint_value_support(posterior)?;
         Ok(posterior.clone())
     }
+    /// Rooted-window initialization from the release's actual causal seed.
+    /// At the seed's own clock and known state the seed itself is used. Later,
+    /// a seed is carried to the current known projection only where it holds
+    /// no hidden execution state: with no own order, unresolved command,
+    /// pending notification or terminal claim in the seed or in the
+    /// authoritative account, every branch is a pure Θ hypothesis whose
+    /// physical coordinates are the known ones, so nothing hidden is erased
+    /// and the Θ masses are the seed's prior (public data does not identify
+    /// own-execution parameters). Any hidden execution state requires the
+    /// seed's exact clock or the kernel's historical refilter
+    /// (`Engine::replace_model_refiltered`), never a fresh prior.
+    fn joint_initialize_rooted(
+        &self,
+        runtime: &JointRuntime,
+        window: &RootedWindowContract,
+        information: &qvi::State,
+        order_keys: &[Option<super::belief_qvi::JointOrderBinding>],
+        time: f64,
+    ) -> Result<JointPosterior> {
+        let seed = &window.seed;
+        let exact = seed.time == time
+            && controller::fingerprint(&self.model.known_projection(seed)?)?
+                == controller::fingerprint(information)?
+            && seed.known_order_keys == order_keys;
+        let posterior = if exact {
+            seed.clone()
+        } else {
+            let hidden_execution = seed.known_order_keys.iter().any(Option::is_some)
+                || !seed.known_commands.is_empty()
+                || !seed.terminal_claims.is_empty()
+                || order_keys.iter().any(Option::is_some)
+                || seed.branches.iter().any(|b| {
+                    !b.pending.is_empty()
+                        || !b.commands.is_empty()
+                        || !b.command_effects.is_empty()
+                        || b.order_keys.iter().any(Option::is_some)
+                        || b.state.mode != seed.known_mode
+                });
+            if hidden_execution || time < seed.time {
+                return Err(qvi::OUTSIDE_SUPPORT.into());
+            }
+            let mut p = seed.clone();
+            p.time = time;
+            self.model.set_known_projection(&mut p, information)?;
+            let prefix = self.model.hidden_states - 1;
+            for branch in &mut p.branches {
+                branch.state.mode = information.mode;
+                let mut coordinates = information.coordinates.clone();
+                coordinates[..prefix].copy_from_slice(&branch.state.coordinates[..prefix]);
+                branch.state.coordinates = coordinates;
+                let theta = branch.theta.clone();
+                branch.set_theta(theta)?;
+                if let Some(risk) = &mut branch.path_risk {
+                    risk.at_seconds = time;
+                }
+            }
+            let known = self.model.known_projection(&p)?;
+            self.model.set_known_projection(&mut p, &known)?;
+            p
+        };
+        self.model.validate_live_joint(&runtime.law, &posterior)?;
+        self.check_joint_value_support(&posterior)?;
+        Ok(posterior)
+    }
+    /// The rooted-window contract against the immutable runtime: a positive
+    /// window and capacities, a valid disposal g, and a live causal seed.
+    fn validate_rooted_window(
+        &self,
+        runtime: &JointRuntime,
+        window: &RootedWindowContract,
+    ) -> Result<()> {
+        if !window.seconds.is_finite()
+            || window.seconds <= 0.0
+            || window.options.maximum_states == 0
+            || window.options.maximum_actions == 0
+            || window.options.maximum_outcomes == 0
+            || window.options.maximum_depth == 0
+            || window
+                .value_rate_upper
+                .is_some_and(|u| !u.is_finite() || u < 0.0)
+            || !window.seed.time.is_finite()
+            || window.seed.time >= runtime.options.end
+        {
+            return Err("invalid rooted window contract".into());
+        }
+        self.validate_joint_exit_contract(runtime)?;
+        self.model.validate_live_joint(&runtime.law, &window.seed)?;
+        qvi::SparseInformationModel::validate_state(
+            &self.joint_kernel(runtime),
+            window.seed.time,
+            &window.seed,
+        )
+    }
     /// Exact reusable-domain validation at install, migration and recovery.
     /// This never consults an unrelated dense mesh or rebuilds a continuation.
     pub fn check_joint_value_support(&self, posterior: &JointPosterior) -> Result<()> {
         let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
+        if runtime.rooted_window.is_some() {
+            // Every live posterior the kernel accepts is a window root.
+            self.model.validate_live_joint(&runtime.law, posterior)?;
+            return qvi::SparseInformationModel::validate_state(
+                &self.joint_kernel(runtime),
+                posterior.time,
+                posterior,
+            );
+        }
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
         let index = self
             .joint_index_cache
@@ -3261,6 +3398,9 @@ impl Artifact {
         {
             return Err("joint Bellman state violates fixed absolute T".into());
         }
+        if let Some(window) = &runtime.rooted_window {
+            return window::decision(self, state, information, posterior, runtime, window, time);
+        }
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
         let index = self
             .joint_index_cache
@@ -3776,6 +3916,16 @@ impl Artifact {
     }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
         if let Some(joint) = &self.joint {
+            if let Some(window) = &joint.rooted_window {
+                // The window is solved from the live state, so arbitrary
+                // t/X/b/r is in scope; what remains open is listed here.
+                let mut missing = vec!["joint_statistical_scope", "joint_path_risk"];
+                if window.value_rate_upper.is_none() {
+                    missing.push("joint_window_continuation_rate");
+                }
+                missing.push("joint_finite_operator_error");
+                return missing;
+            }
             joint_value_qualification_gaps(
                 joint.continuation.as_ref(),
                 self.joint_index_cache.get(),
@@ -3899,8 +4049,13 @@ impl Artifact {
                 );
             }
         }
-        if self.joint.is_some() {
-            self.validate_joint_continuation()?;
+        if let Some(joint) = &self.joint {
+            match &joint.rooted_window {
+                Some(window) => self.validate_rooted_window(joint, window)?,
+                None => {
+                    self.validate_joint_continuation()?;
+                }
+            }
         }
         if self.value_terminal_time()? != self.model_time(self.expires_ns)? {
             return Err(
