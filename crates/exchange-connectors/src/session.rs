@@ -330,7 +330,15 @@ impl Session {
     }
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
-        release.admit()?;
+        // Only daemon::run_shadow can enable decision_shadow, after the
+        // process rejects private feeds, execution and control sockets.
+        // Real always requires production admission; no-send Shadow can
+        // inspect a structurally valid model with explicit Unknown errors.
+        if self.decision_shadow {
+            release.validate()?;
+        } else {
+            release.admit()?;
+        }
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
                 &engine.state().config.contract,
@@ -377,7 +385,11 @@ impl Session {
         release: mm_core::contracts::ModelRelease,
         now_ns: u64,
     ) -> Result<u64> {
-        release.admit()?;
+        if self.decision_shadow {
+            release.validate()?;
+        } else {
+            release.admit()?;
+        }
         if let Some(old) = &self.model
             && (mm_core::joint::controller::fingerprint(&old.observation_schema)?
                 != mm_core::joint::controller::fingerprint(&release.observation_schema)?
