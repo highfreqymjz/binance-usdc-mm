@@ -54,6 +54,15 @@ exchange-offline build-release --input build.json --output release.json
 exchange-offline verify-release --input release.json --dataset dataset.json --plan plan.json
 ~~~
 
+上述普通 build/verify 均保留严格的 **Real 生产准入**。在完整联合模型尚保留连续域/统计/路径风险 Unknown 时，只有真正硬无发送的 Shadow 可以显式选择诊断版本：
+
+~~~sh
+exchange-offline build-release --diagnostic-only --input build.json --output diagnostic-release.json
+exchange-offline verify-release --diagnostic-only --input diagnostic-release.json --dataset dataset.json --plan plan.json
+~~~
+
+`--diagnostic-only` 只跳过发布时的生产经济资格断言，**不会**跳过 Joint 结构、来源、支持域、数值构建条件、模型身份或完整重建；输出的 `production_admitted=false` 不能用作资金许可。Shadow 由 `run_shadow` 硬拒绝私有数据、执行及控制 socket 后才允许加载结构有效的诊断 Release；Real 的 Session 仍强制 `ModelRelease::admit()`。诊断过程中碰到 `OutsideSupport`、错误上界 Unknown 或传播失败，应记录真实反例而不是退回 Dense、使用固定报价或者在 Real 放松门禁。
+
 输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
 
 训练导出使用 dataset v3：保留逐包 source/epoch/receive/apply/交易所时间语义、覆盖游标、本次真实观测字段，以及有容量限制的原始 JSON 内容表。CanonicalOnly 明确原始字面编码不可得；不能补写默认精度。每段初始 canonical 快照与真实来源时间独立于模型 `prior_time` 和首包新观测。需要模型先验的评分要求初值时刻与序列开始一致，不能把旧 seed 随分段平移。市场拟合只消费实际收到的字段；Mark/BBO 差值是各自最近收到值构成的异步信息坐标，其拟合不证明同步物理价格或连续观测密度已识别。

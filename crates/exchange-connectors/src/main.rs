@@ -52,6 +52,9 @@ enum Mode {
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Produce a structurally validated model for hard no-send Shadow only.
+        #[arg(long)]
+        diagnostic_only: bool,
     },
     /// Verify a fixed release without running the service: hashes, schema,
     /// support, provenance of every error term, and (unless
@@ -66,6 +69,9 @@ enum Mode {
         input: PathBuf,
         #[arg(long)]
         structural_only: bool,
+        /// Verify a no-send diagnostic artifact without claiming Real admission.
+        #[arg(long)]
+        diagnostic_only: bool,
         /// The exported dataset the release was calibrated on.
         #[arg(long, required_unless_present = "structural_only")]
         dataset: Option<PathBuf>,
@@ -466,16 +472,26 @@ fn run_cli(cli: Cli) -> Result<()> {
     exchange_connectors::validate_symbol(&cli.symbol)?;
     match &cli.command {
         #[cfg(feature = "offline-tools")]
-        Mode::BuildRelease { input, output } => {
+        Mode::BuildRelease {
+            input,
+            output,
+            diagnostic_only,
+        } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
             let request: mm_core::contracts::ReleaseBuild =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            write_json(&mut create(output)?, &request.build()?)
+            let release = if *diagnostic_only {
+                request.build_diagnostic()?
+            } else {
+                request.build()?
+            };
+            write_json(&mut create(output)?, &release)
         }
         #[cfg(feature = "offline-tools")]
         Mode::VerifyRelease {
             input,
             structural_only,
+            diagnostic_only,
             dataset,
             plan,
             action_evidence,
@@ -484,7 +500,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             let release: mm_core::contracts::ModelRelease =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             let started = std::time::Instant::now();
-            release.admit()?;
+            if *diagnostic_only {
+                release.validate()?;
+            } else {
+                release.admit()?;
+            }
             if !*structural_only {
                 let (Some(dataset), Some(plan)) = (dataset, plan) else {
                     return Err("verify-release needs --dataset and --plan".into());
@@ -502,11 +522,17 @@ fn run_cli(cli: Cli) -> Result<()> {
                         .transpose()?
                         .as_deref(),
                 )?;
-                release.verify_rebuild()?;
+                if *diagnostic_only {
+                    release.verify_rebuild_diagnostic()?;
+                } else {
+                    release.verify_rebuild()?;
+                }
             }
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({"validated": true, "rebuilt": !structural_only,
+                    "diagnostic_only": *diagnostic_only,
+                    "production_admitted": !*diagnostic_only,
                     "calibration_recomputed": !structural_only,
                     "seconds": started.elapsed().as_secs_f64(),
                     "artifact_hash": release.artifact_hash,
