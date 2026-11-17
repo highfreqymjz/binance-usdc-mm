@@ -1051,20 +1051,37 @@ impl ModelRelease {
             }
         }
         self.validate_provenance()?;
-        for mode in &self.artifact.model.modes {
+        for (mode_index, mode) in self.artifact.model.modes.iter().enumerate() {
             let flow = mode
                 .flows
                 .iter()
                 .find(|f| f.id == self.initial_flow)
                 .ok_or("release initial flow missing in a mode")?;
+            let joint = self.artifact.joint.as_ref();
             for label in self.batch_labels.values().flatten() {
-                if !flow
+                let base = |l: &str| l.split_once("=>").map_or(l, |(b, _)| b).to_owned();
+                // A joint mark is split by destination as `label=>dest`, and
+                // a physical event is observed through its public label.
+                let in_model = flow
                     .observations
                     .iter()
                     .chain(flow.scheduled.iter().flat_map(|s| &s.observations))
-                    .any(|o| &o.label == label)
-                {
-                    return Err("release batch label absent from observation law".into());
+                    .any(|o| &base(&o.label) == label);
+                let in_joint = joint.is_some_and(|j| {
+                    j.law.events.iter().any(|e| {
+                        e.mode == mode_index
+                            && e.flow == self.initial_flow
+                            && e.public_label.as_deref() == Some(label.as_str())
+                    }) || j.law.other_events.iter().any(|e| {
+                        e.mode == mode_index
+                            && e.flow == self.initial_flow
+                            && base(&e.label) == *label
+                    })
+                });
+                if !in_model && !in_joint {
+                    return Err(format!(
+                        "release batch label {label} absent from the observation law of mode {mode_index}"
+                    ));
                 }
             }
         }

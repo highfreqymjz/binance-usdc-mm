@@ -679,7 +679,9 @@ impl ReduceGeneration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneratorCapacity {
-    pub modes: usize,
+    /// Reachable execution modes; None until `calibrate` has fitted the
+    /// physical-time Hawkes the reachable fill transitions are built from.
+    pub modes: Option<usize>,
     pub hidden_states: usize,
     pub continuous_coordinates: usize,
     pub maximum_reachable_states: usize,
@@ -996,7 +998,11 @@ impl Generator {
             .as_ref()
             .ok_or("joint generation contract missing")?;
         Ok(GeneratorCapacity {
-            modes: self.catalog()?.modes(self.contract.units().lot)?.len(),
+            modes: if joint.physical_hawkes.is_some() {
+                Some(self.catalog()?.modes(self.contract.units().lot)?.len())
+            } else {
+                None
+            },
             hidden_states: self.hidden(),
             continuous_coordinates: self.dimension() - self.offset(),
             maximum_reachable_states: joint.options.maximum_states,
@@ -3615,6 +3621,18 @@ pub fn joint_seed_from_state(
             (Some(x), _) => x,
             (None, Feature::ObservedMemory { .. }) => 0.0,
             (None, Feature::RiskBudget { .. }) => request.loss_budget,
+            // No order or command occupies the axis (live orders and
+            // unresolved commands are refused above): the generated catalog
+            // resets an empty price axis to 0, so the seed uses the same.
+            (
+                None,
+                Feature::SlotPrice { .. }
+                | Feature::SlotUnfilledLots { .. }
+                | Feature::OrderPrice { .. }
+                | Feature::OrderUnfilledLots { .. }
+                | Feature::CommandPrice { .. }
+                | Feature::IntentAge { .. },
+            ) => 0.0,
             (None, other) => {
                 return Err(format!(
                     "seed feature {other:?} is unobserved at the recorded state"
