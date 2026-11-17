@@ -787,10 +787,13 @@ pub fn calibrate(
     }
     validate_dataset_clock(&dataset)?;
     if let Some(generator) = &plan.generate {
+        // `hawkes` is allowed only as the deployment's execution-latency
+        // declaration: `release_builder::calibrate` requires it there and
+        // fits the generated Hawkes with its own fixed channels/marks/options
+        // (rejecting it here made every generated calibration fail).
         if plan.template.is_some()
             || !plan.diffusion.is_empty()
             || !plan.mean_reverting.is_empty()
-            || plan.hawkes.is_some()
             || !plan.latency.is_empty()
             || plan.observed.is_some()
         {
