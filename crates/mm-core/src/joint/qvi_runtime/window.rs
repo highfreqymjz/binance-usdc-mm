@@ -20,7 +20,47 @@
 //! with error None, never a filled-in number. A risk-adding action is selectable
 //! only when its lower bound exceeds the upper bound of the policy that adds
 //! no risk (the same gate as the alpha path).
+//!
+//! The review plan δ is part of the action (final design §8.1, a = (u, δ)):
+//! every wait flow is offered with δ = D / 2^k for k = 0, 1, ... while
+//! δ >= `minimum_review_seconds` (D the release's maximum review), and the
+//! Bellman maximum chooses among them. The next decision is the first of an
+//! observation, δ and T. Review times off this set stay an explicit scope gap.
 use super::*;
+
+const REVIEW_TAG: &str = "@review:";
+
+/// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
+fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
+    if !maximum.is_finite() || !minimum.is_finite() || minimum <= 0.0 || minimum > maximum {
+        return Err("invalid rooted window review range".into());
+    }
+    let mut plans = Vec::new();
+    let mut review = maximum * 0.5;
+    while review >= minimum {
+        plans.push(review);
+        review *= 0.5;
+        if plans.len() > 64 {
+            return Err("rooted window review range exceeds 64 halvings".into());
+        }
+    }
+    Ok(plans)
+}
+
+/// A window action id: the kernel action and, for a wait flow with a review
+/// plan shorter than the maximum, its halving index k >= 1.
+fn split_review(id: &str) -> Result<(&str, Option<usize>)> {
+    match id.split_once(REVIEW_TAG) {
+        None => Ok((id, None)),
+        Some((base, k)) => {
+            let k: usize = k.parse().map_err(|_| "malformed review action id")?;
+            if k == 0 {
+                return Err("malformed review action id".into());
+            }
+            Ok((base, Some(k)))
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -83,6 +123,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             self.contract,
             self.window.seconds.to_bits(),
             self.window.value_rate_upper.map(f64::to_bits),
+            self.window.minimum_review_seconds.to_bits(),
             self.scope == Scope::Full,
             self.end.to_bits(),
         ))
@@ -135,16 +176,43 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             return qvi::SparseInformationModel::actions(&self.exit(), time, remaining, state);
         }
         let remaining = remaining.min(self.business_end() - time);
-        let actions = qvi::SparseInformationModel::actions(&self.kernel(), time, remaining, state)?;
+        let kernel = self.kernel();
+        let mut actions = qvi::SparseInformationModel::actions(&kernel, time, remaining, state)?;
+        let flows = &self
+            .artifact
+            .model
+            .modes
+            .get(state.known_mode)
+            .ok_or(qvi::OUTSIDE_SUPPORT)?
+            .flows;
+        let plans = review_plans(
+            kernel.maximum_review_seconds,
+            self.window.minimum_review_seconds,
+        )?;
+        let mut reviews = Vec::new();
+        for action in &actions {
+            if !flows.iter().any(|flow| flow.id == action.id) {
+                continue;
+            }
+            for (index, review) in plans.iter().enumerate() {
+                // A plan at or beyond the remaining horizon is the base flow.
+                if *review >= remaining {
+                    continue;
+                }
+                let mut variant =
+                    kernel.selected_review(time, remaining, state, &action.id, *review)?;
+                variant.id = format!("{}{REVIEW_TAG}{}", action.id, index + 1);
+                reviews.push(variant);
+            }
+        }
+        actions.extend(reviews);
         if self.scope == Scope::Full {
             return Ok(actions);
         }
         let mut kept = Vec::with_capacity(actions.len());
         for action in actions {
-            if !self
-                .artifact
-                .adds_risk_offline(state.known_mode, &action.id)?
-            {
+            let (base, _) = split_review(&action.id)?;
+            if !self.artifact.adds_risk_offline(state.known_mode, base)? {
                 kept.push(action);
             }
         }
@@ -200,7 +268,8 @@ pub(super) fn decision(
     let safe_upper = safe_root.error.map(|e| safe_root.value + e);
     let mut eligible = Vec::new();
     for action in &root.actions {
-        let risky = artifact.adds_risk_offline(posterior.known_mode, &action.id)?;
+        let risky =
+            artifact.adds_risk_offline(posterior.known_mode, split_review(&action.id)?.0)?;
         if !risky
             || action
                 .lower
@@ -228,22 +297,32 @@ pub(super) fn decision(
         .modes
         .get(information.mode)
         .ok_or("known joint mode missing")?;
-    let choice = if mode.flows.iter().any(|flow| flow.id == chosen.id) {
-        qvi::Choice::Wait(chosen.id.clone())
-    } else if mode.interventions.iter().any(|a| a.id == chosen.id) {
-        qvi::Choice::Intervene(chosen.id.clone())
+    let (chosen_base, chosen_review) = split_review(&chosen.id)?;
+    let is_flow = |id: &str| -> Result<bool> {
+        let base = split_review(id)?.0;
+        Ok(mode.flows.iter().any(|flow| flow.id == base))
+    };
+    let choice = if mode.flows.iter().any(|flow| flow.id == chosen_base) {
+        qvi::Choice::Wait(chosen_base.to_owned())
+    } else if chosen_review.is_none() && mode.interventions.iter().any(|a| a.id == chosen_base) {
+        qvi::Choice::Intervene(chosen_base.to_owned())
     } else {
         return Err("joint chosen action absent from known execution mode".into());
     };
-    let plan = artifact.plan_for(information.mode, &chosen.id, information, state)?;
-    if Artifact::adds_risk(&plan) != artifact.adds_risk_offline(posterior.known_mode, &chosen.id)? {
+    let plan = artifact.plan_for(information.mode, chosen_base, information, state)?;
+    if Artifact::adds_risk(&plan)
+        != artifact.adds_risk_offline(posterior.known_mode, chosen_base)?
+    {
         return Err("joint action risk differs from its executable command".into());
     }
-    let continuation_value = root
-        .actions
-        .iter()
-        .filter(|action| mode.flows.iter().any(|flow| flow.id == action.id))
-        .map(|action| action.value)
+    let mut flow_values = Vec::new();
+    for action in &root.actions {
+        if is_flow(&action.id)? {
+            flow_values.push(action.value);
+        }
+    }
+    let continuation_value = flow_values
+        .into_iter()
         .max_by(f64::total_cmp)
         .unwrap_or(chosen.value);
     let rounded_advantage = chosen.value - safe_root.value;
@@ -263,10 +342,45 @@ pub(super) fn decision(
     if advantage.is_some_and(|v| !v.is_finite()) || epsilon_a.is_some_and(|v| !v.is_finite()) {
         return Err("rooted window paired action bound overflow".into());
     }
-    let next_review = time
-        + artifact
-            .joint_kernel(runtime)
-            .review_duration(posterior, business_end - time)?;
+    // The chosen review plan δ; after an intervention, the review plan the
+    // window policy takes at the post-intervention state.
+    let kernel = artifact.joint_kernel(runtime);
+    let plans = review_plans(kernel.maximum_review_seconds, window.minimum_review_seconds)?;
+    let review_of = |k: Option<usize>| -> Result<f64> {
+        let remaining = business_end - time;
+        match k {
+            None => kernel.review_duration(posterior, remaining),
+            Some(k) => plans
+                .get(k - 1)
+                .map(|review| review.min(remaining))
+                .ok_or_else(|| "review action index outside the release review plans".into()),
+        }
+    };
+    let review = if chosen_review.is_some() || matches!(choice, qvi::Choice::Wait(_)) {
+        review_of(chosen_review)?
+    } else {
+        let mut action = chosen;
+        let mut planned = None;
+        for _ in 0..full.nodes.len() {
+            let Some(successor) = action.successors.first().and_then(|i| full.nodes.get(*i)) else {
+                break;
+            };
+            let Some(best) = successor
+                .actions
+                .iter()
+                .max_by(|a, b| a.value.total_cmp(&b.value))
+            else {
+                break;
+            };
+            if is_flow(&best.id)? {
+                planned = Some(split_review(&best.id)?.1);
+                break;
+            }
+            action = best;
+        }
+        review_of(planned.flatten())?
+    };
+    let next_review = time + review;
     if !next_review.is_finite() || next_review <= time {
         return Err("joint review does not advance physical time".into());
     }
@@ -301,7 +415,10 @@ pub(super) fn decision(
                 "window-end continuation is the disposal lower bound only: no certified value-rate bound, upper unknown".into()
             },
             "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into(),
-            "review durations come from the numerical schedule; other lawful review times remain outside the evaluated scope".into(),
+            format!(
+            "review plan chosen by the Bellman maximum among D/2^k >= {} s (D the maximum review); other lawful review times remain outside the evaluated scope",
+            window.minimum_review_seconds
+        ),
         ],
     )?;
     Ok((

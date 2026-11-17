@@ -628,6 +628,10 @@ pub struct Generator {
     pub time_step_seconds: f64,
     pub maximum_steps: usize,
     pub maximum_review_seconds: f64,
+    /// Shortest review plan δ the online controller may choose (s): at least
+    /// the deployed receive-to-decision loop. Wait flows are offered with
+    /// δ = maximum_review_seconds / 2^k down to it (final design §8.1).
+    pub minimum_review_seconds: f64,
     /// Order slots per side.
     pub levels: usize,
     /// Independent unresolved-command capacity, including waiting DAG children.
@@ -776,6 +780,8 @@ impl Generator {
             || !positive(self.window_seconds)
             || !positive(self.time_step_seconds)
             || !positive(self.maximum_review_seconds)
+            || !positive(self.minimum_review_seconds)
+            || self.minimum_review_seconds > self.maximum_review_seconds
             || !positive(self.edge_sampling_seconds)
             || !positive(self.receipt_seconds)
             || !positive(self.activation_seconds)
@@ -3236,6 +3242,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         options: joint.options.clone(),
         seed,
         value_rate_upper: None,
+        minimum_review_seconds: g.minimum_review_seconds,
     });
     Ok(Built {
         program,

@@ -520,6 +520,10 @@ pub struct RootedWindowContract {
     /// and every window value carries an unknown error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_rate_upper: Option<f64>,
+    /// Shortest review plan δ the controller may choose (seconds, at least
+    /// the deployed receive-to-decision loop): wait flows are offered with
+    /// δ = D / 2^k >= this, D the release's maximum review.
+    pub minimum_review_seconds: f64,
 }
 /// Fixed observable disposal policy g under the same physical kernel K.
 /// This describes a model contract, not permission to send real commands.
@@ -2779,6 +2783,9 @@ impl Artifact {
             || window
                 .value_rate_upper
                 .is_some_and(|u| !u.is_finite() || u < 0.0)
+            || !window.minimum_review_seconds.is_finite()
+            || window.minimum_review_seconds <= 0.0
+            || window.minimum_review_seconds > self.maximum_review_seconds
             || !window.seed.time.is_finite()
             || window.seed.time >= runtime.options.end
         {
@@ -3475,8 +3482,14 @@ impl Artifact {
         let epsilon_a = match (chosen.lower, chosen.upper, safe.lower, safe.upper) {
             (Some(chosen_lower), Some(chosen_upper), Some(safe_lower), Some(safe_upper)) => {
                 use qvi::cell_enclosure::Interval;
-                let exact_difference = Interval { lower: chosen_lower, upper: chosen_upper }
-                    .sub(Interval { lower: safe_lower, upper: safe_upper })?;
+                let exact_difference = Interval {
+                    lower: chosen_lower,
+                    upper: chosen_upper,
+                }
+                .sub(Interval {
+                    lower: safe_lower,
+                    upper: safe_upper,
+                })?;
                 let distance = Interval::point(rounded_advantage).sub(exact_difference)?;
                 Some(distance.lower.abs().max(distance.upper.abs()))
             }
