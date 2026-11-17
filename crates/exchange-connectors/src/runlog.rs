@@ -1622,6 +1622,39 @@ pub enum Stage {
     ReceiveToReconciled,
 }
 impl Stage {
+    // Exhaustive at compile time: new stages cannot be silently recorded as
+    // IngressLag. Keep indices aligned with STAGES and its Reason labels.
+    fn index(self) -> usize {
+        match self {
+            Self::IngressLag => 0,
+            Self::EvidenceAppend => 1,
+            Self::SessionApply => 2,
+            Self::DriverTick => 3,
+            Self::Book => 4,
+            Self::Belief => 5,
+            Self::QVI => 6,
+            Self::Proposal => 7,
+            Self::Admit => 8,
+            Self::Durable => 9,
+            Self::Send => 10,
+            Self::Ack => 11,
+            Self::Private => 12,
+            Self::Reconciled => 13,
+            Self::WalCommit => 14,
+            Self::ReceiveToDecode => 15,
+            Self::ReceiveToBook => 16,
+            Self::ReceiveToObserve => 17,
+            Self::ReceiveToBelief => 18,
+            Self::ReceiveToQvi => 19,
+            Self::ReceiveToProposal => 20,
+            Self::ReceiveToAdmit => 21,
+            Self::ReceiveToDurable => 22,
+            Self::ReceiveToSend => 23,
+            Self::ReceiveToAck => 24,
+            Self::ReceiveToPrivate => 25,
+            Self::ReceiveToReconciled => 26,
+        }
+    }
     /// The latency window of a full-chain mark.
     pub fn of_mark(mark: crate::stage_marks::Mark) -> Self {
         match mark {
@@ -1722,7 +1755,7 @@ impl Latency {
         b.max = b.max.max(records);
     }
     pub fn record(&mut self, stage: Stage, ns: u64) {
-        let i = STAGES.iter().position(|(s, _)| *s == stage).unwrap_or(0);
+        let i = stage.index();
         self.stages[i].record(ns);
     }
     pub fn record_since(&mut self, stage: Stage, since: Instant) {
