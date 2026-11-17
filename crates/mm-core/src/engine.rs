@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 22;
+pub const STATE_VERSION: u32 = 23;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -7901,7 +7901,7 @@ mod wire_tests {
     #[test]
     fn immutable_artifact_clone_preserves_checkpoint_and_hash_identity() {
         let (_, state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
                 .unwrap();
         let copy = state.clone();
         let artifact = state.continuous.as_ref().unwrap();
@@ -7925,7 +7925,7 @@ mod wire_tests {
     #[test]
     fn risk_send_deadline_respects_fixed_terminal_time_and_expiry() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
                 .unwrap();
         let artifact = Arc::make_mut(state.continuous.as_mut().unwrap());
         artifact.time_origin_ns = 0;
@@ -8078,7 +8078,7 @@ mod wire_tests {
     #[test]
     fn restart_does_not_relabel_retained_outage_evidence_as_current() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
                 .unwrap();
         state
             .apply_inner(&Event::ModelUnavailable {
@@ -8110,7 +8110,7 @@ mod wire_tests {
     #[test]
     fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
         let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
+            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
                 .unwrap();
         // A fixed in-flight FSM boundary, not a fabricated venue outcome.
         state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;

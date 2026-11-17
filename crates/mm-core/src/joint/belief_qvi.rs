@@ -6,6 +6,9 @@ use super::{
     controller::Identity,
     qvi::{self, Flow, InformationModel, Intervention, Jump, State},
 };
+mod alpha;
+pub use alpha::JointAlphaChart;
+
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -4172,9 +4175,19 @@ impl Model {
         id: &str,
         known_mode: usize,
     ) -> Result<JointPosterior> {
+        let sequence = next_planned_sequence(prior)?;
+        self.joint_apply_intervention_with_sequence(law, prior, id, known_mode, sequence)
+    }
+    fn joint_apply_intervention_with_sequence(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        id: &str,
+        known_mode: usize,
+        sequence: u64,
+    ) -> Result<JointPosterior> {
         self.validate_joint(law, prior)?;
         let mut posterior = prior.clone();
-        let sequence = next_planned_sequence(prior)?;
         let known_binding = law
             .interventions
             .iter()
@@ -4885,6 +4898,38 @@ impl JointKernel<'_> {
         flow: &str,
         dt: f64,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
+        let before = joint_wealth(state);
+        let mut outcomes = Vec::new();
+        for (_, mut posterior) in self.wait_action_raw(state, flow, dt)? {
+            let probability = normalize_joint(&mut posterior)?;
+            self.model.validate_joint(self.law, &posterior)?;
+            let reward = joint_wealth(&posterior) - before;
+            outcomes.push(qvi::SparseOutcome {
+                probability,
+                duration: dt,
+                state: posterior,
+                reward,
+            });
+        }
+        let total: f64 = outcomes.iter().map(|o| o.probability).sum();
+        if !total.is_finite() || (total - 1.0).abs() > 1e-9 {
+            return Err("joint observable transition does not conserve probability".into());
+        }
+        Ok(qvi::SparseAction {
+            id: flow.into(),
+            outcomes,
+            local_error: None,
+        })
+    }
+    /// Unnormalized paths from the same positive split used by wait_action.
+    /// Keep observation labels and raw mass until all latent source rows have
+    /// been combined; alpha extraction consumes these paths directly.
+    fn wait_action_raw(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        dt: f64,
+    ) -> Result<Vec<(String, JointPosterior)>> {
         // Lie splitting of the same K: one positive point-event step, then
         // a positive moment-matching continuous step. This finite operator has
         // no asserted continuous-domain error bound (local_error stays None).
@@ -4898,7 +4943,6 @@ impl JointKernel<'_> {
             raw.push((label, branches));
         }
         let mut outcomes = Vec::new();
-        let before = joint_wealth(state);
         for (observation, branches) in raw {
             if branches.is_empty() {
                 continue;
@@ -5001,29 +5045,17 @@ impl JointKernel<'_> {
             }
             self.refresh_known_quote_edges(state, &mut destination)?;
             compact_joint_branches(&mut destination.branches, self.law.maximum_branches)?;
-            let probability = normalize_joint(&mut destination)?;
-            for (weight, mut posterior) in self.diffusion_outcomes(&destination, flow, dt)? {
-                let reward = joint_wealth(&posterior) - before;
-                // Accrued wealth is a path sufficient statistic; carry it,
-                // but incremental rewards and terminal future G do not double count it.
+            let axes = self.observation.axes(self.model, &destination)?;
+            for (coordinates, mut posterior) in
+                self.diffusion_raw_for_axes(&destination, flow, dt, &axes)?
+            {
                 posterior.time = state.time + dt;
-                outcomes.push(qvi::SparseOutcome {
-                    probability: probability * weight,
-                    duration: dt,
-                    state: posterior,
-                    reward,
-                });
+                let key = serde_json::to_string(&(observation.clone(), coordinates))
+                    .map_err(|e| e.to_string())?;
+                outcomes.push((key, posterior));
             }
         }
-        let total: f64 = outcomes.iter().map(|o| o.probability).sum();
-        if !total.is_finite() || (total - 1.0).abs() > 1e-9 {
-            return Err("joint observable transition does not conserve probability".into());
-        }
-        Ok(qvi::SparseAction {
-            id: flow.into(),
-            outcomes,
-            local_error: None,
-        })
+        Ok(outcomes)
     }
     /// Condition the same finite continuous operator used by control on the
     /// coordinates actually received at this step. An absent coordinate is
@@ -5114,15 +5146,6 @@ impl JointKernel<'_> {
             error: None,
         })
     }
-    fn diffusion_outcomes(
-        &self,
-        state: &JointPosterior,
-        flow: &str,
-        dt: f64,
-    ) -> Result<Vec<(f64, JointPosterior)>> {
-        let axes = self.observation.axes(self.model, state)?;
-        self.diffusion_outcomes_for_axes(state, flow, dt, &axes)
-    }
     fn diffusion_outcomes_for_axes(
         &self,
         state: &JointPosterior,
@@ -5130,6 +5153,25 @@ impl JointKernel<'_> {
         dt: f64,
         axes: &[usize],
     ) -> Result<Vec<(f64, JointPosterior)>> {
+        let mut result = Vec::new();
+        for (_, mut posterior) in self.diffusion_raw_for_axes(state, flow, dt, axes)? {
+            let probability = normalize_joint(&mut posterior)?;
+            self.model.validate_joint(self.law, &posterior)?;
+            result.push((probability, posterior));
+        }
+        let mass: f64 = result.iter().map(|(weight, _)| weight).sum();
+        if !mass.is_finite() || (mass - 1.0).abs() > 1e-10 {
+            return Err("finite joint diffusion does not conserve probability".into());
+        }
+        Ok(result)
+    }
+    fn diffusion_raw_for_axes(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        axes: &[usize],
+    ) -> Result<Vec<(Vec<u64>, JointPosterior)>> {
         if !dt.is_finite() || dt < 0.0 {
             return Err("invalid finite joint diffusion interval".into());
         }
@@ -5262,21 +5304,15 @@ impl JointKernel<'_> {
             }
         }
         let mut result = Vec::with_capacity(groups.len());
-        for (observed, branches) in groups.into_values() {
+        for (key, (observed, branches)) in groups {
             let mut posterior = state.clone();
             posterior.branches = branches;
             compact_joint_branches(&mut posterior.branches, self.law.maximum_branches)?;
-            let probability = normalize_joint(&mut posterior)?;
             for (axis, value) in axes.iter().zip(observed) {
                 posterior.known_coordinates[*axis] = value;
             }
             self.refresh_known_quote_edges(state, &mut posterior)?;
-            self.model.validate_joint(self.law, &posterior)?;
-            result.push((probability, posterior));
-        }
-        let mass: f64 = result.iter().map(|(weight, _)| weight).sum();
-        if !mass.is_finite() || (mass - 1.0).abs() > 1e-10 {
-            return Err("finite joint diffusion does not conserve probability".into());
+            result.push((key, posterior));
         }
         Ok(result)
     }
@@ -5822,6 +5858,348 @@ mod joint_notification_invariants {
         };
         (model, law, prior, propagation)
     }
+    #[test]
+    fn alpha_stencil_reuses_raw_paths_for_mass_changes_and_zero_faces() {
+        use qvi::AlphaInformationModel;
+        let (mut model, law, mut prior, mut propagation) = fixture();
+        for mode in &mut model.modes {
+            mode.flows[0].variance[0] = scalar(0.25);
+            mode.flows[0].wealth_rate[0] = scalar(1.5);
+        }
+        let physical = pending(&model, &law, &prior).branches.remove(0);
+        prior.branches[0].mass = 0.4;
+        let mut physical = physical;
+        physical.mass = 0.6;
+        prior.branches.push(physical);
+        propagation.maximum_step = 1.0;
+        let kernel = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 1.0,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        let (chart, initial) = kernel.alpha_chart(&prior).unwrap();
+        assert_eq!(chart.basis_len(), 2);
+        let stencils = AlphaInformationModel::actions(&kernel, 0.0, 0.5, &chart).unwrap();
+        assert_eq!(
+            stencils.len(),
+            2,
+            "support maxima require distinct actual review durations"
+        );
+        for mass in [initial, vec![0.0, 1.0], vec![1.0, 0.0], vec![0.123, 0.877]] {
+            let live = kernel.alpha_posterior(&chart, &mass).unwrap();
+            let projected = kernel.alpha_mass(&chart, &live).unwrap();
+            for (a, b) in projected.iter().zip(&mass) {
+                assert!((a - b).abs() < 1e-14);
+            }
+            let legal: Vec<_> = stencils
+                .iter()
+                .filter(|a| {
+                    a.source_legal
+                        .iter()
+                        .zip(&mass)
+                        .all(|(legal, m)| *legal || *m == 0.0)
+                        && AlphaInformationModel::admissible(&kernel, 0.0, &chart, &a.key, &mass)
+                            .unwrap()
+                })
+                .collect();
+            assert_eq!(legal.len(), 1);
+            let action = legal[0];
+            let duration = kernel.review_duration(&live, 0.5).unwrap();
+            let raw: std::collections::BTreeMap<_, _> = kernel
+                .wait_action_raw(&live, "wait", duration)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let mut extracted_reward = 0.0;
+            for outcome in &action.outcomes {
+                let mut h = vec![0.0; outcome.chart.basis_len()];
+                for entry in &outcome.entries {
+                    h[entry.destination] += mass[entry.source] * entry.weight;
+                }
+                let probability: f64 = h.iter().sum();
+                extracted_reward += mass
+                    .iter()
+                    .zip(&outcome.reward_by_atom)
+                    .map(|(m, r)| m * r)
+                    .sum::<f64>();
+                if probability == 0.0 {
+                    assert!(!raw.contains_key(&outcome.observable_key));
+                    continue;
+                }
+                let actual = raw.get(&outcome.observable_key).unwrap();
+                let actual_probability: f64 = actual.branches.iter().map(|b| b.mass).sum();
+                assert!((probability - actual_probability).abs() < 1e-13);
+                let mut normalized = actual.clone();
+                normalize_joint(&mut normalized).unwrap();
+                let actual_mass = kernel.alpha_mass(&outcome.chart, &normalized).unwrap();
+                for (expected, actual) in h.iter().map(|x| x / probability).zip(actual_mass) {
+                    assert!((expected - actual).abs() < 1e-13);
+                }
+            }
+            let sparse = kernel.selected_action(0.0, 0.5, &live, "wait").unwrap();
+            let sparse_reward: f64 = sparse
+                .outcomes
+                .iter()
+                .map(|o| o.probability * o.reward)
+                .sum();
+            assert!((extracted_reward - sparse_reward).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn alpha_stencil_includes_terminal_combined_receipts_and_impulses() {
+        use qvi::AlphaInformationModel;
+        let (mut model, mut law, prior, propagation) = ioc_fixture(1, 0.25);
+        let original_modes = model.modes.len();
+        for source in 0..original_modes {
+            let mut target = model.modes[source].clone();
+            target.resource_rank = 0;
+            model.modes.push(target);
+            law.catalog.push(law.catalog[source].clone());
+            model.modes[source].interventions.push(InterventionSpec {
+                id: "consume".into(),
+                plan: Plan::default(),
+                wealth: scalar(-2.0),
+                reset: Reset {
+                    mode: source + original_modes,
+                    scale: vec![1.0],
+                    shift: vec![0.0],
+                    couplings: vec![],
+                },
+            });
+            law.interventions.push(JointInterventionBinding {
+                mode: source,
+                action: "consume".into(),
+                destination_slots: (0..law.catalog[source].sides.len()).map(Some).collect(),
+                new_slots: vec![],
+            });
+        }
+        let kernel = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 0.01,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        let (chart, mass) = kernel.alpha_chart(&prior).unwrap();
+        let actions = AlphaInformationModel::actions(&kernel, 0.0, 0.1, &chart).unwrap();
+        assert_eq!(actions.len(), 2);
+        let wait = actions.iter().find(|a| a.id == "wait").unwrap();
+        assert_eq!(
+            wait.outcomes.len(),
+            3,
+            "silent, fill-only and one combined receipt mark"
+        );
+        let total: f64 = wait
+            .outcomes
+            .iter()
+            .flat_map(|o| &o.entries)
+            .map(|e| e.weight)
+            .sum();
+        assert!((total - 1.0).abs() < 1e-14);
+        let impulse = actions.iter().find(|a| a.id == "consume").unwrap();
+        assert!(
+            AlphaInformationModel::admissible(&kernel, 0.0, &chart, &impulse.key, &mass).unwrap()
+        );
+        assert_eq!(impulse.outcomes.len(), 1);
+        assert_eq!(impulse.outcomes[0].duration, 0.0);
+        assert_eq!(impulse.outcomes[0].reward_by_atom, vec![-2.0]);
+        assert_eq!(impulse.outcomes[0].chart.known_mode(), original_modes);
+        assert!(
+            AlphaInformationModel::intervention_rank(&kernel, &impulse.outcomes[0].chart).unwrap()
+                < AlphaInformationModel::intervention_rank(&kernel, &chart).unwrap()
+        );
+    }
+
+    #[test]
+    fn alpha_mass_preserves_conditional_terminal_risk_groups() {
+        use qvi::AlphaInformationModel;
+        let (mut model, mut law, mut prior, propagation) = fixture();
+        model.hidden_states = 2;
+        model.dimension = 2;
+        let field = |value| Affine {
+            intercept: value,
+            coefficients: vec![0.0, 0.0],
+            nonlinear: vec![],
+        };
+        for mode in &mut model.modes {
+            mode.terminal = vec![field(0.0), field(0.0)];
+            let flow = &mut mode.flows[0];
+            flow.hidden_rates = vec![vec![field(0.0); 2]; 2];
+            flow.hidden_wealth = vec![vec![field(0.0); 2]; 2];
+            flow.drift = vec![field(0.0); 2];
+            flow.variance = vec![field(0.0); 2];
+            flow.wealth_rate = vec![field(0.0); 2];
+            for mark in &mut flow.observations {
+                mark.kernel = vec![vec![field(2.0), field(0.0)], vec![field(0.0), field(2.0)]];
+                mark.wealth = vec![vec![field(7.0); 2]; 2];
+                mark.reset.scale = vec![1.0, 1.0];
+                mark.reset.shift = vec![0.0, -3.0];
+            }
+        }
+        model.risk_budgets.push(RiskBudget {
+            axis: 1,
+            minimum: 0.0,
+            maximum: 1.0,
+            terminal_loss: vec![vec![field(0.0), field(1.0)]; model.modes.len()],
+        });
+        law.delivery
+            .hypotheses
+            .push(law.delivery.hypotheses[0].clone());
+        prior.known_coordinates = vec![0.5, 0.6];
+        prior.branches[0].state.coordinates = vec![0.5, 0.6];
+        let kernel = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 0.01,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        let (chart, mass) = kernel.alpha_chart(&prior).unwrap();
+        assert!(AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &mass).unwrap());
+        assert!(
+            !AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &[0.0, 1.0]).unwrap()
+        );
+        let mut split = prior.clone();
+        split.branches = vec![
+            model.joint_point(&prior.branches[0], 0, 0.5).unwrap(),
+            model.joint_point(&prior.branches[0], 1, 0.5).unwrap(),
+        ];
+        assert!(
+            kernel
+                .alpha_mass(&chart, &split)
+                .unwrap_err()
+                .contains("merges distinct conditional")
+        );
+        let (split_chart, split_mass) = kernel.alpha_chart(&split).unwrap();
+        assert!(
+            !AlphaInformationModel::terminal_admissible(&kernel, 0.0, &split_chart, &split_mass)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn alpha_guards_distinguish_missing_operator_support_from_risk_rejection() {
+        use qvi::AlphaInformationModel;
+        let (model, law, mut prior, propagation) = fixture();
+        prior.known_coordinates[0] = 0.0;
+        prior.branches[0].state.coordinates[0] = 0.0;
+        let base = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 0.01,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        let (chart, mass) = base.alpha_chart(&prior).unwrap();
+        let action = AlphaInformationModel::actions(&base, 0.0, 0.1, &chart)
+            .unwrap()
+            .remove(0);
+        let mark = JointMarkWealth {
+            mark_axis: 0,
+            tick_lot_value: 1.0,
+        };
+        let marked = JointKernel {
+            mark_wealth: Some(&mark),
+            ..base
+        };
+        assert_eq!(
+            AlphaInformationModel::admissible(&marked, 0.0, &chart, &action.key, &mass)
+                .unwrap_err(),
+            qvi::OUTSIDE_SUPPORT
+        );
+        assert_eq!(
+            AlphaInformationModel::terminal_admissible(&marked, 0.0, &chart, &mass).unwrap_err(),
+            qvi::OUTSIDE_SUPPORT
+        );
+
+        let mut budget_model = model.clone();
+        budget_model.risk_budgets.push(RiskBudget {
+            axis: 0,
+            minimum: 1.0,
+            maximum: 10.0,
+            terminal_loss: vec![vec![scalar(0.0)]; model.modes.len()],
+        });
+        let risk = JointKernel {
+            model: &budget_model,
+            mark_wealth: None,
+            ..marked
+        };
+        assert!(
+            !AlphaInformationModel::admissible(&risk, 0.0, &chart, &action.key, &mass).unwrap()
+        );
+        assert!(!AlphaInformationModel::terminal_admissible(&risk, 0.0, &chart, &mass).unwrap());
+
+        let mut unsupported = model.clone();
+        unsupported.modes[0].interventions.push(InterventionSpec {
+            id: "missing-transport".into(),
+            plan: Plan::default(),
+            wealth: scalar(0.0),
+            reset: Reset {
+                mode: 1,
+                scale: vec![1.0],
+                shift: vec![0.0],
+                couplings: vec![],
+            },
+        });
+        let missing = JointKernel {
+            model: &unsupported,
+            ..risk
+        };
+        let key = serde_json::json!({ "id": "missing-transport", "duration_bits": 0, "remaining_bits": 0, "sequence": 1 }).to_string();
+        assert_eq!(
+            AlphaInformationModel::admissible(&missing, 0.0, &chart, &key, &mass).unwrap_err(),
+            "known impulse has no slot transport"
+        );
+    }
+
+    #[test]
+    fn alpha_stencil_rejects_unproved_posterior_dependence() {
+        let (mut model, law, prior, propagation) = fixture();
+        model.hidden_states = 2;
+        model.modes[0].flows[0].observations[0].kernel[0][0].coefficients[0] = 1.0;
+        let kernel = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 0.01,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        assert!(
+            kernel
+                .alpha_chart(&prior)
+                .unwrap_err()
+                .contains("posterior-dependent marked")
+        );
+    }
+
     fn identity(sequence: u64) -> ObservationIdentity {
         ObservationIdentity {
             source: "fixed-input".into(),
@@ -6951,7 +7329,14 @@ mod joint_notification_invariants {
                 }],
             },
         };
-        let outcomes = kernel.diffusion_outcomes(&prior, "wait", 0.5).unwrap();
+        let outcomes = kernel
+            .diffusion_outcomes_for_axes(
+                &prior,
+                "wait",
+                0.5,
+                &kernel.observation.axes(&model, &prior).unwrap(),
+            )
+            .unwrap();
         assert_eq!(outcomes.len(), 4);
         for (_, posterior) in &outcomes {
             assert_eq!(posterior.branches.len(), 2);
@@ -7341,7 +7726,14 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
-        let outcomes = kernel.diffusion_outcomes(&prior, "wait", 0.25).unwrap();
+        let outcomes = kernel
+            .diffusion_outcomes_for_axes(
+                &prior,
+                "wait",
+                0.25,
+                &kernel.observation.axes(&model, &prior).unwrap(),
+            )
+            .unwrap();
         assert_eq!(outcomes.len(), 2);
         for (probability, predicted) in &outcomes {
             let value = predicted.known_coordinates[0];
@@ -7451,7 +7843,14 @@ mod joint_notification_invariants {
             },
             mark_wealth: Some(&wealth),
         };
-        let outcomes = kernel.diffusion_outcomes(&prior, "wait", 0.25).unwrap();
+        let outcomes = kernel
+            .diffusion_outcomes_for_axes(
+                &prior,
+                "wait",
+                0.25,
+                &kernel.observation.axes(&model, &prior).unwrap(),
+            )
+            .unwrap();
         assert_eq!(outcomes.len(), 2);
         for (probability, posterior) in outcomes {
             assert!((probability - 0.5).abs() < 1e-12);
@@ -7508,7 +7907,15 @@ mod joint_notification_invariants {
             mark_wealth: Some(&wealth),
         };
         let point = model.joint_point_model();
-        for (_, posterior) in kernel.diffusion_outcomes(&initial, "wait", 0.25).unwrap() {
+        for (_, posterior) in kernel
+            .diffusion_outcomes_for_axes(
+                &initial,
+                "wait",
+                0.25,
+                &kernel.observation.axes(&model, &initial).unwrap(),
+            )
+            .unwrap()
+        {
             let mark = posterior.known_coordinates[0];
             // Fill and its price jump are already booked: only 2 lots times
             // the new continuous increment from post-jump mark 5 remains.
@@ -7576,7 +7983,14 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
-        let outcomes = kernel.diffusion_outcomes(&state, "wait", 0.01).unwrap();
+        let outcomes = kernel
+            .diffusion_outcomes_for_axes(
+                &state,
+                "wait",
+                0.01,
+                &kernel.observation.axes(&model, &state).unwrap(),
+            )
+            .unwrap();
         assert_eq!(outcomes.len(), 1);
         assert!((outcomes[0].0 - 1.0).abs() < 1e-12);
         assert_eq!(outcomes[0].1.known_coordinates, state.known_coordinates);

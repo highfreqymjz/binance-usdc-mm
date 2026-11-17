@@ -84,7 +84,7 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
 #[test]
 fn repeated_model_refilter_covers_the_same_original_prior_and_exact_wal_head() {
     let (_, fixture) =
-        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v22.ckpt"))
+        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v23.ckpt"))
             .unwrap();
     let mut artifact = (**fixture.continuous.as_ref().unwrap()).clone();
     artifact.binding.observation =
@@ -888,7 +888,7 @@ fn current_checkpoint_requires_each_state_field_and_explicit_nullable_risk() {
             "missing {field} accepted"
         );
     }
-    assert_eq!(STATE_VERSION, 22);
+    assert_eq!(STATE_VERSION, 23);
     let bytes = crate::checkpoint::encode(&state, 1, [7; 32]).unwrap();
     let (header, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
     assert_eq!(header.state_version, STATE_VERSION);

@@ -48,3 +48,47 @@ The immutable package records `model_release_sha256=null` and build-time `target
 `Engine::verify_offline` uses read-only readers and skips rather than writes torn tails, but may replay every checkpoint to the chain head. Use a stable bounded snapshot for future verification. The active rotating WAL is unsuitable for a consistent multi-pass audit and can create unnecessary host load. Version mismatch must remain an explicit refusal; do not rewrite old checkpoints to appear accepted.
 
 Source inspection discovered run_offline allowlist omitted ExportActionEvidence and LearningReport while exposing both in command definitions; root notified to repair in subsequent source commit. This package is not claimed to contain that pending fix.
+
+
+## Updated source 84dcc9b: State22 / Release9 / Joint3
+
+The independent clone was fetched and detached at clean commit `84dcc9b0813eb115edcdcf2b2089af2876a822bb`. Its directory name still contains the earlier commit prefix, but the build manifest and before/after clean-tree checks bind this new commit. This source includes State22, Release9, Joint3, builder-v7, terminal REST reconciliation, actual-attempt timing, and the shared offline-command classifier fixing the omissions identified above.
+
+- Built at `2026-11-17T01:52:22Z` with the same pinned isolated Rust/Zig toolchain and unchanged Cargo.lock identity.
+- Actual wall time: **439.04 seconds** (main 3m02s; offline 4m13s). Four existing main-build dead-code warnings; no build errors.
+- Release SHA: `8ccc6ad99365b3e5921d28de9b4634cc0eb3d3b4e0b023574e2e7aee1eafe677`.
+- Local directory: `/private/tmp/mm-linux-releases/8ccc6ad99365b3e5921d28de9b4634cc0eb3d3b4e0b023574e2e7aee1eafe677`.
+- Remote isolated directory: `/tmp/mm-release-check-b7150a83-dq7xaSVr/8ccc6ad99365b3e5921d28de9b4634cc0eb3d3b4e0b023574e2e7aee1eafe677`.
+
+| Binary | SHA-256 | bytes |
+| --- | --- | ---: |
+| exchange-connectors | `5c9c772c6ddec5e675ca27c2fc8541a716bcf314029d18769f8a652eb09eae14` | 78784760 |
+| exchange-offline | `16828b55e75633192c1df927130cb1072fe87a3bb5c25fad8c933d283a94895d` | 96351000 |
+
+Both actual ELF files passed the pinned llvm-readobj ABI checks: x86_64, `/lib64/ld-linux-x86-64.so.2`, `libc.so.6` and `libm.so.6`, maximum required GLIBC_2.39. Local packaging and target Linux production-manifest checks passed. On target at **2026-11-17 01:54:14 UTC**, both binaries executed `--help` under `env -i PATH=/usr/bin:/bin LANG=C timeout 15` and exited 0. The source was audited again: help parsing precedes runtime/config/network operations.
+
+Target `current` remained `348aa9832d46a67e6ae26002c3bb736194e9a6985af752b3be38e161a98413ba`; Shadow remained active/running, NRestarts=8. No package installation, service switch/restart, model activation, account access or orders occurred. The new immutable package still records `model_release_sha256=null` and build-time `target_execution_verified=false`; this later CLI-loading evidence is separate and does not claim full Shadow or real protection acceptance.
+
+Evidence:
+
+- `/private/tmp/mm-linux-build-84dcc9b0813e.log`
+- `/private/tmp/mm-linux-target-execution-84dcc9b0813e.log`
+- `/private/tmp/mm-linux-release-8ccc6ad9.tar.gz`
+- New release `manifest.json`, `abi.json`, `build-provenance.json`.
+
+## Read-only bounded WAL snapshot assessment
+
+A later owner-authorized metadata audit used noninteractive sudo because the service state directory denies ordinary ubuntu reads. The earlier unprivileged name-only search is therefore not proof that no snapshot exists anywhere. No credential files or checkpoint state bodies were read. Only names/sizes/inodes and bounded checkpoint/segment headers were inspected.
+
+Observed Core files at the metadata sample: base `core.wal`, two checkpoint files, retained segments 273–275; 218,921,214 bytes total. Archive contained 272 segments, totaling 18,253,396,741 bytes. These sizes are observations of a moving directory, not a consistent snapshot.
+
+| Checkpoint sequence | Header state_version | State bytes |
+| ---: | ---: | ---: |
+| 16818770 | 15 | 170969 |
+| 16880100 | 15 | 181002 |
+
+Retained segment first sequences were 16775116 (273), 16836424 (274), 16897846 (275). Thus the latest observed checkpoint lies inside segment 274, before the active segment 275. New State22 cannot directly load these State15 checkpoints. This is an explicit schema incompatibility, not verified corruption and not a successful migration.
+
+A possible bounded audit cut is base + an immutable checkpoint + a contiguous set of sealed segments through a successor-anchored boundary, excluding the active segment. For the observed layout, checkpoint 16880100 with base and sealed 273–274 would be about 201 MB. Obtaining this safely requires opening and retaining source descriptors before retention/archival moves, recording inode/size/hash identities, confirming successor header anchors the sealed end, and validating the copied bytes/hash chain before claiming a snapshot. The source `Journal::rotate` commits the previous segment before durably publishing its successor; checkpoints use durable temporary-write/rename. No snapshot operation was performed in this audit, and no filesystem/control snapshot API was found in the inspected current control interface.
+
+Even a valid bounded old-state snapshot cannot prove new-version resumability: State15 is rejected by State22 and archived history is missing from that bounded cut. A full-history rebuild would involve at least the observed 18.3 GB archive plus retained data and requires a separately bounded resource plan and exact event-schema compatibility review. Do not rewrite old checkpoint headers or discard actual state to manufacture acceptance. Preserve the old release and evidence while migration remains unverified.

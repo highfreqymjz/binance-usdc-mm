@@ -396,7 +396,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                     .joint
                     .as_ref()
                     .and_then(|joint| joint.continuation.as_ref())
-                    .map(|continuation| continuation.full.nodes.len()),
+                    .map(|continuation| continuation.full.nodes().len()),
             }
         }),
         last_action_readiness: state

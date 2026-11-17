@@ -75,7 +75,7 @@ JointExitContract 在同 K 下选择固定可观察 g。dispose_until=Tg 是有�
 - ReplaceObservedModel 从保留因果历史以新模型亲自重滤，再验证当前状态及原 T/g 后原子替换。待发普通风险命令必须先按原决策完成或撤回；现有订单/UNKNOWN、已用资源及观察身份必须迁移相容。无法相容则拒绝，保护职责继续。
 - 不能改 checkpoint/release 的版本号、删 WAL、清 prior 或等待固定 warmup 来获得资格。旧 schema 原始证据保留；完整历史重过滤或严格有界迁移有依据后才处理升级。
 
-当前常量为 State schema 22 / Release schema 9 / Joint law schema 3 / builder v7，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
+当前常量为 State schema 23 / Release schema 10 / Joint law schema 3 / builder v8，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
 
 模型故障、源缺口、未知历史、OutOfDomain、ComputeDeadline、AuthorizationDenied、EconomicWait 和 ProtectiveActionRequired 分别记录；不能把零新单统称无机会。更换文件、配置或重连不会自动清除 ModelFault。
 
@@ -130,3 +130,7 @@ status.sock 只有读权限；control.sock 不对 Shadow 开放。status 也可�
 最终人工验收记录实际 code/model/config/risk/schema SHA、主机/内核/CPU、时间、真实命令与结果、完整阶段 P50/P95/P99/P99.9、peak RSS、WAL/恢复/UNKNOWN 和保护证据。只执行设计 §14.3 所需确定性 Core/账务/协议不变量；不新增 CI、模拟交易所、策略 Backtest 或数值 Oracle。最新测试回报见 IMPLEMENTATION_STATUS；有限输入通过不能代替统计或真实经济结果。
 
 剩余部署阻塞必须如实记录：目标机当前没有构建工具链，旧 public Shadow 入站过载且无 ModelRelease；完整连续/统计/路径/一般 g 模型仍未知；真实账户未授权。解除其中一项不自动解除其他项。
+
+### Joint alpha family 的当前运行边界
+
+生产继续价值已移除按完整后验质量查表的路径。新 Release 保存同 K 的观察算子与带合法性约束的价值族，安装时重新生成核对；同一物理支持域内的质量变化不重发模型。时间、价格、记忆和资源仍需处在已编译 chart；任意连续域和总误差证书尚未完成。不得把本次格式迁移解释为普通新增风险已合格，不能用旧 State15 目标机数据改版本号后启动。

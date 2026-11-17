@@ -145,6 +145,813 @@ pub struct SparseSolution<S> {
     pub nodes: Vec<SparseNode<S>>,
 }
 
+/// An unnormalized operator extracted before conditioning from the same joint
+/// physical/observation law. Charts contain physical atoms, never seed masses.
+/// Legal but unidentified actions must return an error, not an omitted row.
+pub trait AlphaInformationModel {
+    type Chart: Clone + Serialize;
+    fn version(&self) -> Result<String>;
+    fn chart_key(&self, time: f64, chart: &Self::Chart) -> Result<(u64, Vec<u8>)> {
+        sparse_key(time, chart)
+    }
+    fn basis_len(&self, chart: &Self::Chart) -> Result<usize>;
+    fn validate_chart(&self, time: f64, chart: &Self::Chart) -> Result<()>;
+    fn terminal(&self, time: f64, chart: &Self::Chart) -> Result<AlphaTerminal>;
+    fn actions(
+        &self,
+        time: f64,
+        remaining: f64,
+        chart: &Self::Chart,
+    ) -> Result<Vec<AlphaAction<Self::Chart>>>;
+    /// The actual belief-dependent guard. An unresolved guard is an error;
+    /// false is reserved for an established inadmissible action.
+    fn admissible(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        action_key: &str,
+        mass: &[f64],
+    ) -> Result<bool>;
+    fn terminal_admissible(&self, time: f64, chart: &Self::Chart, mass: &[f64]) -> Result<bool>;
+    fn intervention_rank(&self, chart: &Self::Chart) -> Result<u64>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaTerminal {
+    pub coefficients: Vec<f64>,
+    pub error_by_atom: Option<Vec<f64>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaEntry {
+    pub source: usize,
+    pub destination: usize,
+    pub weight: f64,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaOutcome<C> {
+    pub observable_key: String,
+    pub duration: f64,
+    pub chart: C,
+    pub entries: Vec<AlphaEntry>,
+    pub reward_by_atom: Vec<f64>,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaAction<C> {
+    /// Internal operator identity, including any support-dependent duration.
+    pub key: String,
+    /// Executable model action identity, shared by duration variants.
+    pub id: String,
+    /// False denotes physical illegality, never missing statistical support.
+    pub source_legal: Vec<bool>,
+    pub outcomes: Vec<AlphaOutcome<C>>,
+    pub reward_by_atom: Vec<f64>,
+    pub local_error_by_atom: Option<Vec<f64>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaEdge {
+    pub observable_key: String,
+    pub duration: f64,
+    pub child: usize,
+    pub entries: Vec<AlphaEntry>,
+    pub reward_by_atom: Vec<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaFamilyAction {
+    pub key: String,
+    pub id: String,
+    pub source_legal: Vec<bool>,
+    pub outcomes: Vec<AlphaEdge>,
+    pub reward_by_atom: Vec<f64>,
+    pub local_error_by_atom: Option<Vec<f64>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaFamilyNode<C> {
+    pub time: f64,
+    pub chart: C,
+    pub basis_len: usize,
+    pub terminal: Option<AlphaTerminal>,
+    pub actions: Vec<AlphaFamilyAction>,
+}
+/// A factored family of every supplied contingent policy. Values are evaluated
+/// at live masses, rather than looked up at previously solved posterior nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaFamily<C> {
+    model_version: String,
+    start: f64,
+    end: f64,
+    root: usize,
+    seeds: Vec<usize>,
+    nodes: Vec<AlphaFamilyNode<C>>,
+    #[serde(skip)]
+    validated: std::sync::OnceLock<()>,
+}
+impl<C> AlphaFamily<C> {
+    /// Verification is reusable because callers can only borrow the compiled
+    /// data immutably. Cloning a family cannot expose a mutable node vector.
+    pub fn model_version(&self) -> &str {
+        &self.model_version
+    }
+    pub fn start(&self) -> f64 {
+        self.start
+    }
+    pub fn end(&self) -> f64 {
+        self.end
+    }
+    pub fn root(&self) -> usize {
+        self.root
+    }
+    pub fn seeds(&self) -> &[usize] {
+        &self.seeds
+    }
+    pub fn nodes(&self) -> &[AlphaFamilyNode<C>] {
+        &self.nodes
+    }
+}
+#[derive(Debug, Clone)]
+pub struct AlphaActionValue {
+    pub key: String,
+    pub id: String,
+    pub value: f64,
+    pub alpha: Vec<f64>,
+    pub error: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaEvaluation {
+    pub value: f64,
+    pub alpha: Vec<f64>,
+    pub choice: Option<String>,
+    pub choice_key: Option<String>,
+    pub actions: Vec<AlphaActionValue>,
+    pub error: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+}
+
+fn alpha_vector(values: &[f64], dimension: usize, nonnegative: bool) -> Result<()> {
+    if values.len() != dimension
+        || values
+            .iter()
+            .any(|v| !v.is_finite() || (nonnegative && *v < 0.0))
+    {
+        return Err("invalid alpha operator vector".into());
+    }
+    Ok(())
+}
+fn alpha_error(error: &Option<Vec<f64>>, dimension: usize) -> Result<()> {
+    if let Some(error) = error {
+        alpha_vector(error, dimension, true)?;
+    }
+    Ok(())
+}
+
+/// Build the complete chart DAG without expanding Cartesian products of child
+/// policies. Empty continuation sets are retained for zero-probability faces.
+pub fn compile_alpha_family<M: AlphaInformationModel>(
+    model: &M,
+    start: f64,
+    initial: &M::Chart,
+    options: &SparseOptions,
+) -> Result<AlphaFamily<M::Chart>> {
+    compile_alpha_domain(model, &[(start, initial.clone())], options)
+}
+
+/// Include every supplied chart, including charts unreachable under a
+/// restricted policy. Full/restricted/gated families can share one domain.
+pub fn compile_alpha_domain<M: AlphaInformationModel>(
+    model: &M,
+    seeds: &[(f64, M::Chart)],
+    options: &SparseOptions,
+) -> Result<AlphaFamily<M::Chart>> {
+    let start = seeds
+        .iter()
+        .map(|(time, _)| *time)
+        .min_by(f64::total_cmp)
+        .ok_or("empty alpha family seed domain")?;
+    if !start.is_finite()
+        || !options.end.is_finite()
+        || start > options.end
+        || !(options.end - start).is_finite()
+        || options.maximum_states == 0
+        || options.maximum_actions == 0
+        || options.maximum_outcomes == 0
+        || options.maximum_depth == 0
+    {
+        return Err("invalid alpha family horizon/capacity".into());
+    }
+    let model_version = model.version()?;
+    if model_version.is_empty() {
+        return Err("empty alpha model identity".into());
+    }
+    let maximum_entries = options
+        .maximum_states
+        .checked_mul(options.maximum_outcomes)
+        .ok_or(COMPUTE_DEADLINE)?;
+    let mut entry_count = 0_usize;
+    let mut nodes = Vec::new();
+    let mut memo = std::collections::BTreeMap::new();
+    let mut seed_indices = Vec::new();
+    let mut root = None;
+    for (time, chart) in seeds {
+        if !time.is_finite() || *time < start || *time > options.end {
+            return Err("alpha family seed outside fixed horizon".into());
+        }
+        let key = model.chart_key(*time, chart)?;
+        let seed = if let Some(index) = memo.get(&key) {
+            *index
+        } else {
+            if nodes.len() == options.maximum_states {
+                return Err(COMPUTE_DEADLINE.into());
+            }
+            let index = nodes.len();
+            memo.insert(key, index);
+            nodes.push(AlphaFamilyNode {
+                time: *time,
+                chart: chart.clone(),
+                basis_len: model.basis_len(chart)?,
+                terminal: None,
+                actions: vec![],
+            });
+            index
+        };
+        seed_indices.push(seed);
+        if *time == start && root.is_none() {
+            root = Some(seed);
+        }
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        let time = nodes[index].time;
+        let chart = nodes[index].chart.clone();
+        let dimension = nodes[index].basis_len;
+        if dimension == 0 || dimension > options.maximum_states {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        model.validate_chart(time, &chart)?;
+        if time == options.end {
+            let terminal = model.terminal(time, &chart)?;
+            alpha_vector(&terminal.coefficients, dimension, false)?;
+            alpha_error(&terminal.error_by_atom, dimension)?;
+            nodes[index].terminal = Some(terminal);
+            index += 1;
+            continue;
+        }
+        let actions = model.actions(time, options.end - time, &chart)?;
+        if actions.len() > options.maximum_actions {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        let rank = model.intervention_rank(&chart)?;
+        let mut action_keys = std::collections::BTreeSet::new();
+        for action in actions {
+            if action.key.is_empty()
+                || action.id.is_empty()
+                || !action_keys.insert(action.key.clone())
+                || action.source_legal.len() != dimension
+                || action.outcomes.is_empty()
+            {
+                return Err("invalid alpha action identity/support".into());
+            }
+            if action.outcomes.len() > options.maximum_outcomes {
+                return Err(COMPUTE_DEADLINE.into());
+            }
+            alpha_vector(&action.reward_by_atom, dimension, false)?;
+            alpha_error(&action.local_error_by_atom, dimension)?;
+            let mut row_mass = vec![0.0; dimension];
+            let mut observation_keys = std::collections::BTreeSet::new();
+            let mut outcomes = Vec::new();
+            for outcome in action.outcomes {
+                let next_time = time + outcome.duration;
+                if outcome.observable_key.is_empty()
+                    || !observation_keys.insert(outcome.observable_key.clone())
+                    || !outcome.duration.is_finite()
+                    || outcome.duration < 0.0
+                    || !next_time.is_finite()
+                    || next_time > options.end
+                    || (outcome.duration > 0.0 && next_time <= time)
+                    || (outcome.duration == 0.0 && model.intervention_rank(&outcome.chart)? >= rank)
+                {
+                    return Err("alpha observation violates identity or causal time/rank".into());
+                }
+                let child_dimension = model.basis_len(&outcome.chart)?;
+                if child_dimension == 0 || child_dimension > options.maximum_states {
+                    return Err(COMPUTE_DEADLINE.into());
+                }
+                alpha_vector(&outcome.reward_by_atom, dimension, false)?;
+                entry_count = entry_count
+                    .checked_add(outcome.entries.len())
+                    .ok_or(COMPUTE_DEADLINE)?;
+                if entry_count > maximum_entries {
+                    return Err(COMPUTE_DEADLINE.into());
+                }
+                let mut entries = std::collections::BTreeSet::new();
+                let mut outcome_rows = vec![false; dimension];
+                for entry in &outcome.entries {
+                    if entry.source >= dimension
+                        || entry.destination >= child_dimension
+                        || !entry.weight.is_finite()
+                        || entry.weight <= 0.0
+                        || !action.source_legal[entry.source]
+                        || !entries.insert((entry.source, entry.destination))
+                    {
+                        return Err("invalid alpha transition entry".into());
+                    }
+                    outcome_rows[entry.source] = true;
+                    row_mass[entry.source] = finite(row_mass[entry.source] + entry.weight)?;
+                }
+                for (source, has_path) in outcome_rows.iter().enumerate() {
+                    if !has_path && outcome.reward_by_atom[source] != 0.0 {
+                        return Err("alpha reward has no physical transition path".into());
+                    }
+                }
+                let key = model.chart_key(next_time, &outcome.chart)?;
+                let child = if let Some(child) = memo.get(&key) {
+                    if nodes[*child].basis_len != child_dimension {
+                        return Err("alpha chart identity changes basis dimension".into());
+                    }
+                    *child
+                } else {
+                    if nodes.len() == options.maximum_states {
+                        return Err(COMPUTE_DEADLINE.into());
+                    }
+                    let child = nodes.len();
+                    memo.insert(key, child);
+                    nodes.push(AlphaFamilyNode {
+                        time: next_time,
+                        chart: outcome.chart,
+                        basis_len: child_dimension,
+                        terminal: None,
+                        actions: vec![],
+                    });
+                    child
+                };
+                outcomes.push(AlphaEdge {
+                    observable_key: outcome.observable_key,
+                    duration: outcome.duration,
+                    child,
+                    entries: outcome.entries,
+                    reward_by_atom: outcome.reward_by_atom,
+                });
+            }
+            for (source, legal) in action.source_legal.iter().enumerate() {
+                // This is a numerical consistency rejection, not a proved
+                // probability enclosure. No row is silently renormalized.
+                if (*legal && (row_mass[source] - 1.0).abs() > 1e-10)
+                    || (!legal && (row_mass[source] != 0.0 || action.reward_by_atom[source] != 0.0))
+                {
+                    return Err("alpha action does not conserve legal source mass".into());
+                }
+            }
+            nodes[index].actions.push(AlphaFamilyAction {
+                key: action.key,
+                id: action.id,
+                source_legal: action.source_legal,
+                outcomes,
+                reward_by_atom: action.reward_by_atom,
+                local_error_by_atom: action.local_error_by_atom,
+            });
+        }
+        index += 1;
+    }
+    let mut order = (0..nodes.len())
+        .map(|i| Ok((i, nodes[i].time, model.intervention_rank(&nodes[i].chart)?)))
+        .collect::<Result<Vec<_>>>()?;
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    let mut depths = vec![0_usize; nodes.len()];
+    for (i, _, _) in order {
+        for edge in nodes[i].actions.iter().flat_map(|a| &a.outcomes) {
+            depths[i] = depths[i].max(depths[edge.child].checked_add(1).ok_or(COMPUTE_DEADLINE)?);
+        }
+        if depths[i] > options.maximum_depth {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+    }
+    let validated = std::sync::OnceLock::new();
+    let _ = validated.set(());
+    Ok(AlphaFamily {
+        model_version,
+        start,
+        end: options.end,
+        root: root.ok_or("missing alpha family root")?,
+        seeds: seed_indices,
+        nodes,
+        validated,
+    })
+}
+
+/// Regenerate all charts/actions/edges from K before trusting a persisted family.
+pub fn validate_alpha_family<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+    options: &SparseOptions,
+) -> Result<()> {
+    let seeds = family
+        .seeds
+        .iter()
+        .map(|seed| {
+            let node = family.nodes.get(*seed).ok_or("missing alpha family seed")?;
+            Ok((node.time, node.chart.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let actual = compile_alpha_domain(model, &seeds, options)?;
+    if serde_json::to_vec(family).map_err(|e| e.to_string())?
+        != serde_json::to_vec(&actual).map_err(|e| e.to_string())?
+    {
+        return Err("alpha family differs from complete joint operator".into());
+    }
+    let _ = family.validated.set(());
+    Ok(())
+}
+
+pub fn alpha_family_index<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+) -> Result<SparseIndex> {
+    if family.validated.get().is_none() || family.model_version != model.version()? {
+        return Err("alpha family has not been verified against this model".into());
+    }
+    let mut index = SparseIndex::new();
+    for (i, node) in family.nodes.iter().enumerate() {
+        if index
+            .insert(model.chart_key(node.time, &node.chart)?, i)
+            .is_some()
+        {
+            return Err("duplicate alpha family chart".into());
+        }
+    }
+    Ok(index)
+}
+
+fn alpha_dot(mass: &[f64], coefficients: &[f64]) -> Result<f64> {
+    let mut value = 0.0;
+    for (weight, coefficient) in mass.iter().zip(coefficients) {
+        value = finite(value + finite(weight * coefficient)?)?;
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod alpha_family_invariants {
+    use super::*;
+
+    // A fixed two-atom algebraic information tree; no market/exchange model.
+    struct SharedObservation {
+        belief_guard: bool,
+        dead_child: bool,
+        missing_operator: bool,
+    }
+    fn identity() -> Vec<AlphaEntry> {
+        (0..2)
+            .map(|i| AlphaEntry {
+                source: i,
+                destination: i,
+                weight: 1.0,
+            })
+            .collect()
+    }
+    fn action(id: &str, chart: u8, reward: [f64; 2]) -> AlphaAction<u8> {
+        AlphaAction {
+            key: id.into(),
+            id: id.into(),
+            source_legal: vec![true, true],
+            reward_by_atom: reward.to_vec(),
+            local_error_by_atom: Some(vec![0.0; 2]),
+            outcomes: vec![AlphaOutcome {
+                observable_key: "same-observation".into(),
+                duration: 1.0,
+                chart,
+                entries: identity(),
+                reward_by_atom: vec![0.0; 2],
+            }],
+        }
+    }
+    impl AlphaInformationModel for SharedObservation {
+        type Chart = u8;
+        fn version(&self) -> Result<String> {
+            Ok(format!(
+                "fixed-tree-{}-{}-{}",
+                self.belief_guard, self.dead_child, self.missing_operator
+            ))
+        }
+        fn basis_len(&self, _: &u8) -> Result<usize> {
+            Ok(2)
+        }
+        fn validate_chart(&self, _: f64, chart: &u8) -> Result<()> {
+            if *chart > 3 {
+                return Err("unknown fixed algebraic chart".into());
+            }
+            Ok(())
+        }
+        fn terminal(&self, _: f64, _: &u8) -> Result<AlphaTerminal> {
+            Ok(AlphaTerminal {
+                coefficients: vec![0.0; 2],
+                error_by_atom: Some(vec![0.0; 2]),
+            })
+        }
+        fn actions(&self, _: f64, _: f64, chart: &u8) -> Result<Vec<AlphaAction<u8>>> {
+            if self.missing_operator {
+                return Err("legal action lacks K support".into());
+            }
+            Ok(match chart {
+                0 if self.dead_child => {
+                    let mut split = action("split", 1, [4.0, 0.0]);
+                    split.outcomes[0].entries = vec![AlphaEntry {
+                        source: 0,
+                        destination: 0,
+                        weight: 1.0,
+                    }];
+                    split.outcomes.push(AlphaOutcome {
+                        observable_key: "dead-observation".into(),
+                        duration: 1.0,
+                        chart: 3,
+                        entries: vec![AlphaEntry {
+                            source: 1,
+                            destination: 1,
+                            weight: 1.0,
+                        }],
+                        reward_by_atom: vec![0.0; 2],
+                    });
+                    vec![split]
+                }
+                0 => vec![action("observe", 1, [0.0, 0.0])],
+                1 => vec![
+                    action("left", 2, [2.0, 0.0]),
+                    action("right", 2, [0.0, 3.0]),
+                ],
+                _ => vec![],
+            })
+        }
+        fn admissible(&self, _: f64, _: &u8, key: &str, mass: &[f64]) -> Result<bool> {
+            Ok(!self.belief_guard || key != "right" || mass[1] <= 0.6 * (mass[0] + mass[1]))
+        }
+        fn terminal_admissible(&self, _: f64, _: &u8, _: &[f64]) -> Result<bool> {
+            Ok(true)
+        }
+        fn intervention_rank(&self, _: &u8) -> Result<u64> {
+            Ok(0)
+        }
+    }
+    fn options() -> SparseOptions {
+        SparseOptions {
+            end: 2.0,
+            maximum_states: 16,
+            maximum_actions: 4,
+            maximum_outcomes: 4,
+            maximum_depth: 4,
+        }
+    }
+    fn model() -> SharedObservation {
+        SharedObservation {
+            belief_guard: false,
+            dead_child: false,
+            missing_operator: false,
+        }
+    }
+    #[test]
+    fn one_observation_selects_one_policy_for_all_atoms_and_new_beliefs() {
+        let model = model();
+        let family = compile_alpha_family(&model, 0.0, &0, &options()).unwrap();
+        let first = evaluate_alpha_family(&model, &family, family.root, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        // Hidden-state-wise optimization would incorrectly return 2.5.
+        assert_eq!(first.value, 1.5);
+        assert_eq!(first.alpha, vec![0.0, 3.0]);
+        let second = evaluate_alpha_family(&model, &family, family.root, &[0.9, 0.1], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.value, 1.8);
+        assert_eq!(second.alpha, vec![2.0, 0.0]);
+        assert!(first.error.is_none() && first.lower.is_none() && first.upper.is_none());
+        let scaled = evaluate_alpha_family(&model, &family, family.root, &[9.0, 1.0], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(scaled.value, 18.0);
+    }
+    #[test]
+    fn dynamic_guard_and_zero_mass_dead_child_do_not_expand_legal_domain() {
+        let guarded = SharedObservation {
+            belief_guard: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&guarded, 0.0, &0, &options()).unwrap();
+        let at_boundary = evaluate_alpha_family(&guarded, &family, 0, &[0.4, 0.6], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(at_boundary.alpha, vec![0.0, 3.0]);
+        let outside = evaluate_alpha_family(&guarded, &family, 0, &[0.2, 0.8], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outside.alpha, vec![2.0, 0.0]);
+        let dead = SharedObservation {
+            dead_child: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&dead, 0.0, &0, &options()).unwrap();
+        assert_eq!(
+            evaluate_alpha_family(&dead, &family, 0, &[1.0, 0.0], 16)
+                .unwrap()
+                .unwrap()
+                .value,
+            6.0
+        );
+        assert!(
+            evaluate_alpha_family(&dead, &family, 0, &[1.0, f64::MIN_POSITIVE], 16)
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
+    fn persisted_family_requires_same_kernel_and_complete_edges() {
+        let model = model();
+        let family = compile_alpha_domain(&model, &[(0.0, 0), (1.0, 3)], &options()).unwrap();
+        let bytes = serde_json::to_vec(&family).unwrap();
+        let restored: AlphaFamily<u8> = serde_json::from_slice(&bytes).unwrap();
+        assert!(evaluate_alpha_family(&model, &restored, 0, &[0.5, 0.5], 16).is_err());
+        validate_alpha_family(&model, &restored, &options()).unwrap();
+        let index = alpha_family_index(&model, &restored).unwrap();
+        assert!(index.contains_key(&model.chart_key(1.0, &3).unwrap()));
+        let mut forged: AlphaFamily<u8> = serde_json::from_slice(&bytes).unwrap();
+        forged.nodes[0].actions.clear();
+        assert!(validate_alpha_family(&model, &forged, &options()).is_err());
+        let mut forged: AlphaFamily<u8> = serde_json::from_slice(&bytes).unwrap();
+        forged.nodes[0].actions[0].outcomes[0].entries[0].weight = 0.5;
+        assert!(validate_alpha_family(&model, &forged, &options()).is_err());
+    }
+    #[test]
+    fn missing_operator_and_capacity_never_become_zero_opportunity_cost() {
+        let missing = SharedObservation {
+            missing_operator: true,
+            ..model()
+        };
+        assert!(compile_alpha_family(&missing, 0.0, &0, &options()).is_err());
+        let model = model();
+        let mut small = options();
+        small.maximum_states = 2;
+        assert!(compute_deadline(
+            &compile_alpha_family(&model, 0.0, &0, &small).unwrap_err()
+        ));
+        let family = compile_alpha_family(&model, 0.0, &0, &options()).unwrap();
+        assert!(compute_deadline(
+            &evaluate_alpha_family(&model, &family, 0, &[0.5, 0.5], 1).unwrap_err()
+        ));
+    }
+}
+struct AlphaWork {
+    node: usize,
+    mass: Vec<f64>,
+    next_action: usize,
+    current: Option<(usize, usize, Vec<f64>)>,
+    values: Vec<AlphaActionValue>,
+}
+fn alpha_work(node: usize, mass: Vec<f64>) -> AlphaWork {
+    AlphaWork {
+        node,
+        mass,
+        next_action: 0,
+        current: None,
+        values: vec![],
+    }
+}
+
+/// Evaluate the complete guarded family at arbitrary masses in this physical
+/// chart. A zero-mass edge requires no continuation; a positive-mass dead child
+/// makes that policy infeasible. No value is memoized by chart alone.
+/// Local error vectors are retained as evidence, but are not yet a complete
+/// rounding/guard-boundary proof for this evaluator. Returned error intervals
+/// therefore remain Unknown, even when all supplied local vectors are finite.
+pub fn evaluate_alpha_family<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+    node: usize,
+    mass: &[f64],
+    maximum_evaluations: usize,
+) -> Result<Option<AlphaEvaluation>> {
+    if family.validated.get().is_none() || family.model_version != model.version()? {
+        return Err("alpha family has not been verified against this model".into());
+    }
+    let root = family
+        .nodes
+        .get(node)
+        .ok_or("unknown alpha evaluation chart")?;
+    alpha_vector(mass, root.basis_len, true)?;
+    if !mass.iter().any(|p| *p > 0.0) {
+        return Err("empty alpha evaluation mass".into());
+    }
+    if maximum_evaluations == 0 {
+        return Err(COMPUTE_DEADLINE.into());
+    }
+    let mut evaluations = 1_usize;
+    let mut stack = vec![alpha_work(node, mass.to_vec())];
+    loop {
+        let frame = stack.last_mut().ok_or("missing alpha evaluation frame")?;
+        let node = &family.nodes[frame.node];
+        let completed = if let Some(terminal) = &node.terminal {
+            if model.terminal_admissible(node.time, &node.chart, &frame.mass)? {
+                Some(Some(AlphaEvaluation {
+                    value: alpha_dot(&frame.mass, &terminal.coefficients)?,
+                    alpha: terminal.coefficients.clone(),
+                    choice: None,
+                    choice_key: None,
+                    actions: vec![],
+                    error: None,
+                    lower: None,
+                    upper: None,
+                }))
+            } else {
+                Some(None)
+            }
+        } else if let Some((action_index, outcome_index, alpha)) = &mut frame.current {
+            let action = &node.actions[*action_index];
+            if *outcome_index == action.outcomes.len() {
+                frame.values.push(AlphaActionValue {
+                    key: action.key.clone(),
+                    id: action.id.clone(),
+                    value: alpha_dot(&frame.mass, alpha)?,
+                    alpha: alpha.clone(),
+                    error: None,
+                    lower: None,
+                    upper: None,
+                });
+                frame.current = None;
+                None
+            } else {
+                let edge = &action.outcomes[*outcome_index];
+                let mut child_mass = vec![0.0; family.nodes[edge.child].basis_len];
+                for entry in &edge.entries {
+                    let weight = finite(frame.mass[entry.source] * entry.weight)?;
+                    if frame.mass[entry.source] > 0.0 && weight == 0.0 {
+                        return Err("alpha propagation underflows positive physical support".into());
+                    }
+                    child_mass[entry.destination] = finite(child_mass[entry.destination] + weight)?;
+                }
+                for (coefficient, reward) in alpha.iter_mut().zip(&edge.reward_by_atom) {
+                    *coefficient = finite(*coefficient + reward)?;
+                }
+                *outcome_index += 1;
+                if child_mass.iter().any(|p| *p > 0.0) {
+                    evaluations = evaluations.checked_add(1).ok_or(COMPUTE_DEADLINE)?;
+                    if evaluations > maximum_evaluations {
+                        return Err(COMPUTE_DEADLINE.into());
+                    }
+                    stack.push(alpha_work(edge.child, child_mass));
+                }
+                None
+            }
+        } else if frame.next_action < node.actions.len() {
+            let index = frame.next_action;
+            frame.next_action += 1;
+            let action = &node.actions[index];
+            if !frame
+                .mass
+                .iter()
+                .zip(&action.source_legal)
+                .any(|(p, legal)| *p > 0.0 && !legal)
+                && model.admissible(node.time, &node.chart, &action.key, &frame.mass)?
+            {
+                frame.current = Some((index, 0, action.reward_by_atom.clone()));
+            }
+            None
+        } else {
+            let best = frame
+                .values
+                .iter()
+                .max_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.key.cmp(&a.key)));
+            Some(best.map(|best| AlphaEvaluation {
+                value: best.value,
+                alpha: best.alpha.clone(),
+                choice: Some(best.id.clone()),
+                choice_key: Some(best.key.clone()),
+                actions: frame.values.clone(),
+                error: None,
+                lower: None,
+                upper: None,
+            }))
+        };
+        if let Some(completed) = completed {
+            stack.pop();
+            let Some(parent) = stack.last_mut() else {
+                return Ok(completed);
+            };
+            if let Some(child) = completed {
+                let (action, next_outcome, alpha) = parent
+                    .current
+                    .as_mut()
+                    .ok_or("missing alpha parent continuation")?;
+                let edge = &family.nodes[parent.node].actions[*action].outcomes[*next_outcome - 1];
+                for entry in &edge.entries {
+                    alpha[entry.source] = finite(
+                        alpha[entry.source]
+                            + finite(entry.weight * child.alpha[entry.destination])?,
+                    )?;
+                }
+            } else {
+                parent.current = None;
+            }
+        }
+    }
+}
+
 /// Exact dynamic programming on the supplied finite observable transition
 /// graph; no convex interpolation and no hidden-state-specific maximization.
 /// Different action/outcome holding times are evaluated at their own times.

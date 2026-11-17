@@ -673,7 +673,7 @@ mod tests {
         };
         assert!(future.consume(&record).is_err());
         let (_, fixture) = mm_core::checkpoint::decode_checked(include_bytes!(
-            "../../mm-core/tests/fixtures/state-v22.ckpt"
+            "../../mm-core/tests/fixtures/state-v23.ckpt"
         ))
         .unwrap();
         let mut causal = PredictionReport {

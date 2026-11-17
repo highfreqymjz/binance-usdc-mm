@@ -799,7 +799,7 @@ pub struct ModelRecovery {
 ///   units, and action evidence summaries that confer no economic permission.
 /// - 7: atomic private completion/Fill, immutable disposal identity and finite
 ///   absorbing tail contracts; explicit current observation and price units.
-pub const RELEASE_SCHEMA_VERSION: u32 = 9;
+pub const RELEASE_SCHEMA_VERSION: u32 = 10;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -890,12 +890,9 @@ impl ModelRelease {
                     .continuation
                     .as_ref()
                     .ok_or("joint release lacks its actual continuation")?;
-                let root = continuation
-                    .full
-                    .nodes
-                    .get(continuation.full.root)
-                    .ok_or("joint release seed node missing")?;
-                if root.time != seed.time || fingerprint(&root.state)? != fingerprint(seed)? {
+                if continuation.initial.time != seed.time
+                    || fingerprint(&continuation.initial)? != fingerprint(seed)?
+                {
                     return Err("joint release changes its causal posterior seed".into());
                 }
             }
