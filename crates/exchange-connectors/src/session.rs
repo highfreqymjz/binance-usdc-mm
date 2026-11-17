@@ -759,34 +759,42 @@ impl Session {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("command id overflow")?;
+        let work = engine
+            .next_work(now_ns, id)
+            .map_err(|reason| format!("protective cancel work selection failed: {reason}"))?;
         if !matches!(
-            engine.next_work(now_ns, id),
-            Ok(Work::DecideContinuous { .. }
+            work,
+            Work::DecideContinuous { .. }
                 | Work::WaitUntil { .. }
                 | Work::RefreshPublicBook
                 | Work::RefreshHealth
-                | Work::RenewDeadman)
+                | Work::RenewDeadman
         ) {
             return Ok(());
         }
         // The outage is not a halt, so the latched emergency plan is empty
         // here; ask the kernel for the cancels directly. Orders with pending
         // commands are skipped (and excluded above) until reconciled.
-        let Ok(commands) = state.resting_cancels(id) else {
-            return Ok(());
-        };
+        let commands = state
+            .resting_cancels(id)
+            .map_err(|reason| format!("protective cancel construction failed: {reason}"))?;
         if commands.is_empty() {
             return Ok(());
         }
         let expires_ns = now_ns
             .checked_add(cancel_ttl_ns)
             .ok_or("cancel deadline overflow")?;
-        // A refused cancel leaves core state unchanged and is retried next turn.
-        let _ = engine.apply(Event::Prepare {
-            plan: mm_core::joint::control::Plan { commands },
-            now_ns,
-            expires_ns,
-        });
+        // A refused Prepare is NOT a harmless no-op: with live resting
+        // exposure, swallowing it can leave quotes uncancelled indefinitely.
+        // Propagate the failure so the existing daemon shutdown/independent
+        // protection boundary takes over, retaining WAL/UNKNOWN semantics.
+        engine
+            .apply(Event::Prepare {
+                plan: mm_core::joint::control::Plan { commands },
+                now_ns,
+                expires_ns,
+            })
+            .map_err(|reason| format!("protective cancel WAL Prepare failed: {reason}"))?;
         Ok(())
     }
     /// Released signature of a batch of `facts` arriving on `before`
