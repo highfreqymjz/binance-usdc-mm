@@ -263,4 +263,12 @@ g 的一般 pending/Unknown、丢失通知、退出失败/延期、API 中断、
 
 **开放子引理 U4**：自身成交时 mark 有 displacement 跳跃（相对幅度 δ），它会改变其后其他挂单的收益，因此要对 Σ 跳跃 ≤ δ·N·L·sup m 定界。sup m 本身含跳跃，逐路径只有 (1+δ)^{N·L} 型的界，需要 Hawkes 计数的指数矩 E[e^{δLN}]。次临界多类型分支过程的指数矩在 δ 足够小时有限，但需要不动点证明及数值包络；可行的代替路线是二阶矩 E[N²]（多类型 Galton–Watson 总后代：q=(I−Bᵀ)⁻¹(v∘v)，v=(I−Bᵀ)⁻¹1）配合 δ·sup m 的线性化余项界。U4 未证明前 `value_rate_upper`/continuation upper 保持 Unknown，门控不放行新增风险。
 
-状态：U1、U2、U3 ProvenUnderAssumptions；前提 1–4 尚无机器核验器（下一步实现）；U4 Open。
+**U4 的闭合（2026-11-17）**：占优过程里，类型 j 父事件的子代是均值 ≤ B_ej 的泊松计数（标记 g<1 是对泊松计数的 thinning）。总后代的母函数 G 满足 G=lim Fⁿ(1)，F_j(x)=z·exp(Σ_e B_ej(x_e−1))；F 单调，所以任何满足 F(y)≤y 的超解 y≥1（向上舍入核验）都给出 G≤y。根事件（baseline 移民和当前记忆的直接子代）是独立泊松计数 Λ_j，所以 E[z^N] ≤ exp(Σ_j Λ_j(y_j−1))（`Memory::count_power_upper`；找不到超解时返回 None，不填数）。
+
+跳跃项 J ≤ Y·(z₁^K−1)，其中 z₁=1+δ，K=(1+ℓ)N+Q 是全部移动财富的事件数（减仓事件严格减小 |库存|，所以减仓次数 ≤ 初始库存 + 被动成交手数），并用 K·z₁^K ≤ z₁^{2K}/(e·ln z₁) 消去交叉项。每个事件的财富按其仿射系数定界：W = c_p·p + c_m·m + c₀ ≤ |c_p|·(sup|e| + O + 2·sup|ΔM| + J) + |c_p+c_m|·(m₀ + sup|ΔM| + J) + c₀⁺。后验的上界取 Σ 质量 × 分支上界，因为完全信息下的价值不低于部分信息下的价值。
+
+实现：`qvi_runtime/continuation_bound.rs`。`ContinuationBound::derive` 在真实模型上逐模式、逐流、逐事件机器核验前提 1–4（价格轴只受价格驱动，盘口边际为 OU，书轴不被重置，mark 只在移动财富的事件上乘性跳跃，强度与价格无关，非市场的财富事件严格减仓，财富只落在订单/命令价轴，模板价格以最优价为基准），任何一项不成立都返回原因并保持 Unknown。rooted window 末端区间为 [J_g−ε, max(Ū, J_g+ε)]。
+
+核验记录：东京 BTCUSDC 真实数据生成的诊断发布（artifact cf19605966f3…），verify-release 的 unknown_error_terms 中已不含 joint_window_continuation_rate。
+
+状态：U1–U4 ProvenUnderAssumptions；前提 1–4 由代码在每个发布上机器核验。浮点 exp/powf/sqrt 只做一次 next_up 外推（libm 误差 ≤1 ulp 的前提）。

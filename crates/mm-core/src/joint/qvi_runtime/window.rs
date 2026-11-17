@@ -76,6 +76,8 @@ struct WindowPolicy<'a> {
     scope: Scope,
     /// Business window end W (<= T).
     end: f64,
+    /// Certified continuation upper bound (§14), when the model admits it.
+    bound: Option<&'a super::continuation_bound::ContinuationBound>,
 }
 
 impl<'a> WindowPolicy<'a> {
@@ -146,6 +148,23 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         }
         let lower = self.disposal_value(time, state)?;
         let remaining = self.business_end() - time;
+        if let (Some(bound), Some(error)) = (self.bound, lower.error)
+            && let Some(upper) = bound.upper(state, self.contract.dispose_until - time)?
+        {
+            // [J_g − ε, max(Ū, J_g + ε)]: J_g is a feasible policy value
+            // (lower), Ū bounds every admissible continuation (upper).
+            let lo = lower.value - error;
+            let hi = upper.max(lower.value + error);
+            let value = 0.5 * (lo + hi);
+            let width = (0.5 * (hi - lo)).next_up();
+            if !value.is_finite() || !width.is_finite() {
+                return Err("rooted window continuation enclosure overflow".into());
+            }
+            return Ok(qvi::SparseTerminal {
+                value,
+                error: Some(width),
+            });
+        }
         match (self.window.value_rate_upper, lower.error) {
             (Some(rate), Some(error)) if rate.is_finite() && rate >= 0.0 => {
                 let width = rate * remaining;
@@ -287,6 +306,8 @@ pub(super) fn decision(
         },
         ..window.options.clone()
     };
+    let certified = super::continuation_bound::ContinuationBound::derive(artifact, runtime);
+    let bound = certified.as_ref().ok();
     let policy = |scope| WindowPolicy {
         artifact,
         runtime,
@@ -294,6 +315,7 @@ pub(super) fn decision(
         window,
         scope,
         end,
+        bound,
     };
     let full = qvi::solve_sparse(&policy(Scope::Full), time, posterior, &options)?;
     let safe = qvi::solve_sparse(&policy(Scope::Restricted), time, posterior, &options)?;
@@ -452,10 +474,10 @@ pub(super) fn decision(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
             ),
-            if window.value_rate_upper.is_some() {
-                "window-end continuation enclosed by disposal value and a certified value-rate bound".into()
-            } else {
-                "window-end continuation is the disposal lower bound only: no certified value-rate bound, upper unknown".into()
+            match (&certified, window.value_rate_upper) {
+                (Ok(_), _) => "window-end continuation enclosed by the disposal value J_g and the certified bound Ū (MATHEMATICAL_ACCEPTANCE §14)".into(),
+                (Err(_), Some(_)) => "window-end continuation enclosed by disposal value and a certified value-rate bound".into(),
+                (Err(reason), None) => format!("window-end continuation is the disposal lower bound only; upper unknown: {reason}"),
             },
             "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into(),
             format!(

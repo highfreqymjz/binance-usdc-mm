@@ -437,6 +437,97 @@ impl Memory {
             .map(|w| nonnegative_product_upper(factor, *w))
             .collect()
     }
+    /// Root counts Λ_j = cap_j τ + c_j(h) of the dominating cluster process
+    /// in the next `tau` seconds: baseline immigrants (rate <= cap) plus the
+    /// direct children of the current memory (c_e = Σ_jk A_ejk h_jk / β_k).
+    /// Both are Poisson counts of independent roots (rounded upward).
+    pub fn root_counts_upper(&self, p: &Parameters, tau: f64) -> Result<Vec<f64>> {
+        self.validate(p)?;
+        if !tau.is_finite() || tau < 0.0 {
+            return Err("invalid Hawkes root horizon".into());
+        }
+        let mut out = Vec::with_capacity(p.channels.len());
+        for (e, channel) in p.channels.iter().enumerate() {
+            let mut value = nonnegative_product_upper(channel.cap, tau)?;
+            for (j, row) in p.excitation[e].iter().enumerate() {
+                for (k, a) in row.iter().enumerate() {
+                    let h = self.h[j][k];
+                    if !h.is_finite() || h < 0.0 {
+                        return Err("negative or nonfinite Hawkes memory".into());
+                    }
+                    let direct = nonnegative_product_upper(*a, h)?;
+                    if direct > 0.0 {
+                        value = nonnegative_add_upper(value, (direct / p.beta[k]).next_up())?;
+                    }
+                }
+            }
+            out.push(value);
+        }
+        Ok(out)
+    }
+    /// Certified upper bound on E[z^N] for the total event count N of the
+    /// dominating process in the next `tau` seconds, z >= 1 (#107 item 2,
+    /// lemma U4). Offspring of a type-j event of type e are Poisson with mean
+    /// <= B_ej (marks g < 1 thin a Poisson count), so a type-j root's total
+    /// progeny T_j has the generating function G = lim F^n(1),
+    ///   F_j(x) = z exp(Σ_e B_ej (x_e − 1)).
+    /// F is monotone; a supersolution y >= 1 with F(y) <= y (checked with
+    /// upward rounding) gives G <= y. Roots are independent Poisson counts Λ_j,
+    /// so E[z^N] <= exp(Σ_j Λ_j (y_j − 1)). None when no supersolution is
+    /// found (the moment may be infinite): never a filled-in value.
+    pub fn count_power_upper(&self, p: &Parameters, tau: f64, z: f64) -> Result<Option<f64>> {
+        if !z.is_finite() || z < 1.0 {
+            return Err("count generating argument must be at least 1".into());
+        }
+        let roots = self.root_counts_upper(p, tau)?;
+        let b = p.integrated()?;
+        let n = b.len();
+        let step = |x: &[f64]| -> Option<Vec<f64>> {
+            (0..n)
+                .map(|j| {
+                    let mut exponent = 0.0f64;
+                    for e in 0..n {
+                        let excess = (x[e] - 1.0).next_up().max(0.0);
+                        exponent = (exponent + (b[e][j] * excess).next_up()).next_up();
+                    }
+                    let value = (z * exponent.exp().next_up()).next_up();
+                    value.is_finite().then_some(value)
+                })
+                .collect()
+        };
+        let mut x = vec![1.0; n];
+        let mut certified = None;
+        for _ in 0..10_000 {
+            let next = match step(&x) {
+                Some(next) => next,
+                None => return Ok(None),
+            };
+            // Try an inflated candidate as a supersolution.
+            let candidate: Vec<f64> = next
+                .iter()
+                .map(|v| (1.0 + (v - 1.0) * (1.0 + 1e-6)).next_up().max(*v))
+                .collect();
+            if let Some(image) = step(&candidate)
+                && image.iter().zip(&candidate).all(|(f, y)| f <= y)
+            {
+                certified = Some(candidate);
+                break;
+            }
+            if next.iter().any(|v| *v > 1e12) {
+                return Ok(None);
+            }
+            x = next;
+        }
+        let Some(y) = certified else {
+            return Ok(None);
+        };
+        let mut exponent = 0.0f64;
+        for (root, yj) in roots.iter().zip(&y) {
+            exponent = (exponent + (root * (yj - 1.0).next_up()).next_up()).next_up();
+        }
+        let value = exponent.exp().next_up();
+        Ok(value.is_finite().then_some(value))
+    }
     pub fn rates(&self, p: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
         self.validate(p)?;
         let mut out = p.baseline(features)?;
