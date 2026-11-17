@@ -76,16 +76,14 @@ pub fn begin(lag_ns: u64) {
         })
     });
 }
-/// Stamps `mark` (receive → now) if a record is being processed and the
-/// mark is not set yet (the first completion counts).
+/// Stamps `mark` (receive → now) if a record is being processed. The
+/// latest completion counts, so a batch cannot hide its slower later work.
 pub fn stamp(mark: Mark) {
     CURRENT.with(|c| {
         if let Some(m) = c.borrow_mut().as_mut() {
             let i = MARKS.iter().position(|x| *x == mark).unwrap_or(0);
-            if m.at[i].is_none() {
-                let elapsed = u64::try_from(m.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                m.at[i] = Some(m.lag_ns.saturating_add(elapsed));
-            }
+            let elapsed = u64::try_from(m.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            m.at[i] = Some(m.lag_ns.saturating_add(elapsed));
         }
     });
 }
@@ -100,4 +98,22 @@ pub fn finish() -> Vec<(Mark, u64)> {
                 .collect()
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_stage_completion_replaces_earlier_batch_mark() {
+        begin(7);
+        stamp(Mark::Book);
+        CURRENT.with(|c| c.borrow_mut().as_mut().unwrap().at[1] = Some(0));
+        stamp(Mark::Book);
+        let marks = finish();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].0, Mark::Book);
+        assert!(marks[0].1 >= 7);
+        assert!(finish().is_empty());
+    }
 }

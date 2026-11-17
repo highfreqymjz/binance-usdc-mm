@@ -27,9 +27,10 @@ fn read_records(dir: &std::path::Path) -> Vec<serde_json::Value> {
 #[test]
 fn offline_stop_records_start_trip_exit_and_incident() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
-            .unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("tests/fixtures/binance-core-config.json")).unwrap(),
+    )
+    .unwrap();
     let t = tempfile::tempdir().unwrap();
     let logs = t.path().join("runlog");
     v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();

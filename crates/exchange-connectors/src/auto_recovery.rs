@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// history was last reconciled cleanly. Journaled like any other frame, so it
 /// survives restart; it never starts with `private/` and is not an overlap cursor.
 pub const CHECKPOINT_SOURCE: &str = "recovery/history";
+/// A rejected rules/limits observation leaves the source unavailable and the
+/// bounded recovery loop active so protection and reconciliation continue.
+pub const EXCHANGE_FACTS_UNAVAILABLE: &str = "current exchange facts unavailable";
 /// Re-read this much history before the watermark: covers venue publication
 /// delay and local/exchange clock skew. Re-read rows are idempotent in core.
 pub const OVERLAP_MS: u64 = 5 * 60_000;
@@ -72,7 +75,8 @@ pub struct Policy {
 }
 /// Cadence of full reconciliations when light refreshes renew health
 /// between them. A light refresh reads only the current state (account,
-/// positions, open orders, mark) and renews health only while the last
+/// positions, ordinary/algo orders, mark and account/symbol configuration)
+/// and renews health only while the last
 /// clean full reconciliation is younger than `full_valid_ms`, no halt a
 /// full reconciliation clears is latched (private stream gap or loss,
 /// account_refresh_required, ...) and the private stream showed no
@@ -168,7 +172,7 @@ pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
 /// `minimum_queries_per_cycle` without the commission read.
 pub fn full_queries_without_commission(binding: &Binding) -> u64 {
     let _ = binding;
-    12
+    14
 }
 /// Whether full cycles read the account's commission rate (Binance with a
 /// bound fee schedule).
@@ -176,8 +180,8 @@ pub fn reads_commission(binding: &Binding) -> bool {
     binding.contract.fee_schedule.is_some()
 }
 /// The `query` requests one light refresh sends (`Refresh::step`): account,
-/// positions, open orders and the mark.
-pub const LIGHT_QUERIES_PER_REFRESH: u64 = 4;
+/// positions, ordinary/algo orders, mark and account/symbol configuration.
+pub const LIGHT_QUERIES_PER_REFRESH: u64 = 7;
 pub trait Io {
     fn query(
         &mut self,
@@ -410,10 +414,9 @@ impl Recovery {
             pager_slots: vec![],
         })
     }
-    /// This cycle does not read the instrument rules: a recent cycle proved
-    /// them (`LightPolicy::commission_refresh_ms`). A rule change in between
-    /// can only make the venue refuse an order (a filter violation), never
-    /// let one through.
+    /// This cycle uses still-valid canonical exchangeInfo evidence. The
+    /// driver must check that its expiry covers the next full recovery;
+    /// commission freshness is independent of the public rules and limits.
     pub fn without_rules(mut self) -> Self {
         self.read_rules = false;
         self
@@ -444,6 +447,26 @@ impl Recovery {
     ) -> Result<Progress> {
         let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
         let launched = io.launch(engine);
+        if let Err(reason) = &result
+            && reason != crate::service::READ_PENDING
+            && !crate::driver::budget_refused(reason)
+        {
+            engine.apply(Event::Trip {
+                reason: "account_refresh_required".into(),
+            })?;
+        }
+        if launched.is_err() {
+            engine.apply(Event::Trip {
+                reason: "account_refresh_required".into(),
+            })?;
+        }
+        if result.as_ref().is_err_and(|e| {
+            e == binance_account::SNAPSHOT_CHANGED || e == "account facts expired during recovery"
+        }) {
+            launched?;
+            self.stage = Stage::Done;
+            return Ok(Progress::AccountChanged);
+        }
         let progress = result?;
         launched?;
         Ok(progress)
@@ -668,6 +691,7 @@ impl Recovery {
                 // Advance the watermark only after a clean reconciliation.
                 if checkpoint(engine.state()).is_none_or(|through| self.end_ms > through) {
                     engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+                        epoch: 1,
                         run_id: binding.deployment.clone(),
                         identity: binding.contract.identity.clone(),
                         source: CHECKPOINT_SOURCE.into(),
@@ -690,7 +714,10 @@ impl Recovery {
                     })))?;
                 }
                 if let Some(strategy_until) = strategy_valid_until_ns {
-                    let until = now
+                    // A slow history/overlap cycle cannot renew the age of
+                    // the configuration facts read at its beginning.
+                    let until = self
+                        .started_ns
                         .checked_add(
                             self.policy
                                 .health_ttl_ms
@@ -755,25 +782,87 @@ impl Recovery {
                 if binding.contract.fee_schedule.is_some() && self.read_commission {
                     queries.push((Query::Commission, None));
                 }
-                if !read_wave(engine, binding, io, &queries, &mut self.proof, |_| false)? {
+                let done =
+                    match read_wave(engine, binding, io, &queries, &mut self.proof, |_| false) {
+                        Ok(done) => done,
+                        Err(reason) => {
+                            if self.read_rules {
+                                engine.apply(Event::AuthorityUnavailable {
+                                    endpoint: "/fapi/v1/exchangeInfo".into(),
+                                    reason: reason.clone(),
+                                    now_ns: io.now_ns()?.max(engine.state().clock_ns),
+                                })?;
+                            }
+                            return Err(reason);
+                        }
+                    };
+                let mode_at = usize::from(self.read_rules);
+                if self.proof.get(mode_at).is_some_and(Option::is_some) {
+                    binance_account::account_mode(binding, &answered(&self.proof, mode_at)?.body)?;
+                }
+                if self.proof.get(mode_at + 1).is_some_and(Option::is_some) {
+                    binance_account::symbol_mode(
+                        binding,
+                        &answered(&self.proof, mode_at + 1)?.body,
+                    )?;
+                }
+                if !done {
                     return Ok(());
                 }
                 let mut at = 0;
                 if self.read_rules {
                     let r = answered(&self.proof, at)?;
-                    crate::instrument::validate_orders(
-                        binding,
-                        &r.body,
-                        engine.state().config.maximum_orders,
-                    )?;
-                    session.official_at(
-                        engine,
-                        "/fapi/v1/exchangeInfo",
-                        &r.body,
-                        io.now_ns()?.max(engine.state().clock_ns),
-                        None,
-                        None,
-                    )?;
+                    let now = io.now_ns()?.max(engine.state().clock_ns);
+                    let validated: Result<()> = (|| {
+                        let limits = crate::binance_request_load::parse_limits(&r.body)?;
+                        crate::binance_request_load::validate_budget(
+                            &limits,
+                            &engine.state().requests,
+                        )?;
+                        let pools = crate::binance_request_load::pools_from_limits(&limits)?;
+                        crate::binance_request_load::check(
+                            binding,
+                            &self.policy,
+                            engine.state().safety.policy.renewal_interval_ms(),
+                            &pools,
+                        )?;
+                        // Start validity before any request in this cycle. A slow
+                        // parallel response cannot extend an older rules reply.
+                        let ttl_ms = self
+                            .policy
+                            .light
+                            .as_ref()
+                            .map_or(self.policy.health_ttl_ms, |light| light.full_valid_ms);
+                        let valid_until = self
+                            .started_ns
+                            .checked_add(
+                                ttl_ms
+                                    .checked_mul(1_000_000)
+                                    .ok_or("exchangeInfo validity overflow")?,
+                            )
+                            .ok_or("exchangeInfo validity overflow")?;
+                        if valid_until <= now {
+                            return Err("exchangeInfo expired during recovery reads".into());
+                        }
+                        session.official_at_with_validity(
+                            engine,
+                            "/fapi/v1/exchangeInfo",
+                            &r.body,
+                            now,
+                            None,
+                            None,
+                            Some(valid_until),
+                        )?;
+                        Ok(())
+                    })();
+                    if let Err(reason) = validated {
+                        engine.apply(Event::AuthorityUnavailable {
+                            endpoint: "/fapi/v1/exchangeInfo".into(),
+                            reason: reason.clone(),
+                            now_ns: now,
+                        })?;
+                        return Err(EXCHANGE_FACTS_UNAVAILABLE.into());
+                    }
                     self.hashes.push(crate::hash(&r.body));
                     at += 1;
                 }
@@ -806,11 +895,20 @@ impl Recovery {
                     self.watermarks_before = Some(private_cursors(engine.state()));
                 }
                 let queries = [(Query::Account, None), (Query::Positions, None)];
-                if !read_wave(engine, binding, io, &queries, &mut self.before, |_| false)? {
+                let done = read_wave(engine, binding, io, &queries, &mut self.before, |_| false)?;
+                if self.before.get(1).is_some_and(Option::is_some) {
+                    binance_account::position_mode(binding, &answered(&self.before, 1)?.body)?;
+                }
+                if !done {
                     return Ok(());
                 }
                 self.account_before = Some(answered(&self.before, 0)?.clone());
                 self.positions_before = Some(answered(&self.before, 1)?.clone());
+                binance_account::decode(
+                    binding,
+                    &answered(&self.before, 0)?.body,
+                    &answered(&self.before, 1)?.body,
+                )?;
                 self.stage = Stage::Listing;
             }
             Stage::Listing => {
@@ -1014,6 +1112,18 @@ impl Recovery {
                     (Query::Mark, None),
                 ];
                 let done = read_wave(engine, binding, io, &queries, &mut self.after, |_| false)?;
+                if self.after.get(1).is_some_and(Option::is_some) {
+                    binance_account::position_mode(binding, &answered(&self.after, 1)?.body)?;
+                }
+                if self.after.first().is_some_and(Option::is_some)
+                    && self.after.get(1).is_some_and(Option::is_some)
+                {
+                    binance_account::decode(
+                        binding,
+                        &answered(&self.after, 0)?.body,
+                        &answered(&self.after, 1)?.body,
+                    )?;
+                }
                 // The private transport cursor once both account reads are
                 // in: the commit waits for a frame after it.
                 if self.transport_after_reads.is_none()
@@ -1082,6 +1192,9 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
         .source_sequences
         .get("private/transport")
         .ok_or("private transport absent")?;
+    if until <= now {
+        return Err("account facts expired during recovery".into());
+    }
     if strategy_until <= now {
         return Err("model/policy permit expired during recovery".into());
     }
@@ -1151,20 +1264,35 @@ pub fn refresh_refusal(
     if age.saturating_add(ms(policy.maximum_cycle_ms)) >= ms(light.full_valid_ms) {
         return Err("the last full reconciliation is too old for a light refresh".into());
     }
+    let rules = state
+        .authority_sources
+        .get("/fapi/v1/exchangeInfo")
+        .ok_or("current exchangeInfo evidence absent")?;
+    let through = now_ns
+        .checked_add(ms(policy.maximum_cycle_ms))
+        .ok_or("exchangeInfo freshness check overflow")?;
+    if rules.valid_until_ns.is_none_or(|until| through >= until) || rules.rate_limits.is_empty() {
+        return Err("exchangeInfo expires before light refresh completes".into());
+    }
     if !session.private_ready() {
         return Err("private stream not ready".into());
     }
     Ok(())
 }
-/// End of a light refresh's account health: `health_ttl_ms` from `now_ns`,
+/// End of a light refresh's account health: `health_ttl_ms` from the first
+/// read (`observed_ns`),
 /// but never past `full_valid_ms` after the last clean full reconciliation
 /// completed (`full_completed_ns`).
-pub fn light_health_until(now_ns: u64, policy: &Policy, full_completed_ns: u64) -> Result<u64> {
+pub fn light_health_until(
+    observed_ns: u64,
+    policy: &Policy,
+    full_completed_ns: u64,
+) -> Result<u64> {
     let light = policy
         .light
         .as_ref()
         .ok_or("light refreshes are not configured")?;
-    let ttl = now_ns
+    let ttl = observed_ns
         .checked_add(
             policy
                 .health_ttl_ms
@@ -1204,14 +1332,15 @@ pub enum RefreshProgress {
 }
 #[derive(Clone, Copy)]
 enum RefreshStage {
-    /// Together: account, positions, open orders and the mark.
+    /// Together: account, positions, ordinary/algo orders, mark and modes.
     Reads,
     Commit,
     Done,
 }
 /// One light refresh: the current-state reads only (account, positions,
-/// open orders, mark; `LIGHT_QUERIES_PER_REFRESH`), compared with the
-/// kernel. No history, fees, funding, account modes or rules are read, and
+/// ordinary/algo orders, mark and account/symbol configuration;
+/// `LIGHT_QUERIES_PER_REFRESH`), compared with the kernel. No history, fees,
+/// funding or exchange rules are read, and
 /// nothing is applied to the kernel but the renewed health or the latch.
 /// The invariants: a difference latches `account_refresh_required` and
 /// escalates; any private account event between the first read and the
@@ -1271,6 +1400,29 @@ impl Refresh {
     ) -> Result<RefreshProgress> {
         let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
         let launched = io.launch(engine);
+        // In-flight or budget waits keep the old bounded expiry. Actual
+        // failures invalidate the old grant immediately, requiring full
+        // recovery while the existing protective channels remain available.
+        if let Err(reason) = &result
+            && reason != crate::service::READ_PENDING
+            && !crate::driver::budget_refused(reason)
+        {
+            engine.apply(Event::Trip {
+                reason: "account_refresh_required".into(),
+            })?;
+        }
+        if launched.is_err() {
+            engine.apply(Event::Trip {
+                reason: "account_refresh_required".into(),
+            })?;
+        }
+        if result.as_ref().is_err_and(|e| {
+            e == binance_account::SNAPSHOT_CHANGED || e == "account facts expired during recovery"
+        }) {
+            launched?;
+            self.stage = RefreshStage::Done;
+            return Self::escalate(engine, result.unwrap_err());
+        }
         let progress = result?;
         launched?;
         Ok(progress)
@@ -1312,12 +1464,47 @@ impl Refresh {
                     // Conditional orders live in the Algo Service: `openOrders`
                     // does not list them (§13.2).
                     (Query::OpenAlgoOrders, None),
+                    // Flat positions do not prove isolated mode or disabled
+                    // auto-add margin: re-read these facts on every grant.
+                    (Query::AccountConfig, None),
+                    (Query::SymbolConfig, None),
                 ];
                 let done = read_wave(engine, binding, io, &queries, &mut self.answers, |_| false)?;
+                if self.answers[1].is_some() {
+                    binance_account::position_mode(binding, &answered(&self.answers, 1)?.body)?;
+                }
+                // Account/position evidence can invalidate a still-live old
+                // grant even while unrelated mark/order/config reads wait.
+                if self.answers[0].is_some() && self.answers[1].is_some() {
+                    binance_account::decode(
+                        binding,
+                        &answered(&self.answers, 0)?.body,
+                        &answered(&self.answers, 1)?.body,
+                    )?;
+                }
+                // Do not keep using old health after an incompatible mode
+                // has arrived just because another independent read is slow.
+                for (index, validate) in [
+                    (
+                        5,
+                        binance_account::account_mode as fn(&Binding, &[u8]) -> Result<()>,
+                    ),
+                    (
+                        6,
+                        binance_account::symbol_mode as fn(&Binding, &[u8]) -> Result<()>,
+                    ),
+                ] {
+                    if self.answers[index].is_some()
+                        && let Err(reason) =
+                            validate(binding, &answered(&self.answers, index)?.body)
+                    {
+                        self.stage = RefreshStage::Done;
+                        return Self::escalate(engine, reason);
+                    }
+                }
                 // The private transport cursor once the account reads are
                 // in: the commit waits for a frame after it.
-                if self.transport_after_reads.is_none()
-                    && self.answers.iter().take(3).all(Option::is_some)
+                if self.transport_after_reads.is_none() && self.answers.iter().all(Option::is_some)
                 {
                     self.transport_after_reads = Some(
                         engine
@@ -1330,6 +1517,13 @@ impl Refresh {
                 if !done {
                     return Ok(RefreshProgress::Pending);
                 }
+                let account_config = answered(&self.answers, 5)?;
+                let symbol_config = answered(&self.answers, 6)?;
+                self.hashes.extend(binance_account::binance_mode(
+                    binding,
+                    &account_config.body,
+                    &symbol_config.body,
+                )?);
                 self.account = Some(answered(&self.answers, 0)?.clone());
                 self.positions = Some(answered(&self.answers, 1)?.clone());
                 let response = answered(&self.answers, 2)?;
@@ -1432,10 +1626,10 @@ impl Refresh {
                     },
                     &own,
                 );
-                let issues =
+                let (snapshot_hash, issues) =
                     match snapshot.and_then(|s| mm_core::recovery::reconcile(engine.state(), &s)) {
-                        Ok(report) => report.issues,
-                        Err(reason) => vec![reason],
+                        Ok(report) => (Some(report.snapshot_hash), report.issues),
+                        Err(reason) => (None, vec![reason]),
                     };
                 if !issues.is_empty() {
                     return Self::escalate(
@@ -1453,11 +1647,53 @@ impl Refresh {
                         .as_ref()
                         .ok_or("no full reconciliation")?
                         .completed_ns;
+                    let until = light_health_until(self.started_ns, &self.policy, full)?;
+                    if until <= now {
+                        return Self::escalate(
+                            engine,
+                            "account facts expired during recovery".into(),
+                        );
+                    }
+                    // Bind the grant to the current mode/account/position
+                    // evidence, read interval and full recovery identity.
+                    // Raw responses remain in the existing REST evidence WAL;
+                    // this metadata frame is not a second account snapshot.
+                    let source = "recovery/account_refresh";
+                    let sequence = engine
+                        .state()
+                        .source_sequences
+                        .get(source)
+                        .map_or(Ok(1), |(n, _)| {
+                            n.checked_add(1).ok_or("account refresh sequence overflow")
+                        })?;
+                    let evidence_hash = mm_core::joint::controller::fingerprint(&(
+                        snapshot_hash,
+                        &self.hashes,
+                        &observed.evidence_hashes,
+                        self.started_ns,
+                        now,
+                        until,
+                        full,
+                    ))?;
+                    engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+                        epoch: 1,
+                        run_id: binding.deployment.clone(),
+                        identity: binding.contract.identity.clone(),
+                        source: source.into(),
+                        sequence,
+                        receive_ns: now,
+                        wall_time_ns: 0,
+                        exchange_time_ns: None,
+                        evidence_hash,
+                        facts: vec![],
+                        delivered: None,
+                        continuous: None,
+                    })))?;
                     grant_health(
                         engine,
                         Grant {
                             now,
-                            until: light_health_until(now, &self.policy, full)?,
+                            until,
                             mark: self.mark.ok_or("mark absent")?,
                             account: &observed,
                             public_until,
@@ -1677,8 +1913,8 @@ mod tests {
 
     fn fixture(name: &str) -> (Binding, State) {
         let raw = match name {
-            "binance" => include_str!("../../../examples/binance-service.json"),
-            _ => include_str!("../../../examples/binance-service.json"),
+            "binance" => include_str!("../../../tests/fixtures/binance-core-config.json"),
+            _ => include_str!("../../../tests/fixtures/binance-core-config.json"),
         };
         let v: Value = serde_json::from_str(raw).unwrap();
         let binding: Binding = serde_json::from_value(v["binding"].clone()).unwrap();
@@ -1806,5 +2042,36 @@ mod tests {
         assert!(history_since(&policy, &state, 1_009 * day - OVERLAP_MS).is_err());
         let err = history_since(&policy, &state, 1_200 * day).unwrap_err();
         assert!(err.contains("retention gap"), "{err}");
+    }
+
+    #[test]
+    fn health_expiry_uses_read_start_and_caps_full_evidence_age() {
+        let policy = Policy {
+            inception_ms: 0,
+            retained_since_ms: 0,
+            maximum_pages: 1,
+            refresh_ms: 2_000,
+            health_ttl_ms: 5_000,
+            maximum_cycle_ms: 1_400,
+            light: Some(LightPolicy {
+                full_refresh_ms: 30_000,
+                full_spacing_ms: 12_000,
+                full_valid_ms: 40_000,
+                commission_refresh_ms: 600_000,
+            }),
+        };
+        policy.validate().unwrap();
+        let ms = |v: u64| v * 1_000_000;
+        // A read started at 10s but processed at 14s still expires at 15s.
+        let until = light_health_until(ms(10_000), &policy, 0).unwrap();
+        assert_eq!(until, ms(15_000));
+        assert_eq!(until - ms(14_000), ms(1_000));
+        // Near the full-reconciliation limit, even a fresh light read
+        // cannot extend the history coverage of that full reconciliation.
+        assert_eq!(
+            light_health_until(ms(38_000), &policy, 0).unwrap(),
+            ms(40_000)
+        );
+        assert!(light_health_until(u64::MAX, &policy, 0).is_err());
     }
 }

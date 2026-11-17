@@ -19,8 +19,10 @@ const TIME: TimeRange = TimeRange {
 };
 
 fn config(limit: bool, market: bool) -> Config {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     let mut config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     let caps = &mut config.contract.capabilities;
     caps.post_only = true;
@@ -194,6 +196,7 @@ fn unrenewed(name: &str) -> Fixture {
         .unwrap();
     engine
         .apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+            epoch: 1,
             run_id: "test".into(),
             identity: engine.state().config.contract.identity.clone(),
             source: "private/test".into(),
@@ -478,8 +481,8 @@ const RECORD: usize = 1_000_000;
 // ---- State structure version -----------------------------------------------
 
 /// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 15;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v15.ckpt");
+const STATE_FIXTURE_VERSION: u32 = 25;
+const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v25.ckpt");
 /// A checkpoint of the exercised fixture (orders, commands, ledger,
 /// posterior, request accounting) written by a binary of
 /// `STATE_FIXTURE_VERSION`. It must decode as long as `STATE_VERSION` is
@@ -568,6 +571,7 @@ fn market_frames(f: &mut Fixture, at: u64, mark: i64, trade_id: u64) {
             price: 500,
             quantity: 1,
             receive_ns: at + 1,
+            trade_ids: None,
         }))
         .unwrap();
     f.engine
@@ -608,7 +612,14 @@ fn market_frames_keep_account_health_and_a_due_renewal_is_scheduled() {
         matches!(work, mm_core::engine::Work::RenewDeadman),
         "{work:?}"
     );
-    assert!(admits_bid(&f.engine, at));
+    // Account freshness does not supply a missing model/action certificate.
+    assert_eq!(
+        mm_core::health::account(f.engine.state(), 900 * MS, at)
+            .unwrap()
+            .status,
+        mm_core::health::FeedStatus::Healthy
+    );
+    assert!(!admits_bid(&f.engine, at));
 }
 
 /// (c) The account health still expires on its own deadline, market frames
@@ -627,7 +638,13 @@ fn account_health_expires_on_its_own_deadline_despite_market_frames() {
         id += 1;
     }
     assert!(f.engine.state().health.is_some());
-    assert!(admits_bid(&f.engine, until - MS));
+    assert_eq!(
+        mm_core::health::account(f.engine.state(), ttl, until - MS)
+            .unwrap()
+            .status,
+        mm_core::health::FeedStatus::Healthy
+    );
+    assert!(!admits_bid(&f.engine, until - MS));
     assert!(!matches!(
         f.engine.next_work(until - MS, 3).unwrap(),
         mm_core::engine::Work::RefreshHealth
@@ -705,7 +722,7 @@ fn a_rest_cooldown_refuses_new_connections_but_not_messages_on_open_ones() {
         .unwrap();
     for kind in [
         Kind::WsConnect,
-        Kind::Query,
+        Kind::QueryWeighted { weight: 1 },
         Kind::PublicRead,
         Kind::ListenKey,
     ] {

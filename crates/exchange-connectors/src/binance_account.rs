@@ -4,6 +4,8 @@
 use crate::{Result, decimal, execution::Binding, hash};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub(crate) const SNAPSHOT_CHANGED: &str =
+    "account and position snapshots disagree; re-read required";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub position: i64,
@@ -114,16 +116,46 @@ fn entry_notional(binding: &Binding, position: i64, entry: &Value) -> Result<(i1
         .ok_or("entry tolerance overflow")?;
     Ok((notional, tolerance))
 }
+fn validated_positions(binding: &Binding, positions_raw: &[u8]) -> Result<Value> {
+    binding.validate()?;
+    let positions: Value =
+        serde_json::from_slice(positions_raw).map_err(|_| "invalid position JSON")?;
+    let mut bound_seen = false;
+    for row in positions.as_array().ok_or("missing Binance positions")? {
+        if row["symbol"].as_str() == Some(&binding.contract.identity.instrument) {
+            if bound_seen
+                || row["positionSide"] != "BOTH"
+                || row["marginAsset"].as_str()
+                    != Some(&binding.contract.identity.settlement_currency)
+            {
+                return Err("unsupported hedge/margin position mode".into());
+            }
+            bound_seen = true;
+        } else if decimal(
+            &row["positionAmt"],
+            binding.contract.units().quantity_decimals,
+        )? != 0
+        {
+            return Err("external position in dedicated Binance account".into());
+        }
+    }
+    Ok(positions)
+}
+
+pub(crate) fn position_mode(binding: &Binding, positions_raw: &[u8]) -> Result<()> {
+    validated_positions(binding, positions_raw).map(|_| ())
+}
+
 pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Result<Observation> {
     binding.validate()?;
     let account: Value = serde_json::from_slice(account_raw).map_err(|_| "invalid account JSON")?;
-    let positions: Value =
-        serde_json::from_slice(positions_raw).map_err(|_| "invalid position JSON")?;
+    let positions = validated_positions(binding, positions_raw)?;
     let c = &binding.contract;
     let (position, entry, wallet, equity, free_margin, position_equity) = {
         // `/fapi/v3/account` (Account-Information-V3) has no permission,
         // position-mode or margin-type fields; those are proven by
         // `binance_mode` from accountConfig and symbolConfig.
+        let mut account_position = None;
         for other in account["positions"]
             .as_array()
             .ok_or("missing account positions")?
@@ -133,8 +165,13 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
                 if quantity != 0 {
                     return Err("external position in dedicated Binance account".into());
                 }
-            } else if other["positionSide"] != "BOTH" {
-                return Err("unsupported hedge position mode".into());
+            } else {
+                if other["positionSide"] != "BOTH" {
+                    return Err("unsupported hedge position mode".into());
+                }
+                if account_position.replace(quantity).is_some() {
+                    return Err("duplicate bound position in account".into());
+                }
             }
         }
         // The cash compared with the ledger is the settlement asset's
@@ -185,22 +222,11 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         // position (a fresh, idle account answers `[]`). A row for
         // another symbol is refused like an account position there.
         // https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Position-Information-V3
-        let rows = positions.as_array().ok_or("missing Binance positions")?;
-        let mut row = None;
-        for p in rows {
-            if p["symbol"].as_str() != Some(&c.identity.instrument) {
-                if decimal(&p["positionAmt"], c.units().quantity_decimals)? != 0 {
-                    return Err("external position in dedicated Binance account".into());
-                }
-                continue;
-            }
-            if row.replace(p).is_some()
-                || p["positionSide"] != "BOTH"
-                || p["marginAsset"].as_str() != Some(&c.identity.settlement_currency)
-            {
-                return Err("unsupported hedge/margin position mode".into());
-            }
-        }
+        let row = positions
+            .as_array()
+            .ok_or("missing Binance positions")?
+            .iter()
+            .find(|row| row["symbol"].as_str() == Some(&c.identity.instrument));
         let (position, entry) = match row {
             Some(row) => (
                 decimal(&row["positionAmt"], c.units().quantity_decimals)?,
@@ -208,6 +234,12 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
             ),
             None => (0, Value::Null),
         };
+        // Separate REST snapshots must agree before their cash and quantity
+        // can be combined. A missing risk row does not erase a position
+        // still present in the account response.
+        if account_position.unwrap_or(0) != position {
+            return Err(SNAPSHOT_CHANGED.into());
+        }
         // `binance_mode` proves the bound symbol ISOLATED with auto-add
         // off: the venue liquidates the position when its isolated
         // wallet plus unrealized PnL falls to maintenance, whatever the
@@ -267,6 +299,12 @@ pub fn binance_mode(
     account_config_raw: &[u8],
     symbol_config_raw: &[u8],
 ) -> Result<Vec<String>> {
+    account_mode(binding, account_config_raw)?;
+    symbol_mode(binding, symbol_config_raw)?;
+    Ok(vec![hash(account_config_raw), hash(symbol_config_raw)])
+}
+
+pub(crate) fn account_mode(binding: &Binding, account_config_raw: &[u8]) -> Result<()> {
     binding.validate()?;
     let account: Value =
         serde_json::from_slice(account_config_raw).map_err(|_| "invalid account config JSON")?;
@@ -279,6 +317,11 @@ pub fn binance_mode(
     if account["multiAssetsMargin"] != false {
         return Err("Binance multi-assets margin mode unsupported".into());
     }
+    Ok(())
+}
+
+pub(crate) fn symbol_mode(binding: &Binding, symbol_config_raw: &[u8]) -> Result<()> {
+    binding.validate()?;
     let symbols: Value =
         serde_json::from_slice(symbol_config_raw).map_err(|_| "invalid symbol config JSON")?;
     let instrument = &binding.contract.identity.instrument;
@@ -299,5 +342,111 @@ pub fn binance_mode(
     if row["isAutoAddMargin"] != false {
         return Err("auto-add margin must be explicitly disabled".into());
     }
-    Ok(vec![hash(account_config_raw), hash(symbol_config_raw)])
+    // The account-selected leverage sets the actual initial-margin fraction.
+    // A conservative contract may reserve more than 1/leverage, but it must
+    // never reserve less. Re-read this on every account-health grant so an
+    // external leverage reduction cannot leave stale buying power usable.
+    let leverage = row["leverage"]
+        .as_u64()
+        .filter(|value| *value > 0)
+        .ok_or("missing or invalid symbol leverage")?;
+    if binding
+        .contract
+        .initial_margin_numerator
+        .checked_mul(i128::from(leverage))
+        .ok_or("initial margin/leverage comparison overflow")?
+        < binding.contract.initial_margin_denominator
+    {
+        return Err("contract initial margin understates account leverage requirement".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actual_leverage_cannot_understate_the_reserved_initial_margin() {
+        let config: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let binding: Binding = serde_json::from_value(config["binding"].clone()).unwrap();
+        let mut account: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/binance/accountConfig.json"))
+                .unwrap();
+        account["dualSidePosition"] = Value::Bool(false);
+        let account = serde_json::to_vec(&account).unwrap();
+        let mut symbols: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/binance/symbolConfig.json"))
+                .unwrap();
+        symbols[0]["symbol"] = Value::String(binding.contract.identity.instrument.clone());
+        symbols[0]["marginType"] = Value::String("ISOLATED".into());
+        let checked =
+            |rows: &Value| binance_mode(&binding, &account, &serde_json::to_vec(rows).unwrap());
+        // Contract reserves 1/10. Equal and more conservative reserves pass;
+        // an external change to 9x needs more margin and invalidates the grant.
+        symbols[0]["leverage"] = Value::from(10);
+        assert!(checked(&symbols).is_ok());
+        symbols[0]["leverage"] = Value::from(21);
+        assert!(checked(&symbols).is_ok());
+        symbols[0]["leverage"] = Value::from(9);
+        assert!(checked(&symbols).unwrap_err().contains("understates"));
+        for invalid in [
+            Value::Null,
+            Value::from(0),
+            Value::from(-1),
+            Value::from(1.5),
+        ] {
+            symbols[0]["leverage"] = invalid;
+            assert!(checked(&symbols).is_err());
+        }
+    }
+
+    #[test]
+    fn independent_account_snapshots_cannot_erase_or_duplicate_position() {
+        let config: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let binding: Binding = serde_json::from_value(config["binding"].clone()).unwrap();
+        let mut account: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/binance/account_v3_single_asset.json"
+        ))
+        .unwrap();
+        let mut positions: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/binance/positionRisk_v3_one_way.json"
+        ))
+        .unwrap();
+        account["positions"][0]["symbol"] = Value::String("BTCUSDC".into());
+        account["positions"][0]["positionAmt"] = Value::String("30".into());
+        positions[0]["symbol"] = Value::String("BTCUSDC".into());
+        positions[0]["marginAsset"] = Value::String("USDC".into());
+        let read = |a: &Value, p: &Value| {
+            decode(
+                &binding,
+                &serde_json::to_vec(a).unwrap(),
+                &serde_json::to_vec(p).unwrap(),
+            )
+        };
+        assert_eq!(read(&account, &positions).unwrap().position, 30_000);
+        assert_eq!(
+            read(&account, &serde_json::json!([])).unwrap_err(),
+            SNAPSHOT_CHANGED
+        );
+        let mut different = positions.clone();
+        different[0]["positionAmt"] = Value::String("29".into());
+        assert_eq!(read(&account, &different).unwrap_err(), SNAPSHOT_CHANGED);
+        let mut wrong_margin = positions.clone();
+        wrong_margin[0]["marginAsset"] = Value::String("USDT".into());
+        assert!(read(&account, &wrong_margin).is_err());
+        let duplicate = account["positions"][0].clone();
+        account["positions"].as_array_mut().unwrap().push(duplicate);
+        assert!(
+            read(&account, &positions)
+                .unwrap_err()
+                .contains("duplicate")
+        );
+    }
 }

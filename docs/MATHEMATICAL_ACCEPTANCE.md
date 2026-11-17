@@ -1,0 +1,239 @@
+# 数学与实现验收记录 — 2026-11-16
+
+## 1. 身份、边界与结论
+
+- 唯一规范：FINAL_SYSTEM_DESIGN.md §3–7、§14.3、§16、§19；所有权：AGENT_IMPLEMENTATION_PLAN.md §2、§5。
+- 审查起点 HEAD：**5ca3482**（merge: integrate PR145 mathematical and causal observation fixes）。新增实现已提交为 `53f24463dedef6b3818e8eb177c54a4949211080`，基线 SHA 不能单独代表下述全部实现。
+- 本记录由源码 owner 整合；Cargo 由总控串行执行。§11 只收录已回报的实际检查，并明确早期检查不覆盖最新改动。未运行 CI、策略回放、虚拟成交、数值 Oracle 或真实交易。
+- ProvenUnderAssumptions：仅下面列明前提下的数学推导；NumericallyChecked：须有实际数值执行记录；StatisticallySupported：须有真实冻结预测及成熟观察；其余 Unknown。源码审阅不自动升级证据等级。
+
+**结论：单一联合核、固定 T/g 可计算表示和有限吸收续值已有实质实现，完整 §16 仍未闭合。** 同 K 有限处置图及平稳有限 tail 的可重算证明只认证所声明有限模型；一般连续域/局部积分、全路径风险、未来统计支持和一般真实处置仍无完整界。保留 None 并禁止新增风险是正确拒绝行为，不等于取得生产资格。最新目标 Linux 尾延迟、保护及经济净收益为 NotVerified。
+
+以 Rust 模块和函数定位为准，避免并行集成中的行号漂移。A1–D2 是既有 audit 标签：最终设计没有逐字定义所有旧标签；下文对有源码标签的项目沿用，对 C2 使用设计对应义务，不声称还原了未提供的原始评审文本。
+
+## 2. M1：参数记忆与无消息后验
+
+### 2.1 推导
+
+假设隐藏状态是有限 CTMC，行生成元 A 的 off-diagonal 非负、行和为零，给定动作与当前本地信息的消息危险率为 λ_i。无消息未归一化行向量 w 满足：
+
+~~~text
+w' = w A − w diag(λ)
+s = Σ_i w_i,  s' = −Σ_i w_i λ_i
+p_i = w_i/s
+p_i' = Σ_j p_j A_ji + p_i(λ̄−λ_i),  λ̄=Σ_i p_i λ_i
+~~~
+
+商法则给出最后一式。A、λ 必须来自**同一动作条件物理/消息核**；不能将同一无消息 survival 同时计入两个 likelihood。延迟成交可先改变隐藏仓位，再进入待交付队列；未收到通知不等于没有成交。
+
+参数索引指数记忆为：
+
+~~~text
+H_jk^(θ)(t)=Σ_{n:type=j} β_k(θ) g_j(mark_n) exp(−β_k(θ)(t−t_n))
+dH_jk^(θ)/dt=−β_k(θ)H_jk^(θ),  jump=β_k(θ)g_j(mark)
+~~~
+
+改变 β、事件通道顺序或 g 的尺度会改变坐标含义。反例：一秒前一个 g=1 事件在 β=1、β=2 下的记忆分别为 e^-1、2e^-2；相同维数和旧数值不证明可迁移。
+
+### 2.2 实现与边界
+
+- joint/hawkes.rs：MemoryBasis::{of,matches}、Memory::{validate,advance,excite,history_rate_error} 绑定参数记忆含义；未知历史的强度误差不自动变成财富误差。
+- joint/belief_qvi.rs：Model::flows 同时生成隐藏流入/流出和 survival drift；survive_with_log_likelihood 使用同一 flow，拒绝未给实际观测路径的连续观测扩散。
+- Model::{joint_silent_step,joint_survive,condition_joint} 保留隐藏物理分支、待通知及 phase；source/epoch/sequence 重复只消费一次，冲突重复拒绝，未知 source gap 不允许解释为无消息。
+- joint_silent_step 是具有正性步长条件的一阶 sub-Markov 步；joint_survive 返回 error=None。正性/归一化不构成连续过滤误差上界；Propagation::tolerance 字段存在也不意味着该路径已提供认证误差。
+
+状态：上述商法则/指数记忆为 ProvenUnderAssumptions；真实通知律、长期漂移/参数支持、重过滤与传播数值界 Unknown。既有定向源码：different_beta_memories_and_silence_use_the_same_generator、restored_memory_refuses_a_different_decay_or_mark_basis、missing_history_bound_matches_the_same_events_under_one_basis；本审计未执行。
+
+## 3. M2 / C1：Hawkes 支配、非爆炸及计数
+
+假设整个认证动作/状态域内 0≤μ_e(X)≤μ̄_e<∞、0≤g≤1，核非负且可预测，存在点态支配核 φ̄，其积分 B̄ 次临界，初始记忆的未来累计激发有限。
+
+若正向量 v 满足 B̄v≤cv、c<1，则加权最大范数下 ||B̄||_v≤c，故 ρ(B̄)<1，Σ_n B̄^n 收敛。用有界 baseline 移民和初始残余激发为根构造支配簇；有限区间 h 的根事件期望向量 a≤μ̄h+r_initial，按 child-row/parent-column 约定：
+
+~~~text
+E[N_vector(h)] ≤ (I−B̄)^−1 (μ̄h+r_initial).
+~~~
+
+有限期望排除了区间内无穷事件的正概率。这是**支配构造、正确完整支持及可积初始条件下**的结论；完整本地复核流还包括 timer、通知和其他外源事件，必须另行计数。
+
+次临界不保证逐路径即时强度被固定常数界住，也不证明耦合盘口/价格/库存过程平稳。不同 β 的模型各自积分次临界，不等于任意切换有一个次临界点态 envelope：max 与积分不能随意交换。
+
+源码：Parameters::baseline 使用 cap*sigmoid；Memory::excite 使用 q/(q+mark_scale)；Parameters::validate、validate_ensemble 调用 numeric::stability_certificate，后者返回正 witness 与 Collatz–Wielandt 比值。validate_ensemble 按不同 β 分别汇总支配系数；失败只表示未认证，不证明爆炸。
+
+状态：完整假设下 ProvenUnderAssumptions。当前实现对非负核积分系数、支配核汇总、矩阵与正 witness 的乘积及 Collatz–Wielandt 比值向上包络，对 1−margin 向下包络；保留精确零，正下溢不抹零，溢出拒绝。正 witness 不必是精确 Perron 向量。固定反例每行 [1−2^-52,2^-54,2^-54,2^-54,2^-54] 的真实行和为 1，普通顺序浮点和却小于 1；当前认证拒绝该临界矩阵。此包络只针对输入 binary64 定义的系数，不界定真实参数识别误差；真实全动作覆盖和整个联合过程平稳性 Unknown。拟合 likelihood 改善不是这些命题或盈利的证明。
+
+## 4. M3 / D1：跨期资源、CVaR 与首次越界
+
+剩余资源按 r'=r−c 传递，未来策略必须服从剩余约束；不能每次复核、重启或模型切换恢复为初始额度。非负 supermartingale 资源及由终端资源支配的损失，在适用停止/可积条件下可给期望风险界，不等于逐路径零损失。
+
+belief_qvi::Model::flows 检查资源漂移加跳跃生成元不正、拒绝资源轴 common diffusion；check_terminal_risk 与 RiskBudget 限制终端。engine::State::apply_inner 持久累计方向敞口时间并锁存**本机已观测**的 margin/最大损失触发；这不能提前知道未通知的物理强平时间。
+
+静态 CVaR_α(L)=inf_η[η+(1−α)^−1 E(L−η)+] 的 t=0 预承诺，与递归条件风险不同。固定初始 η 并增加累计损失状态可表示预承诺问题；η_t=η_0−L_t 本身不证明未来任意重优化时间一致。当前被审风险/合同未因本任务额外加 CVaR 网格，符合未授权不扩语义。
+
+反例：区间首尾 margin buffer 为 +1，中间为 −1，两端安全不能证明路径安全；无连续模量/跳跃界时，单纯加密采样也会漏掉采样点间越界。
+
+状态：资源递推为 ProvenUnderAssumptions；连续/隐藏 crossing、极端跳跃、强平/ADL/失联及退出 reserve 的可靠性 Unknown。builder 的 fill-cost budget 没覆盖全部中途 mark 风险，Core 本机锁存保护不能填补模型缺口。
+
+## 5. M4：随机复核与候选内外误差
+
+令 C(S)⊆A_adm(S)，同一固定 T/g 下条件算子误差为 ε(S,a)。共同可实施域、可积停止和终端误差条件下，条件期望及望远镜相消给：
+
+~~~text
+B(S) ≤ sup_π E_π[Σ_{k<N_π(T)} ε(S_k,a_k)+ε_T(S_T)] + 其他已证明项。
+~~~
+
+有限向前无环可观察图上的递推 B_T=ε_T、B(S)=max_a[ε(S,a)+Σ_o p_o B(S_o)] 给最坏后续政策的期望累积界；每个 outcome 使用自己的 duration。只有独立证明完整复核流 sup_π E N_π(T)≤n̄，才能写 n̄εmax。非爆炸不是此 n̄ 的数值证书。
+
+同一候选集合所有 Q 误差≤B、近似优化误差 η 时，三角不等式给候选内后悔界 2B+η；候选外最优差 εscope 单独证明，未知就保留 Unknown。
+
+源码：
+
+- qvi::{SparseInformationModel,solve_sparse,solve_sparse_domain,validate_sparse} 以完整可观察后验作节点，不能对隐藏物理分支各自最大化；按局部合法集合递推，不要求 V 凸。
+- SparseBuilder/validate_sparse 用 local_error+Σp child.error；未知保持 None，零时冲量严格减少 rank，容量超限 COMPUTE_DEADLINE，不静默删除 lot/action/outcome。
+- qvi::Gated 的 stencil 包含关系只证明离线计入的政策通过对应在线门，不是连续问题损失定理。
+- ErrorSource::MultiEventStep 只认证同一有限网格链；GridRefinement/TimeStepHalving/OnlineStepHalving/Declared 不被 certifies_upper_bound 当作理论上界。
+- 已删除未被生产使用的 joint/certificate.rs 及其独立旧算术测试：它仅检查证明 hash 格式就能返回 rigorous=true，不能承担资格验证。现有有限图递推和 cell_enclosure 条件界仍保留；后者明确不授予生产资格，实际核/策略/风险/动作覆盖证明仍须验证。
+
+若在停止 τ 退出，仍需 J_exit(S_τ)≥Uhat(S_τ)−B_exit(S_τ) 及适用停止定理条件。residual ledger 的已记录代数残差不会生成未知退出下界。
+
+状态：有限图递推/三角不等式 ProvenUnderAssumptions；连续到有限图积分、网格/压缩、冲量 timing、统计/结构及 scope 总界 Unknown。
+
+## 6. M5 / A4：信念依赖可行域
+
+等待回报0；回报1动作仅当 b≥1/2 合法，则 V(b)=1_{b≥1/2}。该值在阈值不连续、不全局 Lipschitz；取 b=0.4/0.6，中点 V(0.5)=1>0.5，违反凸性。线性可行性门不能移植固定动作集 POMDP 的凸性。
+
+剪枝须在**同一实际合法域**上证明 Q upper/lower；跨资格门插值不可假设 Jensen/未证明 Lipschitz。有限稀疏节点直接保存合法集合避免该特定假设，但不证明节点以外价值/行动覆盖。
+
+源码：qvi::{Gated,gate_margins,ValueFunction::decide,solve_sparse}；定向源码 hidden_physical_states_share_one_action_and_nonconvex_legal_sets_remain_local。本审计未执行。采样 cell margin 或加密差值仍不是连续误差上界。
+
+## 7. A1–A4：算子、网格与固定时间
+
+| 项目 | 推导/实现 | 边界 |
+|---|---|---|
+| A1 common factor | qvi::row 找所有 loaded coordinate 的共同网格点。率 r±=σ²/[h±(h++h−)]，一阶矩0、二阶矩σ²，协方差σ²uuᵀ | 网格节点且共同步长趋零时矩匹配；不自动给财富 value 误差 |
+| A1 反例 | u=(1,1)，间距 h/2h，φ=(x−y)² 沿真方向恒0，off-mesh 插值却产生正生成元缺陷 | 非负权重不等于一致；无共同 level 实现拒绝 |
+| A2 有限生成元/观察（旧后端证据已退役） | 原 ctmc::SparseGenerator::propagate 所实现的 uniformization：R=I+Q/ν，ν≥max退出率，exp(Qt)=exp(−νt)Σ(νt)^nR^n/n!，outside 显式吸收；该无调用后端现已删除，不再作为当前实现证据 | 公式在常系数有限 Q 下成立；Poisson 尾仅界同一矩阵级数，不界缺失状态/观察；当前生产证书仅适用下文 FiniteJointProof 的受限域 |
+| A3 固定 T/远窗口 | qvi::rate_bounds 在相关节点 unsupported 时不发全域增长界；Artifact 验证终端 end 与绝对 expires | 时间齐次不允许每次重获 H；当前 runtime 已删除 Clock/decision_time 滚动映射；严格 schema 拒绝旧合同 |
+| A4 gated/stop | stencil 包含关系、共同合法 action set、独立 exit_value 时间 | 仍需停止可积性和 J_exit 下界，不能把终点 G 无证明套到早停 |
+
+原 ctmc::build_from_model 的 memory_variance_rate 及其三个后端专用检查（short_steps_keep_their_reward、overflowing_transitions_keep_their_known_jump_reward、hawkes_memory_decays_and_jumps_inside_the_chain）随无调用后端一并退役，不再作为当前生产实现的验收证据。数学限制仍适用：对 h 仿射函数一阶矩匹配不等于任意继续价值精确；Taylor 界需要适用函数族 Hessian 上界及截断/交叉项。正性不替代一致性、边界或比较原理。删除旧后端不证明其数学能力已在生产链路完整替代。
+
+## 8. B1–B3 / C2–C3：执行、观察及识别
+
+### B1 多档、多量与共享 sweep
+
+parametric::{Catalog,SideState} 保存 lot/partial fill/slot/spacing/FSM；Market::event_branches 顺序消耗同一共享外部量。单事件 f=min(r,(v−A)+) 不能先用 E[A] 替 A：r=v=1，A 各半为0/2时真实 E[f]=1/2，代入 E[A]=1 得0。
+
+结构化目录、sequential_modes 和稀疏图缓解枚举，不自动完成“全合法多档多量”。spacing 集合外、middle cancel/price amend 等未覆盖动作仍需 scope gap；容量不够须显式拒绝，不能降为一手冒充完成。目录须在合法 action/successor 下闭合。
+
+### B2 单一隐藏成交—消息—账务路径
+
+JointLaw/JointPosterior/PendingNotification 和 joint_public_emission/joint_private_emission/condition_joint 关联公开事件、隐藏物理成交和私有确认，支持模型内 public-first/private-first。Session 已删除 Held/Frozen 经济等待队列，Event::EvidenceApplied 同事务持久提交真实事实与联合 posterior。实际 Ledger 只按确认身份记账，不把概率当 Fill。历史 Reconciliation 与私有到达去重分别保存；空查询不是 no-fill，晚私有消息不结清所有先前 public trade。
+
+JointKernel::wait_action 合并同一可观察 emission 后才作 Bellman 选择；逐隐藏分支最大化会给不可用的先知信息。aggTrade 范围不等于完整 L3；L2 净变化不识别真实队列/cancel ordering。时间离散、扩散 cubature、phase law、容量仍需数值/统计资格；无阻塞处理不等于数学闭合。
+
+### B3 发送、生效、取消与通知
+
+FlowSpec.hidden_rates 和 notification phase 区分 sent/effective/delivered；未知执行/cancel race 继续消耗共同可达风险。ACK 只提供对应消息事实。显式 joint.reduce 子域生成部分/全部/拒绝 IOC、执行价格偏移和 pending completion，最后 Fill 与终态同批按一次 arrival 标记概率处理；终态早于未交付 Fill/并发订单不在当前子域。指数/phase-type hazard、顺序和独立性是待检验模型假设，不是交易所保证。
+
+### C2 参数支持、长期重过滤（设计 §7.2/§9.8/§19.4）
+
+observed_training、training_export、release_calibration、Core ReplaceObservedModel/joint migration 保留因果证据与版本。固定参数网格只对其支持内定义后验，posterior 集中不证明支持外真值已被识别。β/网格/表示改变需全因果重过滤或有界迁移及相容同 T/g value；账户/Fill/费用/已用预算不得随模型回滚。
+
+### C3 条件财富与前瞻评分
+
+wealth::LinearWealth::transition_affine 使用 q_next*m_after−q_start*m_before−Σσfp−fees+cashflows，并核对 hidden inventory 与 Fill 一致。代入 q_next=q_start+Σσf 得：
+
+~~~text
+ΔW=q_start(m_after−m_before)+Σσf(m_after−p)−fees+cashflows。
+~~~
+
+这是同路径会计恒等式。JointMarkWealth 对每个连续 cubature 原子用实际 catalog 分支库存乘官方 Mark 增量；点跳跃已记的价格变化不重复计算，wealth_rate 仅为独立经营/资金现金流。Program::model_on 和 Engine::check_artifact_contract 核对实际 tick×lot 货币单位，禁止 hash 相同但换算错误。私有交付不再次产生财富；费用/资金费按真实唯一身份入账，markout 不再奖励或再扣毒性。
+
+adverse_selection::table 的时间块标准误、prior 与留出分数不是 distribution-free 尾部定理；依赖块间/分布假设且须真实自有订单。hypothetical/public replay 数据不能成为生产动作证据。公共 likelihood 不识别 P(outcome|do(own quote))，还需动作反事实/规模、策略性删失、真实 propensity 和联合 Fill/price 检验。
+
+状态：共同路径/会计代数有实现；真实动作覆盖、队列/通知/自有影响识别、前瞻经济支持 Unknown，Shadow 不能替代。
+
+## 9. D2：固定 T/g 与有限吸收续值
+
+### 9.1 同 K 的处置图
+
+Joint 模型不再使用 edge_close_out_costs/failed_exit_ticks 作为 G_g。T 是经营授权绝对终点；JointExitContract 固定每个可观察模式选择的 g，T 后仍通过同一个 JointKernel::selected_action 生成物理/通知/财富/风险转移。先前的任意 affine terminal 不能覆盖该语义。
+
+resolved 必须确认每个物理分支库存、订单槽位和稳定订单 key 均消失，所有 Fill 和 completion 交付已完整，无丢失债务；已实现的增量财富已在路径中记账，此时未来增量值为零。仅 inventory=0 或 Cancel 发出不够。
+
+有限处置图走到 dispose_until=Tg。tail:null 时未 resolved 的 Tg 状态拒绝；tail 存在时 Tg 是有限图与相同固定 g 的后续递推边界，不是新的经营终点，也不是把余下概率截断为零。
+
+### 9.2 可实现的平稳有限 tail 子域
+
+JointExitTailContract 要求最大 states/outcomes/iterations 与正 absolute_tolerance。当前范围严格为：
+
+- hidden_states=1，恰好一个质量为1的物理分支；known mode/coordinates/order keys 等于该物理分支。
+- 无 pending、confirmed_fills、received_fills；无 Time feature、scheduled calendar law、nonlinear/Hawkes/age-hazard 扩展。
+- 仅移除绝对 time、单分支加法 accrued_wealth 常数和已消费去重列表；保留所有坐标、身份、剩余风险资源。所选动作、viability 和未来增量不依赖被移除的加法财富/日历，这是平稳化的必要前提。
+- 从实际边界逐节点生成全部正概率 outcome，零时间冲量严格减少 resource rank；每个状态与后继精确比较，不做坐标分箱、不截小概率。域不能闭合或超出容量时拒绝/ComputeDeadline。
+
+因此这是真实实现的可计算子域，不是一般 Binance 多分支通知/连续价格/失联处置的完整解。
+
+### 9.3 吸收与残差证明
+
+令 P 是未 resolved 状态之间的有限非负转移矩阵，r 是同 K 的单步期望增量财富，resolved 边界未来增量为0。先用反向可达性检查每个节点都能到达 resolved；存在不可吸收封闭类则明确拒绝。随后以有向舍入计算某 N 和 q<1，使 ||P^N||∞≤q，并计算：
+
+~~~text
+C ≥ (Σ_{k=0}^{N−1} ||P^k||∞) / (1−q)
+||(I−P)^−1||∞ ≤ C
+δ ≥ ||vhat − r − P vhat||∞
+||vhat − v||∞ ≤ C δ
+~~~
+
+求解器用 Bellman 迭代；验证器从相同 K 重建全部边/完整域，重新检查吸收界和区间残差，而非相信存储 scalar/hash。概率归一化区间、乘加与残差使用 next_up/next_down；非有限中间结果拒绝。未在迭代预算内证明收缩或残差达标返回 ComputeDeadline。正的 survival 仍留在递推，不条件化为“最终已成功”。
+
+该有限链证书仍只界定生成数值 K 的残差；不能将 finite_error 单独当成总经济误差。当前新增 FiniteJointProof 从同一 K 提取真实有限生成元 q_ij、点跳财富及现金率，检查全部 flow 的闭合、无连续运动及常系数前提，并以 uniformization 认证固定 g 的吸收时间 Eτ。对满足此域的 held-flow 步，局部误差加入 B(exp(2Λh)−1−2Λh)+(3C+J)Λh² 以及实际浮点 K 的差异；尾部使用连续生成元的 Poisson 残差 ||c+Qv+jump||∞ Eτ。故该子域的 SparseTerminal.error 可为有重算依据的 Some。反例检查中 Euler tail 值 −1.8 与真实 CTMC 值 −2 的约 0.2 差被界住，不再冒充 1e−9。一般连续、隐态、pending、插值、统计及路径风险仍未知。
+
+### 9.4 授权与真实执行
+
+approved_exit_policy_identity 绑定绝对 T/Tg、tail 开关、固定规则、实际所选 flow/intervention/执行模板、相关 event/transport、catalog、delivery、mark_wealth、风险与货币合同。求解容量和数值容差不改变该政策身份。Core 安装/替换核对资金委托的 exit_policy；身份相同只表示合同相同，不证明真实账户授权或将来执行成功。
+
+g 的一般 pending/Unknown、丢失通知、退出失败/延期、API 中断、强平/ADL 和资金费结局仍需支持和上下界。当前 finite tail 不覆盖的状态不能删除。真实账户能否在期限内实现 g 与数值有限链认证分别验收。
+
+## 10. 当前不能通过普通新增风险的根因
+
+1. joint_survive.error 和一般连续/隐态/pending 的局部算子与 terminal 误差仍为 None；§9 常系数有限子域已有独立生成元证明，不能外推为全域。稀疏 V/Ŵ/Û 如实传播 Unknown；同候选安全比较需要 action lower 与 Ŵ 的误差。有限 residual 不能制造这些输入。
+2. 当前 JointContinuation 精确索引有限的 (t, posterior)；连续过滤只条件化有限 cubature 原子。任意真实接收时刻、价格及由历史产生的 b/r 不保证落在该图，没有连续 evaluator、观察密度、合法集边界或覆盖证明。
+3. joint_continuous_domain、joint_statistical_scope、joint_path_risk 对应实际缺失实现。risk_actions_qualified 对存在普通新风险动作的合同返回不合格；ModelRelease::admit 不接受这些 Unknown。删除标签/改 true 仍不能解决 1–2 或 4–5。
+4. ActionEvidenceSummary 只保存真实诊断证据。留出 likelihood/Brier、样本数量、预测 hash、50–50 基准和历史损失不证明统一 action-conditioned 未来净财富/风险保证。需要冻结按时间顺序的真实证据、因果动作覆盖、依赖/漂移假设、置信合同与支持外差。
+5. 实际 mark 财富、本机 max-loss/margin/exposure 锁存和 fill-cost budget 不等于同 K 的 path peak/holding/exposure/首次穿越/强平状态。中途 crossing 不能由首尾安全推出。
+6. 当前 tail 仅覆盖 §9 的有限子域；一般真实 g、未来账户/费率/失联 reserve 的价值下界和损失上界仍 Unknown。
+7. 激活须覆盖最新 committed posterior/time/account/r/所有未决订单，并在未来合法 action/successor 下闭合。共享不可变 Artifact/serde-skipped cache 减少重复复制，不证明最新 Linux P99.9 或峰值资源达标。
+
+## 11. 实际检查记录
+
+| 检查 | 已取得结果与范围 |
+|---|---|
+| 本地 Git/源码审阅 | 基线 5ca3482 已集成 #145；新增实现与确切代码 SHA 单独记录，不把基线 SHA 当作最终交付 |
+| 最新编译 | 总控在固定原点与State20 fixture集成后执行 whole-tree all-targets/offline-tools 检查通过；Darwin arm64 / rustc 1.99.1，不是 Linux 运行证据 |
+| 总控/owner 定向不变量 | 固定原点后：joint 23/23、runtime 17/17、status 4/4、wealth 21/21、learning 14/14、Session recovery 7/7、学习报告7/7、safe_exit12/12；sparse 8/8通过后源码未再变更。精确命令见本轮检查记录 |
+| 本轮新增 tail/批准 g/财富检查 | 最新 runtime_invariants/wealth 组已通过；Session recovery 的旧 fixture 已修正，7项全部通过；实际账户/全模型仍不因此获得资格 |
+| 格式检查 | owner 对代码 rustfmt 与限定 git diff --check 通过；不等于编译/数学证明 |
+| 部署文件检查 | 部署 owner 回报 manifest 固定文件完整性12项通过；不执行伪 ELF、不安装/调用交易所 |
+| 目标服务器 | ubuntu@13.114.88.41 只读访问成功；旧代码无 ModelRelease、行情积压。见目标机审计，不是新模型的运行验收 |
+| Mathematica/Wolfram | 先前只读盘点未发现所查标准路径入口；未运行或生成机器证明 |
+| 最新 Linux/账户/经济证据 | NotVerified；本轮没有真实交易授权或真实发送 |
+
+新增定向源码包括 recurrent_tail_keeps_positive_survival_mass_and_rechecks_absorption、recurrent_tail_is_bound_to_unresolved_fixed_disposal_boundary、approved_exit_identity_binds_economics_without_solver_settings。它们覆盖相同 K 的2状态取消待定有限链、正 survival、值/吸收证书篡改、未闭合边界及政策身份。固定输入不变量不是交易所仿真、统计证书或资金收益。
+
+准确命令、最终实现提交、schema/fixture 和未执行项见 [本轮检查记录](evidence/2026-11-16-implementation-checks.md)。
+
+## 12. 清理状态与不得误删的能力
+
+当前 qvi_runtime 的 Clock/decision_time 旧滚动语义、engine 的绝对浮点时间投影/逆查兼容函数、训练中的浮点精度推断旧入口已删除。Program/Artifact 使用必填固定 time_origin_ns，数值时刻与严格可逆整数观察区分，整数 T 不从浮点反推；market 的 next_event/MarkLaw 随机采样仿真链也已从所查文件删除。Dense 保留为明确数学诊断，不能生产准入。旧 schema、ActionQualification 伪证据、Session held/frozen 经济等待路径不保留永久兼容壳。
+
+保留真实账务、保护、UNKNOWN 请求核账、长期学习、checkpoint/WAL 恢复及因果重过滤。control/mpc/controller 在仓库承担合法整组动作编译，不能因名字删除；WalVerify/full_replay 和 training_export 的真实 evidence WAL 读取不是策略回测。任何后续清理须先核对当前引用和实际职责。
+
+## 13. 关闭条件
+
+本文件不关闭 #56/#107。关闭需最终 code/model/value/risk/source 身份、连续与一般退出的可检查证明、必要 Rust/协议/账务实际结果、真实前瞻分量/完整动作支持、授权 Linux 全链路及保护恢复实测、独立资金委托与经济证据。缺失项保持 Unknown/NotVerified，不修改常量、缩小手数或放松错误门制造完成。
+
+## 同核 alpha family 实现记录（2026-11-16 本地日期）
+
+生产继续价值现以同一未归一化观察矩阵计算当前信念下的共同策略，删除精确种子质量查表依赖。固定 chart 内任意质量、非凸合法域和零支持面通过动态 guard 处理；T 后继续合同规定的 g。实际代码、反例与检查见 [alpha family 记录](evidence/2026-11-16-alpha-family-checks.md)。这没有给出任意连续 t/X/r 的近似误差，也没有把局部系数误差自动升级为跨 guard 的全局证书；新求值器上下界保持 Unknown。

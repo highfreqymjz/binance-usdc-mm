@@ -201,6 +201,7 @@ pub fn publish(
                 risk_resources: vec![],
                 supported_value_nodes: None,
                 last_action_readiness: None,
+                last_decision_error_report: None,
                 readiness_disposition: None,
                 semantic: status::StatusSemantic::ProcessAlive,
                 snapshot_ns: now_ns,

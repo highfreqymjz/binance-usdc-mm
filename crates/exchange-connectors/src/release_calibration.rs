@@ -9,9 +9,9 @@
 //! report hashes, sets `prior_evidence_hash` to the dataset hash, and emits
 //! the build request `build-release` takes, with a report of every fit
 //! (held-out likelihood, calibration, and which parameters had no data).
-//! Template action qualifications are always discarded; only scored causal
-//! own-order evidence can add them again. No fitted number is copied by
-//! hand.
+//! Template action evidence summaries are discarded and recomputed from
+//! causal own-order records. A diagnostic score never grants action authority;
+//! a live decision additionally needs a complete model-bound certificate.
 //!
 //! The dataset must have been exported under the template's own
 //! observation contract (features, rules, schema, labels, support): a
@@ -28,7 +28,7 @@ use mm_core::{
             self, DiffusionFit, DiffusionRequest, EventWindow, HawkesFit, HawkesRequest,
             LatencyFit, LatencyRequest, MeanRevertingFit, ProgramFit, ProgramFitRequest,
         },
-        hawkes::EventKind,
+        hawkes::{EventKind, Parameters},
         latency::{Hazard, Sample},
         numeric::FitOptions,
         observed_training::RateField,
@@ -69,7 +69,8 @@ pub struct HawkesChannelPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HawkesPlan {
-    /// Index of the program's memory attachment that receives the fit.
+    /// Index identifying a shared memory/intensity law. Every attachment and
+    /// HawkesMark using its axes and old parameters receives the same fit.
     pub memory: usize,
     pub channels: Vec<HawkesChannelPlan>,
     pub mark_edges: Vec<i64>,
@@ -175,6 +176,207 @@ fn fit_hazard_program(program: &mut JointProgram, id: &str, hazard: &Hazard) -> 
     }
     found
 }
+
+/// Replace one identified law everywhere it is consumed. Matching dimensions
+/// are insufficient: two hypotheses with different beta/g require distinct H.
+fn refit_hawkes_affine(
+    value: &mut Affine,
+    axes: &[Vec<usize>],
+    previous: &str,
+    fitted: &Parameters,
+) -> Result<usize> {
+    use mm_core::joint::controller::fingerprint;
+    let mut found = 0;
+    for term in &mut value.nonlinear {
+        match term {
+            Nonlinear::Product { left, right } => {
+                found += refit_hawkes_affine(left, axes, previous, fitted)?;
+                found += refit_hawkes_affine(right, axes, previous, fitted)?;
+            }
+            Nonlinear::Quotient {
+                numerator,
+                denominator,
+            } => {
+                found += refit_hawkes_affine(numerator, axes, previous, fitted)?;
+                found += refit_hawkes_affine(denominator, axes, previous, fitted)?;
+            }
+            Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
+                found += refit_hawkes_affine(field, axes, previous, fitted)?;
+            }
+            Nonlinear::HawkesMark {
+                parameters,
+                memory_axes,
+                features,
+                ..
+            } => {
+                if memory_axes
+                    .iter()
+                    .flatten()
+                    .any(|a| axes.iter().flatten().any(|b| a == b))
+                {
+                    if memory_axes.as_slice() != axes
+                        || fingerprint(parameters.as_ref())? != previous
+                    {
+                        return Err("Hawkes refit overlaps a different intensity/memory law".into());
+                    }
+                    **parameters = fitted.clone();
+                    found += 1;
+                }
+                for feature in features {
+                    found += refit_hawkes_affine(feature, axes, previous, fitted)?;
+                }
+            }
+            Nonlinear::Hazard { features, .. } => {
+                for feature in features {
+                    found += refit_hawkes_affine(feature, axes, previous, fitted)?;
+                }
+            }
+            Nonlinear::Queue { .. } => {}
+        }
+    }
+    Ok(found)
+}
+
+fn refit_hawkes_program(
+    program: &mut JointProgram,
+    memory: usize,
+    fitted: &Parameters,
+    quantities: &[MarkQuantity],
+) -> Result<()> {
+    use mm_core::joint::controller::fingerprint;
+    fitted.validate(0.0, 10_000)?;
+    let target = program
+        .memory
+        .get(memory)
+        .ok_or("Hawkes memory attachment absent")?;
+    let axes = target.axes.clone();
+    let previous = fingerprint(&target.parameters)?;
+    let basis_hash = |p: &Parameters| {
+        fingerprint(&(
+            &p.beta,
+            p.channels
+                .iter()
+                .map(|c| (c.kind, c.mark_scale))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let old_basis = basis_hash(&target.parameters)?;
+    if axes.len() != fitted.channels.len()
+        || axes.iter().any(|a| a.len() != fitted.beta.len())
+        || target
+            .parameters
+            .channels
+            .iter()
+            .zip(&fitted.channels)
+            .any(|(old, new)| old.kind != new.kind || old.weights.len() != new.weights.len())
+    {
+        return Err("memory attachment axes do not match the fitted Hawkes law".into());
+    }
+    // The caller receives no partially updated model on a conflicting template.
+    let mut next = program.clone();
+    for attachment in &mut next.memory {
+        if attachment
+            .axes
+            .iter()
+            .flatten()
+            .any(|a| axes.iter().flatten().any(|b| a == b))
+        {
+            if attachment.axes != axes || fingerprint(&attachment.parameters)? != previous {
+                return Err("Hawkes refit overlaps a different memory attachment".into());
+            }
+            attachment.parameters = fitted.clone();
+            for (label, _, mark) in &mut attachment.received_marks {
+                if let Some(q) = quantities
+                    .iter()
+                    .find(|q| q.label == *label && q.status != fitting::NO_DATA)
+                {
+                    mark.quantity = q.quantity;
+                }
+            }
+        }
+    }
+    let replace = |value: &mut Affine| refit_hawkes_affine(value, &axes, &previous, fitted);
+    let mut found = 0;
+    for mode in &mut next.modes {
+        for value in mode
+            .terminal
+            .iter_mut()
+            .chain(mode.resolved_boundary.iter_mut().flatten())
+            .chain(mode.interventions.iter_mut().map(|i| &mut i.wealth))
+        {
+            found += replace(value)?;
+        }
+        for flow in &mut mode.flows {
+            for value in flow
+                .hidden_rates
+                .iter_mut()
+                .chain(&mut flow.hidden_wealth)
+                .flatten()
+                .chain(&mut flow.drift)
+                .chain(&mut flow.variance)
+                .chain(&mut flow.wealth_rate)
+                .chain(flow.factors.iter_mut().map(|f| &mut f.variance))
+            {
+                found += replace(value)?;
+            }
+            for observation in flow
+                .observations
+                .iter_mut()
+                .chain(flow.scheduled.iter_mut().flat_map(|s| &mut s.observations))
+            {
+                for value in observation
+                    .kernel
+                    .iter_mut()
+                    .chain(&mut observation.wealth)
+                    .flatten()
+                {
+                    found += replace(value)?;
+                }
+            }
+        }
+    }
+    for value in next
+        .risk_budgets
+        .iter_mut()
+        .flat_map(|b| b.terminal_loss.iter_mut().flatten())
+    {
+        found += replace(value)?;
+    }
+    for value in next
+        .joint_wealth
+        .iter_mut()
+        .flat_map(|a| a.paths.iter_mut().map(|p| &mut p.weight))
+        .chain(
+            next.edge_wealth
+                .iter_mut()
+                .flat_map(|a| a.paths.iter_mut().map(|p| &mut p.weight)),
+        )
+    {
+        found += replace(value)?;
+    }
+    if found == 0 {
+        return Err("fitted Hawkes memory has no matching intensity law".into());
+    }
+    let flat_axes: Vec<_> = axes.iter().flatten().copied().collect();
+    let new_parameter = fingerprint(fitted)?;
+    let new_basis = basis_hash(fitted)?;
+    for hypothesis in &mut next.hypotheses {
+        if hypothesis.memory_axes.iter().any(|a| flat_axes.contains(a)) {
+            if hypothesis.memory_axes != flat_axes
+                || hypothesis.parameter_sha256 != previous
+                || hypothesis.memory_basis_sha256 != old_basis
+            {
+                return Err(
+                    "Hawkes refit cannot identify the joint hypothesis parameter basis".into(),
+                );
+            }
+            hypothesis.parameter_sha256 = new_parameter.clone();
+            hypothesis.memory_basis_sha256 = new_basis.clone();
+        }
+    }
+    *program = next;
+    Ok(())
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservedPlan {
@@ -207,6 +409,7 @@ pub struct Plan {
     pub hawkes: Option<HawkesPlan>,
     #[serde(default)]
     pub latency: Vec<LatencyPlan>,
+    /// Dense diagnostic rate fitting only; never qualifies a Joint program.
     #[serde(default)]
     pub observed: Option<ObservedPlan>,
 }
@@ -221,6 +424,8 @@ pub struct MarkQuantity {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
+    /// Exact origin of split_time and every reported model timestamp.
+    pub time_origin_ns: u64,
     pub dataset_sha256: String,
     pub plan_sha256: String,
     pub calibration_version: String,
@@ -247,7 +452,14 @@ pub struct Report {
     pub caveats: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ObservedScoreContract {
+    DenseDiagnostic,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgramFitSummary {
+    /// Required on the wire so an old unlabelled score cannot claim the
+    /// current scoring contract. No variant grants Joint market authority.
+    pub score_contract: ObservedScoreContract,
     pub status: String,
     pub train_records: usize,
     pub holdout_records: usize,
@@ -261,6 +473,7 @@ pub struct ProgramFitSummary {
 impl From<&ProgramFit> for ProgramFitSummary {
     fn from(f: &ProgramFit) -> Self {
         Self {
+            score_contract: ObservedScoreContract::DenseDiagnostic,
             status: f.status.clone(),
             train_records: f.train_records,
             holdout_records: f.holdout_records,
@@ -286,7 +499,8 @@ fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
         .ok_or("calibration plan has no template")?;
     let s = &dataset.spec;
     let same = |a: &dyn crate::Json, b: &dyn crate::Json| a.json() == b.json();
-    if !same(&t.program.binding.features, &s.features)
+    if t.program.time_origin_ns != s.time_origin_ns
+        || !same(&t.program.binding.features, &s.features)
         || !same(&t.program.binding.observation, &s.observation)
         || !same(&t.observation_schema, &s.schema)
         || !same(&Some(t.batch_labels.clone()), &s.batch_labels)
@@ -302,68 +516,57 @@ fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
     Ok(())
 }
 
-/// Timestamp precision of the dataset's record times: the coarsest decade
-/// 10^-k (k = 0..=9) of which every time is an integer multiple (within the
-/// f64 spacing of the times, 8 ulp of the largest one), times the greatest
-/// common divisor of the times in units of that decade, so that a
-/// non-decimal clock (4 ms, 25 ms) is not read as the finer decade (which
-/// would loosen the decay cap 1 / resolution). A decade below 4 times that
-/// spacing (about 1e-5 s at epoch seconds) cannot be told apart from finer
-/// stamps; the ladder stops at the last decade above it, which is coarser
-/// than the true precision and so the safe side (it lowers the decay cap),
-/// and no divisor is taken there.
-pub fn timestamp_resolution(times: &[f64]) -> Result<f64> {
-    if times.iter().any(|t| !t.is_finite()) {
-        return Err("nonfinite record time".into());
-    }
-    let largest = times.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
-    let spacing = 8.0 * f64::EPSILON * largest.max(1.0);
-    let mut resolution = 1.0;
-    for k in 0..=9 {
-        let candidate = 10f64.powi(-k);
-        if candidate < 4.0 * spacing {
-            break;
-        }
-        resolution = candidate;
-        let multiple = times.iter().all(|t| {
-            let q = t / candidate;
-            (q - q.round()).abs() * candidate <= spacing
-        });
-        if multiple {
-            let divisor = times
-                .iter()
-                .map(|t| (t / candidate).round().abs() as u64)
-                .fold(0_u64, |a, b| {
-                    let (mut a, mut b) = (a, b);
-                    while b != 0 {
-                        (a, b) = (b, a % b);
-                    }
-                    a
-                });
-            if divisor > 1 {
-                resolution = candidate * divisor as f64;
+/// Reject old absolute float epochs and invalid relative spans; input times
+/// are never repaired by subtracting an origin after precision has been lost.
+pub(crate) fn validate_dataset_clock(dataset: &Dataset) -> Result<()> {
+    use mm_core::joint::belief_qvi::model_instant_ns;
+    dataset.validate()?;
+    for sequence in &dataset.sequences {
+        let mut previous = model_instant_ns(dataset.spec.time_origin_ns, sequence.start)?;
+        for record in &sequence.received {
+            let current = model_instant_ns(dataset.spec.time_origin_ns, record.end)?;
+            if current < previous {
+                return Err("dataset receipt precedes prior integer timestamp".into());
             }
-            break;
+            previous = current;
         }
     }
-    Ok(resolution)
+    Ok(())
 }
 
-/// The Hawkes fit request `calibrate` runs for `h` on `dataset`: the events
-/// of `hawkes_windows`, the timestamp resolution of every record time
-/// (`timestamp_resolution` over the sequence starts and record ends) and
-/// the plan's execution latency, which together set the decay cap
-/// 1 / max(resolution, latency).
+/// Infer the source clock grid from exact absolute receipt timestamps.
+/// Relative model coordinates must be inverted first so an arbitrary release
+/// origin cannot change the grid and thereby change the Hawkes decay cap.
+/// This observed grid is only a sampling precision estimate; it does not
+/// establish the source clock precision or any statistical qualification.
+fn timestamp_resolution_ns(times: &[u64]) -> Result<f64> {
+    if times.is_empty() {
+        return Err("cannot infer timestamp resolution from an empty dataset".into());
+    }
+    let divisor = times.iter().copied().fold(0_u64, |mut a, mut b| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    });
+    Ok(divisor.max(1) as f64 / 1_000_000_000.0)
+}
+
+/// The Hawkes fit request for the dataset: its Hawkes events, the source
+/// timestamp resolution recovered from exact absolute integer sequence starts
+/// and record ends, and the plan's execution latency together set the decay
+/// cap to 1 / max(resolution, latency).
 pub fn hawkes_request(
     h: &HawkesPlan,
     dataset: &Dataset,
     holdout_fraction: f64,
 ) -> Result<HawkesRequest> {
-    let times: Vec<f64> = dataset
+    let times: Vec<u64> = dataset
         .sequences
         .iter()
         .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
-        .collect();
+        .map(|time| mm_core::joint::belief_qvi::model_instant_ns(dataset.spec.time_origin_ns, time))
+        .collect::<Result<_>>()?;
     Ok(HawkesRequest {
         kinds: h.channels.iter().map(|c| c.kind).collect(),
         windows: hawkes_windows(dataset, &h.channels),
@@ -372,7 +575,7 @@ pub fn hawkes_request(
         holdout_fraction,
         options: h.options.clone(),
         split_time: None,
-        time_resolution: timestamp_resolution(&times)?,
+        time_resolution: timestamp_resolution_ns(&times)?,
         covariates: 0,
         execution_latency: h.execution_latency_seconds,
     })
@@ -496,12 +699,10 @@ fn feature_series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
         .collect()
 }
 
-/// Scores real own-order evidence against `plan.qualification` and writes
-/// the statistically qualified risk actions into `build` (final design
-/// §6.3, §6.4, §9.4): the same step for a template and a generated release
-/// (their action ids and modes are deterministic for one program). Returns
-/// the evidence hash and the scores for the report.
-fn qualify_actions(
+/// Scores causal own-order evidence and attaches diagnostic summaries only.
+/// Empirical predictive scores do not certify joint economic action values.
+/// Returns the actual evidence hash and component scores for the report.
+fn summarize_action_evidence(
     plan: &Plan,
     build: &mut ReleaseBuild,
     action_evidence_bytes: Option<&[u8]>,
@@ -509,8 +710,8 @@ fn qualify_actions(
 ) -> Result<(Option<String>, Vec<crate::action_evidence::Score>)> {
     let mut action_evidence_sha256 = None;
     let mut action_scores = Vec::new();
-    // Qualifications come only from scored causal own-order evidence.
-    build.program.action_qualifications.clear();
+    // Discard inherited summaries; evidence identity alone grants no action.
+    build.program.action_evidence_summaries.clear();
     match (&plan.qualification, action_evidence_bytes) {
         (Some(qualification_plan), Some(bytes)) => {
             let evidence: crate::action_evidence::Dataset =
@@ -541,13 +742,13 @@ fn qualify_actions(
             {
                 return Err("own-order evidence belongs to another contract identity".into());
             }
-            build.program.action_qualifications = action_scores
+            build.program.action_evidence_summaries = action_scores
                 .iter()
-                .filter_map(|score| score.qualification.clone())
+                .filter_map(|score| score.evidence_summary.clone())
                 .collect();
-            if build.program.action_qualifications.is_empty() {
+            if build.program.action_evidence_summaries.is_empty() {
                 caveats.push(
-                    "real own-order evidence produced no statistically qualified risk action"
+                    "real own-order scores have no durably bound evidence summary; they do not establish joint economic action qualification"
                         .into(),
                 );
             }
@@ -570,10 +771,21 @@ pub fn calibrate(
     dataset_bytes: &[u8],
     action_evidence_bytes: Option<&[u8]>,
 ) -> Result<(ReleaseBuild, Report)> {
+    if plan.observed.is_some()
+        && plan.template.as_ref().is_some_and(|build| {
+            build.program.joint.is_some() || build.program.joint_seed.is_some()
+        })
+    {
+        return Err(
+            "Joint calibration cannot use Dense observed-program diagnostics as market qualification"
+                .into(),
+        );
+    }
     let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
     }
+    validate_dataset_clock(&dataset)?;
     if let Some(generator) = &plan.generate {
         if plan.template.is_some()
             || !plan.diffusion.is_empty()
@@ -586,11 +798,11 @@ pub fn calibrate(
         }
         let (mut build, mut report, report_sha256) =
             crate::release_builder::calibrate(plan, generator, dataset_bytes)?;
-        // Real own-order evidence qualifies the generated program's actions
-        // exactly as a template's (one release path: §6.4, §9.4).
+        // Generated and template builds attach the same causal component
+        // diagnostics; neither can turn empirical scores into action authority.
         let mut caveats = std::mem::take(&mut report.caveats);
         let (evidence_sha, scores) =
-            qualify_actions(plan, &mut build, action_evidence_bytes, &mut caveats)?;
+            summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
         report.caveats = caveats;
         let report_sha256 = if evidence_sha.is_some() || !scores.is_empty() {
             report.action_evidence_sha256 = evidence_sha;
@@ -623,7 +835,7 @@ pub fn calibrate(
         .clone()
         .ok_or("calibration plan has neither a template nor a generator")?;
     // Qualifications must come from scored causal WAL evidence.
-    build.program.action_qualifications.clear();
+    build.program.action_evidence_summaries.clear();
     let offset = build.program.hidden_states - 1;
     // One time split for every fit and every statistic of this
     // calibration: records ending at or before it train, the rest are held
@@ -722,41 +934,39 @@ pub fn calibrate(
         let fit = fitting::fit_hawkes(&request)?;
         if let Some(t) = fit.tie_imputation.as_ref().filter(|t| t.tied_records > 0) {
             caveats.push(format!(
-                "Hawkes: {} records share timestamps at resolution {} s and were imputed inside their cells; approximate decay bias {:.1}% at beta*delta = {:.2}",
+                "Hawkes: {} records share timestamps at resolution {} s and were imputed inside their cells; decay bias is unverified at beta*delta = {:.2}",
                 t.tied_records,
                 t.time_resolution,
-                100.0 * t.approximate_decay_bias,
                 t.beta_times_resolution
             ));
         }
         let attachment = build
             .program
             .memory
-            .get_mut(h.memory)
+            .get(h.memory)
             .ok_or("Hawkes plan names an absent memory attachment")?;
-        match &fit.parameters {
-            Some(p) => {
-                if attachment.axes.len() != p.channels.len()
-                    || attachment.axes.iter().any(|a| a.len() != p.beta.len())
-                {
-                    return Err("memory attachment axes do not match the fitted Hawkes law".into());
-                }
-                attachment.parameters = p.clone();
-            }
-            None => no_data.push("Hawkes parameters".into()),
-        }
-        let marks: Vec<(String, usize)> = attachment
-            .received_marks
+        let mut marks: Vec<(String, usize)> = build
+            .program
+            .memory
             .iter()
+            .filter(|a| a.axes == attachment.axes)
+            .flat_map(|a| &a.received_marks)
             .map(|(l, c, _)| (l.clone(), *c))
             .collect();
+        marks.sort();
+        marks.dedup();
+        if marks.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err("one Hawkes label maps to multiple excitation channels".into());
+        }
         hawkes_marks = label_mark_quantities(&dataset, &marks, &h.channels, split_time);
-        for (entry, q) in attachment.received_marks.iter_mut().zip(&hawkes_marks) {
+        for q in &hawkes_marks {
             if q.status == fitting::NO_DATA {
                 no_data.push(format!("excitation mark of label {}", q.label));
-            } else {
-                entry.2.quantity = q.quantity;
             }
+        }
+        match &fit.parameters {
+            Some(p) => refit_hawkes_program(&mut build.program, h.memory, p, &hawkes_marks)?,
+            None => no_data.push("Hawkes parameters".into()),
         }
         hawkes = Some(fit);
     }
@@ -786,6 +996,10 @@ pub fn calibrate(
 
     let mut observed = None;
     if let Some(o) = &plan.observed {
+        caveats.push(
+            "observed-program scores use the Dense diagnostic state and grant no Joint market qualification"
+                .into(),
+        );
         let fit = fitting::fit_program(&ProgramFitRequest {
             program: build.program.clone(),
             data: dataset.sequences.clone(),
@@ -809,7 +1023,7 @@ pub fn calibrate(
     }
 
     let (action_evidence_sha256, action_scores) =
-        qualify_actions(plan, &mut build, action_evidence_bytes, &mut caveats)?;
+        summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
 
     if !no_data.is_empty() {
         return Err(format!(
@@ -818,6 +1032,7 @@ pub fn calibrate(
         ));
     }
     let mut report = Report {
+        time_origin_ns: dataset.spec.time_origin_ns,
         split_time,
         dataset_sha256: dataset_sha256.clone(),
         plan_sha256,
@@ -835,15 +1050,19 @@ pub fn calibrate(
         caveats,
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
-    // fit-v3: the timestamp resolution is the decade times the common
+    // fit-v5: Dense observed-program diagnostics cannot fit Joint programs
+    // or emit a live market component qualification.
+    // fit-v4: a fixed origin and exact integer source timestamps determine
+    // the observed source grid, independently of relative clock coordinates.
+    // fit-v3: the timestamp resolution was the decade times the common
     // divisor of the record times, so a non-decimal clock (4 ms) is no
-    // longer read as the finer decade (`timestamp_resolution`).
+    // longer read as the finer decade.
     // fit-v2: Hawkes fits cap the decay at 1/max(timestamp resolution,
     // execution latency), impute tied records inside their cells and report
     // it (HawkesPlan.execution_latency_seconds, HawkesFit.tie_imputation).
     // fit-v1 fits had neither.
     report.calibration_version = format!(
-        "fit-v3:dataset={}:plan={}:report={}",
+        "fit-v5:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]
@@ -907,11 +1126,11 @@ pub fn verify_calibration(
 }
 
 /// The release's component qualifications (final design §9.4), from the
-/// held-out part of this calibration's own fits: every fitted component
-/// with a held-out log-likelihood, against its declared baseline where the
-/// fit has one (Hawkes: the Poisson rates; a delay hazard: its prior; the
-/// observed program: the template). Mean-reverting fits report held-out
-/// coverage, not a likelihood, and are not listed. A component that scores
+/// held-out part of this calibration's own market/delivery component fits,
+/// against their declared baseline where present (Hawkes: the Poisson rates;
+/// a delay hazard: its prior). Dense observed-program diagnostics do not
+/// certify the Joint filter and are excluded. Mean-reverting fits report
+/// held-out coverage, not a likelihood, and are not listed. A component that scores
 /// worse than its baseline fails the calibration here, before a release
 /// is built. Public data cannot qualify own-order execution; that is the
 /// per-action qualification, which this calibration never writes.
@@ -1000,14 +1219,9 @@ pub fn qualifications(
             Some(("prior", fit.holdout_prior_log_likelihood)),
         );
     }
-    if let Some(fit) = &report.observed {
-        push(
-            "market:observed_program".into(),
-            fit.holdout_records,
-            fit.holdout_log_likelihood,
-            Some(("template", fit.holdout_template_log_likelihood)),
-        );
-    }
+    // `observed` is explicitly a Dense diagnostic score. Even a finite,
+    // improved held-out likelihood is not evidence for the Joint filter.
+    // Keep it in the report, never mint a market component qualification.
     if !unknown.is_empty() {
         return Err(format!(
             "calibration: declared baselines without a held-out score (Unknown): {}",
@@ -1022,55 +1236,239 @@ pub fn qualifications(
 
 #[cfg(test)]
 mod timestamp_tests {
-    use super::timestamp_resolution;
+    use super::*;
 
-    /// The resolution is the coarsest decade every record time is a
-    /// multiple of, and never finer than the f64 spacing of the times.
     #[test]
-    fn timestamp_resolution_follows_the_data_precision() {
-        let epoch = 1_731_000_000.0;
-        let ms: Vec<f64> = (0..50).map(|i| epoch + i as f64 * 0.137).collect();
-        assert_eq!(timestamp_resolution(&ms).unwrap(), 1e-3);
-        let tenth: Vec<f64> = (0..50).map(|i| epoch + i as f64 * 0.7).collect();
-        assert_eq!(timestamp_resolution(&tenth).unwrap(), 0.1);
-        let seconds: Vec<f64> = (0..50).map(|i| epoch + i as f64).collect();
-        assert_eq!(timestamp_resolution(&seconds).unwrap(), 1.0);
-        // Nanosecond stamps at epoch seconds: the f64 spacing (8 ulp) is
-        // about 3e-6 s, so no decade below 1e-5 is claimed.
-        let ns: Vec<f64> = (0..50)
-            .map(|i| (1_731_000_000_000_000_000u64 + i * 123_457) as f64 / 1e9)
-            .collect();
-        let r = timestamp_resolution(&ns).unwrap();
-        assert!((1e-5..=1e-4).contains(&r), "{r}");
-        // Small relative times keep their full precision: multiples of
-        // 1.3 us (13 units of the 1e-7 decade).
-        let us: Vec<f64> = (0..50).map(|i| i as f64 * 1.3e-6).collect();
-        let r = timestamp_resolution(&us).unwrap();
-        assert!((r - 1.3e-6).abs() < 1e-18, "{r}");
-        let us: Vec<f64> = (0..50).map(|i| (1 + 13 * i) as f64 * 1e-7).collect();
-        assert_eq!(timestamp_resolution(&us).unwrap(), 1e-7);
-        assert!(timestamp_resolution(&[f64::NAN]).is_err());
+    fn dense_observed_scores_never_mint_joint_market_qualification() {
+        // Fixed metadata tests the former promotion path, without generating
+        // market observations or claiming these numbers as statistical evidence.
+        let summary = serde_json::json!({
+            "score_contract": "DenseDiagnostic", "status": "fitted",
+            "train_records": 10, "holdout_records": 5,
+            "train_log_likelihood": -2.0, "holdout_log_likelihood": -1.0,
+            "holdout_template_log_likelihood": -3.0, "holdout_labels": {},
+            "converged": true, "parameters": []
+        });
+        let mut legacy = summary.clone();
+        legacy.as_object_mut().unwrap().remove("score_contract");
+        assert!(serde_json::from_value::<ProgramFitSummary>(legacy).is_err());
+        let report = Report {
+            time_origin_ns: 0,
+            dataset_sha256: "a".repeat(64),
+            plan_sha256: "b".repeat(64),
+            calibration_version: "diagnostic-check".into(),
+            split_time: Some(1.0),
+            diffusion: vec![],
+            mark_diffusion: None,
+            mean_reverting: vec![],
+            hawkes: None,
+            hawkes_marks: vec![],
+            latency: vec![],
+            observed: Some(serde_json::from_value(summary).unwrap()),
+            action_evidence_sha256: None,
+            action_scores: vec![],
+            no_data: vec![],
+            caveats: vec![],
+        };
+        assert!(
+            qualifications(&report, &"c".repeat(64), &"d".repeat(64), 1.0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
-    /// Review finding: a non-decimal grid was read as the finer decade (a
-    /// 4 ms clock as 1 ms), which loosens the decay cap 1 / resolution. The
-    /// resolution is the decade times the greatest common divisor of the
-    /// times in decade units: 4 ms, 75 ms, and 0.3 s for steps of 0.3 s from
-    /// an epoch that is itself a multiple of 0.3 s (1 731 000 000 = 3 *
-    /// 577 000 000); steps of 0.7 s from it share no factor and stay 0.1 s.
     #[test]
-    fn timestamp_resolution_finds_non_decimal_grids() {
-        let epoch = 1_731_000_000.0;
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b;
-        let grid = |step: f64| -> f64 {
-            let times: Vec<f64> = (0..50).map(|i| epoch + i as f64 * step).collect();
-            timestamp_resolution(&times).unwrap()
+    fn hawkes_refit_updates_nested_intensity_and_refuses_shared_other_basis() {
+        use mm_core::joint::{
+            controller::fingerprint,
+            hawkes::{Channel, MarkContext, MarkLaw},
         };
-        assert!(close(grid(0.004), 0.004), "{}", grid(0.004));
-        assert!(close(grid(0.075), 0.075), "{}", grid(0.075));
-        assert!(close(grid(0.3), 0.3), "{}", grid(0.3));
-        assert_eq!(grid(0.7), 0.1);
-        assert_eq!(grid(0.137), 1e-3);
-        assert_eq!(grid(1.0), 1.0);
+        let old = Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![0.2]]],
+            channels: vec![Channel {
+                kind: EventKind::ConsumeAsk,
+                cap: 2.0,
+                weights: vec![0.0],
+                mark_scale: 1.0,
+                marks: MarkLaw {
+                    bins: vec![],
+                    tail_start: 1,
+                    tail_probability: 1.0,
+                    tail_success: 0.5,
+                    tail_offset: 0,
+                },
+            }],
+        };
+        let mut fitted = old.clone();
+        fitted.beta[0] = 2.0;
+        fitted.channels[0].cap = 4.0;
+        fitted.channels[0].mark_scale = 3.0;
+        let constant = |intercept| Affine {
+            intercept,
+            coefficients: vec![0.0; 2],
+            nonlinear: vec![],
+        };
+        let rate = |parameters: &Parameters, axis| Affine {
+            nonlinear: vec![Nonlinear::HawkesMark {
+                weight: 1.0,
+                parameters: Box::new(parameters.clone()),
+                features: vec![constant(1.0)],
+                memory_axes: vec![vec![axis]],
+                channel: 0,
+                mark: None,
+                context: MarkContext { bounds: vec![None] },
+            }],
+            ..constant(0.0)
+        };
+        let mut nested = Affine {
+            nonlinear: vec![Nonlinear::Product {
+                left: Box::new(constant(2.0)),
+                right: Box::new(rate(&old, 0)),
+            }],
+            ..constant(0.0)
+        };
+        assert_eq!(
+            refit_hawkes_affine(
+                &mut nested,
+                &[vec![0]],
+                &fingerprint(&old).unwrap(),
+                &fitted
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(nested.at(&[3.0, 0.0]).unwrap(), 2.0 * (2.0 + 0.2 * 3.0));
+        // A different θ on its own axis remains its own law.
+        let mut distinct = rate(&old, 1);
+        let before = fingerprint(&distinct).unwrap();
+        assert_eq!(
+            refit_hawkes_affine(
+                &mut distinct,
+                &[vec![0]],
+                &fingerprint(&old).unwrap(),
+                &fitted
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(fingerprint(&distinct).unwrap(), before);
+        // Equal dimensions do not authorize replacing a different old law.
+        let mut conflict = rate(&fitted, 0);
+        assert!(
+            refit_hawkes_affine(
+                &mut conflict,
+                &[vec![0]],
+                &fingerprint(&old).unwrap(),
+                &fitted
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn source_timestamp_resolution_is_independent_of_model_origin() {
+        use mm_core::joint::belief_qvi::{model_instant_ns, model_time};
+
+        let epoch = 1_800_000_000_000_000_000_u64;
+        let timestamps: Vec<u64> = (0..50).map(|i| epoch + i * 137_000_000).collect();
+        for origin in [epoch, epoch - 7, epoch - 1_000_000_129] {
+            let relative: Vec<f64> = timestamps
+                .iter()
+                .map(|&at_ns| model_time(origin, at_ns).unwrap())
+                .collect();
+            let serialized = serde_json::to_vec(&relative).unwrap();
+            let decoded: Vec<f64> = serde_json::from_slice(&serialized).unwrap();
+            let restored: Vec<u64> = decoded
+                .iter()
+                .map(|&time| model_instant_ns(origin, time).unwrap())
+                .collect();
+            assert_eq!(restored, timestamps);
+            assert_eq!(timestamp_resolution_ns(&restored).unwrap(), 1e-3);
+        }
+        let nanoseconds = [epoch, epoch + 1, epoch + 100, epoch + 129, epoch + 1_000];
+        for origin in [epoch, epoch - 7, epoch - 1_000_000_129] {
+            let relative: Vec<f64> = nanoseconds
+                .iter()
+                .map(|&at_ns| model_time(origin, at_ns).unwrap())
+                .collect();
+            let decoded: Vec<f64> =
+                serde_json::from_slice(&serde_json::to_vec(&relative).unwrap()).unwrap();
+            let restored: Vec<u64> = decoded
+                .iter()
+                .map(|&time| model_instant_ns(origin, time).unwrap())
+                .collect();
+            assert_eq!(restored, nanoseconds);
+            assert_eq!(timestamp_resolution_ns(&restored).unwrap(), 1e-9);
+        }
+        assert!(timestamp_resolution_ns(&[]).is_err());
+    }
+
+    #[test]
+    fn source_timestamp_resolution_preserves_non_decimal_grids() {
+        let epoch = 1_731_000_000_000_000_000_u64;
+        let grid = |step: u64| {
+            let times: Vec<u64> = (0..50).map(|i| epoch + i * step).collect();
+            timestamp_resolution_ns(&times).unwrap()
+        };
+        assert_eq!(grid(4_000_000), 0.004);
+        assert_eq!(grid(75_000_000), 0.075);
+        assert_eq!(grid(300_000_000), 0.3);
+        assert_eq!(grid(700_000_000), 0.1);
+        assert_eq!(grid(137_000_000), 1e-3);
+        assert_eq!(grid(1_000_000_000), 1.0);
+        assert_eq!(grid(123_457), 1e-9);
+    }
+
+    #[test]
+    fn training_schema_requires_origin_and_rejects_previous_format() {
+        // Schema-only fixed inputs: no market samples, replay, or fit.
+        let spec_json = serde_json::json!({
+            "time_origin_ns": 1_800_000_000_000_000_000_u64,
+            "prior_time": 0.0,
+            "features": [],
+            "observation": [],
+            "initial": {"mode": 0, "coordinates": []},
+            "initial_flow": "declared",
+            "support": mm_core::contracts::SupportDomain::default(),
+            "maximum_market_age_ns": 1,
+            "schema": {"version": "clock-schema-check"}
+        });
+        let spec: crate::training_export::Spec = serde_json::from_value(spec_json.clone()).unwrap();
+        spec.validate().unwrap();
+        let mut without_origin = spec_json.clone();
+        without_origin
+            .as_object_mut()
+            .unwrap()
+            .remove("time_origin_ns");
+        let error = serde_json::from_value::<crate::training_export::Spec>(without_origin)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("missing field") && error.contains("time_origin_ns"),
+            "{error}"
+        );
+
+        let old_dataset = serde_json::json!({
+            "format": "mm-training-dataset-v2",
+            "receipt_audit": [],
+            "wire_payloads": {},
+            "source_kind": "schema-only",
+            "symbol": "",
+            "inputs": [],
+            "spec_sha256": "",
+            "spec": spec_json,
+            "sequences": [],
+            "annotations": [],
+            "signatures": {},
+            "breaks": {},
+            "replayed": 0,
+            "refused": {},
+            "caveats": []
+        });
+        let plan: Plan =
+            serde_json::from_value(serde_json::json!({"holdout_fraction": 0.2})).unwrap();
+        let error = calibrate(&plan, &serde_json::to_vec(&old_dataset).unwrap(), None).unwrap_err();
+        assert_eq!(error, "unknown training dataset format");
     }
 }

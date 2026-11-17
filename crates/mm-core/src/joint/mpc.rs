@@ -173,18 +173,6 @@ impl Domain {
     }
 }
 
-/// Action-domain dependencies for bounded decision search. Not a trading
-/// proposal; the shared Bellman controller remains the source of decisions.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Dependencies {
-    pub book: u64,
-    pub private: u64,
-    pub account: u64,
-    pub rules: u64,
-    pub model: u64,
-    pub mandate: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

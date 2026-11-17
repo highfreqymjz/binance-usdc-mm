@@ -3,15 +3,15 @@
 use super::{
     Budget,
     hawkes::{EventKind, Mark, MarkContext, Memory, Parameters},
-    numeric::{Random, normalize_log},
+    numeric::normalize_log,
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Error of a take that consumes more than the modelled depth. Callers that
-/// carry an explicit out-of-support mass (CTMC overflow state, particle
-/// beliefs) match it; everyone else fails closed on it.
+/// track explicit out-of-support mass account for it; everyone else fails
+/// closed on it.
 pub const UNKNOWN_DEPTH: &str = "service reaches unknown depth: expand support";
 /// Errors meaning a transition left the modelled depth support: a take
 /// beyond the known levels (`UNKNOWN_DEPTH`) or one that empties a side, so
@@ -545,13 +545,7 @@ fn log_choose(n: i64, k: i64, budget: usize) -> Result<f64> {
         .sum())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LatentEvent {
-    pub time: f64,
-    pub channel: usize,
-    pub mark: Mark,
-}
-/// Shared bounded mark law used by simulation, augmented likelihood and CTMC.
+/// Shared bounded mark support for augmented likelihood and market transitions.
 fn cancellation_bounds(
     market: &Market,
     kind: EventKind,
@@ -651,64 +645,6 @@ pub fn conditioned_rates(p: &Parameters, memory: &Memory, market: &Market) -> Re
     }
     Ok(rates)
 }
-/// Exact thinning for bounded QR baseline with decaying nonnegative excitation.
-/// Geometry remains constant between events. Command boundaries call this again.
-pub fn next_event(
-    p: &Parameters,
-    memory: &mut Memory,
-    market: &Market,
-    end: f64,
-    rng: &mut Random,
-    budget: &Budget,
-) -> Result<Option<LatentEvent>> {
-    if !end.is_finite() || end < memory.time {
-        return Err("invalid simulation horizon".into());
-    }
-    let features = market.features()?;
-    let context = market.mark_context(p)?;
-    let enabled = context.enabled(p)?;
-    for _ in 0..budget.events {
-        let upper: f64 = memory
-            .rates(p, &features)?
-            .iter()
-            .zip(&enabled)
-            .filter(|(_, on)| **on)
-            .map(|(v, _)| *v)
-            .sum();
-        if upper == 0.0 {
-            memory.advance(p, end)?;
-            return Ok(None);
-        }
-        let t = memory.time + rng.exponential(upper)?;
-        if t >= end {
-            memory.advance(p, end)?;
-            return Ok(None);
-        }
-        memory.advance(p, t)?;
-        let mut rates = memory.rates(p, &features)?;
-        for (r, on) in rates.iter_mut().zip(&enabled) {
-            if !on {
-                *r = 0.0;
-            }
-        }
-        let actual: f64 = rates.iter().sum();
-        if rng.uniform() * upper < actual {
-            let channel = rng.categorical(&rates)?;
-            let mark = match &context.bounds[channel] {
-                Some(b) => p.channels[channel].marks.sample_bounded(b, rng)?,
-                None => p.channels[channel].marks.sample(rng)?,
-            };
-            memory.excite(p, channel, &mark)?;
-            return Ok(Some(LatentEvent {
-                time: t,
-                channel,
-                mark,
-            }));
-        }
-    }
-    Err("thinning event budget exhausted".into())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -784,61 +720,6 @@ pub(crate) mod tests {
         Cancellation {
             age_coefficient: 0.0,
             rank_coefficient: 0.0,
-        }
-    }
-
-    /// Legal-intensity convention (design 5.2): the Add mark law is
-    /// F(m) 1{m legal in state}/Z(state) with Z = F(legal set), and the
-    /// channel closes when Z = 0. At a one-tick spread an improving bid
-    /// (offset 1) is illegal, so Z = 0.85 and every draw must be applicable;
-    /// at a two-tick spread it is legal with probability 0.15. Sampling and
-    /// the likelihood must use the same conditional law.
-    #[test]
-    fn additions_are_drawn_and_scored_on_their_legal_support() {
-        let p = adds();
-        let mut rng = Random::new(3);
-        for (spread, improving) in [(1, 0.0), (2, 0.15)] {
-            let market = book(spread);
-            let mut count = 0usize;
-            let draws = 4000;
-            for _ in 0..draws {
-                let mut memory = Memory::empty(&p, 0.0).unwrap();
-                let e = next_event(&p, &mut memory, &market, 1e9, &mut rng, &budget())
-                    .unwrap()
-                    .unwrap();
-                market
-                    .event_branches(EventKind::AddBid, &e.mark, &cancel(), &budget())
-                    .unwrap();
-                count += usize::from(e.mark.offset == 1);
-            }
-            let share = count as f64 / draws as f64;
-            assert!((share - improving).abs() < 0.02, "spread {spread}: {share}");
-            let lp = mark_log_probability(
-                &market,
-                EventKind::AddBid,
-                &p.channels[0].marks,
-                &Mark {
-                    quantity: 1,
-                    offset: 1,
-                },
-            )
-            .unwrap();
-            assert!(
-                (lp.exp() - improving).abs() < 1e-12,
-                "spread {spread}: {lp}"
-            );
-            let join = mark_log_probability(
-                &market,
-                EventKind::AddBid,
-                &p.channels[0].marks,
-                &Mark {
-                    quantity: 1,
-                    offset: 0,
-                },
-            )
-            .unwrap();
-            let z = 1.0 - 0.15 + improving;
-            assert!((join.exp() - 0.35 / z).abs() < 1e-12);
         }
     }
 

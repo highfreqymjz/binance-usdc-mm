@@ -1,5 +1,14 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
+
+pub use crate::joint::qvi::cell_enclosure::Interval as PathInterval;
+
+fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
@@ -10,28 +19,28 @@ pub struct RiskMandate {
     pub experiment_loss_product_atoms: i128,
     pub provenance: String,
     /// Final design §4.3: what the user must state explicitly before any
-    /// new risk (absent: no new risk, protection stays available). The
+    /// new risk (explicit null: no new risk, protection stays available). The
     /// absolute authorization end T (ns).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub expires_ns: Option<u64>,
     /// Which sides may be quoted (one-sided, two-sided, or neither).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub quote_sides: Option<QuoteSides>,
     /// Gross reachable quantity: |position| plus every remaining live,
     /// pending or unknown order on both sides (`max_absolute_quantity_atoms`
     /// bounds the net reachable position).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub max_gross_quantity_atoms: Option<i64>,
     /// Longest a nonzero position may be held before new risk stops (only
     /// protective cancels/reduces then).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub max_holding_ns: Option<u64>,
     /// Directional exposure-time budget: Σ |position| (quantity atoms) × ns
     /// over the authorization; used up, no new risk (§3.1 r, §4.3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub max_exposure_atom_ns: Option<u128>,
     /// Identity of the approved terminal/exit policy g (what happens at T).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub exit_policy: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +109,60 @@ impl RiskMandate {
         Ok(())
     }
 }
+#[cfg(test)]
+mod mandate_schema_tests {
+    use super::RiskMandate;
+
+    fn explicit_unapproved() -> serde_json::Value {
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        config["core"]["mandate"].clone()
+    }
+
+    #[test]
+    fn every_mandate_field_is_required_even_when_its_value_is_nullable() {
+        let original = explicit_unapproved();
+        for key in original.as_object().unwrap().keys() {
+            let mut missing = original.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<RiskMandate>(missing).is_err(),
+                "accepted missing {key}"
+            );
+        }
+        let mut unknown = original;
+        unknown["implicit_approval"] = true.into();
+        assert!(serde_json::from_value::<RiskMandate>(unknown).is_err());
+    }
+
+    #[test]
+    fn explicit_null_round_trip_cannot_authorize_risk() {
+        let original = explicit_unapproved();
+        let mandate: RiskMandate = serde_json::from_value(original.clone()).unwrap();
+        mandate.validate().unwrap();
+        assert!(mandate.complete().is_err());
+        assert!(!mandate.allows_side(1) && !mandate.allows_side(-1));
+        assert_eq!(serde_json::to_value(&mandate).unwrap(), original);
+        for key in [
+            "capital_product_atoms",
+            "protected_product_atoms",
+            "maximum_loss_product_atoms",
+            "max_absolute_quantity_atoms",
+            "experiment_loss_product_atoms",
+            "provenance",
+        ] {
+            let mut invalid = original.clone();
+            invalid[key] = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<RiskMandate>(invalid).is_err(),
+                "accepted null {key}"
+            );
+        }
+    }
+}
+
 /// Weighted empirical ES; alpha is a risk preference, not a learned threshold.
 pub fn expected_shortfall(losses: &[(f64, f64)], alpha: f64) -> Result<f64> {
     if losses.is_empty()
@@ -172,4 +235,831 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
     raw.checked_sub(b.cumulative)
         .filter(|x| *x >= 0)
         .ok_or("invalid maintenance amount".into())
+}
+
+/// The authoritative mandate and units for physical path resources (§4.3/6.5).
+/// Money is in whole settlement currency units, quantity in exchange quantity
+/// atoms, and time in seconds relative to `time_origin_ns`. Capital transfers
+/// are excluded from the wealth supplied to this contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRiskContract {
+    pub mandate: RiskMandate,
+    pub time_origin_ns: u64,
+    pub initial_cash_product_atoms: i128,
+    pub money_decimals: u8,
+}
+impl PathRiskContract {
+    pub fn validate(&self) -> Result<()> {
+        self.mandate.complete()?;
+        if self.money_decimals > crate::RESIDUAL_DECIMALS
+            || self.initial_cash_product_atoms <= 0
+            || self
+                .mandate
+                .expires_ns
+                .is_none_or(|t| t <= self.time_origin_ns)
+        {
+            return Err("invalid physical path risk contract".into());
+        }
+        Ok(())
+    }
+    pub fn fingerprint(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        self.validate()?;
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(self).map_err(|e| e.to_string())?)
+        ))
+    }
+    fn money(&self, atoms: i128) -> Result<PathInterval> {
+        ratio_interval(atoms, 10u128.pow(u32::from(self.money_decimals)))
+    }
+}
+
+/// Explicit initial resources; absent historical resources remain unknown.
+/// Only the original physical initial state can use zero consumed resources.
+#[derive(Debug, Clone)]
+pub struct PathRiskInitial {
+    pub at_seconds: f64,
+    pub quantity_atoms: i64,
+    pub wealth: PathInterval,
+    pub holding_age_seconds: Option<PathInterval>,
+    pub exposure_atom_seconds: Option<PathInterval>,
+    pub margin_buffer: Option<PathInterval>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathRiskBoundary {
+    Margin,
+    MaximumLoss,
+    ProtectedWealth,
+    AbsoluteQuantity,
+    HoldingTime,
+    ExposureTime,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRiskHit {
+    pub boundary: PathRiskBoundary,
+    /// Enclosure of the first physical hit, not a local notification time.
+    pub earliest_seconds: f64,
+    pub latest_seconds: f64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathRiskStatus {
+    Clear,
+    Hit,
+    Unknown,
+}
+/// Sufficient physical branch resources. This state must stay inside the
+/// hidden joint posterior, including failure branches. It is not an observable
+/// alarm and cannot grant the controller an anticipatory cancellation right.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRiskState {
+    pub contract_sha256: String,
+    pub at_seconds: f64,
+    pub quantity_atoms: i64,
+    pub wealth: PathInterval,
+    pub holding_age_seconds: Option<PathInterval>,
+    pub exposure_atom_seconds: Option<PathInterval>,
+    pub margin_buffer: Option<PathInterval>,
+    /// Lower bound from known endpoints only; no drawdown preference is added.
+    pub peak_wealth_lower: f64,
+    /// Upper bound on the path minimum from known margin observations only.
+    pub minimum_margin_upper: Option<f64>,
+    pub first_hits: Vec<PathRiskHit>,
+    /// No implemented whole-interval crossing enclosure exists for diffusion.
+    /// Refining an endpoint discretization never clears this latch.
+    pub continuous_path_unknown: bool,
+    pub boundary_unknown: bool,
+    pub history_unknown: bool,
+}
+
+// Exact integer conversion is proved from its significant bit count, without
+// a saturating float-to-integer roundtrip. Nonrepresentable integers get an
+// outward one-ULP envelope, including i128::MAX/u128::MAX.
+pub(crate) fn integer_interval(value: i128) -> PathInterval {
+    let magnitude = unsigned_interval(value.unsigned_abs());
+    if value < 0 {
+        PathInterval {
+            lower: -magnitude.upper,
+            upper: -magnitude.lower,
+        }
+    } else {
+        magnitude
+    }
+}
+fn unsigned_interval(value: u128) -> PathInterval {
+    let f = value as f64;
+    if value == 0 || 128 - value.leading_zeros() - value.trailing_zeros() <= 53 {
+        PathInterval::point(f)
+    } else {
+        PathInterval {
+            lower: f.next_down(),
+            upper: f.next_up(),
+        }
+    }
+}
+fn unsigned_ratio_interval(numerator: u128, denominator: u128) -> Result<PathInterval> {
+    if denominator == 0 {
+        return Err("zero path resource denominator".into());
+    }
+    if numerator == 0 {
+        return Ok(PathInterval::point(0.0));
+    }
+    let (mut a, mut b) = (numerator, denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let n = numerator / a;
+    let d = denominator / a;
+    // A reduced dyadic rational with <=53 significant numerator bits has an
+    // exact binary64 representation at these integer scales.
+    if d.is_power_of_two() && 128 - n.leading_zeros() - n.trailing_zeros() <= 53 {
+        return Ok(PathInterval::point(n as f64 / d as f64));
+    }
+    unsigned_interval(numerator).div_positive(unsigned_interval(denominator))
+}
+fn ratio_interval(numerator: i128, denominator: u128) -> Result<PathInterval> {
+    let magnitude = unsigned_ratio_interval(numerator.unsigned_abs(), denominator)?;
+    Ok(if numerator < 0 {
+        PathInterval {
+            lower: -magnitude.upper,
+            upper: -magnitude.lower,
+        }
+    } else {
+        magnitude
+    })
+}
+// TwoSum's residual is exact for finite sums of binary64 values. A zero
+// residual proves a point sum exact; uncertain intervals still round outward.
+pub(crate) fn add_interval(a: PathInterval, b: PathInterval) -> Result<PathInterval> {
+    a.validate()?;
+    b.validate()?;
+    if a.lower == a.upper && b.lower == b.upper {
+        let sum = a.lower + b.lower;
+        if sum.is_finite() {
+            let vb = sum - a.lower;
+            let residual = (a.lower - (sum - vb)) + (b.lower - vb);
+            if residual == 0.0 {
+                return Ok(PathInterval::point(sum));
+            }
+        }
+    }
+    a.add(b)
+}
+pub(crate) fn sub_interval(a: PathInterval, b: PathInterval) -> Result<PathInterval> {
+    add_interval(
+        a,
+        PathInterval {
+            lower: -b.upper,
+            upper: -b.lower,
+        },
+    )
+}
+pub(crate) fn mul_interval(a: PathInterval, b: PathInterval) -> Result<PathInterval> {
+    a.validate()?;
+    b.validate()?;
+    if a.lower == a.upper && b.lower == b.upper {
+        fn parts(value: f64) -> (u128, i32) {
+            let bits = value.abs().to_bits();
+            let exponent = ((bits >> 52) & 0x7ff) as i32;
+            let fraction = bits & ((1u64 << 52) - 1);
+            if exponent == 0 {
+                (u128::from(fraction), -1074)
+            } else {
+                (u128::from(fraction | (1u64 << 52)), exponent - 1023 - 52)
+            }
+        }
+        let (am, ae) = parts(a.lower);
+        let (bm, be) = parts(b.lower);
+        let product = am * bm; // at most 106 bits
+        if product == 0 {
+            return Ok(PathInterval::point(0.0));
+        }
+        let significant_bits = 128 - product.leading_zeros() - product.trailing_zeros();
+        let exponent = ae + be + product.trailing_zeros() as i32;
+        if significant_bits <= 53
+            && exponent >= -1074
+            && exponent + significant_bits as i32 - 1 <= 1023
+        {
+            return Ok(PathInterval::point(a.lower * b.lower));
+        }
+    }
+    a.mul(b)
+}
+fn nonnegative_interval(value: PathInterval) -> Result<()> {
+    value.validate()?;
+    if value.lower < 0.0 {
+        return Err("negative physical path resource".into());
+    }
+    Ok(())
+}
+impl PathRiskState {
+    pub fn new(contract: &PathRiskContract, initial: PathRiskInitial) -> Result<Self> {
+        let mut state = Self {
+            contract_sha256: contract.fingerprint()?,
+            at_seconds: initial.at_seconds,
+            quantity_atoms: initial.quantity_atoms,
+            wealth: initial.wealth,
+            holding_age_seconds: initial.holding_age_seconds,
+            exposure_atom_seconds: initial.exposure_atom_seconds,
+            margin_buffer: initial.margin_buffer,
+            peak_wealth_lower: initial.wealth.lower,
+            minimum_margin_upper: initial.margin_buffer.map(|m| m.upper),
+            first_hits: Vec::new(),
+            continuous_path_unknown: false,
+            boundary_unknown: initial.margin_buffer.is_none()
+                || initial.holding_age_seconds.is_none()
+                || initial.exposure_atom_seconds.is_none(),
+            history_unknown: initial.at_seconds > 0.0,
+        };
+        state.validate(contract)?;
+        state.check_boundaries(contract, 0.0)?;
+        Ok(state)
+    }
+    pub fn validate(&self, contract: &PathRiskContract) -> Result<()> {
+        if self.contract_sha256 != contract.fingerprint()?
+            || !self.at_seconds.is_finite()
+            || self.at_seconds < 0.0
+            || !self.peak_wealth_lower.is_finite()
+            || self.peak_wealth_lower < self.wealth.lower
+            || self.minimum_margin_upper.is_some_and(|m| !m.is_finite())
+        {
+            return Err("physical path risk state/contract mismatch".into());
+        }
+        self.wealth.validate()?;
+        if let Some(margin) = self.margin_buffer {
+            margin.validate()?;
+        }
+        for value in [self.holding_age_seconds, self.exposure_atom_seconds]
+            .into_iter()
+            .flatten()
+        {
+            nonnegative_interval(value)?;
+        }
+        if self.quantity_atoms == 0 && self.holding_age_seconds != Some(PathInterval::point(0.0)) {
+            return Err("flat physical position has nonzero/unknown holding age".into());
+        }
+        for (index, hit) in self.first_hits.iter().enumerate() {
+            if !hit.earliest_seconds.is_finite()
+                || !hit.latest_seconds.is_finite()
+                || hit.earliest_seconds < 0.0
+                || hit.earliest_seconds > hit.latest_seconds
+                || hit.latest_seconds > self.at_seconds
+                || self.first_hits[..index]
+                    .iter()
+                    .any(|old| old.boundary == hit.boundary)
+            {
+                return Err("invalid physical first-hit enclosure".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn status(&self) -> PathRiskStatus {
+        if !self.first_hits.is_empty() {
+            PathRiskStatus::Hit
+        } else if self.continuous_path_unknown
+            || self.boundary_unknown
+            || self.history_unknown
+            || self.holding_age_seconds.is_none()
+            || self.exposure_atom_seconds.is_none()
+            || self.margin_buffer.is_none()
+        {
+            PathRiskStatus::Unknown
+        } else {
+            PathRiskStatus::Clear
+        }
+    }
+    fn latch(&mut self, boundary: PathRiskBoundary, earliest_seconds: f64) {
+        if !self.first_hits.iter().any(|hit| hit.boundary == boundary) {
+            self.first_hits.push(PathRiskHit {
+                boundary,
+                earliest_seconds,
+                latest_seconds: self.at_seconds,
+            });
+        }
+    }
+    fn upper_boundary(
+        &mut self,
+        boundary: PathRiskBoundary,
+        value: PathInterval,
+        limit: PathInterval,
+        inclusive: bool,
+        earliest: f64,
+    ) {
+        let hit = if inclusive {
+            value.lower >= limit.upper
+        } else {
+            value.lower > limit.upper
+        };
+        let clear = if inclusive {
+            value.upper < limit.lower
+        } else {
+            value.upper <= limit.lower
+        };
+        if hit {
+            self.latch(boundary, earliest);
+        } else if !clear {
+            self.boundary_unknown = true;
+        }
+    }
+    fn check_boundaries(&mut self, contract: &PathRiskContract, resource_start: f64) -> Result<()> {
+        let earliest =
+            if self.history_unknown || self.continuous_path_unknown || self.boundary_unknown {
+                0.0
+            } else {
+                resource_start
+            };
+        let loss = sub_interval(
+            contract.money(contract.initial_cash_product_atoms)?,
+            self.wealth,
+        )?;
+        self.upper_boundary(
+            PathRiskBoundary::MaximumLoss,
+            loss,
+            contract.money(contract.mandate.maximum_loss_product_atoms)?,
+            false,
+            earliest,
+        );
+        let shortfall = sub_interval(
+            contract.money(contract.mandate.protected_product_atoms)?,
+            self.wealth,
+        )?;
+        self.upper_boundary(
+            PathRiskBoundary::ProtectedWealth,
+            shortfall,
+            PathInterval::point(0.0),
+            false,
+            earliest,
+        );
+        if let Some(margin) = self.margin_buffer {
+            if margin.upper <= 0.0 {
+                self.latch(PathRiskBoundary::Margin, earliest);
+            } else if margin.lower <= 0.0 {
+                self.boundary_unknown = true;
+            }
+        }
+        if i128::from(self.quantity_atoms).abs()
+            > i128::from(contract.mandate.max_absolute_quantity_atoms)
+        {
+            self.latch(
+                PathRiskBoundary::AbsoluteQuantity,
+                if self.history_unknown || self.boundary_unknown {
+                    0.0
+                } else {
+                    self.at_seconds
+                },
+            );
+        }
+        if let Some(age) = self.holding_age_seconds {
+            let limit = unsigned_ratio_interval(
+                u128::from(
+                    contract
+                        .mandate
+                        .max_holding_ns
+                        .ok_or("missing holding limit")?,
+                ),
+                1_000_000_000,
+            )?;
+            self.upper_boundary(
+                PathRiskBoundary::HoldingTime,
+                age,
+                limit,
+                false,
+                if self.history_unknown || self.boundary_unknown {
+                    0.0
+                } else {
+                    resource_start
+                },
+            );
+        }
+        if let Some(exposure) = self.exposure_atom_seconds {
+            let limit = unsigned_ratio_interval(
+                contract
+                    .mandate
+                    .max_exposure_atom_ns
+                    .ok_or("missing exposure limit")?,
+                1_000_000_000,
+            )?;
+            self.upper_boundary(
+                PathRiskBoundary::ExposureTime,
+                exposure,
+                limit,
+                true,
+                if self.history_unknown || self.boundary_unknown {
+                    0.0
+                } else {
+                    resource_start
+                },
+            );
+        }
+        Ok(())
+    }
+    fn advance_resource_clock(&mut self, end_seconds: f64) -> Result<()> {
+        if !end_seconds.is_finite() || end_seconds < self.at_seconds {
+            return Err("physical path time moved backwards".into());
+        }
+        let dt = sub_interval(
+            PathInterval::point(end_seconds),
+            PathInterval::point(self.at_seconds),
+        )?;
+        if self.quantity_atoms != 0 && end_seconds > self.at_seconds {
+            if let Some(age) = self.holding_age_seconds {
+                self.holding_age_seconds = Some(add_interval(age, dt)?);
+            }
+            if let Some(exposure) = self.exposure_atom_seconds {
+                self.exposure_atom_seconds = Some(add_interval(
+                    exposure,
+                    mul_interval(integer_interval(i128::from(self.quantity_atoms).abs()), dt)?,
+                )?);
+            }
+        }
+        self.at_seconds = end_seconds;
+        Ok(())
+    }
+    /// Consume an analytic whole-path enclosure from the actual joint flow.
+    /// The witness is bound to the entire initial physical resource state;
+    /// it cannot certify a segment after a jump, resource reset, or prior
+    /// endpoint-only advance. Existing unknown history and hits are retained.
+    pub fn advance_enclosed_segment(
+        &mut self,
+        contract: &PathRiskContract,
+        enclosure: &crate::joint::wealth::DeterministicPathEnclosure,
+    ) -> Result<()> {
+        self.validate(contract)?;
+        if !enclosure.matches(self) {
+            return Err("deterministic path proof does not bind the initial resources".into());
+        }
+        let start = self.at_seconds;
+        let mut next = self.clone();
+        next.advance_resource_clock(enclosure.end_seconds())?;
+        next.wealth = enclosure.endpoint_wealth();
+        next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
+        next.margin_buffer = enclosure.whole_path_margin();
+        if next.at_seconds > start && next.margin_buffer.is_none() {
+            // An affine wealth proof cannot substitute for an account margin
+            // path law. Only the compiler's stationary case preserves margin.
+            next.continuous_path_unknown = true;
+        }
+        if let Some(margin) = next.margin_buffer {
+            next.minimum_margin_upper = Some(
+                next.minimum_margin_upper
+                    .map_or(margin.upper, |old| old.min(margin.upper)),
+            );
+        }
+        next.check_boundaries(contract, start)?;
+        let path_wealth = enclosure.whole_path_wealth();
+        let floor = contract.money(contract.mandate.protected_product_atoms)?;
+        let loss_floor = sub_interval(
+            contract.money(contract.initial_cash_product_atoms)?,
+            contract.money(contract.mandate.maximum_loss_product_atoms)?,
+        )?;
+        // Safe endpoints suffice here only because the compiler proved the
+        // entire wealth path affine and constructed its hull from that law.
+        if path_wealth.lower < floor.upper || path_wealth.lower < loss_floor.upper {
+            next.boundary_unknown = true;
+        }
+        next.validate(contract)?;
+        *self = next;
+        Ok(())
+    }
+    /// Advance a no-physical-jump segment. Quantity is constant on this
+    /// segment; hidden fills must split it through `apply_physical_jump`.
+    /// The wealth delta is the existing self-financing joint reward, including
+    /// mark motion/funding exactly once. It is only an endpoint enclosure.
+    pub fn advance_segment(
+        &mut self,
+        contract: &PathRiskContract,
+        end_seconds: f64,
+        wealth_delta: PathInterval,
+    ) -> Result<()> {
+        self.validate(contract)?;
+        wealth_delta.validate()?;
+        let start = self.at_seconds;
+        let mut next = self.clone();
+        next.advance_resource_clock(end_seconds)?;
+        next.wealth = add_interval(next.wealth, wealth_delta)?;
+        next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
+        if end_seconds > start {
+            next.continuous_path_unknown = true;
+            next.margin_buffer = None;
+        }
+        next.check_boundaries(contract, start)?;
+        next.validate(contract)?;
+        *self = next;
+        Ok(())
+    }
+    /// A physical fill/fee/funding/liquidation/ADL/cash jump. Delivery of its
+    /// private notification must not call this again. Losses are retained even
+    /// after recovery, and a nonzero sign change does not restart holding age.
+    /// Margin must come from the account margin law, never economic cash.
+    pub fn apply_physical_jump(
+        &mut self,
+        contract: &PathRiskContract,
+        new_quantity_atoms: i64,
+        wealth_delta: PathInterval,
+        margin_buffer: Option<PathInterval>,
+    ) -> Result<()> {
+        self.validate(contract)?;
+        wealth_delta.validate()?;
+        if let Some(margin) = margin_buffer {
+            margin.validate()?;
+        }
+        let mut next = self.clone();
+        if new_quantity_atoms == 0 || next.quantity_atoms == 0 {
+            next.holding_age_seconds = Some(PathInterval::point(0.0));
+        }
+        next.quantity_atoms = new_quantity_atoms;
+        next.wealth = add_interval(next.wealth, wealth_delta)?;
+        next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
+        next.margin_buffer = margin_buffer;
+        if margin_buffer.is_none() {
+            next.boundary_unknown = true;
+        }
+        if let Some(margin) = margin_buffer {
+            next.minimum_margin_upper = Some(
+                next.minimum_margin_upper
+                    .map_or(margin.upper, |old| old.min(margin.upper)),
+            );
+        }
+        next.check_boundaries(contract, next.at_seconds)?;
+        next.validate(contract)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod path_risk_tests {
+    use super::*;
+
+    fn contract() -> PathRiskContract {
+        PathRiskContract {
+            mandate: RiskMandate {
+                capital_product_atoms: 10_000,
+                protected_product_atoms: 8_000,
+                maximum_loss_product_atoms: 2_000,
+                max_absolute_quantity_atoms: 10,
+                experiment_loss_product_atoms: 0,
+                provenance: "fixed resource invariant input; no trading authorization".into(),
+                expires_ns: Some(100_000_000_000),
+                quote_sides: Some(QuoteSides {
+                    bid: true,
+                    ask: true,
+                }),
+                max_gross_quantity_atoms: Some(10),
+                max_holding_ns: Some(1_000_000_000),
+                max_exposure_atom_ns: Some(5_000_000_000),
+                exit_policy: Some("fixed resource invariant input".into()),
+            },
+            time_origin_ns: 0,
+            initial_cash_product_atoms: 10_000,
+            money_decimals: 2,
+        }
+    }
+    fn initial() -> PathRiskInitial {
+        PathRiskInitial {
+            at_seconds: 0.0,
+            quantity_atoms: 0,
+            wealth: PathInterval::point(100.0),
+            holding_age_seconds: Some(PathInterval::point(0.0)),
+            exposure_atom_seconds: Some(PathInterval::point(0.0)),
+            margin_buffer: Some(PathInterval::point(20.0)),
+        }
+    }
+    #[test]
+    fn physical_loss_and_margin_hits_survive_recovery() {
+        let c = contract();
+        let mut s = PathRiskState::new(&c, initial()).unwrap();
+        assert_eq!(s.status(), PathRiskStatus::Clear);
+        s.apply_physical_jump(
+            &c,
+            0,
+            PathInterval::point(-30.0),
+            Some(PathInterval::point(-1.0)),
+        )
+        .unwrap();
+        assert!(
+            s.first_hits
+                .iter()
+                .any(|h| h.boundary == PathRiskBoundary::MaximumLoss)
+        );
+        assert!(
+            s.first_hits
+                .iter()
+                .any(|h| h.boundary == PathRiskBoundary::Margin)
+        );
+        let hits = s.first_hits.clone();
+        s.apply_physical_jump(
+            &c,
+            0,
+            PathInterval::point(30.0),
+            Some(PathInterval::point(20.0)),
+        )
+        .unwrap();
+        assert_eq!(s.first_hits, hits);
+        assert_eq!(s.status(), PathRiskStatus::Hit);
+        assert_eq!(s.minimum_margin_upper, Some(-1.0));
+    }
+    #[test]
+    fn holding_and_exposure_follow_physical_quantity_and_never_refund() {
+        let c = contract();
+        let mut s = PathRiskState::new(&c, initial()).unwrap();
+        s.apply_physical_jump(&c, 3, PathInterval::point(0.0), None)
+            .unwrap();
+        s.advance_segment(&c, 0.5, PathInterval::point(0.0))
+            .unwrap();
+        let age = s.holding_age_seconds;
+        s.apply_physical_jump(&c, -3, PathInterval::point(0.0), None)
+            .unwrap();
+        assert_eq!(s.holding_age_seconds, age);
+        s.advance_segment(&c, 2.0, PathInterval::point(0.0))
+            .unwrap();
+        assert!(
+            s.first_hits
+                .iter()
+                .any(|h| h.boundary == PathRiskBoundary::HoldingTime)
+        );
+        assert!(
+            s.first_hits
+                .iter()
+                .any(|h| h.boundary == PathRiskBoundary::ExposureTime)
+        );
+        let exposure = s.exposure_atom_seconds.unwrap();
+        assert!(exposure.lower <= 6.0 && exposure.upper >= 6.0);
+        s.apply_physical_jump(&c, 0, PathInterval::point(0.0), None)
+            .unwrap();
+        assert_eq!(s.holding_age_seconds, Some(PathInterval::point(0.0)));
+        assert_eq!(s.exposure_atom_seconds, Some(exposure));
+        assert_eq!(s.status(), PathRiskStatus::Hit);
+    }
+    #[test]
+    fn safe_endpoints_and_later_margin_observation_do_not_clear_unknown() {
+        let c = contract();
+        let mut s = PathRiskState::new(&c, initial()).unwrap();
+        s.advance_segment(&c, 0.5, PathInterval::point(0.0))
+            .unwrap();
+        s.apply_physical_jump(
+            &c,
+            0,
+            PathInterval::point(0.0),
+            Some(PathInterval::point(20.0)),
+        )
+        .unwrap();
+        assert_eq!(s.status(), PathRiskStatus::Unknown);
+        assert!(s.continuous_path_unknown);
+        let mut unknown = initial();
+        unknown.margin_buffer = None;
+        let mut s = PathRiskState::new(&c, unknown).unwrap();
+        s.apply_physical_jump(
+            &c,
+            0,
+            PathInterval::point(0.0),
+            Some(PathInterval::point(20.0)),
+        )
+        .unwrap();
+        assert_eq!(s.status(), PathRiskStatus::Unknown);
+    }
+    #[test]
+    fn resource_identity_and_failed_updates_are_transactional() {
+        let c = contract();
+        let mut s = PathRiskState::new(&c, initial()).unwrap();
+        let before = s.clone();
+        assert!(
+            s.advance_segment(&c, -1.0, PathInterval::point(0.0))
+                .is_err()
+        );
+        assert_eq!(s, before);
+        let mut changed = c.clone();
+        changed.mandate.max_holding_ns = Some(2_000_000_000);
+        assert!(
+            s.apply_physical_jump(&changed, 1, PathInterval::point(0.0), None)
+                .is_err()
+        );
+        assert_eq!(s, before);
+        let decoded: PathRiskState =
+            serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(decoded, s);
+        decoded.validate(&c).unwrap();
+        assert!(integer_interval(i128::MAX).upper > i128::MAX as f64);
+        assert!(unsigned_interval(u128::MAX).upper > u128::MAX as f64);
+    }
+
+    fn stationary_flow() -> crate::joint::belief_qvi::FlowSpec {
+        use crate::joint::belief_qvi::{Affine, FlowSpec};
+        let zero = Affine {
+            intercept: 0.0,
+            coefficients: vec![0.0],
+            nonlinear: Vec::new(),
+        };
+        FlowSpec {
+            scheduled: None,
+            id: "fixed deterministic coefficient invariant".into(),
+            plan: Default::default(),
+            hidden_rates: vec![vec![zero.clone()]],
+            hidden_wealth: vec![vec![zero.clone()]],
+            drift: vec![zero.clone()],
+            variance: vec![zero.clone()],
+            factors: Vec::new(),
+            wealth_rate: vec![zero],
+            observations: Vec::new(),
+        }
+    }
+    fn prove(
+        flow: &crate::joint::belief_qvi::FlowSpec,
+        state: &PathRiskState,
+        end: f64,
+    ) -> Option<crate::joint::wealth::DeterministicPathEnclosure> {
+        crate::joint::wealth::enclose_deterministic_path(
+            crate::joint::wealth::DeterministicPathInput {
+                flow,
+                coordinates: &[100.0],
+                physical_axis_start: 0,
+                hidden: 0,
+                inventory_lots: state.quantity_atoms,
+                lot_atoms: 1,
+                mark_wealth: Some(&crate::joint::belief_qvi::JointMarkWealth {
+                    mark_axis: 0,
+                    tick_lot_value: 1.0,
+                }),
+                initial: state,
+                end_seconds: end,
+            },
+        )
+        .unwrap()
+    }
+    #[test]
+    fn stationary_whole_path_proof_preserves_clear_and_exact_resource_boundaries() {
+        let c = contract();
+        let flow = stationary_flow();
+        let mut i = initial();
+        i.wealth = PathInterval::point(80.0); // exactly the authorized loss/floor
+        i.quantity_atoms = 1;
+        let mut s = PathRiskState::new(&c, i.clone()).unwrap();
+        assert_eq!(s.status(), PathRiskStatus::Clear);
+        let proof = prove(&flow, &s, 1.0).unwrap();
+        s.advance_enclosed_segment(&c, &proof).unwrap();
+        assert_eq!(s.status(), PathRiskStatus::Clear);
+        assert_eq!(s.holding_age_seconds, Some(PathInterval::point(1.0)));
+        assert_eq!(s.exposure_atom_seconds, Some(PathInterval::point(1.0)));
+        assert!(!s.continuous_path_unknown);
+        i.quantity_atoms = 5;
+        let mut s = PathRiskState::new(&c, i).unwrap();
+        let proof = prove(&flow, &s, 1.0).unwrap();
+        s.advance_enclosed_segment(&c, &proof).unwrap();
+        assert_eq!(s.exposure_atom_seconds, Some(PathInterval::point(5.0)));
+        assert_eq!(s.first_hits.len(), 1);
+        assert_eq!(s.first_hits[0].boundary, PathRiskBoundary::ExposureTime);
+    }
+    #[test]
+    fn deterministic_witness_requires_global_coefficients_and_original_resources() {
+        let c = contract();
+        let s = PathRiskState::new(&c, initial()).unwrap();
+        let flow = stationary_flow();
+        let proof = prove(&flow, &s, 1.0).unwrap();
+        let mut changed = s.clone();
+        changed
+            .apply_physical_jump(&c, 0, PathInterval::point(-1.0), None)
+            .unwrap();
+        let before = changed.clone();
+        assert!(changed.advance_enclosed_segment(&c, &proof).is_err());
+        assert_eq!(changed, before);
+        let mut unknown = s.clone();
+        unknown
+            .advance_segment(&c, 0.5, PathInterval::point(0.0))
+            .unwrap();
+        let continuation = prove(&flow, &unknown, 1.0).unwrap();
+        unknown.advance_enclosed_segment(&c, &continuation).unwrap();
+        assert_eq!(unknown.status(), PathRiskStatus::Unknown);
+        let mut diffusion = flow.clone();
+        diffusion.variance[0].intercept = -100.0;
+        diffusion.variance[0].coefficients[0] = 1.0;
+        assert_eq!(diffusion.variance[0].at(&[100.0]).unwrap(), 0.0);
+        assert!(prove(&diffusion, &s, 1.0).is_none());
+        let mut cash = flow;
+        cash.drift[0].intercept = 1.0;
+        cash.wealth_rate[0].coefficients[0] = 1.0;
+        assert!(prove(&cash, &s, 1.0).is_none());
+    }
+    #[test]
+    fn affine_wealth_crossing_is_retained_and_does_not_prove_margin() {
+        let c = contract();
+        let mut i = initial();
+        i.quantity_atoms = 1;
+        let mut s = PathRiskState::new(&c, i).unwrap();
+        let mut flow = stationary_flow();
+        flow.drift[0].intercept = -25.0;
+        let proof = prove(&flow, &s, 1.0).unwrap();
+        s.advance_enclosed_segment(&c, &proof).unwrap();
+        assert_eq!(s.wealth, PathInterval::point(75.0));
+        assert!(
+            s.first_hits
+                .iter()
+                .any(|h| h.boundary == PathRiskBoundary::MaximumLoss)
+        );
+        assert!(s.margin_buffer.is_none());
+        assert!(s.continuous_path_unknown);
+        assert_eq!(s.status(), PathRiskStatus::Hit);
+    }
 }

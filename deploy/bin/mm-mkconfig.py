@@ -3,6 +3,9 @@
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL --instruments FILE
                       --example examples/<venue>-shadow.json --out DIR [--replace]
+                      --rules-refresh-ms N --rules-valid-for-ms N
+                      --transport-drain-ms N --server-uncertainty-ms N
+                      --exclusive-request-scopes
                       [--maker-fee-millibp N --taker-fee-millibp N]
 
 FILE is what `exchange-connectors --venue binance --environment live --symbol S query
@@ -28,7 +31,13 @@ schedule is written whose source says it is an operator-declared Shadow
 assumption, not an account rate: Shadow sends nothing, and a model release
 with fills needs the same contract (and fee schedule) as the service. Real Run
 must use the account's GET /fapi/v1/commissionRate instead.
+The mandate must use the complete current schema. Its six nullable risk
+permission fields must be explicit null; this public generator never copies
+or creates an approval. Monetary values must already be explicit in the template.
 Standard library only; reads files, never the network.
+Rule freshness: the two required rule-age options are an operator policy, not
+a Binance validity promise. The accepted age must exceed refresh + 4 * HTTP
+timeout. Runtime official reads still fetch and validate the current rules.
 """
 import argparse
 import decimal
@@ -39,6 +48,7 @@ import sys
 
 D = decimal.Decimal
 I64 = 2 ** 63 - 1
+U64 = 2 ** 64 - 1
 
 
 class Refused(Exception):
@@ -165,13 +175,83 @@ def binance(body, symbol):
     band = get("PERCENT_PRICE", False)
     if band is not None:
         band = percent_price(band)
-    capacities = {}
-    for r in body.get("rateLimits") or []:
-        unit = {"SECOND": "s", "MINUTE": "m"}.get(r.get("interval"))
-        kind = {"REQUEST_WEIGHT": "x-mbx-used-weight-", "ORDERS": "x-mbx-order-count-"}.get(r.get("rateLimitType"))
-        if unit and kind and isinstance(r.get("intervalNum"), int) and isinstance(r.get("limit"), int):
-            capacities["%s%d%s" % (kind, r["intervalNum"], unit)] = r["limit"]
-    return rules, (1, 1), capacities, band
+    return rules, (1, 1), rate_limits(body), band
+
+
+def rate_limits(body):
+    """Strict mirror of the runtime's exchangeInfo limit parser."""
+    rows = body.get("rateLimits")
+    if not isinstance(rows, list) or not 0 < len(rows) <= 64:
+        raise Refused("exchangeInfo rateLimits absent or excessive")
+    limits = {}
+    intervals = {"SECOND": ("s", 1_000), "MINUTE": ("m", 60_000),
+                 "HOUR": ("h", 3_600_000), "DAY": ("d", 86_400_000)}
+    kinds = {"REQUEST_WEIGHT": "x-mbx-used-weight-", "ORDERS": "x-mbx-order-count-"}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise Refused("rateLimits entry is not an object")
+        kind, interval = kinds.get(row.get("rateLimitType")), intervals.get(row.get("interval"))
+        if kind is None or interval is None:
+            raise Refused("unsupported rateLimits type or interval: %r" % row)
+        count, capacity = row.get("intervalNum"), row.get("limit")
+        if any(isinstance(v, bool) or not isinstance(v, int) or not 0 < v <= U64
+               for v in (count, capacity)):
+            raise Refused("rateLimits intervalNum and limit must be positive u64 integers")
+        unit, milliseconds = interval
+        window_ms = count * milliseconds
+        if window_ms > U64:
+            raise Refused("rateLimits interval overflows milliseconds")
+        dimension = "%s%d%s" % (kind, count, unit)
+        if dimension in limits:
+            raise Refused("duplicate rateLimits dimension: %s" % dimension)
+        limits[dimension] = {"window_ms": window_ms, "capacity": capacity}
+    if not any(k.startswith("x-mbx-used-weight-") for k in limits):
+        raise Refused("exchangeInfo REQUEST_WEIGHT limit absent")
+    return limits
+
+
+def rebuild_request_limits(requests, live):
+    """New empty request ledger; never retain stale venue dimensions."""
+    budget = requests["budget"]
+    if (budget.get("usage") or budget.get("reservations") or budget.get("ready")
+            or budget.get("last_serial", 0) or budget.get("latest_server_lower_ms", 0)
+            or budget.get("blocked_until_ms", 0) or budget.get("token_usage")):
+        raise Refused("configuration template contains a live request ledger")
+    if any(k.startswith("x-mbx-") for k in budget.get("token_buckets", {})):
+        raise Refused("venue windows cannot retain template token-bucket overrides")
+    old_limits = budget["limits"]
+    for dimension, floor in budget.get("protected", {}).items():
+        if dimension.startswith("x-mbx-") and dimension not in live:
+            raise Refused("protected user floor refers to absent rate limit: %s" % dimension)
+        if dimension in live and (isinstance(floor, bool) or not isinstance(floor, int)
+                                  or not 0 <= floor <= live[dimension]["capacity"]):
+            raise Refused("protected user floor exceeds current rate limit: %s" % dimension)
+    budget["limits"] = {k: v for k, v in old_limits.items() if not k.startswith("x-mbx-")}
+    budget["limits"].update(live)
+    # Endpoint costs are protocol contracts; preserve stricter local floors
+    # and apply each cost to every current window in the same sharing scope.
+    protocol = {"cancel": (1, 0), "query": (1, 0), "deadman": (10, 0),
+                "public_read": (20, 0), "listen_key": (1, 0),
+                "place": (0, 1), "amend": (0, 1), "reduce": (0, 1)}
+    command_costs = requests["command_costs"]
+    for command in command_costs.keys() | protocol.keys():
+        costs = command_costs.setdefault(command, {})
+        weight, orders = protocol.get(command, (0, 0))
+        for dimension, cost in costs.items():
+            if isinstance(cost, bool) or not isinstance(cost, int) or not 0 <= cost <= U64:
+                raise Refused("invalid request cost for %s/%s" % (command, dimension))
+            if dimension.startswith("x-mbx-used-weight-"):
+                weight = max(weight, cost)
+            elif dimension.startswith("x-mbx-order-count-"):
+                orders = max(orders, cost)
+            elif dimension.startswith("x-mbx-"):
+                raise Refused("unsupported request cost dimension: %s" % dimension)
+        preserved = {k: v for k, v in costs.items() if not k.startswith("x-mbx-")}
+        for dimension in live:
+            cost = weight if dimension.startswith("x-mbx-used-weight-") else orders
+            if cost:
+                preserved[dimension] = cost
+        command_costs[command] = preserved
 
 
 def percent_price(f):
@@ -194,7 +274,40 @@ def percent_price(f):
     return band
 
 
+MANDATE_VALUES = {
+    "capital_product_atoms", "protected_product_atoms", "maximum_loss_product_atoms",
+    "max_absolute_quantity_atoms", "experiment_loss_product_atoms", "provenance",
+}
+MANDATE_AUTHORIZATION = {
+    "expires_ns", "quote_sides", "max_gross_quantity_atoms", "max_holding_ns",
+    "max_exposure_atom_ns", "exit_policy",
+}
+
+
+def unapproved_shadow_mandate(value):
+    """Current explicit schema only; the public generator never grants risk."""
+    if not isinstance(value, dict) or set(value) != MANDATE_VALUES | MANDATE_AUTHORIZATION:
+        raise Refused("Shadow mandate requires every current field; unauthorized fields must be explicit null")
+    if any(value[key] is not None for key in MANDATE_AUTHORIZATION):
+        raise Refused("public Shadow generator cannot copy or create a risk authorization")
+    if not isinstance(value["provenance"], str) or not value["provenance"].strip():
+        raise Refused("Shadow mandate requires explicit provenance")
+    for key in MANDATE_VALUES - {"provenance"}:
+        if isinstance(value[key], bool) or not isinstance(value[key], int):
+            raise Refused("Shadow mandate requires an explicit integer for " + key)
+    capital = value["capital_product_atoms"]
+    protected = value["protected_product_atoms"]
+    loss = value["maximum_loss_product_atoms"]
+    if (capital <= 0 or protected < 0 or protected > capital
+            or not 0 < loss <= capital - protected
+            or value["max_absolute_quantity_atoms"] <= 0
+            or not 0 <= value["experiment_loss_product_atoms"] <= loss):
+        raise Refused("invalid explicit Shadow mandate bounds")
+    return dict(value)
+
+
 def public_only(c, where):
+    unapproved_shadow_mandate((c.get("core") or {}).get("mandate"))
     problems = []
     if c.get("private") is not False:
         problems.append("private is not false")
@@ -210,6 +323,31 @@ def public_only(c, where):
         raise Refused("%s is not a public read-only shadow config: %s" % (where, "; ".join(problems)))
 
 
+def official_rules_policy(refresh_ms, valid_for_ms, timeout_ms):
+    """Mirror OfficialRulesPolicy: explicit local maximum accepted age."""
+    for name, value in (("rules-refresh-ms", refresh_ms),
+                        ("rules-valid-for-ms", valid_for_ms),
+                        ("timeout_ms", timeout_ms)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= U64:
+            raise Refused("%s must be a positive u64 integer" % name)
+    needed = refresh_ms + 4 * timeout_ms
+    if refresh_ms < timeout_ms or needed > U64 or valid_for_ms <= needed:
+        raise Refused("rules-refresh-ms must be at least timeout_ms and rules-valid-for-ms must exceed refresh + 4 * timeout_ms")
+    if valid_for_ms > U64 // 1_000_000:
+        raise Refused("rules-valid-for-ms overflows the nanosecond validity clock")
+    return {"refresh_ms": refresh_ms, "valid_for_ms": valid_for_ms}
+
+
+def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
+    for name, value in (("transport-drain-ms", transport_drain_ms),
+                        ("server-uncertainty-ms", server_uncertainty_ms)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= U64:
+            raise Refused("%s must be a positive u64 integer" % name)
+    return {"bootstrap": {"exclusive_scopes": sorted(limits),
+                          "transport_drain_ms": transport_drain_ms},
+            "server_uncertainty_ms": server_uncertainty_ms}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--venue", required=True, choices=["binance"])
@@ -218,6 +356,16 @@ def main(argv=None):
     ap.add_argument("--example", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
+    ap.add_argument("--rules-refresh-ms", required=True, type=int,
+                    help="operator-selected official rules refresh period, in milliseconds")
+    ap.add_argument("--rules-valid-for-ms", required=True, type=int,
+                    help="operator maximum accepted rule age; not a venue validity promise")
+    ap.add_argument("--transport-drain-ms", required=True, type=int,
+                    help="explicit upper bound on previously dispatched request drain time")
+    ap.add_argument("--server-uncertainty-ms", required=True, type=int,
+                    help="operator-declared server clock uncertainty bound, verified at runtime")
+    ap.add_argument("--exclusive-request-scopes", required=True, action="store_true",
+                    help="affirm exclusive use of every configured IP/account/WS request scope")
     ap.add_argument("--maker-fee-millibp", type=int, help="declared maker fee, 1/1000 bp (with --taker-fee-millibp)")
     ap.add_argument("--taker-fee-millibp", type=int, help="declared taker fee, 1/1000 bp (with --maker-fee-millibp)")
     a = ap.parse_args(argv)
@@ -231,13 +379,15 @@ def main(argv=None):
         public_only(example, a.example)
         if example.get("binding", {}).get("venue") != a.venue:
             raise Refused("the example is for venue %s, not %s" % (example.get("binding", {}).get("venue"), a.venue))
-        rules, (num, den), capacities, band = binance(body, a.symbol)
+        rules, (num, den), limits, band = binance(body, a.symbol)
         check_rules(rules)
         out = os.path.abspath(a.out)
         target = os.path.join(out, "config.json")
         if os.path.exists(target) and not a.replace:
             raise Refused("%s exists; pass --replace to overwrite it (the WALs beside it are bound to the old config)" % target)
         c = example
+        c["official_rules"] = official_rules_policy(
+            a.rules_refresh_ms, a.rules_valid_for_ms, c["timeout_ms"])
         digest = hashlib.sha256(raw).hexdigest()
         # The service needs money_decimals >= price + quantity decimals, or it
         # cannot represent price x quantity exactly and refuses the contract.
@@ -280,16 +430,13 @@ def main(argv=None):
                     "eligible": True,
                     "rounding_scale": 8,
                 }
+        c["core"]["mandate"] = unapproved_shadow_mandate(c["core"]["mandate"])
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, os.path.basename(a.instruments), digest)
-        notes = []
-        if capacities is not None:
-            limits = c["core"]["requests"]["budget"]["limits"]
-            for name, limit in limits.items():
-                if name in capacities:
-                    limit["capacity"] = capacities[name]
-                elif name.startswith("x-mbx-"):
-                    notes.append("%s: no matching rateLimits entry; capacity %d kept from the example" % (name, limit["capacity"]))
+        rebuild_request_limits(c["core"]["requests"], limits)
+        c["public_requests"] = public_request_policy(
+            c["core"]["requests"]["budget"]["limits"],
+            a.transport_drain_ms, a.server_uncertainty_ms)
         c["core_wal"] = os.path.join(out, "core.wal")
         c["evidence_wal"] = os.path.join(out, "evidence.wal")
         c["stop_file"] = os.path.join(out, "stop")
@@ -312,8 +459,6 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError) as e:
         print("mm-mkconfig: error: %s: %s" % (type(e).__name__, e), file=sys.stderr)
         return 1
-    for n in notes:
-        print("mm-mkconfig: note: %s" % n, file=sys.stderr)
     print(json.dumps({"config": target, "venue": a.venue, "symbol": a.symbol, "limits": rules,
                       "multiplier": [num, den], "instruments_sha256": digest}, indent=1))
     return 0

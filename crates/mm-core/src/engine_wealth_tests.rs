@@ -4,8 +4,10 @@
 use super::*;
 
 fn state() -> State {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     State::new(serde_json::from_value(fixture["core"].clone()).unwrap()).unwrap()
 }
 fn cash(state: &mut State, id: &str, delta: i128, capital: bool) {
@@ -25,6 +27,34 @@ fn mark(state: &mut State, ns: u64) {
             receive_ns: ns,
         }))
         .unwrap();
+}
+
+#[test]
+fn unrepresentable_risk_latches_without_discarding_real_cash() {
+    let mut s = state();
+    s.ledger.position = i64::MIN;
+    s.official_mark = Some(crate::facts::OfficialMark {
+        price_atoms: 1_000_000,
+        receive_ns: 0,
+    });
+    let before = s.ledger.cash_product_atoms;
+    cash(&mut s, "fixed-risk-overflow-fact", 7, false);
+    assert_eq!(s.ledger.cash_product_atoms, before + 7);
+    assert!(s.halted.contains(RISK_NUMERIC_HALT));
+}
+
+#[test]
+fn exposure_overflow_is_explicit_and_does_not_erase_prior_consumption() {
+    let mut s = state();
+    s.ledger.position = 1;
+    s.exposure_atom_ns = u128::MAX;
+    s.apply_inner(&Event::ReferencePrice(crate::facts::OfficialMark {
+        price_atoms: 1_000_000,
+        receive_ns: 1,
+    }))
+    .unwrap();
+    assert_eq!(s.exposure_atom_ns, u128::MAX);
+    assert!(s.halted.contains(RISK_NUMERIC_HALT));
 }
 
 /// A withdrawal is no trading loss: 25 USDC out of a 1000 USDC session
@@ -100,19 +130,23 @@ fn clocks(low: u64, span: u64, count: usize) -> Vec<u64> {
         .collect()
 }
 
-/// Review P10 (clock): a kernel clock past 2^43 ns (about 2.44 h) made
-/// about one timestamp in seventeen fail the seconds/nanoseconds round
-/// trip. Every clock from 3 h up to 90 d round-trips exactly (below 2^53
-/// ns / 2^30, where one f64 second still separates nanoseconds).
+/// The release coordinate is translated once, before any float conversion.
 #[test]
-fn seconds_round_trip_to_the_same_nanosecond_after_three_hours() {
-    for ns in clocks(3 * HOUR_NS, 87 * DAY_NS, 200_000) {
-        assert_eq!(seconds_ns(ns as f64 / 1e9).ok(), Some(ns), "{ns}");
+fn epoch_time_projection_keeps_distinct_nanoseconds() {
+    use crate::joint::belief_qvi::{MAX_MODEL_OFFSET_NS, model_time};
+    let origin = 1_800_000_000_000_000_000;
+    for offset in [0, 1, 100, 129, 1000, MAX_MODEL_OFFSET_NS - 1] {
+        let t = model_time(origin, origin + offset).unwrap();
+        let next = model_time(origin, origin + offset + 1).unwrap();
+        assert!(next > t);
     }
+    assert!(model_time(origin, origin - 1).is_err());
+    assert!(model_time(origin, origin + MAX_MODEL_OFFSET_NS + 1).is_err());
 }
 
 fn delivered(ns: u64) -> crate::joint::control::Delivered {
     crate::joint::control::Delivered {
+        received_ns: ns,
         time: ns as f64 / 1e9,
         bids: Default::default(),
         asks: Default::default(),
@@ -137,6 +171,7 @@ fn a_frame_after_three_hours_matches_its_delivery_clock() {
     for low in [3 * HOUR_NS, 200 * DAY_NS] {
         for ns in clocks(low, 30 * DAY_NS, 20_000) {
             let frame = crate::input::Frame {
+                epoch: 1,
                 run_id: "run".into(),
                 identity: s.config.contract.identity.clone(),
                 source: "public_book".into(),
@@ -152,20 +187,6 @@ fn a_frame_after_three_hours_matches_its_delivery_clock() {
             frame.validate(8).unwrap_or_else(|e| panic!("{ns}: {e}"));
         }
     }
-}
-
-/// A review time that is no projection of a nanosecond (model arithmetic)
-/// is due at the first clock whose projection reaches it, at any clock.
-#[test]
-fn a_review_time_is_due_at_the_first_clock_that_reaches_it() {
-    for ns in clocks(3 * HOUR_NS, 300 * DAY_NS, 50_000) {
-        let t = ns_seconds(ns) + 3.3e-10;
-        let at = first_ns_at(t).unwrap();
-        assert!(ns_seconds(at) >= t && ns_seconds(at - 1) < t, "{ns}");
-        assert!(same_instant(ns_seconds(ns), ns));
-    }
-    assert!(first_ns_at(f64::NAN).is_err());
-    assert!(first_ns_at(-1.0).is_err());
 }
 
 /// The example BTCUSDC book at 100000.0 / 100000.5 (tick 0.5), maker
@@ -460,6 +481,38 @@ fn trading_wealth_equals_a_ledger_that_never_saw_the_transfers() {
 /// The start-up halt of a new state (no reconciliation yet) is lifted so
 /// that `check_risk` reaches its margin and loss arithmetic.
 fn reconciled(s: &mut State, position_equity: Option<i128>) {
+    // Fixed arithmetic fixture: supply the mandate required by current
+    // admission, so the assertions reach the margin/loss check under test.
+    // These local values never configure or authorize a trading account.
+    s.config.mandate.expires_ns = Some(10);
+    s.config.mandate.quote_sides = Some(crate::risk::QuoteSides {
+        bid: true,
+        ask: true,
+    });
+    s.config.mandate.max_gross_quantity_atoms = Some(s.config.mandate.max_absolute_quantity_atoms);
+    s.config.mandate.max_holding_ns = Some(10);
+    s.config.mandate.max_exposure_atom_ns = Some(1_000_000);
+    s.config.mandate.exit_policy = Some("fixed-input-safety-check".into());
+    s.funding_forecast = Some(crate::facts::FundingForecast {
+        rate_atoms: 0,
+        rate_scale: 8,
+        next_funding_ms: 10,
+        event_ms: 0,
+        receive_ns: 0,
+    });
+    s.authority_sources.insert(
+        "/fapi/v1/time".into(),
+        crate::input::AuthorityObservation {
+            endpoint: "/fapi/v1/time".into(),
+            evidence_hash: "a".repeat(64),
+            contract_sha256: crate::joint::controller::fingerprint(&s.config.contract).unwrap(),
+            receive_ns: 0,
+            wall_time_ns: Some(0),
+            valid_until_ns: Some(10),
+            clock_offset_ms: Some((0, 0)),
+            rate_limits: BTreeMap::new(),
+        },
+    );
     let mut h = health(1_000_000_000, position_equity);
     h.valid_until_ns = 10;
     h.reconciled_position = s.ledger.position;
@@ -470,6 +523,137 @@ fn reconciled(s: &mut State, position_equity: Option<i128>) {
         s.halted
     );
     s.halted.clear();
+}
+
+// Fixed clock arithmetic only: no remote response or account authorization is
+// asserted by these values. The received /time proof predates application by
+// half a second, and its upper server offset differs from its lower bound.
+fn funding_clock_state() -> State {
+    let mut s = state();
+    reconciled(&mut s, None);
+    s.config.mandate.expires_ns = Some(2_000_000_000);
+    let proof = s.authority_sources.get_mut("/fapi/v1/time").unwrap();
+    proof.receive_ns = 1_000_000_000;
+    proof.wall_time_ns = Some(1_000_000_000_000);
+    proof.valid_until_ns = Some(3_000_000_000);
+    proof.clock_offset_ms = Some((-5, 7));
+    s.funding_forecast.as_mut().unwrap().next_funding_ms = 1_001_010;
+    let h = s.health.as_mut().unwrap();
+    h.observed_ns = 1_500_000_000;
+    h.valid_until_ns = 3_000_000_000;
+    h.public_valid_until_ns = 3_000_000_000;
+    h.private_valid_until_ns = 3_000_000_000;
+    h.strategy_valid_until_ns = 3_000_000_000;
+    h.transport_valid_until_ns = 3_000_000_000;
+    s
+}
+
+#[test]
+fn funding_admission_requires_complete_clock_authority_through_absolute_t() {
+    let baseline = funding_clock_state();
+    baseline.check_risk(1_500_000_000).unwrap();
+    for invalid in 0..8 {
+        let mut s = baseline.clone();
+        match invalid {
+            0 => {
+                s.authority_sources.remove("/fapi/v1/time");
+            }
+            1 => {
+                s.authority_sources
+                    .get_mut("/fapi/v1/time")
+                    .unwrap()
+                    .valid_until_ns = None;
+            }
+            2 => {
+                s.authority_sources
+                    .get_mut("/fapi/v1/time")
+                    .unwrap()
+                    .valid_until_ns = Some(1_499_999_999);
+            }
+            3 => {
+                s.authority_sources
+                    .get_mut("/fapi/v1/time")
+                    .unwrap()
+                    .valid_until_ns = Some(1_999_999_999);
+            }
+            4 => {
+                s.authority_sources
+                    .get_mut("/fapi/v1/time")
+                    .unwrap()
+                    .receive_ns = 1_500_000_001;
+            }
+            5 => {
+                s.authority_faults
+                    .insert("/fapi/v1/time".into(), "clock proof revoked".into());
+            }
+            6 => {
+                s.authority_sources
+                    .get_mut("/fapi/v1/time")
+                    .unwrap()
+                    .wall_time_ns = None;
+            }
+            7 => {
+                s.authority_sources
+                    .get_mut("/fapi/v1/time")
+                    .unwrap()
+                    .clock_offset_ms = None;
+            }
+            _ => unreachable!(),
+        }
+        let reason = s.check_risk(1_500_000_000).unwrap_err();
+        assert!(
+            reason.contains("funding deadline lacks"),
+            "case {invalid}: {reason}"
+        );
+    }
+    let mut missing_schedule = baseline;
+    missing_schedule.funding_forecast = None;
+    assert!(
+        missing_schedule
+            .check_risk(1_500_000_000)
+            .unwrap_err()
+            .contains("funding schedule unknown")
+    );
+}
+
+#[test]
+fn funding_deadline_uses_received_anchor_and_upper_server_offset() {
+    let mut s = funding_clock_state();
+    s.check_risk(1_500_000_000).unwrap();
+    // T maps to 1_001_009 ms including the two millisecond rounding bound.
+    // Anchoring at application (1.5 s), or using the -5 ms lower offset,
+    // would incorrectly admit a mandate crossing this settlement.
+    for next_funding_ms in [1_000_750, 1_001_008] {
+        s.funding_forecast.as_mut().unwrap().next_funding_ms = next_funding_ms;
+        let reason = s.check_risk(1_500_000_000).unwrap_err();
+        assert!(
+            reason.contains("spans the next funding settlement"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn funding_deadline_compares_nanoseconds_strictly_at_settlement() {
+    for (terminal, admitted) in [
+        (1_999_999_999, true),
+        (2_000_000_000, false),
+        (2_000_000_001, false),
+    ] {
+        let mut s = funding_clock_state();
+        s.config.mandate.expires_ns = Some(terminal);
+        s.funding_forecast.as_mut().unwrap().next_funding_ms = 1_001_009;
+        let result = s.check_risk(1_500_000_000);
+        if admitted {
+            result.unwrap();
+        } else {
+            let reason = result.unwrap_err();
+            assert!(
+                reason.contains("spans the next funding settlement"),
+                "T={terminal}: {reason}"
+            );
+        }
+    }
 }
 
 /// Review P10 (wealth): the admission check (`check_risk`), not only the
@@ -619,20 +803,6 @@ fn the_reducing_gate_follows_its_inequality_for_zero_positive_and_negative_fees(
                 }
             }
         }
-    }
-}
-
-/// Review P10 (clock): one million pseudo-random kernel clocks from 0 to
-/// 30 days. Each one's delivered time is that instant, a record carrying
-/// only the seconds recovers the same nanosecond, and a review due at
-/// those seconds is due at exactly that clock.
-#[test]
-fn a_million_clocks_up_to_thirty_days_round_trip() {
-    for ns in clocks(0, 30 * DAY_NS, 1_000_000) {
-        let seconds = ns_seconds(ns);
-        assert!(same_instant(seconds, ns), "{ns}");
-        assert_eq!(seconds_ns(seconds).ok(), Some(ns), "{ns}");
-        assert_eq!(first_ns_at(seconds).ok(), Some(ns), "{ns}");
     }
 }
 

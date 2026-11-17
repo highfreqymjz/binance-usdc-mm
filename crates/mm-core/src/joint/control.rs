@@ -42,10 +42,118 @@ impl Plan {
     pub fn validate(&self) -> Result<()> {
         self.validate_after(&BTreeSet::new())
     }
+    /// Identity-independent binding of one concrete ordered command DAG.
+    /// Existing order identities/generations remain authoritative. New order
+    /// and command identities are relative to this plan, so allocating fresh
+    /// ids cannot detach a calibrated template from its legal integer action.
+    pub fn binding_key(&self) -> Result<String> {
+        self.validate()?;
+        #[derive(Serialize)]
+        enum Target {
+            Existing(OrderKey),
+            New {
+                index: usize,
+                generation_delta: i128,
+            },
+        }
+        #[derive(Serialize)]
+        enum BoundAction {
+            Post {
+                index: usize,
+                side: i8,
+                price: i64,
+                lots: i64,
+            },
+            Cancel {
+                target: Target,
+            },
+            Amend {
+                target: Target,
+                generation_delta: i128,
+                price: i64,
+                total_lots: i64,
+            },
+            Reduce {
+                side: i8,
+                lots: i64,
+                limit: Option<i64>,
+            },
+        }
+        let ids: BTreeMap<_, _> = self
+            .commands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id, i))
+            .collect();
+        let mut new_orders = BTreeMap::<u64, (usize, u64)>::new();
+        let mut bound = Vec::with_capacity(self.commands.len());
+        for command in &self.commands {
+            let target = |key: &OrderKey| match new_orders.get(&key.id) {
+                Some((index, generation)) => Target::New {
+                    index: *index,
+                    generation_delta: i128::from(key.generation) - i128::from(*generation),
+                },
+                None => Target::Existing(key.clone()),
+            };
+            let action = match &command.action {
+                Action::Post {
+                    key,
+                    side,
+                    price,
+                    lots,
+                } => {
+                    let index = new_orders.len();
+                    if new_orders.insert(key.id, (index, key.generation)).is_some() {
+                        return Err("plan reuses a new order identity".into());
+                    }
+                    BoundAction::Post {
+                        index,
+                        side: *side,
+                        price: *price,
+                        lots: *lots,
+                    }
+                }
+                Action::Cancel { key } => BoundAction::Cancel {
+                    target: target(key),
+                },
+                Action::Amend {
+                    key,
+                    new_generation,
+                    price,
+                    total_lots,
+                } => BoundAction::Amend {
+                    target: target(key),
+                    generation_delta: i128::from(*new_generation) - i128::from(key.generation),
+                    price: *price,
+                    total_lots: *total_lots,
+                },
+                Action::Reduce { side, lots, limit } => BoundAction::Reduce {
+                    side: *side,
+                    lots: *lots,
+                    limit: *limit,
+                },
+            };
+            let mut dependencies = command
+                .after_ack
+                .iter()
+                .map(|id| {
+                    ids.get(id)
+                        .copied()
+                        .ok_or_else(|| "plan dependency outside binding".to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            dependencies.sort_unstable();
+            bound.push((dependencies, action));
+        }
+        super::controller::fingerprint(&bound)
+    }
     pub(crate) fn validate_after(&self, prior: &BTreeSet<u64>) -> Result<()> {
         let mut seen = prior.clone();
         for c in &self.commands {
-            if !c.after_ack.iter().all(|id| seen.contains(id)) || !seen.insert(c.id) {
+            if !c.after_ack.iter().all(|id| seen.contains(id))
+                || c.after_ack.iter().collect::<BTreeSet<_>>().len() != c.after_ack.len()
+                || !seen.insert(c.id)
+            {
                 return Err("command DAG is cyclic, unordered or duplicates ids".into());
             }
             match &c.action {
@@ -87,6 +195,8 @@ pub struct Money {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivered {
+    /// Authoritative absolute receipt clock; numerical time uses the release origin.
+    pub received_ns: u64,
     pub time: f64,
     pub bids: BTreeMap<i64, i64>,
     pub asks: BTreeMap<i64, i64>,

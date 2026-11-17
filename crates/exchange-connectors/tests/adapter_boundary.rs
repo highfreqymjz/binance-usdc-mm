@@ -13,8 +13,10 @@ use mm_core::{
 };
 use std::time::Duration;
 fn binding() -> (Binding, State) {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
     let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     (binding, State::new(config).unwrap())
@@ -37,9 +39,10 @@ fn unsupported_venue_identity_is_rejected_before_configuration_side_effects() {
     // pointed at a fresh temporary directory. An unsupported venue cannot
     // reach `run_stoppable`, so none of its WALs or stop markers can appear.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
-            .unwrap();
+    let mut config: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("tests/fixtures/binance-core-config.json")).unwrap(),
+    )
+    .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let paths = ["core.wal", "evidence.wal", "stop"];
     for (key, name) in [
@@ -111,9 +114,11 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     state.commands.insert(
         command.id,
         mm_core::engine::Intent {
+            decision_certificate: None,
             command: command.clone(),
             status: mm_core::engine::CommandStatus::Prepared,
             created_ns: 0,
+            attempted_ns: None,
             expires_ns: 10_000_000,
             rule_version: 1,
             account_version: 1,

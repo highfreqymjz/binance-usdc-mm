@@ -2,11 +2,11 @@
 
 本页按照[最终设计 §12–19](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标；多 Agent 文件 Owner 和集成次序见 [AGENT_IMPLEMENTATION_PLAN.md](../docs/AGENT_IMPLEMENTATION_PLAN.md)。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
 
-> **2026-11-16 未关闭阻断：** mm-real-run 当前要求 config.private=false，daemon 对启用 Execution 的进程却要求 private=true；不能靠绕过校验手动启动 Real。#112 修正启动器，#54 核对私有流/账户；原始币种、真实费率与资金权限需要独立验收。mm-shadow-run 默认二进制旧路径与 /opt/mm/current/bin/ 的一致性也由 #112 修正。安装器已有 Shadow/Real/Watchdog，但完成目标 Linux 真实运行/保护/时延验收之前均为 NotVerified，不得据此下单。
+> **2026-11-16 源码修复：** Real 启动器已要求 `private=true`；Shadow/Watchdog 默认使用 `/opt/mm/current/bin/`。Watchdog 不再创建空 WAL 或发送无效 `--resume` 参数，默认持续监视租约；停止只通知自身及 `emergency/core.stop`。不可变安装与回滚执行相同的完整文件/平台校验，且所有 mm 单元停止后才切换。这些是源码与本地定向核验；目标 Linux、账户保护和全链路时延仍为 NotVerified。
 
 ## 最终部署合同
 
-- **Linux Release Build**：本地开发；在与目标服务器 CPU/ABI 一致的 Linux 构建环境使用锁定 Rust toolchain / Cargo.lock / Release profile 产生不可变二进制。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
+- **Linux Release Build**：使用锁定 Rust toolchain / Cargo.lock / Release profile，在原生 GNU Linux 或显式 Zig 交叉工具链中产生目标 Linux 二进制。交叉路径必须声明 CPU triple 与目标 glibc 上限，并检查实际 ELF 的加载器、共享依赖和 GLIBC 版本要求。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
 - **双 crate、双运行模式**：最终只安装 `mm-core` 嵌入的 `exchange-connectors` 主二进制。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三个策略。
 - **不可变 Release**：二进制 SHA、代码提交、配置 schema、不可变模型语义/后验表示/认证域与净财富继续价值一致的 SHA、绝对授权 T/处置 g、方向/持有时限及风险/学习委托、Binance 最新规则/费率身份与权限共同构成发布 manifest；交易所事实必须在启动时重新从 API 获取，不因 manifest 就认定永久有效。
 - **部署目录**：`/opt/mm/releases/<sha>/`、`/opt/mm/current`、`/etc/mm/`、`/var/lib/mm/model/`、`/var/lib/mm/state/`、`/var/lib/mm/logs/{rolling,incidents,reports}`；凭据最小权限，不入 Git 或日志。
@@ -19,9 +19,9 @@
 
 ## 当前安装器实际行为
 
-`deploy/bin/mm-install.sh --no-build --target-dir DIR`（二进制在 `DIR/release/`）安装：
+`deploy/bin/mm-install.sh --no-build --target-dir DIR` 仅用于非生产开发安装（二进制在 `DIR/release/`），manifest 明确标记 `production=false`。生产使用后述 build/install 链。开发安装包含：
 
-- 不可变 Release 目录 `/opt/mm/releases/<sha>/bin/`（二进制 SHA 命名），并原子切换 `/opt/mm/current -> releases/<sha>/`；
+- 不可变 Release 目录 `/opt/mm/releases/<sha>/bin/`（全部二进制、启动器和 manifest 的 SHA 命名），并原子切换 `/opt/mm/current -> releases/<sha>/`；
 - `exchange-connectors`（live）与 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）；
 - 唯一 `mm-shadow-run` + `mm-shadow@.service`：运行 `shadow`。没有 `model_release_file` 时只读采集并在 runlog / 退出报告写 `ModelUnavailable`；有 SHA 绑定的 Release 时记录 no-send QVI 候选。启动器拒绝 private、execution、control_socket、内联 `model_release`、非 false 的交易能力、缺 runlog；
 - `mm-real-run` + `mm-real@.service`：运行 `real`，经用户单独授权后启动，配置需含 `model_release_file` 与 `execution`（私有 feed + durable-before-send）；凭据来自 `/etc/mm/<instance>.env`（mode 0600）；
@@ -32,7 +32,7 @@
 
 ### 当前 Shadow 安装步骤
 
-在 macOS 用 `cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu -p exchange-connectors`（及 `--no-default-features --features offline-tools --bin exchange-offline`）或在兼容 Linux 构建环境产出二进制，上传到服务器后：
+非生产开发可在 macOS 用 `cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu -p exchange-connectors`（及 `--no-default-features --features offline-tools --bin exchange-offline`）或在兼容 Linux 开发环境产出二进制。以下开发安装流程不替代生产发布验收：
 
 ```sh
 sudo useradd --system --home-dir /var/lib/mm --shell /usr/sbin/nologin mm
@@ -43,6 +43,9 @@ sudo -u mm mkdir -m 0750 /var/lib/mm/binance-SOLUSDC
 sudo -u mm /opt/mm/current/bin/exchange-connectors --venue binance --environment live --symbol SOLUSDC \
   query instruments --state-dir /var/lib/mm/binance-SOLUSDC > /tmp/instruments.json
 sudo -u mm /opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol SOLUSDC --instruments /tmp/instruments.json \
+  --rules-refresh-ms "$RULES_REFRESH_MS" --rules-valid-for-ms "$RULES_VALID_FOR_MS" \
+  --transport-drain-ms "$TRANSPORT_DRAIN_MS" --server-uncertainty-ms "$SERVER_UNCERTAINTY_MS" \
+  --exclusive-request-scopes \
   --example /opt/mm/share/examples/binance-shadow.json --out /var/lib/mm/binance-SOLUSDC
 printf 'VENUE=binance\nSYMBOL=SOLUSDC\nENVIRONMENT=live\n' | sudo tee /etc/mm/binance-SOLUSDC.env
 sudo systemctl enable --now mm-shadow@binance-SOLUSDC
@@ -50,7 +53,51 @@ sudo systemctl enable --now mm-shadow@binance-SOLUSDC
 
 交易对是示例。必须在账户/区域允许访问 Binance 的主机运行；451/403 是阻断，不得改域名绕过。合约/额度以真实 `exchangeInfo` 为准。手续费：默认 `fee_schedule=null`；带模型成交的 Release 需要同一合约费率表时，用 `mm-mkconfig.py --maker-fee-millibp N --taker-fee-millibp N` 写入，费率表 `source` 标明"运维声明的 Shadow 假设，不是账户费率"；Real 必须改用账户 `commissionRate`。
 
+运行配置生成命令前，明确设置 `RULES_REFRESH_MS` 与 `RULES_VALID_FOR_MS`；生成器要求这两个参数，不从模板自动接受规则年龄。`official_rules` 是运维明确选择的本地刷新周期与最大接受年龄，**不是 Binance 承诺的有效期**；刷新周期须至少为 HTTP timeout，最大年龄须严格大于刷新周期加四倍 HTTP timeout。JSON 示例中的 60 秒刷新、120 秒接受年龄仅演示配置形状，使用前按运行风险确认。缺失策略不产生当前规则资格，失败或到期禁止受影响新增风险。规则与服务器时间由独立 worker 经同一 canonical 请求预算获取，原始响应及请求开始时间进入证据。
+
+`capture`/Recorder 只记录原始 WS 证据；它不提供官方规则、服务器时间或模型/决策资格。需要完整实时规则和时间证据时使用带 canonical 请求账的 Shadow/Real 服务。
+
+公共服务同样必须设置 `public_requests`。生成器要求显式 `TRANSPORT_DRAIN_MS`（已发送请求排空时间上界）、`SERVER_UNCERTAINTY_MS`（本机与服务器时钟不确定度，运行时核验）以及 `--exclusive-request-scopes` 确认全部配置请求范围由该实例独占；共享 IP/账户范围时不得作此确认，应先隔离实际范围。生成器从真实 `rateLimits` 严格重建全部 SECOND/MINUTE/HOUR/DAY 维度、容量与命令成本，并同步 bootstrap 范围，不保留旧模板容量。重复、未知、缺失、零值或溢出限额直接拒绝。示例中的 1000ms 是配置形状示例，不是实测网络或时钟保证；生产必须按主机证据选择输入。
+
 加入模型：`exchange-offline export-training` → `calibrate-release` → `build-release` → `verify-release --dataset … --plan …`（重算校准并重建核对），release 放进实例目录，`config.json` 写 `model_release_file {path, sha256, maximum_bytes}`，重启 unit。首次连接和账户只读核验见[首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)。
+
+### 生产不可变发布与回滚
+
+在与目标服务器 CPU/ABI 相容的 GNU Linux 构建机运行（`VERSION` 必须是已安装并批准的精确 Rust 版本，需同工具链的 `llvm-tools`）：
+
+```sh
+deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION --model-release /absolute/model-release.json
+# 将输出的 <sha> 整个目录传到目标机；保持其目录名。
+deploy/bin/mm-release-install.sh --release /absolute/upload/<sha>
+# 人工完成旧 Real 撤单、核账及退出，停止所有 mm units 后：
+deploy/bin/mm-release-install.sh --release /absolute/upload/<sha> --switch
+sudo systemctl daemon-reload
+# 回滚同样先核账并停止所有 mm units：
+deploy/bin/mm-release-install.sh --rollback <previous-sha>
+```
+
+macOS 等开发机构建相同 GNU Linux 产物时，先在专用工具目录准备精确 Rust 版本、该版本的目标标准库和 `llvm-tools`、Zig、cargo-zigbuild。无需修改全局默认工具链。显式交叉命令为：
+
+```sh
+deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION \
+  --cross-zig --target x86_64-unknown-linux-gnu --glibc-version 2.39 \
+  --target-dir /absolute/linux-target --model-release /absolute/model-release.json
+```
+
+`2.39` 仅是已审计 Ubuntu 24.04 主机的实际 glibc；其他主机须先只读核验，不能把它作为通用默认值。脚本使用 `--locked --offline`，依赖必须已按 Cargo.lock 缓存。构建拒绝未提交或未跟踪源码，构建结束再次核对提交和工作树。`target_triple` 保持标准 Rust triple；Zig 的 glibc 后缀单独记录在 `build-provenance.json`，连同 host、Zig/cargo-zigbuild 版本一起被 manifest 覆盖。`abi.json` 从实际两份 ELF 读取 SHA、CPU、动态加载器、全部共享依赖及版本要求，并拒绝超过声明 glibc 上限的符号。
+
+manifest 覆盖全部二进制、启动器、systemd、构建/ABI 记录与可选模型。安装在锁内核验 SHA 目录、完整文件集合、无链接/特殊文件、可执行位、模型 SHA 和实际 ELF 架构；临时目录拷贝后再核验、fsync、原子发布。已存在的版本也重新检查每个文件，绝不覆盖。回滚同样验证并恢复对应 unit，禁止活动服务期间切换；不会恢复旧授权、订单、账户或 WAL。ABI 符号检查没有执行目标程序，也未证明目标主机具备全部依赖库；运行、最新模型资格和完整 Shadow 仍须目标机验收。省略 `--model-release` 会明确记录 `model_release_sha256=null`，不能把这类代码产物宣称为完整模型发布或完整 Shadow 验收。
+
+### Real 启动授权文件
+
+`/etc/mm/<instance>.authorization.json` 必须为 root 或服务用户控制的普通文件，禁止组/其他用户写入。启动器通过同一 no-follow 文件描述符检查权限并限长读取，拒绝重复、缺失或未知授权字段；配置也须为同等权限的普通文件，SHA 与作用域由同一份已读配置字节计算。启动器把已批准 SHA 传给 Rust 的必填 --approved-config-sha256；Rust 对同一 no-follow 描述符读到的字节先核对 SHA，再解析，拒绝启动器检查后的替换。人工批准后填写以下字段；脚本不会生成授权或默认预算：
+
+- `schema`: `mm-real-authorization-v1`；`approved_by` 为真实批准者。
+- `approved_at`、`expires_at`: 带 UTC offset 的 ISO 8601 时间，启动时必须处于有效区间。
+- `config_sha256`、`binary_sha256`: 实际配置和当前 `exchange-connectors` 文件的 SHA-256，升级后重新批准。
+- `scope`: 对象，且仅包含 `venue`、`environment`、`symbol`、`account`、`exit_policy`，全部与环境及配置一致。
+
+启动许可有效期不能替代 Core 经营合同的绝对 `expires_ns=T`。资本/损失/方向/持有期限/终端 g 等由完整配置哈希及 Core 风险门绑定，运行中遵守 T；授权文件不是当前账户费率/权限证据。Real 不自动重启。Shadow 配置硬拒绝执行能力，并清除 `BINANCE_API_KEY/SECRET` 环境变量。
 
 ### Real 安装步骤（仅在用户明确授权后）
 
@@ -62,7 +109,8 @@ sudo cp /etc/mm/real.env.example /etc/mm/binance-BTCUSDC-real.env
 sudo chmod 0600 /etc/mm/binance-BTCUSDC-real.env
 # 编辑 /etc/mm/binance-BTCUSDC-real.env，填入 BINANCE_API_KEY / BINANCE_API_SECRET
 # 编写 /var/lib/mm/binance-BTCUSDC-real/config.json，包含 model_release_file 与 execution
-sudo systemctl enable --now mm-real@binance-BTCUSDC-real
+# 创建上述单独批准的 authorization.json 后才可人工启动 Real。
+sudo systemctl start mm-real@binance-BTCUSDC-real
 ```
 
 首单前务必：查询真实零 Maker、账户规则、权限与预算；建立 Binance `countdownCancelAll`；核验 deadman/watchdog；确认 WAL/durable-before-send。没有真实账户核验不得开启新增风险。
@@ -75,13 +123,15 @@ sudo systemctl enable --now mm-real@binance-BTCUSDC-real
 sudo systemctl enable --now mm-watchdog@binance-BTCUSDC-real
 ```
 
-它使用独立 emergency WALs（`/var/lib/mm/binance-BTCUSDC-real/emergency/`），不能续期 primary 的 dead-man，也不能扩大敞口或启动第二策略。
+默认不设监控时限；只有明确的人工短时诊断才设置 `MM_WATCHDOG_SECONDS`。Rust Watchdog 自行创建或恢复成对的 emergency WAL，启动脚本不会预填空文件。它使用独立 emergency WALs（`/var/lib/mm/binance-BTCUSDC-real/emergency/`），不能续期 primary 的 dead-man，也不能扩大敞口或启动第二策略。
+
+Real 与 watchdog 启动器均核验同一不可变 Linux release 的完整 manifest，以及授权文件绑定的配置、二进制与账户/市场/退出身份。Watchdog 允许已过风险启动期限的原始授权继续履行既有保护责任；这不允许主进程重新新增风险。运行中 readiness 还要求两个进程的实际 executable SHA 相同，旧 heartbeat schema 不接受。独立低频 worker 每个 lease 的三分之一检查 primary WAL 是否仍在接管记录上限内及 emergency 存储可写性；检查证明最多保留一个 lease，从检查开始计时。超界、失败或过期会撤销 readiness，100ms 租约监控线程不执行全 WAL 扫描。该本地检查只证明观察时可接管，未来磁盘故障、网络可达性与真实撤单结果仍需实际证据。
 
 ## 运维接口：mm status / mm monitor / mm incidents
 
 服务器主进程在后台运行，不需要终端保持打开。SSH 只用于操作、查看和诊断；关闭终端、离开或网络中断，不应停止服务器进程或使订单失去保护。
 
-所有命令通过 `deploy/bin/mm` shell 脚本暴露（`exec exchange-connectors "$@"`），或直接调用 `exchange-connectors` 二进制的子命令。
+`deploy/bin/mm` 只允许 `status`、`monitor`、`incidents` 三个只读命令；其他受权运维入口需显式调用 `exchange-connectors`。
 
 ### mm status
 
@@ -136,7 +186,7 @@ sudo systemctl enable --now mm-watchdog@binance-BTCUSDC-real
 ## 部署目录合同（最终）
 
 ```
-/opt/mm/releases/<sha>/bin/          不可变二进制（交易所 SHA 命名）
+/opt/mm/releases/<sha>/bin/          不可变发布内容（manifest SHA 命名）
 /opt/mm/current                      原子 symlink -> releases/<sha>/
 /etc/mm/<instance>.env               凭据（mode 0600，mm 所有，不入 Git/日志）
 /var/lib/mm/<instance>/config.json   实例配置（含 model_release_file）

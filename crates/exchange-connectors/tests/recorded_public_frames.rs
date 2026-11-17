@@ -110,7 +110,7 @@ impl Naive {
 #[test]
 fn recorded_binance_book_matches_the_documented_snapshot_bridge() {
     let (_dir, mut engine, mut session) = setup(
-        include_str!("../../../examples/binance-service.json"),
+        include_str!("../../../tests/fixtures/binance-core-config.json"),
         "DOGEUSDC",
         6,
         0,
@@ -225,7 +225,7 @@ fn validity(
 #[test]
 fn recorded_binance_book_with_one_diff_removed_reports_a_parent_gap_there() {
     let (_dir, mut engine, mut session) = setup(
-        include_str!("../../../examples/binance-service.json"),
+        include_str!("../../../tests/fixtures/binance-core-config.json"),
         "DOGEUSDC",
         6,
         0,

@@ -11,10 +11,13 @@ use crate::{
     engine::{Event, State},
     input::Fact,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Horizons (s) of the official-mark maturity after a fill.
 pub const MARKOUT_HORIZONS_S: [u64; 4] = [1, 10, 60, 300];
+/// A capacity breach is explicit evidence loss and freezes new risk.
+pub const MAX_PENDING_MARKOUTS: usize = 65_536;
 
 /// A fill waiting for its markouts.
 #[derive(Debug, Clone)]
@@ -39,6 +42,18 @@ pub fn records(
     let seq = after.sequence;
     let clock = after.clock_ns;
     match event {
+        Event::Restart => {
+            for p in pending.drain(..) {
+                for horizon in p.remaining {
+                    out.push(json!({
+                        "kind": "markout_unavailable", "seq": seq,
+                        "order_id": p.order_id, "trade_id": p.trade_id,
+                        "horizon_s": horizon, "filled_ns": p.filled_ns,
+                        "reason": "restart_without_certified_physical_time_and_market_continuity",
+                    }));
+                }
+            }
+        }
         Event::ContinuousDecision {
             proposal,
             delivered,
@@ -63,50 +78,31 @@ pub fn records(
             "proposal": proposal,
             "delivered": delivered,
         })),
-        Event::EvidenceApplied { frame, .. } => {
+        Event::Fill { order_id, trade } => {
+            fill_records(before, after, *order_id, trade.id, None, pending, &mut out)
+        }
+        Event::Cash { id, .. } => cash_record(before, after, id, None, &mut out),
+        Event::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
+        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
+            let mut seen_trades = std::collections::BTreeSet::new();
+            let mut seen_cash = std::collections::BTreeSet::new();
             for fact in &frame.facts {
                 match fact {
-                    Fact::Fill { order_id, trade } => {
-                        out.push(json!({
-                            "kind": "fill",
-                            "seq": seq,
-                            "receive_ns": frame.receive_ns,
-                            "order_id": order_id,
-                            "trade": trade,
-                            "order": after.orders.get(order_id),
-                        }));
-                        pending.push(PendingMarkout {
-                            order_id: *order_id,
-                            trade_id: trade.id,
-                            side: trade.side,
-                            price: trade.price,
-                            filled_ns: frame.receive_ns,
-                            remaining: MARKOUT_HORIZONS_S.to_vec(),
-                        });
+                    Fact::Fill { order_id, trade } if seen_trades.insert(trade.id) => {
+                        fill_records(
+                            before,
+                            after,
+                            *order_id,
+                            trade.id,
+                            Some(frame.receive_ns),
+                            pending,
+                            &mut out,
+                        );
                     }
-                    Fact::OfficialMark(mark) => {
-                        for p in pending.iter_mut() {
-                            p.remaining.retain(|h| {
-                                let due = p.filled_ns.saturating_add(h * 1_000_000_000);
-                                if mark.receive_ns < due {
-                                    return true;
-                                }
-                                out.push(json!({
-                                    "kind": "markout",
-                                    "seq": seq,
-                                    "order_id": p.order_id,
-                                    "trade_id": p.trade_id,
-                                    "horizon_s": h,
-                                    "mark_receive_ns": mark.receive_ns,
-                                    "mark_price_atoms": mark.price_atoms,
-                                    "fill_price": p.price,
-                                    "side": p.side,
-                                }));
-                                false
-                            });
-                        }
-                        pending.retain(|p| !p.remaining.is_empty());
+                    Fact::Cash { id, .. } if seen_cash.insert(id) => {
+                        cash_record(before, after, id, Some(frame.receive_ns), &mut out);
                     }
+                    Fact::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
                     _ => {}
                 }
             }
@@ -147,5 +143,421 @@ pub fn records(
             }));
         }
     }
+    prediction_records(before, event, after, &mut out);
     out
+}
+
+/// The immutable function scored prospectively is the installed joint filter,
+/// including its received-feature likelihood, at this already committed prior.
+/// This is a density under the model's own observation measure, not a finite
+/// categorical forecast, a continuous-time error bound, or trading permission.
+pub const PREDICTION_SEMANTICS: &str = "joint_received_path_log_density_v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenPredictor {
+    pub schema: u32,
+    pub semantics: String,
+    pub artifact_sha256: String,
+    pub model_version: String,
+    #[serde(deserialize_with = "present_option")]
+    pub value_sha256: Option<String>,
+    pub terminal_time: f64,
+    pub terminal_contract_sha256: String,
+    pub flow_id: String,
+    pub posterior: crate::joint::belief_qvi::JointPosterior,
+    pub information: crate::joint::qvi::State,
+    pub risk_resources: Vec<f64>,
+    pub resource_state_sha256: String,
+    pub account_state_sha256: String,
+    pub execution_state_sha256: String,
+    pub observation_state_sha256: String,
+    pub source_state_sha256: String,
+    pub authorization_sha256: String,
+    #[serde(deserialize_with = "present_option")]
+    pub proposal_sha256: Option<String>,
+    #[serde(deserialize_with = "present_option")]
+    pub adapter_binding: Option<String>,
+    /// Nonprobabilistic canonical context is recoverable from the retained WAL
+    /// at the enclosing record's sequence. Its hashes are identities, not an
+    /// independent replacement for that account/market history.
+    pub canonical_context: String,
+    #[serde(deserialize_with = "present_option")]
+    pub numerical_error: Option<f64>,
+}
+fn present_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+impl FrozenPredictor {
+    pub fn sha256(&self) -> crate::Result<String> {
+        crate::joint::controller::fingerprint(self)
+    }
+    pub fn validate(&self) -> crate::Result<()> {
+        let hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if self.schema != 1
+            || self.semantics != PREDICTION_SEMANTICS
+            || self.canonical_context != "retained_core_wal_at_record_sequence"
+            || self.flow_id.is_empty()
+            || !self.posterior.time.is_finite()
+            || !self.terminal_time.is_finite()
+            || self.posterior.branches.is_empty()
+            || self.risk_resources.iter().any(|x| !x.is_finite())
+            || self.numerical_error.is_some()
+            || [
+                &self.artifact_sha256,
+                &self.model_version,
+                &self.terminal_contract_sha256,
+                &self.resource_state_sha256,
+                &self.account_state_sha256,
+                &self.execution_state_sha256,
+                &self.observation_state_sha256,
+                &self.source_state_sha256,
+                &self.authorization_sha256,
+            ]
+            .iter()
+            .any(|s| !hash(s))
+            || self.value_sha256.as_ref().is_some_and(|s| !hash(s))
+            || self.proposal_sha256.as_ref().is_some_and(|s| !hash(s))
+        {
+            return Err("invalid prospective joint predictor identity or semantics".into());
+        }
+        Ok(())
+    }
+}
+
+fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
+    use crate::joint::controller::fingerprint;
+    if state.model_unavailable.is_some() || state.model_fault.is_some() {
+        return Ok(None);
+    }
+    let (Some(artifact), Some(posterior), Some(information), Some(flow)) = (
+        state.continuous.as_ref(),
+        state.continuous_joint.as_ref(),
+        state.continuous_state.as_ref(),
+        state.continuous_flow.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let Some(runtime) = &artifact.joint else {
+        return Ok(None);
+    };
+    let (artifact_sha256, model_version) = artifact.identity()?;
+    let frozen = FrozenPredictor {
+        schema: 1,
+        semantics: PREDICTION_SEMANTICS.into(),
+        artifact_sha256,
+        model_version,
+        // Public statistical learning remains possible without a qualified
+        // continuation. An absent value identity is explicit and grants none.
+        value_sha256: artifact.value_hash().ok(),
+        terminal_time: runtime.options.end,
+        terminal_contract_sha256: fingerprint(&(
+            artifact.time_origin_ns,
+            artifact.expires_ns,
+            runtime.options.end,
+            &runtime.exit,
+            &artifact.contract_hash,
+        ))?,
+        flow_id: flow.clone(),
+        posterior: posterior.clone(),
+        information: information.clone(),
+        risk_resources: state.continuous_resources.clone(),
+        resource_state_sha256: fingerprint(&(
+            &state.continuous_resources,
+            &state.residual_ledger,
+            state.position_since_ns,
+            state.exposure_atom_ns,
+            &state.requests,
+        ))?,
+        account_state_sha256: fingerprint(&(
+            state.ledger.position,
+            state.ledger.cash_product_atoms,
+            state.ledger.fee_residual(),
+            state.ledger.capital_flow(),
+            state.ledger.missing_fees(),
+            &state.health,
+            state.position_confirmed,
+            &state.config.contract,
+        ))?,
+        execution_state_sha256: fingerprint(&(&state.orders, &state.commands, &state.venue_sweep))?,
+        observation_state_sha256: fingerprint(&(
+            &state.book,
+            &state.official_mark,
+            &state.reference_price,
+            &state.last_public_trade,
+            &state.last_ticker,
+            &state.funding_forecast,
+            &state.system_health,
+        ))?,
+        source_state_sha256: fingerprint(&(
+            &state.source_epochs,
+            &state.source_sequences,
+            &state.source_receive_ns,
+            &state.public_sources,
+            &state.continuous_sources,
+        ))?,
+        authorization_sha256: fingerprint(&(
+            &state.config,
+            &state.safety,
+            &state.halted,
+            &state.reduce_halts,
+            &state.authority_sources,
+            &state.authority_faults,
+        ))?,
+        proposal_sha256: state
+            .last_continuous
+            .as_ref()
+            .map(fingerprint)
+            .transpose()?,
+        adapter_binding: state.adapter_binding.clone(),
+        canonical_context: "retained_core_wal_at_record_sequence".into(),
+        numerical_error: None,
+    };
+    frozen.validate()?;
+    Ok(Some(frozen))
+}
+
+/// Do not extract another probability model from the outcomes. The only score
+/// is the one the installed K actually added to the canonical filter. These
+/// records are called after the event was appended to Core WAL; model, prior,
+/// observation and score can therefore be recovered from that same lineage.
+fn prediction_records(before: &State, event: &Event, after: &State, out: &mut Vec<Value>) {
+    let result = (|| -> crate::Result<()> {
+        use crate::joint::{belief_qvi::JointObservation, controller::fingerprint};
+        let prior = frozen_predictor(before)?;
+        let next = frozen_predictor(after)?;
+        let prior_hash = prior.as_ref().map(FrozenPredictor::sha256).transpose()?;
+        let next_hash = next.as_ref().map(FrozenPredictor::sha256).transpose()?;
+        let artifact_changed = match (&before.continuous, &after.continuous) {
+            (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if (artifact_changed || (prior.is_none() && next.is_some()))
+            && let Some(artifact) = &after.continuous
+        {
+            let (identity, version) = artifact.identity()?;
+            out.push(json!({"kind":"prediction_model", "schema":1,
+                "seq":after.sequence, "artifact_sha256":identity,
+                "model_version":version, "artifact":artifact}));
+        }
+        let observation = match event {
+            Event::EvidenceApplied {
+                frame,
+                joint: Some(joint),
+                ..
+            } => Some((joint.as_ref(), Some(frame.as_ref()))),
+            Event::JointEvidence { observation, .. } => Some((observation.as_ref(), None)),
+            _ => None,
+        };
+        if let Some((observation, raw_frame)) = observation {
+            let batches_before = before
+                .continuous_likelihood
+                .as_ref()
+                .map_or(0, |r| r.batches);
+            let duplicate_identity = prior.as_ref().is_some_and(|p| {
+                observation
+                    .observation
+                    .identity()
+                    .is_some_and(|id| p.posterior.consumed.iter().any(|old| old == id))
+                    || matches!(observation.observation, JointObservation::NoMessage { .. })
+                        && before.continuous.as_ref().is_some_and(|artifact| {
+                            artifact
+                                .model_time(observation.observation.receive_ns())
+                                .is_ok_and(|time| time <= p.posterior.time)
+                        })
+            });
+            let duplicate = duplicate_identity
+                || match &prior {
+                    Some(p) => crate::joint::belief_qvi::private_notification_consumed(
+                        &p.posterior,
+                        &observation.observation,
+                    )?,
+                    None => false,
+                };
+            let score = after.continuous_likelihood.as_ref().filter(|score| {
+                !duplicate
+                    && next.is_some()
+                    && batches_before.checked_add(1) == Some(score.batches)
+                    && score.flow_id == observation.flow_id
+                    && after
+                        .continuous_joint
+                        .as_ref()
+                        .is_some_and(|p| p.time == score.time)
+            });
+            let kind = match &observation.observation {
+                JointObservation::Public { .. } => "public_arrival",
+                JointObservation::Private { .. } => "private_notification",
+                JointObservation::Other { .. } => "other_arrival",
+                JointObservation::NoMessage { .. } => "covered_no_message",
+                JointObservation::Side { .. } => "received_side_evidence",
+                JointObservation::Reconciliation { .. } => "exogenous_reconciliation",
+            };
+            if let (Some(prior), Some(prior_hash), Some(score)) = (&prior, &prior_hash, score) {
+                out.push(json!({"kind":"prediction_scored", "schema":1,
+                    "seq":after.sequence, "before_sequence":before.sequence,
+                    "clock_ns":after.clock_ns, "predictor_sha256":prior_hash,
+                    "semantics":PREDICTION_SEMANTICS, "observation_kind":kind,
+                    "observation_sha256":fingerprint(&(observation, raw_frame))?,
+                    "observation":observation, "canonical_frame":raw_frame,
+                    "from_model_time":prior.posterior.time, "to_model_time":score.time,
+                    "batches_before":batches_before, "batches_after":score.batches,
+                    "cumulative_before":before.continuous_likelihood.as_ref().map_or(0.0,|r|r.cumulative),
+                    "log_likelihood":score.log_likelihood, "cumulative_after":score.cumulative,
+                    "posterior_sha256":fingerprint(&after.continuous_joint)?,
+                    "numerical_error":null, "baseline_log_likelihood":null,
+                    "component_qualification":"Unknown", "economic_qualification":"Unknown"}));
+            } else {
+                out.push(json!({"kind":"prediction_unscored", "schema":1,
+                    "seq":after.sequence, "before_sequence":before.sequence,
+                    "observation_sha256":fingerprint(&(observation, raw_frame))?,
+                    "observation_kind":kind, "predictor_sha256":prior_hash,
+                    "batches_before":batches_before,
+                    "batches_after":after.continuous_likelihood.as_ref().map(|r|r.batches),
+                    "reason":after.model_unavailable.as_deref().or(after.model_fault.as_deref())
+                        .unwrap_or(if duplicate { "duplicate_or_empty_observation_not_another_sample" } else { "prior_unavailable_or_no_unique_likelihood_increment" })}));
+            }
+        }
+        if prior_hash != next_hash {
+            if let (Some(predictor), Some(hash)) = (next, next_hash) {
+                out.push(json!({"kind":"prediction_frozen", "schema":1,
+                    "seq":after.sequence, "clock_ns":after.clock_ns,
+                    "predictor_sha256":hash, "predictor":predictor}));
+            } else if prior.is_some() {
+                out.push(json!({"kind":"prediction_invalidated", "schema":1,
+                    "seq":after.sequence,"predictor_sha256":prior_hash,
+                    "reason":after.model_unavailable.as_deref().or(after.model_fault.as_deref())
+                        .unwrap_or("joint_predictor_no_longer_active")}));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(reason) = result {
+        out.push(json!({"kind":"learning_gap", "seq":after.sequence,
+            "reason":format!("prospective_prediction_record_failed: {reason}")}));
+    }
+}
+
+/// Compare authoritative ledger identities, including late fee completion.
+/// A standalone Core fill has no receive timestamp in its event. Its Core
+/// clock is retained for audit, but cannot establish a physical markout label.
+fn fill_records(
+    before: &State,
+    after: &State,
+    order_id: u64,
+    trade_id: u64,
+    receive_ns: Option<u64>,
+    pending: &mut Vec<PendingMarkout>,
+    out: &mut Vec<Value>,
+) {
+    let Some(confirmed) = after.ledger.recorded_trade(trade_id) else {
+        return;
+    };
+    let previous = before.ledger.recorded_trade(trade_id);
+    if previous == Some(confirmed) {
+        return;
+    }
+    out.push(json!({
+        "kind": if previous.is_none() { "fill" } else { "fill_fee" },
+        "seq": after.sequence,
+        "receive_ns": receive_ns.unwrap_or(after.clock_ns),
+        "receive_time_basis": if receive_ns.is_some() { "canonical_frame_receive_ns" }
+            else { "unknown_event_time_core_clock_for_audit_only" },
+        "order_id": order_id,
+        "trade": confirmed,
+        "order": after.orders.get(&order_id),
+    }));
+    if previous.is_some() {
+        return;
+    }
+    let Some(filled_ns) = receive_ns else {
+        for horizon in MARKOUT_HORIZONS_S {
+            out.push(json!({
+                "kind": "markout_unavailable", "seq": after.sequence,
+                "order_id": order_id, "trade_id": trade_id,
+                "horizon_s": horizon, "filled_ns": after.clock_ns,
+                "reason": "fill_receive_time_unavailable",
+            }));
+        }
+        return;
+    };
+    if pending.len() >= MAX_PENDING_MARKOUTS {
+        out.push(json!({
+            "kind": "learning_gap", "seq": after.sequence,
+            "trade_id": trade_id, "reason": "pending_markout_capacity_exceeded",
+        }));
+        return;
+    }
+    pending.push(PendingMarkout {
+        order_id,
+        trade_id,
+        side: confirmed.side,
+        price: confirmed.price,
+        filled_ns,
+        remaining: MARKOUT_HORIZONS_S.to_vec(),
+    });
+}
+
+fn cash_record(
+    before: &State,
+    after: &State,
+    id: &str,
+    receive_ns: Option<u64>,
+    out: &mut Vec<Value>,
+) {
+    let Some((delta, residual, capital)) = after.ledger.recorded_cash(id) else {
+        return;
+    };
+    if before.ledger.recorded_cash(id).is_some() {
+        return;
+    }
+    out.push(json!({
+        "kind": "cash", "seq": after.sequence, "id": id,
+        "receive_ns": receive_ns.unwrap_or(after.clock_ns),
+        "receive_time_basis": if receive_ns.is_some() { "canonical_frame_receive_ns" }
+            else { "unknown_event_time_core_clock_for_audit_only" },
+        "delta": delta, "residual": residual, "capital": capital,
+    }));
+}
+
+fn markout_records(
+    seq: u64,
+    mark: &crate::facts::OfficialMark,
+    pending: &mut Vec<PendingMarkout>,
+    out: &mut Vec<Value>,
+) {
+    for p in pending.iter_mut() {
+        p.remaining.retain(|h| {
+            let Some(due) = h
+                .checked_mul(1_000_000_000)
+                .and_then(|delay| p.filled_ns.checked_add(delay))
+            else {
+                out.push(json!({
+                    "kind": "markout_unavailable", "seq": seq,
+                    "order_id": p.order_id, "trade_id": p.trade_id,
+                    "horizon_s": h, "filled_ns": p.filled_ns,
+                    "reason": "markout_clock_overflow",
+                }));
+                return false;
+            };
+            if mark.receive_ns < due {
+                return true;
+            }
+            out.push(json!({
+                "kind": "markout", "seq": seq,
+                "order_id": p.order_id, "trade_id": p.trade_id,
+                "horizon_s": h, "due_ns": due,
+                "observation_delay_ns": mark.receive_ns - due,
+                "sampling": "first_observed_mark_at_or_after_horizon",
+                "mark_receive_ns": mark.receive_ns, "mark_price_atoms": mark.price_atoms,
+                "fill_price": p.price, "side": p.side,
+            }));
+            false
+        });
+    }
+    pending.retain(|p| !p.remaining.is_empty());
 }

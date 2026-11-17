@@ -283,8 +283,10 @@ mod tests {
     }
 
     fn binance_binding() -> Binding {
-        let v: Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let v: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         serde_json::from_value(v["binding"].clone()).unwrap()
     }
 

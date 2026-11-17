@@ -96,8 +96,10 @@ fn standing_halt_file_refuses_query_capture_serve_and_watchdog() {
 
     // The service derives its state directory from core_wal and must refuse
     // before creating either WAL.
-    let mut config: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     for (key, name) in [
         ("core_wal", "core.wal"),
         ("evidence_wal", "evidence.wal"),
@@ -105,14 +107,31 @@ fn standing_halt_file_refuses_query_capture_serve_and_watchdog() {
     ] {
         config[key] = state.path().join(name).to_str().unwrap().into();
     }
+    // This fixture exercises the later egress halt, so retain the actual
+    // public broker capabilities required by current service validation.
+    for key in ["ws_connect", "ws_message", "public_read"] {
+        config["core"]["requests"]["command_costs"][key] = serde_json::json!({"account": 1});
+    }
     let path = state.path().join("service.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let output = cli(
-        &["real", "--config", path.to_str().unwrap(), "--seconds", "1"],
+        &[
+            "real",
+            "--config",
+            path.to_str().unwrap(),
+            "--approved-config-sha256",
+            &sha256(&path),
+            "--seconds",
+            "1",
+        ],
         &[],
     );
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("compliance halt file"));
+    assert!(
+        stderr(&output).contains("compliance halt file"),
+        "{}",
+        stderr(&output)
+    );
     assert!(!state.path().join("core.wal").exists());
     assert!(!state.path().join("evidence.wal").exists());
 
@@ -122,6 +141,8 @@ fn standing_halt_file_refuses_query_capture_serve_and_watchdog() {
             "watchdog",
             "--config",
             path.to_str().unwrap(),
+            "--approved-config-sha256",
+            &sha256(&path),
             "--emergency-wal",
             emergency.path().join("core.wal").to_str().unwrap(),
             "--emergency-evidence",
@@ -132,15 +153,21 @@ fn standing_halt_file_refuses_query_capture_serve_and_watchdog() {
         &[],
     );
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("compliance halt file"));
+    assert!(
+        stderr(&output).contains("compliance halt file"),
+        "{}",
+        stderr(&output)
+    );
     assert_eq!(std::fs::read_dir(emergency.path()).unwrap().count(), 0);
 }
 
 #[test]
 fn serve_under_environment_proxy_is_refused_before_wal_creation() {
     let state = tempfile::tempdir().unwrap();
-    let mut config: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     for (key, name) in [
         ("core_wal", "core.wal"),
         ("evidence_wal", "evidence.wal"),
@@ -148,14 +175,31 @@ fn serve_under_environment_proxy_is_refused_before_wal_creation() {
     ] {
         config[key] = state.path().join(name).to_str().unwrap().into();
     }
+    // This fixture exercises the later egress halt, so retain the actual
+    // public broker capabilities required by current service validation.
+    for key in ["ws_connect", "ws_message", "public_read"] {
+        config["core"]["requests"]["command_costs"][key] = serde_json::json!({"account": 1});
+    }
     let path = state.path().join("service.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let output = cli(
-        &["real", "--config", path.to_str().unwrap(), "--seconds", "1"],
+        &[
+            "real",
+            "--config",
+            path.to_str().unwrap(),
+            "--approved-config-sha256",
+            &sha256(&path),
+            "--seconds",
+            "1",
+        ],
         &[("https_proxy", "http://127.0.0.1:9")],
     );
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("https_proxy"));
+    assert!(
+        stderr(&output).contains("https_proxy"),
+        "{}",
+        stderr(&output)
+    );
     assert!(!state.path().join("core.wal").exists());
 }
 

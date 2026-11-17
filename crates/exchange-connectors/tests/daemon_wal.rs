@@ -5,9 +5,10 @@ use std::{path::Path, time::Duration};
 
 fn example(dir: &Path) -> daemon::ConfigFile {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut c: daemon::ConfigFile =
-        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
-            .unwrap();
+    let mut c: daemon::ConfigFile = serde_json::from_slice(
+        &std::fs::read(root.join("tests/fixtures/binance-core-config.json")).unwrap(),
+    )
+    .unwrap();
     c.core_wal = dir.join("core.wal");
     c.evidence_wal = dir.join("raw.wal");
     c.stop_file = dir.join("stop");

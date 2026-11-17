@@ -1,10 +1,9 @@
 //! Discardable diagnostics run log and incident snapshots.
 //!
-//! Answers "why did it reconnect / not quote / stop". It is NOT evidence: the
-//! WALs stay the only source for accounting and recovery. Nothing here is read
-//! back, and no failure here may reach the trading path: emitters only
-//! `try_send` into a bounded queue (full => counted drop), and all file I/O runs
-//! on a separate writer thread whose errors are counted, never returned.
+//! Answers "why did it reconnect / not quote / stop". The WALs remain the
+//! source for accounting and recovery. Discardable debug emitters only
+//! try_send into a bounded queue; file I/O runs on a separate writer. Durable
+//! incident failures latch a counter so the reactor can suspend new risk.
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -26,6 +25,9 @@ pub struct Config {
     pub maximum_file_bytes: u64,
     #[serde(default = "d_file_age")]
     pub maximum_file_age_ms: u64,
+    /// Ordinary debug retention, separate from durable incidents and learning.
+    #[serde(default = "d_window")]
+    pub debug_window_ms: u64,
     #[serde(default = "d_total_bytes")]
     pub maximum_total_bytes: u64,
     #[serde(default = "d_queue")]
@@ -44,7 +46,7 @@ fn d_file_bytes() -> u64 {
     64 << 20
 }
 fn d_file_age() -> u64 {
-    3_600_000
+    1_000
 }
 fn d_total_bytes() -> u64 {
     1 << 30
@@ -70,6 +72,7 @@ impl Config {
             directory,
             maximum_file_bytes: d_file_bytes(),
             maximum_file_age_ms: d_file_age(),
+            debug_window_ms: d_window(),
             maximum_total_bytes: d_total_bytes(),
             queue_capacity: d_queue(),
             incident_window_ms: d_window(),
@@ -80,10 +83,11 @@ impl Config {
     }
     pub fn validate(&self) -> crate::Result<()> {
         if self.directory.as_os_str().is_empty()
-            // A record is at most a few hundred bytes; smaller files would rotate per line.
+            // Oversized diagnostics are dropped rather than exceeding this cap.
             || self.maximum_file_bytes < 1024
             || self.maximum_total_bytes < self.maximum_file_bytes
             || self.maximum_file_age_ms == 0
+            || !(30_000..=60_000).contains(&self.debug_window_ms)
             || self.queue_capacity == 0
             || self.incident_window_ms == 0
             || self.maximum_incident_records == 0
@@ -341,6 +345,7 @@ impl Reason {
             "reconciliation_required" => Self::HaltReconciliationRequired,
             "model_observation_unsupported" => Self::HaltModelObservationUnsupported,
             "mark_loss_limit" => Self::HaltMarkLossLimit,
+            h if h == mm_core::engine::LIQUIDATION_LOSS_HALT => Self::HaltMarkLossLimit,
             "compliance_halt" => Self::HaltComplianceHalt,
             "risk_budget_exceeded" => Self::HaltRiskBudgetExceeded,
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
@@ -827,6 +832,7 @@ enum Message {
 struct Shared {
     seq: AtomicU64,
     dropped: AtomicU64,
+    persistence_errors: AtomicU64,
     // Incidents that did not fit the queue; the writer takes them after draining.
     overflow: Mutex<Vec<IncidentRequest>>,
     origin: Instant,
@@ -865,6 +871,12 @@ impl RunLog {
             .as_ref()
             .map_or(0, |(_, s)| s.dropped.load(Ordering::Relaxed))
     }
+    /// Durable incident failures require new-risk suspension by the reactor.
+    pub fn persistence_errors(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |(_, s)| s.persistence_errors.load(Ordering::Relaxed))
+    }
     /// Never blocks and never fails; a full queue counts a drop.
     pub fn emit(&self, event: Event) {
         let Some((tx, shared)) = &self.inner else {
@@ -890,8 +902,16 @@ impl RunLog {
             hash: event.hash,
             diagnostic: event.diagnostic,
         };
-        if tx.try_send(Message::Entry(Box::new(entry))).is_err() {
-            shared.dropped.fetch_add(1, Ordering::Relaxed);
+        match tx.try_send(Message::Entry(Box::new(entry))) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                // A dead writer cannot preserve the next incident either.
+                shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     /// Requests an atomic incident file with the recent ring and `summary`.
@@ -906,17 +926,23 @@ impl RunLog {
             wall_ms: wall_ms(),
             summary,
         };
-        if let Err(TrySendError::Full(Message::Incident(request))) =
-            tx.try_send(Message::Incident(Box::new(request)))
-        {
-            // Never wait on the trading thread: try_lock, bounded backlog.
-            if let Ok(mut overflow) = shared.overflow.try_lock()
-                && overflow.len() < 4
-            {
-                overflow.push(*request);
-                return;
+        match tx.try_send(Message::Incident(Box::new(request))) {
+            Ok(()) => {}
+            Err(TrySendError::Full(Message::Incident(request))) => {
+                // Never wait on the trading thread: try_lock, bounded backlog.
+                if let Ok(mut overflow) = shared.overflow.try_lock()
+                    && overflow.len() < 4
+                {
+                    overflow.push(*request);
+                    return;
+                }
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
             }
-            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            Err(_) => {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -938,6 +964,7 @@ pub struct Stats {
 }
 /// Owns the writer thread. `finish` waits a bounded time for the final flush.
 pub struct Guard {
+    shared: Arc<Shared>,
     tx: SyncSender<Message>,
     done: mpsc::Receiver<Stats>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -953,24 +980,38 @@ impl Guard {
                 Err(TrySendError::Full(_)) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                Err(TrySendError::Full(_)) => return None,
+                Err(TrySendError::Full(_)) => {
+                    self.shared
+                        .persistence_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
             }
         }
         let stats = self
             .done
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .ok();
+        if stats.is_none() {
+            self.shared
+                .persistence_errors
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if stats.is_some()
             && let Some(thread) = self.thread.take()
+            && thread.join().is_err()
         {
-            let _ = thread.join();
+            self.shared
+                .persistence_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
         }
         stats
     }
 }
 
-/// Starts the writer thread. Errors here are reported to the caller, who
-/// should continue without a run log rather than refuse to trade.
+/// Starts the writer thread. Failure disables durable incident capture;
+/// callers must withhold new risk while preserving protective operations.
 pub fn start(
     config: &Config,
     origin: Instant,
@@ -983,6 +1024,7 @@ pub fn start(
     let shared = Arc::new(Shared {
         seq: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
+        persistence_errors: AtomicU64::new(0),
         overflow: Mutex::new(Vec::new()),
         origin,
         base_ns,
@@ -998,9 +1040,10 @@ pub fn start(
         .map_err(|e| e.to_string())?;
     Ok((
         RunLog {
-            inner: Some((tx.clone(), shared)),
+            inner: Some((tx.clone(), shared.clone())),
         },
         Guard {
+            shared,
             tx,
             done,
             thread: Some(thread),
@@ -1008,12 +1051,20 @@ pub fn start(
     ))
 }
 
+struct AfterIncident {
+    file: std::fs::File,
+    trigger_ns: u64,
+    until_ns: u64,
+    records: usize,
+    bytes: u64,
+}
 struct Writer {
     config: Config,
     meta: Meta,
     file: Option<(std::io::BufWriter<std::fs::File>, PathBuf, u64, Instant)>,
     file_index: u64,
     ring: VecDeque<(u64, String)>,
+    ring_bytes: u64,
     last_dropped: u64,
     stats: Stats,
     prefix: String,
@@ -1021,6 +1072,8 @@ struct Writer {
     // Last written incident per trigger, to coalesce repeats (e.g. emergency rounds).
     last_incident: Vec<(Reason, Instant)>,
     suppressed: u64,
+    last_maintenance: Instant,
+    after_incidents: Vec<AfterIncident>,
 }
 impl Writer {
     fn new(config: Config, meta: Meta, shared: Arc<Shared>) -> Self {
@@ -1031,15 +1084,19 @@ impl Writer {
             file: None,
             file_index: 0,
             ring: VecDeque::new(),
+            ring_bytes: 0,
             last_dropped: 0,
             stats: Stats::default(),
             prefix,
             shared,
             last_incident: Vec::new(),
             suppressed: 0,
+            last_maintenance: Instant::now(),
+            after_incidents: Vec::new(),
         }
     }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
+        self.prune();
         let mut open = true;
         while open {
             let first = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -1053,6 +1110,7 @@ impl Writer {
             for message in first
                 .into_iter()
                 .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+                .take(self.config.queue_capacity)
             {
                 match message {
                     Message::Entry(entry) => self.write_entry(&entry),
@@ -1074,6 +1132,27 @@ impl Writer {
             }
             self.note_drops();
             self.flush();
+            if !open || self.last_maintenance.elapsed() >= Duration::from_secs(1) {
+                self.last_maintenance = Instant::now();
+                self.maintain_after_incidents(!open);
+                if self
+                    .file
+                    .as_ref()
+                    .is_some_and(|(_, _, _, opened)| opened.elapsed() >= Duration::from_secs(1))
+                {
+                    self.file = None;
+                }
+                self.prune();
+                let cutoff = self
+                    .shared
+                    .mono_ns()
+                    .saturating_sub(self.config.incident_window_ms.saturating_mul(1_000_000));
+                while self.ring.front().is_some_and(|(time, _)| *time < cutoff) {
+                    if let Some((_, line)) = self.ring.pop_front() {
+                        self.ring_bytes = self.ring_bytes.saturating_sub(line.len() as u64 + 1);
+                    }
+                }
+            }
         }
     }
     fn note_drops(&mut self) {
@@ -1112,11 +1191,17 @@ impl Writer {
             self.stats.write_errors += 1;
             return;
         };
-        self.remember(entry.wall_ms, line.clone());
+        self.capture_after_incidents(entry.mono_ns, &line);
+        self.remember(entry.mono_ns, line.clone());
         let bytes = line.len() as u64 + 1;
+        if bytes > self.config.maximum_file_bytes {
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let rotate = self.file.as_ref().is_some_and(|(_, _, size, opened)| {
             size.saturating_add(bytes) > self.config.maximum_file_bytes
-                || opened.elapsed() >= Duration::from_millis(self.config.maximum_file_age_ms)
+                || opened.elapsed()
+                    >= Duration::from_millis(self.config.maximum_file_age_ms.min(1_000))
         });
         if rotate {
             self.flush();
@@ -1137,13 +1222,18 @@ impl Writer {
             self.file = None;
         }
     }
-    fn remember(&mut self, wall: u64, line: String) {
-        self.ring.push_back((wall, line));
-        let horizon = wall.saturating_sub(self.config.incident_window_ms);
+    fn remember(&mut self, mono_ns: u64, line: String) {
+        self.ring_bytes = self.ring_bytes.saturating_add(line.len() as u64 + 1);
+        self.ring.push_back((mono_ns, line));
+        let horizon =
+            mono_ns.saturating_sub(self.config.incident_window_ms.saturating_mul(1_000_000));
         while self.ring.len() > self.config.maximum_incident_records
+            || self.ring_bytes > self.config.maximum_file_bytes
             || self.ring.front().is_some_and(|(w, _)| *w < horizon)
         {
-            self.ring.pop_front();
+            if let Some((_, line)) = self.ring.pop_front() {
+                self.ring_bytes = self.ring_bytes.saturating_sub(line.len() as u64 + 1);
+            }
         }
     }
     fn open(&mut self) {
@@ -1175,17 +1265,17 @@ impl Writer {
             self.file = None;
         }
     }
-    /// Keeps total run log bytes under the cap by deleting the oldest files.
-    /// Files of other processes are touched only once stale (older than the
-    /// rotation age), so a concurrent watchdog keeps its active file.
+    /// Ordinary debug segments rotate at most each second and expire after
+    /// the configured trailing window (one segment of granularity). Incident
+    /// and learning files are excluded from this discardable byte/time cap.
     fn prune(&mut self) {
         let current = self.file.as_ref().map(|(_, p, _, _)| p.clone());
         let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
             self.stats.write_errors += 1;
             return;
         };
-        let age = Duration::from_millis(self.config.maximum_file_age_ms);
-        let mut files: Vec<(String, PathBuf, u64, bool)> = dir
+        let age = Duration::from_millis(self.config.maximum_file_age_ms.min(1_000));
+        let mut files: Vec<(String, PathBuf, u64, bool, bool)> = dir
             .filter_map(|e| e.ok())
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
@@ -1199,25 +1289,105 @@ impl Writer {
                     .ok()
                     .and_then(|m| m.elapsed().ok())
                     .is_some_and(|e| e >= age);
-                Some((name, e.path(), meta.len(), own || stale))
+                let expired = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|e| e >= Duration::from_millis(self.config.debug_window_ms));
+                Some((name, e.path(), meta.len(), own || stale, expired))
             })
             .collect();
         files.sort();
         let mut total: u64 = files.iter().map(|f| f.2).sum();
-        for (_, path, len, removable) in &files {
-            if total
-                <= self
-                    .config
-                    .maximum_total_bytes
-                    .saturating_sub(self.config.maximum_file_bytes)
+        for (_, path, len, removable, expired) in &files {
+            if !expired
+                && total
+                    <= self
+                        .config
+                        .maximum_total_bytes
+                        .saturating_sub(self.config.maximum_file_bytes)
             {
-                break;
+                continue;
             }
             if !removable || Some(path) == current.as_ref() {
                 continue;
             }
             if std::fs::remove_file(path).is_ok() {
                 total = total.saturating_sub(*len);
+            }
+        }
+    }
+    fn incident_failure(&mut self) {
+        self.stats.write_errors += 1;
+        self.shared
+            .persistence_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn close_after_incident(&mut self, mut after: AfterIncident, status: &str) {
+        let footer = serde_json::json!({
+            "kind":"incident_after_closed", "status":status,
+            "observed_until_ns":self.shared.mono_ns(),
+            "requested_until_ns":after.until_ns,"records":after.records,
+        });
+        let result = serde_json::to_vec(&footer)
+            .map_err(std::io::Error::other)
+            .and_then(|mut bytes| {
+                bytes.push(b'\n');
+                after.file.write_all(&bytes)?;
+                after.file.sync_all()
+            });
+        if result.is_err() {
+            self.incident_failure();
+        }
+    }
+    fn capture_after_incidents(&mut self, mono_ns: u64, line: &str) {
+        for mut after in std::mem::take(&mut self.after_incidents) {
+            if mono_ns > after.until_ns {
+                self.close_after_incident(after, "window_elapsed");
+                continue;
+            }
+            if mono_ns < after.trigger_ns {
+                self.after_incidents.push(after);
+                continue;
+            }
+            let bytes = line.len() as u64 + 1;
+            // Reserve space for the final status record. Capacity cannot
+            // silently turn an incomplete incident into a complete bundle.
+            if after.records >= self.config.maximum_incident_records
+                || after.bytes.saturating_add(bytes).saturating_add(512)
+                    > self.config.maximum_file_bytes
+            {
+                self.close_after_incident(after, "capacity_exceeded");
+                self.incident_failure();
+                continue;
+            }
+            if after.file.write_all(line.as_bytes()).is_err()
+                || after.file.write_all(b"\n").is_err()
+            {
+                self.incident_failure();
+                continue;
+            }
+            after.records += 1;
+            after.bytes += bytes;
+            self.after_incidents.push(after);
+        }
+    }
+    fn maintain_after_incidents(&mut self, closing: bool) {
+        let now = self.shared.mono_ns();
+        for after in std::mem::take(&mut self.after_incidents) {
+            if closing || now >= after.until_ns {
+                self.close_after_incident(
+                    after,
+                    if closing {
+                        "process_exit_available_window_only"
+                    } else {
+                        "window_elapsed"
+                    },
+                );
+            } else if after.file.sync_data().is_err() {
+                self.incident_failure();
+            } else {
+                self.after_incidents.push(after);
             }
         }
     }
@@ -1234,13 +1404,59 @@ impl Writer {
             self.suppressed += 1;
             return;
         }
-        self.last_incident.retain(|(r, _)| *r != request.trigger);
-        self.last_incident.push((request.trigger, Instant::now()));
+        // Unresolved incidents are evidence: reaching capacity must never
+        // delete the oldest one. A separate operator archive can free space.
+        let count = std::fs::read_dir(&self.config.directory).and_then(|entries| {
+            let mut count = 0;
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("incident-") && s.ends_with(".json"))
+                {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        });
+        if count.is_err() || count.is_ok_and(|n| n >= self.config.maximum_incident_files) {
+            self.stats.write_errors += 1;
+            self.shared
+                .persistence_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.flush();
+        let name = format!(
+            "incident-{:013}-{}-{}-{:04}.json",
+            request.wall_ms, self.meta.pid, self.shared.base_ns, self.stats.incidents
+        );
+        let after_name = format!("{name}.after.ndjson");
+        let until_ns = request
+            .mono_ns
+            .saturating_add(self.config.incident_window_ms.saturating_mul(1_000_000));
         let mut body = Vec::new();
         let header = serde_json::json!({
             "format": "runlog-incident-v1",
+            "incident_id": name,
+            "severity": "error",
             "trigger": request.trigger,
+            "source_fact_ids": {"status":"see records source/epoch/hash/wal_seq"},
+            "model_id":null,"posterior_id":null,"value_id":null,"risk_id":null,
+            "before": {"status":"frozen available records; bounded by bytes and count",
+                "requested_window_ms":self.config.incident_window_ms,
+                "maximum_records":self.config.maximum_incident_records,
+                "maximum_record_bytes":self.config.maximum_file_bytes},
+            "after": {"file":after_name,"requested_until_ns":until_ns,
+                "status":"closure is authoritative only in the sidecar footer; absence is Unknown"},
+            "predicted_vs_observed":null,
+            "latency": {"status":"available stage histogram records; bucket upper bounds"},
+            "unknowns":["root cause unconfirmed","unprovided model/posterior/value/risk identities",
+                "unobserved exchange effects","post-window availability until sidecar closure"],
+            "suspected_layer":null,
+            "safe_action":"NotVerified: inspect Core WAL and independent protection",
+            "repair_hint":"reconcile the first divergent durable fact before resuming new risk",
             "detail": request.detail,
             "mono_ns": request.mono_ns,
             "wall_ms": request.wall_ms,
@@ -1253,6 +1469,9 @@ impl Writer {
         });
         let Ok(header) = serde_json::to_vec(&header) else {
             self.stats.write_errors += 1;
+            self.shared
+                .persistence_errors
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
         // Splice the ring (already-serialized lines) into the header object.
@@ -1265,63 +1484,65 @@ impl Writer {
             body.extend_from_slice(line.as_bytes());
         }
         body.extend_from_slice(b"]}\n");
-        let name = format!(
-            "incident-{:013}-{}-{:04}.json",
-            request.wall_ms, self.meta.pid, self.stats.incidents
-        );
         match write_atomic(&self.config.directory, &name, &body) {
             Ok(()) => {
                 self.stats.incidents += 1;
-                self.prune_incidents();
+                self.last_incident.retain(|(r, _)| *r != request.trigger);
+                self.last_incident.push((request.trigger, Instant::now()));
+                use std::os::unix::fs::OpenOptionsExt;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.config.directory.join(after_name))
+                    .and_then(|file| {
+                        file.sync_all()?;
+                        std::fs::File::open(&self.config.directory)?.sync_all()?;
+                        Ok(file)
+                    }) {
+                    Ok(file) => self.after_incidents.push(AfterIncident {
+                        file,
+                        trigger_ns: request.mono_ns,
+                        until_ns,
+                        records: 0,
+                        bytes: 0,
+                    }),
+                    Err(_) => self.incident_failure(),
+                }
             }
-            Err(_) => self.stats.write_errors += 1,
-        }
-    }
-    fn prune_incidents(&mut self) {
-        let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
-            return;
-        };
-        let mut names: Vec<PathBuf> = dir
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("incident-") && n.ends_with(".json"))
-            })
-            .collect();
-        names.sort();
-        let excess = names
-            .len()
-            .saturating_sub(self.config.maximum_incident_files);
-        for path in names.iter().take(excess) {
-            let _ = std::fs::remove_file(path);
+            Err(_) => {
+                self.stats.write_errors += 1;
+                self.shared
+                    .persistence_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
 
-/// Write to a temp name, fsync, rename, fsync the directory: readers see either
-/// no file or the whole file.
+/// Write and fsync a temp file, publish without overwriting any existing
+/// incident, and fsync directory metadata. Readers see a complete snapshot.
 fn write_atomic(dir: &Path, name: &str, body: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let temp = dir.join(format!(".{name}.tmp"));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&temp)?;
     file.write_all(body)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&temp, dir.join(name))?;
+    std::fs::hard_link(&temp, dir.join(name))?;
+    std::fs::File::open(dir)?.sync_all()?;
+    std::fs::remove_file(&temp)?;
     std::fs::File::open(dir)?.sync_all()
 }
 
 /// Log2-bucket latency histogram, flushed as one record per stage per window.
 #[derive(Clone)]
 struct Histogram {
-    buckets: [u32; 64],
+    buckets: [u64; 64],
     count: u64,
     sum: u128,
     max: u64,
@@ -1349,7 +1570,7 @@ impl Histogram {
         let target = (self.count.saturating_mul(per_mille)).div_ceil(1000).max(1);
         let mut seen = 0u64;
         for (i, n) in self.buckets.iter().enumerate() {
-            seen = seen.saturating_add(u64::from(*n));
+            seen = seen.saturating_add(*n);
             if seen >= target {
                 return if i >= 63 { u64::MAX } else { (2u64 << i) - 1 }.min(self.max);
             }
@@ -1526,6 +1747,8 @@ impl Latency {
                     .value("count", h.count)
                     .value("max_ns", h.max)
                     .value("p50_ns", h.quantile(500))
+                    .value("p95_ns", h.quantile(950))
+                    .value("quantiles_are_bucket_upper_bounds", 1)
                     .value("p99_ns", h.quantile(990))
                     .value("p999_ns", h.quantile(999))
                     .value("sum_ns", i128::try_from(h.sum).unwrap_or(i128::MAX)),
@@ -1812,7 +2035,9 @@ pub fn exit(
         log.incident(reason, detail, Summary::of(state));
     }
     if let Some(guard) = guard {
-        let _ = guard.finish(Duration::from_secs(2));
+        if guard.finish(Duration::from_secs(2)).is_none() {
+            eprintln!("run log final flush is unverified; incident evidence is incomplete");
+        }
     }
 }
 

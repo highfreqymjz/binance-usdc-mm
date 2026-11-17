@@ -20,6 +20,8 @@ pub struct DomainReport {
     pub core_sequence: u64,
     pub rules_version: u64,
     pub candidates: Vec<Candidate>,
+    /// Canonical integer points actually compiled after exact venue filtering.
+    /// Keep/Cancel each count once, independent of irrelevant price/lot axes.
     pub visited_integer_points: usize,
     pub rejected: Vec<(String, String)>,
     pub scope_hash: String,
@@ -43,19 +45,10 @@ pub fn compile(
         core_sequence: state.sequence,
         rules_version: domain.rules.version,
         candidates: Vec::new(),
-        visited_integer_points: 1,
+        visited_integer_points: candidates.len(),
         rejected: Vec::new(),
         scope_hash: super::joint::controller::fingerprint(domain)?,
     };
-    for axis in domain.axes()? {
-        result.visited_integer_points = result
-            .visited_integer_points
-            .checked_mul(
-                usize::try_from(i128::from(axis.upper) - i128::from(axis.lower) + 1)
-                    .map_err(|_| "action cardinality overflow")?,
-            )
-            .ok_or("action cardinality overflow")?;
-    }
     for candidate in candidates {
         match state.preview_plan(&candidate.plan, now_ns, expires_ns) {
             Ok(next) => {
@@ -107,15 +100,21 @@ pub fn bind(
     program: &mut crate::joint::compile::Program,
     source_mode: usize,
     state: &State,
+    information: &crate::joint::qvi::State,
     domain: &Domain,
     window: (u64, u64),
     maximum_points: usize,
 ) -> Result<BoundDomain> {
-    use crate::joint::{controller::fingerprint, qvi_runtime::mode_signature};
-    if !program
-        .identity
-        .same_market_rules(&state.config.contract.identity)
-        || program.binding.mode_signatures.get(source_mode) != Some(&mode_signature(state)?)
+    use crate::joint::controller::fingerprint;
+    let signature = |state: &State| match &program.execution {
+        Some(execution) => execution.signature(state, &program.binding.features),
+        None => crate::joint::qvi_runtime::mode_signature(state),
+    };
+    if information.mode != source_mode
+        || !program
+            .identity
+            .same_market_rules(&state.config.contract.identity)
+        || program.binding.mode_signatures.get(source_mode) != Some(&signature(state)?)
         || source_mode >= program.modes.len()
     {
         return Err("action binding uses another market, source mode or contract".into());
@@ -125,27 +124,58 @@ pub fn bind(
     {
         return Err("action binding contract facts changed".into());
     }
-    let legal = compile(state, domain, window.0, window.1, maximum_points)?;
+    let mut legal = compile(state, domain, window.0, window.1, maximum_points)?;
+    let mut unsupported = Vec::new();
+    let mut supported_signatures = std::collections::BTreeMap::new();
+    for candidate in &mut legal.candidates {
+        let next = state.preview_plan(&candidate.plan, window.0, window.1)?;
+        match signature(&next) {
+            Ok(exact) => {
+                candidate.resulting_mode_signature = exact.clone();
+                supported_signatures.insert(candidate.plan.binding_key()?, exact);
+            }
+            Err(reason) => unsupported.push((
+                candidate.id.clone(),
+                format!("legal plan outside model execution representation: {reason}"),
+            )),
+        }
+    }
     let candidates = legal
         .candidates
         .iter()
-        .map(|c| Ok((fingerprint(&c.plan)?, c)))
+        .map(|c| Ok((c.plan.binding_key()?, c)))
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
     let mut supported = Vec::new();
-    let mut unsupported = Vec::new();
     let mut matched = std::collections::BTreeSet::new();
     for intervention in &program.modes[source_mode].interventions {
-        let hash = fingerprint(&intervention.plan)?;
-        let Some(candidate) = candidates.get(&hash) else {
+        let plan = match &program.execution {
+            Some(execution) => execution
+                .instantiate(
+                    source_mode,
+                    &intervention.id,
+                    information,
+                    state,
+                    &program.binding.features,
+                    program
+                        .hidden_states
+                        .checked_sub(1)
+                        .ok_or("empty model hidden support")?,
+                )?
+                .unwrap_or_else(|| intervention.plan.clone()),
+            None => intervention.plan.clone(),
+        };
+        let hash = plan.binding_key()?;
+        let Some(_candidate) = candidates.get(&hash) else {
             unsupported.push((
                 intervention.id.clone(),
                 "outside current legal integer domain".into(),
             ));
             continue;
         };
-        if intervention.plan.commands.is_empty()
+        if plan.commands.is_empty()
+            || !supported_signatures.contains_key(&hash)
             || program.binding.mode_signatures.get(intervention.reset.mode)
-                != Some(&candidate.resulting_mode_signature)
+                != supported_signatures.get(&hash)
         {
             unsupported.push((
                 intervention.id.clone(),
@@ -166,10 +196,15 @@ pub fn bind(
             ));
         }
     }
-    let attached = supported.iter().map(|i| i.id.clone()).collect();
+    let attached: Vec<String> = supported.iter().map(|i| i.id.clone()).collect();
     let mut next = program.clone();
     next.contract = Some(state.config.contract.clone());
     next.modes[source_mode].interventions = supported;
+    if let Some(execution) = &mut next.execution {
+        execution.templates.retain(|template| {
+            template.mode != source_mode || attached.contains(&template.action_id)
+        });
+    }
     next.model()?;
     *program = next;
     Ok(BoundDomain {

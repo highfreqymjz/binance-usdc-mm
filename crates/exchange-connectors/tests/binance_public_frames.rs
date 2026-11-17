@@ -19,6 +19,21 @@ macro_rules! fixture {
 const SYMBOL: &str = "BTCUSDC";
 const SECOND: u64 = 1_000_000_000;
 
+#[cfg(feature = "offline-tools")]
+fn observation_tap() -> exchange_connectors::session::ObservationTap {
+    exchange_connectors::session::ObservationTap {
+        schema: mm_core::observation::Schema {
+            version: "documented-protocol-fixture".into(),
+            trade_lots: vec![1, 2],
+            fill_lots: vec![1, 2],
+            queue_lots: vec![1, 2],
+            imbalance: vec![0.0],
+            external_deviation_ticks: None,
+        },
+        batches: vec![],
+    }
+}
+
 /// A documented frame with its symbol replaced by the bound USDC contract,
 /// wrapped as a combined-stream message as the worker receives it.
 fn combined(raw: &str, stream: &str) -> Vec<u8> {
@@ -34,8 +49,10 @@ fn combined(raw: &str, stream: &str) -> Vec<u8> {
 /// The example service with a price/quantity grid fine enough for the
 /// documentation's sample values (eight decimals, unit tick and lot).
 fn service() -> Value {
-    let mut v: Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let mut v: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     for part in ["binding", "core"] {
         let contract = v[part]["contract"].as_object_mut().unwrap();
         contract["limits"]["units"] = json!({
@@ -543,7 +560,7 @@ fn funding_forecast_and_clock_evidence_do_not_book_cash_or_training_events() {
     let mut engine = Engine::create(&dir.path().join("funding.wal"), config, 1 << 20).unwrap();
     let mut session = Session::new(binding, &engine).unwrap();
     #[cfg(feature = "offline-tools")]
-    session.set_observation_tap(Some(Default::default()));
+    session.set_observation_tap(Some(observation_tap()));
     let before = serde_json::to_value(&engine.state().ledger).unwrap();
     session
         .public(
@@ -561,13 +578,14 @@ fn funding_forecast_and_clock_evidence_do_not_book_cash_or_training_events() {
     #[cfg(feature = "offline-tools")]
     assert_eq!(session.take_tapped().len(), 1);
     session
-        .official_at(
+        .official_at_with_validity(
             &mut engine,
             "/fapi/v1/time",
             fixture!("serverTime").as_bytes(),
             SECOND + 1,
             None,
             Some((-5, 8)),
+            None,
         )
         .unwrap();
     let clock = &engine.state().authority_sources["/fapi/v1/time"];
@@ -596,13 +614,14 @@ fn funding_forecast_and_clock_evidence_do_not_book_cash_or_training_events() {
             .contains_key("/fapi/v1/time")
     );
     session
-        .official_at(
+        .official_at_with_validity(
             &mut engine,
             "/fapi/v1/time",
             fixture!("serverTime").as_bytes(),
             SECOND + 3,
             None,
             Some((-4, 7)),
+            None,
         )
         .unwrap();
     assert!(engine.state().authority_faults.is_empty());
@@ -640,7 +659,7 @@ fn repeated_depth_can_reconstruct_a_new_snapshot_without_relearning_the_events()
         .public(&mut engine, &bridged_snapshot(), SECOND + 3)
         .unwrap();
     #[cfg(feature = "offline-tools")]
-    session.set_observation_tap(Some(Default::default()));
+    session.set_observation_tap(Some(observation_tap()));
     session.public(&mut engine, &first, SECOND + 4).unwrap();
     assert_eq!(engine.state().book.sequence, 160);
     assert!(!exchange_connectors::daemon::public_resubscribe_required(

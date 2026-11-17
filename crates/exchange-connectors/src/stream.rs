@@ -9,7 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -61,6 +61,136 @@ pub struct Record {
     pub payload: serde_json::Value,
     #[serde(default)]
     pub raw: Option<String>,
+    /// Typed provenance of an official REST read; absent for stream frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Box<AuthorityRecord>>,
+}
+impl Record {
+    /// Bind typed provenance to the exact persisted response and its routing
+    /// kind. A legacy untyped record cannot acquire an inferred validity.
+    pub fn validate_authority(&self) -> Result<&AuthorityRecord> {
+        let authority = self
+            .authority
+            .as_ref()
+            .ok_or("missing official authority provenance")?;
+        authority.validate(self.receive_ns)?;
+        let expected = match authority.endpoint.as_str() {
+            "/fapi/v1/exchangeInfo" => "exchange_rules",
+            "/fapi/v1/time" => "server_time",
+            _ => return Err("unsupported official authority endpoint".into()),
+        };
+        if (authority.error.is_none() && self.kind != expected)
+            || (authority.error.is_some() && self.kind != "official_unavailable")
+            || self.raw.as_ref().is_some_and(|raw| {
+                authority.raw_evidence_hash.as_deref() != Some(crate::hash(raw.as_bytes()).as_str())
+            })
+            || (authority.error.is_none() && self.raw.is_none())
+        {
+            return Err("official response routing or evidence hash mismatch".into());
+        }
+        if authority.error.is_none() && expected == "server_time" {
+            let sent = self.payload["sent_ms"]
+                .as_u64()
+                .ok_or("missing clock send time")?;
+            let received = self.payload["received_ms"]
+                .as_u64()
+                .ok_or("missing clock receive time")?;
+            if received < sent || self.wall_time_ns.map(|ns| ns / 1_000_000) != Some(received) {
+                return Err("official clock response timestamps disagree".into());
+            }
+        }
+        Ok(authority)
+    }
+}
+/// Explicit operator maximum accepted age, not a venue promise that rules
+/// cannot change. No default age is inferred from account health or receipt.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfficialRulesPolicy {
+    pub refresh_ms: u64,
+    pub valid_for_ms: u64,
+}
+impl OfficialRulesPolicy {
+    pub fn validate(&self, timeout_ms: u64) -> Result<()> {
+        let needed = timeout_ms
+            .checked_mul(4)
+            .and_then(|budget| self.refresh_ms.checked_add(budget))
+            .ok_or("official rules cadence overflow")?;
+        if timeout_ms == 0 || self.refresh_ms < timeout_ms || self.valid_for_ms <= needed {
+            return Err(
+                "official_rules refresh_ms must cover timeout_ms and valid_for_ms must exceed refresh_ms + 4 * timeout_ms".into(),
+            );
+        }
+        self.valid_for_ms
+            .checked_mul(1_000_000)
+            .ok_or("official rules validity overflow")?;
+        Ok(())
+    }
+    fn expiry(&self, request_started_ns: u64) -> Result<u64> {
+        self.valid_for_ms
+            .checked_mul(1_000_000)
+            .and_then(|ttl| request_started_ns.checked_add(ttl))
+            .ok_or_else(|| "official rules validity overflow".into())
+    }
+}
+/// Evidence from one bounded official request. A denied admission has no
+/// dispatched request; its recorded start is the failed admission attempt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityRecord {
+    pub endpoint: String,
+    pub service_id: Option<u64>,
+    pub request_started_ns: u64,
+    pub request_dispatched: bool,
+    pub valid_until_ns: Option<u64>,
+    pub status: Option<u16>,
+    pub retry_after_seconds: Option<u64>,
+    pub counters: BTreeMap<String, u64>,
+    pub raw_evidence_hash: Option<String>,
+    pub error: Option<String>,
+}
+impl AuthorityRecord {
+    pub fn validate(&self, receive_ns: u64) -> Result<()> {
+        if !matches!(
+            self.endpoint.as_str(),
+            "/fapi/v1/exchangeInfo" | "/fapi/v1/time"
+        ) || self.request_started_ns > receive_ns
+            || self
+                .valid_until_ns
+                .is_some_and(|expiry| expiry <= self.request_started_ns)
+            || self.raw_evidence_hash.as_ref().is_some_and(|hash| {
+                hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            || (self.endpoint == "/fapi/v1/time" && self.valid_until_ns.is_some())
+            || (self.error.is_some() && self.valid_until_ns.is_some())
+            || (self.error.is_none()
+                && (!self.request_dispatched
+                    || self.status != Some(200)
+                    || self.raw_evidence_hash.is_none()))
+            || (!self.request_dispatched
+                && (self.status.is_some() || self.raw_evidence_hash.is_some()))
+            || self.service_id == Some(0)
+            || (self.request_dispatched && self.service_id.is_none())
+        {
+            return Err("invalid official authority provenance".into());
+        }
+        Ok(())
+    }
+}
+/// One separate official-read worker. It shares the daemon's durable broker
+/// and output queue, never its WebSocket read thread or QVI call stack.
+pub struct OfficialOptions {
+    pub broker: Arc<crate::broker::Broker>,
+    pub venue: Venue,
+    pub environment: Environment,
+    pub symbol: String,
+    pub timeout_ms: u64,
+    pub maximum_bytes: usize,
+    pub duration: Option<Duration>,
+    pub origin: Instant,
+    pub base_ns: u64,
+    pub stop: Arc<AtomicBool>,
+    pub policy: Option<OfficialRulesPolicy>,
 }
 pub struct Options {
     pub broker: Option<Arc<crate::broker::Broker>>,
@@ -187,11 +317,207 @@ fn now_ms() -> Result<u64> {
     )
     .map_err(|_| "UTC clock overflow".into())
 }
+fn official_clock(options: &OfficialOptions) -> Result<u64> {
+    options
+        .base_ns
+        .checked_add(
+            u64::try_from(options.origin.elapsed().as_nanos())
+                .map_err(|_| "official request clock overflow")?,
+        )
+        .ok_or_else(|| "official request clock overflow".into())
+}
+fn official_stopped(options: &OfficialOptions) -> bool {
+    options.stop.load(Ordering::Relaxed)
+        || options
+            .duration
+            .is_some_and(|duration| options.origin.elapsed() >= duration)
+}
+/// Read the real exchange's public authorities on one bounded worker. A
+/// policy enables periodic exchangeInfo reads; without one the initial
+/// evidence retains Unknown validity. Every periodic cycle measures server
+/// time before rules, so a failed initial authority can recover. Real's
+/// independent clock checker owns its periodic measurements.
+///
+/// This worker does not wait for the WebSocket gate: the daemon's single
+/// writer must service its broker during startup. In Real the account
+/// recovery worker owns exchangeInfo instead, so do not start both owners.
+pub fn run_official(options: OfficialOptions) -> Result<()> {
+    if let Some(policy) = options.policy {
+        policy.validate(options.timeout_ms)?;
+    }
+    if options.timeout_ms == 0 {
+        return Err("official request timeout must be positive".into());
+    }
+    let client = Client::new(
+        options.venue,
+        options.environment,
+        Duration::from_millis(options.timeout_ms),
+        options.maximum_bytes,
+    )?;
+    loop {
+        if official_stopped(&options) {
+            return Ok(());
+        }
+        let mut refresh_origin = Instant::now();
+        for (kind, endpoint, query) in [
+            ("server_time", "/fapi/v1/time", Query::ServerTime),
+            (
+                "exchange_rules",
+                "/fapi/v1/exchangeInfo",
+                Query::Instruments,
+            ),
+        ] {
+            if official_stopped(&options) {
+                return Ok(());
+            }
+            if kind == "exchange_rules" {
+                refresh_origin = Instant::now();
+            }
+            let mut started_ns = official_clock(&options)?;
+            let mut dispatched = false;
+            let mut service_id = None;
+            let mut sent_ms = None;
+            let mut response_clock = None;
+            let mut admitted_permit = None;
+            let result = match options
+                .broker
+                .authorize(mm_core::service::Kind::QueryWeighted { weight: 1 })
+            {
+                Ok(permit) => {
+                    service_id = Some(permit.id());
+                    if official_stopped(&options) {
+                        return Ok(());
+                    }
+                    // Admission can wait; capture the TTL origin immediately
+                    // before this actual read, never from its completion.
+                    started_ns = official_clock(&options)?;
+                    let request = match permit.check() {
+                        Ok(()) => match now_ms() {
+                            Ok(now) => {
+                                sent_ms = Some(now);
+                                dispatched = true;
+                                client.query(query, &options.symbol, None, now, None)
+                            }
+                            Err(reason) => Err(reason),
+                        },
+                        Err(reason) => Err(reason),
+                    };
+                    let received_ns = official_clock(&options)?;
+                    let received_wall_ns = SystemClock.wall_time_ns();
+                    response_clock = Some((received_ns, received_wall_ns));
+                    admitted_permit = Some(permit);
+                    request
+                }
+                Err(reason) => Err(format!("official read not admitted: {reason}")),
+            };
+            let (receive_ns, wall_time_ns) = match response_clock {
+                Some(value) => value,
+                None => (official_clock(&options)?, SystemClock.wall_time_ns()),
+            };
+            let received_ms = wall_time_ns.map(|ns| ns / 1_000_000);
+            let mut authority = AuthorityRecord {
+                endpoint: endpoint.into(),
+                service_id,
+                request_started_ns: started_ns,
+                request_dispatched: dispatched,
+                valid_until_ns: None,
+                status: None,
+                retry_after_seconds: None,
+                counters: BTreeMap::new(),
+                raw_evidence_hash: None,
+                error: None,
+            };
+            let mut raw = None;
+            match result {
+                Ok(response) => {
+                    authority.status = Some(response.status);
+                    authority.retry_after_seconds = response.retry_after_seconds;
+                    authority.counters = response.counters;
+                    authority.raw_evidence_hash = Some(crate::hash(&response.body));
+                    let complete = response.complete && response.status == 200;
+                    match String::from_utf8(response.body) {
+                        Ok(body) => raw = Some(body),
+                        Err(_) => authority.error = Some("official response is not UTF-8".into()),
+                    }
+                    if !complete {
+                        authority.error = Some(format!(
+                            "official HTTP {} complete={}",
+                            response.status, response.complete
+                        ));
+                    }
+                    if authority.error.is_none() && kind == "exchange_rules" {
+                        authority.valid_until_ns =
+                            options.policy.map(|p| p.expiry(started_ns)).transpose()?;
+                    }
+                }
+                Err(reason) => authority.error = Some(reason),
+            }
+            if authority.error.is_none()
+                && kind == "server_time"
+                && !sent_ms
+                    .zip(received_ms)
+                    .is_some_and(|(sent, received)| sent <= received)
+            {
+                authority.error =
+                    Some("official clock wall timestamps unavailable or backward".into());
+            }
+            authority.validate(receive_ns)?;
+            let record_kind = if authority.error.is_some() {
+                "official_unavailable"
+            } else {
+                kind
+            };
+            let record = Record {
+                venue: options.venue,
+                environment: options.environment,
+                symbol: options.symbol.clone(),
+                connection: 0,
+                receive_ns,
+                wall_time_ns,
+                kind: record_kind.into(),
+                payload: serde_json::json!({
+                    "source":kind,
+                    "sent_ms":sent_ms,
+                    "received_ms":received_ms,
+                    "reason":authority.error,
+                }),
+                raw,
+                authority: Some(Box::new(authority)),
+            };
+            record.validate_authority()?;
+            if let Some(permit) = admitted_permit {
+                permit.finish_reliably(record)?;
+            } else {
+                options.broker.report_unadmitted(record)?;
+            }
+            if network::halt_notice().is_some() {
+                return Err("official request requires venue compliance halt".into());
+            }
+        }
+        let Some(policy) = options.policy else {
+            return Ok(());
+        };
+        // Never spin/retry inside a request failure. Admission cooldowns are
+        // canonical; this local cadence bounds the next attempted read.
+        let next = refresh_origin
+            .checked_add(Duration::from_millis(policy.refresh_ms))
+            .ok_or("official refresh deadline overflow")?;
+        while Instant::now() < next {
+            if official_stopped(&options) {
+                return Ok(());
+            }
+            std::thread::sleep(
+                next.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            );
+        }
+    }
+}
 /// The production session: the venue's REST client (depth snapshots and
 /// Binance listen keys), the account credentials from the environment for
 /// a private session, and the direct WebSocket dialer. The only place a
 /// stream session reads credentials.
-pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
+pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
     let tuning = options.tuning;
     let client = Client::new(
         options.venue,
@@ -204,62 +530,6 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
     } else {
         None
     };
-    if !options.private {
-        // Public identity/clock evidence is collected without credentials and
-        // through the same request broker as the depth snapshot.
-        for (kind, query) in [
-            ("exchange_rules", Query::Instruments),
-            ("server_time", Query::ServerTime),
-        ] {
-            let ticket =
-                crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
-            let sent_ms = now_ms()?;
-            let result = client.query(query, &options.symbol, None, sent_ms, None);
-            let received_ms = now_ms()?;
-            let receive_ns = options
-                .base_ns
-                .checked_add(
-                    u64::try_from(options.origin.elapsed().as_nanos())
-                        .map_err(|_| "stream clock overflow")?,
-                )
-                .ok_or("stream clock overflow")?;
-            let wall_time_ns = SystemClock.wall_time_ns();
-            crate::broker::finish(
-                ticket,
-                result.as_ref().is_ok_and(|r| r.complete),
-                result.as_ref().ok().map(|r| r.status),
-                result.as_ref().ok().and_then(|r| r.retry_after_seconds),
-            );
-            let (kind, payload, raw) = match result {
-                Ok(response) if response.complete && response.status == 200 => (
-                    kind,
-                    serde_json::json!({"sent_ms":sent_ms,"received_ms":received_ms}),
-                    Some(
-                        String::from_utf8(response.body)
-                            .map_err(|_| "official response is not UTF-8")?,
-                    ),
-                ),
-                result => (
-                    "official_unavailable",
-                    serde_json::json!({
-                        "source":kind,"reason":match result { Ok(r)=>format!("HTTP {} complete={}",r.status,r.complete), Err(e)=>e }
-                    }),
-                    None,
-                ),
-            };
-            callback(Record {
-                venue: options.venue,
-                environment: options.environment,
-                symbol: options.symbol.clone(),
-                connection: 0,
-                receive_ns,
-                wall_time_ns,
-                kind: kind.into(),
-                payload,
-                raw,
-            })?;
-        }
-    }
     run_with_clock(
         options,
         tuning,
@@ -427,30 +697,30 @@ pub fn run_with_clock(
             .into(),
             payload,
             raw,
+            authority: None,
         })
     };
     let elapsed = || time.now().saturating_duration_since(started);
     let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
-    // Wait for the gate to open, event-driven: bounded kernel wait instead of a
-    // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
-    // mio, so we poll with a bounded timeout and re-check.
-    while options
-        .gate
-        .as_ref()
-        .is_some_and(|gate| !gate.load(Ordering::Relaxed))
-    {
-        if options.stop.load(Ordering::Relaxed) || elapsed() >= deadline {
-            return Ok(());
-        }
-        let _ = poll.poll(
-            &mut mio::Events::with_capacity(1),
-            Some(Duration::from_millis(50)),
-        );
-    }
-    // Consecutive unstable connections, bounded by `reconnects`.
     let mut unstable = 0u32;
     let mut attempt = 0u32;
     loop {
+        // Wait for the gate to open, event-driven: bounded kernel wait instead of a
+        // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
+        // mio, so we poll with a bounded timeout and re-check.
+        while options
+            .gate
+            .as_ref()
+            .is_some_and(|gate| !gate.load(Ordering::Relaxed))
+        {
+            if options.stop.load(Ordering::Relaxed) || elapsed() >= deadline {
+                return Ok(());
+            }
+            let _ = poll.poll(
+                &mut mio::Events::with_capacity(1),
+                Some(Duration::from_millis(50)),
+            );
+        }
         if elapsed() >= deadline || options.stop.load(Ordering::Relaxed) {
             break;
         }
@@ -825,6 +1095,116 @@ fn send(
     let result = feed.send(message);
     crate::broker::finish(ticket, result.is_ok(), None, None);
     result.map_err(|_| "websocket write incomplete; reconnect without replaying mutation".into())
+}
+
+#[cfg(test)]
+mod official_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn local_validity_is_bounded_from_request_start() {
+        let policy = OfficialRulesPolicy {
+            refresh_ms: 1_000,
+            valid_for_ms: 5_001,
+        };
+        policy.validate(1_000).unwrap();
+        let start = 17;
+        assert_eq!(policy.expiry(start).unwrap(), 5_001_000_017);
+        assert!(policy.expiry(u64::MAX).is_err());
+        assert!(
+            OfficialRulesPolicy {
+                refresh_ms: 1_000,
+                valid_for_ms: 5_000
+            }
+            .validate(1_000)
+            .is_err()
+        );
+        assert!(
+            OfficialRulesPolicy {
+                refresh_ms: 999,
+                valid_for_ms: 10_000
+            }
+            .validate(1_000)
+            .is_err()
+        );
+        assert!(
+            OfficialRulesPolicy {
+                refresh_ms: u64::MAX,
+                valid_for_ms: u64::MAX
+            }
+            .validate(1)
+            .is_err()
+        );
+    }
+
+    fn rules_record() -> Record {
+        let raw = "official response bytes";
+        Record {
+            venue: Venue::Binance,
+            environment: Environment::Live,
+            symbol: "BTCUSDC".into(),
+            connection: 0,
+            receive_ns: 30,
+            wall_time_ns: None,
+            kind: "exchange_rules".into(),
+            payload: serde_json::Value::Null,
+            raw: Some(raw.into()),
+            authority: Some(Box::new(AuthorityRecord {
+                endpoint: "/fapi/v1/exchangeInfo".into(),
+                service_id: Some(1),
+                request_started_ns: 10,
+                request_dispatched: true,
+                valid_until_ns: None,
+                status: Some(200),
+                retry_after_seconds: None,
+                counters: BTreeMap::new(),
+                raw_evidence_hash: Some(crate::hash(raw.as_bytes())),
+                error: None,
+            })),
+        }
+    }
+
+    #[test]
+    fn provenance_binds_exact_bytes_and_never_infers_validity() {
+        let mut record = rules_record();
+        assert!(
+            record
+                .validate_authority()
+                .unwrap()
+                .valid_until_ns
+                .is_none()
+        );
+        record.raw = Some("different response bytes".into());
+        assert!(record.validate_authority().is_err());
+        let mut record = rules_record();
+        record.authority.as_mut().unwrap().request_started_ns = 31;
+        assert!(record.validate_authority().is_err());
+        let mut record = rules_record();
+        record.kind = "server_time".into();
+        assert!(record.validate_authority().is_err());
+        let mut record = rules_record();
+        record.authority = None;
+        assert!(record.validate_authority().is_err());
+    }
+
+    #[test]
+    fn failed_admission_has_no_dispatched_request_or_validity() {
+        let mut record = rules_record();
+        record.kind = "official_unavailable".into();
+        record.raw = None;
+        let authority = record.authority.as_mut().unwrap();
+        authority.request_dispatched = false;
+        authority.service_id = None;
+        authority.status = None;
+        authority.raw_evidence_hash = None;
+        authority.error = Some("request admission timed out".into());
+        record.validate_authority().unwrap();
+        record.authority.as_mut().unwrap().valid_until_ns = Some(100);
+        assert!(record.validate_authority().is_err());
+        record.authority.as_mut().unwrap().valid_until_ns = None;
+        record.authority.as_mut().unwrap().status = Some(200);
+        assert!(record.validate_authority().is_err());
+    }
 }
 
 #[cfg(test)]

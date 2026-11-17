@@ -1,6 +1,6 @@
 //! Piecewise proportional hazards with exact, interval- and right-censoring.
 //! A congestion state is shared by all deliveries/commands on a connection path.
-use super::numeric::{Fit, FitOptions, Random, minimize};
+use super::numeric::{Fit, FitOptions, minimize};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -128,31 +128,6 @@ impl Hazard {
             return Err("zero/nonfinite latency likelihood".into());
         }
         Ok(result)
-    }
-    /// Conditional draw given survival to `age`; returns total age at delivery.
-    pub fn sample(&self, age: f64, features: &[f64], rng: &mut Random) -> Result<f64> {
-        if !age.is_finite() || age < 0.0 {
-            return Err("invalid unresolved request age".into());
-        }
-        let rates = self.rates(features)?;
-        let mut exposure = -rng.uniform().ln();
-        for (i, r) in rates.iter().enumerate() {
-            let start = age.max(self.knots[i]);
-            let end = self.knots.get(i + 1).copied().unwrap_or(f64::INFINITY);
-            if end <= start {
-                continue;
-            }
-            let available = r * (end - start);
-            if exposure < available {
-                let t = start + exposure / r;
-                if !t.is_finite() {
-                    return Err("latency sample overflow".into());
-                }
-                return Ok(t);
-            }
-            exposure -= available;
-        }
-        Err("improper latency tail".into())
     }
     pub fn fit(&self, samples: &[Sample], ridge: f64, options: &FitOptions) -> Result<(Self, Fit)> {
         self.validate()?;

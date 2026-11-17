@@ -8,8 +8,10 @@ use std::path::Path;
 const MAX: usize = 1_000_000;
 
 fn config() -> Config {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     serde_json::from_value(fixture["core"].clone()).unwrap()
 }
 

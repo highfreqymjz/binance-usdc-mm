@@ -6,6 +6,8 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
+pub mod cell_enclosure;
+
 /// Error of an interpolation at a finite state outside the mesh range.
 pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";
 /// Error of a value lookup at a time outside the released slices.
@@ -24,6 +26,22 @@ pub fn outside_value_support(error: &str) -> bool {
         OUTSIDE_SUPPORT | TIME_OUTSIDE_SUPPORT | RISK_OUTSIDE_SUPPORT | CROSSES_UNSUPPORTED
     )
 }
+/// Exhausting computation resources does not falsify a model or remove an
+/// otherwise legal action. Callers classify this separately from model faults.
+pub const COMPUTE_DEADLINE: &str = "sparse Bellman compute capacity/deadline exceeded";
+pub fn compute_deadline(error: &str) -> bool {
+    error == COMPUTE_DEADLINE
+}
+pub type SparseIndex = std::collections::BTreeMap<(u64, Vec<u8>), usize>;
+pub fn sparse_key<S: Serialize>(time: f64, state: &S) -> Result<(u64, Vec<u8>)> {
+    if !time.is_finite() {
+        return Err(NON_FINITE_STATE.into());
+    }
+    Ok((
+        time.to_bits(),
+        serde_json::to_vec(state).map_err(|e| e.to_string())?,
+    ))
+}
 /// Error of an interpolation at a NaN or infinite coordinate: a numerical
 /// fault, never an action that is merely unavailable.
 pub const NON_FINITE_STATE: &str = "non-finite continuous state";
@@ -41,6 +59,2065 @@ pub struct State {
     pub mode: usize,
     pub coordinates: Vec<f64>,
 }
+/// A Bellman state is the complete observable information state, including
+/// its joint hidden posterior. Each outcome must already condition/merge all
+/// hidden branches with the same locally observable result. Maximizing per
+/// physical branch would grant information the controller does not have.
+pub trait SparseInformationModel {
+    type State: Clone + Serialize;
+    fn version(&self) -> Result<String>;
+    /// Exact sufficient state identity for value lookup. An implementation
+    /// may omit provenance only after establishing it does not change its
+    /// future operators or legal actions; this is never a distance metric.
+    fn state_key(&self, time: f64, state: &Self::State) -> Result<(u64, Vec<u8>)> {
+        sparse_key(time, state)
+    }
+    fn validate_state(&self, time: f64, state: &Self::State) -> Result<()>;
+    fn terminal(&self, time: f64, state: &Self::State) -> Result<SparseTerminal>;
+    fn actions(
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &Self::State,
+    ) -> Result<Vec<SparseAction<Self::State>>>;
+    /// A zero-time impulse must strictly decrease this durable resource rank.
+    fn intervention_rank(&self, _state: &Self::State) -> Result<u64> {
+        Ok(0)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseTerminal {
+    pub value: f64,
+    /// Conditional two-sided error under the supplied kernel/exit contract.
+    /// None remains unknown. This is not statistical or market qualification.
+    pub error: Option<f64>,
+}
+#[derive(Debug, Clone)]
+pub struct SparseOutcome<S> {
+    pub probability: f64,
+    pub duration: f64,
+    pub state: S,
+    pub reward: f64,
+}
+#[derive(Debug, Clone)]
+pub struct SparseAction<S> {
+    pub id: String,
+    pub outcomes: Vec<SparseOutcome<S>>,
+    /// A proved conditional operator-error bound for this state/action and
+    /// function class, supplied by the kernel. The solver only propagates it;
+    /// an absent proof must be None, never a fabricated zero.
+    pub local_error: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseOptions {
+    pub end: f64,
+    pub maximum_states: usize,
+    pub maximum_actions: usize,
+    pub maximum_outcomes: usize,
+    pub maximum_depth: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseActionValue {
+    pub id: String,
+    pub value: f64,
+    pub error: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+    /// Upper bound on expected reviews under the worst subsequent legal policy,
+    /// using the exact normalization of the supplied floating weights.
+    pub maximum_expected_reviews: f64,
+    pub successors: Vec<usize>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseNode<S> {
+    pub time: f64,
+    pub state: S,
+    pub value: f64,
+    pub error: Option<f64>,
+    pub choice: Option<String>,
+    pub actions: Vec<SparseActionValue>,
+    pub maximum_expected_reviews: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseSolution<S> {
+    pub model_version: String,
+    pub start: f64,
+    pub end: f64,
+    pub root: usize,
+    pub nodes: Vec<SparseNode<S>>,
+}
+
+/// An unnormalized operator extracted before conditioning from the same joint
+/// physical/observation law. Charts contain physical atoms, never seed masses.
+/// Legal but unidentified actions must return an error, not an omitted row.
+pub trait AlphaInformationModel {
+    type Chart: Clone + Serialize;
+    fn version(&self) -> Result<String>;
+    fn chart_key(&self, time: f64, chart: &Self::Chart) -> Result<(u64, Vec<u8>)> {
+        sparse_key(time, chart)
+    }
+    fn basis_len(&self, chart: &Self::Chart) -> Result<usize>;
+    fn validate_chart(&self, time: f64, chart: &Self::Chart) -> Result<()>;
+    fn terminal(&self, time: f64, chart: &Self::Chart) -> Result<AlphaTerminal>;
+    fn actions(
+        &self,
+        time: f64,
+        remaining: f64,
+        chart: &Self::Chart,
+    ) -> Result<Vec<AlphaAction<Self::Chart>>>;
+    /// The actual belief-dependent guard. An unresolved guard is an error;
+    /// false is reserved for an established inadmissible action.
+    fn admissible(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        action_key: &str,
+        mass: &[f64],
+    ) -> Result<bool>;
+    fn terminal_admissible(&self, time: f64, chart: &Self::Chart, mass: &[f64]) -> Result<bool>;
+    fn intervention_rank(&self, chart: &Self::Chart) -> Result<u64>;
+    /// Optional enclosure of the exact normalized binary `mass` input for the
+    /// represented finite family. This does not recover upstream posterior
+    /// rounding and does not certify the actual continuous joint process.
+    /// A missing implementation leaves finite bounds unknown.
+    fn finite_mass_enclosure(
+        &self,
+        _time: f64,
+        _chart: &Self::Chart,
+        _mass: &[f64],
+    ) -> Result<Option<cell_enclosure::MassBox>> {
+        Ok(None)
+    }
+    /// Prove the actual action guard on EVERY normalized mass in the box.
+    /// Missing evidence is None; missing model support remains an error.
+    /// MayLegal keeps the current point value but prevents a finite certificate.
+    fn finite_admissible(
+        &self,
+        _time: f64,
+        _chart: &Self::Chart,
+        _action_key: &str,
+        _mass: &cell_enclosure::MassBox,
+    ) -> Result<Option<cell_enclosure::Guard>> {
+        Ok(None)
+    }
+    fn finite_terminal_admissible(
+        &self,
+        _time: f64,
+        _chart: &Self::Chart,
+        _mass: &cell_enclosure::MassBox,
+    ) -> Result<Option<cell_enclosure::Guard>> {
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaTerminal {
+    pub coefficients: Vec<f64>,
+    pub error_by_atom: Option<Vec<f64>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaEntry {
+    pub source: usize,
+    pub destination: usize,
+    pub weight: f64,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaOutcome<C> {
+    pub observable_key: String,
+    pub duration: f64,
+    pub chart: C,
+    pub entries: Vec<AlphaEntry>,
+    pub reward_by_atom: Vec<f64>,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaAction<C> {
+    /// Internal operator identity, including any support-dependent duration.
+    pub key: String,
+    /// Executable model action identity, shared by duration variants.
+    pub id: String,
+    /// False denotes physical illegality, never missing statistical support.
+    pub source_legal: Vec<bool>,
+    pub outcomes: Vec<AlphaOutcome<C>>,
+    pub reward_by_atom: Vec<f64>,
+    pub local_error_by_atom: Option<Vec<f64>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaEdge {
+    pub observable_key: String,
+    pub duration: f64,
+    pub child: usize,
+    pub entries: Vec<AlphaEntry>,
+    pub reward_by_atom: Vec<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaFamilyAction {
+    pub key: String,
+    pub id: String,
+    pub source_legal: Vec<bool>,
+    pub outcomes: Vec<AlphaEdge>,
+    pub reward_by_atom: Vec<f64>,
+    pub local_error_by_atom: Option<Vec<f64>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaFamilyNode<C> {
+    pub time: f64,
+    pub chart: C,
+    pub basis_len: usize,
+    pub terminal: Option<AlphaTerminal>,
+    pub actions: Vec<AlphaFamilyAction>,
+}
+/// A factored family of every supplied contingent policy. Values are evaluated
+/// at live masses, rather than looked up at previously solved posterior nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaFamily<C> {
+    model_version: String,
+    start: f64,
+    end: f64,
+    root: usize,
+    seeds: Vec<usize>,
+    nodes: Vec<AlphaFamilyNode<C>>,
+    #[serde(skip)]
+    validated: std::sync::OnceLock<()>,
+}
+impl<C> AlphaFamily<C> {
+    /// Verification is reusable because callers can only borrow the compiled
+    /// data immutably. Cloning a family cannot expose a mutable node vector.
+    pub fn model_version(&self) -> &str {
+        &self.model_version
+    }
+    pub fn start(&self) -> f64 {
+        self.start
+    }
+    pub fn end(&self) -> f64 {
+        self.end
+    }
+    pub fn root(&self) -> usize {
+        self.root
+    }
+    pub fn seeds(&self) -> &[usize] {
+        &self.seeds
+    }
+    pub fn nodes(&self) -> &[AlphaFamilyNode<C>] {
+        &self.nodes
+    }
+}
+#[derive(Debug, Clone)]
+pub struct AlphaActionValue {
+    pub key: String,
+    pub id: String,
+    pub value: f64,
+    pub alpha: Vec<f64>,
+    pub error: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+    /// Separate represented-finite-family result, never a production error.
+    pub finite_bounds: Option<AlphaFiniteBounds>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaFiniteTarget {
+    /// Exact stored binary coefficients and conserved transition rows, at the
+    /// normalized exact binary query mass. Actual posterior/model/kernel
+    /// discretization errors and omitted actions are outside this target.
+    RepresentedFiniteFamily,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaFiniteBounds {
+    pub target: AlphaFiniteTarget,
+    pub normalized_value: cell_enclosure::Interval,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaEvaluation {
+    pub value: f64,
+    pub alpha: Vec<f64>,
+    pub choice: Option<String>,
+    pub choice_key: Option<String>,
+    pub actions: Vec<AlphaActionValue>,
+    pub error: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+    pub finite_bounds: Option<AlphaFiniteBounds>,
+}
+
+fn alpha_vector(values: &[f64], dimension: usize, nonnegative: bool) -> Result<()> {
+    if values.len() != dimension
+        || values
+            .iter()
+            .any(|v| !v.is_finite() || (nonnegative && *v < 0.0))
+    {
+        return Err("invalid alpha operator vector".into());
+    }
+    Ok(())
+}
+fn alpha_error(error: &Option<Vec<f64>>, dimension: usize) -> Result<()> {
+    if let Some(error) = error {
+        alpha_vector(error, dimension, true)?;
+    }
+    Ok(())
+}
+
+/// Build the complete chart DAG without expanding Cartesian products of child
+/// policies. Empty continuation sets are retained for zero-probability faces.
+pub fn compile_alpha_family<M: AlphaInformationModel>(
+    model: &M,
+    start: f64,
+    initial: &M::Chart,
+    options: &SparseOptions,
+) -> Result<AlphaFamily<M::Chart>> {
+    compile_alpha_domain(model, &[(start, initial.clone())], options)
+}
+
+/// Include every supplied chart, including charts unreachable under a
+/// restricted policy. Full/restricted/gated families can share one domain.
+pub fn compile_alpha_domain<M: AlphaInformationModel>(
+    model: &M,
+    seeds: &[(f64, M::Chart)],
+    options: &SparseOptions,
+) -> Result<AlphaFamily<M::Chart>> {
+    let start = seeds
+        .iter()
+        .map(|(time, _)| *time)
+        .min_by(f64::total_cmp)
+        .ok_or("empty alpha family seed domain")?;
+    if !start.is_finite()
+        || !options.end.is_finite()
+        || start > options.end
+        || !(options.end - start).is_finite()
+        || options.maximum_states == 0
+        || options.maximum_actions == 0
+        || options.maximum_outcomes == 0
+        || options.maximum_depth == 0
+    {
+        return Err("invalid alpha family horizon/capacity".into());
+    }
+    let model_version = model.version()?;
+    if model_version.is_empty() {
+        return Err("empty alpha model identity".into());
+    }
+    let maximum_entries = options
+        .maximum_states
+        .checked_mul(options.maximum_outcomes)
+        .ok_or(COMPUTE_DEADLINE)?;
+    let mut entry_count = 0_usize;
+    let mut nodes = Vec::new();
+    let mut memo = std::collections::BTreeMap::new();
+    let mut seed_indices = Vec::new();
+    let mut root = None;
+    for (time, chart) in seeds {
+        if !time.is_finite() || *time < start || *time > options.end {
+            return Err("alpha family seed outside fixed horizon".into());
+        }
+        let key = model.chart_key(*time, chart)?;
+        let seed = if let Some(index) = memo.get(&key) {
+            *index
+        } else {
+            if nodes.len() == options.maximum_states {
+                return Err(COMPUTE_DEADLINE.into());
+            }
+            let index = nodes.len();
+            memo.insert(key, index);
+            nodes.push(AlphaFamilyNode {
+                time: *time,
+                chart: chart.clone(),
+                basis_len: model.basis_len(chart)?,
+                terminal: None,
+                actions: vec![],
+            });
+            index
+        };
+        seed_indices.push(seed);
+        if *time == start && root.is_none() {
+            root = Some(seed);
+        }
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        let time = nodes[index].time;
+        let chart = nodes[index].chart.clone();
+        let dimension = nodes[index].basis_len;
+        if dimension == 0 || dimension > options.maximum_states {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        model.validate_chart(time, &chart)?;
+        if time == options.end {
+            let terminal = model.terminal(time, &chart)?;
+            alpha_vector(&terminal.coefficients, dimension, false)?;
+            alpha_error(&terminal.error_by_atom, dimension)?;
+            nodes[index].terminal = Some(terminal);
+            index += 1;
+            continue;
+        }
+        let actions = model.actions(time, options.end - time, &chart)?;
+        if actions.len() > options.maximum_actions {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        let rank = model.intervention_rank(&chart)?;
+        let mut action_keys = std::collections::BTreeSet::new();
+        for action in actions {
+            if action.key.is_empty()
+                || action.id.is_empty()
+                || !action_keys.insert(action.key.clone())
+                || action.source_legal.len() != dimension
+                || action.outcomes.is_empty()
+            {
+                return Err("invalid alpha action identity/support".into());
+            }
+            if action.outcomes.len() > options.maximum_outcomes {
+                return Err(COMPUTE_DEADLINE.into());
+            }
+            alpha_vector(&action.reward_by_atom, dimension, false)?;
+            alpha_error(&action.local_error_by_atom, dimension)?;
+            let mut row_mass = vec![0.0; dimension];
+            let mut observation_keys = std::collections::BTreeSet::new();
+            let mut outcomes = Vec::new();
+            for outcome in action.outcomes {
+                let next_time = time + outcome.duration;
+                if outcome.observable_key.is_empty()
+                    || !observation_keys.insert(outcome.observable_key.clone())
+                    || !outcome.duration.is_finite()
+                    || outcome.duration < 0.0
+                    || !next_time.is_finite()
+                    || next_time > options.end
+                    || (outcome.duration > 0.0 && next_time <= time)
+                    || (outcome.duration == 0.0 && model.intervention_rank(&outcome.chart)? >= rank)
+                {
+                    return Err("alpha observation violates identity or causal time/rank".into());
+                }
+                let child_dimension = model.basis_len(&outcome.chart)?;
+                if child_dimension == 0 || child_dimension > options.maximum_states {
+                    return Err(COMPUTE_DEADLINE.into());
+                }
+                alpha_vector(&outcome.reward_by_atom, dimension, false)?;
+                entry_count = entry_count
+                    .checked_add(outcome.entries.len())
+                    .ok_or(COMPUTE_DEADLINE)?;
+                if entry_count > maximum_entries {
+                    return Err(COMPUTE_DEADLINE.into());
+                }
+                let mut entries = std::collections::BTreeSet::new();
+                let mut outcome_rows = vec![false; dimension];
+                for entry in &outcome.entries {
+                    if entry.source >= dimension
+                        || entry.destination >= child_dimension
+                        || !entry.weight.is_finite()
+                        || entry.weight <= 0.0
+                        || !action.source_legal[entry.source]
+                        || !entries.insert((entry.source, entry.destination))
+                    {
+                        return Err("invalid alpha transition entry".into());
+                    }
+                    outcome_rows[entry.source] = true;
+                    row_mass[entry.source] = finite(row_mass[entry.source] + entry.weight)?;
+                }
+                for (source, has_path) in outcome_rows.iter().enumerate() {
+                    if !has_path && outcome.reward_by_atom[source] != 0.0 {
+                        return Err("alpha reward has no physical transition path".into());
+                    }
+                }
+                let key = model.chart_key(next_time, &outcome.chart)?;
+                let child = if let Some(child) = memo.get(&key) {
+                    if nodes[*child].basis_len != child_dimension {
+                        return Err("alpha chart identity changes basis dimension".into());
+                    }
+                    *child
+                } else {
+                    if nodes.len() == options.maximum_states {
+                        return Err(COMPUTE_DEADLINE.into());
+                    }
+                    let child = nodes.len();
+                    memo.insert(key, child);
+                    nodes.push(AlphaFamilyNode {
+                        time: next_time,
+                        chart: outcome.chart,
+                        basis_len: child_dimension,
+                        terminal: None,
+                        actions: vec![],
+                    });
+                    child
+                };
+                outcomes.push(AlphaEdge {
+                    observable_key: outcome.observable_key,
+                    duration: outcome.duration,
+                    child,
+                    entries: outcome.entries,
+                    reward_by_atom: outcome.reward_by_atom,
+                });
+            }
+            for (source, legal) in action.source_legal.iter().enumerate() {
+                // This is a numerical consistency rejection, not a proved
+                // probability enclosure. No row is silently renormalized.
+                if (*legal && (row_mass[source] - 1.0).abs() > 1e-10)
+                    || (!legal && (row_mass[source] != 0.0 || action.reward_by_atom[source] != 0.0))
+                {
+                    return Err("alpha action does not conserve legal source mass".into());
+                }
+            }
+            nodes[index].actions.push(AlphaFamilyAction {
+                key: action.key,
+                id: action.id,
+                source_legal: action.source_legal,
+                outcomes,
+                reward_by_atom: action.reward_by_atom,
+                local_error_by_atom: action.local_error_by_atom,
+            });
+        }
+        index += 1;
+    }
+    let mut order = (0..nodes.len())
+        .map(|i| Ok((i, nodes[i].time, model.intervention_rank(&nodes[i].chart)?)))
+        .collect::<Result<Vec<_>>>()?;
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    let mut depths = vec![0_usize; nodes.len()];
+    for (i, _, _) in order {
+        for edge in nodes[i].actions.iter().flat_map(|a| &a.outcomes) {
+            depths[i] = depths[i].max(depths[edge.child].checked_add(1).ok_or(COMPUTE_DEADLINE)?);
+        }
+        if depths[i] > options.maximum_depth {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+    }
+    let validated = std::sync::OnceLock::new();
+    let _ = validated.set(());
+    Ok(AlphaFamily {
+        model_version,
+        start,
+        end: options.end,
+        root: root.ok_or("missing alpha family root")?,
+        seeds: seed_indices,
+        nodes,
+        validated,
+    })
+}
+
+/// Regenerate all charts/actions/edges from K before trusting a persisted family.
+pub fn validate_alpha_family<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+    options: &SparseOptions,
+) -> Result<()> {
+    let seeds = family
+        .seeds
+        .iter()
+        .map(|seed| {
+            let node = family.nodes.get(*seed).ok_or("missing alpha family seed")?;
+            Ok((node.time, node.chart.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let actual = compile_alpha_domain(model, &seeds, options)?;
+    if serde_json::to_vec(family).map_err(|e| e.to_string())?
+        != serde_json::to_vec(&actual).map_err(|e| e.to_string())?
+    {
+        return Err("alpha family differs from complete joint operator".into());
+    }
+    let _ = family.validated.set(());
+    Ok(())
+}
+
+pub fn alpha_family_index<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+) -> Result<SparseIndex> {
+    if family.validated.get().is_none() || family.model_version != model.version()? {
+        return Err("alpha family has not been verified against this model".into());
+    }
+    let mut index = SparseIndex::new();
+    for (i, node) in family.nodes.iter().enumerate() {
+        if index
+            .insert(model.chart_key(node.time, &node.chart)?, i)
+            .is_some()
+        {
+            return Err("duplicate alpha family chart".into());
+        }
+    }
+    Ok(index)
+}
+
+fn alpha_dot(mass: &[f64], coefficients: &[f64]) -> Result<f64> {
+    let mut value = 0.0;
+    for (weight, coefficient) in mass.iter().zip(coefficients) {
+        value = finite(value + finite(weight * coefficient)?)?;
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod alpha_family_invariants {
+    use super::*;
+
+    // A fixed two-atom algebraic information tree; no market/exchange model.
+    struct SharedObservation {
+        belief_guard: bool,
+        dead_child: bool,
+        missing_operator: bool,
+        finite_enabled: bool,
+        missing_finite_terminal: bool,
+        rounded_row: bool,
+        large_terminal: bool,
+    }
+    fn identity() -> Vec<AlphaEntry> {
+        (0..2)
+            .map(|i| AlphaEntry {
+                source: i,
+                destination: i,
+                weight: 1.0,
+            })
+            .collect()
+    }
+    fn action(id: &str, chart: u8, reward: [f64; 2]) -> AlphaAction<u8> {
+        AlphaAction {
+            key: id.into(),
+            id: id.into(),
+            source_legal: vec![true, true],
+            reward_by_atom: reward.to_vec(),
+            local_error_by_atom: Some(vec![0.0; 2]),
+            outcomes: vec![AlphaOutcome {
+                observable_key: "same-observation".into(),
+                duration: 1.0,
+                chart,
+                entries: identity(),
+                reward_by_atom: vec![0.0; 2],
+            }],
+        }
+    }
+    impl AlphaInformationModel for SharedObservation {
+        type Chart = u8;
+        fn version(&self) -> Result<String> {
+            Ok(format!(
+                "fixed-tree-{}-{}-{}-{}-{}-{}-{}",
+                self.belief_guard,
+                self.dead_child,
+                self.missing_operator,
+                self.finite_enabled,
+                self.missing_finite_terminal,
+                self.rounded_row,
+                self.large_terminal
+            ))
+        }
+        fn basis_len(&self, _: &u8) -> Result<usize> {
+            Ok(2)
+        }
+        fn validate_chart(&self, _: f64, chart: &u8) -> Result<()> {
+            if *chart > 3 {
+                return Err("unknown fixed algebraic chart".into());
+            }
+            Ok(())
+        }
+        fn terminal(&self, _: f64, _: &u8) -> Result<AlphaTerminal> {
+            Ok(AlphaTerminal {
+                coefficients: vec![if self.large_terminal { 1e308 } else { 0.0 }; 2],
+                error_by_atom: Some(vec![0.0; 2]),
+            })
+        }
+        fn actions(&self, _: f64, _: f64, chart: &u8) -> Result<Vec<AlphaAction<u8>>> {
+            if self.missing_operator {
+                return Err("legal action lacks K support".into());
+            }
+            let mut actions = match chart {
+                0 if self.dead_child => {
+                    let mut split = action("split", 1, [4.0, 0.0]);
+                    split.outcomes[0].entries = vec![AlphaEntry {
+                        source: 0,
+                        destination: 0,
+                        weight: 1.0,
+                    }];
+                    split.outcomes.push(AlphaOutcome {
+                        observable_key: "dead-observation".into(),
+                        duration: 1.0,
+                        chart: 3,
+                        entries: vec![AlphaEntry {
+                            source: 1,
+                            destination: 1,
+                            weight: 1.0,
+                        }],
+                        reward_by_atom: vec![0.0; 2],
+                    });
+                    vec![split]
+                }
+                0 => vec![action("observe", 1, [0.0, 0.0])],
+                1 => vec![
+                    action("left", 2, [2.0, 0.0]),
+                    action("right", 2, [0.0, 3.0]),
+                ],
+                _ => vec![],
+            };
+            if self.rounded_row && *chart == 0 {
+                actions[0].outcomes[0].entries[0].weight = 1.0f64.next_down();
+            }
+            Ok(actions)
+        }
+        fn admissible(&self, _: f64, _: &u8, key: &str, mass: &[f64]) -> Result<bool> {
+            Ok(!self.belief_guard || key != "right" || mass[1] <= 0.6 * (mass[0] + mass[1]))
+        }
+        fn terminal_admissible(&self, _: f64, _: &u8, _: &[f64]) -> Result<bool> {
+            Ok(true)
+        }
+        fn intervention_rank(&self, _: &u8) -> Result<u64> {
+            Ok(0)
+        }
+        fn finite_mass_enclosure(
+            &self,
+            _: f64,
+            _: &u8,
+            mass: &[f64],
+        ) -> Result<Option<cell_enclosure::MassBox>> {
+            if !self.finite_enabled {
+                return Ok(None);
+            }
+            Ok(Some(cell_enclosure::normalized_mass_box(mass)?))
+        }
+        fn finite_admissible(
+            &self,
+            _: f64,
+            _: &u8,
+            key: &str,
+            mass: &cell_enclosure::MassBox,
+        ) -> Result<Option<cell_enclosure::Guard>> {
+            use cell_enclosure::Guard;
+            if !self.finite_enabled {
+                return Ok(None);
+            }
+            Ok(Some(
+                if !self.belief_guard || key != "right" || mass.probabilities[1].upper <= 0.6 {
+                    Guard::MustLegal
+                } else if mass.probabilities[1].lower > 0.6 {
+                    Guard::Illegal
+                } else {
+                    Guard::MayLegal
+                },
+            ))
+        }
+        fn finite_terminal_admissible(
+            &self,
+            _: f64,
+            _: &u8,
+            _: &cell_enclosure::MassBox,
+        ) -> Result<Option<cell_enclosure::Guard>> {
+            Ok((self.finite_enabled && !self.missing_finite_terminal)
+                .then_some(cell_enclosure::Guard::MustLegal))
+        }
+    }
+    fn options() -> SparseOptions {
+        SparseOptions {
+            end: 2.0,
+            maximum_states: 16,
+            maximum_actions: 4,
+            maximum_outcomes: 4,
+            maximum_depth: 4,
+        }
+    }
+    fn model() -> SharedObservation {
+        SharedObservation {
+            belief_guard: false,
+            dead_child: false,
+            missing_operator: false,
+            finite_enabled: false,
+            missing_finite_terminal: false,
+            rounded_row: false,
+            large_terminal: false,
+        }
+    }
+    #[test]
+    fn one_observation_selects_one_policy_for_all_atoms_and_new_beliefs() {
+        let model = model();
+        let family = compile_alpha_family(&model, 0.0, &0, &options()).unwrap();
+        let first = evaluate_alpha_family(&model, &family, family.root, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        // Hidden-state-wise optimization would incorrectly return 2.5.
+        assert_eq!(first.value, 1.5);
+        assert_eq!(first.alpha, vec![0.0, 3.0]);
+        let second = evaluate_alpha_family(&model, &family, family.root, &[0.9, 0.1], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.value, 1.8);
+        assert_eq!(second.alpha, vec![2.0, 0.0]);
+        assert!(first.error.is_none() && first.lower.is_none() && first.upper.is_none());
+        let scaled = evaluate_alpha_family(&model, &family, family.root, &[9.0, 1.0], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(scaled.value, 18.0);
+    }
+    #[test]
+    fn dynamic_guard_and_zero_mass_dead_child_do_not_expand_legal_domain() {
+        let guarded = SharedObservation {
+            belief_guard: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&guarded, 0.0, &0, &options()).unwrap();
+        let at_boundary = evaluate_alpha_family(&guarded, &family, 0, &[0.4, 0.6], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(at_boundary.alpha, vec![0.0, 3.0]);
+        let outside = evaluate_alpha_family(&guarded, &family, 0, &[0.2, 0.8], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outside.alpha, vec![2.0, 0.0]);
+        let dead = SharedObservation {
+            dead_child: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&dead, 0.0, &0, &options()).unwrap();
+        assert_eq!(
+            evaluate_alpha_family(&dead, &family, 0, &[1.0, 0.0], 16)
+                .unwrap()
+                .unwrap()
+                .value,
+            6.0
+        );
+        assert!(
+            evaluate_alpha_family(&dead, &family, 0, &[1.0, f64::MIN_POSITIVE], 16)
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
+    fn persisted_family_requires_same_kernel_and_complete_edges() {
+        let model = model();
+        let family = compile_alpha_domain(&model, &[(0.0, 0), (1.0, 3)], &options()).unwrap();
+        let bytes = serde_json::to_vec(&family).unwrap();
+        let restored: AlphaFamily<u8> = serde_json::from_slice(&bytes).unwrap();
+        assert!(evaluate_alpha_family(&model, &restored, 0, &[0.5, 0.5], 16).is_err());
+        validate_alpha_family(&model, &restored, &options()).unwrap();
+        let index = alpha_family_index(&model, &restored).unwrap();
+        assert!(index.contains_key(&model.chart_key(1.0, &3).unwrap()));
+        let mut forged: AlphaFamily<u8> = serde_json::from_slice(&bytes).unwrap();
+        forged.nodes[0].actions.clear();
+        assert!(validate_alpha_family(&model, &forged, &options()).is_err());
+        let mut forged: AlphaFamily<u8> = serde_json::from_slice(&bytes).unwrap();
+        forged.nodes[0].actions[0].outcomes[0].entries[0].weight = 0.5;
+        assert!(validate_alpha_family(&model, &forged, &options()).is_err());
+    }
+    #[test]
+    fn missing_operator_and_capacity_never_become_zero_opportunity_cost() {
+        let missing = SharedObservation {
+            missing_operator: true,
+            ..model()
+        };
+        assert!(compile_alpha_family(&missing, 0.0, &0, &options()).is_err());
+        let model = model();
+        let mut small = options();
+        small.maximum_states = 2;
+        assert!(compute_deadline(
+            &compile_alpha_family(&model, 0.0, &0, &small).unwrap_err()
+        ));
+        let family = compile_alpha_family(&model, 0.0, &0, &options()).unwrap();
+        assert!(compute_deadline(
+            &evaluate_alpha_family(&model, &family, 0, &[0.5, 0.5], 1).unwrap_err()
+        ));
+    }
+    #[test]
+    fn finite_alpha_bounds_share_observation_and_keep_production_error_unknown() {
+        let model = SharedObservation {
+            finite_enabled: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&model, 0.0, &0, &options()).unwrap();
+        let evaluated = evaluate_alpha_family(&model, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        let bound = evaluated.finite_bounds.unwrap();
+        assert_eq!(bound.target, AlphaFiniteTarget::RepresentedFiniteFamily);
+        assert!(bound.normalized_value.lower <= 1.5 && bound.normalized_value.upper >= 1.5);
+        assert!(bound.normalized_value.upper < 1.5 + 1e-12); // hidden-wise max would be 2.5
+        assert!(
+            evaluated.error.is_none() && evaluated.lower.is_none() && evaluated.upper.is_none()
+        );
+        let scaled = evaluate_alpha_family(&model, &family, 0, &[9.0, 1.0], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(scaled.value, 18.0);
+        let bound = scaled.finite_bounds.unwrap().normalized_value;
+        assert!(bound.lower <= 1.8 && bound.upper >= 1.8 && bound.upper < 1.8 + 1e-12);
+        // The four point visits consume the whole budget. Optional bounds must
+        // not silently double it or turn a successful point result into Err.
+        let limited = evaluate_alpha_family(&model, &family, 0, &[0.5, 0.5], 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(limited.value, 1.5);
+        assert!(limited.finite_bounds.is_none());
+        // A legitimate terminal value must survive the optional finite pass;
+        // the former dual evaluation formed 1e308 + 1e308 before subtracting.
+        let large_model = SharedObservation {
+            large_terminal: true,
+            ..model
+        };
+        let terminal = compile_alpha_family(&large_model, 2.0, &2, &options()).unwrap();
+        let large = evaluate_alpha_family(&large_model, &terminal, 0, &[1.0, 0.0], 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(large.value, 1e308);
+        let interval = large.finite_bounds.unwrap().normalized_value;
+        assert!(interval.lower <= 1e308 && interval.upper >= 1e308);
+    }
+    #[test]
+    fn finite_alpha_guard_boundary_and_missing_child_proof_preserve_point_value() {
+        let guarded = SharedObservation {
+            finite_enabled: true,
+            belief_guard: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&guarded, 0.0, &0, &options()).unwrap();
+        let interior = evaluate_alpha_family(&guarded, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        assert!(interior.finite_bounds.is_some());
+        let boundary = evaluate_alpha_family(&guarded, &family, 0, &[0.4, 0.6], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(boundary.alpha, vec![0.0, 3.0]);
+        assert!(boundary.finite_bounds.is_none());
+        let missing = SharedObservation {
+            finite_enabled: true,
+            missing_finite_terminal: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&missing, 0.0, &0, &options()).unwrap();
+        let result = evaluate_alpha_family(&missing, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.value, 1.5);
+        assert!(result.finite_bounds.is_none());
+    }
+    #[test]
+    fn finite_alpha_exact_conservation_and_zero_face_are_required() {
+        let rounded = SharedObservation {
+            finite_enabled: true,
+            rounded_row: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&rounded, 0.0, &0, &options()).unwrap();
+        let result = evaluate_alpha_family(&rounded, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        assert!(result.value.is_finite()); // old numerical consistency tolerance accepts row
+        assert!(result.finite_bounds.is_none()); // exact represented probability does not
+        let zero = SharedObservation {
+            finite_enabled: true,
+            dead_child: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&zero, 0.0, &0, &options()).unwrap();
+        let result = evaluate_alpha_family(&zero, &family, 0, &[1.0, 0.0], 16)
+            .unwrap()
+            .unwrap();
+        let bound = result.finite_bounds.unwrap().normalized_value;
+        assert!(bound.lower <= 6.0 && bound.upper >= 6.0);
+    }
+}
+struct AlphaWork {
+    node: usize,
+    mass: Vec<f64>,
+    next_action: usize,
+    current: Option<(usize, usize, Vec<f64>)>,
+    values: Vec<AlphaActionValue>,
+}
+fn alpha_work(node: usize, mass: Vec<f64>) -> AlphaWork {
+    AlphaWork {
+        node,
+        mass,
+        next_action: 0,
+        current: None,
+        values: vec![],
+    }
+}
+
+/// Evaluate the complete guarded family at arbitrary masses in this physical
+/// chart. A zero-mass edge requires no continuation; a positive-mass dead child
+/// makes that policy infeasible. No value is memoized by chart alone.
+/// Local error vectors alone are not a complete rounding/guard-boundary proof.
+/// The optional finite-bound pass traverses this SAME immutable family and
+/// verifies exact represented row conservation plus whole-box guards. Its
+/// normalized finite target is separate from `error/lower/upper`, which remain
+/// Unknown for the actual joint process.
+pub fn evaluate_alpha_family<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+    node: usize,
+    mass: &[f64],
+    maximum_evaluations: usize,
+) -> Result<Option<AlphaEvaluation>> {
+    let root_node = node;
+    if family.validated.get().is_none() || family.model_version != model.version()? {
+        return Err("alpha family has not been verified against this model".into());
+    }
+    let root = family
+        .nodes
+        .get(node)
+        .ok_or("unknown alpha evaluation chart")?;
+    alpha_vector(mass, root.basis_len, true)?;
+    if !mass.iter().any(|p| *p > 0.0) {
+        return Err("empty alpha evaluation mass".into());
+    }
+    if maximum_evaluations == 0 {
+        return Err(COMPUTE_DEADLINE.into());
+    }
+    let mut evaluations = 1_usize;
+    let mut stack = vec![alpha_work(node, mass.to_vec())];
+    loop {
+        let frame = stack.last_mut().ok_or("missing alpha evaluation frame")?;
+        let node = &family.nodes[frame.node];
+        let completed = if let Some(terminal) = &node.terminal {
+            if model.terminal_admissible(node.time, &node.chart, &frame.mass)? {
+                Some(Some(AlphaEvaluation {
+                    value: alpha_dot(&frame.mass, &terminal.coefficients)?,
+                    alpha: terminal.coefficients.clone(),
+                    choice: None,
+                    choice_key: None,
+                    actions: vec![],
+                    error: None,
+                    lower: None,
+                    upper: None,
+                    finite_bounds: None,
+                }))
+            } else {
+                Some(None)
+            }
+        } else if let Some((action_index, outcome_index, alpha)) = &mut frame.current {
+            let action = &node.actions[*action_index];
+            if *outcome_index == action.outcomes.len() {
+                frame.values.push(AlphaActionValue {
+                    key: action.key.clone(),
+                    id: action.id.clone(),
+                    value: alpha_dot(&frame.mass, alpha)?,
+                    alpha: alpha.clone(),
+                    error: None,
+                    lower: None,
+                    upper: None,
+                    finite_bounds: None,
+                });
+                frame.current = None;
+                None
+            } else {
+                let edge = &action.outcomes[*outcome_index];
+                let mut child_mass = vec![0.0; family.nodes[edge.child].basis_len];
+                for entry in &edge.entries {
+                    let weight = finite(frame.mass[entry.source] * entry.weight)?;
+                    if frame.mass[entry.source] > 0.0 && weight == 0.0 {
+                        return Err("alpha propagation underflows positive physical support".into());
+                    }
+                    child_mass[entry.destination] = finite(child_mass[entry.destination] + weight)?;
+                }
+                for (coefficient, reward) in alpha.iter_mut().zip(&edge.reward_by_atom) {
+                    *coefficient = finite(*coefficient + reward)?;
+                }
+                *outcome_index += 1;
+                if child_mass.iter().any(|p| *p > 0.0) {
+                    evaluations = evaluations.checked_add(1).ok_or(COMPUTE_DEADLINE)?;
+                    if evaluations > maximum_evaluations {
+                        return Err(COMPUTE_DEADLINE.into());
+                    }
+                    stack.push(alpha_work(edge.child, child_mass));
+                }
+                None
+            }
+        } else if frame.next_action < node.actions.len() {
+            let index = frame.next_action;
+            frame.next_action += 1;
+            let action = &node.actions[index];
+            if !frame
+                .mass
+                .iter()
+                .zip(&action.source_legal)
+                .any(|(p, legal)| *p > 0.0 && !legal)
+                && model.admissible(node.time, &node.chart, &action.key, &frame.mass)?
+            {
+                frame.current = Some((index, 0, action.reward_by_atom.clone()));
+            }
+            None
+        } else {
+            let best = frame
+                .values
+                .iter()
+                .max_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.key.cmp(&a.key)));
+            Some(best.map(|best| AlphaEvaluation {
+                value: best.value,
+                alpha: best.alpha.clone(),
+                choice: Some(best.id.clone()),
+                choice_key: Some(best.key.clone()),
+                actions: frame.values.clone(),
+                error: None,
+                lower: None,
+                upper: None,
+                finite_bounds: None,
+            }))
+        };
+        if let Some(completed) = completed {
+            stack.pop();
+            let Some(parent) = stack.last_mut() else {
+                let mut completed = completed;
+                if let Some(value) = completed.as_mut() {
+                    if let Some(bounds) = evaluate_finite_alpha_bounds(
+                        model,
+                        family,
+                        root_node,
+                        mass,
+                        maximum_evaluations.saturating_sub(evaluations),
+                    )? {
+                        value.finite_bounds = Some(AlphaFiniteBounds {
+                            target: AlphaFiniteTarget::RepresentedFiniteFamily,
+                            normalized_value: bounds.value,
+                        });
+                        for action in &mut value.actions {
+                            action.finite_bounds =
+                                bounds
+                                    .actions
+                                    .get(&action.key)
+                                    .copied()
+                                    .map(|normalized_value| AlphaFiniteBounds {
+                                        target: AlphaFiniteTarget::RepresentedFiniteFamily,
+                                        normalized_value,
+                                    });
+                        }
+                    }
+                }
+                return Ok(completed);
+            };
+            if let Some(child) = completed {
+                let (action, next_outcome, alpha) = parent
+                    .current
+                    .as_mut()
+                    .ok_or("missing alpha parent continuation")?;
+                let edge = &family.nodes[parent.node].actions[*action].outcomes[*next_outcome - 1];
+                for entry in &edge.entries {
+                    alpha[entry.source] = finite(
+                        alpha[entry.source]
+                            + finite(entry.weight * child.alpha[entry.destination])?,
+                    )?;
+                }
+            } else {
+                parent.current = None;
+            }
+        }
+    }
+}
+
+struct FiniteAlphaNode {
+    value: cell_enclosure::Interval,
+    actions: std::collections::BTreeMap<String, cell_enclosure::Interval>,
+}
+enum FiniteAlphaResult {
+    Known(FiniteAlphaNode),
+    Infeasible,
+    Unidentified,
+}
+struct FiniteAlphaActionWork {
+    action: usize,
+    outcome: usize,
+    children: Vec<cell_enclosure::Interval>,
+    pending_probability: cell_enclosure::Interval,
+}
+struct FiniteAlphaWork {
+    node: usize,
+    mass: cell_enclosure::MassBox,
+    support: Vec<bool>,
+    next_action: usize,
+    current: Option<FiniteAlphaActionWork>,
+    values: std::collections::BTreeMap<String, cell_enclosure::Interval>,
+}
+fn finite_alpha_work(node: usize, mass: cell_enclosure::MassBox) -> Result<FiniteAlphaWork> {
+    Ok(FiniteAlphaWork {
+        node,
+        support: mass.possible_support()?,
+        mass,
+        next_action: 0,
+        current: None,
+        values: std::collections::BTreeMap::new(),
+    })
+}
+
+/// Algebra-only condition for the represented binary transition matrix. This
+/// does not normalize a nearly stochastic matrix or certify how it was built.
+fn finite_alpha_conserved(action: &AlphaFamilyAction, frame: &FiniteAlphaWork) -> Result<bool> {
+    use cell_enclosure::{Interval, MassBox};
+    for (source, possible) in frame.support.iter().enumerate() {
+        if !possible {
+            continue;
+        }
+        if !action.source_legal[source] {
+            return Ok(false);
+        }
+        let probabilities = action
+            .outcomes
+            .iter()
+            .flat_map(|edge| &edge.entries)
+            .filter(|entry| entry.source == source)
+            .map(|entry| Interval::point(entry.weight))
+            .collect::<Vec<_>>();
+        // Compile already checked positivity and dimensions. Failure here is
+        // a non-unit EXACT binary sum, so a finite proof is unavailable even
+        // when the old floating tolerance accepted the approximation.
+        if (MassBox { probabilities }).validate().is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn finite_alpha_child<C>(
+    family: &AlphaFamily<C>,
+    frame: &FiniteAlphaWork,
+    edge: &AlphaEdge,
+) -> Result<(cell_enclosure::Interval, Option<cell_enclosure::MassBox>)> {
+    use cell_enclosure::{Interval, conditional_mass_box, mass_box_extrema};
+    let dimension = family.nodes[edge.child].basis_len;
+    let mut masses = Vec::with_capacity(dimension);
+    let mut source_totals = vec![Interval::point(0.0); frame.mass.probabilities.len()];
+    for destination in 0..dimension {
+        let mut coefficients = vec![Interval::point(0.0); frame.mass.probabilities.len()];
+        for entry in edge
+            .entries
+            .iter()
+            .filter(|entry| entry.destination == destination && frame.support[entry.source])
+        {
+            // Entries are unique per (source,destination) on this observation.
+            coefficients[entry.source] = Interval::point(entry.weight);
+            source_totals[entry.source] =
+                source_totals[entry.source].add(Interval::point(entry.weight))?;
+        }
+        let value = mass_box_extrema(&frame.mass, &coefficients)?;
+        masses.push(Interval {
+            lower: value.lower.max(0.0),
+            upper: value.upper.min(1.0),
+        });
+    }
+    let probability = mass_box_extrema(&frame.mass, &source_totals)?;
+    let probability = Interval {
+        lower: probability.lower.max(0.0),
+        upper: probability.upper.min(1.0),
+    };
+    if probability.upper == 0.0 {
+        return Ok((probability, None));
+    }
+    Ok((probability, conditional_mass_box(&masses)?))
+}
+
+fn finite_alpha_action_value(
+    frame: &FiniteAlphaWork,
+    action: &AlphaFamilyAction,
+    children: &[cell_enclosure::Interval],
+) -> Result<cell_enclosure::Interval> {
+    use cell_enclosure::{Interval, MassBox, mass_box_extrema};
+    let mut by_source = Vec::with_capacity(frame.support.len());
+    for (source, possible) in frame.support.iter().enumerate() {
+        if !possible {
+            by_source.push(Interval::point(0.0));
+            continue;
+        }
+        let mut probabilities = Vec::new();
+        let mut values = Vec::new();
+        let mut reward = Interval::point(action.reward_by_atom[source]);
+        for (edge, child) in action.outcomes.iter().zip(children) {
+            reward = reward.add(Interval::point(edge.reward_by_atom[source]))?;
+            for entry in edge.entries.iter().filter(|entry| entry.source == source) {
+                probabilities.push(Interval::point(entry.weight));
+                values.push(*child);
+            }
+        }
+        by_source.push(reward.add(mass_box_extrema(&MassBox { probabilities }, &values)?)?);
+    }
+    mass_box_extrema(&frame.mass, &by_source)
+}
+
+/// The second pass is deliberately private and only called by the existing
+/// evaluator. It shares the validated graph, action identities, observation
+/// partition, terminal coefficients and capacity discipline with the point
+/// pass. No new model, interpolation, policy graph or hidden-wise max is built.
+fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+    root: usize,
+    mass: &[f64],
+    maximum_evaluations: usize,
+) -> Result<Option<FiniteAlphaNode>> {
+    use cell_enclosure::{Guard, Interval, mass_box_extrema, normalized_mass_box};
+    if maximum_evaluations == 0 {
+        return Ok(None);
+    }
+    let root_node = &family.nodes[root];
+    let Some(initial) = model.finite_mass_enclosure(root_node.time, &root_node.chart, mass)? else {
+        return Ok(None);
+    };
+    initial.validate()?;
+    let exact_input = normalized_mass_box(mass)?;
+    if initial.probabilities.len() != root_node.basis_len
+        || initial
+            .probabilities
+            .iter()
+            .zip(&exact_input.probabilities)
+            .any(|(claimed, actual)| claimed.lower > actual.lower || claimed.upper < actual.upper)
+    {
+        return Err("finite alpha mass enclosure does not cover normalized binary input".into());
+    }
+    let mut evaluations = 1usize;
+    let mut stack = vec![finite_alpha_work(root, initial)?];
+    loop {
+        let frame = stack.last_mut().ok_or("missing finite alpha frame")?;
+        let node = &family.nodes[frame.node];
+        let completed = if let Some(terminal) = &node.terminal {
+            match model.finite_terminal_admissible(node.time, &node.chart, &frame.mass)? {
+                Some(Guard::MustLegal) => Some(FiniteAlphaResult::Known(FiniteAlphaNode {
+                    value: mass_box_extrema(
+                        &frame.mass,
+                        &terminal
+                            .coefficients
+                            .iter()
+                            .copied()
+                            .map(Interval::point)
+                            .collect::<Vec<_>>(),
+                    )?,
+                    actions: std::collections::BTreeMap::new(),
+                })),
+                Some(Guard::Illegal) => Some(FiniteAlphaResult::Infeasible),
+                Some(Guard::MayLegal) | None => Some(FiniteAlphaResult::Unidentified),
+            }
+        } else if frame.current.is_some() {
+            let current = frame
+                .current
+                .as_ref()
+                .ok_or("missing finite alpha action")?;
+            let action = &node.actions[current.action];
+            if current.outcome == action.outcomes.len() {
+                let value = finite_alpha_action_value(frame, action, &current.children)?;
+                frame.values.insert(action.key.clone(), value);
+                frame.current = None;
+                None
+            } else {
+                let edge = &action.outcomes[current.outcome];
+                let (probability, child) = finite_alpha_child(family, frame, edge)?;
+                let current = frame
+                    .current
+                    .as_mut()
+                    .ok_or("missing finite alpha action")?;
+                current.outcome += 1;
+                current.pending_probability = probability;
+                if let Some(child) = child {
+                    evaluations = evaluations.checked_add(1).ok_or(COMPUTE_DEADLINE)?;
+                    if evaluations > maximum_evaluations {
+                        return Ok(None);
+                    }
+                    stack.push(finite_alpha_work(edge.child, child)?);
+                } else {
+                    current.children.push(Interval::point(0.0));
+                }
+                None
+            }
+        } else if frame.next_action < node.actions.len() {
+            let action_index = frame.next_action;
+            frame.next_action += 1;
+            let action = &node.actions[action_index];
+            match model.finite_admissible(node.time, &node.chart, &action.key, &frame.mass)? {
+                Some(Guard::Illegal) => None,
+                Some(Guard::MustLegal) => {
+                    if !finite_alpha_conserved(action, frame)? {
+                        Some(FiniteAlphaResult::Unidentified)
+                    } else {
+                        frame.current = Some(FiniteAlphaActionWork {
+                            action: action_index,
+                            outcome: 0,
+                            children: vec![],
+                            pending_probability: Interval::point(0.0),
+                        });
+                        None
+                    }
+                }
+                Some(Guard::MayLegal) | None => Some(FiniteAlphaResult::Unidentified),
+            }
+        } else if frame.values.is_empty() {
+            Some(FiniteAlphaResult::Infeasible)
+        } else {
+            Some(FiniteAlphaResult::Known(FiniteAlphaNode {
+                value: Interval {
+                    lower: frame
+                        .values
+                        .values()
+                        .map(|v| v.lower)
+                        .fold(f64::NEG_INFINITY, f64::max),
+                    upper: frame
+                        .values
+                        .values()
+                        .map(|v| v.upper)
+                        .fold(f64::NEG_INFINITY, f64::max),
+                },
+                actions: std::mem::take(&mut frame.values),
+            }))
+        };
+        if let Some(completed) = completed {
+            stack.pop();
+            let Some(parent) = stack.last_mut() else {
+                return Ok(match completed {
+                    FiniteAlphaResult::Known(value) => Some(value),
+                    FiniteAlphaResult::Infeasible | FiniteAlphaResult::Unidentified => None,
+                });
+            };
+            match completed {
+                FiniteAlphaResult::Known(child) => parent
+                    .current
+                    .as_mut()
+                    .ok_or("missing finite alpha parent")?
+                    .children
+                    .push(child.value),
+                FiniteAlphaResult::Unidentified => return Ok(None),
+                FiniteAlphaResult::Infeasible => {
+                    if parent
+                        .current
+                        .as_ref()
+                        .ok_or("missing finite alpha parent")?
+                        .pending_probability
+                        .lower
+                        <= 0.0
+                    {
+                        // A dead child possible only on part of this box changes
+                        // the feasible policy set; no whole-box proof yet.
+                        return Ok(None);
+                    }
+                    parent.current = None;
+                }
+            }
+        }
+    }
+}
+
+/// Exact dynamic programming on the supplied finite observable transition
+/// graph; no convex interpolation and no hidden-state-specific maximization.
+/// Different action/outcome holding times are evaluated at their own times.
+/// Error recursion is epsilon(s,a) + E[B(next)] followed by the legal-action
+/// maximum: it is the random-step expected accumulated Bellman error, not a
+/// deterministic horizon/review ratio. Continuous-event quadrature and kernel
+/// compression must supply their own conditional local errors.
+///
+/// Only reachable states are materialized. Exhausting a declared capacity
+/// returns an explicit error without discarding actions, lots or outcomes.
+pub fn solve_sparse<M: SparseInformationModel>(
+    model: &M,
+    start: f64,
+    initial: &M::State,
+    options: &SparseOptions,
+) -> Result<SparseSolution<M::State>> {
+    solve_sparse_domain(model, &[(start, initial.clone())], options)
+}
+/// Build one shared closed support from several observable seeds, preserving
+/// all legal actions. This lets full/restricted/gated continuations cover
+/// exactly the same posterior nodes without rebuilding each root separately.
+pub fn solve_sparse_domain<M: SparseInformationModel>(
+    model: &M,
+    seeds: &[(f64, M::State)],
+    options: &SparseOptions,
+) -> Result<SparseSolution<M::State>> {
+    let start = seeds
+        .iter()
+        .map(|(t, _)| *t)
+        .min_by(f64::total_cmp)
+        .ok_or("empty sparse continuation seed domain")?;
+    if !start.is_finite()
+        || !options.end.is_finite()
+        || start > options.end
+        || !(options.end - start).is_finite()
+        || options.maximum_states == 0
+        || options.maximum_actions == 0
+        || options.maximum_outcomes == 0
+        || options.maximum_depth == 0
+    {
+        return Err("invalid sparse Bellman horizon/capacity".into());
+    }
+    let model_version = model.version()?;
+    if model_version.is_empty() {
+        return Err("empty sparse model identity".into());
+    }
+    let mut builder = SparseBuilder {
+        model,
+        options,
+        nodes: Vec::new(),
+        depths: Vec::new(),
+        memo: std::collections::BTreeMap::new(),
+    };
+    let mut root = None;
+    for (time, initial) in seeds {
+        if !time.is_finite() || *time < start || *time > options.end {
+            return Err("sparse seed outside fixed horizon".into());
+        }
+        let index = builder.visit(*time, initial, 0)?;
+        if *time == start && root.is_none() {
+            root = Some(index);
+        }
+    }
+    let root = root.ok_or("missing sparse root")?;
+    let nodes = builder
+        .nodes
+        .into_iter()
+        .map(|node| node.ok_or_else(|| "unfinished sparse Bellman node".to_owned()))
+        .collect::<Result<_>>()?;
+    Ok(SparseSolution {
+        model_version,
+        start,
+        end: options.end,
+        root,
+        nodes,
+    })
+}
+/// Validate a reusable, closed finite observable-state domain against the
+/// actual immutable kernel. Every action and successor is regenerated; claimed
+/// values, error propagation, legal maxima, and review counts are recomputed.
+/// No stored scalar or hash is accepted as a mathematical certificate. This
+/// verifies the finite kernel only; a None operator error remains unknown.
+pub fn validate_sparse<M: SparseInformationModel>(
+    model: &M,
+    solution: &SparseSolution<M::State>,
+    options: &SparseOptions,
+) -> Result<SparseIndex> {
+    if solution.model_version != model.version()?
+        || solution.end != options.end
+        || !solution.start.is_finite()
+        || !solution.end.is_finite()
+        || solution.start > solution.end
+        || solution.root >= solution.nodes.len()
+        || solution.nodes.is_empty()
+        || !(solution.end - solution.start).is_finite()
+        || options.maximum_states == 0
+        || options.maximum_actions == 0
+        || options.maximum_outcomes == 0
+        || options.maximum_depth == 0
+    {
+        return Err("sparse continuation model, horizon or root mismatch".into());
+    }
+    if solution.nodes.len() > options.maximum_states {
+        return Err(COMPUTE_DEADLINE.into());
+    }
+    let mut index = SparseIndex::new();
+    for (i, node) in solution.nodes.iter().enumerate() {
+        if !node.time.is_finite() || node.time < solution.start || node.time > solution.end {
+            return Err("sparse continuation node outside fixed horizon".into());
+        }
+        model.validate_state(node.time, &node.state)?;
+        if index
+            .insert(model.state_key(node.time, &node.state)?, i)
+            .is_some()
+        {
+            return Err("duplicate sparse continuation state".into());
+        }
+    }
+    if solution.nodes[solution.root].time != solution.start {
+        return Err("sparse continuation root time mismatch".into());
+    }
+    for node in &solution.nodes {
+        let expected = if node.time == solution.end {
+            let terminal = model.terminal(node.time, &node.state)?;
+            finite(terminal.value)?;
+            sparse_interval(terminal.value, terminal.error)?;
+            SparseNode {
+                time: node.time,
+                state: node.state.clone(),
+                value: terminal.value,
+                error: terminal.error,
+                choice: None,
+                actions: vec![],
+                maximum_expected_reviews: 0.0,
+            }
+        } else {
+            let actions = model.actions(node.time, solution.end - node.time, &node.state)?;
+            if actions.len() > options.maximum_actions {
+                return Err(COMPUTE_DEADLINE.into());
+            }
+            if actions.is_empty() {
+                return Err("empty sparse continuation legal set".into());
+            }
+            let rank = model.intervention_rank(&node.state)?;
+            let mut ids = std::collections::BTreeSet::new();
+            let mut values = Vec::with_capacity(actions.len());
+            for action in actions {
+                if action.outcomes.len() > options.maximum_outcomes {
+                    return Err(COMPUTE_DEADLINE.into());
+                }
+                if action.id.is_empty()
+                    || !ids.insert(action.id.clone())
+                    || action.outcomes.is_empty()
+                {
+                    return Err("invalid sparse continuation action".into());
+                }
+                let mut probability = 0.0;
+                let mut probability_lower = 0.0;
+                for outcome in &action.outcomes {
+                    if !outcome.probability.is_finite()
+                        || outcome.probability < 0.0
+                        || !outcome.duration.is_finite()
+                        || outcome.duration < 0.0
+                        || !outcome.reward.is_finite()
+                    {
+                        return Err("invalid sparse continuation outcome".into());
+                    }
+                    probability += outcome.probability;
+                    probability_lower =
+                        sparse_nonnegative_sum(probability_lower, outcome.probability, false)?;
+                }
+                if !probability.is_finite() || (probability - 1.0).abs() > 1e-12 {
+                    return Err("sparse continuation mass is not conserved".into());
+                }
+                let mut value = 0.0;
+                let mut error = sparse_error(action.local_error)?;
+                let mut reviews = 1.0;
+                let mut successors = Vec::new();
+                for outcome in action.outcomes {
+                    if outcome.probability == 0.0 {
+                        continue;
+                    }
+                    let time = node.time + outcome.duration;
+                    if time > solution.end
+                        || !time.is_finite()
+                        || (outcome.duration > 0.0 && time <= node.time)
+                        || (outcome.duration == 0.0
+                            && model.intervention_rank(&outcome.state)? >= rank)
+                    {
+                        return Err("sparse continuation violates causal time/rank".into());
+                    }
+                    let next = *index.get(&model.state_key(time, &outcome.state)?).ok_or(
+                        "sparse continuation domain is not closed under its legal actions",
+                    )?;
+                    let child = &solution.nodes[next];
+                    let mass = outcome.probability / probability;
+                    sparse_accumulate(
+                        &mut value,
+                        &mut error,
+                        mass,
+                        outcome.reward,
+                        child.value,
+                        child.error,
+                    )?;
+                    sparse_accumulate_reviews(
+                        &mut reviews,
+                        outcome.probability,
+                        probability_lower,
+                        child.maximum_expected_reviews,
+                    )?;
+                    successors.push(next);
+                }
+                let value = finite(value)?;
+                let (lower, upper) = sparse_interval(value, error)?;
+                values.push(SparseActionValue {
+                    id: action.id,
+                    value,
+                    error,
+                    lower,
+                    upper,
+                    maximum_expected_reviews: finite(reviews)?,
+                    successors,
+                });
+            }
+            let best = values
+                .iter()
+                .max_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.id.cmp(&a.id)))
+                .ok_or("missing sparse continuation maximum")?;
+            let value = best.value;
+            let choice = Some(best.id.clone());
+            let error = values
+                .iter()
+                .try_fold(0.0_f64, |b, a| a.error.map(|e| b.max(e)));
+            sparse_interval(value, error)?;
+            let reviews = values
+                .iter()
+                .map(|a| a.maximum_expected_reviews)
+                .fold(0.0, f64::max);
+            SparseNode {
+                time: node.time,
+                state: node.state.clone(),
+                value,
+                error,
+                choice,
+                actions: values,
+                maximum_expected_reviews: reviews,
+            }
+        };
+        if serde_json::to_vec(node).map_err(|e| e.to_string())?
+            != serde_json::to_vec(&expected).map_err(|e| e.to_string())?
+        {
+            return Err("sparse continuation Bellman values or certificates mismatch".into());
+        }
+    }
+    // A closed certificate must also fit the declared longest causal path,
+    // even when supplied externally instead of produced by this solver.
+    let mut order = Vec::with_capacity(solution.nodes.len());
+    for (i, node) in solution.nodes.iter().enumerate() {
+        order.push((i, node.time, model.intervention_rank(&node.state)?));
+    }
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    let mut depths = vec![0_usize; solution.nodes.len()];
+    for (i, _, _) in order {
+        let depth = solution.nodes[i]
+            .actions
+            .iter()
+            .flat_map(|a| &a.successors)
+            .map(|next| depths[*next].checked_add(1).ok_or(COMPUTE_DEADLINE))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        if depth > options.maximum_depth {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        depths[i] = depth;
+    }
+    Ok(index)
+}
+
+struct SparseBuilder<'a, M: SparseInformationModel> {
+    model: &'a M,
+    options: &'a SparseOptions,
+    nodes: Vec<Option<SparseNode<M::State>>>,
+    /// Longest remaining causal path from an already solved node.
+    depths: Vec<usize>,
+    memo: std::collections::BTreeMap<(u64, Vec<u8>), usize>,
+}
+fn sparse_error(error: Option<f64>) -> Result<Option<f64>> {
+    if error.is_some_and(|value| !value.is_finite() || value < 0.0) {
+        return Err("invalid conditional sparse Bellman error".into());
+    }
+    Ok(error)
+}
+/// Outward bounds for the actual floating Bellman accumulation. The kernel
+/// owns normalization/operator error; this covers reward+value, multiply, sum
+/// and the propagation of already certified child errors.
+fn sparse_accumulate(
+    value: &mut f64,
+    error: &mut Option<f64>,
+    mass: f64,
+    reward: f64,
+    child: f64,
+    child_error: Option<f64>,
+) -> Result<()> {
+    let previous = *value;
+    let addition = finite(reward + child)?;
+    let product = finite(mass * addition)?;
+    *value = finite(previous + product)?;
+    *error = match (*error, child_error) {
+        (Some(local), Some(future)) => {
+            let lower =
+                finite(previous + finite(mass * addition.next_down())?.next_down())?.next_down();
+            let upper = finite(previous + finite(mass * addition.next_up())?.next_up())?.next_up();
+            let roundoff = finite((*value - lower).abs().max((upper - *value).abs()))?.next_up();
+            let propagated = finite(mass * future)?.next_up();
+            Some(finite(finite(local + propagated)?.next_up() + roundoff)?.next_up())
+        }
+        _ => None,
+    };
+    Ok(())
+}
+fn sparse_interval(value: f64, error: Option<f64>) -> Result<(Option<f64>, Option<f64>)> {
+    match sparse_error(error)? {
+        Some(error) => Ok((
+            Some(finite(finite(value - error)?.next_down())?),
+            Some(finite(finite(value + error)?.next_up())?),
+        )),
+        None => Ok((None, None)),
+    }
+}
+/// Directed nonnegative addition without inflating an exactly represented sum.
+/// With large=max(a,b), sum-large is exact by Sterbenz's lemma: both lie
+/// within a factor of two. Comparing that difference with small determines
+/// the rounding direction, including subnormal operands.
+fn sparse_nonnegative_sum(a: f64, b: f64, upward: bool) -> Result<f64> {
+    if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
+        return Err("invalid sparse count accumulation".into());
+    }
+    let sum = finite(a + b)?;
+    let remainder = sum - a.max(b);
+    let small = a.min(b);
+    finite(if upward && remainder < small {
+        sum.next_up()
+    } else if !upward && remainder > small {
+        sum.next_down()
+    } else {
+        sum
+    })
+}
+/// Count the complete conditional review tree using an upper bound on each
+/// exact normalized weight. Rounded Bellman weights alone can understate the
+/// count, even when their floating sum happens to equal one.
+fn sparse_accumulate_reviews(
+    reviews: &mut f64,
+    weight: f64,
+    weight_sum_lower: f64,
+    child_reviews: f64,
+) -> Result<()> {
+    if !weight.is_finite()
+        || weight < 0.0
+        || !weight_sum_lower.is_finite()
+        || weight_sum_lower <= 0.0
+        || !child_reviews.is_finite()
+        || child_reviews < 0.0
+    {
+        return Err("invalid sparse review count weights".into());
+    }
+    if weight == 0.0 || child_reviews == 0.0 {
+        return Ok(());
+    }
+    let mass_upper = if weight_sum_lower == 1.0 {
+        weight.min(1.0)
+    } else {
+        finite(weight / weight_sum_lower)?.next_up().min(1.0)
+    };
+    let future = if mass_upper == 1.0 {
+        child_reviews
+    } else if child_reviews == 1.0 {
+        mass_upper
+    } else {
+        finite(finite(mass_upper * child_reviews)?.next_up())?
+    };
+    *reviews = sparse_nonnegative_sum(*reviews, future, true)?;
+    Ok(())
+}
+struct SparseFrame<S> {
+    index: usize,
+    time: f64,
+    state: S,
+    depth: usize,
+    rank: u64,
+    remaining: std::vec::IntoIter<SparseAction<S>>,
+    current: Option<SparseEvaluation<S>>,
+    values: Vec<SparseActionValue>,
+}
+struct SparseEvaluation<S> {
+    action: SparseAction<S>,
+    probability: f64,
+    probability_lower: f64,
+    outcome: usize,
+    value: f64,
+    error: Option<f64>,
+    reviews: f64,
+    successors: Vec<usize>,
+}
+impl<M: SparseInformationModel> SparseBuilder<'_, M> {
+    fn begin(
+        &mut self,
+        time: f64,
+        state: &M::State,
+        depth: usize,
+    ) -> Result<(usize, Option<SparseFrame<M::State>>)> {
+        if depth > self.options.maximum_depth {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        self.model.validate_state(time, state)?;
+        let key = self.model.state_key(time, state)?;
+        if let Some(index) = self.memo.get(&key) {
+            if self.nodes[*index].is_none() {
+                return Err("sparse Bellman causal cycle".into());
+            }
+            if depth
+                .checked_add(self.depths[*index])
+                .is_none_or(|total| total > self.options.maximum_depth)
+            {
+                return Err(COMPUTE_DEADLINE.into());
+            }
+            return Ok((*index, None));
+        }
+        if self.nodes.len() >= self.options.maximum_states {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        let index = self.nodes.len();
+        self.memo.insert(key, index);
+        self.nodes.push(None);
+        self.depths.push(0);
+        if time == self.options.end {
+            let terminal = self.model.terminal(time, state)?;
+            finite(terminal.value)?;
+            sparse_interval(terminal.value, terminal.error)?;
+            self.nodes[index] = Some(SparseNode {
+                time,
+                state: state.clone(),
+                value: terminal.value,
+                error: sparse_error(terminal.error)?,
+                choice: None,
+                actions: Vec::new(),
+                maximum_expected_reviews: 0.0,
+            });
+            return Ok((index, None));
+        }
+        let actions = self.model.actions(time, self.options.end - time, state)?;
+        if actions.len() > self.options.maximum_actions {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        if actions.is_empty() {
+            return Err("empty sparse legal action domain".into());
+        }
+        let rank = self.model.intervention_rank(state)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for action in &actions {
+            if action.outcomes.len() > self.options.maximum_outcomes {
+                return Err(COMPUTE_DEADLINE.into());
+            }
+            if action.id.is_empty() || !ids.insert(action.id.clone()) || action.outcomes.is_empty()
+            {
+                return Err("invalid sparse action identity/outcome domain".into());
+            }
+        }
+        Ok((
+            index,
+            Some(SparseFrame {
+                index,
+                time,
+                state: state.clone(),
+                depth,
+                rank,
+                values: Vec::with_capacity(actions.len()),
+                remaining: actions.into_iter(),
+                current: None,
+            }),
+        ))
+    }
+    fn visit(&mut self, time: f64, state: &M::State, depth: usize) -> Result<usize> {
+        let (root, frame) = self.begin(time, state, depth)?;
+        // Legal long event chains use a bounded heap stack rather than
+        // overflowing the process stack before the declared capacity.
+        let mut stack: Vec<_> = frame.into_iter().collect();
+        while let Some(mut frame) = stack.pop() {
+            if frame.current.is_none() {
+                let Some(action) = frame.remaining.next() else {
+                    self.finish(frame)?;
+                    continue;
+                };
+                let mut probability = 0.0;
+                let mut probability_lower = 0.0;
+                for outcome in &action.outcomes {
+                    if !outcome.probability.is_finite()
+                        || outcome.probability < 0.0
+                        || !outcome.duration.is_finite()
+                        || outcome.duration < 0.0
+                        || !outcome.reward.is_finite()
+                    {
+                        return Err("nonfinite or negative sparse outcome".into());
+                    }
+                    probability += outcome.probability;
+                    probability_lower =
+                        sparse_nonnegative_sum(probability_lower, outcome.probability, false)?;
+                }
+                // Normalize only partition roundoff, never missing positive
+                // mass or an invented continuation/exit for lost outcomes.
+                if !probability.is_finite() || (probability - 1.0).abs() > 1e-12 {
+                    return Err("sparse observable outcomes do not conserve probability".into());
+                }
+                frame.current = Some(SparseEvaluation {
+                    error: sparse_error(action.local_error)?,
+                    action,
+                    probability,
+                    probability_lower,
+                    outcome: 0,
+                    value: 0.0,
+                    reviews: 1.0,
+                    successors: Vec::new(),
+                });
+            }
+            let current = frame.current.as_mut().ok_or("missing sparse action")?;
+            let Some(outcome) = current.action.outcomes.get(current.outcome) else {
+                let evaluated = frame.current.take().ok_or("missing sparse action")?;
+                let value = finite(evaluated.value)?;
+                let reviews = finite(evaluated.reviews)?;
+                let (lower, upper) = sparse_interval(value, evaluated.error)?;
+                frame.values.push(SparseActionValue {
+                    id: evaluated.action.id,
+                    value,
+                    error: evaluated.error,
+                    lower,
+                    upper,
+                    maximum_expected_reviews: reviews,
+                    successors: evaluated.successors,
+                });
+                stack.push(frame);
+                continue;
+            };
+            if outcome.probability == 0.0 {
+                current.outcome += 1;
+                stack.push(frame);
+                continue;
+            }
+            let next_time = frame.time + outcome.duration;
+            if next_time > self.options.end
+                || !next_time.is_finite()
+                || (outcome.duration > 0.0 && next_time <= frame.time)
+                || (outcome.duration == 0.0
+                    && self.model.intervention_rank(&outcome.state)? >= frame.rank)
+            {
+                return Err("sparse outcome violates fixed horizon or impulse rank".into());
+            }
+            let (next, pending) = self.begin(
+                next_time,
+                &outcome.state,
+                frame.depth.checked_add(1).ok_or(COMPUTE_DEADLINE)?,
+            )?;
+            if let Some(pending) = pending {
+                stack.push(frame);
+                stack.push(pending);
+                continue;
+            }
+            let child = self.nodes[next]
+                .as_ref()
+                .ok_or("missing sparse successor")?;
+            let mass = outcome.probability / current.probability;
+            sparse_accumulate(
+                &mut current.value,
+                &mut current.error,
+                mass,
+                outcome.reward,
+                child.value,
+                child.error,
+            )?;
+            sparse_accumulate_reviews(
+                &mut current.reviews,
+                outcome.probability,
+                current.probability_lower,
+                child.maximum_expected_reviews,
+            )?;
+            current.successors.push(next);
+            current.outcome += 1;
+            stack.push(frame);
+        }
+        Ok(root)
+    }
+    fn finish(&mut self, frame: SparseFrame<M::State>) -> Result<()> {
+        // No convexity or continuity of the belief-dependent legal set is
+        // assumed: every node obtains its exact current legal actions.
+        let best = frame
+            .values
+            .iter()
+            .max_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.id.cmp(&a.id)))
+            .ok_or("missing sparse maximum")?;
+        let value = best.value;
+        let choice = Some(best.id.clone());
+        let error = frame
+            .values
+            .iter()
+            .try_fold(0.0_f64, |bound, action| action.error.map(|e| bound.max(e)));
+        sparse_interval(value, error)?;
+        let maximum_expected_reviews = frame
+            .values
+            .iter()
+            .map(|action| action.maximum_expected_reviews)
+            .fold(0.0, f64::max);
+        let remaining_depth = frame
+            .values
+            .iter()
+            .flat_map(|action| &action.successors)
+            .map(|next| self.depths[*next].checked_add(1).ok_or(COMPUTE_DEADLINE))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        if frame
+            .depth
+            .checked_add(remaining_depth)
+            .is_none_or(|total| total > self.options.maximum_depth)
+        {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        self.depths[frame.index] = remaining_depth;
+        self.nodes[frame.index] = Some(SparseNode {
+            time: frame.time,
+            state: frame.state,
+            value,
+            error,
+            choice,
+            actions: frame.values,
+            maximum_expected_reviews,
+        });
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Jump {
     pub intensity: f64,
@@ -112,6 +2189,14 @@ pub trait InformationModel {
         Ok(true)
     }
     fn terminal(&self, time: f64, state: &State) -> Result<f64>;
+    /// Certified resolved wealth for stopping now under the actual exit
+    /// contract g, including outstanding execution and disposal risk. The
+    /// terminal value at T does not establish this at an earlier time.
+    /// None leaves stopping wealth unidentified; protective actions remain
+    /// available through their ordinary feasible continuation values.
+    fn stopping_value(&self, _time: f64, _state: &State) -> Result<Option<f64>> {
+        Ok(None)
+    }
     /// A resolved boundary value, or None for an interior point. Reaching an
     /// artificial truncation edge does not itself create a boundary value.
     fn boundary(&self, time: f64, state: &State) -> Result<Option<f64>>;
@@ -305,15 +2390,23 @@ pub enum ErrorSource {
     /// a fixed-T window ending at T truncates no horizon, but the explicit
     /// step's at-most-one-event approximation is not exact. `money ≥ bound`.
     MultiEventStep { bound: f64 },
-    /// A bound the solver cannot compute (statistical, structural, ...),
-    /// declared by the release. Must be strictly positive: a declared zero is
-    /// indistinguishable from an unknown written as zero.
+    /// A release-declared estimate with provenance, not a checked proof.
+    /// Hash and description alone cannot certify the bound's hypotheses or
+    /// scope. Must be strictly positive; zero cannot stand for unknown.
     Declared {
         evidence_sha256: String,
         description: String,
     },
 }
 impl ErrorTerm {
+    /// Whether this source establishes a mathematical upper bound within
+    /// its stated scope. Mesh differences and a declaration's hash/text do
+    /// not prove a bound. The multi-event theorem covers only evolution of
+    /// the same finite mesh chain, not interpolation, action scope or model
+    /// error; ErrorBudget validates that it occupies only event_tail.
+    pub fn certifies_upper_bound(&self) -> bool {
+        self.validate().is_ok() && matches!(self.source, ErrorSource::MultiEventStep { .. })
+    }
     pub fn validate(&self) -> Result<()> {
         if !self.money.is_finite() || self.money < 0.0 {
             return Err("error term is not a finite nonnegative money amount".into());
@@ -445,16 +2538,26 @@ impl ErrorBudget {
     pub fn unknown_terms(&self) -> Vec<&'static str> {
         self.terms()
             .into_iter()
-            .filter_map(|(name, term)| term.is_none().then_some(name))
+            .filter_map(|(name, term)| {
+                (name != "event_tail"
+                    || term
+                        .as_ref()
+                        .is_none_or(|term| !term.certifies_upper_bound()))
+                .then_some(name)
+            })
             .collect()
     }
-    /// Known terms must be valid; unknown terms are allowed (they block new
-    /// risk at decision time instead).
+    /// Supplied estimates must be structurally valid. Missing or unproven
+    /// terms remain unknown for admission even when diagnostics carry money.
     pub fn validate(&self) -> Result<()> {
         for (name, term) in self.terms() {
             if let Some(term) = term {
                 term.validate()
                     .map_err(|e| format!("invalid error certificate: {name}: {e}"))?;
+                if name != "event_tail" && matches!(term.source, ErrorSource::MultiEventStep { .. })
+                {
+                    return Err(format!("multi-event theorem cannot certify {name}"));
+                }
             }
         }
         Ok(())
@@ -476,14 +2579,29 @@ impl ErrorBudget {
             _ => true,
         }
     }
-    /// Sum of all terms: a bound on the error of one action value Q, or None
-    /// when any term is unknown.
-    pub fn total(&self) -> Option<f64> {
+    /// Sum of supplied numerical/declared estimates for diagnostics only.
+    /// This does not establish an admission bound, even if every term is
+    /// present and the observed mesh difference is zero.
+    pub fn estimated_total(&self) -> Option<f64> {
+        self.validate().ok()?;
         let mut total = 0.0;
         for (_, term) in self.terms() {
             total += term.as_ref()?.money;
         }
         total.is_finite().then_some(total)
+    }
+    /// Certified upper bound on one action value, or None if any component
+    /// is unknown or merely empirical. The current source variants provide
+    /// no general theorem for interpolation, scope, or statistical/model
+    /// error, so a complete set of estimates alone cannot authorize risk.
+    pub fn total(&self) -> Option<f64> {
+        self.validate().ok()?;
+        for (_, term) in self.terms() {
+            if !term.as_ref()?.certifies_upper_bound() {
+                return None;
+            }
+        }
+        self.estimated_total()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,6 +2637,71 @@ fn is_zero(value: &u64) -> bool {
 fn is_zero_f64(value: &f64) -> bool {
     *value == 0.0
 }
+/// Count weak compositions of at most `cells` into `dimensions` entries.
+/// The omitted last posterior mass receives the unused cells.
+fn simplex_count(cells: usize, dimensions: usize) -> Result<usize> {
+    let n = cells
+        .checked_add(dimensions)
+        .ok_or("simplex cardinality overflow")?;
+    let k = cells.min(dimensions);
+    let mut count = 1_u128;
+    for i in 1..=k {
+        count = count
+            .checked_mul((n - k + i) as u128)
+            .ok_or("simplex cardinality overflow")?
+            / i as u128;
+        if count > usize::MAX as u128 {
+            return Err("simplex cardinality overflow".into());
+        }
+    }
+    Ok(count as usize)
+}
+
+/// Colexicographic rank: the first posterior coordinate varies fastest.
+/// Unlike a rectangular index, every stored vertex has total mass <= one.
+fn simplex_rank(cells: usize, digits: &[usize]) -> Result<usize> {
+    let mut remaining = cells;
+    let mut rank = 0usize;
+    for d in (1..=digits.len()).rev() {
+        let digit = digits[d - 1];
+        if digit > remaining {
+            return Err("lattice point outside posterior simplex".into());
+        }
+        let skipped = simplex_count(remaining, d)?
+            .checked_sub(simplex_count(remaining - digit, d)?)
+            .ok_or("simplex rank underflow")?;
+        rank = rank.checked_add(skipped).ok_or("simplex rank overflow")?;
+        remaining -= digit;
+    }
+    Ok(rank)
+}
+
+fn simplex_digits(cells: usize, dimensions: usize, mut rank: usize) -> Result<Vec<usize>> {
+    if rank >= simplex_count(cells, dimensions)? {
+        return Err("simplex index outside domain".into());
+    }
+    let mut remaining = cells;
+    let mut digits = vec![0; dimensions];
+    for d in (1..=dimensions).rev() {
+        let count = simplex_count(remaining, d)?;
+        let mut lo = 0usize;
+        let mut hi = remaining;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let skipped = count - simplex_count(remaining - mid, d)?;
+            if skipped <= rank {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        rank -= count - simplex_count(remaining - lo, d)?;
+        digits[d - 1] = lo;
+        remaining -= lo;
+    }
+    Ok(digits)
+}
+
 impl Domain {
     pub fn size(&self) -> Result<usize> {
         if self.modes == 0 || self.maximum_nodes == 0 || self.axes.is_empty() {
@@ -544,7 +2727,6 @@ impl Domain {
                 }
             }
         }
-        let mut n = self.modes;
         for axis in &self.axes {
             if axis.len() < 2
                 || axis.iter().any(|x| !x.is_finite())
@@ -552,6 +2734,20 @@ impl Domain {
             {
                 return Err("invalid continuous-state mesh".into());
             }
+        }
+        let posterior_nodes = if self.simplex_prefix == 0 {
+            1
+        } else {
+            simplex_count(self.axes[0].len() - 1, self.simplex_prefix)?
+        };
+        let mut n = self
+            .modes
+            .checked_mul(posterior_nodes)
+            .ok_or("mesh cardinality overflow")?;
+        if n > self.maximum_nodes {
+            return Err("continuous-state capacity exceeded".into());
+        }
+        for axis in self.axes.iter().skip(self.simplex_prefix) {
             n = n
                 .checked_mul(axis.len())
                 .ok_or("mesh cardinality overflow")?;
@@ -571,15 +2767,22 @@ impl Domain {
             return Err("mesh index outside domain".into());
         }
         let mut digit = index / self.modes;
-        let coordinates = self
-            .axes
-            .iter()
-            .map(|axis| {
-                let value = axis[digit % axis.len()];
-                digit /= axis.len();
-                value
-            })
-            .collect();
+        let mut coordinates = Vec::with_capacity(self.axes.len());
+        if self.simplex_prefix > 0 {
+            let cells = self.axes[0].len() - 1;
+            let count = simplex_count(cells, self.simplex_prefix)?;
+            for (d, k) in simplex_digits(cells, self.simplex_prefix, digit % count)?
+                .into_iter()
+                .enumerate()
+            {
+                coordinates.push(self.axes[d][k]);
+            }
+            digit /= count;
+        }
+        for axis in self.axes.iter().skip(self.simplex_prefix) {
+            coordinates.push(axis[digit % axis.len()]);
+            digit /= axis.len();
+        }
         Ok(State {
             mode: index % self.modes,
             coordinates,
@@ -719,12 +2922,10 @@ impl Domain {
         breaks.sort_by(f64::total_cmp);
         breaks.dedup();
         let mut vertices = std::collections::BTreeMap::<usize, f64>::new();
-        let mut full_stride = self.modes;
-        for _ in 0..d {
-            full_stride = full_stride
-                .checked_mul(cells + 1)
-                .ok_or("simplex stride overflow")?;
-        }
+        let full_stride = self
+            .modes
+            .checked_mul(simplex_count(cells, d)?)
+            .ok_or("simplex stride overflow")?;
         // An interval whose vertex (implicit coordinate included) does not
         // sum to c selects some point u + j twice or never: that happens
         // only between two cumulative fractions that coincide in exact
@@ -743,8 +2944,7 @@ impl Domain {
             if mass == 0.0 {
                 continue;
             }
-            let mut index = state.mode;
-            let mut stride = self.modes;
+            let mut digits = Vec::with_capacity(d);
             let mut total = 0;
             for i in 0..=d {
                 let a = cumulative[i];
@@ -757,8 +2957,7 @@ impl Domain {
                 }
                 total += vertex;
                 if i < d {
-                    index += vertex * stride;
-                    stride *= cells + 1;
+                    digits.push(vertex);
                 }
             }
             if total != cells {
@@ -768,6 +2967,7 @@ impl Domain {
                 dropped += mass;
                 continue;
             }
+            let index = state.mode + self.modes * simplex_rank(cells, &digits)?;
             *vertices.entry(index).or_default() += mass;
         }
         // Likewise a consistent vertex whose whole weight is below the
@@ -937,6 +3137,7 @@ struct CachedNode {
 /// One outcome of a same-time intervention, checked and located on the
 /// mesh: its interpolation stencil, or off the mesh where the model lets the
 /// action be dropped there.
+#[cfg(any(feature = "offline-model-tools", test))]
 enum PreparedOutcome {
     OnMesh {
         probability: f64,
@@ -947,6 +3148,7 @@ enum PreparedOutcome {
 }
 /// A node's same-time intervention with every outcome prepared (law,
 /// normalization and rank checked once).
+#[cfg(any(feature = "offline-model-tools", test))]
 struct PreparedIntervention {
     outcomes: Vec<PreparedOutcome>,
 }
@@ -1329,30 +3531,74 @@ fn row(
         if factor.loadings[..simplex].iter().any(|u| *u != 0.0) {
             return Err("common factor on a posterior coordinate".into());
         }
+        // A1–D2 review, A1: a destination off the mesh in some loaded
+        // coordinate is valued by positive interpolation, which is monotone
+        // but not consistent: with u = (1, 1), spacings h and 2h and
+        // φ = (x − y)², the chain gives σ² at the origin for every h while
+        // σ²/2·(u·∇)²φ = 0. At a mesh node (the solve) the step must
+        // therefore reach a point that is a mesh level (or the virtual node
+        // beyond a truncated end) of every loaded coordinate at once: the
+        // smallest common step along ±u (a wide stencil on commensurate
+        // meshes, e.g. 2h for spacings h and 2h). Then no interpolation
+        // enters, the first moment is 0 and the second σ²·u·uᵀ exactly, and
+        // the local error is σ²(h₊ − h₋)/6·(u·∇)³φ + O(h²). Without a common
+        // level the mesh is refused: the generator must align its meshes (or
+        // remove the redundant coordinate). Off the mesh (online hold values
+        // of the released V̂) the destination is interpolated as before:
+        // that operator is V̂'s own, not a discretization claim.
+        let loaded: Vec<usize> = (0..domain.axes.len())
+            .filter(|d| factor.loadings[*d] != 0.0)
+            .collect();
+        let on_mesh = loaded
+            .iter()
+            .all(|d| domain.axes[*d].contains(&state.coordinates[*d]));
+        let levels = |d: usize, u: f64| -> Vec<f64> {
+            let axis = &domain.axes[d];
+            let x = state.coordinates[d];
+            let n = axis.len();
+            let mut out: Vec<f64> = if u > 0.0 {
+                axis.iter()
+                    .filter(|v| **v > x)
+                    .map(|v| (*v - x) / u.abs())
+                    .collect()
+            } else {
+                axis.iter()
+                    .rev()
+                    .filter(|v| **v < x)
+                    .map(|v| (x - *v) / u.abs())
+                    .collect()
+            };
+            if out.is_empty() && cut(d) && n >= 2 {
+                if u > 0.0 && x == axis[n - 1] {
+                    out.push((axis[n - 1] - axis[n - 2]) / u.abs());
+                } else if u < 0.0 && x == axis[0] {
+                    out.push((axis[1] - axis[0]) / u.abs());
+                }
+            }
+            out
+        };
         let mut steps = [f64::INFINITY; 2];
         for (k, sign) in [-1.0_f64, 1.0].into_iter().enumerate() {
-            for (d, axis) in domain.axes.iter().enumerate() {
-                let u = factor.loadings[d] * sign;
-                if u == 0.0 {
-                    continue;
-                }
-                let x = state.coordinates[d];
-                let n = axis.len();
-                let distance = if u > 0.0 {
-                    axis.iter()
-                        .find(|v| **v > x)
-                        .map(|v| *v - x)
-                        .or_else(|| (cut(d) && x == axis[n - 1]).then(|| axis[n - 1] - axis[n - 2]))
-                } else {
-                    axis.iter()
-                        .rev()
-                        .find(|v| **v < x)
-                        .map(|v| x - *v)
-                        .or_else(|| (cut(d) && x == axis[0]).then(|| axis[1] - axis[0]))
-                }
-                .ok_or("outward generator at unresolved truncation boundary")?;
-                steps[k] = steps[k].min(distance / u.abs());
+            let per_axis: Vec<Vec<f64>> = loaded
+                .iter()
+                .map(|d| levels(*d, factor.loadings[*d] * sign))
+                .collect();
+            if per_axis.iter().any(|l| l.is_empty()) {
+                return Err("outward generator at unresolved truncation boundary".into());
             }
+            steps[k] = if on_mesh {
+                let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
+                per_axis[0]
+                    .iter()
+                    .copied()
+                    .find(|s| per_axis[1..].iter().all(|l| l.iter().any(|t| same(*s, *t))))
+                    .ok_or(
+                        "common factor has no common mesh level along its direction \
+                         (off-mesh interpolation is inconsistent): align the meshes",
+                    )?
+            } else {
+                per_axis.iter().map(|l| l[0]).fold(f64::INFINITY, f64::min)
+            };
         }
         let (down, up) = (steps[0], steps[1]);
         if !(down.is_finite() && up.is_finite() && down > 0.0 && up > 0.0) {
@@ -1360,7 +3606,7 @@ fn row(
         }
         for (step, sign) in [(down, -1.0_f64), (up, 1.0)] {
             let intensity = finite(factor.variance / (step * (down + up)))?;
-            let destination = State {
+            let mut destination = State {
                 mode: state.mode,
                 coordinates: state
                     .coordinates
@@ -1369,6 +3615,20 @@ fn row(
                     .map(|(x, u)| x + sign * step * u)
                     .collect(),
             };
+            // The common level exactly (no rounding residue that would
+            // reintroduce an interpolation stencil).
+            if on_mesh {
+                for d in &loaded {
+                    let y = destination.coordinates[*d];
+                    if let Some(v) = domain.axes[*d]
+                        .iter()
+                        .copied()
+                        .find(|v| (v - y).abs() <= 1e-9 * v.abs().max(y.abs()).max(1e-300))
+                    {
+                        destination.coordinates[*d] = v;
+                    }
+                }
+            }
             if domain.exits(&destination, truncated)? {
                 exits.push((intensity, destination));
             } else {
@@ -1441,9 +3701,8 @@ pub struct ExitAxis {
     pub upper_sealed: bool,
     pub controlled: bool,
 }
-/// Bound on the probability of leaving the mesh through a truncated end
-/// before the horizon, and the value amplitude it multiplies (see
-/// [`exit_bound`]).
+/// Exit diagnostic under the supplied drift/variance/amplitude hypotheses.
+/// A scan at finite mesh nodes does not prove those hypotheses globally.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExitBound {
@@ -1481,14 +3740,14 @@ impl ExitBound {
         let tau = (self.end - time).max(0.0);
         let mut total = 0.0;
         for axis in &self.axes {
-            if axis.drift_up == 0.0 && axis.drift_down == 0.0 && axis.variance == 0.0 {
-                continue;
-            }
             let Some(x) = state.coordinates.get(axis.axis).copied() else {
                 return 1.0;
             };
             if axis.controlled || !x.is_finite() || x < axis.lower || x > axis.upper {
                 return 1.0;
+            }
+            if axis.drift_up == 0.0 && axis.drift_down == 0.0 && axis.variance == 0.0 {
+                continue;
             }
             for (r, drift, sealed) in [
                 (axis.upper - x, axis.drift_up, axis.upper_sealed),
@@ -1534,18 +3793,13 @@ impl ExitBound {
         Ok(())
     }
 }
-/// The truncation exit bound of `value` (a solution of `model`): `None`
-/// when the model has no truncated axis. The generator bounds are maxima
-/// over every viable mesh node, slice time and action (flows, scheduled
-/// batches; an intervention that moves a truncated axis marks it
-/// controlled), the amplitude spans the released values and the exit
-/// values one end cell beyond every truncated end, and the probability is
-/// the largest [`ExitBound::probability_at`] over the nodes and slice times,
-/// capped at [`EXIT_PROBABILITY_LIMIT`]. The truncation error at a state x
-/// with exit probability P_x is at most P_x × amplitude (the value with and
-/// without the truncation differ only on paths that exit, by at most the
-/// amplitude there); the budget term is `probability × amplitude`, valid
-/// wherever P_x ≤ `probability` (`ErrorBudget::covers`).
+/// Sampled truncation diagnostic: finite mesh nodes and released slice
+/// times supply drift/variance maxima and sampled value amplitude. The
+/// maximal inequality is valid only if those quantities bound the entire
+/// stopped process and outside continuation; a finite scan does not prove
+/// this for arbitrary nonlinear coefficients, controlled impulses or the
+/// unresolved outside tail. TruncationExtension therefore remains an
+/// estimate and cannot authorize risk through ErrorBudget::total.
 pub fn exit_bound(
     model: &impl InformationModel,
     value: &ValueFunction,
@@ -2324,6 +4578,157 @@ impl ValueFunction {
     }
 }
 
+/// The continuation used by every Q in a decision report. These labels describe
+/// the comparison, and do not certify its model or executable policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionContinuation {
+    JointGated,
+    DenseUnconstrained,
+    DenseRestricted,
+    DenseGated,
+    Boundary,
+}
+
+pub(crate) fn required_report_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionCandidateBound {
+    /// Full action key, including its duration/sequence when applicable.
+    pub key: String,
+    #[serde(deserialize_with = "required_report_option")]
+    pub estimate: Option<f64>,
+    /// Upper bound for the declared continuation, never a finite-coefficient
+    /// bound promoted to the continuous physical problem.
+    #[serde(deserialize_with = "required_report_option")]
+    pub upper: Option<f64>,
+    /// Whether this evaluation was eligible for this decision's selection.
+    /// This does not assert exchange authorization or production qualification.
+    pub selectable: bool,
+}
+
+/// Candidate comparison and omitted-action uncertainty are separate from the
+/// paired V-W advantage and from the random-review residual ledger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionErrorReport {
+    pub continuation: DecisionContinuation,
+    pub candidates: Vec<DecisionCandidateBound>,
+    /// None when the selected exit/boundary has different continuation
+    /// semantics from the evaluated candidates.
+    #[serde(deserialize_with = "required_report_option")]
+    pub chosen_candidate: Option<String>,
+    #[serde(deserialize_with = "required_report_option")]
+    pub chosen_executable_lower: Option<f64>,
+    /// max_a Q_upper(a) - J_lower(chosen), rounded upwards, over ALL reported
+    /// candidates. Unknown if any upper or the same-semantics policy lower is
+    /// absent. This is not a global optimality or production certificate.
+    #[serde(deserialize_with = "required_report_option")]
+    pub candidate_gap: Option<f64>,
+    #[serde(deserialize_with = "required_report_option")]
+    pub candidate_gap_unknown: Option<String>,
+    /// No full lawful-action coverage verifier exists; current construction
+    /// always leaves this unknown, including for a single supplied candidate.
+    #[serde(deserialize_with = "required_report_option")]
+    pub scope_gap: Option<f64>,
+    pub omissions: Vec<String>,
+}
+
+impl DecisionErrorReport {
+    pub(crate) fn from_bounds(
+        continuation: DecisionContinuation,
+        candidates: Vec<DecisionCandidateBound>,
+        chosen_candidate: Option<String>,
+        chosen_executable_lower: Option<f64>,
+        omissions: Vec<String>,
+    ) -> Result<Self> {
+        let mut keys = std::collections::BTreeSet::new();
+        for candidate in &candidates {
+            if candidate.key.is_empty()
+                || !keys.insert(&candidate.key)
+                || candidate
+                    .estimate
+                    .into_iter()
+                    .chain(candidate.upper)
+                    .any(|v| !v.is_finite())
+            {
+                return Err("invalid decision candidate report".into());
+            }
+        }
+        if chosen_executable_lower.is_some_and(|v| !v.is_finite())
+            || omissions.is_empty()
+            || omissions.iter().any(String::is_empty)
+        {
+            return Err("invalid decision bound or missing scope explanation".into());
+        }
+        let chosen = chosen_candidate
+            .as_ref()
+            .and_then(|key| candidates.iter().find(|c| &c.key == key));
+        if chosen_candidate.is_some() && chosen.is_none_or(|c| !c.selectable)
+            || chosen_executable_lower.is_some() && chosen.is_none()
+            || chosen
+                .and_then(|c| c.upper)
+                .zip(chosen_executable_lower)
+                .is_some_and(|(upper, lower)| lower > upper)
+        {
+            return Err("decision lower bound has no matching selectable candidate".into());
+        }
+        let (candidate_gap, candidate_gap_unknown) = if candidates.is_empty() {
+            (
+                None,
+                Some("no candidate comparison at this boundary".into()),
+            )
+        } else if chosen.is_none() {
+            (
+                None,
+                Some("selected exit has no same-continuation candidate bound".into()),
+            )
+        } else if chosen_executable_lower.is_none() {
+            (
+                None,
+                Some("selected executable-policy lower bound is unknown".into()),
+            )
+        } else if candidates.iter().any(|c| c.upper.is_none()) {
+            (
+                None,
+                Some("at least one candidate Q upper bound is unknown".into()),
+            )
+        } else {
+            let upper = candidates
+                .iter()
+                .filter_map(|c| c.upper)
+                .max_by(f64::total_cmp)
+                .ok_or("empty candidate upper bound")?;
+            let gap = cell_enclosure::Interval::point(upper)
+                .sub(cell_enclosure::Interval::point(
+                    chosen_executable_lower.ok_or("missing chosen lower")?,
+                ))?
+                .upper
+                .max(0.0);
+            (Some(gap), None)
+        };
+        Ok(Self {
+            continuation,
+            candidates,
+            chosen_candidate,
+            chosen_executable_lower,
+            candidate_gap,
+            candidate_gap_unknown,
+            scope_gap: None,
+            omissions,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Decision {
     pub time: f64,
@@ -2336,15 +4741,15 @@ pub struct Decision {
     /// Q̂(S,a) − Ŵ(S). `None` when the baseline itself is chosen or no
     /// supported restricted value was given.
     pub advantage: Option<f64>,
-    /// Bound B_V + B_W on |Â − A| used by the gate (value budget plus the
-    /// restricted value's budget, in money); `None` when either is
-    /// unknown. Numerical terms are estimates (see `ErrorBudget`).
+    /// Certified B_V + B_W for the paired advantage, or None when a
+    /// component is missing or only supported by empirical estimates.
     pub epsilon_a: Option<f64>,
-    /// One-step residual ρ = T(t, x) − max_b Q̂_T(t, x, b) of the ranking
-    /// table T (Û, else Ŵ, else V̂) at the decided state: what the greedy
-    /// policy loses against T at this review (see
-    /// `ValueFunction::decide`). `None` where T has no support or no bound
-    /// B_V + B_W is known.
+    /// Required in serialized decisions; legacy output without a scope report
+    /// cannot silently acquire a new completeness claim.
+    pub error_report: DecisionErrorReport,
+    /// Algebraic residual rho = T - Qhat_T of the numerical candidate.
+    /// Cumulative error at random review times and an unresolved stopping
+    /// shortfall are separate; this is not a global policy-loss certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual: Option<f64>,
     /// The ranking was not identified before the value window (lead not
@@ -2774,6 +5179,13 @@ impl ValueFunction {
                 next_review: end,
                 advantage: None,
                 epsilon_a: None,
+                error_report: DecisionErrorReport::from_bounds(
+                    DecisionContinuation::Boundary,
+                    vec![],
+                    None,
+                    None,
+                    vec!["boundary value supplies no full lawful-action coverage proof".into()],
+                )?,
                 residual: None,
                 unidentified: false,
             });
@@ -2822,7 +5234,13 @@ impl ValueFunction {
                 // functions' state-truncation budgets cover this state. A known
                 // scalar total alone does not extend a certificate beyond its
                 // declared exit-probability domain.
-                if !self.error.covers(time, state) || !wfn.error.covers(time, state) {
+                let certified_v = self.error.total()?;
+                let certified_w = wfn.error.total()?;
+                if v < certified_v
+                    || w < certified_w
+                    || !self.error.covers(time, state)
+                    || !wfn.error.covers(time, state)
+                {
                     return None;
                 }
                 let paired = v + w;
@@ -2907,11 +5325,31 @@ impl ValueFunction {
             // nominally known V-W advantage is insufficient to trust the
             // policy ranking. Fall back to W below, which admits no risk.
             if u.error.total().is_some() && u.error.covers(time, state) {
-                // Online half of the erosion (third review, see `Gated`): a is
-                // admitted at x only if every stencil node u of x admits it at
-                // every admission layer τ of t, m(τ, u, a) > B, besides the
-                // margin test at x above. Every admission Û counts on near x
-                // then passes this test (the lemma at `Gated`).
+                // Online half of the erosion (third review, see `Gated`;
+                // A1–D2 review, A4): a is admitted at x iff every stencil
+                // node u of x admits it at every admission layer τ of t,
+                // m(τ, u, a) > B (plus the far-horizon charge before the
+                // window). No test at x itself: a pointwise test at x can
+                // refuse inside a cell whose nodes and centre all admit
+                // (m(x) = ε − M[x(x − h/2)(x − h)]² passes at 0, h/2, h and
+                // fails between), and Û, interpolating node values that all
+                // count on a, would then count on a refused action. With the
+                // admission a function of the stencil alone, every action Û
+                // counts on at x passes online (lemma at `Gated`) with no
+                // claim about inf over the cell of m: the admitted policy
+                // class is cell-constant by definition, and U ≥ W holds by
+                // inclusion (never adding risk stays feasible).
+                admitted.clear();
+                for (c, value, _, ok) in &candidates {
+                    let name = id(c).ok_or("candidate without an action identity")?;
+                    if *ok
+                        && value.is_finite()
+                        && name != gate.baseline
+                        && (gate.increases_risk)(&name)?
+                    {
+                        admitted.insert(name);
+                    }
+                }
                 let layers = admission_layers(self, time, false);
                 let nodes: Vec<State> = self
                     .domain
@@ -2938,7 +5376,11 @@ impl ValueFunction {
                             gate.baseline,
                             gate.increases_risk,
                         )?;
-                        admitted.retain(|name| margins.get(name).is_some_and(|m| *m - e > 0.0));
+                        admitted.retain(|name| {
+                            margins
+                                .get(name)
+                                .is_some_and(|m| *m - e - gate.far_penalty > 0.0)
+                        });
                     }
                 }
                 let ranked =
@@ -2964,26 +5406,16 @@ impl ValueFunction {
             choice_set = candidates.clone();
             best = select(&choice_set, &|_, _| false)?;
         }
-        // Greedy residual (fifth review). For any policy π that takes a_k at
-        // the reviews t_k, U(t_0, x_0) − J^π(t_0, x_0) = E Σ_k [T(t_k, x_k) −
-        // Q_T(t_k, x_k, a_k)] for the table T it ranks with (telescoping the
-        // continuation; the model error of Q̂_T against Q_T is what the
-        // budgets estimate). A sup-norm bound on T − U does not bound that
-        // sum: off the mesh T interpolates node values of different actions
-        // and over-states max_b Q̂_T at x (a static axis between a node where
-        // a cycle pays and one where it does not: every turn loses). With
-        // D = B_V + B_W, the session's reviews keep Σ_k ρ_k^+ ≤ D only if
-        // each review is charged against what earlier reviews left: a
-        // per-review allowance D·dt/(end − start) does not bound the sum when
-        // events trigger many reviews within one step (2000 reviews in a
-        // 10 s session with 0.1 s steps would allow 20·D). The kernel keeps
-        // the ledger (`ResidualLedger`, persisted, not reset by restart or
-        // model switch); a review is certified only if ρ ≤ the remaining
-        // budget. One that is not adds no risk and takes the safe exit, the
-        // no-new-risk intervention of the largest exit value
-        // Σ p·(reward + terminal(t, destination)) (the close-out law, no
-        // interpolated continuation); without one, the best no-new-risk
-        // candidate of T.
+        // Greedy residual at the actual random review times. For a ranking
+        // table T, exact one-step Q_T, integrable rewards and a justified
+        // stopping value, telescoping gives T(t0,x0)-J =
+        // E sum_k [T(tk,xk)-Q_T(tk,xk,ak)] plus terminal/exit mismatch.
+        // The observed rho = T-Qhat_T is only an algebraic diagnostic:
+        // sup E sum_k |Qhat_T-Q_T| and any stopping shortfall are separate
+        // proof obligations. A fixed T/dt count cannot bound event-triggered
+        // reviews, and a persistent ledger of rho+ alone proves no global
+        // performance bound. Unproven error sources leave epsilon unknown
+        // and block new risk; protection remains independently feasible.
         // Identification before the window (review of #130): the chosen
         // candidate must lead every other candidate the same selection
         // could have taken by more than the ranking margin of its table.
@@ -3024,8 +5456,11 @@ impl ValueFunction {
                 let mut worth = 0.0;
                 let mut closed = true;
                 for (probability, destination, reward) in &action.outcomes {
-                    match model.terminal(time, destination) {
-                        Ok(close) if close.is_finite() => worth += probability * (reward + close),
+                    if *probability == 0.0 {
+                        continue;
+                    }
+                    match model.stopping_value(time, destination)? {
+                        Some(close) if close.is_finite() => worth += probability * (reward + close),
                         _ => closed = false,
                     }
                 }
@@ -3071,6 +5506,44 @@ impl ValueFunction {
             .fold(f64::NEG_INFINITY, f64::max);
         let (index, value, _) = best.ok_or("no admissible online action")?;
         finite(value)?;
+        let gated_table = gate.gated.is_some_and(|u| std::ptr::eq(table, u));
+        let report_candidates = choice_set
+            .iter()
+            .enumerate()
+            .map(|(i, (choice, estimate, review, supported))| {
+                let name = id(choice).ok_or("candidate without an action identity")?;
+                let risky = name != gate.baseline && (gate.increases_risk)(&name)?;
+                Ok(DecisionCandidateBound {
+                    key: serde_json::to_string(&(choice, review, i)).map_err(|e| e.to_string())?,
+                    estimate: (*supported && estimate.is_finite()).then_some(*estimate),
+                    // A table-wide value error does not establish a bound on
+                    // each online action or its executable stopping policy.
+                    upper: None,
+                    selectable: *supported
+                        && estimate.is_finite()
+                        && (!risky || gated_table && admitted.contains(&name)),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let chosen_candidate = exit.is_none().then(|| report_candidates[index].key.clone());
+        let error_report = DecisionErrorReport::from_bounds(
+            if std::ptr::eq(table, self) {
+                DecisionContinuation::DenseUnconstrained
+            } else if gated_table {
+                DecisionContinuation::DenseGated
+            } else {
+                DecisionContinuation::DenseRestricted
+            },
+            report_candidates,
+            chosen_candidate,
+            None,
+            vec![
+                "supplied model flows, batches and interventions only; full price/quantity/layer action coverage is unverified".into(),
+                "flows use the numerical review step; omitted review times have no Q upper bound".into(),
+                "unsupported batches may be absent; unsupported or admission-excluded listed candidates remain explicit and have no inferred upper bound".into(),
+                "dense value budgets and stopping values do not supply same-semantics per-action/executable-policy bounds".into(),
+            ],
+        )?;
         let (choice, value, next_review) = match exit {
             Some(exit) => exit,
             None => {
@@ -3103,6 +5576,7 @@ impl ValueFunction {
             next_review,
             advantage,
             epsilon_a: epsilon,
+            error_report,
             residual,
             unidentified,
         })
@@ -3170,6 +5644,9 @@ impl<M: InformationModel> InformationModel for Restricted<'_, M> {
     }
     fn terminal(&self, time: f64, state: &State) -> Result<f64> {
         self.model.terminal(time, state)
+    }
+    fn stopping_value(&self, time: f64, state: &State) -> Result<Option<f64>> {
+        self.model.stopping_value(time, state)
     }
     fn boundary(&self, time: f64, state: &State) -> Result<Option<f64>> {
         self.model.boundary(time, state)
@@ -3264,7 +5741,7 @@ fn cell_neighbourhood(domain: &Domain, state: &State) -> Result<Vec<usize>> {
     for (index, _) in domain.weights(state)? {
         lattice_neighbours(domain, index, false, &mut |node| {
             nodes.insert(node);
-        });
+        })?;
     }
     Ok(nodes.into_iter().collect())
 }
@@ -3274,64 +5751,98 @@ fn cell_neighbourhood(domain: &Domain, state: &State) -> Result<Vec<usize>> {
 /// rectangular axis of more than one node: the far corners of the cells
 /// that have `index` as a corner (on the posterior lattice any lattice
 /// offset is kept).
-fn lattice_neighbours(domain: &Domain, index: usize, diagonal: bool, found: &mut dyn FnMut(usize)) {
+fn lattice_neighbours(
+    domain: &Domain,
+    index: usize,
+    diagonal: bool,
+    found: &mut dyn FnMut(usize),
+) -> Result<()> {
     let d = domain.simplex_prefix;
     let cells = if d > 0 { domain.axes[0].len() - 1 } else { 0 };
-    let mode = index % domain.modes;
-    let mut digit = index / domain.modes;
+    let point = domain.point(index)?;
+    let mode = point.mode;
     let digits: Vec<usize> = domain
         .axes
         .iter()
-        .map(|axis| {
-            let k = digit % axis.len();
-            digit /= axis.len();
-            k
-        })
+        .zip(&point.coordinates)
+        .map(|(axis, x)| axis.partition_point(|value| value < x))
         .collect();
-    // Every per-axis offset in {−1, 0, 1}, filtered.
-    let mut offsets = vec![-1_i64; domain.axes.len()];
-    loop {
-        let moved: Vec<i64> = digits
+    // Enumerate only feasible posterior prefixes. A rectangular 3^d scan
+    // is exponential even when a one-cell simplex has only d + 1 nodes.
+    // Suffix bounds discard every prefix that cannot complete a valid
+    // barycentric neighbor, including the implicit coordinate's +/-1 limit.
+    let mut posterior = Vec::new();
+    if d == 0 {
+        posterior.push(0);
+    } else {
+        let used: usize = digits[..d].iter().sum();
+        let minimum = used.saturating_sub(1);
+        let maximum = used.saturating_add(1).min(cells);
+        let low: Vec<usize> = digits[..d].iter().map(|k| k.saturating_sub(1)).collect();
+        let high: Vec<usize> = digits[..d]
             .iter()
-            .zip(&offsets)
-            .map(|(k, o)| *k as i64 + o)
+            .map(|k| k.saturating_add(1).min(cells))
             .collect();
-        let inside = moved
-            .iter()
-            .zip(&domain.axes)
-            .all(|(k, axis)| *k >= 0 && (*k as usize) < axis.len());
-        let lattice = d == 0 || {
-            let used: i64 = moved[..d].iter().sum();
-            let last = cells as i64 - used;
-            let before = cells as i64 - digits[..d].iter().sum::<usize>() as i64;
-            last >= 0 && (last - before).abs() <= 1
-        };
-        let corner = !diagonal
-            || offsets
-                .iter()
-                .zip(&domain.axes)
-                .skip(d)
-                .all(|(o, axis)| axis.len() == 1 || *o != 0);
-        if inside && lattice && corner {
-            let mut node = 0usize;
-            for (k, axis) in moved.iter().zip(&domain.axes).rev() {
-                node = node * axis.len() + *k as usize;
-            }
-            found(mode + domain.modes * node);
+        let mut suffix_low = vec![0usize; d + 1];
+        let mut suffix_high = vec![0usize; d + 1];
+        for i in (0..d).rev() {
+            suffix_low[i] = suffix_low[i + 1].saturating_add(low[i]);
+            suffix_high[i] = suffix_high[i + 1].saturating_add(high[i]);
         }
-        let mut i = 0;
-        while i < offsets.len() {
-            offsets[i] += 1;
-            if offsets[i] <= 1 {
-                break;
+        let mut next = low.clone();
+        let mut chosen = vec![0; d];
+        let mut prefix = vec![0usize; d + 1];
+        let mut level = 0usize;
+        loop {
+            if next[level] > high[level] {
+                if level == 0 {
+                    break;
+                }
+                level -= 1;
+                continue;
             }
-            offsets[i] = -1;
-            i += 1;
-        }
-        if i == offsets.len() {
-            break;
+            let digit = next[level];
+            next[level] += 1;
+            let sum = prefix[level].saturating_add(digit);
+            if sum.saturating_add(suffix_low[level + 1]) > maximum
+                || sum.saturating_add(suffix_high[level + 1]) < minimum
+            {
+                continue;
+            }
+            chosen[level] = digit;
+            if level + 1 == d {
+                posterior.push(simplex_rank(cells, &chosen)?);
+            } else {
+                prefix[level + 1] = sum;
+                level += 1;
+                next[level] = low[level];
+            }
         }
     }
+    // The rectangular suffix retains every adjacent cell corner. Its
+    // intermediate products cannot exceed the already validated domain.
+    let mut rectangular = vec![0usize];
+    let mut stride = 1usize;
+    for (axis, digit) in domain.axes.iter().zip(&digits).skip(d) {
+        let mut next = Vec::new();
+        for moved in digit.saturating_sub(1)..=digit.saturating_add(1).min(axis.len() - 1) {
+            if diagonal && moved == *digit {
+                continue;
+            }
+            for base in &rectangular {
+                next.push(base + moved * stride);
+            }
+        }
+        rectangular = next;
+        stride *= axis.len();
+    }
+    let count = if d == 0 { 1 } else { simplex_count(cells, d)? };
+    for rectangle in rectangular {
+        for belief in &posterior {
+            found(mode + domain.modes * (belief + count * rectangle));
+        }
+    }
+    Ok(())
 }
 /// The midpoints of every stencil node v of `state` and every far corner u
 /// of a cell that has v as a corner ([`lattice_neighbours`] with
@@ -3344,7 +5855,7 @@ fn cell_samples(domain: &Domain, state: &State) -> Result<Vec<State>> {
     for (index, _) in domain.weights(state)? {
         let v = domain.point(index)?;
         let mut corners = Vec::new();
-        lattice_neighbours(domain, index, true, &mut |u| corners.push(u));
+        lattice_neighbours(domain, index, true, &mut |u| corners.push(u))?;
         for u in corners {
             if u == index {
                 continue;
@@ -3395,11 +5906,20 @@ pub fn rate_bounds(value: &ValueFunction) -> Result<Option<(f64, f64)>> {
     if !(span.is_finite() && span > 0.0) {
         return Err("value slices are not strictly increasing in time".into());
     }
+    // A1–D2 review, A3: the induction v_n + k·l⁻ ≤ v_{n+k} ≤ v_n + k·u⁺ needs
+    // l, u over the whole state space of the step operator. A node
+    // unsupported in either slice may enter an optimal path later, so its
+    // rate is unbounded and so is every bracket: no bounds (the far-horizon
+    // decision is then DecisionUnidentified and adds no risk).
+    if a.value.len() != b.value.len()
+        || a.supported.len() != a.value.len()
+        || b.supported.len() != b.value.len()
+        || a.supported.iter().chain(&b.supported).any(|s| !*s)
+    {
+        return Ok(None);
+    }
     let mut bounds: Option<(f64, f64)> = None;
-    for i in 0..a.value.len().min(b.value.len()) {
-        if !(a.supported[i] && b.supported[i]) {
-            continue;
-        }
+    for i in 0..a.value.len() {
         let rate = finite((a.value[i] - b.value[i]) / span)?;
         bounds = Some(match bounds {
             None => (rate, rate),
@@ -3424,9 +5944,13 @@ fn gate_margins(
     let dt = review.min(end - time);
     // Where the truncation term does not cover the state (its exit
     // probability is above the one the term was computed with), no margin
-    // is proven. W's and U's bounds come from subsets of the same actions,
-    // so V̂'s cover implies theirs.
-    if dt <= 0.0 || time + dt == time || !value.error.covers(time, state) {
+    // is proven. The restricted value has its own certificate and coverage;
+    // subset actions alone do not prove its numerical bound at this state.
+    if dt <= 0.0
+        || time + dt == time
+        || !value.error.covers(time, state)
+        || !restricted.error.covers(time, state)
+    {
         return Ok(margins);
     }
     let w = match restricted.value(time, state, version) {
@@ -3473,8 +5997,8 @@ fn gate_margins(
 ///
 /// Online (`ValueFunction::decide`): a is admitted at (t, x) iff
 /// a ∈ R(τ, u) for every τ ∈ S(t) and every stencil node u of x (the
-/// interpolation stencil of Û(t, x) in time and space), and m(t, x, a) > B
-/// at x itself.
+/// interpolation stencil of Û(t, x) in time and space). The admitted
+/// policy class is defined by that stencil, not by a separate point test.
 ///
 /// Why. Û(t, x) interpolates node values Û(t_j, v), v in the stencil of x
 /// and t_j the slices of Û around t; before this erosion A_U was R at the
@@ -3497,44 +6021,20 @@ fn gate_margins(
 /// is part of that cell's two ends, T(t_j). Hence a ∈ R(τ, u) for all
 /// τ ∈ S(t), u in the stencil of x.
 ///
-/// Consequence. Where the margin test at x also passes for every such a,
-/// every action Û's scheme counts on at the stencil of x is available to
-/// the online policy π (which takes the best of the no-new-risk actions N
-/// and the admitted ones, ranked by Q̂_U). That alone does not bound J^π by
-/// Û − B_U (fifth review: the earlier claim J^π ≥ Û − B_U ≥ W − (B_W +
-/// B_U) is not a theorem). Exactly, telescoping the continuation,
-///     Û(t_0, x_0) − J^π(t_0, x_0) = E Σ_k [Û(t_k, x_k) − Q_U(t_k, x_k, a_k)],
-/// so the greedy policy loses its one-step residual at every review, and
-/// the sum over a session's reviews is not bounded by sup|Û − U| (a static
-/// axis between a node where a cycle pays and one where it does not: −0.569
-/// against W = −0.306 with a sup-norm error of 0.046 and no admission at
-/// all). `ValueFunction::decide` therefore measures the residual ρ of every
-/// review and certifies it only while it fits in what the session's
-/// ledger (`qvi_runtime::ResidualLedger`, D = B_V + B_W, every applied
-/// review charged ρ^+) has left, so that certified reviews lose at most D
-/// in a session however many reviews events trigger; a review that does
-/// not fit adds no risk and takes the safe exit. What is then claimed is
-///     J^π ≥ Û − B_U − D − (exit shortfall)
-/// along paths whose reviews are all certified, with Û ≥ Ŵ (the monotone
-/// scheme maximizes over a superset of the actions: N is admitted
-/// everywhere) and |Ŵ − W| ≤ B_W. The ledger charges each review's own
-/// residual; whether the estimated ρ bounds the true one is the error
-/// budgets' claim, not the ledger's.
+/// This stencil inclusion is a policy consistency statement, not a global
+/// policy-loss theorem. With exact conditional Q, an integrable stopping
+/// contract and the appropriate terminal condition, telescoping at the
+/// random review times yields the expected sum of one-step residuals. With
+/// numerical Qhat, a separate bound on sup_pi E sum_k |Qhat-Q| and the
+/// stopping shortfall is required. The number of reviews is random and
+/// cannot be replaced by T divided by a configured review interval.
 ///
-/// Why the cell samples (fifth review): the online margin test at x
-/// refuses an a that every node around x admits whenever m(t, x, a) ≤ B at
-/// x itself (a posting fee that vanishes at the nodes and not between them:
-/// V̂ interpolates it away). Û(t, x), the interpolation of node values that
-/// all count on a, then still counts on the refused action, and the ranking
-/// with Û cycles as in the third review (−0.854 against W = −0.306, 2B =
-/// 0.13): the loss is paid at every turn of the cycle, not once. Refusing a
-/// offline at every node of a cell whose centre refuses it removes that gap
-/// where a sample sees it. Between the samples it is an assumption of the
-/// same kind as the refined-mesh terms of `ErrorBudget` (measured at cell
-/// midpoints): that the margin does not dip below B and back between a
-/// cell's nodes and its centre.
-///
-/// Never adding risk stays feasible in U (U ≥ W) and U ≤ V.
+/// The persisted residual ledger accounts for observed algebraic rho+ only.
+/// Empirical refinement differences, sampled cell margins and source hashes
+/// do not discharge those proof obligations. They remain diagnostic;
+/// ErrorBudget::total withholds certification and new-risk admission.
+/// Never adding risk stays in the action set, but no empirical interpolation
+/// or sampled admission test is advertised as a continuous-state loss bound.
 pub struct Gated<'a, M> {
     pub model: &'a M,
     pub value: &'a ValueFunction,
@@ -3739,6 +6239,9 @@ impl<M: InformationModel> InformationModel for Gated<'_, M> {
     }
     fn terminal(&self, time: f64, state: &State) -> Result<f64> {
         self.model.terminal(time, state)
+    }
+    fn stopping_value(&self, time: f64, state: &State) -> Result<Option<f64>> {
+        self.model.stopping_value(time, state)
     }
     fn boundary(&self, time: f64, state: &State) -> Result<Option<f64>> {
         self.model.boundary(time, state)
@@ -3956,6 +6459,106 @@ fn unsupported_operator(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decision_gap_requires_every_upper_and_the_selected_policy_lower() {
+        let candidates = vec![
+            super::DecisionCandidateBound {
+                key: "keep:0.1".into(),
+                estimate: Some(1.5),
+                upper: Some(2.0),
+                selectable: true,
+            },
+            super::DecisionCandidateBound {
+                key: "cancel:now".into(),
+                estimate: Some(2.5),
+                upper: Some(3.0),
+                selectable: true,
+            },
+        ];
+        let report = |rows, chosen, lower| {
+            super::DecisionErrorReport::from_bounds(
+                super::DecisionContinuation::JointGated,
+                rows,
+                chosen,
+                lower,
+                vec!["uncovered prices, sizes and review times".into()],
+            )
+        };
+        let bounded = report(candidates.clone(), Some("keep:0.1".into()), Some(1.0)).unwrap();
+        assert!(bounded.candidate_gap.unwrap() >= 2.0);
+        assert!(bounded.scope_gap.is_none());
+        assert!(bounded.candidate_gap_unknown.is_none());
+        let mut incomplete = candidates.clone();
+        incomplete[1].upper = None;
+        incomplete[1].selectable = false;
+        let unknown = report(incomplete, Some("keep:0.1".into()), Some(1.0)).unwrap();
+        assert!(unknown.candidate_gap.is_none());
+        assert!(unknown.candidate_gap_unknown.unwrap().contains("upper"));
+        assert!(
+            report(candidates.clone(), Some("keep:0.1".into()), None)
+                .unwrap()
+                .candidate_gap
+                .is_none()
+        );
+        assert!(
+            report(candidates.clone(), None, None)
+                .unwrap()
+                .candidate_gap
+                .is_none()
+        );
+        assert!(report(candidates.clone(), None, Some(1.0)).is_err());
+        assert!(report(candidates, Some("keep:0.1".into()), Some(4.0)).is_err());
+    }
+
+    #[test]
+    fn decision_serialization_requires_explicit_unknown_scope_and_bounds() {
+        let decision = super::Decision {
+            time: 0.0,
+            state: super::State {
+                mode: 0,
+                coordinates: vec![],
+            },
+            choice: super::Choice::Boundary,
+            value: 0.0,
+            continuation_value: 0.0,
+            next_review: 1.0,
+            advantage: None,
+            epsilon_a: None,
+            residual: None,
+            unidentified: true,
+            error_report: super::DecisionErrorReport::from_bounds(
+                super::DecisionContinuation::Boundary,
+                vec![],
+                None,
+                None,
+                vec!["no lawful-action coverage proof".into()],
+            )
+            .unwrap(),
+        };
+        let encoded = serde_json::to_value(&decision).unwrap();
+        assert!(encoded["error_report"]["scope_gap"].is_null());
+        assert!(serde_json::from_value::<super::Decision>(encoded.clone()).is_ok());
+        let mut legacy = encoded.clone();
+        legacy.as_object_mut().unwrap().remove("error_report");
+        assert!(serde_json::from_value::<super::Decision>(legacy).is_err());
+        for required in [
+            "candidate_gap",
+            "scope_gap",
+            "chosen_executable_lower",
+            "candidate_gap_unknown",
+        ] {
+            let mut incomplete = encoded.clone();
+            incomplete["error_report"]
+                .as_object_mut()
+                .unwrap()
+                .remove(required);
+            assert!(
+                serde_json::from_value::<super::Decision>(incomplete).is_err(),
+                "{required}"
+            );
+        }
+    }
+
     use super::*;
 
     fn simplex_domain(cells: usize, prefix: usize) -> Domain {
@@ -3967,7 +6570,7 @@ mod tests {
         }
     }
     fn lattice_index(cells: usize, k: &[usize]) -> usize {
-        k.iter().rev().fold(0, |index, k| index * (cells + 1) + k)
+        simplex_rank(cells, k).unwrap()
     }
 
     /// A lattice point of the posterior mesh interpolates to itself alone:
@@ -4538,12 +7141,9 @@ mod tests {
         }
     }
 
-    /// The gate admits a risk-increasing action exactly when its value
-    /// beats the no-new-risk value by more than the sum of both bounds, and
-    /// the advantage it tests does not shrink with the review step. Fails
-    /// if either bound is dropped (or the gate's ε set to 0), or if the
-    /// baseline is "keep for one step" again.
-    fn certify_synthetic_value(value: &mut ValueFunction) {
+    /// Unverified source strings are usable diagnostic fixtures but must
+    /// never authorize new risk, even if a caller supplies a zero Gate bound.
+    fn attach_unverified_estimate_fixture(value: &mut ValueFunction) {
         let term = || ErrorTerm {
             money: 1e-12,
             source: ErrorSource::Declared {
@@ -4565,7 +7165,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_admits_new_risk_only_beyond_both_error_bounds() {
+    fn declared_source_text_cannot_authorize_new_risk() {
         let domain = Domain {
             axes: vec![vec![0.0, 1.0]],
             modes: 2,
@@ -4582,7 +7182,7 @@ mod tests {
             cfl: 0.5,
         };
         let mut value = solve(&Post, &domain, &options, None).unwrap();
-        certify_synthetic_value(&mut value);
+        attach_unverified_estimate_fixture(&mut value);
         let admits = |_: &State, id: &str| Ok(id != "post");
         let mut restricted = solve(
             &Restricted {
@@ -4594,7 +7194,7 @@ mod tests {
             None,
         )
         .unwrap();
-        certify_synthetic_value(&mut restricted);
+        attach_unverified_estimate_fixture(&mut restricted);
         let s = State {
             mode: 0,
             coordinates: vec![0.5],
@@ -4612,7 +7212,7 @@ mod tests {
                 .transpose()
                 .unwrap();
             if let Some(gated) = gated.as_mut() {
-                certify_synthetic_value(gated);
+                attach_unverified_estimate_fixture(gated);
             }
             value
                 .decide(
@@ -4634,26 +7234,19 @@ mod tests {
                 )
                 .unwrap()
         };
-        let free = decide(0.01, Some(0.0), Some(0.0));
-        assert_eq!(free.choice, Choice::Intervene("post".into()));
-        let advantage = free.advantage.unwrap();
-        // Posting is worth about the expected spread over the horizon, and
-        // never posting is worth 0: the advantage is O(1), not O(step).
-        assert!(advantage > 0.5, "{advantage}");
-        let short = decide(0.0001, Some(0.0), Some(0.0)).advantage.unwrap();
-        assert!((short - advantage).abs() < 1e-12, "{short} vs {advantage}");
-        let half = advantage / 2.0;
-        let chosen = |v: Option<f64>, w: Option<f64>| decide(0.01, v, w).choice;
-        let keep = Choice::Wait("keep".into());
-        let post = Choice::Intervene("post".into());
-        assert_eq!(chosen(Some(0.99 * half), Some(0.99 * half)), post);
-        assert_eq!(chosen(Some(1.01 * half), Some(1.01 * half)), keep);
-        assert_eq!(chosen(Some(1.01 * advantage), Some(0.0)), keep);
-        assert_eq!(chosen(Some(0.0), Some(1.01 * advantage)), keep);
-        assert_eq!(chosen(None, Some(0.0)), keep);
-        assert_eq!(chosen(Some(0.0), None), keep);
-        let gated = decide(0.01, Some(0.3 * half), Some(0.4 * half));
-        assert!((gated.epsilon_a.unwrap() - 0.7 * half).abs() < 1e-15);
+        assert!(value.error.estimated_total().is_some());
+        assert!(value.error.total().is_none());
+        assert!(restricted.error.total().is_none());
+        for (v, w) in [
+            (Some(0.0), Some(0.0)),
+            (Some(10.0), Some(10.0)),
+            (None, Some(0.0)),
+            (Some(0.0), None),
+        ] {
+            let decision = decide(0.01, v, w);
+            assert_eq!(decision.choice, Choice::Wait("keep".into()));
+            assert!(decision.epsilon_a.is_none());
+        }
     }
 
     /// Off the lattice the stencil is a probability law on simplex vertices
@@ -4755,5 +7348,666 @@ mod tests {
             bad.len(),
             &bad[..bad.len().min(2)]
         );
+    }
+    #[test]
+    fn empirical_changes_and_declared_text_are_not_upper_bound_proofs() {
+        let terms = [
+            ErrorTerm {
+                money: 0.0,
+                source: ErrorSource::GridRefinement {
+                    nodes: 2,
+                    refined_nodes: 3,
+                    compared_points: 3,
+                    observed_change: 0.0,
+                    factor: 4.0,
+                },
+            },
+            ErrorTerm {
+                money: 1.0,
+                source: ErrorSource::Declared {
+                    evidence_sha256: "a".repeat(64),
+                    description: "a source is not a theorem".into(),
+                },
+            },
+        ];
+        for term in terms {
+            term.validate().unwrap();
+            assert!(!term.certifies_upper_bound());
+        }
+        let event = ErrorTerm {
+            money: 1.0,
+            source: ErrorSource::MultiEventStep { bound: 1.0 },
+        };
+        assert!(event.certifies_upper_bound());
+        let mut wrong_scope = ErrorBudget::unknown();
+        wrong_scope.interpolation = Some(event);
+        assert!(wrong_scope.validate().is_err());
+        assert!(wrong_scope.total().is_none());
+    }
+
+    #[test]
+    fn controlled_static_axis_does_not_claim_zero_exit_probability() {
+        let bound = ExitBound {
+            end: 1.0,
+            amplitude: 1.0,
+            probability: 0.01,
+            axes: vec![ExitAxis {
+                axis: 0,
+                lower: 0.0,
+                upper: 1.0,
+                drift_up: 0.0,
+                drift_down: 0.0,
+                variance: 0.0,
+                lower_sealed: true,
+                upper_sealed: true,
+                controlled: true,
+            }],
+        };
+        let state = State {
+            mode: 0,
+            coordinates: vec![0.5],
+        };
+        assert_eq!(bound.probability_at(0.0, &state), 1.0);
+        let mut budget = ErrorBudget::unknown();
+        budget.state_truncation = Some(ErrorTerm {
+            money: 0.01,
+            source: ErrorSource::TruncationExtension {
+                extended_axes: vec![0],
+                compared_points: 1,
+                observed_change: 0.0,
+                factor: 2.0,
+                exit: Some(bound),
+            },
+        });
+        assert!(!budget.covers(0.0, &state));
+    }
+
+    #[test]
+    fn restricted_certificate_must_cover_gate_margin_state() {
+        let model = Fill {
+            running: 0.0,
+            fill: 1.0,
+            spread: 1.0,
+            after: 0.0,
+        };
+        let value = fill_value(&model);
+        let mut restricted = value.clone();
+        restricted.error.state_truncation = Some(ErrorTerm {
+            money: 0.01,
+            source: ErrorSource::TruncationExtension {
+                extended_axes: vec![0],
+                compared_points: 1,
+                observed_change: 0.0,
+                factor: 2.0,
+                exit: Some(ExitBound {
+                    end: 1.0,
+                    amplitude: 1.0,
+                    probability: 0.01,
+                    axes: vec![ExitAxis {
+                        axis: 0,
+                        lower: 0.0,
+                        upper: 1.0,
+                        drift_up: 1.0,
+                        drift_down: 0.0,
+                        variance: 0.0,
+                        lower_sealed: true,
+                        upper_sealed: false,
+                        controlled: false,
+                    }],
+                }),
+            },
+        });
+        let margins = gate_margins(
+            &value,
+            &restricted,
+            &model,
+            &model.version().unwrap(),
+            0.0,
+            &State {
+                mode: 0,
+                coordinates: vec![0.5],
+            },
+            0.1,
+            "other",
+            &|_| Ok(true),
+        )
+        .unwrap();
+        assert!(margins.is_empty());
+    }
+
+    #[test]
+    fn early_safe_exit_cannot_reuse_terminal_at_a_different_time() {
+        struct TimeDependentTerminal;
+        impl InformationModel for TimeDependentTerminal {
+            fn version(&self) -> Result<String> {
+                Ok("terminal-time-contract".into())
+            }
+            fn terminal(&self, time: f64, state: &State) -> Result<f64> {
+                Ok(if state.mode == 0 {
+                    0.0
+                } else if time < 1.0 {
+                    100.0
+                } else {
+                    -100.0
+                })
+            }
+            fn boundary(&self, _: f64, _: &State) -> Result<Option<f64>> {
+                Ok(None)
+            }
+            fn flows(&self, _: f64, _: &State) -> Result<Vec<Flow>> {
+                Ok(vec![Flow {
+                    id: "keep".into(),
+                    drift: vec![0.0],
+                    variance: vec![0.0],
+                    factors: vec![],
+                    jumps: vec![],
+                    wealth_rate: 0.0,
+                    implicit_drift: None,
+                }])
+            }
+            fn interventions(&self, _: f64, state: &State) -> Result<Vec<Intervention>> {
+                Ok(if state.mode == 0 {
+                    vec![Intervention {
+                        id: "close".into(),
+                        outcomes: vec![(
+                            1.0,
+                            State {
+                                mode: 1,
+                                coordinates: state.coordinates.clone(),
+                            },
+                            0.0,
+                        )],
+                    }]
+                } else {
+                    vec![]
+                })
+            }
+            fn intervention_rank(&self, state: &State) -> Result<u64> {
+                Ok(u64::from(state.mode == 0))
+            }
+        }
+        let model = TimeDependentTerminal;
+        let domain = Domain {
+            axes: vec![vec![0.0, 1.0]],
+            modes: 2,
+            simplex_prefix: 0,
+            maximum_nodes: 4,
+        };
+        let options = Options {
+            start: 0.0,
+            end: 1.0,
+            time_step: 0.1,
+            maximum_steps: 100,
+            maximum_actions: 4,
+            maximum_branches: 4,
+            cfl: 0.5,
+        };
+        let value = solve(&model, &domain, &options, None).unwrap();
+        let decision = value
+            .decide(
+                &model,
+                0.0,
+                &State {
+                    mode: 0,
+                    coordinates: vec![0.5],
+                },
+                0.1,
+                &Gate {
+                    baseline: "keep",
+                    value_bound: None,
+                    restricted: None,
+                    gated: None,
+                    increases_risk: &|_| Ok(false),
+                    far_penalty: 0.0,
+                    ranking_margin: [1000.0; 3],
+                    residual_remaining: None,
+                },
+            )
+            .unwrap();
+        assert!(decision.unidentified);
+        assert_eq!(decision.choice, Choice::Wait("keep".into()));
+        assert_eq!(decision.value, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod sparse_bellman_invariants {
+    use super::*;
+
+    #[test]
+    fn compact_simplex_indexes_only_real_posteriors_and_preserves_all_coordinates() {
+        let domain = Domain {
+            axes: vec![vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0], vec![10.0, 20.0]],
+            modes: 3,
+            simplex_prefix: 2,
+            maximum_nodes: 36,
+        };
+        assert_eq!(domain.size().unwrap(), 36); // 3 modes * 6 beliefs * 2 features.
+        for index in 0..domain.size().unwrap() {
+            let state = domain.point(index).unwrap();
+            assert!(state.coordinates[..2].iter().sum::<f64>() <= 1.0);
+            assert_eq!(domain.weights(&state).unwrap(), vec![(index, 1.0)]);
+            for diagonal in [false, true] {
+                let mut found = std::collections::BTreeSet::new();
+                lattice_neighbours(&domain, index, diagonal, &mut |i| {
+                    found.insert(i);
+                })
+                .unwrap();
+                let expected: std::collections::BTreeSet<_> = (0..domain.size().unwrap())
+                    .filter(|i| {
+                        let other = domain.point(*i).unwrap();
+                        other.mode == state.mode
+                            && other.coordinates[..2]
+                                .iter()
+                                .zip(&state.coordinates[..2])
+                                .all(|(a, b)| (a - b).abs() <= 0.5)
+                            && (other.coordinates[..2].iter().sum::<f64>()
+                                - state.coordinates[..2].iter().sum::<f64>())
+                            .abs()
+                                <= 0.5
+                            && (!diagonal || other.coordinates[2] != state.coordinates[2])
+                    })
+                    .collect();
+                assert_eq!(found, expected);
+            }
+        }
+        let state = State {
+            mode: 2,
+            coordinates: vec![0.2, 0.3, 15.0],
+        };
+        let weights = domain.weights(&state).unwrap();
+        for axis in 0..3 {
+            let mean: f64 = weights
+                .iter()
+                .map(|(i, w)| domain.point(*i).unwrap().coordinates[axis] * w)
+                .sum();
+            assert!((mean - state.coordinates[axis]).abs() < 1e-12);
+        }
+        let many_hidden = Domain {
+            axes: vec![vec![0.0, 1.0]; 63],
+            modes: 1,
+            simplex_prefix: 63,
+            maximum_nodes: 64,
+        };
+        assert_eq!(many_hidden.size().unwrap(), 64);
+        let mut neighbors = std::collections::BTreeSet::new();
+        lattice_neighbours(&many_hidden, 0, false, &mut |i| {
+            neighbors.insert(i);
+        })
+        .unwrap();
+        assert_eq!(neighbors, (0..64).collect());
+        assert_eq!(
+            cell_samples(&many_hidden, &many_hidden.point(0).unwrap())
+                .unwrap()
+                .len(),
+            63
+        );
+    }
+
+    #[test]
+    fn sparse_error_intervals_reject_overflow_and_preserve_unknown() {
+        assert_eq!(sparse_interval(3.0, None).unwrap(), (None, None));
+        assert_eq!(
+            sparse_interval(3.0, Some(0.5)).unwrap(),
+            (Some(2.5_f64.next_down()), Some(3.5_f64.next_up()))
+        );
+        assert!(sparse_interval(f64::MAX, Some(f64::MAX)).is_err());
+        assert!(sparse_interval(f64::MAX, Some(0.0)).is_err());
+        assert!(sparse_interval(0.0, Some(-1.0)).is_err());
+        assert!(sparse_interval(0.0, Some(f64::NAN)).is_err());
+    }
+
+    struct CausalClock;
+    impl SparseInformationModel for CausalClock {
+        type State = u64;
+        fn version(&self) -> Result<String> {
+            Ok("causal-clock-invariant".into())
+        }
+        fn validate_state(&self, _: f64, _: &u64) -> Result<()> {
+            Ok(())
+        }
+        fn terminal(&self, _: f64, state: &u64) -> Result<SparseTerminal> {
+            Ok(SparseTerminal {
+                value: *state as f64,
+                error: None,
+            })
+        }
+        fn actions(&self, _: f64, remaining: f64, state: &u64) -> Result<Vec<SparseAction<u64>>> {
+            Ok(vec![SparseAction {
+                id: "advance".into(),
+                outcomes: vec![SparseOutcome {
+                    probability: 1.0,
+                    duration: remaining.min(1.0),
+                    state: state + 1,
+                    reward: 0.0,
+                }],
+                local_error: Some(0.0),
+            }])
+        }
+    }
+    #[test]
+    fn sparse_long_causal_chain_uses_declared_capacity_and_keeps_unknown_error() {
+        let options = SparseOptions {
+            end: 10_000.0,
+            maximum_states: 10_001,
+            maximum_actions: 1,
+            maximum_outcomes: 1,
+            maximum_depth: 10_000,
+        };
+        let solution = solve_sparse(&CausalClock, 0.0, &0, &options).unwrap();
+        assert_eq!(solution.nodes.len(), 10_001);
+        let root = &solution.nodes[solution.root];
+        assert_eq!(root.value, 10_000.0);
+        assert_eq!(root.maximum_expected_reviews, 10_000.0);
+        assert_eq!(root.error, None);
+        let mut shallow = options;
+        shallow.maximum_depth = 2;
+        assert!(
+            solve_sparse(&CausalClock, 0.0, &0, &shallow)
+                .unwrap_err()
+                .contains("capacity")
+        );
+    }
+
+    struct FiniteObservationContract {
+        constrained: bool,
+        random_reviews: bool,
+    }
+    impl SparseInformationModel for FiniteObservationContract {
+        type State = f64; // Posterior mass, never a sampled physical state.
+        fn version(&self) -> Result<String> {
+            Ok("fixed-kernel-invariant".into())
+        }
+        fn validate_state(&self, time: f64, state: &f64) -> Result<()> {
+            if !time.is_finite() || !state.is_finite() || !(0.0..=1.0).contains(state) {
+                return Err("invalid posterior".into());
+            }
+            Ok(())
+        }
+        fn terminal(&self, _: f64, _: &f64) -> Result<SparseTerminal> {
+            Ok(SparseTerminal {
+                value: 0.0,
+                error: Some(if self.random_reviews { 0.2 } else { 0.0 }),
+            })
+        }
+        fn actions(
+            &self,
+            time: f64,
+            remaining: f64,
+            state: &f64,
+        ) -> Result<Vec<SparseAction<f64>>> {
+            let one = |id: &str, reward| SparseAction {
+                id: id.into(),
+                local_error: Some(0.0),
+                outcomes: vec![SparseOutcome {
+                    probability: 1.0,
+                    duration: remaining,
+                    state: *state,
+                    reward,
+                }],
+            };
+            if self.random_reviews {
+                let outcomes = if time == 0.0 {
+                    vec![
+                        SparseOutcome {
+                            probability: 0.5,
+                            duration: 1.0,
+                            state: *state,
+                            reward: 0.0,
+                        },
+                        SparseOutcome {
+                            probability: 0.5,
+                            duration: 2.0,
+                            state: *state,
+                            reward: 0.0,
+                        },
+                    ]
+                } else {
+                    vec![SparseOutcome {
+                        probability: 1.0,
+                        duration: remaining,
+                        state: *state,
+                        reward: 0.0,
+                    }]
+                };
+                return Ok(vec![SparseAction {
+                    id: "wait".into(),
+                    outcomes,
+                    local_error: Some(0.1),
+                }]);
+            }
+            if self.constrained {
+                let mut actions = vec![one("baseline", 0.0)];
+                if *state >= 0.5 {
+                    actions.push(one("qualified", 1.0));
+                }
+                return Ok(actions);
+            }
+            Ok(vec![one("left", *state), one("right", 1.0 - state)])
+        }
+    }
+    fn options(end: f64) -> SparseOptions {
+        SparseOptions {
+            end,
+            maximum_states: 16,
+            maximum_actions: 2,
+            maximum_outcomes: 2,
+            maximum_depth: 4,
+        }
+    }
+    #[test]
+    fn hidden_physical_states_share_one_action_and_nonconvex_legal_sets_remain_local() {
+        let model = FiniteObservationContract {
+            constrained: false,
+            random_reviews: false,
+        };
+        let solved = solve_sparse(&model, 0.0, &0.5, &options(1.0)).unwrap();
+        assert_eq!(solved.nodes[solved.root].value, 0.5); // Clairvoyant per-branch max would be 1.
+        let constrained = FiniteObservationContract {
+            constrained: true,
+            random_reviews: false,
+        };
+        for (posterior, expected) in [(0.49, 0.0), (0.5, 1.0), (0.51, 1.0)] {
+            let solved = solve_sparse(&constrained, 0.0, &posterior, &options(1.0)).unwrap();
+            assert_eq!(solved.nodes[solved.root].value, expected);
+        }
+    }
+    #[test]
+    fn reusable_continuation_rechecks_domain_values_and_conditional_errors() {
+        let model = FiniteObservationContract {
+            constrained: false,
+            random_reviews: true,
+        };
+        let options = options(2.0);
+        let solved = solve_sparse(&model, 0.0, &0.5, &options).unwrap();
+        let index = validate_sparse(&model, &solved, &options).unwrap();
+        assert_eq!(index.len(), solved.nodes.len());
+        assert_eq!(index[&model.state_key(0.0, &0.5).unwrap()], solved.root);
+        let mut forged = solved.clone();
+        forged.nodes[forged.root].error = Some(0.0);
+        assert!(validate_sparse(&model, &forged, &options).is_err());
+        let mut forged = solved.clone();
+        forged.nodes[forged.root].actions[0].value += 1.0;
+        assert!(validate_sparse(&model, &forged, &options).is_err());
+        let mut open = solved.clone();
+        open.nodes.pop();
+        assert!(validate_sparse(&model, &open, &options).is_err());
+        let mut stale = solved.clone();
+        stale.model_version.push('x');
+        assert!(validate_sparse(&model, &stale, &options).is_err());
+        let mut limited = options.clone();
+        limited.maximum_states = 1;
+        assert!(compute_deadline(
+            &validate_sparse(&model, &solved, &limited).unwrap_err()
+        ));
+    }
+    #[test]
+    fn memoized_suffix_still_counts_toward_longest_path_capacity() {
+        struct UnequalPaths;
+        impl SparseInformationModel for UnequalPaths {
+            type State = u8;
+            fn version(&self) -> Result<String> {
+                Ok("unequal-path-contract".into())
+            }
+            fn validate_state(&self, _: f64, state: &u8) -> Result<()> {
+                if *state > 3 {
+                    return Err("invalid finite state".into());
+                }
+                Ok(())
+            }
+            fn terminal(&self, _: f64, _: &u8) -> Result<SparseTerminal> {
+                Ok(SparseTerminal {
+                    value: 0.0,
+                    error: Some(0.0),
+                })
+            }
+            fn actions(&self, _: f64, _: f64, state: &u8) -> Result<Vec<SparseAction<u8>>> {
+                let outcome = |probability, duration, state| SparseOutcome {
+                    probability,
+                    duration,
+                    state,
+                    reward: 0.0,
+                };
+                Ok(vec![SparseAction {
+                    id: "review".into(),
+                    local_error: Some(0.0),
+                    outcomes: match state {
+                        // The shared suffix is first cached through a short path.
+                        0 => vec![outcome(0.5, 2.0, 2), outcome(0.5, 1.0, 1)],
+                        1 => vec![outcome(1.0, 1.0, 2)],
+                        2 => vec![outcome(1.0, 1.0, 3)],
+                        _ => return Err("terminal has no action".into()),
+                    },
+                }])
+            }
+        }
+        let mut capacity = options(3.0);
+        capacity.maximum_depth = 2;
+        assert!(compute_deadline(
+            &solve_sparse(&UnequalPaths, 0.0, &0, &capacity).unwrap_err()
+        ));
+        capacity.maximum_depth = 3;
+        let solved = solve_sparse(&UnequalPaths, 0.0, &0, &capacity).unwrap();
+        validate_sparse(&UnequalPaths, &solved, &capacity).unwrap();
+        // Later-first multi-seed construction must enforce the same budget.
+        capacity.maximum_depth = 2;
+        assert!(compute_deadline(
+            &solve_sparse_domain(&UnequalPaths, &[(2.0, 2), (0.0, 0)], &capacity).unwrap_err()
+        ));
+    }
+    #[test]
+    fn shared_seed_support_preserves_discontinuous_legal_sets() {
+        let model = FiniteObservationContract {
+            constrained: true,
+            random_reviews: false,
+        };
+        let options = options(1.0);
+        let solved = solve_sparse_domain(&model, &[(0.0, 0.49), (0.0, 0.5)], &options).unwrap();
+        let index = validate_sparse(&model, &solved, &options).unwrap();
+        assert_eq!(
+            solved.nodes[index[&model.state_key(0.0, &0.49).unwrap()]].value,
+            0.0
+        );
+        assert_eq!(
+            solved.nodes[index[&model.state_key(0.0, &0.5).unwrap()]].value,
+            1.0
+        );
+    }
+    #[test]
+    fn random_review_counts_and_errors_follow_each_outcomes_own_duration() {
+        let model = FiniteObservationContract {
+            constrained: false,
+            random_reviews: true,
+        };
+        let solved = solve_sparse(&model, 0.0, &0.5, &options(2.0)).unwrap();
+        let root = &solved.nodes[solved.root];
+        assert_eq!(solved.nodes.len(), 3); // The same terminal posterior is memoized.
+        assert_eq!(root.maximum_expected_reviews, 1.5);
+        assert!((root.error.unwrap() - 0.35).abs() < 1e-12);
+        assert_eq!(root.actions[0].successors.len(), 2);
+        let mut limited = options(2.0);
+        limited.maximum_states = 2;
+        assert!(
+            solve_sparse(&model, 0.0, &0.5, &limited)
+                .unwrap_err()
+                .contains("capacity")
+        );
+    }
+
+    #[test]
+    fn rare_positive_review_branch_cannot_round_its_count_away() {
+        struct RareReview;
+        impl SparseInformationModel for RareReview {
+            type State = u8;
+            fn version(&self) -> Result<String> {
+                Ok("rare-review-count-invariant".into())
+            }
+            fn validate_state(&self, _: f64, state: &u8) -> Result<()> {
+                if *state <= 2 {
+                    Ok(())
+                } else {
+                    Err("invalid fixed review state".into())
+                }
+            }
+            fn terminal(&self, _: f64, _: &u8) -> Result<SparseTerminal> {
+                Ok(SparseTerminal {
+                    value: 0.0,
+                    error: Some(0.0),
+                })
+            }
+            fn actions(&self, _: f64, remaining: f64, state: &u8) -> Result<Vec<SparseAction<u8>>> {
+                let p = 2_f64.powi(-53);
+                let outcomes = if *state == 0 {
+                    vec![
+                        SparseOutcome {
+                            probability: 1.0 - p,
+                            duration: remaining,
+                            state: 2,
+                            reward: 0.0,
+                        },
+                        SparseOutcome {
+                            probability: p,
+                            duration: 1.0,
+                            state: 1,
+                            reward: 0.0,
+                        },
+                    ]
+                } else {
+                    vec![SparseOutcome {
+                        probability: 1.0,
+                        duration: remaining,
+                        state: 2,
+                        reward: 0.0,
+                    }]
+                };
+                Ok(vec![SparseAction {
+                    id: "review".into(),
+                    local_error: Some(0.0),
+                    outcomes,
+                }])
+            }
+        }
+        let options = options(2.0);
+        let mut solved = solve_sparse(&RareReview, 0.0, &0, &options).unwrap();
+        let root = &solved.nodes[solved.root];
+        // Exact E[N]=1+2^-53, which rounds to 1 with nearest-even addition.
+        assert_eq!(1.0 + 2_f64.powi(-53), 1.0);
+        assert_eq!(root.maximum_expected_reviews, 1.0_f64.next_up());
+        validate_sparse(&RareReview, &solved, &options).unwrap();
+        solved.nodes[solved.root].maximum_expected_reviews = 1.0;
+        solved.nodes[solved.root].actions[0].maximum_expected_reviews = 1.0;
+        assert!(validate_sparse(&RareReview, &solved, &options).is_err());
+
+        // Exact zero contributions stay zero, while the denominator uses a
+        // lower enclosure of the full weight sum rather than its rounded sum.
+        let mut reviews = 0.0;
+        sparse_accumulate_reviews(&mut reviews, 0.0, 1.0, 1.0).unwrap();
+        sparse_accumulate_reviews(&mut reviews, 1.0, 1.0, 0.0).unwrap();
+        assert_eq!(reviews, 0.0);
+        let lower = sparse_nonnegative_sum(1.0, 2_f64.powi(-53), false).unwrap();
+        assert_eq!(lower, 1.0);
+        sparse_accumulate_reviews(&mut reviews, 2_f64.powi(-53), lower, 1.0).unwrap();
+        assert_eq!(reviews, 2_f64.powi(-53));
+        assert_eq!(sparse_nonnegative_sum(1.0, 1.0, true).unwrap(), 2.0);
     }
 }

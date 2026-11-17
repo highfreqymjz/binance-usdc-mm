@@ -102,42 +102,68 @@ if ! id -u "$user" >/dev/null 2>&1; then
   ((dry)) || exit 1
 fi
 
-# Immutable Release directory: releases/<sha>/bin/ + manifest.json.
-sha=$( (sha256sum "$bin" 2>/dev/null || shasum -a 256 "$bin") | cut -d' ' -f1)
-offline_sha=$( (sha256sum "$offline_bin" 2>/dev/null || shasum -a 256 "$offline_bin") | cut -d' ' -f1)
-release_dir=$prefix/releases/$sha
-current=$prefix/current
-
-mkdir_if_missing 0755 "$prefix/bin"
-mkdir_if_missing 0755 "$release_dir/bin"
-put 0755 "$bin" "$release_dir/bin/exchange-connectors"
-put 0755 "$offline_bin" "$release_dir/bin/exchange-offline"
-for f in mm-shadow-run mm-shadow-stop mm mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
-  put 0755 "$repo/deploy/bin/$f" "$release_dir/bin/$f"
-done
-# Manifest: binds code SHA to this Release. The model SHA and risk mandate
-# identity are added at model installation time; this manifest records the
-# binary identity only.
+# Stage every executable before selecting a content-addressed immutable path.
+# A launcher change must not overwrite a directory named only after one binary.
 manifest_dir=$(mktemp -d)
 trap 'rm -rf "$manifest_dir"' EXIT
-manifest=$manifest_dir/MANIFEST
-{
-  echo "{"
-  echo "  \"schema\": \"immutable-release-1\","
-  echo "  \"release_dir\": \"$release_dir\","
-  echo "  \"binary_sha256\": \"$sha\","
-  echo "  \"exchange-connectors\": \"$sha\","
-  echo "  \"exchange-offline\": \"$offline_sha\","
-  echo "  \"commit\": \"$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)\","
-  echo "  \"installed\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
-  echo "}"
-} >"$manifest"
-put 0644 "$manifest" "$release_dir/manifest.json"
+mkdir -p "$manifest_dir/bin"
+if ((!dry)); then
+  install -m 0755 "$bin" "$manifest_dir/bin/exchange-connectors"
+  install -m 0755 "$offline_bin" "$manifest_dir/bin/exchange-offline"
+fi
+for f in mm-shadow-run mm-shadow-stop mm mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
+  install -m 0755 "$repo/deploy/bin/$f" "$manifest_dir/bin/$f"
+done
+sha=$(python3 -I - "$manifest_dir" "$repo" "$dry" <<'PY_MANIFEST'
+import hashlib, json, pathlib, subprocess, sys
+root, repo, dry = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+files = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+         for p in sorted((root / 'bin').iterdir())}
+manifest = {"schema": "mm-development-release-v2", "production": False,
+            "source_commit": subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip(),
+            "source_clean": not subprocess.check_output(['git', '-C', repo, 'status', '--porcelain'], text=True).strip(),
+            "files": files, "dry_run": dry == '1'}
+raw = (json.dumps(manifest, sort_keys=True, indent=2) + '\n').encode()
+(root / 'manifest.json').write_bytes(raw)
+print(hashlib.sha256(raw).hexdigest())
+PY_MANIFEST
+)
+release_dir=$prefix/releases/$sha
+current=$prefix/current
+mkdir_if_missing 0755 "$prefix/bin"
+mkdir_if_missing 0755 "$prefix/releases"
+if [[ -e $release_dir || -L $release_dir ]]; then
+  python3 -I - "$manifest_dir" "$release_dir" <<'PY_VERIFY'
+import json, hashlib, pathlib, sys
+source, dest = map(pathlib.Path, sys.argv[1:])
+if dest.is_symlink() or (dest / 'manifest.json').read_bytes() != (source / 'manifest.json').read_bytes():
+    sys.exit('mm-install: immutable release manifest differs')
+manifest = json.loads((source / 'manifest.json').read_bytes())
+actual = {}
+for p in dest.rglob('*'):
+    if p.is_symlink() or not (p.is_dir() or p.is_file()):
+        sys.exit('mm-install: non-regular immutable release entry')
+    if p.is_file() and p.name != 'manifest.json':
+        actual[str(p.relative_to(dest))] = hashlib.sha256(p.read_bytes()).hexdigest()
+if actual != manifest['files']:
+    sys.exit('mm-install: immutable release contents differ')
+PY_VERIFY
+else
+  staged=$prefix/releases/.development-$sha-$$
+  run cp -a "$manifest_dir" "$staged"
+  run mv -T "$staged" "$release_dir"
+fi
 
-# Atomic current symlink switch: never point a running service at half of a
-# new Release. A running unit keeps the old binary until restarted.
+# Never replace launchers underneath an active primary/watchdog.
+if ((!dry)) && [[ -d /run/systemd/system ]]; then
+  running=$(systemctl list-units 'mm-shadow@*' 'mm-real@*' 'mm-watchdog@*' --state=active,activating,reloading,deactivating --no-legend --plain --no-pager)
+  if [[ -n $running ]]; then
+    echo "mm-install: stop/reconcile mm services before changing current" >&2
+    exit 1
+  fi
+fi
 tmp_link=$current.new.$$
-run ln -sfn "$release_dir" "$tmp_link"
+run ln -s "$release_dir" "$tmp_link"
 run mv -f -T "$tmp_link" "$current"
 
 # Shared runtime binaries (launchers) live under current/bin.
@@ -193,7 +219,7 @@ mkdir_if_missing 0750 "$state_root/logs/incidents" owned
 mkdir_if_missing 0750 "$state_root/logs/reports" owned
 
 if command -v systemctl >/dev/null 2>&1; then
-  running=$(systemctl list-units 'mm-shadow@* mm-real@* mm-watchdog@*' --state=active --no-legend --plain 2>/dev/null | awk '{print $1}' || true)
+  running=$(systemctl list-units 'mm-shadow@*' 'mm-real@*' 'mm-watchdog@*' --state=active --no-legend --plain 2>/dev/null | awk '{print $1}' || true)
   if [[ -n $running ]]; then
     echo
     echo "mm-install: running instances keep the old binary until restarted:"
@@ -205,7 +231,7 @@ fi
 
 cat <<EOF
 
-Installed immutable Release $sha under $release_dir (nothing was enabled or started).
+Installed development-only Release $sha under $release_dir (nothing was enabled or started).
   $current -> $release_dir
 Next steps:
   sudo systemctl daemon-reload
@@ -222,18 +248,8 @@ Next steps:
   # ModelUnavailable. To log no-send QVI candidates, put a verified release in
   # $state_root/binance-BTCUSDC and set model_release_file {path, sha256,
   # maximum_bytes} in its config.json, then restart the unit.
-  # Real instance: only after the user has explicitly authorized account,
-  # capital, risk mandate and exit policy on this host:
-  #   sudo -u $user mkdir -m 0750 $state_root/binance-BTCUSDC-real
-  #   sudo cp $config_dir/real.env.example $config_dir/binance-BTCUSDC-real.env
-  #   sudo chmod 0600 $config_dir/binance-BTCUSDC-real.env
-  #   # fill in BINANCE_API_KEY / BINANCE_API_SECRET, then write config.json
-  #   # with model_release_file and execution (private feed +
-  #   # durable-before-send), then:
-  #   sudo systemctl enable --now mm-real@binance-BTCUSDC-real
-  # Watchdog: independent emergency takeover for this instance. Start only
-  # after the Real instance is running and its config is finalized:
-  #   sudo systemctl enable --now mm-watchdog@binance-BTCUSDC-real
-  # The watchdog uses its own emergency WALs under
-  # $state_root/binance-BTCUSDC-real/emergency/ and can only cancel/reduce/
-  # reconcile — never post or amend.
+  # Real/watchdog cannot start from this development manifest.
+  # Build a clean committed Linux production release with mm-release-build.sh,
+  # install it with mm-release-install.sh, then follow the explicit authorization
+  # and account/market/risk/exit checks in $prefix/share/deploy/README.md.
+EOF

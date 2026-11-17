@@ -22,12 +22,12 @@ Type=simple
 User=mm
 Group=mm
 EnvironmentFile=/etc/mm/%i.env
-Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
+Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=300
 ExecStart=/opt/mm/current/bin/mm-real-run %i
 # Clean stop: write the stop file, then freeze new risk, fence the sender and
 # wait for the service to reconcile and exit by itself.
 ExecStop=/opt/mm/current/bin/mm-real-stop %i
-TimeoutStopSec=300
+TimeoutStopSec=330
 KillMode=control-group
 # Real restarts require operator reconciliation and renewed authorization;
 # the independent watchdog handles failure takeover.

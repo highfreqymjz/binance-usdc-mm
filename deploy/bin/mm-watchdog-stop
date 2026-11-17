@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Ask the watchdog service for a clean stop (ExecStop of mm-watchdog@.service):
-# write its stop file, then wait for the emergency plan to settle and the
-# process to exit by itself.
+# signal it, then wait for the emergency plan to settle. The lease-waiting
+# watchdog reads SIGTERM; the takeover daemon reads emergency/core.stop.
 #
 # usage: mm-watchdog-stop INSTANCE   (MM_STOP_WAIT_S, default 300)
 set -euo pipefail
@@ -11,13 +11,14 @@ case $instance in
   '' | */* | .*) echo "mm-watchdog-stop: invalid instance name '$instance'" >&2; exit 64 ;;
 esac
 root=${MM_STATE_ROOT:-/var/lib/mm}
-config=$root/$instance/config.json
+stop=$root/$instance/emergency/core.stop
 pid=${MAINPID:-}
 if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; then
   exit 0
 fi
-stop=$(python3 -I -c 'import json, sys; c=json.load(open(sys.argv[1])); print(c["stop_file"])' "$config")
-touch -- "$stop"
+# Never write the primary's stop_file when stopping only its watchdog.
+if [[ -d $(dirname "$stop") ]]; then touch -- "$stop"; fi
+kill -TERM "$pid" 2>/dev/null || true
 wait_s=${MM_STOP_WAIT_S:-300}
 for ((i = 0; i < wait_s; i++)); do
   if ! kill -0 "$pid" 2>/dev/null; then

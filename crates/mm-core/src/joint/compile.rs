@@ -9,6 +9,12 @@ use super::{
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
+fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
+}
+
 /// Each row describes local queue/execution uncertainty conditional on one
 /// received joint mark. Wealth belongs to the same row; no independent fill or
 /// price predictor is attached after compilation.
@@ -162,6 +168,13 @@ fn is_zero_f64(v: &f64) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
+    /// Fixed absolute origin for all numerical times in the compiled release.
+    pub time_origin_ns: u64,
+    #[serde(deserialize_with = "required_nullable")]
+    pub joint: Option<qvi_runtime::JointRuntime>,
+    /// Actual re-filtered posterior or explicit prior with canonical order bindings.
+    #[serde(deserialize_with = "required_nullable")]
+    pub joint_seed: Option<belief_qvi::JointPosterior>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<super::parametric::Execution>,
     pub identity: Identity,
@@ -175,8 +188,7 @@ pub struct Program {
     /// Joint latent/parameter hypotheses represented by the posterior simplex.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hypotheses: Vec<super::belief_qvi::HiddenHypothesis>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub action_qualifications: Vec<qvi_runtime::ActionQualification>,
+    pub action_evidence_summaries: Vec<qvi_runtime::ActionEvidenceSummary>,
     pub modes: Vec<ModeSpec>,
     pub risk_budgets: Vec<RiskBudget>,
     pub memory: Vec<MemoryAttachment>,
@@ -213,12 +225,6 @@ pub struct Program {
     /// with any taper has an unknown state-truncation term.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_taper: Vec<usize>,
-    /// Receding-horizon clock (see [`qvi_runtime::Clock`]): online
-    /// decisions are taken at `decision_time` (which must be
-    /// `numerical.start`) whatever the kernel clock, and only the slices an
-    /// online decision reads are released.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clock: Option<qvi_runtime::Clock>,
     /// The action domain the evidence supports (`qvi_runtime::
     /// ActionSupportManifest`), copied into the artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,8 +302,10 @@ pub struct RefinementReport {
 /// time step. One halving then changes the error by the factor 2^-p, and the
 /// error of the coarser solution is estimated as
 /// |coarse − fine| / (1 − 2^-p) (Richardson). p = 1/2 is the order monotone
-/// schemes are known to reach for nonsmooth HJB solutions, the conservative
-/// end; a smoother problem converges faster and is then over-estimated.
+/// schemes may reach under additional comparison/regularity/consistency
+/// assumptions. This implementation does not establish those assumptions
+/// globally; the extrapolation is a diagnostic estimate, never an admission
+/// certificate or a proven conservative upper bound.
 pub const ASSUMED_CONVERGENCE_ORDER: f64 = 0.5;
 /// Factor on the change seen when the truncated axes are widened once: it
 /// assumes each further widening changes the value by at most half the
@@ -332,7 +340,7 @@ impl DeclaredBound {
 }
 /// How one error term the solver cannot obtain from mesh changes is
 /// obtained. Untagged in JSON: a [`DeclaredBound`] object, or
-/// `{"unknown": "<why>"}`, or `{"computed": "horizon_doubling"}`, or
+/// `{"unknown": "<why>"}`, or `{"computed": "multi_event_step"}`, or
 /// `{"perturbation": {...}}`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -342,11 +350,8 @@ pub enum Estimate {
     /// Not estimable from the evidence at hand: the term stays unknown in
     /// the release, and the decision gate then admits no new risk.
     Unknown { unknown: String },
-    /// Computed by [`Program::compile_release`] (only `event_tail` of a
-    /// receding-horizon program): the same model re-solved on a horizon
-    /// twice as long, compared over the released decision window; money =
-    /// `TRUNCATION_FACTOR` × the largest change (each further doubling is
-    /// assumed to change the value by at most half the previous change).
+    /// Computed multi-event discretization term on the same fixed T horizon.
+    /// Other operator, model and scope errors remain separate evidence terms.
     Computed { computed: ComputedTerm },
     /// Computed by [`Program::compile_release`] (only `statistical`): the
     /// model re-solved with its fitted parameters moved by `z` standard
@@ -356,8 +361,6 @@ pub enum Estimate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputedTerm {
-    /// Receding horizon: the same model on a horizon twice as long.
-    HorizonDoubling,
     /// Fixed absolute T (`event_tail`): no horizon is truncated; the term
     /// is each value's own multi-event step bound
     /// (`qvi::ValueFunction::multi_event_bound`), for V̂, Ŵ and Û alike.
@@ -443,7 +446,7 @@ impl Estimate {
 /// - `action_restriction`: value lost by restricting the action set.
 /// - `belief_compression`: value lost by the finite hidden-state belief.
 /// - `event_tail`: error from the unbounded number of events in the horizon;
-///   for a receding-horizon release the horizon doubling
+///   on the fixed absolute authorization horizon
 ///   ([`Estimate::Computed`]).
 ///
 /// A term without evidence is [`Estimate::Unknown`], never a guessed
@@ -533,13 +536,14 @@ pub fn estimate_release_errors(
     estimation: &ErrorEstimation,
 ) -> Result<()> {
     let review = artifact.maximum_review_seconds;
-    artifact.value.error = estimate_errors(
+    let budget = estimate_errors(
         &artifact.model,
-        &artifact.value,
+        artifact.dense_value()?,
         options,
         review,
         estimation,
     )?;
+    artifact.dense_value_mut()?.error = budget;
     estimate_related_errors(artifact, options, estimation, None)
 }
 #[cfg(any(feature = "offline-model-tools", test))]
@@ -594,14 +598,16 @@ fn estimate_related_errors(
     // The gated value Û depends on the gate bound B_V + B_W, so it is
     // solved once both budgets are final (`qvi::Gated`); with either
     // unknown there is none and the gate admits no new risk.
-    artifact.gated_value = artifact.solve_gated(options)?;
+    let gated = artifact.solve_gated(options)?;
+    artifact.gated_value = gated;
     // The ranking table's rate bounds now include Û (review of #130).
     if artifact.far_horizon.is_some() {
-        artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
-            &artifact.value,
+        let far_horizon = Some(qvi_runtime::FarHorizon::from_values(
+            artifact.dense_value()?,
             artifact.restricted_value.as_ref(),
             artifact.gated_value.as_ref().map(|u| &u.value),
         )?);
+        artifact.far_horizon = far_horizon;
     }
     // Û's own budget B_U, by the same estimates on the gated problem
     // (refined mesh, halved step, widened axes, split online substeps; the
@@ -613,7 +619,7 @@ fn estimate_related_errors(
         let risk = |state: &qvi::State, id: &str| artifact.adds_risk_offline(state.mode, id);
         let model = qvi::Gated::new(
             &artifact.model,
-            &artifact.value,
+            artifact.dense_value()?,
             restricted,
             gated.admission_bound,
             review,
@@ -635,7 +641,7 @@ fn estimate_related_errors(
                 };
                 let gated_model = qvi::Gated::new(
                     &rebuilt,
-                    &artifact.value,
+                    artifact.dense_value()?,
                     restricted,
                     gated.admission_bound,
                     review,
@@ -949,6 +955,69 @@ impl Program {
                 })
                 .collect(),
         };
+        if let Some(joint) = &self.joint {
+            let tick = self
+                .contract
+                .as_ref()
+                .ok_or("joint model lacks actual price-unit contract")?
+                .units()
+                .tick;
+            if !(1..=9_007_199_254_740_991).contains(&joint.price_atoms_per_tick)
+                || joint.price_atoms_per_tick != tick
+            {
+                return Err("joint price atoms per tick differ from actual contract units".into());
+            }
+            let axes: Vec<_> = self
+                .binding
+                .features
+                .iter()
+                .enumerate()
+                .filter_map(|(axis, feature)| {
+                    matches!(feature, qvi_runtime::Feature::MarkPrice)
+                        .then_some(axis + self.hidden_states - 1)
+                })
+                .collect();
+            match &joint.mark_wealth {
+                Some(mark) => {
+                    mark.validate(&model)?;
+                    if axes != [mark.mark_axis] || mark.tick_lot_value != self.edge_tick_lot()? {
+                        return Err("joint continuous wealth differs from official mark or actual contract units".into());
+                    }
+                    for attachment in &self.joint_wealth {
+                        if attachment.wealth.mark_axis != mark.mark_axis
+                            || attachment.wealth.tick_lot_value != mark.tick_lot_value
+                            || attachment.wealth.inventory.len() != joint.law.catalog.len()
+                            || attachment
+                                .wealth
+                                .inventory
+                                .iter()
+                                .zip(&joint.law.catalog)
+                                .any(|(row, physical)| {
+                                    row.len() != self.hidden_states
+                                        || row.iter().any(|q| *q != physical.inventory_lots)
+                                })
+                        {
+                            return Err(
+                                "point and continuous physical inventory wealth contracts differ"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                None if !axes.is_empty()
+                    || joint
+                        .law
+                        .catalog
+                        .iter()
+                        .any(|mode| mode.inventory_lots != 0) =>
+                {
+                    return Err(
+                        "joint mark/position support requires continuous mark wealth".into(),
+                    );
+                }
+                None => {}
+            }
+        }
         let (displacement, edge_displacement) = self.adverse_selection_factors(&model)?;
         let mut economic_labels = std::collections::BTreeSet::new();
         for attachment in &self.joint_wealth {
@@ -1065,6 +1134,9 @@ impl Program {
             }
         }
         self.attach_edge_wealth(&mut model, &edge_displacement)?;
+        if self.joint.is_some() {
+            self.attach_joint_mark_displacements(&mut model)?;
+        }
         for attachment in &self.memory {
             belief_qvi::attach_hawkes_memory(
                 flow_mut(&mut model, attachment.mode, &attachment.flow)?,
@@ -1158,6 +1230,15 @@ impl Program {
             / 10_f64.powi(i32::from(contract.money_decimals));
         let modes = self.catalog_modes()?;
         let dimension = self.dimension;
+        let mark_axis = self
+            .binding
+            .features
+            .iter()
+            .position(|feature| matches!(feature, qvi_runtime::Feature::MarkPrice))
+            .map(|axis| axis + self.hidden_states - 1);
+        if self.joint.is_some() && mark_axis.is_none() {
+            return Err("joint edge wealth requires the physical official-mark coordinate".into());
+        }
         let mut seen = std::collections::BTreeSet::new();
         for attachment in &self.edge_wealth {
             if attachment.paths.is_empty()
@@ -1224,11 +1305,18 @@ impl Program {
                     let offset = fill.edge_offset_ticks as f64;
                     reward.coefficients[fill.edge_axis] += lots * tick_lot;
                     reward.intercept += lots * tick_lot * offset;
-                    // Proportional fee on a bound of the fill price
-                    // p = mark - side * edge.
+                    // Proportional fee at the same physical fill price
+                    // p = mark - side * edge. Only dense diagnostics retain
+                    // the declared mark bound as a scenario approximation.
                     let r = rate(fill.liquidity);
-                    let mark_bound = if r >= 0.0 { high } else { low };
-                    reward.intercept -= r * lots * tick_lot * mark_bound;
+                    if self.joint.is_some() {
+                        reward.coefficients
+                            [mark_axis.ok_or("physical mark coordinate missing")?] -=
+                            r * lots * tick_lot;
+                    } else {
+                        let mark_bound = if r >= 0.0 { high } else { low };
+                        reward.intercept -= r * lots * tick_lot * mark_bound;
+                    }
                     reward.coefficients[fill.edge_axis] +=
                         r * lots * tick_lot * f64::from(fill.side);
                     reward.intercept += r * lots * tick_lot * f64::from(fill.side) * offset;
@@ -1245,7 +1333,12 @@ impl Program {
                     attachment.label.as_str(),
                 )) {
                     let per_mark = q_next as f64 * f64::from(*side) * bp / 10_000.0 * tick_lot;
-                    reward.intercept += (per_mark * low).min(per_mark * high);
+                    if self.joint.is_some() {
+                        reward.coefficients
+                            [mark_axis.ok_or("physical mark coordinate missing")?] += per_mark;
+                    } else {
+                        reward.intercept += (per_mark * low).min(per_mark * high);
+                    }
                 }
                 let rate_entry = mark
                     .kernel
@@ -1273,19 +1366,21 @@ impl Program {
                 }
             }
         }
-        // Drift bound and the terminal close, on every mode. The close at
-        // T counts every live and in-flight order as possibly filling
-        // during its cancel (`edge_close_out_costs`).
-        let closes = self.edge_close_out_costs()?;
-        for (m, mode) in model.modes.iter_mut().enumerate() {
-            let q = modes[m].inventory_lots.unsigned_abs() as f64;
-            for flow in &mut mode.flows {
-                for w in &mut flow.wealth_rate {
-                    w.intercept -= q * accounting.drift_bound_ticks_per_second * tick_lot;
+        // Only dense mathematics diagnostics retain the old mark-relative
+        // scenario stress charge. Joint economics books its actual running
+        // wealth and executable fixed-g exit through the same physical K.
+        if self.joint.is_none() {
+            let closes = self.edge_close_out_costs()?;
+            for (m, mode) in model.modes.iter_mut().enumerate() {
+                let q = modes[m].inventory_lots.unsigned_abs() as f64;
+                for flow in &mut mode.flows {
+                    for w in &mut flow.wealth_rate {
+                        w.intercept -= q * accounting.drift_bound_ticks_per_second * tick_lot;
+                    }
                 }
-            }
-            for t in &mut mode.terminal {
-                t.intercept -= closes[m];
+                for t in &mut mode.terminal {
+                    t.intercept -= closes[m];
+                }
             }
         }
         Ok(())
@@ -1301,7 +1396,9 @@ impl Program {
                 / 10_f64.powi(i32::from(contract.money_decimals)),
         )
     }
-    /// Close-out cost at T of every catalog mode (review of #132, item 7):
+    /// Dense diagnostic stress scenario only, never executable G_g or a
+    /// conservative bound on an unmodeled post-T price/liquidity path.
+    /// Scenario cost of every catalog mode:
     /// the worst reachable inventory — the inventory plus every remaining
     /// bid or minus every remaining ask, a pending amend at its larger
     /// quantity, a held post at the largest size — closed by a taker exit
@@ -1336,7 +1433,7 @@ impl Program {
         self.catalog_modes()?
             .iter()
             .map(|mode| {
-                let (mut bids, mut asks) = (0_i64, 0_i64);
+                let (mut bids, mut asks) = (0_i128, 0_i128);
                 for (side, state) in &mode.sides {
                     let open = match state {
                         SideState::Order {
@@ -1344,22 +1441,34 @@ impl Program {
                             filled_lots,
                             pending: OrderPending::Amend { new_total_lots, .. },
                             ..
-                        } => (*total_lots).max(*new_total_lots) - filled_lots,
+                        } => {
+                            i128::from((*total_lots).max(*new_total_lots))
+                                - i128::from(*filled_lots)
+                        }
                         SideState::Order {
                             total_lots,
                             filled_lots,
                             ..
-                        } => total_lots - filled_lots,
-                        SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => largest,
+                        } => i128::from(*total_lots) - i128::from(*filled_lots),
+                        SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => {
+                            i128::from(largest)
+                        }
                         _ => 0,
                     };
+                    if open < 0 {
+                        return Err("negative diagnostic open quantity".into());
+                    }
                     if *side > 0 {
-                        bids += open;
+                        bids = bids
+                            .checked_add(open)
+                            .ok_or("diagnostic quantity overflow")?;
                     } else {
-                        asks += open;
+                        asks = asks
+                            .checked_add(open)
+                            .ok_or("diagnostic quantity overflow")?;
                     }
                 }
-                let q = mode.inventory_lots;
+                let q = i128::from(mode.inventory_lots);
                 let worst = q.abs().max((q + bids).abs()).max((q - asks).abs()) as f64;
                 let p = accounting.failed_exit_probability;
                 if !(0.0..=1.0).contains(&p)
@@ -1369,7 +1478,9 @@ impl Program {
                 {
                     return Err("invalid failed-exit branch".into());
                 }
-                let exit = (1.0 - p) * accounting.exit_ticks + p * accounting.failed_exit_ticks;
+                // A declared stress displacement, not a probabilistic or
+                // worst-case market bound. Production joint G_g never reads it.
+                let exit = accounting.failed_exit_ticks.max(accounting.exit_ticks);
                 Ok(worst * tick_lot * (exit + taker * accounting.maximum_mark_ticks))
             })
             .collect()
@@ -1380,11 +1491,10 @@ impl Program {
     /// official mark there must be the identity (scale 1, shift 0, no
     /// coupling): the displacement is defined once.
     ///
-    /// The factor values the fill (its self-financing wealth) against the
-    /// displaced mark; the mark coordinate itself is not jumped. The mark
-    /// is an observed feature (conditioned on the received official mark
-    /// at the next batch), and a jump from the lower edge of the mark axis
-    /// would leave the value support.
+    /// The factor values the fill against the displaced mark. Joint model
+    /// construction then applies the identical jump to the physical MarkPrice
+    /// and all derived quote edges. Dense diagnostics retain their historical
+    /// reward-only scenario and cannot become a production release.
     #[allow(clippy::type_complexity)]
     fn adverse_selection_factors(
         &self,
@@ -1483,6 +1593,59 @@ impl Program {
         }
         Ok((factors, edge))
     }
+    /// The price used for wealth must also become the successor's physical
+    /// price. Preserve each edge reset's slot transport, then add the common
+    /// side*(new_mark-old_mark) displacement; no second markout penalty.
+    fn attach_joint_mark_displacements(&self, model: &mut Model) -> Result<()> {
+        let Some(adverse) = &self.adverse_selection else {
+            return Ok(());
+        };
+        let offset = self.hidden_states - 1;
+        let mark_axis = offset
+            + self
+                .binding
+                .features
+                .iter()
+                .position(|f| matches!(f, qvi_runtime::Feature::MarkPrice))
+                .ok_or("joint adverse price reset requires official MarkPrice")?;
+        for reset in &adverse.resets {
+            let flow = flow_mut(model, reset.mode, &reset.flow)?;
+            let observations = if let Some(batch) = &mut flow.scheduled {
+                &mut batch.observations
+            } else {
+                &mut flow.observations
+            };
+            let mark = observations
+                .iter_mut()
+                .find(|m| m.label == reset.label)
+                .ok_or("joint adverse mark label missing")?;
+            if mark.reset.scale[mark_axis] != 1.0
+                || mark.reset.shift[mark_axis] != 0.0
+                || mark
+                    .reset
+                    .couplings
+                    .get(mark_axis)
+                    .is_some_and(|row| row.iter().any(|v| *v != 0.0))
+            {
+                return Err(
+                    "joint adverse mark displacement is already in the physical reset".into(),
+                );
+            }
+            let delta = f64::from(reset.side) * reset.displacement_bp / 10_000.0;
+            mark.reset.scale[mark_axis] += delta;
+            if delta != 0.0 {
+                if mark.reset.couplings.is_empty() {
+                    mark.reset.couplings = vec![vec![0.0; self.dimension]; self.dimension];
+                }
+                for (i, feature) in self.binding.features.iter().enumerate() {
+                    if let qvi_runtime::Feature::QuoteEdge { side, .. } = feature {
+                        mark.reset.couplings[offset + i][mark_axis] += f64::from(*side) * delta;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     /// A release that can send commands books adverse selection for every
     /// maker fill: each joint wealth attachment with a maker leg needs a
     /// reset of its (mode, flow, label) on the side of its maker legs.
@@ -1565,12 +1728,6 @@ impl Program {
                     "risk-capable release requires calibrated structured execution modes".into(),
                 );
             }
-            if self.clock.is_some() {
-                return Err(
-                    "risk-capable release requires a fixed absolute terminal T, not a rolling clock"
-                        .into(),
-                );
-            }
             // Per-action real own-order qualification is decided per
             // candidate at run time (`ReadinessCertificate::action`): a risk
             // action without one is `ModelUnavailable`, never sent, and the
@@ -1582,8 +1739,9 @@ impl Program {
             if self.expires_ns == 0 {
                 return Err("risk-capable release has zero authorization expiry".into());
             }
-            for qualification in &artifact.action_qualifications {
-                if qualification.valid_from_ns as f64 / 1_000_000_000.0 > self.numerical.start
+            for qualification in &artifact.action_evidence_summaries {
+                if qualification.valid_from_ns
+                    > artifact.model_deadline_ns(artifact.value_start()?)?
                     || qualification.valid_until_ns < self.expires_ns
                 {
                     return Err(format!(
@@ -1592,13 +1750,8 @@ impl Program {
                     ));
                 }
             }
-            let terminal = artifact
-                .value
-                .slices
-                .first()
-                .ok_or("risk-capable release has no terminal value slice")?
-                .time;
-            if terminal != self.expires_ns as f64 / 1_000_000_000.0 {
+            let terminal = artifact.value_terminal_time()?;
+            if terminal != artifact.model_time(self.expires_ns)? {
                 return Err(
                     "risk-capable release terminal value slice must equal its absolute authorization expiry"
                         .into(),
@@ -1608,7 +1761,8 @@ impl Program {
         Ok(())
     }
     /// The release path: compile, then attach the error budget estimated by
-    /// [`estimate_errors`]. Every term is then known and carries its source.
+    /// [`estimate_errors`]. Terms carry their actual evidence class;
+    /// empirical re-solves alone never establish a complete certified bound.
     ///
     /// A release must also state, for every feature the service observes,
     /// how the received value relates to the model's own propagation
@@ -1616,7 +1770,10 @@ impl Program {
     /// zero tolerance, halts on the first real book or mark update, so it is
     /// never implied for a release.
     #[cfg(feature = "offline-model-tools")]
-    pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
+    pub fn compile_release(&self, _estimation: &ErrorEstimation) -> Result<Compiled> {
+        if self.joint.is_none() {
+            return Err("production release requires the causal joint kernel and joint value; dense values are diagnostics only".into());
+        }
         let observed = self.binding.features.iter().any(|f| {
             !matches!(
                 f,
@@ -1648,15 +1805,27 @@ impl Program {
             );
         }
         self.check_adverse_selection_coverage()?;
-        let mut compiled = self.compile()?;
+        let compiled = self.compile()?;
         self.check_risk_release(&compiled.artifact)?;
+        // Dense estimates cannot qualify this distinct joint operator.
+        compiled.artifact.validate()?;
+        Ok(compiled)
+    }
+    /// Dense numerical sensitivity diagnostics, explicitly outside production
+    /// release construction. These results cannot authorize ordinary risk.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn compile_dense_diagnostic(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
+        if self.joint.is_some() {
+            return Err("joint value cannot use dense diagnostic compilation".into());
+        }
+        let mut compiled = self.compile()?;
         let simple = |e: &Estimate| -> Estimate {
             match e {
                 // Computed by every value's own error estimate.
                 Estimate::Computed {
                     computed: ComputedTerm::MultiEventStep,
                 } => e.clone(),
-                Estimate::Computed { .. } | Estimate::Perturbation { .. } => Estimate::Unknown {
+                Estimate::Perturbation { .. } => Estimate::Unknown {
                     unknown: "computed below".into(),
                 },
                 other => other.clone(),
@@ -1673,12 +1842,11 @@ impl Program {
         let mut budget = estimate_errors_with(
             &compiled.artifact.model,
             &|domain| self.model_on(domain),
-            &compiled.artifact.value,
+            compiled.artifact.dense_value()?,
             &self.numerical,
             self.maximum_review_seconds,
             &declared,
         )?;
-        let program_hash = compiled.program_hash.clone();
         let named = [
             ("action_restriction", &estimation.action_restriction),
             ("belief_compression", &estimation.belief_compression),
@@ -1691,9 +1859,6 @@ impl Program {
                 Estimate::Computed {
                     computed: ComputedTerm::MultiEventStep,
                 } if name == "event_tail" => continue,
-                Estimate::Computed {
-                    computed: ComputedTerm::HorizonDoubling,
-                } if name == "event_tail" => Some(self.horizon_doubling(&compiled, &program_hash)?),
                 Estimate::Perturbation { perturbation } if name == "statistical" => {
                     Some(self.parameter_perturbation(&compiled, perturbation)?)
                 }
@@ -1716,7 +1881,7 @@ impl Program {
             budget.state_truncation = None;
         }
         budget.validate()?;
-        compiled.artifact.value.error = budget;
+        compiled.artifact.dense_value_mut()?.error = budget;
         estimate_related_errors(
             &mut compiled.artifact,
             &self.numerical,
@@ -1761,43 +1926,6 @@ impl Program {
     fn positive(amount: f64, scale: f64) -> f64 {
         amount.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE))
     }
-    /// `event_tail` of a receding-horizon program: re-solve on a horizon
-    /// twice as long and compare on the released window.
-    #[cfg(feature = "offline-model-tools")]
-    fn horizon_doubling(&self, compiled: &Compiled, program_hash: &str) -> Result<qvi::ErrorTerm> {
-        if self.clock.is_none() {
-            // A fixed-T window ends at T itself: no horizon is truncated,
-            // but that does not make the step's multi-event error vanish
-            // (review of #131): that is `ComputedTerm::MultiEventStep`.
-            return Err(
-                "fixed absolute T: event_tail is computed as multi_event_step, not horizon doubling"
-                    .into(),
-            );
-        }
-        let mut long = self.numerical.clone();
-        long.end += self.numerical.end - self.numerical.start;
-        long.maximum_steps = long
-            .maximum_steps
-            .checked_mul(2)
-            .ok_or("doubled horizon capacity overflow")?;
-        let longer = qvi::solve(&compiled.artifact.model, &self.domain, &long, None)?;
-        let (change, compared, scale) =
-            Self::window_change(&compiled.artifact.value, &longer, "horizon doubling")?;
-        Ok(qvi::ErrorTerm {
-            money: Self::positive(TRUNCATION_FACTOR * change, scale),
-            source: qvi::ErrorSource::Declared {
-                evidence_sha256: program_hash.to_owned(),
-                description: format!(
-                    "computed by compile_release: horizon {} s re-solved on {} s; largest value \
-                     change on the released decision window {change:e} over {compared} points, \
-                     times {TRUNCATION_FACTOR} (each further doubling assumed to change at most \
-                     half as much); evidence is the program hash; re-checked by rebuilding",
-                    self.numerical.end - self.numerical.start,
-                    long.end - long.start
-                ),
-            },
-        })
-    }
     /// `statistical`: re-solves at the fitted parameters moved by `z`
     /// standard errors (see [`Perturbation`]).
     #[cfg(feature = "offline-model-tools")]
@@ -1839,14 +1967,14 @@ impl Program {
                 (1.0 + sign * perturbation.z * perturbation.fill_rate_relative_se).max(0.0);
             let mut moved = self.clone();
             // Every slice, so the base window's times are all covered.
-            moved.clock = None;
             for attachment in &mut moved.edge_wealth {
                 for path in &mut attachment.paths {
                     path.weight = times(&path.weight, &constant(factor));
                 }
             }
             let other = moved.value_only()?;
-            let (c, _, s) = Self::window_change(&compiled.artifact.value, &other, "statistical")?;
+            let (c, _, s) =
+                Self::window_change(compiled.artifact.dense_value()?, &other, "statistical")?;
             group = group.max(c);
             scale = scale.max(s);
         }
@@ -1861,9 +1989,7 @@ impl Program {
             for sign in [1.0, -1.0] {
                 let delta = sign * perturbation.z * se;
                 let mut moved = self.clone();
-                moved.clock = None;
                 // Every slice, so the base window's times are all covered.
-                moved.clock = None;
                 for mode in &mut moved.modes {
                     for flow in &mut mode.flows {
                         let drift = &mut flow.drift[*axis];
@@ -1875,7 +2001,7 @@ impl Program {
                 }
                 let other = moved.value_only()?;
                 let (c, _, s) =
-                    Self::window_change(&compiled.artifact.value, &other, "statistical")?;
+                    Self::window_change(compiled.artifact.dense_value()?, &other, "statistical")?;
                 group = group.max(c);
                 scale = scale.max(s);
             }
@@ -1890,7 +2016,7 @@ impl Program {
             source: qvi::ErrorSource::Declared {
                 evidence_sha256: perturbation.evidence_sha256.clone(),
                 description: format!(
-                    "computed by compile_release: re-solved at the fitted parameters moved by \
+                    "dense diagnostic sensitivity: re-solved at the fitted parameters moved by \
                      z standard errors, largest value change on the released window per group \
                      summed ({}); {}; re-checked by rebuilding",
                     parts.join("; "),
@@ -1900,12 +2026,12 @@ impl Program {
         })
     }
     /// The value of `model` (this program's) on its domain and options:
-    /// adaptive refinement when declared, the receding clock's released
+    /// adaptive refinement when declared, the fixed authorization horizon's released
     /// slices only when it has one. Shared by `compile` and the error-term
     /// re-solves, which need the value alone.
     #[cfg(feature = "offline-model-tools")]
     fn solved(&self, model: &Model) -> Result<(qvi::ValueFunction, Option<RefinementReport>)> {
-        let (mut value, refinement) = if let Some(options) = &self.refinement {
+        let (value, refinement) = if let Some(options) = &self.refinement {
             let result = qvi::solve_adaptive(model, &self.domain, &self.numerical, options)?;
             let report = RefinementReport {
                 rounds: result.rounds,
@@ -1919,28 +2045,6 @@ impl Program {
                 None,
             )
         };
-        if let Some(clock) = &self.clock {
-            // Only the slices an online decision reads: from the decision
-            // time (the earliest slice) to the first slice at least one
-            // review bound later.
-            if clock.decision_time != self.numerical.start
-                || !(self.maximum_review_seconds.is_finite() && self.maximum_review_seconds > 0.0)
-                || self.numerical.end - self.numerical.start < self.maximum_review_seconds
-            {
-                return Err(
-                    "receding-horizon clock must decide at numerical.start, with a horizon of at \
-                     least maximum_review_seconds"
-                        .into(),
-                );
-            }
-            let reach = clock.decision_time + self.maximum_review_seconds;
-            let keep = value
-                .slices
-                .iter()
-                .rposition(|s| s.time >= reach)
-                .ok_or("receding-horizon clock: no slice covers the review bound")?;
-            value.slices.drain(..keep);
-        }
         Ok((value, refinement))
     }
     /// The value function alone (no no-new-risk or gated value): what an
@@ -1949,6 +2053,9 @@ impl Program {
     /// comparison never reads, at the same cost and memory again.
     #[cfg(feature = "offline-model-tools")]
     pub fn value_only(&self) -> Result<qvi::ValueFunction> {
+        if self.joint.is_some() {
+            return Err("joint value cannot use dense diagnostic solve".into());
+        }
         let model = self.model()?;
         Ok(self.solved(&model)?.0)
     }
@@ -1970,8 +2077,7 @@ impl Program {
         }
         let (mut change, mut scale) = (0.0_f64, 0.0_f64);
         for variant in variants {
-            let mut moved = variant.clone();
-            moved.clock = None;
+            let moved = variant.clone();
             let other = moved.value_only()?;
             let (c, _, s) = Self::window_change(base, &other, what)?;
             change = change.max(c);
@@ -1983,6 +2089,11 @@ impl Program {
     /// add risk). Releases go through [`Program::compile_release`].
     #[cfg(feature = "offline-model-tools")]
     pub fn compile(&self) -> Result<Compiled> {
+        if self.expires_ns == 0
+            || self.numerical.end != belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?
+        {
+            return Err("value terminal must equal fixed absolute authorization T".into());
+        }
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }
@@ -2037,16 +2148,19 @@ impl Program {
                 }
             }
         }
-        // The continuous half (critic finding, belief_qvi.rs:607): the
-        // self-financing wealth W = cash + q·m·u is booked at jumps as
-        // q'·m' − q·m; between jumps a drift b_m of the official mark moves
-        // it at the rate dW/dt = q_i·u·b_m(x) in hidden state i, which only
-        // the flow's own wealth_rate_i could carry. The compiler cannot tell
-        // that term apart from the other terms of wealth_rate_i (holding
-        // cost, funding), so a continuous flow that drifts the mark axis of
-        // a joint wealth attachment in a mode whose inventory is not zero in
-        // every hidden state is refused, as the scheduled law is.
+        // Joint atoms book physical q * (m_next - m_source) * units through
+        // the validated mark_wealth contract, including both drift and noise.
+        // wealth_rate is then only independent operating/funding cash flow.
+        // Dense diagnostics have no pathwise mark accounting; retain their
+        // refusal to silently drop a held position's continuous mark drift.
         for attachment in &self.joint_wealth {
+            if self
+                .joint
+                .as_ref()
+                .is_some_and(|joint| joint.mark_wealth.is_some())
+            {
+                continue;
+            }
             let axis = attachment.wealth.mark_axis;
             for (k, mode) in model.modes.iter().enumerate() {
                 let held = attachment
@@ -2078,13 +2192,18 @@ impl Program {
         {
             return Err("compiler mesh dimension mismatch".into());
         }
-        if self.refinement.is_some() && (!self.edge_taper.is_empty() || self.clock.is_some()) {
-            return Err(
-                "adaptive refinement moves the domain an edge taper or clock is tied to".into(),
-            );
+        if self.refinement.is_some() && !self.edge_taper.is_empty() {
+            return Err("adaptive refinement moves the domain an edge taper is tied to".into());
         }
-        let (value, refinement) = self.solved(&model)?;
-        let mut artifact = qvi_runtime::Artifact {
+        let (value, refinement) = if self.joint.is_some() {
+            (qvi_runtime::ValueRepresentation::Joint, None)
+        } else {
+            let (value, refinement) = self.solved(&model)?;
+            (qvi_runtime::ValueRepresentation::Dense(value), refinement)
+        };
+        let mut artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
+            time_origin_ns: self.time_origin_ns,
+            joint: self.joint.clone(),
             execution: self.execution.clone(),
             contract_hash: self
                 .contract
@@ -2092,10 +2211,11 @@ impl Program {
                 .map(super::controller::fingerprint)
                 .transpose()?,
             model,
-            action_qualifications: self.action_qualifications.clone(),
+            action_evidence_summaries: self.action_evidence_summaries.clone(),
             value,
             restricted_value: None,
             gated_value: None,
+            far_horizon: None,
             binding: self.binding.clone(),
             baseline_action: self.baseline_action.clone(),
             adverse_selection_sha256: self
@@ -2104,28 +2224,36 @@ impl Program {
                 .map(|a| a.estimate_sha256.clone()),
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
-            clock: self.clock.clone(),
-            far_horizon: None,
             action_support: self.action_support.clone(),
-            identity_cache: std::sync::OnceLock::new(),
-            propagation_cache: std::sync::OnceLock::new(),
-            qualified_cache: std::sync::OnceLock::new(),
-        };
-        // The gate's no-new-risk baseline (T06 defect 2): the same problem
-        // with only the actions that add no risk, solved on the released
-        // mesh. Not needed when no action can add risk (it would be the
-        // value itself and the gate never consults it).
-        if artifact.can_add_risk()? {
-            artifact.restricted_value = Some(artifact.solve_restricted(&self.numerical)?);
-        }
-        // A fixed-T release carries the certified long-run rate bounds that
-        // admit decisions before its window (`qvi_runtime::FarHorizon`).
-        if artifact.clock.is_none() {
-            artifact.far_horizon = Some(qvi_runtime::FarHorizon::from_values(
-                &artifact.value,
+        });
+        if self.joint.is_none() {
+            if artifact.can_add_risk()? {
+                let restricted = artifact.solve_restricted(&self.numerical)?;
+                artifact.restricted_value = Some(restricted);
+            }
+            let far_horizon = qvi_runtime::FarHorizon::from_values(
+                artifact.dense_value()?,
                 artifact.restricted_value.as_ref(),
                 None,
-            )?);
+            )?;
+            artifact.far_horizon = Some(far_horizon);
+        }
+        match (&artifact.joint, &self.joint_seed) {
+            (Some(runtime), Some(seed)) => {
+                artifact.model.validate_live_joint(&runtime.law, seed)?;
+                let continuation = artifact.compile_joint_continuation(seed.time, seed)?;
+                artifact
+                    .joint
+                    .as_mut()
+                    .expect("validated joint runtime")
+                    .continuation = Some(continuation);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "joint runtime and actual posterior seed must be supplied together".into(),
+                );
+            }
         }
         artifact.validate()?;
         Ok(Compiled {

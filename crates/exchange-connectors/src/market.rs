@@ -98,6 +98,7 @@ impl MarketAdapter {
             price: trade.price_atoms(self.book.units.price_decimals)?,
             quantity: trade.quantity_atoms(self.book.units.quantity_decimals)?,
             receive_ns,
+            trade_ids: Some((trade.first_trade_id, trade.last_trade_id)),
         })])
     }
     pub fn disconnect(&mut self) -> Result<()> {
@@ -201,6 +202,7 @@ impl MarketAdapter {
             facts.push(Fact::PublicObservation(observation));
         }
         Ok(Some(Frame {
+            epoch: self.ingress_epoch,
             run_id: format!("{}:public:{}", self.identity.instrument, self.ingress_epoch),
             identity: self.identity.clone(),
             source,
@@ -423,6 +425,7 @@ impl MarketAdapter {
                 price: frame(trade.price_atoms(self.book.units.price_decimals))?,
                 quantity: frame(trade.quantity_atoms(self.book.units.quantity_decimals))?,
                 receive_ns,
+                trade_ids: Some((trade.first_trade_id, trade.last_trade_id)),
             };
             return Ok(vec![Fact::PublicTrade(t)]);
         }

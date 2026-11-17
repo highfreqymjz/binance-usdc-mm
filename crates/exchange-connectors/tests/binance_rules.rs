@@ -23,8 +23,10 @@ fn exchange_info() -> Value {
 /// The example binding on the documented grid: tickSize 0.0001, stepSize 1,
 /// price 0.0001..300, quantity 1..10000000, notional 5.0.
 fn binding(capabilities: Value, market: Option<(i64, i64)>) -> Binding {
-    let v: Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     let mut b = v["binding"].clone();
     let limits = json!({
         "symbol": "BTCUSDC", "version": 1,
@@ -198,8 +200,10 @@ fn market_reduce_requires_the_documented_market_lot_size() {
 }
 
 fn service_binding() -> Binding {
-    let v: Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     serde_json::from_value(v["binding"].clone()).unwrap()
 }
 

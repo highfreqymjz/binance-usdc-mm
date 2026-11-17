@@ -1,15 +1,20 @@
 //! Versioned continuous-value artifact and authoritative-state binding.
 use super::{
-    belief_qvi::Model,
+    belief_qvi::{
+        JointKernel, JointMarkWealth, JointObservation, JointObservationMap, JointPosterior,
+        JointQuoteEdgeMap, Model,
+    },
     control::{Delivered, Plan},
     controller::{self, Identity},
-    qvi::{self, InformationModel},
+    qvi::{self, InformationModel, SparseInformationModel},
 };
 use crate::{
     Result,
     engine::{CommandStatus, State as EngineState},
 };
 use serde::{Deserialize, Serialize};
+mod alpha;
+use super::belief_qvi::JointAlphaChart;
 
 fn is_first_rank(rank: &usize) -> bool {
     *rank == 0
@@ -35,6 +40,10 @@ pub enum Feature {
     },
     OrderUnfilledLots {
         order_id: u64,
+    },
+    /// Price of the pending command at its canonical command-ID rank, in ticks.
+    CommandPrice {
+        index: usize,
     },
     IntentAge {
         command_id: u64,
@@ -75,23 +84,6 @@ pub enum Feature {
         levels: usize,
     },
 }
-/// Receding-horizon clock of a time-homogeneous release (audit A8 time
-/// axis). The value function is solved on `[start, end]` of model time;
-/// every online decision, whatever the kernel's clock, is taken at
-/// `decision_time` (the start, the longest time to go), and the decision's
-/// review time is translated back onto the kernel clock. This is exact for
-/// a model whose generator does not depend on time (every
-/// `belief_qvi::Model` is such a model: its operators ignore the time
-/// argument), and it is a receding-horizon approximation of the
-/// infinite-horizon problem, whose error is the release's `event_tail`
-/// term (horizon doubling, `compile::Estimate::Computed`). A release with a
-/// clock therefore runs for as long as `expires_ns` allows, not only over
-/// the solved horizon.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Clock {
-    pub decision_time: f64,
-}
 impl Feature {
     /// Whether the mesh ends of this feature's axis are an artificial
     /// truncation (fourth solver round, item 4), by the type of the axis:
@@ -119,6 +111,7 @@ impl Feature {
                 | Feature::BestBid
                 | Feature::BestAsk
                 | Feature::OrderPrice { .. }
+                | Feature::CommandPrice { .. }
                 | Feature::ObservedMemory { .. }
                 // mark − price moves with the mark: price-like (review of
                 // #132, item 2: no artificial taper stops it at the ends).
@@ -146,9 +139,8 @@ pub struct Binding {
     pub features: Vec<Feature>,
     /// Hash of each discrete authoritative ledger/order/FSM/resource signature.
     pub mode_signatures: Vec<String>,
-    /// Per-feature observation contract, parallel to `features`. Empty means
-    /// every observed feature is `Predicted { tolerance: 0 }` (exact).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Required per-feature observation contract, parallel to `features`.
+    /// An empty vector is valid only when there are no bound features.
     pub observation: Vec<FeatureObservation>,
 }
 /// How a bound coordinate relates to the value received for it.
@@ -173,16 +165,17 @@ pub fn observed_values(
     let mut values = Vec::with_capacity(features.len());
     for feature in features {
         let observed = match feature {
-            Feature::SlotPrice { side, index } => Some(
-                super::parametric::Slot {
-                    side: *side,
-                    index: *index,
-                }
-                .order(state)
-                .map_or(0., |(_, o)| {
-                    o.price as f64 / state.config.contract.units().tick as f64
-                }),
-            ),
+            Feature::SlotPrice { side, index } => super::parametric::Slot {
+                side: *side,
+                index: *index,
+            }
+            .order(state)
+            .ok()
+            .map(|(id, _)| {
+                super::parametric::known_order_price(state, id)
+                    .map(|price| price as f64 / state.config.contract.units().tick as f64)
+            })
+            .transpose()?,
             Feature::SlotUnfilledLots { side, index } => Some(
                 super::parametric::Slot {
                     side: *side,
@@ -204,24 +197,38 @@ pub fn observed_values(
                     / state.config.contract.units().tick as f64,
             ),
             Feature::MarkReceiptAge => Some(
-                delivered.time
-                    - state
-                        .official_mark
-                        .as_ref()
-                        .ok_or("official mark evidence missing")?
-                        .receive_ns as f64
-                        / 1e9,
+                delivered
+                    .received_ns
+                    .checked_sub(
+                        state
+                            .official_mark
+                            .as_ref()
+                            .ok_or("official mark evidence missing")?
+                            .receive_ns,
+                    )
+                    .ok_or("mark receipt age predates evidence")? as f64
+                    / 1e9,
             ),
             Feature::BestBid | Feature::BestAsk => Some(
                 best_price(state, matches!(feature, Feature::BestBid))? as f64
                     / state.config.contract.units().tick as f64,
             ),
-            Feature::OrderPrice { order_id } => Some(state.orders.get(order_id).map_or(0.0, |o| {
-                o.price as f64 / state.config.contract.units().tick as f64
-            })),
+            Feature::OrderPrice { order_id } => state
+                .orders
+                .get(order_id)
+                .map(|_| {
+                    super::parametric::known_order_price(state, *order_id)
+                        .map(|price| price as f64 / state.config.contract.units().tick as f64)
+                })
+                .transpose()?,
             Feature::OrderUnfilledLots { order_id } => {
                 Some(state.orders.get(order_id).map_or(0.0, |o| {
-                    if o.order.terminal {
+                    if o.order.terminal
+                        || state
+                            .terminal_reports
+                            .get(order_id)
+                            .is_some_and(|r| r.order.generation == o.generation)
+                    {
                         0.0
                     } else {
                         (o.order.total - o.order.filled) as f64
@@ -229,13 +236,16 @@ pub fn observed_values(
                     }
                 }))
             }
+            Feature::CommandPrice { index } => {
+                super::parametric::Execution::pending_command_price(state, *index)?
+            }
             Feature::IntentAge { command_id } => {
                 Some(if let Some(intent) = state.commands.get(command_id) {
-                    let age = delivered.time - intent.created_ns as f64 / 1e9;
-                    if !age.is_finite() || age < 0.0 {
-                        return Err("intent age predates durable creation".into());
-                    }
-                    age
+                    delivered
+                        .received_ns
+                        .checked_sub(intent.created_ns)
+                        .ok_or("intent age predates durable creation")? as f64
+                        / 1e9
                 } else {
                     0.0
                 })
@@ -257,7 +267,8 @@ pub fn observed_values(
                 }
                 .order(state)
                 .ok()
-                .map(|(_, o)| o.price);
+                .map(|(id, _)| super::parametric::known_order_price(state, id))
+                .transpose()?;
                 let price = match live {
                     Some(price) => price,
                     None => best_price(state, *side == 1)?,
@@ -267,7 +278,13 @@ pub fn observed_values(
             Feature::DepthImbalance { levels } => depth_imbalance(state, *levels)?,
             Feature::Inventory => Some(delivered.inventory as f64),
             Feature::Cash => Some(delivered.cash),
-            Feature::MarketAge => Some(delivered.time - delivered.market_source_time),
+            Feature::MarketAge => Some(
+                delivered
+                    .received_ns
+                    .checked_sub(state.book.receive_ns)
+                    .ok_or("market age predates book evidence")? as f64
+                    / 1e9,
+            ),
             Feature::Time => Some(delivered.time),
             _ => None,
         };
@@ -304,20 +321,69 @@ fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
     // The outside flow only (final design §5.3): the kernel's own live
     // orders' remaining quantity at those levels is not market depth that
     // the queue-reactive baseline may condition on.
-    let own = |side: i64, price: i64| -> i64 {
+    let own = |side: i64, price: i64| -> Result<i128> {
         state
             .orders
-            .values()
-            .filter(|o| !o.order.terminal && o.order.side == side && o.price == price)
-            .map(|o| (o.order.total - o.order.filled).max(0))
-            .sum()
+            .iter()
+            .filter(|(id, o)| {
+                !o.order.terminal
+                    && !state
+                        .terminal_reports
+                        .get(id)
+                        .is_some_and(|r| r.order.generation == o.generation)
+                    && o.order.side == side
+                    && o.price == price
+            })
+            .try_fold(0_i128, |total, (_, managed)| {
+                let order = &managed.order;
+                let possible_total = match order.pending {
+                    crate::orders::Pending::Amend { new_total }
+                    | crate::orders::Pending::UnknownAmend { new_total } => {
+                        if new_total <= 0 {
+                            return Err("nonpositive amended quantity in depth evidence".into());
+                        }
+                        order.total.max(new_total)
+                    }
+                    _ => order.total,
+                };
+                if order.total <= 0 || order.filled < 0 || order.filled > possible_total {
+                    return Err("invalid own quantity in depth evidence".into());
+                }
+                // A fill can precede its increasing amendment receipt. It
+                // must stay within the FSM's reachable total, but it cannot
+                // make the old confirmed total contribute negative depth.
+                let remaining = (i128::from(order.total) - i128::from(order.filled)).max(0);
+                total
+                    .checked_add(remaining)
+                    .ok_or_else(|| "own depth quantity overflow".into())
+            })
     };
-    let b: i64 = bids.iter().map(|(p, q)| (**q - own(1, **p)).max(0)).sum();
-    let a: i64 = asks.iter().map(|(p, q)| (**q - own(-1, **p)).max(0)).sum();
-    if b + a <= 0 {
+    let outside = |side: i64, levels: &[(&i64, &i64)]| -> Result<i128> {
+        levels.iter().try_fold(0_i128, |total, (price, quantity)| {
+            if **quantity < 0 {
+                return Err("negative public quantity in depth evidence".into());
+            }
+            let remaining = i128::from(**quantity)
+                .checked_sub(own(side, **price)?)
+                .ok_or("outside depth quantity overflow")?
+                .max(0);
+            total
+                .checked_add(remaining)
+                .ok_or_else(|| "aggregate depth quantity overflow".into())
+        })
+    };
+    let b = outside(1, &bids)?;
+    let a = outside(-1, &asks)?;
+    let total = b.checked_add(a).ok_or("total depth quantity overflow")?;
+    if total == 0 {
         return Ok(None);
     }
-    Ok(Some((b - a) as f64 / (b + a) as f64))
+    let difference = b.checked_sub(a).ok_or("depth difference overflow")?;
+    let imbalance = difference as f64 / total as f64;
+    if !imbalance.is_finite() || !(-1.0..=1.0).contains(&imbalance) {
+        return Err("invalid depth imbalance".into());
+    }
+    Ok(Some(imbalance))
 }
 /// Best bid (`bid`) or ask of the canonical book in price atoms, only while
 /// the book is usable and the price inside its coverage.
@@ -358,21 +424,43 @@ pub fn condition_values(
     information: &qvi::State,
     observed: &[Option<f64>],
 ) -> Result<qvi::State> {
-    if rules.len() != observed.len() {
+    let offset = model
+        .hidden_states
+        .checked_sub(1)
+        .ok_or("observation contract needs a nonempty hidden support")?;
+    let features = model
+        .dimension
+        .checked_sub(offset)
+        .ok_or("posterior dimension exceeds information state")?;
+    if rules.len() != features
+        || observed.len() != features
+        || information.coordinates.len() != model.dimension
+    {
         return Err("feature observation rule dimension mismatch".into());
     }
+    if information.mode >= model.modes.len()
+        || information
+            .coordinates
+            .iter()
+            .any(|value| !value.is_finite())
+        || observed.iter().flatten().any(|value| !value.is_finite())
+    {
+        return Err("nonfinite or unsupported observation information state".into());
+    }
+    model.probabilities(information)?;
+    for rule in rules {
+        if let FeatureObservation::Predicted { tolerance } = rule
+            && (!tolerance.is_finite() || *tolerance < 0.0)
+        {
+            return Err("invalid feature prediction tolerance".into());
+        }
+    }
     let mut next = information.clone();
-    let offset = model.hidden_states - 1;
     for (i, (observed, rule)) in observed.iter().zip(rules).enumerate() {
         let Some(observed) = observed else { continue };
-        let coordinate = next
-            .coordinates
-            .get_mut(offset + i)
-            .ok_or("continuous information state dimension mismatch")?;
-        // A NaN distance is never within tolerance.
-        let agrees = |tolerance: f64| (*coordinate - observed).abs() <= tolerance;
+        let coordinate = &mut next.coordinates[offset + i];
         if let FeatureObservation::Predicted { tolerance } = rule
-            && !agrees(*tolerance)
+            && (*coordinate - observed).abs() > *tolerance
         {
             return Err(
                 "received feature outside joint reset/continuous observation support".into(),
@@ -383,18 +471,186 @@ pub fn condition_values(
     Ok(next)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Artifact {
+#[serde(deny_unknown_fields)]
+pub struct JointRuntime {
+    /// Source-specific payload coordinates, required in the same immutable M.
+    /// Timer/private packets never reveal an unrelated market snapshot.
+    pub source_axes: Vec<super::belief_qvi::JointSourceAxes>,
+    /// Exact price-atom unit bound to the actual exchange money contract.
+    /// Required on the wire; never inferred from a hash or defaulted to one.
+    pub price_atoms_per_tick: i64,
+    pub law: super::belief_qvi::JointLaw,
+    pub propagation: super::belief_qvi::Propagation,
+    pub options: qvi::SparseOptions,
+    /// Physical inventory mark-to-market increments for every continuous atom.
+    /// Explicit null is unsupported whenever official mark or position exists.
+    #[serde(deserialize_with = "required_mark_wealth")]
+    pub mark_wealth: Option<JointMarkWealth>,
+    /// Fixed disposal policy after the business authorization T. Absence is
+    /// explicit unsupported terminal economics, never a tick-cost fallback.
+    #[serde(deserialize_with = "required_exit")]
+    pub exit: Option<JointExitContract>,
+    /// Exact observable-state support of the same immutable M and absolute T/g.
+    /// Missing support is OutOfDomain; online observations never trigger a
+    /// full-horizon rebuild or silently interpolate across a legal-set boundary.
+    #[serde(deserialize_with = "required_continuation")]
+    pub continuation: Option<JointContinuation>,
+}
+/// Fixed observable disposal policy g under the same physical kernel K.
+/// This describes a model contract, not permission to send real commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointExitContract {
+    pub dispose_until: f64,
+    pub rules: Vec<JointExitRule>,
+    pub options: qvi::SparseOptions,
+    /// Continue the same fixed g after dispose_until on a proved closed
+    /// absorbing finite chain. Null requires fully resolved disposal there.
+    #[serde(deserialize_with = "required_exit_tail")]
+    pub tail: Option<JointExitTailContract>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointExitRule {
+    pub mode: usize,
+    pub action_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointExitTailContract {
+    pub maximum_states: usize,
+    pub maximum_outcomes: usize,
+    pub maximum_iterations: usize,
+    pub absolute_tolerance: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointExitTailSolution {
+    pub model_version: String,
+    /// Exact states after removing only absolute clock and additive wealth.
+    /// All coordinates, identities and resource states remain in this domain.
+    pub states: Vec<JointPosterior>,
+    pub values: Vec<f64>,
+    /// Recomputed finite-chain residual bound; never a continuous-law bound.
+    pub finite_error: f64,
+    pub absorption_steps: usize,
+    pub survival_upper: f64,
+}
+fn required_exit_tail<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<JointExitTailContract>, D::Error> {
+    Option::<JointExitTailContract>::deserialize(deserializer)
+}
+fn required_mark_wealth<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<JointMarkWealth>, D::Error> {
+    Option::<JointMarkWealth>::deserialize(deserializer)
+}
+fn required_exit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<JointExitContract>, D::Error> {
+    Option::<JointExitContract>::deserialize(deserializer)
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointContinuation {
+    /// This is the finite observable Bellman verifier's algorithm identity,
+    /// not a declaration that a continuous/statistical error is proven.
+    pub algorithm: String,
+    pub contract_sha256: String,
+    pub initial: JointPosterior,
+    pub full: qvi::AlphaFamily<JointAlphaChart>,
+    pub restricted: qvi::AlphaFamily<JointAlphaChart>,
+    pub gated: qvi::AlphaFamily<JointAlphaChart>,
+    pub exit_tail_solutions: Vec<JointExitTailSolution>,
+}
+#[derive(Debug, Clone)]
+struct JointContinuationIndex {
+    full: qvi::SparseIndex,
+    restricted: qvi::SparseIndex,
+    gated: qvi::SparseIndex,
+    observable: std::collections::BTreeMap<ExitKey, Vec<usize>>,
+    tail_values: std::collections::BTreeMap<ExitKey, qvi::SparseTerminal>,
+    /// Completeness only for the supplied finite transition/terminal operator.
+    /// This never establishes continuous-domain, statistical or executable-exit bounds.
+    finite_operator_errors_complete: bool,
+    terminal_errors_complete: bool,
+    hash: String,
+}
+const JOINT_CONTINUATION_ALGORITHM: &str = "joint-complete-theta-command-dag-path-v8";
+/// Numerical completeness of a finite graph cannot manufacture production
+/// qualification for the continuous observed process or the executable exit.
+fn joint_value_qualification_gaps(
+    continuation: Option<&JointContinuation>,
+    index: Option<&JointContinuationIndex>,
+) -> Vec<&'static str> {
+    // An exact finite graph has no evaluator/proof for arbitrary live
+    // t/X/b/r, no full-law statistical/scope certificate, and no verified
+    // first-passage/liquidation state. The terminal g graph is separately
+    // recomputed; its numerical Unknown cannot be replaced by tick bounds.
+    let mut missing = vec![
+        "joint_continuous_domain",
+        "joint_statistical_scope",
+        "joint_path_risk",
+    ];
+    match continuation {
+        None => {
+            missing.push("joint_continuation_support");
+            missing.push("joint_terminal_execution");
+        }
+        Some(_) => {
+            if index.is_none() {
+                missing.push("joint_continuation_unvalidated");
+            }
+            if index.is_none_or(|index| !index.terminal_errors_complete) {
+                missing.push("joint_terminal_error");
+            }
+            if index.is_none_or(|index| !index.finite_operator_errors_complete) {
+                missing.push("joint_finite_operator_error");
+            }
+        }
+    }
+    missing
+}
+fn required_continuation<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<JointContinuation>, D::Error> {
+    Option::<JointContinuation>::deserialize(deserializer)
+}
+fn required_joint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<JointRuntime>, D::Error> {
+    Option::<JointRuntime>::deserialize(deserializer)
+}
+/// A release has exactly one value representation. Joint continuations live
+/// in JointRuntime and never require an unrelated dense diagnostic table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ValueRepresentation {
+    /// Mathematical diagnostics only; this representation does not contain
+    /// the causal joint posterior and can never authorize ordinary new risk.
+    Dense(qvi::ValueFunction),
+    Joint,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactData {
+    /// Immutable absolute origin of every numerical time coordinate in this
+    /// release. Authorization deadlines remain integer absolute nanoseconds.
+    pub time_origin_ns: u64,
+    /// Required nullable wire field. A joint release filters and evaluates
+    /// its full observable posterior; absence cannot select an old schema.
+    #[serde(deserialize_with = "required_joint")]
+    pub joint: Option<JointRuntime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<super::parametric::Execution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_hash: Option<String>,
     pub model: Model,
-    /// Real-own-order evidence qualification for exact released actions.
-    /// Visible L2 queue estimates and public Shadow candidates cannot fill
-    /// these fields and therefore cannot authorize new risk.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub action_qualifications: Vec<ActionQualification>,
-    pub value: qvi::ValueFunction,
+    /// Diagnostic references to real own-order evidence. These summaries
+    /// cannot authorize risk or replace a verified future economic contract.
+    pub action_evidence_summaries: Vec<ActionEvidenceSummary>,
+    pub value: ValueRepresentation,
     /// The no-new-risk value Ŵ: the same problem solved with only the
     /// actions that add no risk (`Artifact::adds_risk_offline`), with its
     /// own error budget. The decision gate admits a risk-increasing action
@@ -425,10 +681,6 @@ pub struct Artifact {
     pub adverse_selection_sha256: Option<String>,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
-    /// Receding-horizon clock (see [`Clock`]); None: the value function's
-    /// time axis is the kernel clock in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clock: Option<Clock>,
     /// Certified long-run rate bounds of the released V̂ and Ŵ, for
     /// decisions before the value window starts under the same fixed T
     /// (`FarHorizon`). Derived from the released slices (`qvi::rate_bounds`)
@@ -439,20 +691,51 @@ pub struct Artifact {
     /// §5.3): absent, no new-risk action is in the certified domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_support: Option<ActionSupportManifest>,
-    /// The artifact's identity hash and its model's version, computed once
-    /// (an installed artifact is never mutated): every decision used to
-    /// serialize and hash the whole artifact and model again, which for a
-    /// multi-megabyte value function costs more than a review interval.
-    /// Ephemeral; never part of release identity or WAL semantics.
+}
+/// Serialized model data with derived caches owned by the same parent.
+/// Any mutable borrow invalidates all derived identities and validation data.
+/// Installed engine states share this object through Arc without cloning it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Artifact {
+    data: ArtifactData,
     #[serde(skip)]
-    pub identity_cache: std::sync::OnceLock<(String, String)>,
-    /// The model the kernel propagates the information state with between
-    /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
+    identity_cache: std::sync::OnceLock<(String, String)>,
     #[serde(skip)]
-    pub propagation_cache: std::sync::OnceLock<Model>,
-    /// [`Artifact::risk_actions_qualified`], computed once; ephemeral.
+    propagation_cache: std::sync::OnceLock<Model>,
     #[serde(skip)]
-    pub qualified_cache: std::sync::OnceLock<bool>,
+    qualified_cache: std::sync::OnceLock<bool>,
+    #[serde(skip)]
+    joint_index_cache: std::sync::OnceLock<JointContinuationIndex>,
+}
+impl Artifact {
+    pub fn new(data: ArtifactData) -> Self {
+        Self {
+            data,
+            identity_cache: std::sync::OnceLock::new(),
+            propagation_cache: std::sync::OnceLock::new(),
+            qualified_cache: std::sync::OnceLock::new(),
+            joint_index_cache: std::sync::OnceLock::new(),
+        }
+    }
+    fn invalidate(&mut self) {
+        self.identity_cache.take();
+        self.propagation_cache.take();
+        self.qualified_cache.take();
+        self.joint_index_cache.take();
+    }
+}
+impl std::ops::Deref for Artifact {
+    type Target = ArtifactData;
+    fn deref(&self) -> &ArtifactData {
+        &self.data
+    }
+}
+impl std::ops::DerefMut for Artifact {
+    fn deref_mut(&mut self) -> &mut ArtifactData {
+        self.invalidate();
+        &mut self.data
+    }
 }
 /// Decisions before a fixed-T release's value window (final design §4.2,
 /// §7; #110; reviews of #130). The window [start, T] is solved backward
@@ -495,6 +778,18 @@ pub struct ActionSupportManifest {
     /// online, live orders off the ladder are outside the domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ladder_ticks: Option<i64>,
+    /// A1–D2 review, B1: the allowed spacings of a side's later orders
+    /// behind the previous one; with it every consecutive spacing must be
+    /// one of them (instead of exactly `ladder_ticks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder_spacings: Option<Vec<i64>>,
+    /// The terminal close-out distance (ticks from the mark) the release's
+    /// G_g books (A1–D2 review, D2). It is a declared exit law, not a
+    /// proven bound, so online new risk is admitted only while the live
+    /// book (own orders excluded) can close the worst reachable inventory
+    /// within it; otherwise the state is outside the domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ticks: Option<f64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -546,101 +841,23 @@ pub struct ResidualLedger {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ActionQualification {
+pub struct ActionEvidenceSummary {
     pub mode: usize,
     pub action_id: String,
     pub template_sha256: String,
-    /// Artifact whose frozen pre-action predictions generated the own-order
-    /// evidence. A newly compiled release has another identity because the
-    /// qualification itself is part of it; the source identity is therefore
-    /// explicit rather than circular.
-    #[serde(default)]
-    pub source_artifact_sha256: String,
-    /// Canonical scored report from which every component hash and statistic
-    /// below was derived. Components from different samples cannot be mixed.
-    #[serde(default)]
-    pub evidence_report_sha256: String,
-    pub survival_censoring_sha256: String,
-    pub partial_fill_sha256: String,
-    pub cancel_pending_sha256: String,
-    pub notification_latency_sha256: String,
-    pub mature_price_sha256: String,
-    pub net_wealth_sha256: String,
-    #[serde(default)]
-    pub train_samples: u64,
-    #[serde(default)]
-    pub holdout_samples: u64,
-    #[serde(default)]
-    pub holdout_fills: u64,
-    #[serde(default)]
-    pub holdout_censored: u64,
-    /// Held-out Bernoulli log likelihood minus an explicit 50/50 baseline,
-    /// in millionths of a natural-log unit. Non-negative is required.
-    #[serde(default)]
-    pub holdout_improvement_microlog: i64,
-    /// Worst held-out mark-relative loss and its conservative qualification
-    /// limit, in settlement-currency atoms.
-    #[serde(default)]
-    pub worst_holdout_loss_atoms: i128,
-    #[serde(default)]
-    pub tail_loss_bound_atoms: i128,
+    pub report_sha256: String,
     pub valid_from_ns: u64,
     pub valid_until_ns: u64,
 }
-impl ActionQualification {
-    fn statistically_verified(&self) -> bool {
-        !self.source_artifact_sha256.is_empty()
-            && !self.evidence_report_sha256.is_empty()
-            && self.train_samples > 0
-            && self.holdout_samples > 0
-    }
+impl ActionEvidenceSummary {
     fn validate(&self) -> Result<()> {
-        let component_hashes = [
-            &self.template_sha256,
-            &self.survival_censoring_sha256,
-            &self.partial_fill_sha256,
-            &self.cancel_pending_sha256,
-            &self.notification_latency_sha256,
-            &self.mature_price_sha256,
-            &self.net_wealth_sha256,
-        ];
         if self.action_id.is_empty()
             || self.valid_from_ns >= self.valid_until_ns
-            || component_hashes
+            || [&self.template_sha256, &self.report_sha256]
                 .iter()
                 .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
-            return Err("invalid real-execution action qualification".into());
-        }
-        // Legacy hash-only qualifications remain readable so an existing WAL
-        // can be reconstructed, but action_qualification() never returns them
-        // and a new risk-capable compile therefore cannot rely on them.
-        if !self.statistically_verified() {
-            let has_partial_proof = !self.source_artifact_sha256.is_empty()
-                || !self.evidence_report_sha256.is_empty()
-                || self.train_samples != 0
-                || self.holdout_samples != 0
-                || self.holdout_fills != 0
-                || self.holdout_censored != 0
-                || self.holdout_improvement_microlog != 0
-                || self.worst_holdout_loss_atoms != 0
-                || self.tail_loss_bound_atoms != 0;
-            if has_partial_proof {
-                return Err("incomplete scored real-execution qualification".into());
-            }
-            return Ok(());
-        }
-        let proof_hashes = [&self.source_artifact_sha256, &self.evidence_report_sha256];
-        if self.holdout_fills > self.holdout_samples
-            || self.holdout_censored > self.holdout_samples
-            || self.holdout_improvement_microlog < 0
-            || self.worst_holdout_loss_atoms < 0
-            || self.tail_loss_bound_atoms < self.worst_holdout_loss_atoms
-            || proof_hashes
-                .iter()
-                .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Err("invalid scored real-execution action qualification".into());
+            return Err("invalid action evidence summary".into());
         }
         Ok(())
     }
@@ -826,7 +1043,12 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         })
         .map(|(id, c)| (*id, c.status))
         .collect();
-    controller::fingerprint(&(state.ledger.position, orders, commands))
+    controller::fingerprint(&(
+        state.ledger.position,
+        orders,
+        commands,
+        &state.terminal_reports,
+    ))
 }
 /// A model whose version is known: every operator is the model's, the
 /// version is the one computed once at the first decision.
@@ -844,6 +1066,24 @@ impl qvi::InformationModel for Versioned<'_> {
     fn terminal(&self, time: f64, state: &qvi::State) -> Result<f64> {
         self.model.terminal(time, state)
     }
+    fn stopping_value(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
+        self.model.stopping_value(time, state)
+    }
+    fn time_homogeneous(&self) -> bool {
+        self.model.time_homogeneous()
+    }
+    fn required_times(&self) -> Result<Vec<f64>> {
+        self.model.required_times()
+    }
+    fn truncated_axes(&self) -> Result<Vec<bool>> {
+        self.model.truncated_axes()
+    }
+    fn exit_value(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
+        self.model.exit_value(time, state)
+    }
+    fn drops_off_mesh_interventions(&self, state: &qvi::State, action: &str) -> Result<bool> {
+        self.model.drops_off_mesh_interventions(state, action)
+    }
     fn boundary(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
         self.model.boundary(time, state)
     }
@@ -860,66 +1100,1489 @@ impl qvi::InformationModel for Versioned<'_> {
         self.model.intervention_rank(state)
     }
 }
+type ExitKey = (u64, Vec<u8>);
+#[cfg(feature = "offline-model-tools")]
+type ExitTailSolutions = std::collections::BTreeMap<ExitKey, JointExitTailSolution>;
+enum JointTailValues<'a> {
+    #[cfg(feature = "offline-model-tools")]
+    Build(&'a std::cell::RefCell<ExitTailSolutions>),
+    Verified(&'a std::collections::BTreeMap<ExitKey, qvi::SparseTerminal>),
+}
+struct JointExitPolicy<'a> {
+    kernel: JointKernel<'a>,
+    artifact: &'a Artifact,
+    contract: &'a JointExitContract,
+    tails: Option<&'a JointTailValues<'a>>,
+}
+impl JointExitPolicy<'_> {
+    fn resolved(&self, posterior: &JointPosterior) -> Result<bool> {
+        use super::parametric::SideState;
+        let flat = |mode: usize| -> Result<bool> {
+            let mode = self
+                .kernel
+                .law
+                .catalog
+                .get(mode)
+                .ok_or(qvi::OUTSIDE_SUPPORT)?;
+            Ok(mode.inventory_lots == 0
+                && mode.commands.is_empty()
+                && mode
+                    .sides
+                    .iter()
+                    .all(|(_, s)| matches!(s, SideState::Empty)))
+        };
+        if !flat(posterior.known_mode)?
+            || posterior.known_order_keys.iter().any(Option::is_some)
+            || !posterior.known_commands.is_empty()
+            || !posterior.terminal_claims.is_empty()
+        {
+            return Ok(false);
+        }
+        for branch in &posterior.branches {
+            if !flat(branch.state.mode)?
+                || branch.order_keys.iter().any(Option::is_some)
+                || !branch.commands.is_empty()
+                || branch.pending.iter().any(|pending| {
+                    pending
+                        .completion
+                        .as_ref()
+                        .is_some_and(|completion| !completion.received || completion.lost)
+                        || pending.fills.iter().any(|fill| {
+                            fill.delivered_atoms != fill.quantity_atoms || fill.lost_atoms != 0
+                        })
+                })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn check_action(&self, state: &JointPosterior, action: &str) -> Result<()> {
+        use super::parametric::{SideState, TemplateAction};
+        let known = self
+            .kernel
+            .model
+            .modes
+            .get(state.known_mode)
+            .ok_or(qvi::OUTSIDE_SUPPORT)?;
+        if let Some(flow) = known.flows.iter().find(|f| f.id == action) {
+            if !flow.plan.commands.is_empty() {
+                return Err("exit waiting flow carries commands".into());
+            }
+            return Ok(());
+        }
+        let template = self
+            .artifact
+            .execution
+            .as_ref()
+            .and_then(|e| {
+                e.templates
+                    .iter()
+                    .find(|t| t.mode == state.known_mode && t.action_id == action)
+            })
+            .ok_or("exit action has no executable template")?;
+        if template.commands.is_empty() {
+            return Err("empty exit intervention".into());
+        }
+        for branch in &state.branches {
+            let mode = self
+                .kernel
+                .law
+                .catalog
+                .get(branch.state.mode)
+                .ok_or(qvi::OUTSIDE_SUPPORT)?;
+            let mut reduction = 0_i128;
+            for command in &template.commands {
+                match &command.action {
+                    TemplateAction::Cancel { slot } => {
+                        if ![-1, 1].contains(&slot.side) {
+                            return Err("invalid exit cancellation side".into());
+                        }
+                        // Slot-rank cancellation is executable only with one
+                        // stable received identity across the physical branches.
+                        let key = state
+                            .known_order_keys
+                            .iter()
+                            .flatten()
+                            .filter(|k| k.side == slot.side)
+                            .nth(slot.index)
+                            .ok_or("exit cancellation has no known order identity")?;
+                        if let Some(physical) = branch
+                            .order_keys
+                            .iter()
+                            .flatten()
+                            .filter(|k| k.side == slot.side)
+                            .nth(slot.index)
+                        {
+                            if physical.key != key.key {
+                                return Err(qvi::OUTSIDE_SUPPORT.into());
+                            }
+                        }
+                    }
+                    TemplateAction::Reduce { side, lots, .. } => {
+                        // Resolve every prior order before a new reduction;
+                        // pending fills must not make the command reverse risk.
+                        if ![-1, 1].contains(side)
+                            || *lots <= 0
+                            || mode.inventory_lots == 0
+                            || i128::from(mode.inventory_lots) * i128::from(*side) >= 0
+                            || mode
+                                .sides
+                                .iter()
+                                .any(|(_, s)| !matches!(s, SideState::Empty))
+                        {
+                            return Err("exit reduction is not branchwise risk reducing".into());
+                        }
+                        reduction = reduction
+                            .checked_add(i128::from(*lots))
+                            .ok_or("exit reduction overflow")?;
+                    }
+                    TemplateAction::Post { .. } | TemplateAction::Amend { .. } => {
+                        return Err("terminal disposal policy cannot introduce maker risk".into());
+                    }
+                }
+            }
+            if reduction > i128::from(mode.inventory_lots).abs() {
+                return Err("exit reduction exceeds a physical branch position".into());
+            }
+        }
+        Ok(())
+    }
+}
+const EXIT_TAIL_SCOPE: &str = "joint exit tail stationary-single-branch scope unsupported";
+#[derive(Clone)]
+struct TailEdge {
+    #[cfg(any(test, feature = "offline-model-tools"))]
+    probability: f64,
+    lower: f64,
+    upper: f64,
+    destination: usize,
+    reward: f64,
+}
+struct TailGraph {
+    states: Vec<JointPosterior>,
+    edges: Vec<Vec<TailEdge>>,
+}
+fn upper_add(a: f64, b: f64) -> f64 {
+    (a + b).next_up()
+}
+fn upper_mul(a: f64, b: f64) -> f64 {
+    (a * b).next_up()
+}
+impl JointExitPolicy<'_> {
+    fn tail_contract(&self) -> Result<&JointExitTailContract> {
+        self.contract.tail.as_ref().ok_or(EXIT_TAIL_SCOPE.into())
+    }
+    /// Source-level stationary scope: all supported Affine fields depend only
+    /// on retained coordinates. Nonlinear/Hawkes/age-hazard extensions and
+    /// scheduled calendar laws are refused until their stationarity is checked.
+    /// Model::viable reads retained risk coordinates, never accrued_wealth;
+    /// selected_action reads mode, retained coordinates/keys and resource rank.
+    /// No generic Model::terminal is used by this fixed-policy continuation.
+    fn validate_tail_scope(&self) -> Result<()> {
+        let options = self.tail_contract()?;
+        if options.maximum_states == 0
+            || options.maximum_outcomes == 0
+            || options.maximum_iterations == 0
+            || !options.absolute_tolerance.is_finite()
+            || options.absolute_tolerance <= 0.0
+        {
+            return Err("invalid finite exit tail capacities/tolerance".into());
+        }
+        let affine = |a: &super::belief_qvi::Affine| a.nonlinear.is_empty();
+        if self.kernel.law.path_risk.is_some()
+            || self.kernel.model.hidden_states != 1
+            || self
+                .artifact
+                .binding
+                .features
+                .iter()
+                .any(|f| matches!(f, Feature::Time))
+            || self.kernel.model.modes.iter().any(|m| {
+                m.interventions.iter().any(|a| !affine(&a.wealth))
+                    || m.flows.iter().any(|f| {
+                        f.scheduled.is_some()
+                            || f.hidden_rates
+                                .iter()
+                                .flatten()
+                                .chain(f.hidden_wealth.iter().flatten())
+                                .chain(&f.drift)
+                                .chain(&f.variance)
+                                .chain(&f.wealth_rate)
+                                .any(|a| !affine(a))
+                            || f.factors.iter().any(|a| !affine(&a.variance))
+                            || f.observations.iter().any(|o| {
+                                o.kernel
+                                    .iter()
+                                    .flatten()
+                                    .chain(o.wealth.iter().flatten())
+                                    .any(|a| !affine(a))
+                            })
+                    })
+            })
+        {
+            return Err(EXIT_TAIL_SCOPE.into());
+        }
+        Ok(())
+    }
+    fn tail_state(&self, state: &JointPosterior) -> Result<JointPosterior> {
+        self.kernel.validate_state(state.time, state)?;
+        if state.branches.len() != 1
+            || state.branches[0].mass != 1.0
+            || !state.branches[0].pending.is_empty()
+            || !state.confirmed_fills.is_empty()
+            || !state.received_fills.is_empty()
+            || !state.terminal_claims.is_empty()
+            || state.known_mode != state.branches[0].state.mode
+            || state.known_coordinates != state.branches[0].state.coordinates
+            || state.known_order_keys != state.branches[0].order_keys
+        {
+            return Err(EXIT_TAIL_SCOPE.into());
+        }
+        let mut state = state.clone();
+        // One physical branch: removing this deterministic additive constant
+        // cannot change a posterior likelihood, action, risk or future increment.
+        state.time = 0.0;
+        state.branches[0].accrued_wealth = 0.0;
+        state.consumed.clear();
+        state.completed_commands.clear();
+        state.confirmed_completions.clear();
+        Ok(state)
+    }
+    fn tail_graph(&self, state: &JointPosterior) -> Result<TailGraph> {
+        self.validate_tail_scope()?;
+        let options = self.tail_contract()?;
+        let root = self.tail_state(state)?;
+        let mut index = std::collections::BTreeMap::new();
+        index.insert(self.kernel.state_key(0.0, &root)?, 0);
+        let mut states = vec![root];
+        let mut edges = Vec::new();
+        let mut position = 0;
+        let mut outcome_count = 0_usize;
+        while position < states.len() {
+            let source = states[position].clone();
+            if self.resolved(&source)? {
+                edges.push(Vec::new());
+                position += 1;
+                continue;
+            }
+            let rule = self
+                .contract
+                .rules
+                .iter()
+                .find(|r| r.mode == source.known_mode)
+                .ok_or("fixed exit tail lacks the observed execution mode")?;
+            self.check_action(&source, &rule.action_id)?;
+            let action = self.kernel.selected_action(
+                0.0,
+                self.kernel.maximum_review_seconds,
+                &source,
+                &rule.action_id,
+            )?;
+            outcome_count = outcome_count
+                .checked_add(action.outcomes.len())
+                .ok_or(qvi::COMPUTE_DEADLINE)?;
+            if outcome_count > options.maximum_outcomes || action.outcomes.is_empty() {
+                return Err(qvi::COMPUTE_DEADLINE.into());
+            }
+            let (mut sum, mut lower_sum, mut upper_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for outcome in &action.outcomes {
+                if !outcome.probability.is_finite()
+                    || outcome.probability < 0.0
+                    || !outcome.reward.is_finite()
+                    || !outcome.duration.is_finite()
+                    || outcome.duration < 0.0
+                    || outcome.state.time != outcome.duration
+                {
+                    return Err("invalid same-K exit tail transition".into());
+                }
+                sum += outcome.probability;
+                lower_sum = (lower_sum + outcome.probability).next_down();
+                upper_sum = upper_add(upper_sum, outcome.probability);
+            }
+            if !sum.is_finite() || (sum - 1.0).abs() > 1e-12 || lower_sum <= 0.0 {
+                return Err("exit tail does not conserve probability".into());
+            }
+            let mut row = Vec::new();
+            for outcome in action.outcomes {
+                if outcome.probability == 0.0 {
+                    continue;
+                }
+                let destination = self.tail_state(&outcome.state)?;
+                if outcome.duration == 0.0
+                    && self.kernel.intervention_rank(&destination)?
+                        >= self.kernel.intervention_rank(&source)?
+                {
+                    return Err(
+                        "zero-time exit tail impulse does not decrease resource rank".into(),
+                    );
+                }
+                let key = self.kernel.state_key(0.0, &destination)?;
+                let target = if let Some(target) = index.get(&key) {
+                    *target
+                } else {
+                    if states.len() >= options.maximum_states {
+                        return Err(qvi::COMPUTE_DEADLINE.into());
+                    }
+                    let target = states.len();
+                    index.insert(key, target);
+                    states.push(destination);
+                    target
+                };
+                row.push(TailEdge {
+                    #[cfg(any(test, feature = "offline-model-tools"))]
+                    probability: outcome.probability / sum,
+                    lower: (outcome.probability / upper_sum).next_down().max(0.0),
+                    upper: (outcome.probability / lower_sum).next_up(),
+                    destination: target,
+                    reward: outcome.reward,
+                });
+            }
+            edges.push(row);
+            position += 1;
+        }
+        Ok(TailGraph { states, edges })
+    }
+    /// For the normalized exact finite K weights, P^N 1 <= q < 1 proves
+    /// eventual absorption. Sum_{k<N} ||P^k||/(1-q) bounds ||(I-P)^-1||.
+    /// Directed rounding encloses arithmetic; no real-process approximation
+    /// or statistical uncertainty is included in this finite-chain bound.
+    fn tail_resolvent(&self, graph: &TailGraph) -> Result<(usize, f64, f64)> {
+        // A finite chain absorbs almost surely iff every transient node can
+        // reach an absorbing node along positive-probability edges. This
+        // rejects a genuine closed non-disposal class separately from a
+        // numerically slow contraction exhausting the configured capacity.
+        let mut predecessors = vec![Vec::new(); graph.states.len()];
+        let mut reaches = vec![false; graph.states.len()];
+        let mut queue = std::collections::VecDeque::new();
+        for (source, edges) in graph.edges.iter().enumerate() {
+            if edges.is_empty() {
+                reaches[source] = true;
+                queue.push_back(source);
+            }
+            for edge in edges {
+                predecessors[edge.destination].push(source);
+            }
+        }
+        while let Some(destination) = queue.pop_front() {
+            for &source in &predecessors[destination] {
+                if !reaches[source] {
+                    reaches[source] = true;
+                    queue.push_back(source);
+                }
+            }
+        }
+        if reaches.iter().any(|reaches| !reaches) {
+            return Err("joint exit tail absorption impossible: closed unresolved class".into());
+        }
+        let mut survival: Vec<f64> = graph
+            .edges
+            .iter()
+            .map(|e| if e.is_empty() { 0.0 } else { 1.0 })
+            .collect();
+        let mut accumulated = 0.0;
+        for iteration in 1..=self.tail_contract()?.maximum_iterations {
+            accumulated = upper_add(accumulated, survival.iter().copied().fold(0.0, f64::max));
+            survival = graph
+                .edges
+                .iter()
+                .map(|row| {
+                    row.iter().fold(0.0, |s, e| {
+                        upper_add(s, upper_mul(e.upper, survival[e.destination]))
+                    })
+                })
+                .collect();
+            let upper = survival.iter().copied().fold(0.0, f64::max);
+            if !upper.is_finite() || !accumulated.is_finite() {
+                return Err("nonfinite exit tail survival bound".into());
+            }
+            if upper < 1.0 {
+                let denominator = (1.0 - upper).next_down();
+                if denominator > 0.0 {
+                    let bound = (accumulated / denominator).next_up();
+                    if bound.is_finite() {
+                        return Ok((iteration, upper, bound));
+                    }
+                }
+            }
+        }
+        Err(qvi::COMPUTE_DEADLINE.into())
+    }
+    fn tail_residual(&self, graph: &TailGraph, values: &[f64], resolvent: f64) -> Result<f64> {
+        if values.len() != graph.states.len() || values.iter().any(|v| !v.is_finite()) {
+            return Err("invalid exit tail value vector".into());
+        }
+        let mut residual = 0.0_f64;
+        for (i, row) in graph.edges.iter().enumerate() {
+            if row.is_empty() {
+                if values[i] != 0.0 {
+                    return Err("resolved exit tail must have zero future wealth".into());
+                }
+                continue;
+            }
+            let (mut lower, mut upper) = (0.0_f64, 0.0_f64);
+            for edge in row {
+                let lo = (edge.reward + values[edge.destination]).next_down();
+                let hi = (edge.reward + values[edge.destination]).next_up();
+                let products = [
+                    edge.lower * lo,
+                    edge.lower * hi,
+                    edge.upper * lo,
+                    edge.upper * hi,
+                ];
+                if !lo.is_finite() || !hi.is_finite() || products.iter().any(|v| !v.is_finite()) {
+                    return Err("nonfinite exit tail interval product".into());
+                }
+                lower = (lower
+                    + products
+                        .iter()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min)
+                        .next_down())
+                .next_down();
+                upper = upper_add(
+                    upper,
+                    products
+                        .iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .next_up(),
+                );
+            }
+            let lo = (values[i] - upper).next_down();
+            let hi = (values[i] - lower).next_up();
+            if !lower.is_finite() || !upper.is_finite() || !lo.is_finite() || !hi.is_finite() {
+                return Err("nonfinite exit tail interval residual".into());
+            }
+            residual = residual.max(lo.abs().max(hi.abs()));
+        }
+        let bound = upper_mul(residual, resolvent);
+        if !bound.is_finite() {
+            return Err("nonfinite exit tail Bellman residual bound".into());
+        }
+        Ok(bound)
+    }
+    #[cfg(any(test, feature = "offline-model-tools"))]
+    fn build_tail(&self, state: &JointPosterior) -> Result<JointExitTailSolution> {
+        let graph = self.tail_graph(state)?;
+        let (steps, survival, resolvent) = self.tail_resolvent(&graph)?;
+        let mut values = vec![0.0; graph.states.len()];
+        for _ in 0..self.tail_contract()?.maximum_iterations {
+            values = graph
+                .edges
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|e| e.probability * (e.reward + values[e.destination]))
+                        .sum()
+                })
+                .collect();
+            let error = self.tail_residual(&graph, &values, resolvent)?;
+            if error <= self.tail_contract()?.absolute_tolerance {
+                return Ok(JointExitTailSolution {
+                    model_version: self.version()?,
+                    states: graph.states,
+                    values,
+                    finite_error: error,
+                    absorption_steps: steps,
+                    survival_upper: survival,
+                });
+            }
+        }
+        Err(qvi::COMPUTE_DEADLINE.into())
+    }
+    fn certified_tail_error(&self, solution: &JointExitTailSolution) -> Result<Option<f64>> {
+        let state = solution
+            .states
+            .first()
+            .ok_or("empty exit tail proof domain")?;
+        match FiniteJointProof::build(self, state)? {
+            Some(proof) => proof.tail_error(self, solution),
+            None => Ok(None),
+        }
+    }
+    fn validate_tail(
+        &self,
+        solution: &JointExitTailSolution,
+    ) -> Result<(ExitKey, qvi::SparseTerminal)> {
+        let state = solution
+            .states
+            .first()
+            .ok_or("empty exit tail proof domain")?;
+        let graph = self.tail_graph(state)?;
+        if solution.model_version != self.version()?
+            || controller::fingerprint(&graph.states)? != controller::fingerprint(&solution.states)?
+        {
+            return Err("exit tail domain or same-K version mismatch".into());
+        }
+        let (steps, survival, resolvent) = self.tail_resolvent(&graph)?;
+        let error = self.tail_residual(&graph, &solution.values, resolvent)?;
+        if steps != solution.absorption_steps
+            || survival != solution.survival_upper
+            || error != solution.finite_error
+            || error > self.tail_contract()?.absolute_tolerance
+        {
+            return Err("exit tail Bellman or absorption certificate mismatch".into());
+        }
+        let error = self.certified_tail_error(solution)?;
+        Ok((
+            self.kernel.state_key(0.0, state)?,
+            qvi::SparseTerminal {
+                value: solution.values[0],
+                // Finite-generator Poisson residual if its full supported
+                // subdomain was rebuilt; no statistical qualification follows.
+                error,
+            },
+        ))
+    }
+}
+
+impl qvi::SparseInformationModel for JointExitPolicy<'_> {
+    type State = JointPosterior;
+    fn version(&self) -> Result<String> {
+        controller::fingerprint(&(
+            "joint-fixed-exit-v1",
+            self.artifact.time_origin_ns,
+            self.kernel.version()?,
+            self.contract,
+            &self.artifact.execution,
+        ))
+    }
+    fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
+        self.kernel.state_key(time, state)
+    }
+    fn validate_state(&self, time: f64, state: &JointPosterior) -> Result<()> {
+        self.kernel.validate_state(time, state)
+    }
+    fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
+        self.kernel.intervention_rank(state)
+    }
+    fn terminal(&self, _time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
+        if !self.resolved(state)? {
+            self.validate_tail_scope()?;
+            let canonical = self.tail_state(state)?;
+            let key = self.kernel.state_key(0.0, &canonical)?;
+            return match self.tails.as_ref().ok_or(EXIT_TAIL_SCOPE)? {
+                JointTailValues::Verified(values) => values
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| qvi::OUTSIDE_SUPPORT.into()),
+                #[cfg(feature = "offline-model-tools")]
+                JointTailValues::Build(cache) => {
+                    if let Some(solution) = cache.borrow().get(&key) {
+                        return Ok(qvi::SparseTerminal {
+                            value: solution.values[0],
+                            error: self.certified_tail_error(solution)?,
+                        });
+                    }
+                    let solution = self.build_tail(&canonical)?;
+                    let total = cache
+                        .borrow()
+                        .values()
+                        .try_fold(solution.states.len(), |n, s| n.checked_add(s.states.len()))
+                        .ok_or(qvi::COMPUTE_DEADLINE)?;
+                    if total > self.tail_contract()?.maximum_states {
+                        return Err(qvi::COMPUTE_DEADLINE.into());
+                    }
+                    let terminal = qvi::SparseTerminal {
+                        value: solution.values[0],
+                        error: self.certified_tail_error(&solution)?,
+                    };
+                    cache.borrow_mut().insert(key, solution);
+                    Ok(terminal)
+                }
+            };
+        }
+        // Wealth through liquidation is already in the same-K edge rewards.
+        // With no remaining physical claim, future incremental wealth is zero.
+        Ok(qvi::SparseTerminal {
+            value: 0.0,
+            error: Some(0.0),
+        })
+    }
+    fn actions(
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+    ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
+        if self.resolved(state)? {
+            let mut resolved = state.clone();
+            resolved.time = self.contract.dispose_until;
+            return Ok(vec![qvi::SparseAction {
+                id: "resolved-disposal".into(),
+                local_error: Some(0.0),
+                outcomes: vec![qvi::SparseOutcome {
+                    probability: 1.0,
+                    duration: remaining,
+                    state: resolved,
+                    reward: 0.0,
+                }],
+            }]);
+        }
+        let rule = self
+            .contract
+            .rules
+            .iter()
+            .find(|r| r.mode == state.known_mode)
+            .ok_or("fixed exit policy lacks the observed execution mode")?;
+        self.check_action(state, &rule.action_id)?;
+        let mut action = self
+            .kernel
+            .selected_action(time, remaining, state, &rule.action_id)?;
+        if let Some(proof) = FiniteJointProof::build(self, state)? {
+            action.local_error = Some(proof.local_error(self, state, &action, remaining)?);
+        }
+        Ok(vec![action])
+    }
+}
+/// Closed, fully observed, constant finite-generator subdomain. This proof is
+/// rebuilt from K, never accepted from a declared scalar/hash. It bounds a held
+/// flow's numerical operator; arbitrary continuous observations and early event
+/// decisions remain a separate domain/scope qualification.
+struct FiniteJointProof {
+    states: Vec<JointPosterior>,
+    index: std::collections::BTreeMap<ExitKey, usize>,
+    rows: Vec<std::collections::BTreeMap<String, super::belief_qvi::FiniteJointGeneratorRow>>,
+    maximum_rate: f64,
+    maximum_cash: f64,
+    maximum_jump_rate: f64,
+    absorption_time: f64,
+    exit_magnitude: f64,
+}
+#[derive(Clone, Copy)]
+struct Enclosure {
+    lo: f64,
+    hi: f64,
+}
+impl Enclosure {
+    fn point(x: f64) -> Self {
+        Self { lo: x, hi: x }
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        let result = Self {
+            lo: (self.lo + other.lo).next_down(),
+            hi: (self.hi + other.hi).next_up(),
+        };
+        result.checked()
+    }
+    fn sub(self, other: Self) -> Result<Self> {
+        self.add(Self {
+            lo: -other.hi,
+            hi: -other.lo,
+        })
+    }
+    fn mul(self, other: Self) -> Result<Self> {
+        let p = [
+            self.lo * other.lo,
+            self.lo * other.hi,
+            self.hi * other.lo,
+            self.hi * other.hi,
+        ];
+        if p.iter().any(|x| !x.is_finite()) {
+            return Err("nonfinite finite-generator interval product".into());
+        }
+        Self {
+            lo: p.into_iter().fold(f64::INFINITY, f64::min).next_down(),
+            hi: p.into_iter().fold(f64::NEG_INFINITY, f64::max).next_up(),
+        }
+        .checked()
+    }
+    fn checked(self) -> Result<Self> {
+        if !self.lo.is_finite() || !self.hi.is_finite() || self.lo > self.hi {
+            return Err("nonfinite finite-generator enclosure".into());
+        }
+        Ok(self)
+    }
+    fn abs_upper(self) -> f64 {
+        self.lo.abs().max(self.hi.abs())
+    }
+}
+impl FiniteJointProof {
+    fn canonical(
+        kernel: &JointKernel<'_>,
+        state: &JointPosterior,
+    ) -> Result<Option<JointPosterior>> {
+        if kernel.law.path_risk.is_some()
+            || kernel.model.hidden_states != 1
+            || state.branches.len() != 1
+            || state.branches[0].mass != 1.0
+            || !state.branches[0].pending.is_empty()
+            || !state.confirmed_fills.is_empty()
+            || !state.received_fills.is_empty()
+            || !state.terminal_claims.is_empty()
+            || state.known_mode != state.branches[0].state.mode
+            || state.known_coordinates != state.branches[0].state.coordinates
+            || state.known_order_keys != state.branches[0].order_keys
+        {
+            return Ok(None);
+        }
+        let mut normalized = state.clone();
+        normalized.time = 0.0;
+        normalized.branches[0].accrued_wealth = 0.0;
+        normalized.consumed.clear();
+        normalized.completed_commands.clear();
+        normalized.confirmed_completions.clear();
+        kernel.validate_state(0.0, &normalized)?;
+        Ok(Some(normalized))
+    }
+    fn build(policy: &JointExitPolicy<'_>, seed: &JointPosterior) -> Result<Option<Self>> {
+        let kernel = &policy.kernel;
+        if policy
+            .artifact
+            .binding
+            .features
+            .iter()
+            .any(|f| matches!(f, Feature::Time))
+            || kernel
+                .model
+                .modes
+                .iter()
+                .any(|m| !m.interventions.is_empty())
+        {
+            return Ok(None);
+        }
+        let Some(seed) = Self::canonical(kernel, seed)? else {
+            return Ok(None);
+        };
+        let runtime = policy
+            .artifact
+            .joint
+            .as_ref()
+            .ok_or("joint runtime missing")?;
+        let mut states = vec![seed];
+        let mut index = std::collections::BTreeMap::new();
+        index.insert(kernel.state_key(0.0, &states[0])?, 0);
+        let mut rows = Vec::new();
+        let mut position = 0;
+        let mut count = 0_usize;
+        let mut maximum_rate = 0.0_f64;
+        let mut maximum_cash = 0.0_f64;
+        let mut maximum_jump_rate = 0.0_f64;
+        let mut flow_set: Option<Vec<String>> = None;
+        while position < states.len() {
+            let source = states[position].clone();
+            let mut flows: Vec<_> = kernel.model.modes[source.known_mode]
+                .flows
+                .iter()
+                .map(|f| f.id.clone())
+                .collect();
+            flows.sort();
+            if flow_set.as_ref().is_some_and(|set| *set != flows) {
+                return Ok(None);
+            }
+            flow_set.get_or_insert(flows.clone());
+            let mut source_rows = std::collections::BTreeMap::new();
+            for flow in flows {
+                let Some(row) = kernel.finite_generator_row(&source, &flow)? else {
+                    return Ok(None);
+                };
+                let mut rate_sum = 0.0;
+                let mut jump_sum = 0.0;
+                maximum_cash = maximum_cash.max(row.operating_rate.abs());
+                for edge in &row.rates {
+                    let Some(next) = Self::canonical(kernel, &edge.state)? else {
+                        return Ok(None);
+                    };
+                    let key = kernel.state_key(0.0, &next)?;
+                    if !index.contains_key(&key) {
+                        if states.len() >= runtime.options.maximum_states {
+                            return Err(qvi::COMPUTE_DEADLINE.into());
+                        }
+                        index.insert(key, states.len());
+                        states.push(next);
+                    }
+                    rate_sum = upper_add(rate_sum, edge.rate);
+                    jump_sum = upper_add(jump_sum, upper_mul(edge.rate, edge.reward.abs()));
+                    count = count.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
+                    if count > runtime.options.maximum_outcomes {
+                        return Err(qvi::COMPUTE_DEADLINE.into());
+                    }
+                }
+                maximum_rate = maximum_rate.max(rate_sum);
+                maximum_jump_rate = maximum_jump_rate.max(jump_sum);
+                source_rows.insert(flow, row);
+            }
+            rows.push(source_rows);
+            position += 1;
+        }
+        if !maximum_rate.is_finite() || !maximum_jump_rate.is_finite() {
+            return Err("nonfinite finite-generator rate bound".into());
+        }
+        let mut resolved = Vec::new();
+        let mut selected: Option<String> = None;
+        for state in &states {
+            let flat = policy.resolved(state)?;
+            resolved.push(flat);
+            // This bounded subdomain stops at an actually absorbing resolved
+            // mode. A continuing market/cash law there needs a different
+            // stopped-generator comparison and is not silently discarded.
+            if flat
+                && rows[resolved.len() - 1]
+                    .values()
+                    .any(|r| r.operating_rate != 0.0 || !r.rates.is_empty())
+            {
+                return Ok(None);
+            }
+            if !flat {
+                let id = &policy
+                    .contract
+                    .rules
+                    .iter()
+                    .find(|r| r.mode == state.known_mode)
+                    .ok_or("finite generator lacks fixed disposal rule")?
+                    .action_id;
+                if selected.as_ref().is_some_and(|old| old != id) {
+                    return Ok(None);
+                }
+                selected.get_or_insert(id.clone());
+            }
+        }
+        let absorption_time = if resolved.iter().all(|x| *x) {
+            0.0
+        } else {
+            if maximum_rate == 0.0 {
+                return Ok(None);
+            }
+            let id = selected
+                .as_ref()
+                .ok_or("finite generator lacks disposal flow")?;
+            let mut transitions: Vec<Vec<(usize, f64)>> = Vec::new();
+            for (i, state) in states.iter().enumerate() {
+                if resolved[i] {
+                    transitions.push(vec![]);
+                    continue;
+                }
+                let row = rows[i].get(id).ok_or("finite disposal flow absent")?;
+                let mut probabilities = std::collections::BTreeMap::<usize, Enclosure>::new();
+                let mut sum = Enclosure::point(0.0);
+                for edge in &row.rates {
+                    let next =
+                        Self::canonical(kernel, &edge.state)?.ok_or("finite closure lost")?;
+                    let destination = index[&kernel.state_key(0.0, &next)?];
+                    let ratio = edge.rate / maximum_rate;
+                    let p = Enclosure {
+                        lo: ratio.next_down().max(0.0),
+                        hi: ratio.next_up(),
+                    };
+                    sum = sum.add(p)?;
+                    let current = probabilities
+                        .entry(destination)
+                        .or_insert(Enclosure::point(0.0));
+                    *current = current.add(p)?;
+                }
+                let silence = Enclosure::point(1.0).sub(sum)?;
+                // The denominator is an outward upper rate sum, so the exact
+                // silent probability is nonnegative despite interval slack.
+                let current = probabilities.entry(i).or_insert(Enclosure::point(0.0));
+                *current = current.add(Enclosure {
+                    lo: silence.lo.max(0.0),
+                    hi: silence.hi.max(0.0),
+                })?;
+                transitions.push(probabilities.into_iter().map(|(j, p)| (j, p.hi)).collect());
+                let _ = state;
+            }
+            let iterations = policy
+                .contract
+                .tail
+                .as_ref()
+                .map_or(runtime.propagation.maximum_steps, |t| t.maximum_iterations);
+            let mut survival: Vec<f64> = resolved
+                .iter()
+                .map(|flat| if *flat { 0.0 } else { 1.0 })
+                .collect();
+            let mut accumulated = 0.0;
+            let mut result = None;
+            for _ in 0..iterations {
+                accumulated = upper_add(accumulated, survival.iter().copied().fold(0.0, f64::max));
+                survival = transitions
+                    .iter()
+                    .map(|row| {
+                        row.iter().fold(0.0, |sum, (j, p)| {
+                            upper_add(sum, upper_mul(*p, survival[*j]))
+                        })
+                    })
+                    .collect();
+                let q = survival.iter().copied().fold(0.0, f64::max);
+                if !q.is_finite() || !accumulated.is_finite() {
+                    return Err("nonfinite finite-generator absorption bound".into());
+                }
+                if q < 1.0 {
+                    let denominator = (1.0 - q).next_down();
+                    if denominator > 0.0 {
+                        let steps = (accumulated / denominator).next_up();
+                        let seconds = (steps / maximum_rate).next_up();
+                        if seconds.is_finite() {
+                            result = Some(seconds);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(bound) = result else {
+                return Err(qvi::COMPUTE_DEADLINE.into());
+            };
+            bound
+        };
+        let exit_magnitude = upper_mul(upper_add(maximum_cash, maximum_jump_rate), absorption_time);
+        if !exit_magnitude.is_finite() {
+            return Err("nonfinite finite-generator exit envelope".into());
+        }
+        Ok(Some(Self {
+            states,
+            index,
+            rows,
+            maximum_rate,
+            maximum_cash,
+            maximum_jump_rate,
+            absorption_time,
+            exit_magnitude,
+        }))
+    }
+    fn state_index(&self, kernel: &JointKernel<'_>, state: &JointPosterior) -> Result<usize> {
+        let normalized =
+            Self::canonical(kernel, state)?.ok_or("finite generator state left proved domain")?;
+        self.index
+            .get(&kernel.state_key(0.0, &normalized)?)
+            .copied()
+            .ok_or(qvi::OUTSIDE_SUPPORT.into())
+    }
+    /// exp(x)-1-x, upper bounded by a positive Taylor sum and geometric tail.
+    /// x <= 2 since Euler positivity requires Lambda*h <= 1.
+    fn exponential_defect(x: f64) -> Result<f64> {
+        if x == 0.0 {
+            return Ok(0.0);
+        }
+        if !x.is_finite() || x < 0.0 || x > 2.0 {
+            return Err("finite-generator Euler step exceeds positive scope".into());
+        }
+        let mut term = (upper_mul(x, x) / 2.0).next_up();
+        let mut sum = term;
+        for k in 3..=32 {
+            term = (upper_mul(term, x) / (k as f64)).next_up();
+            sum = upper_add(sum, term);
+        }
+        let next = (upper_mul(term, x) / 33.0).next_up();
+        let ratio = (x / 34.0).next_up();
+        let denominator = (1.0 - ratio).next_down();
+        let result = upper_add(sum, (next / denominator).next_up());
+        if !result.is_finite() {
+            return Err("nonfinite exponential remainder".into());
+        }
+        Ok(result)
+    }
+    fn local_error(
+        &self,
+        policy: &JointExitPolicy<'_>,
+        state: &JointPosterior,
+        action: &qvi::SparseAction<JointPosterior>,
+        horizon: f64,
+    ) -> Result<f64> {
+        let kernel = &policy.kernel;
+        let source = self.state_index(kernel, state)?;
+        let row = self.rows[source]
+            .get(&action.id)
+            .ok_or("finite generator action absent")?;
+        let dt = action
+            .outcomes
+            .first()
+            .ok_or("empty finite generator action")?
+            .duration;
+        if dt <= 0.0 || action.outcomes.iter().any(|o| o.duration != dt) {
+            return Err("finite generator requires one positive held-flow duration".into());
+        }
+        let rate_h = upper_mul(self.maximum_rate, dt);
+        if rate_h > 1.0 {
+            return Err("finite-generator Euler positivity violated".into());
+        }
+        let magnitude = upper_add(
+            self.exit_magnitude,
+            upper_mul(
+                upper_add(self.maximum_cash, self.maximum_jump_rate),
+                horizon.max(0.0),
+            ),
+        );
+        let transition = upper_mul(magnitude, Self::exponential_defect(upper_mul(2.0, rate_h))?);
+        let integration = upper_mul(
+            upper_mul(self.maximum_rate, upper_mul(dt, dt)),
+            upper_add(upper_mul(3.0, self.maximum_cash), self.maximum_jump_rate),
+        );
+        let mut ideal = vec![Enclosure::point(0.0); self.states.len()];
+        ideal[source] = Enclosure::point(1.0);
+        let mut jump = Enclosure::point(0.0);
+        for edge in &row.rates {
+            let destination = self.state_index(kernel, &edge.state)?;
+            let p = Enclosure::point(edge.rate).mul(Enclosure::point(dt))?;
+            ideal[source] = ideal[source].sub(p)?;
+            ideal[destination] = ideal[destination].add(p)?;
+            jump = jump.add(p.mul(Enclosure::point(edge.reward))?)?;
+        }
+        // The continuous leg precedes the endpoint point event. Charge the
+        // source operating rate on every outcome of this finite split.
+        let reward = jump.add(Enclosure::point(dt).mul(Enclosure::point(row.operating_rate))?)?;
+        let total: f64 = action.outcomes.iter().map(|o| o.probability).sum();
+        if !total.is_finite() || total <= 0.0 {
+            return Err("invalid finite operator mass".into());
+        }
+        let mut actual = vec![Enclosure::point(0.0); self.states.len()];
+        let mut actual_reward = Enclosure::point(0.0);
+        for outcome in &action.outcomes {
+            let destination = self.state_index(kernel, &outcome.state)?;
+            // Same rounded normalization as solve_sparse/validate_sparse.
+            let mass = Enclosure::point(outcome.probability / total);
+            actual[destination] = actual[destination].add(mass)?;
+            actual_reward = actual_reward.add(mass.mul(Enclosure::point(outcome.reward))?)?;
+        }
+        let mut probability_error = 0.0;
+        for (a, b) in actual.iter().zip(ideal) {
+            probability_error = upper_add(probability_error, a.sub(b)?.abs_upper());
+        }
+        let rounding = upper_add(
+            upper_mul(magnitude, probability_error),
+            actual_reward.sub(reward)?.abs_upper(),
+        );
+        let result = upper_add(upper_add(transition, integration), rounding);
+        if !result.is_finite() {
+            return Err("nonfinite finite-generator operator bound".into());
+        }
+        Ok(result)
+    }
+    fn tail_error(
+        &self,
+        policy: &JointExitPolicy<'_>,
+        solution: &JointExitTailSolution,
+    ) -> Result<Option<f64>> {
+        let mut values = vec![None; self.states.len()];
+        for (state, value) in solution.states.iter().zip(&solution.values) {
+            values[self.state_index(&policy.kernel, state)?] = Some(*value);
+        }
+        if values.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let values: Vec<f64> = values.into_iter().map(Option::unwrap).collect();
+        let mut maximum = 0.0_f64;
+        for (i, state) in self.states.iter().enumerate() {
+            if policy.resolved(state)? {
+                if values[i] != 0.0 {
+                    return Err("resolved finite-generator value is not zero".into());
+                }
+                continue;
+            }
+            let id = &policy
+                .contract
+                .rules
+                .iter()
+                .find(|r| r.mode == state.known_mode)
+                .ok_or("finite disposal missing")?
+                .action_id;
+            let row = &self.rows[i][id];
+            let mut residual = Enclosure::point(row.operating_rate);
+            for edge in &row.rates {
+                let j = self.state_index(&policy.kernel, &edge.state)?;
+                let reward = Enclosure::point(edge.reward)
+                    .add(Enclosure::point(values[j]))?
+                    .sub(Enclosure::point(values[i]))?;
+                residual = residual.add(Enclosure::point(edge.rate).mul(reward)?)?;
+            }
+            maximum = maximum.max(residual.abs_upper());
+        }
+        let bound = upper_mul(maximum, self.absorption_time);
+        if !bound.is_finite() {
+            return Err("nonfinite continuous finite-generator terminal bound".into());
+        }
+        Ok(Some(bound))
+    }
+}
 impl Artifact {
-    pub fn action_qualification(
+    /// Project an absolute causal instant onto this release's fixed clock.
+    /// The origin never moves when new evidence arrives or a review occurs.
+    pub fn model_time(&self, at_ns: u64) -> Result<f64> {
+        super::belief_qvi::model_time(self.time_origin_ns, at_ns)
+    }
+    /// First integer absolute instant at or after a numerical deadline.
+    /// Compute ceil(time * 1e9) from the exact binary float, avoiding a rounded
+    /// product that could schedule before the represented deadline. Known
+    /// authorization deadlines use their original integer value directly.
+    pub fn model_deadline_ns(&self, time: f64) -> Result<u64> {
+        if !time.is_finite() || time < 0.0 {
+            return Err("invalid model deadline".into());
+        }
+        let bits = time.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1_u64 << 52) - 1);
+        let (mantissa, shift) = if exponent == 0 {
+            (fraction, -1074)
+        } else {
+            (fraction | (1_u64 << 52), exponent - 1023 - 52)
+        };
+        let numerator = u128::from(mantissa) * 1_000_000_000;
+        let offset = if shift >= 0 {
+            numerator
+                .checked_shl(shift as u32)
+                .filter(|value| (*value >> shift) == numerator)
+                .ok_or("model deadline exceeds exact nanosecond domain")?
+        } else {
+            let right = (-shift) as u32;
+            if right >= 128 {
+                u128::from(numerator != 0)
+            } else {
+                (numerator >> right) + u128::from(numerator & ((1_u128 << right) - 1) != 0)
+            }
+        };
+        if offset > u128::from(super::belief_qvi::MAX_MODEL_OFFSET_NS) {
+            return Err("model deadline exceeds exact nanosecond domain".into());
+        }
+        self.time_origin_ns
+            .checked_add(offset as u64)
+            .ok_or_else(|| "absolute model deadline overflow".into())
+    }
+    pub fn dense_value(&self) -> Result<&qvi::ValueFunction> {
+        match &self.value {
+            ValueRepresentation::Dense(value) => Ok(value),
+            ValueRepresentation::Joint => {
+                Err("joint release has no dense value representation".into())
+            }
+        }
+    }
+    pub fn dense_value_mut(&mut self) -> Result<&mut qvi::ValueFunction> {
+        match &mut self.value {
+            ValueRepresentation::Dense(value) => Ok(value),
+            ValueRepresentation::Joint => {
+                Err("joint release has no dense value representation".into())
+            }
+        }
+    }
+    /// The immutable dynamics identity, independent of dense/sparse policy scope.
+    pub fn value_model_version(&self) -> Result<String> {
+        match &self.value {
+            ValueRepresentation::Dense(value) => Ok(value.model_version.clone()),
+            ValueRepresentation::Joint => self.model.version(),
+        }
+    }
+    pub fn value_hash(&self) -> Result<String> {
+        match &self.value {
+            ValueRepresentation::Dense(value) => controller::fingerprint(value),
+            ValueRepresentation::Joint => {
+                let continuation = self
+                    .joint
+                    .as_ref()
+                    .and_then(|joint| joint.continuation.as_ref())
+                    .ok_or(qvi::OUTSIDE_SUPPORT)?;
+                match self.joint_index_cache.get() {
+                    Some(index) => Ok(index.hash.clone()),
+                    None => controller::fingerprint(continuation),
+                }
+            }
+        }
+    }
+    pub fn value_terminal_time(&self) -> Result<f64> {
+        match &self.value {
+            ValueRepresentation::Dense(value) => value
+                .slices
+                .first()
+                .map(|slice| slice.time)
+                .ok_or_else(|| "missing terminal value slice".into()),
+            ValueRepresentation::Joint => self
+                .joint
+                .as_ref()
+                .map(|joint| joint.options.end)
+                .ok_or_else(|| "joint runtime missing".into()),
+        }
+    }
+    pub fn value_start(&self) -> Result<f64> {
+        match &self.value {
+            ValueRepresentation::Dense(value) => value
+                .slices
+                .last()
+                .map(|slice| slice.time)
+                .ok_or_else(|| "missing value slices".into()),
+            ValueRepresentation::Joint => self
+                .joint
+                .as_ref()
+                .and_then(|joint| joint.continuation.as_ref())
+                .map(|continuation| continuation.full.start())
+                .ok_or_else(|| qvi::OUTSIDE_SUPPORT.into()),
+        }
+    }
+    fn joint_observation_map(&self, runtime: &JointRuntime) -> JointObservationMap {
+        let offset = self.model.hidden_states.saturating_sub(1);
+        let mut direct_axes = Vec::new();
+        let mut order_relative_axes = Vec::new();
+        let mut quote_edges = Vec::new();
+        let common_mark = self
+            .binding
+            .features
+            .iter()
+            .position(|f| matches!(f, Feature::MarkPrice));
+        for (index, feature) in self.binding.features.iter().enumerate() {
+            let axis = offset + index;
+            match feature {
+                Feature::SlotPrice { side, index } => {
+                    order_relative_axes.push((axis, *side, *index));
+                }
+                Feature::QuoteEdge { side, rank } => {
+                    let best = self.binding.features.iter().position(|feature| {
+                        matches!(
+                            (side, feature),
+                            (1, Feature::BestBid) | (-1, Feature::BestAsk)
+                        )
+                    });
+                    if let Some((mark, best)) = common_mark.zip(best) {
+                        quote_edges.push(JointQuoteEdgeMap {
+                            edge_axis: axis,
+                            mark_axis: offset + mark,
+                            best_price_axis: offset + best,
+                            side: *side,
+                            rank: *rank,
+                            price_atoms_per_tick: runtime.price_atoms_per_tick,
+                        });
+                    } else {
+                        // Legacy diagnostic feature shapes still use their
+                        // explicit common-identity check. Production Mark
+                        // bindings require BBO below in Artifact::validate.
+                        order_relative_axes.push((axis, *side, *rank));
+                    }
+                }
+                Feature::Reference
+                | Feature::MarkPrice
+                | Feature::MarkReceiptAge
+                | Feature::BestBid
+                | Feature::BestAsk
+                | Feature::DepthImbalance { .. }
+                | Feature::Time
+                | Feature::MarketAge
+                | Feature::CommandPrice { .. } => {
+                    direct_axes.push(axis);
+                }
+                Feature::SlotUnfilledLots { .. }
+                | Feature::OrderPrice { .. }
+                | Feature::OrderUnfilledLots { .. } => {
+                    // An order-id feature has no branch-independent rank map.
+                    // It remains outside the finite observation partition until
+                    // a causal binding proves its identity across branches.
+                }
+                Feature::IntentAge { .. }
+                | Feature::Inventory
+                | Feature::Cash
+                | Feature::ObservedMemory { .. }
+                | Feature::RemainingRequests
+                | Feature::RiskBudget { .. } => {}
+            }
+        }
+        JointObservationMap {
+            source_axes: runtime.source_axes.clone(),
+            clock_axes: self
+                .binding
+                .features
+                .iter()
+                .enumerate()
+                .filter_map(|(i, feature)| {
+                    matches!(
+                        feature,
+                        Feature::Time | Feature::MarketAge | Feature::MarkReceiptAge
+                    )
+                    .then_some(offset + i)
+                })
+                .collect(),
+            direct_axes,
+            order_relative_axes,
+            quote_edges,
+        }
+    }
+
+    fn joint_kernel<'a>(&'a self, runtime: &'a JointRuntime) -> JointKernel<'a> {
+        JointKernel {
+            model: &self.model,
+            law: &runtime.law,
+            propagation: &runtime.propagation,
+            maximum_review_seconds: self.maximum_review_seconds,
+            observation: self.joint_observation_map(runtime),
+            mark_wealth: runtime.mark_wealth.as_ref(),
+        }
+    }
+    /// Identity of the actual approved disposal g, distinct from a numerical
+    /// graph/capacity/tolerance. Includes fixed T and selected execution and
+    /// physical laws: changing only solver resources never changes consent.
+    pub fn approved_exit_policy_identity(&self) -> Result<String> {
+        let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let contract = self.validate_joint_exit_contract(runtime)?;
+        let mut selected = Vec::with_capacity(contract.rules.len());
+        for rule in &contract.rules {
+            let mode = self
+                .model
+                .modes
+                .get(rule.mode)
+                .ok_or("exit policy mode missing")?;
+            let catalog = runtime
+                .law
+                .catalog
+                .get(rule.mode)
+                .ok_or("exit policy catalog missing")?;
+            let flow = mode.flows.iter().find(|flow| flow.id == rule.action_id);
+            let impulse = mode
+                .interventions
+                .iter()
+                .find(|action| action.id == rule.action_id);
+            if flow.is_some() == impulse.is_some() {
+                return Err("exit policy action absent or ambiguous".into());
+            }
+            let template = self.execution.as_ref().and_then(|execution| {
+                execution.templates.iter().find(|template| {
+                    template.mode == rule.mode && template.action_id == rule.action_id
+                })
+            });
+            let physical: Vec<_> = runtime
+                .law
+                .events
+                .iter()
+                .filter(|event| event.mode == rule.mode && event.flow == rule.action_id)
+                .collect();
+            let observed: Vec<_> = runtime
+                .law
+                .other_events
+                .iter()
+                .filter(|event| event.mode == rule.mode && event.flow == rule.action_id)
+                .collect();
+            let intervention = runtime
+                .law
+                .interventions
+                .iter()
+                .find(|action| action.mode == rule.mode && action.action == rule.action_id);
+            selected.push((
+                rule,
+                catalog,
+                mode.resource_rank,
+                flow,
+                impulse,
+                template,
+                physical,
+                observed,
+                intervention,
+            ));
+        }
+        // The mandate's g is a reference to this identity, not an input to
+        // its own hash. All risk amounts, clock, units and limits remain bound.
+        let mut risk_semantics = runtime.law.path_risk.clone();
+        if let Some(risk) = &mut risk_semantics {
+            risk.mandate.exit_policy = None;
+        }
+        controller::fingerprint(&(
+            "approved-joint-exit-policy-v3",
+            self.time_origin_ns,
+            self.expires_ns,
+            contract.dispose_until,
+            // Tail enabled means g continues beyond Tg; solver settings do not.
+            contract.tail.is_some(),
+            selected,
+            &runtime.law.catalog,
+            (
+                &runtime.law.delivery,
+                &runtime.law.command_activations,
+                &runtime.law.local_execution,
+                &runtime.law.order_price_fields,
+                &runtime.law.command_price_fields,
+                &risk_semantics,
+                &runtime.source_axes,
+            ),
+            runtime.law.lot_atoms,
+            &runtime.mark_wealth,
+            runtime.price_atoms_per_tick,
+            &self.binding.features,
+            &self.model.risk_budgets,
+            &self.contract_hash,
+        ))
+    }
+    fn joint_contract_hash(&self, runtime: &JointRuntime) -> Result<String> {
+        controller::fingerprint(&(
+            JOINT_CONTINUATION_ALGORITHM,
+            self.time_origin_ns,
+            self.expires_ns,
+            self.joint_kernel(runtime).version()?,
+            runtime.options.end,
+            &runtime.exit,
+            &self.execution,
+            &self.binding,
+            &self.baseline_action,
+            &self.contract_hash,
+            &self.action_evidence_summaries,
+            &self.action_support,
+        ))
+    }
+    fn validate_joint_exit_contract<'a>(
+        &self,
+        runtime: &'a JointRuntime,
+    ) -> Result<&'a JointExitContract> {
+        let contract = runtime
+            .exit
+            .as_ref()
+            .ok_or("joint terminal exit contract missing")?;
+        if !contract.dispose_until.is_finite()
+            || contract.dispose_until < runtime.options.end
+            || contract.options.end != contract.dispose_until
+            || contract.options.maximum_states == 0
+            || contract.options.maximum_actions == 0
+            || contract.options.maximum_outcomes == 0
+            || contract.options.maximum_depth == 0
+        {
+            return Err("invalid fixed terminal disposal horizon/capacity".into());
+        }
+        self.model_deadline_ns(contract.dispose_until)?;
+        if contract.tail.as_ref().is_some_and(|tail| {
+            tail.maximum_states == 0
+                || tail.maximum_outcomes == 0
+                || tail.maximum_iterations == 0
+                || !tail.absolute_tolerance.is_finite()
+                || tail.absolute_tolerance <= 0.0
+        }) {
+            return Err("invalid finite exit tail capacities/tolerance".into());
+        }
+        let mut modes = std::collections::BTreeSet::new();
+        for rule in &contract.rules {
+            if rule.mode >= self.model.modes.len()
+                || rule.action_id.is_empty()
+                || !modes.insert(rule.mode)
+            {
+                return Err("invalid or duplicate fixed exit policy mode".into());
+            }
+        }
+        Ok(contract)
+    }
+    fn validate_joint_continuation(&self) -> Result<&JointContinuationIndex> {
+        alpha::validate(self)
+    }
+    /// Build the same-K guarded policy family outside the hot path. Its
+    /// observation operators cover arbitrary masses in each physical chart.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn compile_joint_continuation(
+        &self,
+        time: f64,
+        posterior: &JointPosterior,
+    ) -> Result<JointContinuation> {
+        alpha::compile(self, time, posterior)
+    }
+
+    /// Diagnostic report lookup only; never a future economic certificate.
+    pub fn action_evidence_summary(
         &self,
         mode: usize,
         action_id: &str,
         at_ns: u64,
-    ) -> Option<&ActionQualification> {
-        self.action_qualifications.iter().find(|qualification| {
-            qualification.statistically_verified()
-                && qualification.mode == mode
-                && qualification.action_id == action_id
-                && qualification.valid_from_ns <= at_ns
-                && at_ns < qualification.valid_until_ns
+    ) -> Option<&ActionEvidenceSummary> {
+        self.action_evidence_summaries.iter().find(|summary| {
+            summary.mode == mode
+                && summary.action_id == action_id
+                && summary.valid_from_ns <= at_ns
+                && at_ns < summary.valid_until_ns
         })
     }
-    /// Whether every action of the model that can add risk carries a real
-    /// own-order qualification over the whole value window, from its first
-    /// slice through T. The continuation value counts on every action the
-    /// model can take later, so a release with an unqualified risk action
-    /// overstates the value of the qualified ones too (V over all model
-    /// actions is not V over the qualified actions): such a release is
-    /// diagnostic only and admits no new risk at all (final design §6.4,
-    /// §7.4, §9.4). Computed once per artifact.
+    /// The old hash/50-50/past-loss qualification has been removed. Until a
+    /// substantive common-domain future-economics verifier exists, a release
+    /// containing any ordinary new-risk action cannot be execution-qualified.
     pub fn risk_actions_qualified(&self) -> Result<bool> {
-        if let Some(cached) = self.qualified_cache.get() {
-            return Ok(*cached);
+        if let Some(qualified) = self.qualified_cache.get() {
+            return Ok(*qualified);
         }
-        let start_ns = self
-            .value
-            .slices
-            .last()
-            .map(|slice| slice.time * 1_000_000_000.0)
-            .ok_or("missing value slices")?;
-        let first_ns = if start_ns.is_finite() && start_ns >= 0.0 {
-            start_ns.ceil() as u64
-        } else {
-            return Err("invalid value window start".into());
-        };
-        let last_ns = self.expires_ns.saturating_sub(1);
-        let mut qualified = true;
-        'modes: for (mode_index, mode) in self.model.modes.iter().enumerate() {
-            for action_id in mode
-                .flows
-                .iter()
-                .map(|flow| flow.id.as_str())
-                .chain(mode.interventions.iter().map(|action| action.id.as_str()))
-            {
-                if self.adds_risk_offline(mode_index, action_id)?
-                    && (self
-                        .action_qualification(mode_index, action_id, first_ns)
-                        .is_none()
-                        || self
-                            .action_qualification(mode_index, action_id, last_ns)
-                            .is_none())
-                {
-                    qualified = false;
-                    break 'modes;
-                }
-            }
-        }
+        let qualified = !self.can_add_risk()?;
         Ok(*self.qualified_cache.get_or_init(|| qualified))
     }
     /// The artifact's identity hash (without the ephemeral caches) and its
@@ -928,27 +2591,17 @@ impl Artifact {
         if let Some(cached) = self.identity_cache.get() {
             return Ok(cached.clone());
         }
-        let identity = Self {
-            identity_cache: std::sync::OnceLock::new(),
-            propagation_cache: std::sync::OnceLock::new(),
-            qualified_cache: std::sync::OnceLock::new(),
-            ..self.clone()
-        };
+        // All caches are serde-skipped, so hashing the immutable artifact
+        // directly preserves its wire identity without cloning its values.
         let computed = (
-            controller::fingerprint(&identity)?,
+            controller::fingerprint(self)?,
             qvi::InformationModel::version(&self.model)?,
         );
         Ok(self.identity_cache.get_or_init(|| computed).clone())
     }
-    /// The model the kernel propagates the information state with between
-    /// two evidence batches: the released model with the diffusion of every
-    /// `Conditioned` feature's axis set to zero. Between receipts a
-    /// conditioned coordinate follows the model's own (drift) propagation,
-    /// which is never compared with the receipt and is replaced by it, so
-    /// its variance shapes the value function but not the filter, and the
-    /// propagation refuses a diffusion without an observed path. Variance
-    /// on any other axis is kept (and refused there, as before). The
-    /// likelihood does not read the variance.
+    /// Dense mathematics diagnostics use their feature observation rules.
+    /// Production joint evidence goes through condition_joint_observation,
+    /// where continuous and point dynamics advance within the same step.
     pub fn propagation_model(&self) -> &Model {
         self.propagation_cache.get_or_init(|| {
             let mut model = self.model.clone();
@@ -981,6 +2634,285 @@ impl Artifact {
             model
         })
     }
+    /// Initialize only from a causally reconstructed state; this is not a
+    /// migration of unresolved fills or an old posterior into a new law.
+    pub fn joint_initialize(
+        &self,
+        state: &EngineState,
+        information: &qvi::State,
+        time: f64,
+    ) -> Result<JointPosterior> {
+        let runtime = self
+            .joint
+            .as_ref()
+            .ok_or("joint runtime contract missing")?;
+        if self.binding.mode_signatures.get(information.mode)
+            != Some(&self.execution_signature(state)?)
+        {
+            return Err("joint initial mode differs from authoritative execution".into());
+        }
+        let order_keys = self
+            .execution
+            .as_ref()
+            .ok_or("joint order posterior requires execution")?
+            .joint_order_bindings(state, &self.binding.features)?;
+        let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
+        if self.joint_index_cache.get().is_none() {
+            return Err("joint continuation was not validated at installation".into());
+        }
+        // Initial posterior is part of the compiled release's causal input.
+        // Replacing it by an independent prior could erase pending physical
+        // fills and would immediately leave its certified support.
+        let posterior = &continuation.initial;
+        if posterior.time != time
+            || controller::fingerprint(&self.model.known_projection(posterior)?)?
+                != controller::fingerprint(information)?
+            || posterior.known_order_keys != order_keys
+        {
+            return Err(qvi::OUTSIDE_SUPPORT.into());
+        }
+        self.model.validate_live_joint(&runtime.law, posterior)?;
+        self.check_joint_value_support(posterior)?;
+        Ok(posterior.clone())
+    }
+    /// Exact reusable-domain validation at install, migration and recovery.
+    /// This never consults an unrelated dense mesh or rebuilds a continuation.
+    pub fn check_joint_value_support(&self, posterior: &JointPosterior) -> Result<()> {
+        let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
+        let index = self
+            .joint_index_cache
+            .get()
+            .ok_or("joint continuation was not validated at installation")?;
+        self.model.validate_live_joint(&runtime.law, posterior)?;
+        alpha::locate(self, runtime, continuation, index, posterior)?;
+        Ok(())
+    }
+    /// Transport only local command changes actually committed by the Core.
+    /// These changes carry no exchange-arrival likelihood and cannot assert
+    /// that an attempted request has become physically effective.
+    pub(crate) fn apply_local_execution(
+        &self,
+        state: &EngineState,
+        posterior: &mut JointPosterior,
+    ) -> Result<()> {
+        use super::belief_qvi::JointCommandIdentity;
+        let runtime = self
+            .joint
+            .as_ref()
+            .ok_or("joint local execution contract missing")?;
+        let initial_count = posterior.known_commands.len();
+        for _ in 0..=initial_count {
+            let catalog = runtime
+                .law
+                .catalog
+                .get(posterior.known_mode)
+                .ok_or("joint local execution mode absent")?;
+            if catalog.commands.len() != posterior.known_commands.len() {
+                return Err("joint local command dimensions disagree".into());
+            }
+            let mut change = None;
+            for (command, known) in catalog.commands.iter().zip(&posterior.known_commands) {
+                let JointCommandIdentity::Canonical(id) = known.identity else {
+                    return Err("local command transition requires bound Core identity".into());
+                };
+                let actual = state
+                    .commands
+                    .get(&id)
+                    .ok_or("local Core command disappeared")?;
+                if command.status != actual.status {
+                    change = Some((known.identity.clone(), actual.status.clone()));
+                    break;
+                }
+            }
+            let Some((identity, status)) = change else {
+                if self.binding.mode_signatures.get(posterior.known_mode)
+                    != Some(&self.execution_signature(state)?)
+                {
+                    return Err("local joint mode differs from canonical Core execution".into());
+                }
+                return Ok(());
+            };
+            *posterior =
+                self.model
+                    .joint_local_execution(&runtime.law, posterior, &identity, status)?;
+        }
+        Err("local command transport failed to converge".into())
+    }
+    /// One joint evidence update, including continuous evolution, point
+    /// survival/receipt and the source-specific endpoint projection. There is
+    /// no separate whole-interval diffusion after the event likelihood.
+    pub(crate) fn condition_joint_observation(
+        &self,
+        state: &EngineState,
+        prior: &JointPosterior,
+        flow: &str,
+        observation: &JointObservation,
+        known_mode: usize,
+        observed: &[(usize, f64)],
+    ) -> Result<super::belief_qvi::JointTransition> {
+        let runtime = self
+            .joint
+            .as_ref()
+            .ok_or("joint runtime contract missing")?;
+        self.joint_kernel(runtime)
+            .condition_received_with_projection(
+                prior,
+                flow,
+                observation,
+                self.time_origin_ns,
+                known_mode,
+                observed,
+                |posterior| {
+                    self.apply_local_execution(state, posterior)?;
+                    self.execution
+                        .as_ref()
+                        .ok_or("joint observation lacks execution catalog")?
+                        .bind_joint_execution(state, &self.binding.features, posterior)?;
+                    let source = match observation {
+                        JointObservation::Public { label, .. } => Some(format!("public:{label}")),
+                        JointObservation::Other { label, .. } => Some(format!("other:{}", label.split_once("=>").map_or(label.as_str(), |(base, _)| base))),
+                        // These source packets carry their own explicit market payload.
+                        // Their arrival/measurement law needs separate qualification.
+                        JointObservation::Side { .. } => None,
+                        JointObservation::Private { .. } | JointObservation::Reconciliation { .. }
+                        | JointObservation::NoMessage { .. } => Some("silent".into()),
+                    };
+                    if let Some(source) = source {
+                        let expected = self.joint_observation_map(runtime)
+                            .axes_for_source(&self.model, posterior, &source)?;
+                        let actual: std::collections::BTreeSet<_> = observed.iter().map(|(axis, _)| *axis).collect();
+                        if actual.len() != observed.len()
+                            || actual != expected.into_iter().collect()
+                        {
+                            return Err("received source payload differs from the joint observation contract".into());
+                        }
+                    }
+                    Ok(())
+                },
+            )
+    }
+    /// Extract only coordinates made available by this source receipt. This
+    /// function reads canonical facts without modifying the joint posterior;
+    /// private/silent batches do not observe stale public snapshots.
+    pub(crate) fn received_joint_coordinates(
+        &self,
+        state: &EngineState,
+        delivered: &Delivered,
+        observation: &JointObservation,
+    ) -> Result<Vec<(usize, f64)>> {
+        if delivered.time != self.model_time(delivered.received_ns)?
+            || observation.receive_ns() != delivered.received_ns
+            || self.binding.observation.len() != self.binding.features.len()
+        {
+            return Err("joint feature observation contract or clock mismatch".into());
+        }
+        let receipt = observation.receive_ns();
+        let source = observation
+            .identity()
+            .map(|identity| identity.source.as_str());
+        let public_receipt = matches!(
+            observation,
+            JointObservation::Side { .. } | JointObservation::Public { .. }
+        );
+        let mark_received = public_receipt
+            && source.is_some_and(|source| source.ends_with("/public/markPrice"))
+            && state
+                .official_mark
+                .as_ref()
+                .is_some_and(|mark| mark.receive_ns == receipt);
+        let reference_received = mark_received
+            && state
+                .reference_price
+                .as_ref()
+                .is_some_and(|price| price.receive_ns == receipt);
+        let depth_received = public_receipt
+            && source.is_some_and(|source| source.ends_with("/public/depth"))
+            && state.book.receive_ns == receipt;
+        let offset = self
+            .model
+            .hidden_states
+            .checked_sub(1)
+            .ok_or("empty joint posterior support")?;
+        let mut observed = Vec::new();
+        let common_mark = self
+            .binding
+            .features
+            .iter()
+            .any(|f| matches!(f, Feature::MarkPrice));
+        // Read only selected source facts. A private receipt does not require
+        // an otherwise absent mark/book just to integrate the latent process.
+        for (i, feature) in self.binding.features.iter().enumerate() {
+            let received = match feature {
+                Feature::Reference => reference_received,
+                Feature::MarkPrice | Feature::MarkReceiptAge => mark_received,
+                Feature::QuoteEdge { .. } => mark_received && !common_mark,
+                Feature::BestBid
+                | Feature::BestAsk
+                | Feature::DepthImbalance { .. }
+                | Feature::MarketAge => depth_received,
+                _ => false,
+            };
+            if received {
+                if let Some(value) =
+                    observed_values(std::slice::from_ref(feature), state, delivered)?[0]
+                {
+                    observed.push((offset + i, value));
+                }
+            }
+        }
+        Ok(observed)
+    }
+    /// A known-state carrier for canonical execution matching. Physical
+    /// inventory, wealth and resources remain in the joint branches and are
+    /// never averaged into this projection for Bellman or risk evaluation.
+    pub fn joint_projection(
+        &self,
+        state: &EngineState,
+        posterior: &JointPosterior,
+        delivered: &Delivered,
+    ) -> Result<qvi::State> {
+        let runtime = self
+            .joint
+            .as_ref()
+            .ok_or("joint runtime contract missing")?;
+        self.model.validate_joint(&runtime.law, posterior)?;
+        if posterior.time != delivered.time {
+            return Err("joint posterior has not consumed current evidence".into());
+        }
+        let mut projection = self.model.known_projection(posterior)?;
+        let signature = self.execution_signature(state)?;
+        projection.mode = self
+            .binding
+            .mode_signatures
+            .iter()
+            .position(|s| s == &signature)
+            .ok_or("known execution state outside joint catalog")?;
+        let offset = self
+            .model
+            .hidden_states
+            .checked_sub(1)
+            .ok_or("empty joint posterior support")?;
+        if projection.coordinates.len() != self.model.dimension
+            || self.binding.features.len()
+                != self
+                    .model
+                    .dimension
+                    .checked_sub(offset)
+                    .ok_or("invalid joint model dimension")?
+        {
+            return Err("joint known projection dimension mismatch".into());
+        }
+        for (i, observed) in self.observed(state, delivered)?.into_iter().enumerate() {
+            if let Some(value) = observed {
+                if !value.is_finite() {
+                    return Err("nonfinite canonical joint projection".into());
+                }
+                projection.coordinates[offset + i] = value;
+            }
+        }
+        Ok(projection)
+    }
     pub fn information_state(
         &self,
         state: &EngineState,
@@ -992,6 +2924,13 @@ impl Artifact {
             .same_market_rules(&state.config.contract.identity)
         {
             return Err("continuous policy belongs to another account/product".into());
+        }
+        if self.joint.is_some() {
+            let posterior = state
+                .continuous_joint
+                .as_ref()
+                .ok_or("joint posterior is not initialized from causal evidence")?;
+            return self.joint_projection(state, posterior, delivered);
         }
         if let Some(continuous) = &state.continuous_state {
             if state.continuous_time != Some(delivered.time) {
@@ -1049,13 +2988,13 @@ impl Artifact {
             &name,
         )))
     }
-    /// Explicit observation rules for every bound feature; never infer a
-    /// legacy zero-tolerance prediction when the release omits a rule.
+    /// Required explicit observation rules for every bound feature.
     pub fn observation_rules(&self) -> &[FeatureObservation] {
         &self.binding.observation
     }
-    /// Received value of every bound feature; None for unobserved resources.
-    /// The offline exporter records exactly these values with each batch.
+    /// Current canonical value of every bound feature; None for latent resources.
+    /// The exporter retains this context separately and masks each packet's
+    /// actual measurements so cached source values are not scored again.
     pub fn observed_features(
         &self,
         state: &EngineState,
@@ -1088,7 +3027,15 @@ impl Artifact {
         information: &qvi::State,
         delivered: &Delivered,
     ) -> Result<()> {
-        self.model.probabilities(information)?;
+        if information.mode >= self.model.modes.len()
+            || information.coordinates.len() != self.model.dimension
+            || information.coordinates.iter().any(|x| !x.is_finite())
+        {
+            return Err("invalid received information projection".into());
+        }
+        if self.joint.is_none() {
+            self.model.probabilities(information)?;
+        }
         if self.binding.mode_signatures.get(information.mode)
             != Some(&self.execution_signature(state)?)
         {
@@ -1107,7 +3054,7 @@ impl Artifact {
         Ok(())
     }
     pub fn propose(
-        &mut self,
+        &self,
         state: &EngineState,
         delivered: &Delivered,
         now_ns: u64,
@@ -1119,7 +3066,7 @@ impl Artifact {
     /// assessment for status/runlog, but must use [`Artifact::propose`]
     /// before committing any command.
     pub fn assess(
-        &mut self,
+        &self,
         state: &EngineState,
         delivered: &Delivered,
         now_ns: u64,
@@ -1131,7 +3078,7 @@ impl Artifact {
     /// apply its plan. Account synchronization is absent by design in this
     /// mode, while model error and risk-budget admission remain in force.
     pub fn propose_observation(
-        &mut self,
+        &self,
         state: &EngineState,
         delivered: &Delivered,
         now_ns: u64,
@@ -1139,7 +3086,7 @@ impl Artifact {
         self.propose_inner(state, delivered, now_ns, true, false)
     }
     fn propose_inner(
-        &mut self,
+        &self,
         state: &EngineState,
         delivered: &Delivered,
         now_ns: u64,
@@ -1147,7 +3094,10 @@ impl Artifact {
         enforce_readiness: bool,
     ) -> Result<Proposal> {
         state.check_model_available()?;
-        if now_ns >= self.expires_ns || (now_ns as f64 / 1e9 - delivered.time).abs() > 1e-9 {
+        if now_ns >= self.expires_ns
+            || delivered.received_ns != now_ns
+            || self.model_time(now_ns)? != delivered.time
+        {
             return Err("expired continuous policy or clock mismatch".into());
         }
         let information = self.information_state(state, delivered)?;
@@ -1166,49 +3116,66 @@ impl Artifact {
                 state,
             )?))
         };
-        // Before a fixed-T window: decide at its start with the certified
-        // long-run rate penalty on every gate margin (`FarHorizon`).
-        let window_start = self.value.slices.last().ok_or("empty QVI value")?.time;
-        let (value_time, far_penalty, ranking_margin) = match (&self.clock, &self.far_horizon) {
-            (Some(clock), _) => (clock.decision_time, 0.0, [0.0; 3]),
-            // Before the window: no new risk (an infinite gate penalty),
-            // and rankings only where identified (see `FarHorizon`).
-            (None, far) if delivered.time < window_start => {
-                let m = window_start - delivered.time;
-                let homogeneous = self.model.time_homogeneous();
-                (
-                    window_start,
-                    f64::INFINITY,
-                    match far {
-                        Some(far) if homogeneous => [far.value, far.restricted, far.gated]
-                            .map(|bounds| m * FarHorizon::ranking_rate(bounds)),
-                        _ => [f64::INFINITY; 3],
-                    },
-                )
+        let (decision, joint_solution_hash) = if let Some(joint) = &self.joint {
+            let posterior = state
+                .continuous_joint
+                .as_ref()
+                .ok_or("joint posterior is not initialized from causal evidence")?;
+            let (decision, hash) =
+                self.joint_decision(state, &information, posterior, joint, delivered.time)?;
+            (decision, Some(hash))
+        } else {
+            // Before a fixed-T window: decide at its start with the certified
+            // long-run rate penalty on every gate margin (`FarHorizon`).
+            let window_start = self
+                .dense_value()?
+                .slices
+                .last()
+                .ok_or("empty QVI value")?
+                .time;
+            let (value_time, far_penalty, ranking_margin) = match &self.far_horizon {
+                // Before the window: no new risk (an infinite gate penalty),
+                // and rankings only where identified (see `FarHorizon`).
+                far if delivered.time < window_start => {
+                    let m = window_start - delivered.time;
+                    let homogeneous = self.model.time_homogeneous();
+                    (
+                        window_start,
+                        f64::INFINITY,
+                        match far {
+                            Some(far) if homogeneous => [far.value, far.restricted, far.gated]
+                                .map(|bounds| m * FarHorizon::ranking_rate(bounds)),
+                            _ => [f64::INFINITY; 3],
+                        },
+                    )
+                }
+                _ => (delivered.time, 0.0, [0.0; 3]),
+            };
+            let mut decision = self.dense_value()?.decide(
+                &model,
+                value_time,
+                &information,
+                self.maximum_review_seconds,
+                &self.gate(
+                    &increases_risk,
+                    self.residual_remaining(state.residual_ledger.as_ref()),
+                    far_penalty,
+                    ranking_margin,
+                ),
+            )?;
+            if value_time != delivered.time {
+                // Back onto the kernel clock: the review is the same span after
+                // the decision.
+                decision.next_review = delivered.time + (decision.next_review - value_time);
+                decision.time = delivered.time;
+                if decision.next_review <= delivered.time {
+                    return Err(
+                        "fixed-T pre-window review does not advance the kernel clock".into(),
+                    );
+                }
             }
-            _ => (delivered.time, 0.0, [0.0; 3]),
+            (decision, None)
         };
-        let mut decision = self.value.decide(
-            &model,
-            value_time,
-            &information,
-            self.maximum_review_seconds,
-            &self.gate(
-                &increases_risk,
-                self.residual_remaining(state.residual_ledger.as_ref()),
-                far_penalty,
-                ranking_margin,
-            ),
-        )?;
-        if self.clock.is_some() || value_time != delivered.time {
-            // Back onto the kernel clock: the review is the same span after
-            // the decision.
-            decision.next_review = delivered.time + (decision.next_review - value_time);
-            decision.time = delivered.time;
-            if decision.next_review <= delivered.time {
-                return Err("receding-horizon review does not advance the kernel clock".into());
-            }
-        }
         // Rebuild the selected plan and apply the same final admission checks
         // for every decision.
         let plan = match &decision.choice {
@@ -1243,7 +3210,7 @@ impl Artifact {
                 .ok_or("account reconciliation missing")?
                 .facts_version
         };
-        let readiness = self.readiness(
+        let mut readiness = self.readiness(
             state,
             &information,
             &decision.choice,
@@ -1252,6 +3219,23 @@ impl Artifact {
             now_ns,
             observation_only,
         )?;
+        if let Some(hash) = joint_solution_hash {
+            readiness.value_hash = hash;
+            readiness.posterior_hash = controller::fingerprint(
+                state
+                    .continuous_joint
+                    .as_ref()
+                    .ok_or("joint posterior disappeared")?,
+            )?;
+            if decision.unidentified {
+                readiness.value = ReadinessConclusion::Unknown {
+                    reason: format!(
+                        "joint value qualification is unknown: {}",
+                        self.unknown_value_errors().join(", ")
+                    ),
+                };
+            }
+        }
         if enforce_readiness && !observation_only && !readiness.admits_send() {
             return Err(format!(
                 "action readiness refused the candidate: {}",
@@ -1270,6 +3254,139 @@ impl Artifact {
             plan,
             readiness,
         })
+    }
+    /// Both evaluations maximize once per observable joint posterior. The
+    /// restricted continuation obeys the same no-new-risk constraint at every
+    /// future node, not merely at the root or independently in hidden modes.
+    fn joint_decision(
+        &self,
+        state: &EngineState,
+        information: &qvi::State,
+        posterior: &JointPosterior,
+        runtime: &JointRuntime,
+        time: f64,
+    ) -> Result<(qvi::Decision, String)> {
+        if runtime.options.end != self.model_time(self.expires_ns)?
+            || time >= runtime.options.end
+            || posterior.time != time
+        {
+            return Err("joint Bellman state violates fixed absolute T".into());
+        }
+        let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
+        let index = self
+            .joint_index_cache
+            .get()
+            .ok_or("joint continuation was not validated at installation")?;
+        let (unconstrained, safe, root) =
+            alpha::evaluate(self, runtime, continuation, index, posterior)?;
+        // These are conditional joint operator/exit errors, never dense
+        // mesh errors. The current JointKernel deliberately returns None:
+        // finite-graph Bellman validation does not establish its continuous
+        // transport, statistical, omitted-action or executable-exit bounds.
+        // A finite numerical error is not a total production admission error.
+        // Readiness separately refuses the unimplemented continuous-domain,
+        // statistical/scope and executable-exit guarantees.
+        let unidentified = self.has_unknown_value_error()
+            || unconstrained.error.is_none()
+            || safe.error.is_none()
+            || root.error.is_none();
+        let mut eligible = Vec::new();
+        for action in &root.actions {
+            if !self.adds_risk_offline(posterior.known_mode, &action.id)?
+                || action
+                    .lower
+                    .zip(safe.error.map(|e| safe.value + e))
+                    .is_some_and(|(lower, upper)| lower > upper)
+            {
+                eligible.push(action);
+            }
+        }
+        let selectable_keys: std::collections::BTreeSet<_> =
+            eligible.iter().map(|action| action.key.as_str()).collect();
+        let chosen = eligible
+            .into_iter()
+            .max_by(|a, b| {
+                a.value
+                    .total_cmp(&b.value)
+                    .then_with(|| {
+                        (a.id == self.baseline_action).cmp(&(b.id == self.baseline_action))
+                    })
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .ok_or("no legal joint action with an implementable continuation")?;
+        let mode = self
+            .model
+            .modes
+            .get(information.mode)
+            .ok_or("known joint mode missing")?;
+        let choice = if mode.flows.iter().any(|flow| flow.id == chosen.id) {
+            qvi::Choice::Wait(chosen.id.clone())
+        } else if mode
+            .interventions
+            .iter()
+            .any(|action| action.id == chosen.id)
+        {
+            qvi::Choice::Intervene(chosen.id.clone())
+        } else {
+            return Err("joint chosen action absent from known execution mode".into());
+        };
+        let plan = self.plan_for(information.mode, &chosen.id, information, state)?;
+        if Self::adds_risk(&plan) != self.adds_risk_offline(posterior.known_mode, &chosen.id)? {
+            return Err("joint action risk differs from its executable command".into());
+        }
+        let continuation_value = root
+            .actions
+            .iter()
+            .filter(|action| mode.flows.iter().any(|flow| flow.id == action.id))
+            .map(|action| action.value)
+            .max_by(f64::total_cmp)
+            .unwrap_or(chosen.value);
+        let advantage = (chosen.id != self.baseline_action).then_some(chosen.value - safe.value);
+        let epsilon_a = chosen.error.zip(safe.error).map(|(a, b)| a + b);
+        if advantage.is_some_and(|v| !v.is_finite()) || epsilon_a.is_some_and(|v| !v.is_finite()) {
+            return Err("joint paired action bound overflow".into());
+        }
+        let next_review = time
+            + self
+                .joint_kernel(runtime)
+                .review_duration(posterior, runtime.options.end - time)?;
+        if !next_review.is_finite() || next_review <= time {
+            return Err("joint review does not advance physical time".into());
+        }
+        let hash = index.hash.clone();
+        let error_report = qvi::DecisionErrorReport::from_bounds(
+            qvi::DecisionContinuation::JointGated,
+            root.actions.iter().map(|action| qvi::DecisionCandidateBound {
+                key: action.key.clone(),
+                estimate: Some(action.value),
+                upper: action.upper,
+                selectable: selectable_keys.contains(action.key.as_str()),
+            }).collect(),
+            Some(chosen.key.clone()),
+            chosen.lower,
+            vec![
+                "current exact joint chart and its admissible gated action evaluations only; finite coefficient bounds do not certify continuous t/X/b/r".into(),
+                "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into(),
+                "review durations come from the numerical schedule; other lawful review times remain outside the evaluated scope".into(),
+                "unsupported chart states or successors fail evaluation; excluded legal actions and future policy restrictions have no scope-loss bound".into(),
+            ],
+        )?;
+        Ok((
+            qvi::Decision {
+                time,
+                state: information.clone(),
+                choice,
+                value: chosen.value,
+                continuation_value,
+                next_review,
+                advantage,
+                epsilon_a,
+                error_report,
+                residual: None,
+                unidentified,
+            },
+            hash,
+        ))
     }
     /// The plan the named action would send now.
     fn plan_for(
@@ -1304,7 +3421,10 @@ impl Artifact {
         far_penalty: f64,
         ranking_margin: [f64; 3],
     ) -> qvi::Gate<'a> {
-        let value_bound = self.value.error.total();
+        let value_bound = self
+            .dense_value()
+            .ok()
+            .and_then(|value| value.error.total());
         let restricted = self
             .restricted_value
             .as_ref()
@@ -1343,7 +3463,7 @@ impl Artifact {
     /// B_V + B_W, the gate bound, when both budgets are known.
     fn gated_bound(&self) -> Option<f64> {
         let w = self.restricted_value.as_ref()?.error.total()?;
-        let paired = self.value.error.total()? + w;
+        let paired = self.dense_value().ok()?.error.total()? + w;
         paired.is_finite().then_some(paired)
     }
     /// The gated value Û (`qvi::Gated`) for the current budgets, solved on
@@ -1359,7 +3479,7 @@ impl Artifact {
         let risk = |state: &qvi::State, id: &str| self.adds_risk_offline(state.mode, id);
         let model = qvi::Gated::new(
             &self.model,
-            &self.value,
+            self.dense_value()?,
             restricted,
             bound,
             self.maximum_review_seconds,
@@ -1368,7 +3488,7 @@ impl Artifact {
         )?;
         Ok(Some(GatedValue {
             admission_bound: bound,
-            value: qvi::solve(&model, &self.value.domain, options, None)?,
+            value: qvi::solve(&model, &self.dense_value()?.domain, options, None)?,
         }))
     }
     /// Whether action `id` of `mode` adds risk, decided from the release
@@ -1418,16 +3538,14 @@ impl Artifact {
     #[cfg(feature = "offline-model-tools")]
     pub fn solve_restricted(&self, options: &qvi::Options) -> Result<qvi::ValueFunction> {
         let admits = |state: &qvi::State, id: &str| Ok(!self.adds_risk_offline(state.mode, id)?);
-        // Use the released model's exact slice times, as-is. The clock may
-        // have drained earlier slices, so value.slices[0].time may be below
-        // options.end; don't force it back up or the two meshes diverge.
-        let fixed_times: Vec<f64> = self.value.slices.iter().map(|s| s.time).collect();
+        // Use the released model's exact absolute slice times, as-is.
+        let fixed_times: Vec<f64> = self.dense_value()?.slices.iter().map(|s| s.time).collect();
         qvi::solve(
             &qvi::Restricted {
                 model: &self.model,
                 admits: &admits,
             },
-            &self.value.domain,
+            &self.dense_value()?.domain,
             options,
             Some(&fixed_times),
         )
@@ -1486,7 +3604,11 @@ impl Artifact {
             filtered.source_sequences == state.source_sequences
                 && filtered.public_sources == state.public_sources
         });
-        let belief = if state.model_fault.is_some() || state.model_unavailable.is_some() {
+        let belief = if matches!(&self.value, ValueRepresentation::Dense(_)) {
+            ReadinessConclusion::Unknown {
+                reason: "dense value is a mathematical diagnostic without the complete joint observable posterior".into(),
+            }
+        } else if state.model_fault.is_some() || state.model_unavailable.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "model is faulted or unavailable".into(),
             }
@@ -1502,44 +3624,42 @@ impl Artifact {
         } else {
             ReadinessConclusion::Ready
         };
-        let terminal_time = self
-            .value
-            .slices
-            .first()
-            .ok_or("missing terminal value slice")?
-            .time;
-        let terminal_matches_expiry = terminal_time == self.expires_ns as f64 / 1_000_000_000.0;
-        let complete_errors = self.value.error.total().is_some()
+        let terminal_time = if let Some(joint) = &self.joint {
+            joint.options.end
+        } else {
+            self.dense_value()?
+                .slices
+                .first()
+                .ok_or("missing terminal value slice")?
+                .time
+        };
+        let terminal_matches_expiry = terminal_time == self.model_time(self.expires_ns)?;
+        let unknown_value_errors = self.unknown_value_errors();
+        let excluded = if self.joint.is_some() {
+            0
+        } else {
+            self.dense_value()?.off_mesh_exclusions.saturating_add(
+                self.gated_value
+                    .as_ref()
+                    .map_or(0, |gated| gated.value.off_mesh_exclusions),
+            )
+        };
+        let now = self.model_time(now_ns)?;
+        let before_window = self.joint.is_none()
             && self
-                .restricted_value
-                .as_ref()
-                .and_then(|value| value.error.total())
-                .is_some()
-            && self
-                .gated_value
-                .as_ref()
-                .and_then(|value| value.value.error.total())
-                .is_some();
-        let excluded = self.value.off_mesh_exclusions.saturating_add(
-            self.gated_value
-                .as_ref()
-                .map_or(0, |gated| gated.value.off_mesh_exclusions),
-        );
-        let before_window = self.clock.is_none()
-            && self
-                .value
+                .dense_value()?
                 .slices
                 .last()
-                .is_some_and(|slice| (now_ns as f64 / 1e9) < slice.time);
-        let value = if risk_increasing && before_window {
+                .is_some_and(|slice| now < slice.time);
+        let value = if risk_increasing && matches!(&self.value, ValueRepresentation::Dense(_)) {
+            ReadinessConclusion::Blocked {
+                reason: "ordinary new risk requires the joint production value representation; dense values are mathematical diagnostics only".into(),
+            }
+        } else if risk_increasing && before_window {
             ReadinessConclusion::Blocked {
                 reason: "new risk before the value window is unsupported: no per-action Q \
                          certificate for t < start (#130)"
                     .into(),
-            }
-        } else if risk_increasing && self.clock.is_some() {
-            ReadinessConclusion::Blocked {
-                reason: "rolling/receding clock is not a fixed absolute T".into(),
             }
         } else if risk_increasing && !terminal_matches_expiry {
             ReadinessConclusion::Unknown {
@@ -1551,10 +3671,12 @@ impl Artifact {
                     "action-domain gap: {excluded} interventions were left out of the value off the mesh, with no value bound"
                 ),
             }
-        } else if risk_increasing && !complete_errors {
+        } else if (self.joint.is_some() || risk_increasing) && !unknown_value_errors.is_empty() {
             ReadinessConclusion::Unknown {
-                reason: "candidate, shared wealth, numerical or outside-action error is unknown"
-                    .into(),
+                reason: format!(
+                    "value qualification is unknown: {}",
+                    unknown_value_errors.join(", ")
+                ),
             }
         } else if risk_increasing && self.model.risk_budgets.is_empty() {
             ReadinessConclusion::Unknown {
@@ -1572,9 +3694,6 @@ impl Artifact {
                     template.mode == information.mode && template.action_id == selected
                 })
         });
-        let qualified = self
-            .action_qualification(information.mode, selected, now_ns)
-            .is_some();
         let diagnostic = risk_increasing && !self.risk_actions_qualified()?;
         let action = if diagnostic {
             ReadinessConclusion::Blocked {
@@ -1583,10 +3702,6 @@ impl Artifact {
         } else if risk_increasing && !structured {
             ReadinessConclusion::Unknown {
                 reason: "candidate lacks calibrated multi-slot execution/FSM support".into(),
-            }
-        } else if risk_increasing && !qualified {
-            ReadinessConclusion::Unknown {
-                reason: "candidate lacks real own-order survival/fill/cancel/latency/mature-price/net-wealth qualification".into(),
             }
         } else {
             ReadinessConclusion::Ready
@@ -1627,7 +3742,7 @@ impl Artifact {
         };
         Ok(ReadinessCertificate {
             artifact_hash: artifact_hash.to_owned(),
-            value_hash: controller::fingerprint(&self.value)?,
+            value_hash: self.value_hash()?,
             posterior_hash: controller::fingerprint(information)?,
             fact_watermark_hash: controller::fingerprint(&(
                 &state.source_sequences,
@@ -1661,15 +3776,141 @@ impl Artifact {
         })
     }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
-        self.value.error.unknown_terms()
+        if let Some(joint) = &self.joint {
+            joint_value_qualification_gaps(
+                joint.continuation.as_ref(),
+                self.joint_index_cache.get(),
+            )
+        } else {
+            match self.dense_value() {
+                Ok(value) => value.error.unknown_terms(),
+                Err(_) => vec!["value_representation"],
+            }
+        }
     }
     pub fn has_unknown_value_error(&self) -> bool {
         !self.unknown_value_errors().is_empty()
     }
     pub fn validate(&self) -> Result<()> {
+        self.model_time(self.expires_ns)?;
+        match (&self.value, &self.joint) {
+            (ValueRepresentation::Dense(_), None) => {}
+            (ValueRepresentation::Joint, Some(_))
+                if self.restricted_value.is_none()
+                    && self.gated_value.is_none()
+                    && self.far_horizon.is_none() => {}
+            _ => {
+                return Err(
+                    "value representation and joint/dense continuation contract mismatch".into(),
+                );
+            }
+        }
         self.model.validate()?;
+        if !self.maximum_review_seconds.is_finite() || self.maximum_review_seconds <= 0.0 {
+            return Err("invalid continuous review contract".into());
+        }
+        if self.binding.observation.iter().any(|rule| matches!(rule,
+            FeatureObservation::Predicted { tolerance } if !tolerance.is_finite() || *tolerance < 0.0
+        )) {
+            return Err("invalid feature prediction tolerance".into());
+        }
+        if let Some(joint) = &self.joint {
+            if !(1..=9_007_199_254_740_991).contains(&joint.price_atoms_per_tick) {
+                return Err("joint tick unit is not an exact positive price-atom integer".into());
+            }
+            let has_mark = self
+                .binding
+                .features
+                .iter()
+                .any(|f| matches!(f, Feature::MarkPrice));
+            if has_mark
+                && self.binding.features.iter().any(|feature| {
+                    let Feature::QuoteEdge { side, .. } = feature else {
+                        return false;
+                    };
+                    !self.binding.features.iter().any(|best| {
+                        matches!((side, best), (1, Feature::BestBid) | (-1, Feature::BestAsk))
+                    })
+                })
+            {
+                return Err(
+                    "joint mark-relative quote edge requires its independent best-price axis"
+                        .into(),
+                );
+            }
+            joint.law.validate(&self.model)?;
+            if let Some(risk) = &joint.law.path_risk {
+                risk.validate()?;
+                if risk.time_origin_ns != self.time_origin_ns
+                    || risk.mandate.expires_ns != Some(self.expires_ns)
+                    || risk.mandate.exit_policy.as_deref()
+                        != Some(self.approved_exit_policy_identity()?.as_str())
+                {
+                    return Err(
+                        "joint path risk and value use different absolute T/g contracts".into(),
+                    );
+                }
+            }
+            let mark_axes: Vec<_> = self
+                .binding
+                .features
+                .iter()
+                .enumerate()
+                .filter_map(|(axis, feature)| {
+                    matches!(feature, Feature::MarkPrice)
+                        .then_some(axis + self.model.hidden_states - 1)
+                })
+                .collect();
+            match &joint.mark_wealth {
+                Some(mark) => {
+                    mark.validate(&self.model)?;
+                    if mark_axes != [mark.mark_axis] {
+                        return Err(
+                            "continuous wealth must bind the unique official MarkPrice axis".into(),
+                        );
+                    }
+                }
+                None if !mark_axes.is_empty()
+                    || joint
+                        .law
+                        .catalog
+                        .iter()
+                        .any(|mode| mode.inventory_lots != 0) =>
+                {
+                    return Err(
+                        "joint mark/position support requires continuous mark wealth".into(),
+                    );
+                }
+                None => {}
+            }
+            if joint.options.end != self.model_time(self.expires_ns)?
+                || !joint.options.end.is_finite()
+                || joint.options.maximum_states == 0
+                || joint.options.maximum_actions == 0
+                || joint.options.maximum_outcomes == 0
+                || joint.options.maximum_depth == 0
+                || !joint.propagation.maximum_step.is_finite()
+                || joint.propagation.maximum_step <= 0.0
+                || joint.propagation.maximum_steps == 0
+                || !joint.propagation.tolerance.is_finite()
+                || joint.propagation.tolerance <= 0.0
+            {
+                return Err(
+                    "invalid fixed-T joint runtime capacities or propagation contract".into(),
+                );
+            }
+        }
+        if self.joint.is_some() {
+            self.validate_joint_continuation()?;
+        }
+        if self.value_terminal_time()? != self.model_time(self.expires_ns)? {
+            return Err(
+                "released terminal value must equal the fixed absolute authorization T".into(),
+            );
+        }
+        self.model_deadline_ns(self.value_start()?)?;
         let mut qualified = std::collections::BTreeSet::new();
-        for qualification in &self.action_qualifications {
+        for qualification in &self.action_evidence_summaries {
             qualification.validate()?;
             if !qualified.insert((qualification.mode, &qualification.action_id)) {
                 return Err("duplicate real-execution action qualification".into());
@@ -1704,48 +3945,56 @@ impl Artifact {
         {
             return Err("invalid artifact money-contract identity".into());
         }
-        // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
-        self.value.error.validate()?;
-        if let Some(restricted) = &self.restricted_value {
-            restricted.error.validate()?;
-            if restricted.model_version != self.value.model_version
-                || restricted.domain.axes != self.value.domain.axes
-                || restricted.domain.modes != self.value.domain.modes
-                || restricted.domain.simplex_prefix != self.value.domain.simplex_prefix
-                || restricted.slices.is_empty()
-                || restricted.slices.windows(2).any(|s| s[0].time <= s[1].time)
-                || restricted.slices[0].time != self.value.slices[0].time
-                || restricted.slices.iter().any(|s| {
-                    !s.time.is_finite()
-                        || s.value.len() != s.supported.len()
-                        || (!s.policy.is_empty() && s.value.len() != s.policy.len())
-                        || s.value.iter().any(|v| !v.is_finite())
-                })
-            {
-                return Err("restricted value is not of the released model and mesh".into());
+        if matches!(&self.value, ValueRepresentation::Dense(_)) {
+            // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
+            self.dense_value()?.error.validate()?;
+            let nodes = self.dense_value()?.domain.size()?;
+            if self.dense_value()?.slices.is_empty() {
+                return Err("continuous value artifact has no time slices".into());
             }
-        }
-        if let Some(gated) = &self.gated_value {
-            let u = &gated.value;
-            u.error.validate()?;
-            if self.restricted_value.is_none()
-                || !gated.admission_bound.is_finite()
-                || gated.admission_bound < 0.0
-                || u.model_version != self.value.model_version
-                || u.domain.axes != self.value.domain.axes
-                || u.domain.modes != self.value.domain.modes
-                || u.domain.simplex_prefix != self.value.domain.simplex_prefix
-                || u.slices.is_empty()
-                || u.slices.windows(2).any(|s| s[0].time <= s[1].time)
-                || u.slices[0].time != self.value.slices[0].time
-                || u.slices.iter().any(|s| {
-                    !s.time.is_finite()
-                        || s.value.len() != s.supported.len()
-                        || (!s.policy.is_empty() && s.value.len() != s.policy.len())
-                        || s.value.iter().any(|v| !v.is_finite())
-                })
-            {
-                return Err("gated value is not of the released model and mesh".into());
+            if let Some(restricted) = &self.restricted_value {
+                restricted.error.validate()?;
+                if restricted.model_version != self.dense_value()?.model_version
+                    || restricted.domain.axes != self.dense_value()?.domain.axes
+                    || restricted.domain.modes != self.dense_value()?.domain.modes
+                    || restricted.domain.simplex_prefix != self.dense_value()?.domain.simplex_prefix
+                    || restricted.slices.is_empty()
+                    || restricted.slices.windows(2).any(|s| s[0].time <= s[1].time)
+                    || restricted.slices[0].time != self.dense_value()?.slices[0].time
+                    || restricted.slices.iter().any(|s| {
+                        !s.time.is_finite()
+                            || s.value.len() != nodes
+                            || s.supported.len() != nodes
+                            || (!s.policy.is_empty() && s.value.len() != s.policy.len())
+                            || s.value.iter().any(|v| !v.is_finite())
+                    })
+                {
+                    return Err("restricted value is not of the released model and mesh".into());
+                }
+            }
+            if let Some(gated) = &self.gated_value {
+                let u = &gated.value;
+                u.error.validate()?;
+                if self.restricted_value.is_none()
+                    || !gated.admission_bound.is_finite()
+                    || gated.admission_bound < 0.0
+                    || u.model_version != self.dense_value()?.model_version
+                    || u.domain.axes != self.dense_value()?.domain.axes
+                    || u.domain.modes != self.dense_value()?.domain.modes
+                    || u.domain.simplex_prefix != self.dense_value()?.domain.simplex_prefix
+                    || u.slices.is_empty()
+                    || u.slices.windows(2).any(|s| s[0].time <= s[1].time)
+                    || u.slices[0].time != self.dense_value()?.slices[0].time
+                    || u.slices.iter().any(|s| {
+                        !s.time.is_finite()
+                            || s.value.len() != nodes
+                            || s.supported.len() != nodes
+                            || (!s.policy.is_empty() && s.value.len() != s.policy.len())
+                            || s.value.iter().any(|v| !v.is_finite())
+                    })
+                {
+                    return Err("gated value is not of the released model and mesh".into());
+                }
             }
         }
         for mode in &self.model.modes {
@@ -1762,27 +4011,33 @@ impl Artifact {
         if self.model.truncated_axes != truncated_axes(&self.binding, self.model.hidden_states) {
             return Err("truncated axes differ from the binding's feature types".into());
         }
-        if self.value.model_version != self.model.version()?
+        if self.value_model_version()? != self.model.version()?
             || self.binding.mode_signatures.len() != self.model.modes.len()
             || self.binding.features.len() + self.model.hidden_states - 1 != self.model.dimension
         {
             return Err("stale continuous model/value/binding".into());
         }
-        let nodes = self.value.domain.size()?;
-        if self.value.domain.modes != self.model.modes.len()
-            || self.value.domain.axes.len() != self.model.dimension
-            || self.value.domain.simplex_prefix != self.model.hidden_states - 1
-            || self.value.slices.is_empty()
-            || self.value.slices.windows(2).any(|s| s[0].time <= s[1].time)
-            || self.value.slices.iter().any(|s| {
-                !s.time.is_finite()
-                    || s.value.len() != nodes
-                    || s.supported.len() != nodes
-                    || (!s.policy.is_empty() && s.policy.len() != nodes)
-                    || s.value.iter().any(|v| !v.is_finite())
-            })
-        {
-            return Err("invalid continuous value artifact support".into());
+        if matches!(&self.value, ValueRepresentation::Dense(_)) {
+            let nodes = self.dense_value()?.domain.size()?;
+            if self.dense_value()?.domain.modes != self.model.modes.len()
+                || self.dense_value()?.domain.axes.len() != self.model.dimension
+                || self.dense_value()?.domain.simplex_prefix != self.model.hidden_states - 1
+                || self.dense_value()?.slices.is_empty()
+                || self
+                    .dense_value()?
+                    .slices
+                    .windows(2)
+                    .any(|s| s[0].time <= s[1].time)
+                || self.dense_value()?.slices.iter().any(|s| {
+                    !s.time.is_finite()
+                        || s.value.len() != nodes
+                        || s.supported.len() != nodes
+                        || (!s.policy.is_empty() && s.policy.len() != nodes)
+                        || s.value.iter().any(|v| !v.is_finite())
+                })
+            {
+                return Err("invalid continuous value artifact support".into());
+            }
         }
         if self.binding.observation.len() != self.binding.features.len() {
             return Err("feature observation contract dimension mismatch".into());
@@ -1790,25 +4045,12 @@ impl Artifact {
         if let Some(far) = &self.far_horizon
             && *far
                 != FarHorizon::from_values(
-                    &self.value,
+                    self.dense_value()?,
                     self.restricted_value.as_ref(),
                     self.gated_value.as_ref().map(|u| &u.value),
                 )?
         {
             return Err("far-horizon rate bounds are not those of the released values".into());
-        }
-        if let Some(clock) = &self.clock {
-            let earliest = self.value.slices.last().map(|s| s.time);
-            let latest = self.value.slices.first().map(|s| s.time);
-            if earliest != Some(clock.decision_time)
-                || !latest.is_some_and(|l| l - clock.decision_time >= self.maximum_review_seconds)
-            {
-                return Err(
-                    "receding-horizon clock: the decision time must be the earliest released slice, \
-                     with the review bound released after it"
-                        .into(),
-                );
-            }
         }
         for (feature, rule) in self.binding.features.iter().zip(&self.binding.observation) {
             let unobserved = matches!(
@@ -1838,5 +4080,1191 @@ impl Artifact {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod runtime_invariants {
+    use super::*;
+    #[test]
+    fn joint_value_wire_has_no_dense_placeholder() {
+        let bytes = serde_json::to_vec(&ValueRepresentation::Joint).unwrap();
+        assert_eq!(bytes, br#""Joint""#);
+        assert!(matches!(
+            serde_json::from_slice::<ValueRepresentation>(&bytes).unwrap(),
+            ValueRepresentation::Joint
+        ));
+        assert!(serde_json::from_str::<ValueRepresentation>("null").is_err());
+        assert!(serde_json::from_str::<ValueRepresentation>("{}").is_err());
+        assert!(
+            serde_json::from_str::<ValueRepresentation>(r#"{"Joint":null,"value":0}"#).is_err()
+        );
+    }
+    use crate::{
+        engine::ManagedOrder,
+        facts::Coverage,
+        joint::belief_qvi::{Affine, Mode},
+        orders::{Order, Pending},
+    };
+
+    #[test]
+    fn joint_wire_field_is_required_even_when_explicitly_null() {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(deserialize_with = "required_joint")]
+            joint: Option<JointRuntime>,
+        }
+        assert!(serde_json::from_value::<Wire>(serde_json::json!({})).is_err());
+        let wire = serde_json::from_value::<Wire>(serde_json::json!({"joint": null})).unwrap();
+        assert!(wire.joint.is_none());
+    }
+
+    #[test]
+    fn fixed_origin_preserves_epoch_nanoseconds_and_outward_deadlines() {
+        let (mut artifact, _) = terminal_fixture();
+        let origin = 1_800_000_000_000_000_000;
+        artifact.time_origin_ns = origin;
+        artifact.expires_ns = origin + 1_000_000_000;
+        assert_eq!(artifact.model_time(artifact.expires_ns).unwrap(), 1.0);
+        for offset in [0, 1, 100, 128, 129, 200, 256, 1000, 1_000_000_000] {
+            let current = artifact.model_time(origin + offset).unwrap();
+            let next = artifact.model_time(origin + offset + 1).unwrap();
+            assert!(next > current);
+            let deadline = artifact.model_deadline_ns(current).unwrap();
+            assert!((origin + offset..=origin + offset + 1).contains(&deadline));
+        }
+        // The binary f64 0.1 is strictly greater than exactly 100ms. A
+        // rounded floating product incorrectly turns its ceiling into 100ms.
+        assert_eq!(
+            artifact.model_deadline_ns(0.1).unwrap(),
+            origin + 100_000_001
+        );
+        assert_eq!(artifact.model_deadline_ns(0.0).unwrap(), origin);
+        assert_eq!(
+            artifact.model_deadline_ns(f64::from_bits(1)).unwrap(),
+            origin + 1
+        );
+        assert!(artifact.model_time(origin - 1).is_err());
+        assert!(
+            artifact
+                .model_time(origin + super::super::belief_qvi::MAX_MODEL_OFFSET_NS + 1)
+                .is_err()
+        );
+        assert!(artifact.model_deadline_ns(-1.0).is_err());
+        assert!(artifact.model_deadline_ns(f64::MAX).is_err());
+        assert!(artifact.model_deadline_ns(f64::NAN).is_err());
+        let mut wire = serde_json::to_value(&artifact).unwrap();
+        wire.as_object_mut().unwrap().remove("time_origin_ns");
+        assert!(serde_json::from_value::<Artifact>(wire).is_err());
+    }
+
+    #[test]
+    fn continuation_cache_is_ephemeral_and_null_contract_is_explicit() {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(deserialize_with = "required_continuation")]
+            continuation: Option<JointContinuation>,
+        }
+        assert!(serde_json::from_value::<Wire>(serde_json::json!({})).is_err());
+        assert!(
+            serde_json::from_value::<Wire>(serde_json::json!({"continuation":null}))
+                .unwrap()
+                .continuation
+                .is_none()
+        );
+        let solution: qvi::AlphaFamily<JointAlphaChart> =
+            serde_json::from_value(serde_json::json!({
+                "model_version": "invariant", "start": 0.0, "end": 1.0,
+                "root": 0, "seeds": [0], "nodes": []
+            }))
+            .unwrap();
+        let continuation = JointContinuation {
+            algorithm: JOINT_CONTINUATION_ALGORITHM.into(),
+            contract_sha256: "f".repeat(64),
+            full: solution.clone(),
+            restricted: solution.clone(),
+            gated: solution,
+            initial: terminal_fixture().1,
+            exit_tail_solutions: vec![],
+        };
+        let (mut artifact, _) = terminal_fixture();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        let before = controller::fingerprint(&artifact).unwrap();
+        artifact
+            .joint_index_cache
+            .set(JointContinuationIndex {
+                full: qvi::SparseIndex::new(),
+                restricted: qvi::SparseIndex::new(),
+                gated: qvi::SparseIndex::new(),
+                observable: std::collections::BTreeMap::new(),
+                tail_values: std::collections::BTreeMap::new(),
+                finite_operator_errors_complete: true,
+                terminal_errors_complete: true,
+                hash: "invariant".into(),
+            })
+            .unwrap();
+        assert_eq!(before, controller::fingerprint(&artifact).unwrap());
+        assert_eq!(
+            artifact.unknown_value_errors(),
+            vec![
+                "joint_continuous_domain",
+                "joint_statistical_scope",
+                "joint_path_risk"
+            ]
+        );
+        let restored: Artifact =
+            serde_json::from_slice(&serde_json::to_vec(&artifact).unwrap()).unwrap();
+        assert!(restored.joint_index_cache.get().is_none());
+        assert_eq!(before, controller::fingerprint(&restored).unwrap());
+    }
+
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
+    fn artifact_mutation_invalidates_parent_owned_caches() {
+        use crate::joint::control::{Action, Command};
+        use crate::joint::market::OrderKey;
+        use std::sync::Arc;
+        let (mut artifact, state) = terminal_fixture();
+        let continuation = artifact
+            .compile_joint_continuation(state.time, &state)
+            .unwrap();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        artifact.validate_joint_continuation().unwrap();
+        let wire = serde_json::to_vec(&artifact).unwrap();
+        let identity = artifact.identity().unwrap();
+        assert!(artifact.risk_actions_qualified().unwrap());
+        artifact.propagation_model();
+        assert_eq!(wire, serde_json::to_vec(&artifact).unwrap());
+        assert!(artifact.joint_index_cache.get().is_some());
+
+        let original = Arc::new(artifact);
+        let mut copy = original.clone();
+        Arc::make_mut(&mut copy).model.calibration_version = "changed-law".into();
+        assert!(copy.identity_cache.get().is_none());
+        assert!(copy.propagation_cache.get().is_none());
+        assert!(copy.qualified_cache.get().is_none());
+        assert!(copy.joint_index_cache.get().is_none());
+        assert_eq!(original.identity().unwrap(), identity);
+        assert_eq!(serde_json::to_vec(original.as_ref()).unwrap(), wire);
+        assert_ne!(copy.identity().unwrap(), identity);
+        assert_eq!(
+            copy.identity().unwrap().0,
+            controller::fingerprint(copy.as_ref()).unwrap()
+        );
+        assert!(copy.check_joint_value_support(&state).is_err());
+        assert!(copy.validate_joint_continuation().is_err());
+
+        // Inserting a continuation previously validated in another parent
+        // cannot transfer its index or bypass the new parent's model contract.
+        Arc::make_mut(&mut copy)
+            .joint
+            .as_mut()
+            .unwrap()
+            .continuation = original.joint.as_ref().unwrap().continuation.clone();
+        assert!(copy.joint_index_cache.get().is_none());
+        assert!(copy.validate_joint_continuation().is_err());
+        assert!(copy.risk_actions_qualified().unwrap());
+        Arc::make_mut(&mut copy).model.modes[0].flows[0]
+            .plan
+            .commands
+            .push(Command {
+                id: 1,
+                after_ack: vec![],
+                action: Action::Post {
+                    key: OrderKey {
+                        id: 1,
+                        generation: 1,
+                    },
+                    side: 1,
+                    price: 100,
+                    lots: 1,
+                },
+            });
+        assert!(!copy.risk_actions_qualified().unwrap());
+        assert!(original.risk_actions_qualified().unwrap());
+
+        // A single-owner Arc also goes through the mutable-borrow invalidator.
+        copy.propagation_model();
+        Arc::make_mut(&mut copy).model.modes[0].flows[0].drift[0].intercept = 3.0;
+        assert!(copy.propagation_cache.get().is_none());
+        assert_eq!(
+            copy.propagation_model().modes[0].flows[0].drift[0].intercept,
+            3.0
+        );
+        let restored: Artifact = serde_json::from_slice(&wire).unwrap();
+        assert!(restored.identity_cache.get().is_none());
+        assert!(restored.propagation_cache.get().is_none());
+        assert!(restored.qualified_cache.get().is_none());
+        assert!(restored.joint_index_cache.get().is_none());
+        assert_eq!(restored.identity().unwrap(), identity);
+        assert!(restored.check_joint_value_support(&state).is_err());
+    }
+
+    #[test]
+    fn exit_contract_and_action_summary_reject_legacy_wire() {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(deserialize_with = "required_exit")]
+            exit: Option<JointExitContract>,
+            #[serde(deserialize_with = "required_mark_wealth")]
+            mark_wealth: Option<JointMarkWealth>,
+        }
+        assert!(serde_json::from_value::<Wire>(serde_json::json!({})).is_err());
+        assert!(
+            serde_json::from_value::<Wire>(serde_json::json!({"exit":null,"mark_wealth":null}))
+                .unwrap()
+                .exit
+                .is_none()
+        );
+        assert!(serde_json::from_value::<Wire>(serde_json::json!({"exit":null})).is_err());
+        assert!(
+            serde_json::from_value::<Wire>(serde_json::json!({"exit":null,"mark_wealth":null}))
+                .unwrap()
+                .mark_wealth
+                .is_none()
+        );
+        let (artifact, _) = terminal_fixture();
+        let mut runtime = serde_json::to_value(artifact.joint.as_ref().unwrap()).unwrap();
+        assert!(serde_json::from_value::<JointRuntime>(runtime.clone()).is_ok());
+        runtime
+            .as_object_mut()
+            .unwrap()
+            .remove("price_atoms_per_tick");
+        assert!(serde_json::from_value::<JointRuntime>(runtime).is_err());
+        let mut exit =
+            serde_json::to_value(artifact.joint.as_ref().unwrap().exit.as_ref().unwrap()).unwrap();
+        assert!(serde_json::from_value::<JointExitContract>(exit.clone()).is_ok());
+        exit.as_object_mut().unwrap().remove("tail");
+        assert!(serde_json::from_value::<JointExitContract>(exit).is_err());
+        let report = serde_json::json!({"mode":0,"action_id":"cancel","template_sha256":"a".repeat(64),
+            "report_sha256":"b".repeat(64),"valid_from_ns":1,"valid_until_ns":2});
+        assert!(serde_json::from_value::<ActionEvidenceSummary>(report.clone()).is_ok());
+        let mut legacy = report;
+        legacy["tail_loss_bound_atoms"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<ActionEvidenceSummary>(legacy).is_err());
+    }
+    #[test]
+    fn joint_quote_edges_bind_independent_market_prices_and_exact_tick_units() {
+        let (mut artifact, _) = terminal_fixture();
+        artifact.binding.features = vec![
+            Feature::MarkPrice,
+            Feature::BestBid,
+            Feature::BestAsk,
+            Feature::QuoteEdge { side: 1, rank: 0 },
+            Feature::QuoteEdge { side: -1, rank: 1 },
+        ];
+        let runtime = artifact.joint.as_mut().unwrap();
+        runtime.price_atoms_per_tick = 5;
+        let map = artifact.joint_observation_map(artifact.joint.as_ref().unwrap());
+        assert_eq!(map.direct_axes, vec![0, 1, 2]);
+        assert!(map.order_relative_axes.is_empty());
+        assert_eq!(map.quote_edges.len(), 2);
+        let bid = &map.quote_edges[0];
+        assert_eq!(
+            (
+                bid.edge_axis,
+                bid.mark_axis,
+                bid.best_price_axis,
+                bid.side,
+                bid.rank,
+                bid.price_atoms_per_tick
+            ),
+            (3, 0, 1, 1, 0, 5)
+        );
+        let ask = &map.quote_edges[1];
+        assert_eq!(
+            (
+                ask.edge_axis,
+                ask.mark_axis,
+                ask.best_price_axis,
+                ask.side,
+                ask.rank,
+                ask.price_atoms_per_tick
+            ),
+            (4, 0, 2, -1, 1, 5)
+        );
+        // An invalid serialized unit is rejected before continuation indexing.
+        for tick in [0, -1, 9_007_199_254_740_992] {
+            artifact.joint.as_mut().unwrap().price_atoms_per_tick = tick;
+            assert!(
+                artifact
+                    .validate()
+                    .unwrap_err()
+                    .contains("exact positive price-atom")
+            );
+        }
+    }
+
+    pub(crate) fn terminal_fixture() -> (Artifact, JointPosterior) {
+        use super::super::belief_qvi::{
+            FlowSpec, JointLaw, MarkedObservation, NotificationLaw, NotificationPhases,
+            NotificationSize, PhysicalEventBinding, Propagation, Reset,
+        };
+        let scalar = |x| Affine {
+            intercept: x,
+            coefficients: vec![0.0],
+            nonlinear: vec![],
+        };
+        let flow = FlowSpec {
+            scheduled: None,
+            id: "wait".into(),
+            plan: Plan::default(),
+            hidden_rates: vec![vec![scalar(0.0)]],
+            hidden_wealth: vec![vec![scalar(0.0)]],
+            drift: vec![scalar(0.0)],
+            variance: vec![scalar(0.0)],
+            factors: vec![],
+            wealth_rate: vec![scalar(0.0)],
+            observations: vec![MarkedObservation {
+                label: "zero-intensity".into(),
+                kernel: vec![vec![scalar(0.0)]],
+                wealth: vec![vec![scalar(0.0)]],
+                reset: Reset {
+                    mode: 0,
+                    scale: vec![1.0],
+                    shift: vec![0.0],
+                    couplings: vec![],
+                },
+            }],
+        };
+        let model = Model {
+            execution_hash: None,
+            identity: Identity {
+                venue: "invariant".into(),
+                account: "invariant".into(),
+                instrument: "unit".into(),
+                settlement_currency: "USDC".into(),
+                rules_version: 1,
+                model_version: 1,
+                mandate_version: 1,
+            },
+            feature_version: "fixed-input".into(),
+            observation_version: "fixed-input".into(),
+            calibration_version: "fixed-input".into(),
+            hidden_states: 1,
+            hypotheses: vec![],
+            dimension: 1,
+            modes: vec![Mode {
+                resource_rank: 0,
+                flows: vec![flow],
+                interventions: vec![],
+                terminal: vec![scalar(12345.0)],
+                resolved_boundary: None,
+            }],
+            risk_budgets: vec![],
+            truncated_axes: vec![],
+        };
+        let law = JointLaw {
+            local_execution: vec![],
+            command_activations: vec![],
+            order_price_fields: vec![vec![]],
+            command_price_fields: vec![vec![]],
+            path_risk: None,
+            lot_atoms: 1,
+            catalog: vec![super::super::parametric::CatalogMode {
+                commands: vec![],
+                name: "flat".into(),
+                signature: "flat".into(),
+                inventory_lots: 0,
+                sides: vec![],
+            }],
+            other_events: vec![],
+            interventions: vec![],
+            schema: 4,
+            maximum_branches: 16,
+            maximum_pending: 8,
+            maximum_observations: 16,
+            delivery: NotificationLaw {
+                private_echo_policy: super::super::belief_qvi::PrivateEchoPolicy::Reject,
+                evidence_sha256: "a".repeat(64),
+                physical_calibration_sha256: "b".repeat(64),
+                private_sizes: vec![NotificationSize {
+                    quantity_atoms: None,
+                    weight: 1.0,
+                }],
+                hypotheses: vec![NotificationPhases {
+                    initial: vec![1.0],
+                    transitions: vec![vec![0.0]],
+                    public_rates: vec![0.0],
+                    private_rates: vec![0.0],
+                }],
+            },
+            events: vec![PhysicalEventBinding {
+                price_guard: vec![],
+                mode: 0,
+                flow: "wait".into(),
+                label: "zero-intensity".into(),
+                destination_commands: vec![],
+                effect_guard: vec![],
+                priority_guard: vec![],
+                public_label: Some("inert".into()),
+                completion: None,
+                fill_legs: vec![],
+                destination_slots: vec![],
+            }],
+        };
+        let posterior = model
+            .joint_prior(
+                &law,
+                qvi::State {
+                    mode: 0,
+                    coordinates: vec![0.0],
+                },
+                super::super::belief_qvi::ThetaMeasure::new(vec![1.0]).unwrap(),
+                None,
+                1.0,
+                super::super::belief_qvi::JointExecutionInitial {
+                    order_keys: vec![],
+                    commands: vec![],
+                    command_effects: vec![],
+                    order_priority: vec![],
+                    next_priority: 0,
+                },
+            )
+            .unwrap();
+        let options = qvi::SparseOptions {
+            end: 1.0,
+            maximum_states: 32,
+            maximum_actions: 4,
+            maximum_outcomes: 8,
+            maximum_depth: 8,
+        };
+        let exit = JointExitContract {
+            dispose_until: 2.0,
+            tail: None,
+            rules: vec![JointExitRule {
+                mode: 0,
+                action_id: "wait".into(),
+            }],
+            options: qvi::SparseOptions {
+                end: 2.0,
+                ..options.clone()
+            },
+        };
+        (
+            Artifact::new(ArtifactData {
+                time_origin_ns: 0,
+                joint: Some(JointRuntime {
+                    source_axes: vec![super::super::belief_qvi::JointSourceAxes {
+                        label: "public:inert".into(),
+                        axes: vec![],
+                    }],
+                    price_atoms_per_tick: 1,
+                    law,
+                    propagation: Propagation {
+                        maximum_step: 0.1,
+                        maximum_steps: 100,
+                        tolerance: 1e-8,
+                    },
+                    options,
+                    mark_wealth: None,
+                    exit: Some(exit),
+                    continuation: None,
+                }),
+                execution: None,
+                contract_hash: None,
+                model,
+                action_evidence_summaries: vec![],
+                value: ValueRepresentation::Joint,
+                restricted_value: None,
+                gated_value: None,
+                binding: Binding {
+                    features: vec![Feature::Cash],
+                    mode_signatures: vec!["flat".into()],
+                    observation: vec![FeatureObservation::Conditioned],
+                },
+                baseline_action: "wait".into(),
+                adverse_selection_sha256: None,
+                expires_ns: 1_000_000_000,
+                maximum_review_seconds: 0.5,
+                far_horizon: None,
+                action_support: None,
+            }),
+            posterior,
+        )
+    }
+    fn recurrent_cancel_fixture() -> (Artifact, JointPosterior) {
+        use super::super::belief_qvi::{
+            CommandActivationBinding, CommandEffect, JointCommandBinding, JointCommandIdentity,
+            JointOrderBinding, JointOrderIdentity, JointOtherBinding,
+        };
+        use super::super::parametric::{
+            CatalogCommand, CatalogCommandAction, CatalogOrderRef, OrderPending, SideState,
+        };
+        let (mut artifact, _) = terminal_fixture();
+        let mut pending = artifact.model.modes[0].clone();
+        pending.flows[0].observations[0].label = "cancelled".into();
+        pending.flows[0].observations[0].kernel[0][0].intercept = 1.0;
+        pending.flows[0].observations[0].reset.mode = 0;
+        // Fixed operator invariant only: carrying this unresolved request
+        // incurs a declared cash cost. This is not a fabricated live fill.
+        pending.flows[0].wealth_rate[0].intercept = -2.0;
+        artifact.model.modes.push(pending);
+        artifact
+            .binding
+            .mode_signatures
+            .push("cancel-pending".into());
+        let runtime = artifact.joint.as_mut().unwrap();
+        let mut mode = runtime.law.catalog[0].clone();
+        mode.name = "cancel-pending".into();
+        mode.signature = mode.name.clone();
+        mode.sides = vec![(
+            1,
+            SideState::Order {
+                total_lots: 1,
+                filled_lots: 0,
+                pending: OrderPending::Cancel(CommandStatus::Attempted),
+                reduce_only: false,
+                gap_ticks: 0,
+            },
+        )];
+        mode.commands = vec![CatalogCommand {
+            action: CatalogCommandAction::Cancel {
+                order: CatalogOrderRef::Active { side: 1, index: 0 },
+                side: 1,
+                generation_offset: 0,
+            },
+            status: CommandStatus::Attempted,
+            after_ack: vec![],
+        }];
+        runtime.law.catalog.push(mode);
+        runtime.law.order_price_fields.push(vec![Affine {
+            intercept: 100.0,
+            coefficients: vec![0.0],
+            nonlinear: vec![],
+        }]);
+        runtime.law.command_price_fields.push(vec![None]);
+        runtime
+            .law
+            .command_activations
+            .push(CommandActivationBinding {
+                price_guard: vec![],
+                mode: 1,
+                command: 0,
+                rates_per_theta: vec![0.0],
+            });
+        runtime
+            .source_axes
+            .push(super::super::belief_qvi::JointSourceAxes {
+                label: "other:cancelled".into(),
+                axes: vec![],
+            });
+        runtime.law.other_events.push(JointOtherBinding {
+            mode: 1,
+            flow: "wait".into(),
+            label: "cancelled".into(),
+            destination_slots: vec![],
+            destination_commands: vec![],
+            effect_guard: vec![(0, CommandEffect::Effective)],
+        });
+        runtime.exit.as_mut().unwrap().rules.push(JointExitRule {
+            mode: 1,
+            action_id: "wait".into(),
+        });
+        runtime.exit.as_mut().unwrap().tail = Some(JointExitTailContract {
+            maximum_states: 64,
+            maximum_outcomes: 128,
+            maximum_iterations: 2048,
+            absolute_tolerance: 1e-9,
+        });
+        runtime.exit.as_mut().unwrap().dispose_until = 1.0;
+        runtime.exit.as_mut().unwrap().options.end = 1.0;
+        let runtime = artifact.joint.as_ref().unwrap();
+        let state = artifact
+            .model
+            .joint_prior(
+                &runtime.law,
+                qvi::State {
+                    mode: 1,
+                    coordinates: vec![0.0],
+                },
+                super::super::belief_qvi::ThetaMeasure::new(vec![1.0]).unwrap(),
+                None,
+                1.0,
+                super::super::belief_qvi::JointExecutionInitial {
+                    order_keys: vec![Some(JointOrderBinding {
+                        key: JointOrderIdentity::Canonical(super::super::market::OrderKey {
+                            id: 7,
+                            generation: 1,
+                        }),
+                        side: 1,
+                        price_atoms: Some(100),
+                    })],
+                    commands: vec![JointCommandBinding {
+                        identity: JointCommandIdentity::Canonical(8),
+                        target: Some(JointOrderBinding {
+                            key: JointOrderIdentity::Canonical(super::super::market::OrderKey {
+                                id: 7,
+                                generation: 1,
+                            }),
+                            side: 1,
+                            price_atoms: Some(100),
+                        }),
+                        result: None,
+                    }],
+                    command_effects: vec![CommandEffect::Effective],
+                    order_priority: vec![None],
+                    next_priority: 1,
+                },
+            )
+            .unwrap();
+        (artifact, state)
+    }
+    #[test]
+    fn approved_exit_identity_binds_economics_without_solver_settings() {
+        let (artifact, _) = recurrent_cancel_fixture();
+        let identity = artifact.approved_exit_policy_identity().unwrap();
+        let mut changed = artifact.clone();
+        let exit = changed.joint.as_mut().unwrap().exit.as_mut().unwrap();
+        exit.options.maximum_states += 1;
+        exit.tail.as_mut().unwrap().absolute_tolerance *= 2.0;
+        assert_eq!(identity, changed.approved_exit_policy_identity().unwrap());
+        changed.model.modes[1].flows[0].wealth_rate[0].intercept -= 1.0;
+        assert_ne!(identity, changed.approved_exit_policy_identity().unwrap());
+        let mut changed = artifact.clone();
+        changed.contract_hash = Some("f".repeat(64));
+        assert_ne!(identity, changed.approved_exit_policy_identity().unwrap());
+        // g binds risk limits without hashing the mandate's reference to g
+        // back into itself. Updating that reference must reach a fixed identity.
+        let (_, fixture) = crate::checkpoint::decode_checked(include_bytes!(
+            "../../tests/fixtures/state-v25.ckpt"
+        ))
+        .unwrap();
+        let mut risk_bound = artifact.clone();
+        risk_bound.joint.as_mut().unwrap().law.path_risk = Some(crate::risk::PathRiskContract {
+            mandate: fixture.config.mandate.clone(),
+            time_origin_ns: 0,
+            initial_cash_product_atoms: 100,
+            money_decimals: 2,
+        });
+        let g = risk_bound.approved_exit_policy_identity().unwrap();
+        risk_bound
+            .joint
+            .as_mut()
+            .unwrap()
+            .law
+            .path_risk
+            .as_mut()
+            .unwrap()
+            .mandate
+            .exit_policy = Some(g.clone());
+        assert_eq!(risk_bound.approved_exit_policy_identity().unwrap(), g);
+        risk_bound
+            .joint
+            .as_mut()
+            .unwrap()
+            .law
+            .path_risk
+            .as_mut()
+            .unwrap()
+            .mandate
+            .maximum_loss_product_atoms += 1;
+        assert_ne!(risk_bound.approved_exit_policy_identity().unwrap(), g);
+        let mut changed = artifact;
+        changed.joint.as_mut().unwrap().exit.as_mut().unwrap().tail = None;
+        assert_ne!(identity, changed.approved_exit_policy_identity().unwrap());
+    }
+    #[test]
+    fn recurrent_tail_keeps_positive_survival_mass_and_rechecks_absorption() {
+        let (artifact, state) = recurrent_cancel_fixture();
+        let runtime = artifact.joint.as_ref().unwrap();
+        let policy = JointExitPolicy {
+            kernel: artifact.joint_kernel(runtime),
+            artifact: &artifact,
+            contract: runtime.exit.as_ref().unwrap(),
+            tails: None,
+        };
+        let graph = policy.tail_graph(&state).unwrap();
+        assert_eq!(graph.states.len(), 2);
+        assert!(
+            graph.edges[0]
+                .iter()
+                .any(|e| e.destination == 0 && e.probability > 0.0)
+        );
+        let solution = policy.build_tail(&state).unwrap();
+        // K books the source operating flow before its endpoint point
+        // outcome. Solve r + p*v from those actual K edges.
+        let reward: f64 = graph.edges[0]
+            .iter()
+            .map(|e| e.probability * e.reward)
+            .sum();
+        let survival: f64 = graph.edges[0]
+            .iter()
+            .filter(|e| e.destination == 0)
+            .map(|e| e.probability)
+            .sum();
+        let expected = reward / (1.0 - survival);
+        assert!((solution.values[0] - expected).abs() <= solution.finite_error);
+        assert!(solution.survival_upper > 0.0 && solution.survival_upper < 1.0);
+        let continuous = policy.validate_tail(&solution).unwrap().1.error.unwrap();
+        // Exact constant CTMC: E[disposal time]=1 and cash rate=-2.
+        // Source-flow integration gives -2 for this constant-rate case.
+        // The independently recomputed residual bound must cover its error.
+        assert!((solution.values[0] + 2.0).abs() <= continuous);
+        assert!(continuous < 1e-8);
+        let mut forged = solution.clone();
+        forged.values[0] += 1.0;
+        assert!(policy.validate_tail(&forged).is_err());
+        let mut forged = solution.clone();
+        forged.survival_upper = 0.0;
+        assert!(policy.validate_tail(&forged).is_err());
+        let mut shifted = state.clone();
+        shifted.time = 9000.0;
+        shifted.branches[0].accrued_wealth = 123.0;
+        assert_eq!(
+            controller::fingerprint(&policy.tail_state(&shifted).unwrap()).unwrap(),
+            controller::fingerprint(&policy.tail_state(&state).unwrap()).unwrap()
+        );
+        let mut multiple = state.clone();
+        multiple.branches[0].mass = 0.5;
+        multiple.branches.push(multiple.branches[0].clone());
+        assert!(policy.tail_state(&multiple).is_err());
+        let mut broken = artifact.clone();
+        broken.model.modes[1].flows[0].observations[0].kernel[0][0].intercept = 0.0;
+        let runtime = broken.joint.as_ref().unwrap();
+        let policy = JointExitPolicy {
+            kernel: broken.joint_kernel(runtime),
+            artifact: &broken,
+            contract: runtime.exit.as_ref().unwrap(),
+            tails: None,
+        };
+        assert!(
+            policy
+                .build_tail(&state)
+                .unwrap_err()
+                .contains("absorption")
+        );
+    }
+    #[test]
+    fn finite_generator_money_bound_covers_actual_split_and_rejects_motion() {
+        let (artifact, state) = recurrent_cancel_fixture();
+        let runtime = artifact.joint.as_ref().unwrap();
+        let policy = JointExitPolicy {
+            kernel: artifact.joint_kernel(runtime),
+            artifact: &artifact,
+            contract: runtime.exit.as_ref().unwrap(),
+            tails: None,
+        };
+        let proof = FiniteJointProof::build(&policy, &state).unwrap().unwrap();
+        assert_eq!(proof.states.len(), 2);
+        assert!(proof.exit_magnitude >= 2.0);
+        let action = policy
+            .kernel
+            .selected_action(state.time, 0.1, &state, "wait")
+            .unwrap();
+        let error = proof.local_error(&policy, &state, &action, 0.1).unwrap();
+        let actual: f64 = action
+            .outcomes
+            .iter()
+            .map(|o| o.probability * (o.reward + if o.state.known_mode == 1 { -2.0 } else { 0.0 }))
+            .sum();
+        assert!(
+            action
+                .outcomes
+                .iter()
+                .all(|o| (o.reward + 0.2).abs() < 1e-12)
+        );
+        assert!((actual + 2.0).abs() < 1e-12);
+        assert!((actual + 2.0).abs() <= error);
+        assert!(error < 0.2);
+        let mut moved = artifact.clone();
+        moved.model.modes[1].flows[0].drift[0].intercept = 0.1;
+        let runtime = moved.joint.as_ref().unwrap();
+        let unsupported = JointExitPolicy {
+            kernel: moved.joint_kernel(runtime),
+            artifact: &moved,
+            contract: runtime.exit.as_ref().unwrap(),
+            tails: None,
+        };
+        assert!(
+            FiniteJointProof::build(&unsupported, &state)
+                .unwrap()
+                .is_none()
+        );
+        let mut limited = artifact;
+        limited.joint.as_mut().unwrap().options.maximum_states = 1;
+        let runtime = limited.joint.as_ref().unwrap();
+        let limited_policy = JointExitPolicy {
+            kernel: limited.joint_kernel(runtime),
+            artifact: &limited,
+            contract: runtime.exit.as_ref().unwrap(),
+            tails: None,
+        };
+        assert!(matches!(FiniteJointProof::build(&limited_policy, &state),
+            Err(reason) if reason == qvi::COMPUTE_DEADLINE));
+    }
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
+    fn finite_alpha_bounds_reach_runtime_without_qualifying_the_release() {
+        let (mut artifact, mut state) = terminal_fixture();
+        state.time = 0.5;
+        let continuation = artifact
+            .compile_joint_continuation(state.time, &state)
+            .unwrap();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        let runtime = artifact.joint.as_ref().unwrap();
+        let continuation = runtime.continuation.as_ref().unwrap();
+        let index = artifact.validate_joint_continuation().unwrap();
+        let (full, restricted, gated) =
+            alpha::evaluate(&artifact, runtime, continuation, index, &state).unwrap();
+        for evaluation in [full, restricted, gated] {
+            let finite = evaluation.finite_bounds.unwrap();
+            assert_eq!(
+                finite.target,
+                qvi::AlphaFiniteTarget::RepresentedFiniteFamily
+            );
+            assert!(finite.normalized_value.lower <= evaluation.value);
+            assert!(finite.normalized_value.upper >= evaluation.value);
+            assert!(evaluation.error.is_none());
+            assert!(evaluation.lower.is_none() && evaluation.upper.is_none());
+        }
+        assert!(!index.finite_operator_errors_complete);
+        let gaps = artifact.unknown_value_errors();
+        for required in [
+            "joint_finite_operator_error",
+            "joint_continuous_domain",
+            "joint_statistical_scope",
+            "joint_path_risk",
+        ] {
+            assert!(gaps.contains(&required));
+        }
+    }
+
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
+    fn alpha_family_preserves_fixed_disposal_without_manufacturing_error_bounds() {
+        let (mut artifact, mut state) = recurrent_cancel_fixture();
+        state.time = 0.8;
+        let continuation = artifact
+            .compile_joint_continuation(state.time, &state)
+            .unwrap();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        let runtime = artifact.joint.as_ref().unwrap();
+        let continuation = runtime.continuation.as_ref().unwrap();
+        let index = artifact.validate_joint_continuation().unwrap();
+        let (full, _, _) =
+            alpha::evaluate(&artifact, runtime, continuation, index, &state).unwrap();
+        assert!(full.value < 0.0);
+        assert!(full.error.is_none());
+        assert!(!index.finite_operator_errors_complete && index.terminal_errors_complete);
+        assert!(
+            joint_value_qualification_gaps(Some(continuation), artifact.joint_index_cache.get())
+                .contains(&"joint_finite_operator_error")
+        );
+    }
+
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
+    fn recurrent_tail_is_bound_to_unresolved_fixed_disposal_boundary() {
+        let (mut artifact, state) = recurrent_cancel_fixture();
+        let continuation = artifact.compile_joint_continuation(1.0, &state).unwrap();
+        assert_eq!(continuation.exit_tail_solutions.len(), 1);
+        assert!(continuation.full.nodes().iter().any(|node| {
+            node.terminal
+                .as_ref()
+                .is_some_and(|t| t.coefficients.iter().any(|v| *v < 0.0))
+        }));
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        artifact.validate_joint_continuation().unwrap();
+        artifact
+            .joint
+            .as_mut()
+            .unwrap()
+            .continuation
+            .as_mut()
+            .unwrap()
+            .exit_tail_solutions
+            .clear();
+        assert!(artifact.validate_joint_continuation().is_err());
+    }
+
+    #[test]
+    fn fixed_exit_rejects_position_residual_and_ignores_affine_terminal() {
+        let (artifact, state) = terminal_fixture();
+        let runtime = artifact.joint.as_ref().unwrap();
+        let policy = JointExitPolicy {
+            kernel: artifact.joint_kernel(runtime),
+            artifact: &artifact,
+            contract: runtime.exit.as_ref().unwrap(),
+            tails: None,
+        };
+        let solved = qvi::solve_sparse(&policy, 1.0, &state, &policy.contract.options).unwrap();
+        assert_eq!(solved.nodes[solved.root].value, 0.0);
+        qvi::validate_sparse(&policy, &solved, &policy.contract.options).unwrap();
+        let mut forged = solved.clone();
+        forged.nodes[forged.root].value = 12345.0;
+        assert!(qvi::validate_sparse(&policy, &forged, &policy.contract.options).is_err());
+        let mut artifact = artifact;
+        artifact.joint.as_mut().unwrap().law.catalog[0].inventory_lots = 1;
+        let runtime = artifact.joint.as_ref().unwrap();
+        let policy = JointExitPolicy {
+            kernel: artifact.joint_kernel(runtime),
+            artifact: &artifact,
+            contract: runtime.exit.as_ref().unwrap(),
+            tails: None,
+        };
+        assert!(policy.terminal(2.0, &state).is_err());
+        assert!(qvi::solve_sparse(&policy, 1.0, &state, &policy.contract.options).is_err());
+    }
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
+    fn fixed_exit_graph_is_required_and_rechecked_by_joint_continuation() {
+        let (mut artifact, state) = terminal_fixture();
+        let continuation = artifact.compile_joint_continuation(1.0, &state).unwrap();
+        assert!(
+            continuation
+                .full
+                .nodes()
+                .iter()
+                .any(|n| n.time == 2.0 && n.terminal.is_some())
+        );
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        artifact.validate_joint_continuation().unwrap();
+        let mut wire = serde_json::to_value(
+            artifact
+                .joint
+                .as_ref()
+                .unwrap()
+                .continuation
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        let terminal = wire["full"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| !node["terminal"].is_null())
+            .unwrap();
+        terminal["terminal"]["coefficients"][0] = serde_json::json!(1.0);
+        artifact.joint.as_mut().unwrap().continuation = Some(serde_json::from_value(wire).unwrap());
+        assert!(artifact.validate_joint_continuation().is_err());
+    }
+
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
+    fn released_family_reuses_arbitrary_live_masses_and_zero_support_faces() {
+        let (mut artifact, mut state) = terminal_fixture();
+        state.time = 0.9;
+        state.branches[0].mass = 0.3;
+        let mut other = state.branches[0].clone();
+        other.mass = 0.7;
+        other.accrued_wealth = 1.0;
+        state.branches.push(other);
+        let continuation = artifact
+            .compile_joint_continuation(state.time, &state)
+            .unwrap();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        let runtime = artifact.joint.as_ref().unwrap();
+        let continuation = runtime.continuation.as_ref().unwrap();
+        let index = artifact.validate_joint_continuation().unwrap();
+        let identity = controller::fingerprint(continuation).unwrap();
+        let nodes = continuation.full.nodes().len();
+        for weight in [0.12345, 0.5, 0.98765, 0.0] {
+            let mut observed = state.clone();
+            observed.branches[0].mass = weight;
+            observed.branches[1].mass = 1.0 - weight;
+            if weight == 0.0 {
+                observed.branches.remove(0);
+            }
+            artifact.check_joint_value_support(&observed).unwrap();
+            let (value, safe, gated) =
+                alpha::evaluate(&artifact, runtime, continuation, index, &observed).unwrap();
+            assert_eq!(value.value, 0.0);
+            assert_eq!(safe.value, 0.0);
+            assert_eq!(gated.value, 0.0);
+            assert!(value.error.is_none());
+        }
+        assert_eq!(identity, controller::fingerprint(continuation).unwrap());
+        assert_eq!(nodes, continuation.full.nodes().len());
+    }
+
+    #[test]
+    fn observation_contract_is_required_complete_and_finite_before_conditioning() {
+        assert!(
+            serde_json::from_value::<Binding>(serde_json::json!({
+                "features": [], "mode_signatures": []
+            }))
+            .is_err()
+        );
+        let constant = Affine {
+            intercept: 0.0,
+            coefficients: vec![0.0; 2],
+            nonlinear: vec![],
+        };
+        let mut model = Model {
+            execution_hash: None,
+            identity: Identity {
+                venue: "invariant".into(),
+                account: "invariant".into(),
+                instrument: "invariant".into(),
+                settlement_currency: "USDC".into(),
+                rules_version: 1,
+                model_version: 1,
+                mandate_version: 1,
+            },
+            feature_version: "invariant".into(),
+            observation_version: "invariant".into(),
+            calibration_version: "invariant".into(),
+            hidden_states: 1,
+            hypotheses: vec![],
+            dimension: 2,
+            modes: vec![Mode {
+                resource_rank: 0,
+                flows: vec![],
+                interventions: vec![],
+                terminal: vec![constant],
+                resolved_boundary: None,
+            }],
+            risk_budgets: vec![],
+            truncated_axes: vec![],
+        };
+        let information = qvi::State {
+            mode: 0,
+            coordinates: vec![1.0, 2.0],
+        };
+        let rules = [
+            FeatureObservation::Conditioned,
+            FeatureObservation::Predicted { tolerance: 0.5 },
+        ];
+        let observed = [Some(4.0), Some(2.25)];
+        assert_eq!(
+            condition_values(&model, &rules, &information, &observed)
+                .unwrap()
+                .coordinates,
+            vec![4.0, 2.25]
+        );
+        assert!(condition_values(&model, &rules[..1], &information, &observed[..1]).is_err());
+        assert!(condition_values(&model, &rules, &information, &[Some(f64::NAN), None]).is_err());
+        let invalid_rules = [
+            FeatureObservation::Conditioned,
+            FeatureObservation::Predicted {
+                tolerance: f64::INFINITY,
+            },
+        ];
+        assert!(condition_values(&model, &invalid_rules, &information, &[None, None]).is_err());
+        let bad = qvi::State {
+            mode: 0,
+            coordinates: vec![1.0, f64::NAN],
+        };
+        assert!(condition_values(&model, &rules, &bad, &[None, None]).is_err());
+        model.hidden_states = 0;
+        assert!(condition_values(&model, &rules, &information, &observed).is_err());
+        assert_eq!(information.coordinates, vec![1.0, 2.0]);
+    }
+
+    fn book_state() -> EngineState {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let mut state =
+            EngineState::new(serde_json::from_value(fixture["core"].clone()).unwrap()).unwrap();
+        state.book.invalid = None;
+        state.book.coverage = Some(Coverage {
+            bid_floor: 98,
+            ask_ceiling: 102,
+        });
+        state.book.bids.insert(98, i64::MAX);
+        state.book.bids.insert(99, i64::MAX);
+        state.book.asks.insert(101, i64::MAX);
+        state.book.asks.insert(102, i64::MAX);
+        state
+    }
+
+    fn own_order(total: i64) -> ManagedOrder {
+        ManagedOrder {
+            order: Order::new(1, total).unwrap(),
+            generation: 1,
+            price: 99,
+            reduce_only: false,
+        }
+    }
+
+    #[test]
+    fn depth_imbalance_handles_wide_book_and_own_quantity_totals() {
+        let mut state = book_state();
+        assert_eq!(depth_imbalance(&state, 2).unwrap(), Some(0.0));
+        state.orders.insert(1, own_order(i64::MAX));
+        state.orders.insert(2, own_order(i64::MAX));
+        let imbalance = depth_imbalance(&state, 2).unwrap().unwrap();
+        assert!((imbalance + 1.0 / 3.0).abs() < f64::EPSILON);
+        assert_eq!(depth_imbalance(&state, 1).unwrap(), Some(-1.0));
+    }
+
+    #[test]
+    fn depth_imbalance_rejects_invalid_quantities_but_allows_amendment_race() {
+        let mut state = book_state();
+        let mut own = own_order(1);
+        own.order.filled = i64::MIN;
+        state.orders.insert(1, own.clone());
+        assert!(depth_imbalance(&state, 1).is_err());
+        own.order.filled = 2;
+        state.orders.insert(1, own.clone());
+        assert!(depth_imbalance(&state, 1).is_err());
+        // The FSM allows a received fill before the increasing amendment's
+        // acknowledgement. It is valid, and never becomes negative depth.
+        own.order.pending = Pending::UnknownAmend { new_total: 3 };
+        state.orders.insert(1, own);
+        assert_eq!(depth_imbalance(&state, 1).unwrap(), Some(0.0));
+        state.book.bids.insert(99, -1);
+        assert!(depth_imbalance(&state, 1).is_err());
+    }
+
+    #[test]
+    fn versioned_preserves_stopping_and_truncation_contracts() {
+        let constant = |value| Affine {
+            intercept: value,
+            coefficients: vec![0.0],
+            nonlinear: vec![],
+        };
+        let mut model = Model {
+            execution_hash: None,
+            identity: Identity {
+                venue: "kernel-invariant".into(),
+                account: "kernel-invariant".into(),
+                instrument: "kernel-invariant".into(),
+                settlement_currency: "USDC".into(),
+                rules_version: 1,
+                model_version: 1,
+                mandate_version: 1,
+            },
+            feature_version: "invariant".into(),
+            observation_version: "invariant".into(),
+            calibration_version: "invariant".into(),
+            hidden_states: 1,
+            hypotheses: vec![],
+            dimension: 1,
+            modes: vec![Mode {
+                resource_rank: 0,
+                flows: vec![],
+                interventions: vec![],
+                terminal: vec![constant(10.0)],
+                resolved_boundary: Some(vec![constant(4.0)]),
+            }],
+            risk_budgets: vec![],
+            truncated_axes: vec![0],
+        };
+        let state = qvi::State {
+            mode: 0,
+            coordinates: vec![0.0],
+        };
+        let versioned = Versioned {
+            model: &model,
+            version: "computed-once",
+        };
+        assert_eq!(versioned.version().unwrap(), "computed-once");
+        assert_eq!(versioned.terminal(1.0, &state).unwrap(), 10.0);
+        assert_eq!(versioned.stopping_value(0.0, &state).unwrap(), Some(4.0));
+        assert_eq!(versioned.exit_value(0.0, &state).unwrap(), Some(4.0));
+        assert_eq!(versioned.truncated_axes().unwrap(), vec![true]);
+        assert!(versioned.time_homogeneous());
+        model.modes[0].resolved_boundary = None;
+        let versioned = Versioned {
+            model: &model,
+            version: "computed-once",
+        };
+        assert_eq!(versioned.stopping_value(0.0, &state).unwrap(), None);
+        assert_eq!(versioned.exit_value(0.0, &state).unwrap(), None);
     }
 }

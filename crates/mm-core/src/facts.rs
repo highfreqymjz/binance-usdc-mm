@@ -27,6 +27,11 @@ pub struct PublicTrade {
     pub price: i64,
     pub quantity: i64,
     pub receive_ns: u64,
+    /// The venue's individual trade ids the aggregate covers (Binance
+    /// aggTrade `f`, `l`): an own fill whose trade id lies in this range is
+    /// part of this public print (A1–D2 review, B2: exact association).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_ids: Option<(u64, u64)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

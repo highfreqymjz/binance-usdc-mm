@@ -6,9 +6,10 @@ use std::process::Command;
 
 fn service_wal(dir: &std::path::Path) -> std::path::PathBuf {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
-            .unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("tests/fixtures/binance-core-config.json")).unwrap(),
+    )
+    .unwrap();
     v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
     v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
     v["stop_file"] = dir.join("stop").to_str().unwrap().into();

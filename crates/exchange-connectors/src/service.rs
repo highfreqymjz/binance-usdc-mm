@@ -17,6 +17,22 @@ use std::collections::BTreeMap;
 /// evidence either way. Recovery matches on it, so keep it a single constant.
 pub const QUERY_REJECTED: &str = "query incomplete/rejected; recovery remains blocked";
 
+fn persist_response(
+    engine: &mut Engine,
+    id: u64,
+    response: &Response,
+    maximum: usize,
+) -> Result<()> {
+    let raw = serde_json::to_string(response).map_err(|e| e.to_string())?;
+    if raw.len() > maximum {
+        return Err("service response outside bounded evidence contract".into());
+    }
+    // Status, headers and partial bytes are evidence too. A JSON envelope
+    // retains arbitrary body bytes without requiring a complete UTF-8 body.
+    engine.apply(Event::ServiceResponse { id, raw })?;
+    engine.commit_pending()
+}
+
 pub fn deadman_request(binding: &Binding, countdown_ms: u64) -> Result<WireRequest> {
     binding.validate()?;
     if countdown_ms == 0 {
@@ -194,17 +210,24 @@ pub(crate) fn dispatch_service(
     }
     let timeout_ns =
         u64::try_from(client.timeout().as_nanos()).map_err(|_| "service timeout overflow")?;
+    let timeout_ms = u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
     if timeout_ns > options.maximum_admission_ns
         || options.timestamp_ms < options.accounting_time.lower_ms
         || options
             .timestamp_ms
-            .checked_add(
-                u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?,
-            )
+            .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
+            .and_then(|time| time.checked_add(timeout_ms))
             .is_none_or(|t| t > options.accounting_time.upper_ms)
     {
         return Err("service write outside admitted time bounds".into());
     }
+    let kind = if kind.is_query() {
+        Kind::QueryWeighted {
+            weight: crate::binance_request_load::request_weight(wire)?,
+        }
+    } else {
+        kind
+    };
     let now = clock.now_ns()?;
     engine.apply(Event::ServiceAttempt(Attempt {
         id,
@@ -213,6 +236,9 @@ pub(crate) fn dispatch_service(
         now_ns: now,
         accounting_time: options.accounting_time,
     }))?;
+    // Query attempts may be group-committed. The synchronous path has no
+    // AsyncReads::launch barrier, so it must persist its own reservation.
+    engine.commit_pending()?;
     let result = (|| {
         let after = clock.now_ns()?;
         if after < now || after - now > options.maximum_admission_ns {
@@ -240,12 +266,29 @@ pub(crate) fn dispatch_service(
                 return Err("deadman health expires before bounded write".into());
             }
         }
-        let guard = options.authority.guard(
-            options.owner,
-            options.term,
-            &clock.fencing_sample()?,
-            timeout_ns,
-        )?;
+        let sample = clock.fencing_sample()?;
+        let guard = options
+            .authority
+            .guard(options.owner, options.term, &sample, timeout_ns)?;
+        let final_now = clock.now_ns()?;
+        let final_sample = clock.fencing_sample()?;
+        if final_now < now
+            || final_now.saturating_sub(now) > options.maximum_admission_ns
+            || final_sample.epoch != guard.lease.epoch
+            || final_sample.lower_ns < sample.lower_ns
+            || final_sample
+                .upper_ns
+                .checked_add(timeout_ns)
+                .is_none_or(|t| t >= guard.lease.valid_until_ns)
+            || (kind == Kind::Deadman
+                && !crate::driver::deadman_write_fits(
+                    engine.state().health.as_ref(),
+                    final_now,
+                    timeout_ns,
+                )?)
+        {
+            return Err("service final write window expired".into());
+        }
         let response = client.request(
             &wire.method,
             &wire.path,
@@ -258,12 +301,18 @@ pub(crate) fn dispatch_service(
     })();
     match result {
         Ok(response) => {
-            if response.complete {
-                engine.apply(Event::ServiceResponse {
+            persist_response(engine, id, &response, options.maximum_response_bytes)?;
+            let received = clock.now_ns()?;
+            let completion = now
+                .checked_add(options.maximum_admission_ns)
+                .and_then(|time| time.checked_add(timeout_ns))
+                .ok_or("service completion overflow")?;
+            if received < now || received >= completion {
+                engine.apply(Event::ServiceResult {
                     id,
-                    raw: String::from_utf8(response.body.clone())
-                        .map_err(|_| "non-UTF8 service response")?,
+                    evidence_hash: None,
                 })?;
+                return Err("service response exceeded its bounded completion deadline".into());
             }
             crate::execution::record_usage(engine, &response, options.accounting_time)?;
             Ok(response)
@@ -299,7 +348,9 @@ pub fn query(
         engine,
         binding,
         id,
-        Kind::Query,
+        Kind::QueryWeighted {
+            weight: crate::binance_request_load::request_weight(&wire)?,
+        },
         &wire,
         client,
         if private { Some(credentials) } else { None },
@@ -343,7 +394,9 @@ pub fn history_page(
         engine,
         binding,
         id,
-        Kind::Query,
+        Kind::QueryWeighted {
+            weight: crate::binance_request_load::request_weight(&wire)?,
+        },
         &wire,
         client,
         Some(credentials),
@@ -375,13 +428,16 @@ pub(crate) struct WriteAuthority {
     pub term: u64,
     pub maximum_bytes: usize,
     pub clock: crate::driver::Clock,
+    pub watchdog: Option<crate::watchdog::Readiness>,
 }
 pub(crate) struct PendingRead {
     abandoned: bool,
     kind: Kind,
     id: u64,
     request_hash: String,
-    accounting_upper_ms: u64,
+    accounting_time: mm_core::request_budget::TimeRange,
+    maximum_response_bytes: usize,
+    completion_deadline: std::time::Instant,
     receiver: std::sync::mpsc::Receiver<Result<Response>>,
     permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// The worker of a read whose attempt is not yet durable: started by
@@ -428,10 +484,12 @@ impl AsyncReads {
         self.cancel_unsent();
         for pending in &mut self.pending {
             if !pending.abandoned {
-                engine.apply(Event::ServiceResult {
-                    id: pending.id,
-                    evidence_hash: None,
-                })?;
+                if engine.state().services.contains_key(&pending.id) {
+                    engine.apply(Event::ServiceResult {
+                        id: pending.id,
+                        evidence_hash: None,
+                    })?;
+                }
                 pending.abandoned = true;
             }
         }
@@ -479,15 +537,29 @@ impl AsyncReads {
         let request_hash = fingerprint(wire)?;
         // An abandoned read keeps its slot until its worker has ended.
         let mut ended = false;
-        self.pending.retain(|p| {
-            let keep = !p.abandoned
-                || matches!(
-                    p.receiver.try_recv(),
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                );
-            ended |= !keep;
-            keep
-        });
+        let mut index = 0;
+        while index < self.pending.len() {
+            let pending = &self.pending[index];
+            if !pending.abandoned {
+                index += 1;
+                continue;
+            }
+            match pending.receiver.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    index += 1;
+                    continue;
+                }
+                Ok(Ok(response)) => persist_response(
+                    engine,
+                    pending.id,
+                    &response,
+                    pending.maximum_response_bytes,
+                )?,
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+            self.pending.remove(index);
+            ended = true;
+        }
         if ended || self.pending.iter().any(|p| p.abandoned) {
             return Err(READ_PENDING.into());
         }
@@ -504,7 +576,35 @@ impl AsyncReads {
         if let Some(slot) = slot {
             let result = match self.pending[slot].receiver.try_recv() {
                 Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return Err(READ_PENDING.into()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let pending = &mut self.pending[slot];
+                    if pending.kind == Kind::Deadman
+                        && std::time::Instant::now() >= pending.completion_deadline
+                    {
+                        let _ = pending.permit.compare_exchange(
+                            0,
+                            2,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        if !pending.abandoned {
+                            if engine.state().services.contains_key(&pending.id) {
+                                engine.apply(Event::ServiceResult {
+                                    id: pending.id,
+                                    evidence_hash: None,
+                                })?;
+                            }
+                            pending.abandoned = true;
+                        }
+                        // Do not free this writer slot or report a normal
+                        // renewal loss: the worker can still own authority.
+                        // The driver fails into its independent takeover path.
+                        return Err(
+                            "deadman worker exceeded its bounded completion deadline".into()
+                        );
+                    }
+                    return Err(READ_PENDING.into());
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Err("recovery read worker lost".into())
                 }
@@ -513,6 +613,24 @@ impl AsyncReads {
             self.completed_id = Some(pending.id);
             match result {
                 Ok(response) => {
+                    persist_response(
+                        engine,
+                        pending.id,
+                        &response,
+                        pending.maximum_response_bytes,
+                    )?;
+                    if !engine.state().services.contains_key(&pending.id) {
+                        return Err("service response arrived after its reservation retired".into());
+                    }
+                    if std::time::Instant::now() >= pending.completion_deadline {
+                        engine.apply(Event::ServiceResult {
+                            id: pending.id,
+                            evidence_hash: None,
+                        })?;
+                        return Err(
+                            "service response exceeded its bounded completion deadline".into()
+                        );
+                    }
                     // A lost authority can never use a stale worker result to
                     // unlock the account. Keep its durable attempt unresolved.
                     let guard = options.authority.guard(
@@ -522,21 +640,7 @@ impl AsyncReads {
                         0,
                     )?;
                     drop(guard);
-                    if response.complete {
-                        engine.apply(Event::ServiceResponse {
-                            id: pending.id,
-                            raw: String::from_utf8(response.body.clone())
-                                .map_err(|_| "non-UTF8 service response")?,
-                        })?;
-                    }
-                    crate::execution::record_usage(
-                        engine,
-                        &response,
-                        mm_core::request_budget::TimeRange {
-                            lower_ms: pending.accounting_upper_ms,
-                            upper_ms: pending.accounting_upper_ms,
-                        },
-                    )?;
+                    crate::execution::record_usage(engine, &response, pending.accounting_time)?;
                     let complete = response.complete
                         && (200..300).contains(&response.status)
                         && serde_json::from_slice::<serde_json::Value>(&response.body)
@@ -553,10 +657,12 @@ impl AsyncReads {
                     Ok(response)
                 }
                 Err(reason) => {
-                    engine.apply(Event::ServiceResult {
-                        id: pending.id,
-                        evidence_hash: None,
-                    })?;
+                    if engine.state().services.contains_key(&pending.id) {
+                        engine.apply(Event::ServiceResult {
+                            id: pending.id,
+                            evidence_hash: None,
+                        })?;
+                    }
                     Err(reason)
                 }
             }
@@ -567,19 +673,20 @@ impl AsyncReads {
             }
             let timeout_ns =
                 u64::try_from(client.timeout().as_nanos()).map_err(|_| "read timeout overflow")?;
+            let timeout_ms =
+                u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
             if timeout_ns > options.maximum_admission_ns
                 || options.timestamp_ms < options.accounting_time.lower_ms
                 || options
                     .timestamp_ms
-                    .checked_add(
-                        u64::try_from(client.timeout().as_millis())
-                            .map_err(|_| "timeout overflow")?,
-                    )
+                    .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
+                    .and_then(|time| time.checked_add(timeout_ms))
                     .is_none_or(|t| t > options.accounting_time.upper_ms)
             {
                 return Err("service read outside admitted bounds".into());
             }
             let now = clock.now_ns()?;
+            let admitted_at = std::time::Instant::now();
             let guard = options.authority.guard(
                 options.owner,
                 options.term,
@@ -594,7 +701,30 @@ impl AsyncReads {
             let kind = if write.is_some() {
                 Kind::Deadman
             } else {
-                Kind::Query
+                Kind::QueryWeighted {
+                    weight: crate::binance_request_load::request_weight(wire)?,
+                }
+            };
+            let health_deadline = if kind == Kind::Deadman {
+                let health = engine
+                    .state()
+                    .health
+                    .as_ref()
+                    .ok_or("deadman health unavailable")?;
+                Some(
+                    [
+                        health.valid_until_ns,
+                        health.public_valid_until_ns,
+                        health.private_valid_until_ns,
+                        health.strategy_valid_until_ns,
+                        health.transport_valid_until_ns,
+                    ]
+                    .into_iter()
+                    .min()
+                    .ok_or("deadman health deadline absent")?,
+                )
+            } else {
+                None
             };
             engine.apply(Event::ServiceAttempt(Attempt {
                 id,
@@ -614,7 +744,7 @@ impl AsyncReads {
             };
             let wire = wire.clone();
             let timestamp = options.timestamp_ms;
-            let deadline = std::time::Instant::now()
+            let deadline = admitted_at
                 .checked_add(std::time::Duration::from_nanos(
                     options.maximum_admission_ns,
                 ))
@@ -635,15 +765,42 @@ impl AsyncReads {
                                 &proof.path,
                                 proof.maximum_bytes,
                             )?;
-                            Some(authority.guard(
-                                &proof.owner,
-                                proof.term,
-                                &proof.clock.fencing_sample()?,
-                                timeout_ns,
-                            )?)
+                            let sample = proof.clock.fencing_sample()?;
+                            let guard =
+                                authority.guard(&proof.owner, proof.term, &sample, timeout_ns)?;
+                            let protector_deadline = proof
+                                .watchdog
+                                .as_ref()
+                                .map(|watchdog| watchdog.check(&guard.lease, &sample, timeout_ns))
+                                .transpose()?
+                                .unwrap_or(guard.lease.valid_until_ns);
+                            // Filesystem and durable admission latency can
+                            // consume the original grant. Refresh both clocks
+                            // under the same lock immediately before handoff.
+                            let final_now = proof.clock.now_ns()?;
+                            let final_sample = proof.clock.fencing_sample()?;
+                            if final_now < now
+                                || health_deadline.is_none_or(|end| {
+                                    final_now.checked_add(timeout_ns).is_none_or(|t| t >= end)
+                                })
+                                || final_sample.epoch != guard.lease.epoch
+                                || final_sample.lower_ns < sample.lower_ns
+                                || final_sample
+                                    .upper_ns
+                                    .checked_add(timeout_ns)
+                                    .is_none_or(|t| {
+                                        t >= guard.lease.valid_until_ns.min(protector_deadline)
+                                    })
+                            {
+                                return Err("deadman final write window expired".into());
+                            }
+                            Some(guard)
                         } else {
                             None
                         };
+                        if std::time::Instant::now() >= deadline {
+                            return Err("service admission expired before socket handoff".into());
+                        }
                         if worker_permit
                             .compare_exchange(
                                 0,
@@ -683,7 +840,11 @@ impl AsyncReads {
                 kind,
                 id,
                 request_hash,
-                accounting_upper_ms: options.accounting_time.upper_ms,
+                accounting_time: options.accounting_time,
+                maximum_response_bytes: options.maximum_response_bytes,
+                completion_deadline: deadline
+                    .checked_add(std::time::Duration::from_nanos(timeout_ns))
+                    .ok_or("service completion deadline overflow")?,
                 receiver,
                 permit,
                 staged,
@@ -696,10 +857,196 @@ impl AsyncReads {
 #[cfg(test)]
 mod async_tests {
     use super::*;
+    use mm_core::request_budget::TimeRange;
+    fn fresh_request_windows(engine: &mut Engine, width_ms: u64) -> TimeRange {
+        let proof = crate::bootstrap::prepare(
+            engine,
+            &crate::bootstrap::Policy {
+                exclusive_scopes: engine
+                    .state()
+                    .requests
+                    .budget
+                    .limits
+                    .keys()
+                    .cloned()
+                    .collect(),
+                transport_drain_ms: 1,
+            },
+            TimeRange {
+                lower_ms: 0,
+                upper_ms: 0,
+            },
+        )
+        .unwrap();
+        crate::bootstrap::commit(engine, &proof).unwrap();
+        let time = TimeRange {
+            lower_ms: proof.not_before_ms,
+            upper_ms: proof.not_before_ms.checked_add(width_ms).unwrap(),
+        };
+        assert!(crate::bootstrap::ready(&proof, time));
+        engine
+            .apply(Event::RequestExclusiveWindows {
+                time,
+                exclusive_since_ms: proof.exclusive_since_ms,
+                proof_hash: fingerprint(&proof).unwrap(),
+            })
+            .unwrap();
+        time
+    }
+    #[test]
+    fn retired_partial_service_response_preserves_exact_bytes_without_derived_facts() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal");
+        let mut engine = Engine::create(&path, config, 1 << 20).unwrap();
+        binding.bind_engine(&mut engine).unwrap();
+        let time = fresh_request_windows(&mut engine, 100);
+        engine
+            .apply(Event::ServiceAttempt(Attempt {
+                id: 1,
+                kind: Kind::QueryWeighted { weight: 5 },
+                request_hash: "b".repeat(64),
+                now_ns: 1,
+                accounting_time: time,
+            }))
+            .unwrap();
+        engine
+            .apply(Event::ServiceResult {
+                id: 1,
+                evidence_hash: None,
+            })
+            .unwrap();
+        engine
+            .apply(Event::RetireRequests {
+                time: mm_core::request_budget::TimeRange {
+                    lower_ms: time.lower_ms + 120_000,
+                    upper_ms: time.upper_ms + 120_000,
+                },
+            })
+            .unwrap();
+        assert!(engine.state().services.is_empty());
+        let response = Response {
+            complete: false,
+            status: 429,
+            body: vec![0xff, 0, b'{'],
+            retry_after_seconds: Some(15),
+            counters: BTreeMap::from([("x-mbx-used-weight-1m".into(), 100)]),
+        };
+        persist_response(&mut engine, 1, &response, 4096).unwrap();
+        assert!(engine.state().services.is_empty());
+        assert_eq!(engine.state().requests.budget.blocked_until_ms, 0);
+        let records = mm_core::journal::Journal::read(&path, 1 << 20).unwrap();
+        let raw = records.last().unwrap().payload["ServiceResponse"]["raw"]
+            .as_str()
+            .unwrap();
+        let restored: Response = serde_json::from_str(raw).unwrap();
+        assert_eq!(restored.body, response.body);
+        assert_eq!(restored.status, response.status);
+        assert_eq!(restored.retry_after_seconds, response.retry_after_seconds);
+        assert_eq!(restored.counters, response.counters);
+        assert!(!restored.complete);
+        assert_eq!(engine.pending_records(), 0);
+    }
+    #[test]
+    fn synchronous_query_reservation_is_durable_before_authority_or_socket() {
+        struct InspectClock {
+            wal: std::path::PathBuf,
+            calls: u64,
+        }
+        impl MonotonicClock for InspectClock {
+            fn now_ns(&mut self) -> Result<u64> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    let records = mm_core::journal::Journal::read(&self.wal, 1 << 20)?;
+                    assert!(records.iter().any(|record| {
+                        record.payload["ServiceAttempt"]["id"].as_u64() == Some(1)
+                    }));
+                }
+                Ok(self.calls)
+            }
+            fn fencing_sample(&mut self) -> Result<mm_core::fencing::ClockSample> {
+                Ok(mm_core::fencing::ClockSample {
+                    epoch: "protocol-check".into(),
+                    lower_ns: 1,
+                    upper_ns: 1,
+                })
+            }
+        }
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("wal");
+        let mut engine = Engine::create(&wal, config, 1 << 20).unwrap();
+        binding.bind_engine(&mut engine).unwrap();
+        let time = fresh_request_windows(&mut engine, 200);
+        engine
+            .set_group_commit(Some(mm_core::journal::GroupCommit {
+                maximum_records: usize::MAX,
+                maximum_bytes: usize::MAX,
+                maximum_age: std::time::Duration::from_secs(3600),
+            }))
+            .unwrap();
+        let authority = mm_core::fencing::Authority::create(
+            &dir.path().join("authority"),
+            "protocol-check".into(),
+            4096,
+        )
+        .unwrap();
+        let client = Client::new(
+            binding.venue,
+            binding.environment,
+            std::time::Duration::from_millis(10),
+            4096,
+        )
+        .unwrap();
+        let (wire, _) = client
+            .query_wire(
+                crate::rest::Query::Account,
+                &binding.contract.identity.instrument,
+                None,
+            )
+            .unwrap();
+        let mut clock = InspectClock { wal, calls: 0 };
+        let result = dispatch_service(
+            &mut engine,
+            &binding,
+            1,
+            Kind::QueryWeighted { weight: 5 },
+            &wire,
+            &client,
+            None,
+            &DispatchOptions {
+                accounting_time: time,
+                maximum_admission_ns: 100_000_000,
+                maximum_response_bytes: 4096,
+                authority: &authority,
+                owner: "never-acquired",
+                term: 1,
+                timestamp_ms: time.lower_ms,
+            },
+            &mut clock,
+        );
+        // No owner acquired the lock/lease: the transport cannot be reached.
+        assert!(result.is_err());
+        assert_eq!(clock.calls, 2);
+        assert!(engine.state().services.contains_key(&1));
+    }
+
     #[test]
     fn pending_read_poll_is_nonblocking_and_does_not_admit_again() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -733,10 +1080,17 @@ mod async_tests {
             completed_id: None,
             pending: vec![PendingRead {
                 abandoned: false,
-                kind: Kind::Query,
+                kind: Kind::QueryWeighted {
+                    weight: crate::binance_request_load::request_weight(&wire).unwrap(),
+                },
                 id: 1,
                 request_hash: fingerprint(&wire).unwrap(),
-                accounting_upper_ms: 1000,
+                accounting_time: mm_core::request_budget::TimeRange {
+                    lower_ms: 0,
+                    upper_ms: 1000,
+                },
+                maximum_response_bytes: 4096,
+                completion_deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
                 receiver,
                 permit: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 staged: None,
@@ -817,8 +1171,10 @@ mod async_tests {
     /// durable: the worker finds them on disk.
     #[test]
     fn a_staged_read_starts_only_after_its_attempt_is_on_disk() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         let config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wal");
@@ -848,10 +1204,15 @@ mod async_tests {
         let mut reads = AsyncReads::with_capacity(2);
         reads.pending.push(PendingRead {
             abandoned: false,
-            kind: Kind::Query,
+            kind: Kind::QueryWeighted { weight: 5 },
             id: 1,
             request_hash: "a".repeat(64),
-            accounting_upper_ms: 1,
+            accounting_time: mm_core::request_budget::TimeRange {
+                lower_ms: 0,
+                upper_ms: 1,
+            },
+            maximum_response_bytes: 4096,
+            completion_deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
             receiver,
             permit: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             staged: Some(Box::new(move || {

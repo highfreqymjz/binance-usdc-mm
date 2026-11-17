@@ -6,9 +6,9 @@
 #
 # usage: mm-watchdog-run INSTANCE
 #   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT
-#   MM_BIN (default /opt/mm/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
-#   MM_WATCHDOG_SECONDS (default 3600): how long the watchdog runs its
-#     emergency plan before exiting.
+#   MM_BIN (default /opt/mm/current/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
+#   MM_WATCHDOG_SECONDS (optional): explicit bounded manual observation.
+#     Omit for continuous lease monitoring; protection must not silently expire.
 #
 # Exit 78 (not restarted): config missing or not a valid watchdog config.
 set -euo pipefail
@@ -21,8 +21,8 @@ esac
 : "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
 ENVIRONMENT=${ENVIRONMENT:-live}
 root=${MM_STATE_ROOT:-/var/lib/mm}
-bin=${MM_BIN:-/opt/mm/bin/exchange-connectors}
-seconds=${MM_WATCHDOG_SECONDS:-3600}
+bin=${MM_BIN:-/opt/mm/current/bin/exchange-connectors}
+seconds=${MM_WATCHDOG_SECONDS:-}
 dir=$root/$instance
 config=$dir/config.json
 emergency=$dir/emergency
@@ -34,23 +34,69 @@ if [[ ! -f $config ]]; then
   exit 78
 fi
 
-mkdir -p -- "$emergency"
-[[ -f $core_wal ]] || : >"$core_wal"
-[[ -f $evidence_wal ]] || : >"$evidence_wal"
-
-args=()
-if [[ -e $core_wal ]]; then
-  args+=(--resume)
+# Emergency protection uses the same explicitly approved executable/config
+# identity as the primary. An expired risk-start authorization must never
+# disable cancellation or reconciliation of already existing exposure.
+etc=${MM_CONFIG_DIR:-/etc/mm}
+auth=$etc/$instance.authorization.json
+if ! authorization=$(python3 -I - "$auth" "$config" "$bin" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "${BASH_SOURCE[0]}" <<'PY_AUTH'
+import importlib.util, platform, sys
+from pathlib import Path
+path, config_path, binary, venue, symbol, environment, launcher = sys.argv[1:]
+try:
+    binary_path = Path(binary).resolve(strict=True)
+    release = binary_path.parent.parent
+    if platform.system() != "Linux" or Path(launcher).resolve(strict=True) != release / "bin/mm-watchdog-run":
+        raise ValueError("watchdog requires its launcher and binary from the same immutable Linux release")
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("release_manifest", release / "bin/mm-release-manifest.py")
+    manifest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(manifest)
+    manifest.verify(release, release.name, platform.machine(), production=True)
+    approved_config_sha = manifest.verify_authorization(path, config_path, binary_path, venue, symbol,
+                                  environment, allow_expired_protection=True)
+    if "\n" in str(binary_path) or "\r" in str(binary_path):
+        raise ValueError("invalid executable path")
+    print(approved_config_sha)
+    print(binary_path)
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    sys.exit("mm-watchdog-run: " + str(error))
+PY_AUTH
+)
+then
+  exit 77
 fi
-args+=(--seconds "$seconds")
+# Execute the exact immutable release path checked above, even if current
+# changes before the child starts. The first line is the approved config SHA.
+approved_config_sha=$(sed -n 1p <<<"$authorization")
+bin=$(sed -n 2p <<<"$authorization")
+
+# The Rust watchdog owns creation/resume of this pair. Empty pre-created
+# files falsely select resume and break the initial fork/recovery contract.
+mkdir -p -- "$emergency"
+args=()
+if [[ -n $seconds ]]; then
+  [[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "mm-watchdog-run: invalid MM_WATCHDOG_SECONDS" >&2; exit 78; }
+  args+=(--seconds "$seconds")
+fi
+if [[ -n ${TAIL_POLICY:-} ]]; then args+=(--tail-policy "$TAIL_POLICY"); fi
 
 set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
-  watchdog --config "$config" \
+  watchdog --config "$config" --approved-config-sha256 "$approved_config_sha" \
   --emergency-wal "$core_wal" \
   --emergency-evidence "$evidence_wal" \
-  ${args[@]+"${args[@]}"} >"$dir/watchdog-report.new"
-rc=$?
+  ${args[@]+"${args[@]}"} >"$dir/watchdog-report.new" &
+child=$!
+# The launcher remains MAINPID so it can retain the final report. Forward
+# stop signals to the Rust handler both while waiting and after takeover.
+trap 'kill -TERM "$child" 2>/dev/null || true' TERM INT
+while :; do
+  wait "$child"
+  rc=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+trap - TERM INT
 set -e
 if [[ -s $dir/watchdog-report.new ]]; then
   cat "$dir/watchdog-report.new"

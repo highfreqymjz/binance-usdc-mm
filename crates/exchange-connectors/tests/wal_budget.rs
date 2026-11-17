@@ -7,8 +7,10 @@ const SOFT: u64 = 24 * 1024;
 const RESERVED: u64 = 8 * 1024;
 
 fn config() -> Config {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     let mut config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
     // The byte arithmetic below was laid out on this record size, and on a
     // genesis record without the example's fee schedule.
