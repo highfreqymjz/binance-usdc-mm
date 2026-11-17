@@ -114,6 +114,14 @@ enum Mode {
         spec: PathBuf,
         #[arg(long)]
         plan: PathBuf,
+        /// Measured one-way execution latency of the deployment (s): the
+        /// Hawkes decay identifiability bound of the generated fit.
+        #[arg(long)]
+        execution_latency_seconds: f64,
+        /// Real Core WAL: the joint seed and seed catalog are derived from
+        /// its final recorded state instead of being supplied by hand.
+        #[arg(long)]
+        core_wal: Option<PathBuf>,
     },
     /// Offline and read-only: derive real own-order lifecycle evidence from
     /// the causal Core WAL. Never repairs the WAL, authenticates or sends.
@@ -575,12 +583,42 @@ fn run_cli(cli: Cli) -> Result<()> {
             mandate,
             spec,
             plan,
+            execution_latency_seconds,
+            core_wal,
         } => {
             use exchange_connectors::{release_builder::Generator, release_calibration::Plan};
             let config = exchange_connectors::daemon::load(service, cli.maximum_bytes)?;
             let mut value: serde_json::Value =
                 serde_json::from_slice(&read_bounded(mandate, cli.maximum_bytes)?)
                     .map_err(|e| format!("{}: {e}", mandate.display()))?;
+            if let Some(wal) = core_wal {
+                let request: exchange_connectors::release_builder::SeedRequest =
+                    serde_json::from_value(value.clone())
+                        .map_err(|e| format!("{}: {e}", mandate.display()))?;
+                let state = mm_core::engine::Engine::inspect_history(
+                    wal,
+                    cli.maximum_bytes,
+                    mm_core::journal::TailPolicy::Strict,
+                    |_, _, _, _| Ok(()),
+                )?;
+                if state.config.contract.identity != config.binding.contract.identity {
+                    return Err("core WAL belongs to another contract identity".into());
+                }
+                let (seed, catalog) =
+                    exchange_connectors::release_builder::joint_seed_from_state(&request, &state)?;
+                let joint = value
+                    .get_mut("joint")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .ok_or("mandate joint contract must be an object to receive the real seed")?;
+                joint.insert(
+                    "seed".into(),
+                    serde_json::to_value(&seed).map_err(|e| e.to_string())?,
+                );
+                joint.insert(
+                    "seed_catalog".into(),
+                    serde_json::to_value(&catalog).map_err(|e| e.to_string())?,
+                );
+            }
             value
                 .as_object_mut()
                 .ok_or("mandate must be a JSON object")?
@@ -598,10 +636,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                     qualification: None,
                     template: None,
                     holdout_fraction: generator.holdout_fraction,
+                    hawkes: Some(exchange_connectors::release_builder::generated_hawkes_plan(
+                        &generator,
+                        *execution_latency_seconds,
+                    )?),
                     generate: Some(generator),
                     diffusion: vec![],
                     mean_reverting: vec![],
-                    hawkes: None,
                     latency: vec![],
                     observed: None,
                 },

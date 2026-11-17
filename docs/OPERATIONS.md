@@ -47,7 +47,8 @@ cargo build --locked --release -p exchange-connectors --no-default-features --fe
 ~~~
 
 ~~~text
-exchange-offline release-plan --service config.json --mandate mandate.json --spec spec.json --plan plan.json
+exchange-offline release-plan --service config.json --mandate mandate.json --spec spec.json --plan plan.json \
+    --execution-latency-seconds MEASURED_ONE_WAY_S --core-wal core.wal
 exchange-offline export-training --service config.json --spec spec.json --evidence-wal evidence.wal --output dataset.json --scratch tmp/
 exchange-offline calibrate-release --plan plan.json --dataset dataset.json --output build.json --report report.json
 exchange-offline build-release --input build.json --output release.json
@@ -63,7 +64,7 @@ exchange-offline verify-release --diagnostic-only --input diagnostic-release.jso
 
 `--diagnostic-only` 只跳过发布时的生产经济资格断言，**不会**跳过 Joint 结构、来源、支持域、数值构建条件、模型身份或完整重建；输出的 `production_admitted=false` 不能用作资金许可。Shadow 由 `run_shadow` 硬拒绝私有数据、执行及控制 socket 后才允许加载结构有效的诊断 Release；Real 的 Session 仍强制 `ModelRelease::admit()`。诊断过程中碰到 `OutsideSupport`、错误上界 Unknown 或传播失败，应记录真实反例而不是退回 Dense、使用固定报价或者在 Real 放松门禁。
 
-输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
+`--core-wal` 从真实 Core WAL 的最终状态生成 `joint.seed`/`seed_catalog`（与在线条件化和训练导出相同的观测特征；有活动订单或未决命令时拒绝，须重过滤）；`--execution-latency-seconds` 是实测部署延迟，写入计划的 Hawkes 方案。`joint.physical_hawkes` 为 null 时，`calibrate-release` 以交易所事件时钟（成交 T、深度 E）拟合物理时间 Hawkes 并绑定通知律的校准身份；单相位公开交付率由实测“接收−交易所时间”得出，私有交付保持 Θ 先验。输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
 
 训练导出使用 dataset v3：保留逐包 source/epoch/receive/apply/交易所时间语义、覆盖游标、本次真实观测字段，以及有容量限制的原始 JSON 内容表。CanonicalOnly 明确原始字面编码不可得；不能补写默认精度。每段初始 canonical 快照与真实来源时间独立于模型 `prior_time` 和首包新观测。需要模型先验的评分要求初值时刻与序列开始一致，不能把旧 seed 随分段平移。市场拟合只消费实际收到的字段；Mark/BBO 差值是各自最近收到值构成的异步信息坐标，其拟合不证明同步物理价格或连续观测密度已识别。
 

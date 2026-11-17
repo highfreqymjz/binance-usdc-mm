@@ -440,6 +440,13 @@ pub struct Report {
     #[serde(default)]
     pub mean_reverting: Vec<(usize, MeanRevertingFit)>,
     pub hawkes: Option<HawkesFit>,
+    /// Physical-time (exchange event clock) Hawkes fit of a generated joint
+    /// release whose mandate left `physical_hawkes` null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_hawkes: Option<HawkesFit>,
+    /// Mean public trade delivery delay (s), receive − exchange time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_delivery_seconds: Option<f64>,
     pub hawkes_marks: Vec<MarkQuantity>,
     pub latency: Vec<(String, LatencyFit)>,
     pub observed: Option<ProgramFitSummary>,
@@ -1044,6 +1051,8 @@ pub fn calibrate(
         mark_diffusion: None,
         mean_reverting,
         hawkes,
+        physical_hawkes: None,
+        public_delivery_seconds: None,
         hawkes_marks,
         latency,
         observed,

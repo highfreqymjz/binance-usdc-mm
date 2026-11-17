@@ -87,8 +87,11 @@ pub struct JointGeneration {
     pub terminal_target_receipts: Option<TerminalTargetReceipts>,
     #[serde(deserialize_with = "required_nullable")]
     pub amend_cancellation: Option<AmendCancellationGeneration>,
-    /// Jointly identified physical-time Hawkes law; never the public receive-time fit.
-    pub physical_hawkes: Parameters,
+    /// Physical-time Hawkes law; never the public receive-time fit. Null:
+    /// `calibrate` fits it from the evidence's exchange event clock (trade T,
+    /// depth E) and binds the delivery law's calibration identity to it.
+    #[serde(default)]
+    pub physical_hawkes: Option<Parameters>,
     pub delivery: mm_core::joint::belief_qvi::NotificationLaw,
     pub maximum_branches: usize,
     pub maximum_pending: usize,
@@ -873,33 +876,7 @@ impl Generator {
     }
     /// Every submitted order and command retains an independent fixed price.
     pub fn features(&self) -> Vec<Feature> {
-        let mut features = Vec::new();
-        for side in [1, -1] {
-            for index in 0..self.levels {
-                features.push(Feature::SlotPrice { side, index });
-            }
-        }
-        for index in 0..self.maximum_commands {
-            features.push(Feature::CommandPrice { index });
-        }
-        features.extend([
-            Feature::ObservedMemory {
-                channel: 0,
-                basis: 0,
-            },
-            Feature::ObservedMemory {
-                channel: 1,
-                basis: 0,
-            },
-            Feature::DepthImbalance {
-                levels: self.imbalance_levels,
-            },
-            Feature::RiskBudget { index: 0 },
-            Feature::MarkPrice,
-            Feature::BestBid,
-            Feature::BestAsk,
-        ]);
-        features
+        bound_features(self.levels, self.maximum_commands, self.imbalance_levels)
     }
     fn observation(&self) -> Vec<FeatureObservation> {
         let mut rules =
@@ -2226,7 +2203,10 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
         .as_ref()
         .ok_or("joint generation contract missing")?;
     let limit = joint.options.maximum_outcomes;
-    let p = &joint.physical_hawkes;
+    let p = joint
+        .physical_hawkes
+        .as_ref()
+        .ok_or("physical-time Hawkes not calibrated: run calibrate on exchange-time evidence")?;
     let mut out = Vec::new();
     for (channel, name, side) in [(0, "tb", -1), (1, "ts", 1)] {
         let relevant: Vec<_> = mode
@@ -2622,7 +2602,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         .joint
         .as_ref()
         .ok_or("joint generation contract missing")?;
-    let physical_hawkes = &joint.physical_hawkes;
+    let physical_hawkes = joint
+        .physical_hawkes
+        .as_ref()
+        .ok_or("physical-time Hawkes not calibrated: run calibrate on exchange-time evidence")?;
     if fingerprint(physical_hawkes)? != joint.delivery.physical_calibration_sha256 {
         return Err("physical calibration identity disagrees with delivery law".into());
     }
@@ -3374,6 +3357,292 @@ fn book_edge_series(
 /// The generated calibration: fits on the training part, the whole program
 /// from them, the computed error terms, the batch labels of the observed
 /// signatures and the report `release_calibration::qualifications` reads.
+/// The one Hawkes plan of a generated release: both aggressor channels, the
+/// schema's trade bins, and the deployment's measured execution latency
+/// (the decay identifiability bound). `release-plan` writes it and
+/// `calibrate` requires the same plan.
+pub fn generated_hawkes_plan(g: &Generator, execution_latency_seconds: f64) -> Result<HawkesPlan> {
+    if !execution_latency_seconds.is_finite() || execution_latency_seconds <= 0.0 {
+        return Err("execution latency must be a positive measured duration (s)".into());
+    }
+    Ok(HawkesPlan {
+        memory: 0,
+        channels: vec![
+            HawkesChannelPlan {
+                kind: EventKind::ConsumeAsk,
+                aggressor_side: 1,
+            },
+            HawkesChannelPlan {
+                kind: EventKind::ConsumeBid,
+                aggressor_side: -1,
+            },
+        ],
+        mark_edges: g.schema.trade_lots.clone(),
+        cap_multiple: 10.0,
+        options: FitOptions {
+            iterations: 400,
+            initial_step: 0.5,
+            parameter_tolerance: 1e-6,
+            objective_tolerance: 1e-9,
+        },
+        execution_latency_seconds,
+    })
+}
+/// The coordinate layout every generated release binds (axis order after
+/// the hidden posterior prefix): independent order prices, command prices,
+/// Hawkes memory, depth imbalance, the path-loss resource, Mark and BBO.
+fn bound_features(levels: usize, maximum_commands: usize, imbalance_levels: usize) -> Vec<Feature> {
+    let mut features = Vec::new();
+    for side in [1, -1] {
+        for index in 0..levels {
+            features.push(Feature::SlotPrice { side, index });
+        }
+    }
+    for index in 0..maximum_commands {
+        features.push(Feature::CommandPrice { index });
+    }
+    features.extend([
+        Feature::ObservedMemory {
+            channel: 0,
+            basis: 0,
+        },
+        Feature::ObservedMemory {
+            channel: 1,
+            basis: 0,
+        },
+        Feature::DepthImbalance {
+            levels: imbalance_levels,
+        },
+        Feature::RiskBudget { index: 0 },
+        Feature::MarkPrice,
+        Feature::BestBid,
+        Feature::BestAsk,
+    ]);
+    features
+}
+/// The mandate fields that fix a seed's coordinate layout and Θ prior.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SeedRequest {
+    pub time_origin_ns: u64,
+    pub levels: usize,
+    pub maximum_commands: usize,
+    pub imbalance_levels: usize,
+    pub loss_budget: f64,
+    pub hypotheses: Vec<ExecutionHypothesis>,
+    pub support: SupportDomain,
+    pub maximum_market_age_ns: u64,
+}
+/// The actual causal posterior seed at the end of a real Core WAL (#96):
+/// every bound coordinate is the live session's own observed feature at the
+/// recorded state (`observed_values`, the same values online conditioning
+/// and the training export use); Hawkes memory starts from rest and the
+/// path-loss resource from its budget, as online; Θ carries the mandate's
+/// prior. The account's real inventory sets the seed mode. A live order or
+/// an unresolved command is hidden execution state no snapshot can stand
+/// for: the seed is refused and the installation lineage must be refiltered.
+pub fn joint_seed_from_state(
+    request: &SeedRequest,
+    state: &mm_core::engine::State,
+) -> Result<(
+    mm_core::joint::belief_qvi::JointPosterior,
+    Vec<CatalogState>,
+)> {
+    use mm_core::joint::belief_qvi::{JointBranch, JointPosterior, ThetaMeasure};
+    if state.orders.values().any(|o| !o.order.terminal)
+        || state.commands.values().any(|c| {
+            !matches!(
+                c.status,
+                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+            )
+        })
+    {
+        return Err(
+            "RequiresCausalRefilter: live orders or unresolved commands are hidden execution state; refilter the installation lineage"
+                .into(),
+        );
+    }
+    let hidden = request.hypotheses.len();
+    if hidden == 0 {
+        return Err("seed needs at least one execution hypothesis".into());
+    }
+    let priors: Vec<f64> = request.hypotheses.iter().map(|h| h.prior).collect();
+    let time = mm_core::joint::belief_qvi::model_time(request.time_origin_ns, state.clock_ns)?;
+    let delivered = mm_core::contracts::delivered(
+        state,
+        request.time_origin_ns,
+        state.clock_ns,
+        &request.support,
+        request.maximum_market_age_ns,
+    )?;
+    let features = bound_features(
+        request.levels,
+        request.maximum_commands,
+        request.imbalance_levels,
+    );
+    let values = mm_core::joint::qvi_runtime::observed_values(&features, state, &delivered)?;
+    let mut coordinates = priors[..hidden - 1].to_vec();
+    for (feature, value) in features.iter().zip(values) {
+        coordinates.push(match (value, feature) {
+            (Some(x), _) => x,
+            (None, Feature::ObservedMemory { .. }) => 0.0,
+            (None, Feature::RiskBudget { .. }) => request.loss_budget,
+            (None, other) => {
+                return Err(format!(
+                    "seed feature {other:?} is unobserved at the recorded state"
+                ));
+            }
+        });
+    }
+    let lot = state.config.contract.units().lot;
+    if lot <= 0 || state.ledger.position % lot != 0 {
+        return Err("recorded position is not a whole number of lots".into());
+    }
+    let slots = 2 * request.levels;
+    let branch = JointBranch {
+        mass: 1.0,
+        theta: ThetaMeasure::new(priors)?,
+        path_risk: None,
+        state: State {
+            mode: 0,
+            coordinates: coordinates.clone(),
+        },
+        pending: vec![],
+        order_keys: vec![None; slots],
+        commands: vec![],
+        command_effects: vec![],
+        order_priority: vec![None; slots],
+        next_priority: 0,
+        accrued_wealth: 0.0,
+    };
+    let seed = JointPosterior {
+        known_mode: 0,
+        known_order_keys: vec![None; slots],
+        known_commands: vec![],
+        known_coordinates: coordinates,
+        time,
+        branches: vec![branch],
+        consumed: vec![],
+        confirmed_fills: vec![],
+        received_fills: vec![],
+        completed_commands: vec![],
+        confirmed_completions: vec![],
+        terminal_claims: vec![],
+    };
+    let mut sides = vec![(1i8, SideState::Empty); request.levels];
+    sides.extend(vec![(-1i8, SideState::Empty); request.levels]);
+    Ok((
+        seed,
+        vec![CatalogState {
+            inventory_lots: state.ledger.position / lot,
+            sides,
+            commands: vec![],
+        }],
+    ))
+}
+/// The Hawkes request at the exchange's event clock (physical time): every
+/// aggressor trade at its transaction time T, the depth imbalance at the
+/// event time E of the depth message that set it. Times from different
+/// streams are merged in order; the covariate path is causal in physical
+/// time (each depth message reports the book at its own E). Trades before
+/// the first imbalance only warm the memory, as in the receive-time fit.
+fn physical_hawkes_request(
+    base: &fitting::HawkesRequest,
+    dataset: &Dataset,
+    channels: &[HawkesChannelPlan],
+    imbalance_axis: usize,
+) -> Result<fitting::HawkesRequest> {
+    let origin = dataset.spec.time_origin_ns;
+    let mut windows = Vec::new();
+    let mut exchange_ns = Vec::new();
+    for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
+        let mut events = Vec::new();
+        let mut covariates = Vec::new();
+        for (record, note) in sequence.received.iter().zip(notes) {
+            let Some(at_ns) = record.receipt.exchange_time_ns else {
+                continue;
+            };
+            let at = mm_core::joint::belief_qvi::model_time(origin, at_ns)?;
+            exchange_ns.push(at_ns);
+            if let Some(content) = &note.content {
+                for (c, plan) in channels.iter().enumerate() {
+                    let side = if plan.aggressor_side > 0 { 0 } else { 1 };
+                    if let Some(trade) = &content.trades[side] {
+                        events.push((at, c, trade.lots));
+                    }
+                }
+            }
+            if let Some(x) = record.features.get(imbalance_axis).copied().flatten() {
+                covariates.push((at, vec![x]));
+            }
+        }
+        if events.is_empty() || covariates.is_empty() {
+            continue;
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        covariates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let start = covariates[0].0;
+        let end = events
+            .last()
+            .map(|e| e.0)
+            .unwrap_or(start)
+            .max(covariates.last().map_or(start, |c| c.0));
+        if end <= start {
+            continue;
+        }
+        let (warmup, events): (Vec<_>, Vec<_>) = events.into_iter().partition(|e| e.0 < start);
+        windows.push(fitting::EventWindow {
+            start,
+            end,
+            events,
+            warmup,
+            covariates,
+        });
+    }
+    if windows.is_empty() {
+        return Err("no exchange-timed public trades with depth imbalance: re-export".into());
+    }
+    exchange_ns.sort_unstable();
+    exchange_ns.dedup();
+    // Exchange event times are millisecond timestamps: the same tie
+    // imputation and decay identifiability bound apply at that resolution.
+    let resolution = exchange_ns
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|d| *d > 0)
+        .min()
+        .map_or(base.time_resolution, |d| {
+            (d as f64 / 1e9).max(base.time_resolution)
+        });
+    Ok(fitting::HawkesRequest {
+        windows,
+        time_resolution: resolution,
+        covariates: 1,
+        ..base.clone()
+    })
+}
+/// Mean public delivery delay (s): local receive minus exchange event time
+/// of every public trade record carrying an exchange time. None without one.
+fn public_trade_delivery_seconds(dataset: &Dataset) -> Result<Option<f64>> {
+    let mut sum = 0.0;
+    let mut count = 0u64;
+    for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
+        for (record, note) in sequence.received.iter().zip(notes) {
+            let (Some(exchange), Some(content)) = (record.receipt.exchange_time_ns, &note.content)
+            else {
+                continue;
+            };
+            if content.trades.iter().all(Option::is_none) {
+                continue;
+            }
+            let delay = record.receipt.receive_ns as f64 - exchange as f64;
+            if delay.is_finite() && delay >= 0.0 {
+                sum += delay / 1e9;
+                count += 1;
+            }
+        }
+    }
+    Ok((count > 0).then(|| sum / count as f64))
+}
 pub fn calibrate(
     plan: &Plan,
     g: &Generator,
@@ -3416,33 +3685,18 @@ pub fn calibrate(
         "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; every reachable concurrent-order inventory requires an explicit IOC scope, and unidentified private batch laws remain unsupported".to_string(),
         "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
-    // Hawkes of aggressor trades.
-    let hawkes_plan = HawkesPlan {
-        memory: 0,
-        channels: vec![
-            HawkesChannelPlan {
-                kind: EventKind::ConsumeAsk,
-                aggressor_side: 1,
-            },
-            HawkesChannelPlan {
-                kind: EventKind::ConsumeBid,
-                aggressor_side: -1,
-            },
-        ],
-        mark_edges: g.schema.trade_lots.clone(),
-        cap_multiple: 10.0,
-        options: FitOptions {
-            iterations: 400,
-            initial_step: 0.5,
-            parameter_tolerance: 1e-6,
-            objective_tolerance: 1e-9,
-        },
-        execution_latency_seconds: plan
-            .hawkes
-            .as_ref()
-            .ok_or("generated fit requires explicit deployment latency in Hawkes calibration plan")?
-            .execution_latency_seconds,
-    };
+    // Hawkes of aggressor trades: the generator's one fixed plan, with the
+    // deployment latency the release plan declared.
+    let declared = plan
+        .hawkes
+        .as_ref()
+        .ok_or("generated fit requires explicit deployment latency in Hawkes calibration plan")?;
+    let hawkes_plan = generated_hawkes_plan(g, declared.execution_latency_seconds)?;
+    if fingerprint(&hawkes_plan)? != fingerprint(declared)? {
+        return Err(
+            "calibration plan's Hawkes plan differs from the generator's fixed plan".into(),
+        );
+    }
     let mut request = hawkes_request(&hawkes_plan, &dataset, g.holdout_fraction)?;
     request.split_time = Some(split);
     // Queue-reactive baseline (review of #132, item 1): the recorded depth
@@ -3820,6 +4074,66 @@ pub fn calibrate(
             caveats.push(format!("no observation law (unknown online): {signature}"));
         }
     }
+    // Physical-time Hawkes (§3.4/§5.1/§5.4): the same aggressor events and
+    // marks at the exchange's own event clock, the depth imbalance at the
+    // depth message's event time. A law supplied in the mandate is kept as
+    // externally identified; null is fitted here. The delivery law's
+    // physical calibration identity is bound to the law actually used.
+    let (physical_parameters, physical_fit) = match &joint.physical_hawkes {
+        Some(supplied) => (supplied.clone(), None),
+        None => {
+            let physical =
+                physical_hawkes_request(&request, &dataset, &hawkes_plan.channels, imbalance_axis)?;
+            let fit = fitting::fit_hawkes(&physical)?;
+            let parameters = fit
+                .parameters
+                .clone()
+                .ok_or_else(|| format!("physical-time Hawkes fit: {}", fit.status))?;
+            (parameters, Some(fit))
+        }
+    };
+    // Public delivery delay (local receive minus exchange event time) of
+    // the public trades the physical events are matched to: the public
+    // phase rate of a single-phase delivery law. Private delivery has no
+    // own-order evidence here and stays the mandate's Θ prior.
+    let public_delay = public_trade_delivery_seconds(&dataset)?;
+    let mut physical_generator = g.clone();
+    {
+        let j = physical_generator
+            .joint
+            .as_mut()
+            .ok_or("joint generation contract missing")?;
+        j.delivery.physical_calibration_sha256 = fingerprint(&physical_parameters)?;
+        j.physical_hawkes = Some(physical_parameters);
+        let single_phase = j.delivery.hypotheses.iter().all(|h| h.initial.len() == 1);
+        match public_delay {
+            Some(mean) if single_phase && mean > 0.0 => {
+                for h in &mut j.delivery.hypotheses {
+                    h.public_rates = vec![1.0 / mean];
+                }
+                caveats.push(format!(
+                    "public delivery: single-phase rate 1/{mean:e} s measured from public trade receive − exchange time; private delivery phases remain the mandate's Θ prior (no own-order evidence)"
+                ));
+            }
+            Some(_) => caveats.push(
+                "public delivery: multi-phase law kept as declared; only a single-phase public rate is estimated from receive − exchange time"
+                    .into(),
+            ),
+            None => caveats.push(
+                "public delivery: no public trade with an exchange time in the dataset; declared public rates kept"
+                    .into(),
+            ),
+        }
+    }
+    if let Some(fit) = &physical_fit
+        && let Some(p) = &fit.parameters
+    {
+        let (radius, _) =
+            mm_core::joint::numeric::stability_certificate(&p.integrated()?, 1e-6, 10_000)?;
+        caveats.push(format!(
+            "physical-time Hawkes: fitted at the exchange event clock (trade T, depth E); integrated kernel spectral radius ≤ {radius:e}"
+        ));
+    }
     let mut report = Report {
         time_origin_ns: g.time_origin_ns,
         action_evidence_sha256: None,
@@ -3832,6 +4146,8 @@ pub fn calibrate(
         mark_diffusion: Some(mark_diffusion.clone()),
         mean_reverting: mean_reverting.clone(),
         hawkes: Some(hawkes.clone()),
+        physical_hawkes: physical_fit.clone(),
+        public_delivery_seconds: public_delay,
         hawkes_marks: marks,
         latency: vec![],
         observed: None,
@@ -3845,7 +4161,7 @@ pub fn calibrate(
         &report.plan_sha256[..16],
         &report_sha256[..16]
     );
-    let built = program(g, &law, &report.calibration_version)?;
+    let built = program(&physical_generator, &law, &report.calibration_version)?;
     // Production builds use the reachable joint graph. Dense lattice
     // sensitivity solves do not supply this operator's error certificate and
     // must not run as a hidden prerequisite of joint release construction.
