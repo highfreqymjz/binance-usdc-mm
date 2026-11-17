@@ -92,7 +92,7 @@ B(S) ≤ sup_π E_π[Σ_{k<N_π(T)} ε(S_k,a_k)+ε_T(S_T)] + 其他已证明项�
 - SparseBuilder/validate_sparse 用 local_error+Σp child.error；未知保持 None，零时冲量严格减少 rank，容量超限 COMPUTE_DEADLINE，不静默删除 lot/action/outcome。
 - qvi::Gated 的 stencil 包含关系只证明离线计入的政策通过对应在线门，不是连续问题损失定理。
 - ErrorSource::MultiEventStep 只认证同一有限网格链；GridRefinement/TimeStepHalving/OnlineStepHalving/Declared 不被 certifies_upper_bound 当作理论上界。
-- certificate::Contract::certificate 的 maximum_stages 是路径步数合同，不能填写期望计数；hash 只标证据身份，不检查证明真伪。本次只找到 regression test 调用，不能替代生产准入。
+- 已删除未被生产使用的 joint/certificate.rs 及其独立旧算术测试：它仅检查证明 hash 格式就能返回 rigorous=true，不能承担资格验证。现有有限图递推和 cell_enclosure 条件界仍保留；后者明确不授予生产资格，实际核/策略/风险/动作覆盖证明仍须验证。
 
 若在停止 τ 退出，仍需 J_exit(S_τ)≥Uhat(S_τ)−B_exit(S_τ) 及适用停止定理条件。residual ledger 的已记录代数残差不会生成未知退出下界。
 

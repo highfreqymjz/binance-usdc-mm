@@ -49,8 +49,6 @@ pub mod queue_lift;
 
 pub mod compile;
 
-pub mod certificate;
-
 #[cfg(any(feature = "offline-model-tools", test))]
 pub mod observed_training;
 
