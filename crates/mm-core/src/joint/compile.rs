@@ -2241,12 +2241,24 @@ impl Program {
         match (&artifact.joint, &self.joint_seed) {
             (Some(runtime), Some(seed)) => {
                 artifact.model.validate_live_joint(&runtime.law, seed)?;
-                let continuation = artifact.compile_joint_continuation(seed.time, seed)?;
-                artifact
-                    .joint
-                    .as_mut()
-                    .expect("validated joint runtime")
-                    .continuation = Some(continuation);
+                if let Some(window) = &runtime.rooted_window {
+                    // Values are solved online from the live posterior; the
+                    // release carries the actual seed instead of a seed graph.
+                    if super::controller::fingerprint(&window.seed)?
+                        != super::controller::fingerprint(seed)?
+                    {
+                        return Err(
+                            "rooted window seed differs from the program's causal seed".into()
+                        );
+                    }
+                } else {
+                    let continuation = artifact.compile_joint_continuation(seed.time, seed)?;
+                    artifact
+                        .joint
+                        .as_mut()
+                        .expect("validated joint runtime")
+                        .continuation = Some(continuation);
+                }
             }
             (None, None) => {}
             _ => {

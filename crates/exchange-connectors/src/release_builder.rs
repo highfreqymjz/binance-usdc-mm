@@ -3140,6 +3140,9 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             options: joint.options.clone(),
             exit: joint.exit.clone(),
             continuation: None,
+            // Filled with the migrated causal seed below; every decision is
+            // then solved from the live posterior (#107 item 1).
+            rooted_window: None,
         }),
         execution: Some(Execution {
             maximum_slots: 2 * g.levels,
@@ -3233,6 +3236,24 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         maximum: g.loss_budget,
     }];
     migrate_seed_events(g, &graph.seed_map, &mut program)?;
+    // Online fixed-T window rooted at the live posterior: the window is the
+    // mandate's value window, its capacities the joint solve options, and
+    // its seed the same migrated causal seed the program carries.
+    let seed = program.joint_seed.clone().ok_or("generated seed absent")?;
+    let joint = g
+        .joint
+        .as_ref()
+        .ok_or("joint generation contract missing")?;
+    program
+        .joint
+        .as_mut()
+        .ok_or("generated joint runtime absent")?
+        .rooted_window = Some(mm_core::joint::qvi_runtime::RootedWindowContract {
+        seconds: g.window_seconds,
+        options: joint.options.clone(),
+        seed,
+        value_rate_upper: None,
+    });
     Ok(Built {
         program,
         fill_labels,
