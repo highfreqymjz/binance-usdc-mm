@@ -2201,7 +2201,7 @@ impl Program {
             let (value, refinement) = self.solved(&model)?;
             (qvi_runtime::ValueRepresentation::Dense(value), refinement)
         };
-        let mut artifact = qvi_runtime::Artifact {
+        let mut artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
             time_origin_ns: self.time_origin_ns,
             joint: self.joint.clone(),
             execution: self.execution.clone(),
@@ -2225,10 +2225,7 @@ impl Program {
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             action_support: self.action_support.clone(),
-            identity_cache: std::sync::OnceLock::new(),
-            propagation_cache: std::sync::OnceLock::new(),
-            qualified_cache: std::sync::OnceLock::new(),
-        };
+        });
         if self.joint.is_none() {
             if artifact.can_add_risk()? {
                 let restricted = artifact.solve_restricted(&self.numerical)?;

@@ -545,8 +545,6 @@ pub struct JointContinuation {
     pub restricted: qvi::AlphaFamily<JointAlphaChart>,
     pub gated: qvi::AlphaFamily<JointAlphaChart>,
     pub exit_tail_solutions: Vec<JointExitTailSolution>,
-    #[serde(skip)]
-    index: std::sync::OnceLock<JointContinuationIndex>,
 }
 #[derive(Debug, Clone)]
 struct JointContinuationIndex {
@@ -564,7 +562,10 @@ struct JointContinuationIndex {
 const JOINT_CONTINUATION_ALGORITHM: &str = "joint-coupled-alpha-fixed-exit-v7";
 /// Numerical completeness of a finite graph cannot manufacture production
 /// qualification for the continuous observed process or the executable exit.
-fn joint_value_qualification_gaps(continuation: Option<&JointContinuation>) -> Vec<&'static str> {
+fn joint_value_qualification_gaps(
+    continuation: Option<&JointContinuation>,
+    index: Option<&JointContinuationIndex>,
+) -> Vec<&'static str> {
     // An exact finite graph has no evaluator/proof for arbitrary live
     // t/X/b/r, no full-law statistical/scope certificate, and no verified
     // first-passage/liquidation state. The terminal g graph is separately
@@ -579,22 +580,14 @@ fn joint_value_qualification_gaps(continuation: Option<&JointContinuation>) -> V
             missing.push("joint_continuation_support");
             missing.push("joint_terminal_execution");
         }
-        Some(continuation) => {
-            if continuation.index.get().is_none() {
+        Some(_) => {
+            if index.is_none() {
                 missing.push("joint_continuation_unvalidated");
             }
-            if continuation
-                .index
-                .get()
-                .is_none_or(|index| !index.terminal_errors_complete)
-            {
+            if index.is_none_or(|index| !index.terminal_errors_complete) {
                 missing.push("joint_terminal_error");
             }
-            if continuation
-                .index
-                .get()
-                .is_none_or(|index| !index.finite_operator_errors_complete)
-            {
+            if index.is_none_or(|index| !index.finite_operator_errors_complete) {
                 missing.push("joint_finite_operator_error");
             }
         }
@@ -623,7 +616,7 @@ pub enum ValueRepresentation {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Artifact {
+pub struct ArtifactData {
     /// Immutable absolute origin of every numerical time coordinate in this
     /// release. Authorization deadlines remain integer absolute nanoseconds.
     pub time_origin_ns: u64,
@@ -680,20 +673,51 @@ pub struct Artifact {
     /// §5.3): absent, no new-risk action is in the certified domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_support: Option<ActionSupportManifest>,
-    /// The artifact's identity hash and its model's version, computed once
-    /// (an installed artifact is never mutated): every decision used to
-    /// serialize and hash the whole artifact and model again, which for a
-    /// multi-megabyte value function costs more than a review interval.
-    /// Ephemeral; never part of release identity or WAL semantics.
+}
+/// Serialized model data with derived caches owned by the same parent.
+/// Any mutable borrow invalidates all derived identities and validation data.
+/// Installed engine states share this object through Arc without cloning it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Artifact {
+    data: ArtifactData,
     #[serde(skip)]
-    pub identity_cache: std::sync::OnceLock<(String, String)>,
-    /// The model the kernel propagates the information state with between
-    /// evidence ([`Artifact::propagation_model`]); derived, ephemeral.
+    identity_cache: std::sync::OnceLock<(String, String)>,
     #[serde(skip)]
-    pub propagation_cache: std::sync::OnceLock<Model>,
-    /// [`Artifact::risk_actions_qualified`], computed once; ephemeral.
+    propagation_cache: std::sync::OnceLock<Model>,
     #[serde(skip)]
-    pub qualified_cache: std::sync::OnceLock<bool>,
+    qualified_cache: std::sync::OnceLock<bool>,
+    #[serde(skip)]
+    joint_index_cache: std::sync::OnceLock<JointContinuationIndex>,
+}
+impl Artifact {
+    pub fn new(data: ArtifactData) -> Self {
+        Self {
+            data,
+            identity_cache: std::sync::OnceLock::new(),
+            propagation_cache: std::sync::OnceLock::new(),
+            qualified_cache: std::sync::OnceLock::new(),
+            joint_index_cache: std::sync::OnceLock::new(),
+        }
+    }
+    fn invalidate(&mut self) {
+        self.identity_cache.take();
+        self.propagation_cache.take();
+        self.qualified_cache.take();
+        self.joint_index_cache.take();
+    }
+}
+impl std::ops::Deref for Artifact {
+    type Target = ArtifactData;
+    fn deref(&self) -> &ArtifactData {
+        &self.data
+    }
+}
+impl std::ops::DerefMut for Artifact {
+    fn deref_mut(&mut self) -> &mut ArtifactData {
+        self.invalidate();
+        &mut self.data
+    }
 }
 /// Decisions before a fixed-T release's value window (final design §4.2,
 /// §7; #110; reviews of #130). The window [start, T] is solved backward
@@ -1207,6 +1231,7 @@ impl JointExitPolicy<'_> {
 const EXIT_TAIL_SCOPE: &str = "joint exit tail stationary-single-branch scope unsupported";
 #[derive(Clone)]
 struct TailEdge {
+    #[cfg(any(test, feature = "offline-model-tools"))]
     probability: f64,
     lower: f64,
     upper: f64,
@@ -1383,6 +1408,7 @@ impl JointExitPolicy<'_> {
                     target
                 };
                 row.push(TailEdge {
+                    #[cfg(any(test, feature = "offline-model-tools"))]
                     probability: outcome.probability / sum,
                     lower: (outcome.probability / upper_sum).next_down().max(0.0),
                     upper: (outcome.probability / lower_sum).next_up(),
@@ -2223,7 +2249,7 @@ impl Artifact {
                     .as_ref()
                     .and_then(|joint| joint.continuation.as_ref())
                     .ok_or(qvi::OUTSIDE_SUPPORT)?;
-                match continuation.index.get() {
+                match self.joint_index_cache.get() {
                     Some(index) => Ok(index.hash.clone()),
                     None => controller::fingerprint(continuation),
                 }
@@ -2473,11 +2499,8 @@ impl Artifact {
         }
         Ok(contract)
     }
-    fn validate_joint_continuation<'a>(
-        &self,
-        runtime: &'a JointRuntime,
-    ) -> Result<&'a JointContinuationIndex> {
-        alpha::validate(self, runtime)
+    fn validate_joint_continuation(&self) -> Result<&JointContinuationIndex> {
+        alpha::validate(self)
     }
     /// Build the same-K guarded policy family outside the hot path. Its
     /// observation operators cover arbitrary masses in each physical chart.
@@ -2586,7 +2609,7 @@ impl Artifact {
             .ok_or("joint order posterior requires execution")?
             .joint_order_bindings(state, &self.binding.features)?;
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
-        if continuation.index.get().is_none() {
+        if self.joint_index_cache.get().is_none() {
             return Err("joint continuation was not validated at installation".into());
         }
         // Initial posterior is part of the compiled release's causal input.
@@ -2609,8 +2632,8 @@ impl Artifact {
     pub fn check_joint_value_support(&self, posterior: &JointPosterior) -> Result<()> {
         let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
-        let index = continuation
-            .index
+        let index = self
+            .joint_index_cache
             .get()
             .ok_or("joint continuation was not validated at installation")?;
         self.model.validate_live_joint(&runtime.law, posterior)?;
@@ -3123,8 +3146,8 @@ impl Artifact {
             return Err("joint Bellman state violates fixed absolute T".into());
         }
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
-        let index = continuation
-            .index
+        let index = self
+            .joint_index_cache
             .get()
             .ok_or("joint continuation was not validated at installation")?;
         let (unconstrained, safe, root) =
@@ -3607,7 +3630,10 @@ impl Artifact {
     }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
         if let Some(joint) = &self.joint {
-            joint_value_qualification_gaps(joint.continuation.as_ref())
+            joint_value_qualification_gaps(
+                joint.continuation.as_ref(),
+                self.joint_index_cache.get(),
+            )
         } else {
             match self.dense_value() {
                 Ok(value) => value.error.unknown_terms(),
@@ -3715,8 +3741,8 @@ impl Artifact {
                 );
             }
         }
-        if let Some(joint) = &self.joint {
-            self.validate_joint_continuation(joint)?;
+        if self.joint.is_some() {
+            self.validate_joint_continuation()?;
         }
         if self.value_terminal_time()? != self.model_time(self.expires_ns)? {
             return Err(
@@ -4001,11 +4027,12 @@ pub(crate) mod runtime_invariants {
             gated: solution,
             initial: terminal_fixture().1,
             exit_tail_solutions: vec![],
-            index: std::sync::OnceLock::new(),
         };
-        let before = controller::fingerprint(&continuation).unwrap();
-        continuation
-            .index
+        let (mut artifact, _) = terminal_fixture();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        let before = controller::fingerprint(&artifact).unwrap();
+        artifact
+            .joint_index_cache
             .set(JointContinuationIndex {
                 full: qvi::SparseIndex::new(),
                 restricted: qvi::SparseIndex::new(),
@@ -4017,19 +4044,101 @@ pub(crate) mod runtime_invariants {
                 hash: "invariant".into(),
             })
             .unwrap();
-        assert_eq!(before, controller::fingerprint(&continuation).unwrap());
+        assert_eq!(before, controller::fingerprint(&artifact).unwrap());
         assert_eq!(
-            joint_value_qualification_gaps(Some(&continuation)),
+            artifact.unknown_value_errors(),
             vec![
                 "joint_continuous_domain",
                 "joint_statistical_scope",
                 "joint_path_risk"
             ]
         );
-        let restored: JointContinuation =
-            serde_json::from_slice(&serde_json::to_vec(&continuation).unwrap()).unwrap();
-        assert!(restored.index.get().is_none());
+        let restored: Artifact =
+            serde_json::from_slice(&serde_json::to_vec(&artifact).unwrap()).unwrap();
+        assert!(restored.joint_index_cache.get().is_none());
         assert_eq!(before, controller::fingerprint(&restored).unwrap());
+    }
+
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
+    fn artifact_mutation_invalidates_parent_owned_caches() {
+        use crate::joint::control::{Action, Command};
+        use crate::joint::market::OrderKey;
+        use std::sync::Arc;
+        let (mut artifact, state) = terminal_fixture();
+        let continuation = artifact
+            .compile_joint_continuation(state.time, &state)
+            .unwrap();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        artifact.validate_joint_continuation().unwrap();
+        let wire = serde_json::to_vec(&artifact).unwrap();
+        let identity = artifact.identity().unwrap();
+        assert!(artifact.risk_actions_qualified().unwrap());
+        artifact.propagation_model();
+        assert_eq!(wire, serde_json::to_vec(&artifact).unwrap());
+        assert!(artifact.joint_index_cache.get().is_some());
+
+        let original = Arc::new(artifact);
+        let mut copy = original.clone();
+        Arc::make_mut(&mut copy).model.calibration_version = "changed-law".into();
+        assert!(copy.identity_cache.get().is_none());
+        assert!(copy.propagation_cache.get().is_none());
+        assert!(copy.qualified_cache.get().is_none());
+        assert!(copy.joint_index_cache.get().is_none());
+        assert_eq!(original.identity().unwrap(), identity);
+        assert_eq!(serde_json::to_vec(original.as_ref()).unwrap(), wire);
+        assert_ne!(copy.identity().unwrap(), identity);
+        assert_eq!(
+            copy.identity().unwrap().0,
+            controller::fingerprint(copy.as_ref()).unwrap()
+        );
+        assert!(copy.check_joint_value_support(&state).is_err());
+        assert!(copy.validate_joint_continuation().is_err());
+
+        // Inserting a continuation previously validated in another parent
+        // cannot transfer its index or bypass the new parent's model contract.
+        Arc::make_mut(&mut copy)
+            .joint
+            .as_mut()
+            .unwrap()
+            .continuation = original.joint.as_ref().unwrap().continuation.clone();
+        assert!(copy.joint_index_cache.get().is_none());
+        assert!(copy.validate_joint_continuation().is_err());
+        assert!(copy.risk_actions_qualified().unwrap());
+        Arc::make_mut(&mut copy).model.modes[0].flows[0]
+            .plan
+            .commands
+            .push(Command {
+                id: 1,
+                after_ack: vec![],
+                action: Action::Post {
+                    key: OrderKey {
+                        id: 1,
+                        generation: 1,
+                    },
+                    side: 1,
+                    price: 100,
+                    lots: 1,
+                },
+            });
+        assert!(!copy.risk_actions_qualified().unwrap());
+        assert!(original.risk_actions_qualified().unwrap());
+
+        // A single-owner Arc also goes through the mutable-borrow invalidator.
+        copy.propagation_model();
+        Arc::make_mut(&mut copy).model.modes[0].flows[0].drift[0].intercept = 3.0;
+        assert!(copy.propagation_cache.get().is_none());
+        assert_eq!(
+            copy.propagation_model().modes[0].flows[0].drift[0].intercept,
+            3.0
+        );
+        let restored: Artifact = serde_json::from_slice(&wire).unwrap();
+        assert!(restored.identity_cache.get().is_none());
+        assert!(restored.propagation_cache.get().is_none());
+        assert!(restored.qualified_cache.get().is_none());
+        assert!(restored.joint_index_cache.get().is_none());
+        assert_eq!(restored.identity().unwrap(), identity);
+        assert!(restored.check_joint_value_support(&state).is_err());
     }
 
     #[test]
@@ -4256,7 +4365,7 @@ pub(crate) mod runtime_invariants {
             },
         };
         (
-            Artifact {
+            Artifact::new(ArtifactData {
                 time_origin_ns: 0,
                 joint: Some(JointRuntime {
                     price_atoms_per_tick: 1,
@@ -4289,10 +4398,7 @@ pub(crate) mod runtime_invariants {
                 maximum_review_seconds: 0.5,
                 far_horizon: None,
                 action_support: None,
-                identity_cache: std::sync::OnceLock::new(),
-                propagation_cache: std::sync::OnceLock::new(),
-                qualified_cache: std::sync::OnceLock::new(),
-            },
+            }),
             posterior,
         )
     }
@@ -4345,6 +4451,7 @@ pub(crate) mod runtime_invariants {
         });
         runtime.exit.as_mut().unwrap().dispose_until = 1.0;
         runtime.exit.as_mut().unwrap().options.end = 1.0;
+        let runtime = artifact.joint.as_ref().unwrap();
         let state = artifact
             .model
             .joint_prior(
@@ -4518,14 +4625,14 @@ pub(crate) mod runtime_invariants {
         artifact.joint.as_mut().unwrap().continuation = Some(continuation);
         let runtime = artifact.joint.as_ref().unwrap();
         let continuation = runtime.continuation.as_ref().unwrap();
-        let index = artifact.validate_joint_continuation(runtime).unwrap();
+        let index = artifact.validate_joint_continuation().unwrap();
         let (full, _, _) =
             alpha::evaluate(&artifact, runtime, continuation, index, &state).unwrap();
         assert!(full.value < 0.0);
         assert!(full.error.is_none());
         assert!(!index.finite_operator_errors_complete && index.terminal_errors_complete);
         assert!(
-            joint_value_qualification_gaps(Some(continuation))
+            joint_value_qualification_gaps(Some(continuation), artifact.joint_index_cache.get())
                 .contains(&"joint_finite_operator_error")
         );
     }
@@ -4542,9 +4649,7 @@ pub(crate) mod runtime_invariants {
                 .is_some_and(|t| t.coefficients.iter().any(|v| *v < 0.0))
         }));
         artifact.joint.as_mut().unwrap().continuation = Some(continuation);
-        artifact
-            .validate_joint_continuation(artifact.joint.as_ref().unwrap())
-            .unwrap();
+        artifact.validate_joint_continuation().unwrap();
         artifact
             .joint
             .as_mut()
@@ -4554,11 +4659,7 @@ pub(crate) mod runtime_invariants {
             .unwrap()
             .exit_tail_solutions
             .clear();
-        assert!(
-            artifact
-                .validate_joint_continuation(artifact.joint.as_ref().unwrap())
-                .is_err()
-        );
+        assert!(artifact.validate_joint_continuation().is_err());
     }
 
     #[test]
@@ -4602,9 +4703,7 @@ pub(crate) mod runtime_invariants {
                 .any(|n| n.time == 2.0 && n.terminal.is_some())
         );
         artifact.joint.as_mut().unwrap().continuation = Some(continuation);
-        artifact
-            .validate_joint_continuation(artifact.joint.as_ref().unwrap())
-            .unwrap();
+        artifact.validate_joint_continuation().unwrap();
         let mut wire = serde_json::to_value(
             artifact
                 .joint
@@ -4623,11 +4722,7 @@ pub(crate) mod runtime_invariants {
             .unwrap();
         terminal["terminal"]["coefficients"][0] = serde_json::json!(1.0);
         artifact.joint.as_mut().unwrap().continuation = Some(serde_json::from_value(wire).unwrap());
-        assert!(
-            artifact
-                .validate_joint_continuation(artifact.joint.as_ref().unwrap())
-                .is_err()
-        );
+        assert!(artifact.validate_joint_continuation().is_err());
     }
 
     #[cfg(feature = "offline-model-tools")]
@@ -4646,7 +4741,7 @@ pub(crate) mod runtime_invariants {
         artifact.joint.as_mut().unwrap().continuation = Some(continuation);
         let runtime = artifact.joint.as_ref().unwrap();
         let continuation = runtime.continuation.as_ref().unwrap();
-        let index = artifact.validate_joint_continuation(runtime).unwrap();
+        let index = artifact.validate_joint_continuation().unwrap();
         let identity = controller::fingerprint(continuation).unwrap();
         let nodes = continuation.full.nodes().len();
         for weight in [0.12345, 0.5, 0.98765, 0.0] {

@@ -7,6 +7,7 @@
 - 审查基线 HEAD 为 5ca348292f7e6221bcb4f99f0a3462f71316572f，提交说明为 merge: integrate PR145 mathematical and causal observation fixes。#145 的既有修复已进入本地集成基线；不能继续写成全部未合并。
 - 已推送实现包含 `53f24463…`、`0e17025f6c067d1fceb894925a70e5422197e45e` 与 `84dcc9b0813eb115edcdcf2b2089af2876a822bb`。`a5b16861386cf20fb267ef496309a934820e0322` 已推送；后续连续演化接线与条件区间核心见 [本批核验](evidence/2026-11-16-hybrid-cell-checks.md)。此前将生产 JointContinuation 迁移为同核 guarded alpha family，证据见 [联合信念求值记录](evidence/2026-11-16-alpha-family-checks.md)。#107 仍 OPEN；PR #145 仍 OPEN/CONFLICTING；本地集成不表示该远端 PR 已合并。统一交付仍在草稿 PR #146。
 - **最终设计 §16 尚未全部闭合。** 联合核、固定 T/g、有限可计算续值、事实/账务/恢复和发布保护已实质改进；连续域、未来统计/动作支持、完整路径风险、一般退出以及最新目标机与经济证据仍有明确缺口。
+- 已推送 `5047844` 修复连续演化接线；随后 Artifact 派生缓存改为父对象私有、任意可变借用统一失效，证据见 [缓存核验](evidence/2026-11-16-artifact-cache-checks.md)。
 - 当前普通新增风险仍被真实资格检查拒绝。ModelUnavailable 是对缺失证据的正确处置，不能被计作“整个生产系统已完成”。
 
 ## 2. 当前代码能力与剩余验收

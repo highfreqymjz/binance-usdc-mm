@@ -323,14 +323,11 @@ pub(super) fn compile(
         restricted,
         gated,
         exit_tail_solutions: tail_cache.into_inner().into_values().collect(),
-        index: std::sync::OnceLock::new(),
     })
 }
 
-pub(super) fn validate<'a>(
-    artifact: &Artifact,
-    runtime: &'a JointRuntime,
-) -> Result<&'a JointContinuationIndex> {
+pub(super) fn validate(artifact: &Artifact) -> Result<&JointContinuationIndex> {
+    let runtime = artifact.joint.as_ref().ok_or("joint runtime missing")?;
     let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
     if continuation.algorithm != JOINT_CONTINUATION_ALGORITHM
         || continuation.contract_sha256 != artifact.joint_contract_hash(runtime)?
@@ -450,13 +447,13 @@ pub(super) fn validate<'a>(
         terminal_errors_complete,
         hash: controller::fingerprint(continuation)?,
     };
-    if let Some(existing) = continuation.index.get() {
+    if let Some(existing) = artifact.joint_index_cache.get() {
         if existing.hash != index.hash {
             return Err("immutable joint continuation changed after validation".into());
         }
         return Ok(existing);
     }
-    Ok(continuation.index.get_or_init(|| index))
+    Ok(artifact.joint_index_cache.get_or_init(|| index))
 }
 
 pub(super) fn locate(
