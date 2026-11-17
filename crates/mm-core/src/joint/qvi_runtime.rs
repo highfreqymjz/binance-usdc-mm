@@ -1033,6 +1033,60 @@ impl Proposal {
         }
     }
 }
+/// Physical path resources of the actual account (final design §6.5): the
+/// trading wealth at the official mark, the reconciled position and, under
+/// the venue's isolated margin law, the position's own margin buffer
+/// (isolatedWallet + unrealized − maintenance). Holding age and exposure
+/// before this state are unknown, never zero.
+pub fn account_path_risk(
+    contract: &crate::risk::PathRiskContract,
+    state: &EngineState,
+    at_seconds: f64,
+) -> Result<crate::risk::PathRiskState> {
+    let health = state
+        .health
+        .as_ref()
+        .ok_or("path risk requires reconciled account health")?;
+    if health.reconciled_position != state.ledger.position {
+        return Err("path risk: account position not reconciled with the ledger".into());
+    }
+    let wealth = state
+        .ledger
+        .trading_wealth(health.mark_price, state.config.contract.money_decimals)?;
+    let margin_buffer = match &contract.isolated_margin {
+        None => None,
+        Some(law) => {
+            let own = health
+                .position_equity
+                .ok_or("isolated margin law on a cross-margined account")?;
+            let notional = state.config.contract.notional(
+                health.mark_price,
+                state
+                    .ledger
+                    .position
+                    .checked_abs()
+                    .ok_or("position overflow")?,
+            )?;
+            let maintenance = crate::risk::maintenance(notional, &law.brackets)?;
+            Some(contract.money_interval(
+                own.checked_sub(maintenance)
+                    .ok_or("margin buffer overflow")?,
+            )?)
+        }
+    };
+    crate::risk::PathRiskState::new(
+        contract,
+        crate::risk::PathRiskInitial {
+            at_seconds,
+            quantity_atoms: state.ledger.position,
+            wealth: contract.money_interval(wealth)?,
+            holding_age_seconds: None,
+            exposure_atom_seconds: None,
+            margin_buffer,
+        },
+    )
+}
+
 pub fn mode_signature(state: &EngineState) -> Result<String> {
     let orders: Vec<_> = state
         .orders
@@ -2682,7 +2736,14 @@ impl Artifact {
             .ok_or("joint order posterior requires execution")?
             .joint_order_bindings(state, &self.binding.features)?;
         if let Some(window) = &runtime.rooted_window {
-            return self.joint_initialize_rooted(runtime, window, information, &order_keys, time);
+            return self.joint_initialize_rooted(
+                runtime,
+                window,
+                state,
+                information,
+                &order_keys,
+                time,
+            );
         }
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
         if self.joint_index_cache.get().is_none() {
@@ -2718,6 +2779,7 @@ impl Artifact {
         &self,
         runtime: &JointRuntime,
         window: &RootedWindowContract,
+        state: &EngineState,
         information: &qvi::State,
         order_keys: &[Option<super::belief_qvi::JointOrderBinding>],
         time: f64,
@@ -2755,9 +2817,14 @@ impl Artifact {
                 branch.state.coordinates = coordinates;
                 let theta = branch.theta.clone();
                 branch.set_theta(theta)?;
-                if let Some(risk) = &mut branch.path_risk {
-                    risk.at_seconds = time;
-                }
+                // Physical resources come from the account now, never the
+                // seed's: wealth, position and margin may all have moved.
+                branch.path_risk = runtime
+                    .law
+                    .path_risk
+                    .as_ref()
+                    .map(|contract| account_path_risk(contract, state, time))
+                    .transpose()?;
             }
             let known = self.model.known_projection(&p)?;
             self.model.set_known_projection(&mut p, &known)?;
@@ -3932,7 +3999,15 @@ impl Artifact {
             if let Some(window) = &joint.rooted_window {
                 // The window is solved from the live state, so arbitrary
                 // t/X/b/r is in scope; what remains open is listed here.
-                let mut missing = vec!["joint_statistical_scope", "joint_path_risk"];
+                let mut missing = vec!["joint_statistical_scope"];
+                // With a path contract every branch carries its physical
+                // resources and the window gate checks them; liquidation
+                // after a margin crossing, ADL and the delayed, failed and
+                // unnotified exit branches after T are not yet closed.
+                if joint.law.path_risk.is_none() {
+                    missing.push("joint_path_risk");
+                }
+                missing.push("joint_adl_and_exit_branches");
                 if window.value_rate_upper.is_none() {
                     missing.push("joint_window_continuation_rate");
                 }
@@ -4903,6 +4978,7 @@ pub(crate) mod runtime_invariants {
             time_origin_ns: 0,
             initial_cash_product_atoms: 100,
             money_decimals: 2,
+            isolated_margin: None,
         });
         let g = risk_bound.approved_exit_policy_identity().unwrap();
         risk_bound

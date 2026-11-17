@@ -204,6 +204,7 @@ pub struct DeterministicPathEnclosure {
     endpoint_wealth: crate::risk::PathInterval,
     whole_path_wealth: crate::risk::PathInterval,
     whole_path_margin: Option<crate::risk::PathInterval>,
+    endpoint_margin: Option<crate::risk::PathInterval>,
     endpoint_coordinates: Vec<crate::risk::PathInterval>,
     numerical_endpoint: Vec<f64>,
 }
@@ -222,6 +223,9 @@ impl DeterministicPathEnclosure {
     }
     pub(crate) fn whole_path_margin(&self) -> Option<crate::risk::PathInterval> {
         self.whole_path_margin
+    }
+    pub(crate) fn endpoint_margin(&self) -> Option<crate::risk::PathInterval> {
+        self.endpoint_margin
     }
     pub(crate) fn endpoint_coordinates(&self) -> &[crate::risk::PathInterval] {
         &self.endpoint_coordinates
@@ -244,6 +248,9 @@ pub struct DeterministicPathInput<'a> {
     pub mark_wealth: Option<&'a super::belief_qvi::JointMarkWealth>,
     pub initial: &'a crate::risk::PathRiskState,
     pub end_seconds: f64,
+    /// The path contract; its isolated margin law (if any) maps the same
+    /// mark tube to the exchange margin buffer.
+    pub contract: Option<&'a crate::risk::PathRiskContract>,
 }
 /// Enclose a deterministic locally Lipschitz segment of the actual joint flow.
 /// A Picard inclusion establishes a physical state tube over the entire time
@@ -269,6 +276,7 @@ pub fn enclose_deterministic_path(
         mark_wealth,
         initial,
         end_seconds,
+        contract,
     } = input;
     let dimension = coordinates.len();
     if physical_axis_start > dimension
@@ -450,16 +458,41 @@ pub fn enclose_deterministic_path(
     }
     let endpoint_wealth = add_interval(initial.wealth, endpoint_delta)?;
     let whole_path_wealth = add_interval(initial.wealth, path_delta)?;
+    // The exchange margin path on the same mark tube, when the contract
+    // carries the venue's isolated margin law and the start buffer is known.
+    let (whole_path_margin, endpoint_margin) = match (
+        contract.and_then(|c| c.isolated_margin.as_ref().map(|law| (c, law))),
+        initial.margin_buffer,
+        mark_wealth,
+    ) {
+        _ if end_seconds == initial.at_seconds => (initial.margin_buffer, initial.margin_buffer),
+        (Some((contract, law)), Some(margin), Some(mark)) => (
+            Some(law.segment_margin(
+                contract,
+                initial.quantity_atoms,
+                margin,
+                start[mark.mark_axis],
+                tube[mark.mark_axis],
+                path_delta,
+            )?),
+            Some(law.segment_margin(
+                contract,
+                initial.quantity_atoms,
+                margin,
+                start[mark.mark_axis],
+                endpoint[mark.mark_axis],
+                endpoint_delta,
+            )?),
+        ),
+        _ => (None, None),
+    };
     Ok(Some(DeterministicPathEnclosure {
         initial: initial.clone(),
         end_seconds,
         endpoint_wealth,
         whole_path_wealth,
-        whole_path_margin: if end_seconds == initial.at_seconds {
-            initial.margin_buffer
-        } else {
-            None
-        },
+        whole_path_margin,
+        endpoint_margin,
         endpoint_coordinates: endpoint,
         numerical_endpoint: coordinates
             .iter()

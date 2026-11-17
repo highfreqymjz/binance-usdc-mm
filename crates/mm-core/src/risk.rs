@@ -196,7 +196,7 @@ pub fn expected_shortfall(losses: &[(f64, f64)], alpha: f64) -> Result<f64> {
     }
     Ok(es)
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bracket {
     pub floor: i128,
     pub cap: i128,
@@ -248,10 +248,115 @@ pub struct PathRiskContract {
     pub time_origin_ns: u64,
     pub initial_cash_product_atoms: i128,
     pub money_decimals: u8,
+    /// Exchange margin law of a Binance ISOLATED position (final design
+    /// §4.4, §6.5). None: the margin path is unknown after every positive
+    /// duration and every jump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_margin: Option<IsolatedMarginLaw>,
+}
+
+/// Binance ISOLATED margin with automatic margin addition off (verified by
+/// `binance_mode`): on a segment with no fill, fee, funding or transfer the
+/// isolated wallet is constant, so the position's margin buffer
+///
+///   B(M) = isolatedWallet + q·(M − entry)·multiplier − MM(|q|·M·multiplier)
+///
+/// changes from an observed B(M0) by exactly the unrealized-PnL change minus
+/// the maintenance change, with MM the venue's bracket schedule. Every
+/// quantity here comes from the exchange (leverageBracket, contract units).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolatedMarginLaw {
+    pub brackets: Vec<Bracket>,
+    /// Price atoms of one model tick (the mark coordinate's unit).
+    pub price_atoms_per_tick: i64,
+    /// Money atoms per (price atom × quantity atom), as an exact ratio.
+    pub notional_multiplier: i128,
+}
+impl IsolatedMarginLaw {
+    pub fn validate(&self) -> Result<()> {
+        maintenance(0, &self.brackets)?;
+        if self.price_atoms_per_tick <= 0 || self.notional_multiplier <= 0 {
+            return Err("invalid isolated margin law".into());
+        }
+        Ok(())
+    }
+    /// Exact range of the maintenance margin (money atoms) of |q| over every
+    /// mark in `mark` (ticks). The schedule is nondecreasing on each bracket,
+    /// so its extremes on the interval are at the interval and bracket ends.
+    fn maintenance_range(&self, quantity_atoms: i64, mark: PathInterval) -> Result<(i128, i128)> {
+        mark.validate()?;
+        if !(mark.lower > 0.0) {
+            return Err("isolated margin mark outside positive prices".into());
+        }
+        let quantity = i128::from(quantity_atoms).abs();
+        let atoms = |ticks: f64, up: bool| -> Result<i128> {
+            let raw = ticks * self.price_atoms_per_tick as f64;
+            let raw = if up {
+                raw.next_up().ceil()
+            } else {
+                raw.next_down().floor()
+            };
+            if !raw.is_finite() || raw < 0.0 || raw > i64::MAX as f64 {
+                return Err("isolated margin price outside exact range".into());
+            }
+            Ok(raw as i128)
+        };
+        let notional = |price: i128| -> Result<i128> {
+            price
+                .checked_mul(quantity)
+                .and_then(|n| n.checked_mul(self.notional_multiplier))
+                .ok_or_else(|| "isolated margin notional overflow".into())
+        };
+        let low = notional(atoms(mark.lower, false)?)?;
+        let high = notional(atoms(mark.upper, true)?)?;
+        let mut candidates = vec![low, high];
+        for bracket in &self.brackets {
+            if bracket.cap <= low || bracket.floor > high {
+                continue;
+            }
+            candidates.push(bracket.floor.max(low));
+            candidates.push((bracket.cap - 1).min(high));
+        }
+        let mut range: Option<(i128, i128)> = None;
+        for n in candidates {
+            let m = maintenance(n, &self.brackets)?;
+            range = Some(range.map_or((m, m), |(lo, hi)| (lo.min(m), hi.max(m))));
+        }
+        range.ok_or_else(|| "empty isolated maintenance range".into())
+    }
+    /// Margin buffer over a no-jump segment: the observed start buffer plus
+    /// the equity change on the segment (`equity_delta`, the same mark-PnL
+    /// and cash enclosure K books), minus the maintenance change from the
+    /// start marks to `marks`.
+    pub(crate) fn segment_margin(
+        &self,
+        contract: &PathRiskContract,
+        quantity_atoms: i64,
+        start_margin: PathInterval,
+        start_mark: PathInterval,
+        marks: PathInterval,
+        equity_delta: PathInterval,
+    ) -> Result<PathInterval> {
+        let (start_low, start_high) = self.maintenance_range(quantity_atoms, start_mark)?;
+        let (low, high) = self.maintenance_range(quantity_atoms, marks)?;
+        let change = PathInterval {
+            lower: contract
+                .money(low.checked_sub(start_high).ok_or("maintenance overflow")?)?
+                .lower,
+            upper: contract
+                .money(high.checked_sub(start_low).ok_or("maintenance overflow")?)?
+                .upper,
+        };
+        sub_interval(add_interval(start_margin, equity_delta)?, change)
+    }
 }
 impl PathRiskContract {
     pub fn validate(&self) -> Result<()> {
         self.mandate.complete()?;
+        if let Some(law) = &self.isolated_margin {
+            law.validate()?;
+        }
         if self.money_decimals > crate::RESIDUAL_DECIMALS
             || self.initial_cash_product_atoms <= 0
             || self
@@ -270,6 +375,10 @@ impl PathRiskContract {
             "{:x}",
             Sha256::digest(serde_json::to_vec(self).map_err(|e| e.to_string())?)
         ))
+    }
+    /// Money atoms of the settlement currency as an outward interval.
+    pub fn money_interval(&self, atoms: i128) -> Result<PathInterval> {
+        self.money(atoms)
     }
     fn money(&self, atoms: i128) -> Result<PathInterval> {
         ratio_interval(atoms, 10u128.pow(u32::from(self.money_decimals)))
@@ -727,7 +836,20 @@ impl PathRiskState {
         next.physical_coordinate_tube = Some(enclosure.endpoint_coordinates().to_vec());
         next.physical_coordinate_reference = Some(enclosure.numerical_endpoint().to_vec());
         next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
-        next.margin_buffer = enclosure.whole_path_margin();
+        next.margin_buffer = enclosure.endpoint_margin();
+        if let Some(path) = enclosure.whole_path_margin() {
+            // The whole tube, not only the endpoint: a definite crossing
+            // latches at the segment start; a possible one stays Unknown.
+            if path.upper <= 0.0 {
+                next.latch(PathRiskBoundary::Margin, start);
+            } else if path.lower <= 0.0 {
+                next.boundary_unknown = true;
+            }
+            next.minimum_margin_upper = Some(
+                next.minimum_margin_upper
+                    .map_or(path.upper, |old| old.min(path.upper)),
+            );
+        }
         if next.at_seconds > start && next.margin_buffer.is_none() {
             // A physical wealth tube cannot substitute for an account margin
             // path law. An initial observation does not certify a positive interval.
@@ -855,6 +977,7 @@ mod path_risk_tests {
             time_origin_ns: 0,
             initial_cash_product_atoms: 10_000,
             money_decimals: 2,
+            isolated_margin: None,
         }
     }
     fn initial() -> PathRiskInitial {
@@ -1024,6 +1147,7 @@ mod path_risk_tests {
                 }),
                 initial: state,
                 end_seconds: end,
+                contract: None,
             },
         )
         .unwrap()

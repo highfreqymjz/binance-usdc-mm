@@ -2027,6 +2027,19 @@ impl State {
             {
                 return Err("joint physical risk contract differs from current account mandate, money units or fixed T".into());
             }
+            if let Some(law) = &risk.isolated_margin {
+                let contract = &self.config.contract;
+                if law.brackets != contract.maintenance
+                    || law.price_atoms_per_tick != contract.units().tick
+                    || law.notional_multiplier != contract.notional_multiplier()?
+                    || self
+                        .health
+                        .as_ref()
+                        .is_some_and(|h| h.position_equity.is_none())
+                {
+                    return Err("joint isolated margin law differs from the venue contract or the account is not isolated".into());
+                }
+            }
         }
         if artifact.joint.is_some()
             && let Some(approved) = &self.config.mandate.exit_policy
