@@ -561,7 +561,7 @@ struct JointContinuationIndex {
     terminal_errors_complete: bool,
     hash: String,
 }
-const JOINT_CONTINUATION_ALGORITHM: &str = "joint-guarded-alpha-fixed-exit-v6";
+const JOINT_CONTINUATION_ALGORITHM: &str = "joint-coupled-alpha-fixed-exit-v7";
 /// Numerical completeness of a finite graph cannot manufacture production
 /// qualification for the continuous observed process or the executable exit.
 fn joint_value_qualification_gaps(continuation: Option<&JointContinuation>) -> Vec<&'static str> {
@@ -1059,8 +1059,10 @@ impl qvi::InformationModel for Versioned<'_> {
     }
 }
 type ExitKey = (u64, Vec<u8>);
+#[cfg(feature = "offline-model-tools")]
 type ExitTailSolutions = std::collections::BTreeMap<ExitKey, JointExitTailSolution>;
 enum JointTailValues<'a> {
+    #[cfg(feature = "offline-model-tools")]
     Build(&'a std::cell::RefCell<ExitTailSolutions>),
     Verified(&'a std::collections::BTreeMap<ExitKey, qvi::SparseTerminal>),
 }
@@ -1512,6 +1514,7 @@ impl JointExitPolicy<'_> {
         }
         Ok(bound)
     }
+    #[cfg(any(test, feature = "offline-model-tools"))]
     fn build_tail(&self, state: &JointPosterior) -> Result<JointExitTailSolution> {
         let graph = self.tail_graph(state)?;
         let (steps, survival, resolvent) = self.tail_resolvent(&graph)?;
@@ -1616,6 +1619,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
                     .get(&key)
                     .cloned()
                     .ok_or_else(|| qvi::OUTSIDE_SUPPORT.into()),
+                #[cfg(feature = "offline-model-tools")]
                 JointTailValues::Build(cache) => {
                     if let Some(solution) = cache.borrow().get(&key) {
                         return Ok(qvi::SparseTerminal {
@@ -2524,15 +2528,11 @@ impl Artifact {
         );
         Ok(self.identity_cache.get_or_init(|| computed).clone())
     }
-    /// Point-event propagation for the joint split uses the same derived
-    /// model as JointKernel control: continuous drift, diffusion and running
-    /// wealth are applied exactly once by condition_joint_features afterward.
-    /// Dense mathematics diagnostics retain their own feature-rule behavior.
+    /// Dense mathematics diagnostics use their feature observation rules.
+    /// Production joint evidence goes through condition_joint_observation,
+    /// where continuous and point dynamics advance within the same step.
     pub fn propagation_model(&self) -> &Model {
         self.propagation_cache.get_or_init(|| {
-            if self.joint.is_some() {
-                return self.model.joint_point_model();
-            }
             let mut model = self.model.clone();
             let offset = model.hidden_states - 1;
             let rules = self.observation_rules();
@@ -2617,31 +2617,48 @@ impl Artifact {
         alpha::locate(self, runtime, continuation, index, posterior)?;
         Ok(())
     }
-    /// Apply the finite continuous piece of the same joint K after point
-    /// filtering. Only the source's newly received market coordinates enter
-    /// the likelihood; private/silent batches do not observe stale snapshots.
-    /// Exact finite atoms are deliberately not a continuous-density claim.
-    pub fn condition_joint_features(
+    /// One joint evidence update, including continuous evolution, point
+    /// survival/receipt and the source-specific endpoint projection. There is
+    /// no separate whole-interval diffusion after the event likelihood.
+    pub(crate) fn condition_joint_observation(
         &self,
         state: &EngineState,
-        posterior: &mut JointPosterior,
-        delivered: &Delivered,
-        observation: &JointObservation,
+        prior: &JointPosterior,
         flow: &str,
-        prior_time: f64,
-    ) -> Result<f64> {
+        observation: &JointObservation,
+        known_mode: usize,
+        observed: &[(usize, f64)],
+    ) -> Result<super::belief_qvi::JointTransition> {
         let runtime = self
             .joint
             .as_ref()
             .ok_or("joint runtime contract missing")?;
-        let prior_ns = super::belief_qvi::model_instant_ns(self.time_origin_ns, prior_time)?;
-        let dt = delivered
-            .received_ns
-            .checked_sub(prior_ns)
-            .ok_or("joint feature evidence moves backward")? as f64
-            / 1e9;
-        if posterior.time != self.model_time(delivered.received_ns)?
-            || posterior.time != delivered.time
+        self.joint_kernel(runtime)
+            .condition_received_with_projection(
+                prior,
+                flow,
+                observation,
+                self.time_origin_ns,
+                known_mode,
+                observed,
+                |posterior| {
+                    self.execution
+                        .as_ref()
+                        .ok_or("joint observation lacks execution catalog")?
+                        .bind_joint_orders(state, &self.binding.features, posterior)
+                },
+            )
+    }
+    /// Extract only coordinates made available by this source receipt. This
+    /// function reads canonical facts without modifying the joint posterior;
+    /// private/silent batches do not observe stale public snapshots.
+    pub(crate) fn received_joint_coordinates(
+        &self,
+        state: &EngineState,
+        delivered: &Delivered,
+        observation: &JointObservation,
+    ) -> Result<Vec<(usize, f64)>> {
+        if delivered.time != self.model_time(delivered.received_ns)?
             || observation.receive_ns() != delivered.received_ns
             || self.binding.observation.len() != self.binding.features.len()
         {
@@ -2701,11 +2718,7 @@ impl Artifact {
                 }
             }
         }
-        let transition = self
-            .joint_kernel(runtime)
-            .condition_continuous(posterior, flow, dt, &observed)?;
-        *posterior = transition.posterior;
-        Ok(transition.log_likelihood)
+        Ok(observed)
     }
     /// A known-state carrier for canonical execution matching. Physical
     /// inventory, wealth and resources remain in the joint branches and are

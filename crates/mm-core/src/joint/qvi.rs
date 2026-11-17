@@ -6,6 +6,8 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
+pub mod cell_enclosure;
+
 /// Error of an interpolation at a finite state outside the mesh range.
 pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";
 /// Error of a value lookup at a time outside the released slices.
@@ -2613,6 +2615,7 @@ struct CachedNode {
 /// One outcome of a same-time intervention, checked and located on the
 /// mesh: its interpolation stencil, or off the mesh where the model lets the
 /// action be dropped there.
+#[cfg(any(feature = "offline-model-tools", test))]
 enum PreparedOutcome {
     OnMesh {
         probability: f64,
@@ -2623,6 +2626,7 @@ enum PreparedOutcome {
 }
 /// A node's same-time intervention with every outcome prepared (law,
 /// normalization and rank checked once).
+#[cfg(any(feature = "offline-model-tools", test))]
 struct PreparedIntervention {
     outcomes: Vec<PreparedOutcome>,
 }

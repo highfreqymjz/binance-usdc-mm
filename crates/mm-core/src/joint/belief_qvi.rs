@@ -7,6 +7,7 @@ use super::{
     qvi::{self, Flow, InformationModel, Intervention, Jump, State},
 };
 mod alpha;
+mod evolution;
 pub use alpha::JointAlphaChart;
 
 use crate::Result;
@@ -3438,8 +3439,8 @@ fn compact_joint_branches(branches: &mut Vec<JointBranch>, maximum: usize) -> Re
 
 impl Model {
     /// The point-event part of the same generator used by JointKernel's
-    /// positive split. Runtime filtering uses this identical decomposition;
-    /// drift, covariance and running wealth belong to condition_continuous.
+    /// positive split. Runtime filtering interleaves this point operator with
+    /// continuous drift/covariance/wealth at each propagation substep.
     /// Physical and observation jump kernels, resets and rewards are kept.
     pub fn joint_point_model(&self) -> Self {
         let mut point_model = self.clone();
@@ -3913,6 +3914,37 @@ impl Model {
         known_mode: usize,
         options: &Propagation,
     ) -> Result<JointTransition> {
+        self.condition_joint_with_evolution(
+            law,
+            prior,
+            flow,
+            observation,
+            time_origin_ns,
+            known_mode,
+            |end, duration, unobserved| {
+                if unobserved {
+                    self.joint_unobserved_duration(law, prior, flow, end, duration, options)
+                } else {
+                    self.joint_survive_duration(law, prior, flow, end, duration, options)
+                }
+            },
+        )
+    }
+    // Keep evidence identity, duplicate handling, and authoritative event
+    // conditioning common to the finite point and hybrid propagation paths.
+    fn condition_joint_with_evolution<F>(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        flow: &str,
+        observation: &JointObservation,
+        time_origin_ns: u64,
+        known_mode: usize,
+        evolve: F,
+    ) -> Result<JointTransition>
+    where
+        F: FnOnce(f64, f64, bool) -> Result<JointTransition>,
+    {
         law.validate(self)?;
         self.validate_joint(law, prior)?;
         let end = model_time(time_origin_ns, observation.receive_ns())?;
@@ -3991,11 +4023,11 @@ impl Model {
         let duration = duration_ns as f64 / 1_000_000_000.0;
         // A reconciliation request is exogenous to delivery time. Its interval
         // carries no no-message evidence while source coverage is unknown.
-        let mut transition = if matches!(observation, JointObservation::Reconciliation { .. }) {
-            self.joint_unobserved_duration(law, prior, flow, end, duration, options)?
-        } else {
-            self.joint_survive_duration(law, prior, flow, end, duration, options)?
-        };
+        let mut transition = evolve(
+            end,
+            duration,
+            matches!(observation, JointObservation::Reconciliation { .. }),
+        )?;
         let posterior = &mut transition.posterior;
         match observation {
             JointObservation::Side { .. } => {}
@@ -5183,6 +5215,28 @@ impl JointKernel<'_> {
         let mut groups: std::collections::BTreeMap<Vec<u64>, (Vec<f64>, Vec<JointBranch>)> =
             std::collections::BTreeMap::new();
         for branch in &state.branches {
+            if dt == 0.0 {
+                // Endpoint disintegration is the identity physical operator:
+                // do not split a conditional theta group, evaluate unneeded
+                // evolution coefficients, or alter wealth at zero duration.
+                let observed: Vec<_> = axes
+                    .iter()
+                    .map(|axis| {
+                        let value = branch.state.coordinates[*axis];
+                        if value == 0.0 { 0.0 } else { value }
+                    })
+                    .collect();
+                let key = observed.iter().map(|value| value.to_bits()).collect();
+                groups
+                    .entry(key)
+                    .or_insert_with(|| (observed, Vec::new()))
+                    .1
+                    .push(branch.clone());
+                if groups.len() > self.law.maximum_observations {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                continue;
+            }
             for (hidden, probability) in self
                 .model
                 .probabilities(&branch.state)?
@@ -5859,6 +5913,132 @@ mod joint_notification_invariants {
         (model, law, prior, propagation)
     }
     #[test]
+    fn hybrid_evolution_recomputes_hazard_after_continuous_motion() {
+        let (mut model, law, prior, propagation) = fixture();
+        for mode in &mut model.modes {
+            mode.flows[0].drift[0] = scalar(1.0);
+        }
+        model.modes[0].flows[0].observations[0].kernel[0][0] = Affine {
+            intercept: 0.0,
+            coefficients: vec![1.0],
+            nonlinear: vec![],
+        };
+        let kernel = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 0.01,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![0],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        let observation = JointObservation::Side {
+            identity: ObservationIdentity {
+                receive_ns: 20_000_000,
+                ..identity(1)
+            },
+        };
+        let result = kernel
+            .condition_received(&prior, "wait", &observation, 0, 0, &[])
+            .unwrap();
+        let no_fill_mass: f64 = result
+            .posterior
+            .branches
+            .iter()
+            .filter(|branch| branch.state.mode == 0)
+            .map(|branch| branch.mass)
+            .sum::<f64>()
+            * result.log_likelihood.exp();
+        // The second point step sees x=8.01, rather than the initial x=8.
+        let expected = (1.0 - 0.01 * 8.0) * (1.0 - 0.01 * 8.01);
+        assert!((no_fill_mass - expected).abs() < 1e-12);
+        assert!((no_fill_mass - (1.0_f64 - 0.01 * 8.0).powi(2)).abs() > 1e-6);
+        assert_eq!(result.posterior.known_coordinates, prior.known_coordinates);
+        assert!(
+            result
+                .posterior
+                .branches
+                .iter()
+                .any(|b| b.state.coordinates[0] > 8.0)
+        );
+        assert!(result.error.is_none());
+        // A duplicate source packet must neither advance physical motion nor
+        // invoke the authoritative binding callback or select new coordinates.
+        let duplicate = kernel
+            .condition_received_with_projection(
+                &result.posterior,
+                "wait",
+                &observation,
+                0,
+                0,
+                &[(0, -100.0)],
+                |_| Err("duplicate callback must not run".into()),
+            )
+            .unwrap();
+        assert_eq!(duplicate.log_likelihood, 0.0);
+        assert_eq!(
+            serde_json::to_value(&duplicate.posterior).unwrap(),
+            serde_json::to_value(&result.posterior).unwrap()
+        );
+    }
+
+    #[test]
+    fn hybrid_evolution_uses_control_silent_paths_and_keeps_gap_mass() {
+        let (mut model, law, prior, propagation) = fixture();
+        for mode in &mut model.modes {
+            mode.flows[0].drift[0] = scalar(1.0);
+            mode.flows[0].variance[0] = scalar(0.25);
+            mode.flows[0].wealth_rate[0] = scalar(2.0);
+        }
+        let kernel = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 0.01,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        let received = kernel
+            .evolve_hybrid(&prior, "wait", 0.01, 0.01, false)
+            .unwrap();
+        let mut silent = kernel
+            .wait_action_raw(&prior, "wait", 0.01)
+            .unwrap()
+            .into_iter()
+            .find(|(key, _)| key == "[\"silent\",[]]")
+            .unwrap()
+            .1;
+        let mass = normalize_joint(&mut silent).unwrap();
+        assert!((mass.ln() - received.log_likelihood).abs() < 1e-12);
+        assert_eq!(
+            serde_json::to_value(&silent).unwrap(),
+            serde_json::to_value(&received.posterior).unwrap()
+        );
+        let initial = pending(&model, &law, &prior);
+        let gap = kernel
+            .evolve_hybrid(&initial, "wait", 0.02, 0.02, true)
+            .unwrap();
+        assert_eq!(gap.log_likelihood, 0.0);
+        assert!((gap.posterior.branches.iter().map(|b| b.mass).sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(gap.posterior.branches.iter().any(|branch| {
+            branch
+                .pending
+                .iter()
+                .any(|p| p.public_lost || p.fills.iter().any(|f| f.lost_atoms > 0))
+        }));
+        assert_eq!(gap.posterior.known_mode, initial.known_mode);
+        assert!(gap.posterior.received_fills.is_empty());
+        assert!((gap.expected_wealth - 7.04).abs() < 1e-12);
+    }
+
+    #[test]
     fn alpha_stencil_reuses_raw_paths_for_mass_changes_and_zero_faces() {
         use qvi::AlphaInformationModel;
         let (mut model, law, mut prior, mut propagation) = fixture();
@@ -6072,7 +6252,29 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
+        let endpoint = kernel
+            .condition_received(
+                &prior,
+                "wait",
+                &JointObservation::Side {
+                    identity: identity(1),
+                },
+                0,
+                0,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(endpoint.posterior.branches.len(), 1);
+        assert_eq!(
+            endpoint.posterior.branches[0].state.coordinates,
+            vec![0.5, 0.6]
+        );
+        assert_eq!(endpoint.log_likelihood, 0.0);
         let (chart, mass) = kernel.alpha_chart(&prior).unwrap();
+        assert_eq!(
+            kernel.alpha_mass(&chart, &endpoint.posterior).unwrap(),
+            mass
+        );
         assert!(AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &mass).unwrap());
         assert!(
             !AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &[0.0, 1.0]).unwrap()

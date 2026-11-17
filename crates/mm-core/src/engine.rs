@@ -1125,7 +1125,7 @@ impl State {
             return Err("joint evidence availability clock mismatch".into());
         }
         let artifact = self.continuous.clone().ok_or("joint artifact missing")?;
-        let runtime = artifact.joint.as_ref().ok_or("joint law missing")?;
+        artifact.joint.as_ref().ok_or("joint law missing")?;
         if input.maximum_market_age_ns == 0 {
             return Err("joint evidence lacks bounded market freshness".into());
         }
@@ -1161,14 +1161,13 @@ impl State {
         if crate::joint::belief_qvi::private_notification_consumed(prior, &input.observation)? {
             // Preserve new fee metadata and source IDs without treating a
             // retransmission as another survival or continuous observation.
-            let transition = artifact.propagation_model().condition_joint(
-                &runtime.law,
+            let transition = artifact.condition_joint_observation(
+                self,
                 prior,
                 &input.flow_id,
                 &input.observation,
-                artifact.time_origin_ns,
                 prior.known_mode,
-                &runtime.propagation,
+                &[],
             )?;
             self.continuous_joint = Some(transition.posterior);
             return Ok(());
@@ -1187,30 +1186,17 @@ impl State {
             .iter()
             .position(|mode| mode == &signature)
             .ok_or("joint known execution outside released catalog")?;
-        let transition = artifact.propagation_model().condition_joint(
-            &runtime.law,
+        let observed = artifact.received_joint_coordinates(self, &delivered, &input.observation)?;
+        let transition = artifact.condition_joint_observation(
+            self,
             prior,
             &input.flow_id,
             &input.observation,
-            artifact.time_origin_ns,
             known_mode,
-            &runtime.propagation,
+            &observed,
         )?;
         let mut posterior = transition.posterior;
-        artifact
-            .execution
-            .as_ref()
-            .ok_or("joint observation lacks execution catalog")?
-            .bind_joint_orders(self, &artifact.binding.features, &mut posterior)?;
-        let feature_log_likelihood = artifact.condition_joint_features(
-            self,
-            &mut posterior,
-            &delivered,
-            &input.observation,
-            &input.flow_id,
-            prior.time,
-        )?;
-        let log_likelihood = transition.log_likelihood + feature_log_likelihood;
+        let log_likelihood = transition.log_likelihood;
         let projection = artifact.joint_projection(self, &posterior, &delivered)?;
         artifact
             .model

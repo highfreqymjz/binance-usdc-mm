@@ -92,3 +92,34 @@ Retained segment first sequences were 16775116 (273), 16836424 (274), 16897846 (
 A possible bounded audit cut is base + an immutable checkpoint + a contiguous set of sealed segments through a successor-anchored boundary, excluding the active segment. For the observed layout, checkpoint 16880100 with base and sealed 273–274 would be about 201 MB. Obtaining this safely requires opening and retaining source descriptors before retention/archival moves, recording inode/size/hash identities, confirming successor header anchors the sealed end, and validating the copied bytes/hash chain before claiming a snapshot. The source `Journal::rotate` commits the previous segment before durably publishing its successor; checkpoints use durable temporary-write/rename. No snapshot operation was performed in this audit, and no filesystem/control snapshot API was found in the inspected current control interface.
 
 Even a valid bounded old-state snapshot cannot prove new-version resumability: State15 is rejected by State22 and archived history is missing from that bounded cut. A full-history rebuild would involve at least the observed 18.3 GB archive plus retained data and requires a separately bounded resource plan and exact event-schema compatibility review. Do not rewrite old checkpoint headers or discard actual state to manufacture acceptance. Preserve the old release and evidence while migration remains unverified.
+
+
+## Updated source a5b1686: State23 / Release10 / reusable belief policy family
+
+A clean independent checkout was detached at `a5b16861386cf20fb267ef496309a934820e0322` and built with the same isolated Rust 1.99.1 / cargo-zigbuild 0.24.1 / Zig 0.16.0 setup. Both Cargo commands retained `--locked --offline --release`; the offline binary additionally used `--no-default-features --features offline-tools`. Cargo.lock SHA remains `0c3a11cf9d3a19576fee3b392e33ae873d6ab1bcf6faf7d29e04ee4cc5939d47`. The source tree remained clean after packaging.
+
+- Built at `2026-11-17T02:26:13Z`.
+- Total actual wall time **434.07 seconds**: main 3m13s, offline 3m57s.
+- Release SHA: `6f1d704fae2cc2a1f1a33bcebab7abc8e8548b2d8d4a4c7d24d334aa84e1cdd7`.
+- Local directory: `/private/tmp/mm-linux-releases/6f1d704fae2cc2a1f1a33bcebab7abc8e8548b2d8d4a4c7d24d334aa84e1cdd7`.
+- Remote isolated directory: `/tmp/mm-release-check-b7150a83-dq7xaSVr/6f1d704fae2cc2a1f1a33bcebab7abc8e8548b2d8d4a4c7d24d334aa84e1cdd7`.
+
+| Binary | SHA-256 | bytes |
+| --- | --- | ---: |
+| exchange-connectors | `5d3b9e15bb7e870756fffd7abdaefa7cc98f2c333cdf20f41137237902078e9e` | 80119136 |
+| exchange-offline | `fc35a57e4cdec94d3244d94b90de761e141781bf1a308903ebc3391cf03dd7a2` | 97781192 |
+
+The main build's mm-core dependency, compiled without its default offline-model-tools feature, emitted exactly three dead-code warnings: `PreparedOutcome` (`joint/qvi.rs:2616`), `PreparedIntervention` (`joint/qvi.rs:2626`), and `JointTailValues::Build` (`joint/qvi_runtime.rs:1064`). The offline binary build emitted no warnings. These are the actual build results, not a warning-free claim.
+
+Both binary ELF/ABI inspections passed: x86_64, loader `/lib64/ld-linux-x86-64.so.2`, shared libraries `libc.so.6` and `libm.so.6`, maximum required GLIBC_2.39. The packaged source identity and complete inventory passed local production-manifest verification and the same verification on target.
+
+At **2026-11-17 02:28:33 UTC**, both target binaries executed `--help` using `env -i PATH=/usr/bin:/bin LANG=C timeout 15` and exited 0. The new source was audited before execution: argument parsing/help exits before runtime, file/config or network operations. Target `current` still named old release `348aa9832d46a67e6ae26002c3bb736194e9a6985af752b3be38e161a98413ba`; Shadow remained active/running with NRestarts=8. No install, current switch, service restart, account access or order execution occurred.
+
+The package has `model_release_sha256=null`. Its build-time `target_execution_verified=false` remains unchanged inside the immutable package; this later help-only loading evidence does not establish complete Shadow, model qualification, state migration, protection or economic acceptance. The earlier observed target State15 checkpoints are also incompatible with State23; no checkpoint rewrite or migration is implied by this build.
+
+Evidence files:
+
+- `/private/tmp/mm-linux-build-a5b16861386c.log`
+- `/private/tmp/mm-linux-target-execution-a5b16861386c.log`
+- `/private/tmp/mm-linux-release-6f1d704f.tar.gz`
+- Release directory `manifest.json`, `abi.json`, `build-provenance.json`.

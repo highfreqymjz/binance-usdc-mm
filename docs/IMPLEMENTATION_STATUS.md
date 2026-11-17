@@ -5,7 +5,7 @@
 ## 1. 代码身份与交付结论
 
 - 审查基线 HEAD 为 5ca348292f7e6221bcb4f99f0a3462f71316572f，提交说明为 merge: integrate PR145 mathematical and causal observation fixes。#145 的既有修复已进入本地集成基线；不能继续写成全部未合并。
-- 已推送实现包含 `53f24463…`、`0e17025f6c067d1fceb894925a70e5422197e45e` 与 `84dcc9b0813eb115edcdcf2b2089af2876a822bb`。本批在其上将生产 JointContinuation 迁移为同核 guarded alpha family，证据见 [联合信念求值记录](evidence/2026-11-16-alpha-family-checks.md)。#107 仍 OPEN；PR #145 仍 OPEN/CONFLICTING；本地集成不表示该远端 PR 已合并。统一交付仍在草稿 PR #146。
+- 已推送实现包含 `53f24463…`、`0e17025f6c067d1fceb894925a70e5422197e45e` 与 `84dcc9b0813eb115edcdcf2b2089af2876a822bb`。`a5b16861386cf20fb267ef496309a934820e0322` 已推送；后续连续演化接线与条件区间核心见 [本批核验](evidence/2026-11-16-hybrid-cell-checks.md)。此前将生产 JointContinuation 迁移为同核 guarded alpha family，证据见 [联合信念求值记录](evidence/2026-11-16-alpha-family-checks.md)。#107 仍 OPEN；PR #145 仍 OPEN/CONFLICTING；本地集成不表示该远端 PR 已合并。统一交付仍在草稿 PR #146。
 - **最终设计 §16 尚未全部闭合。** 联合核、固定 T/g、有限可计算续值、事实/账务/恢复和发布保护已实质改进；连续域、未来统计/动作支持、完整路径风险、一般退出以及最新目标机与经济证据仍有明确缺口。
 - 当前普通新增风险仍被真实资格检查拒绝。ModelUnavailable 是对缺失证据的正确处置，不能被计作“整个生产系统已完成”。
 
@@ -30,7 +30,7 @@ risk_actions_qualified 不再把样本 hash、样本数、50–50 评分或历�
 
 ## 3. Schema 与兼容性
 
-当前常量已升级 State schema 23 / Release schema 10 / Joint law schema 3 / builder v8；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验，包含最新订单状态签名；旧 state-v20 fixture 已删除。新增必填 terminal_reports、terminal_claims、总量/累计量、显式 echo/到达策略及 θ×phase 通知参数。联合 pending/完成通知、wealth/tail/动作证据和 required price_atoms_per_tick 发生实质变化，旧版本合同不能直接复用。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
+当前常量已升级 State schema 23 / Release schema 10 / Joint law schema 3 / builder v9；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验，包含最新订单状态签名；旧 state-v20 fixture 已删除。新增必填 terminal_reports、terminal_claims、总量/累计量、显式 echo/到达策略及 θ×phase 通知参数。联合 pending/完成通知、wealth/tail/动作证据和 required price_atoms_per_tick 发生实质变化，旧版本合同不能直接复用。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
 
 State22 曾引入 Intent.attempted_ns、confirmed_completions 和 pending.queried；Reconciliation 支持终态，当前 State23 fixture 由实际校验的旧固定输入经正式 Rust encode/decode/digest 生成；旧 v22 已删除。固定历史状态缺 attempt 时间则显式 null，查询不能凭创建时间放行。
 
@@ -52,7 +52,7 @@ Joint 与 Dense 是不同的 ValueRepresentation；生产 Release 要求 Joint�
 - 最新 whole-tree `cargo check --workspace --all-targets --features offline-tools --locked --offline` 已通过；本机为 Darwin arm64 / rustc 1.99.1。精确命令和适用边界见 [本轮检查记录](evidence/2026-11-16-implementation-checks.md)。这不是目标 Linux 运行证据。
 - 保护/执行安全定向检查 44 项、授权 18 项、发布清单 12 项、mandate schema 2 项、配置生成固定输入 25 项已有通过记录；没有运行 CI 或交易仿真。
 - 最新目标机 `ubuntu@13.114.88.41` 已成功只读访问。当前运行旧代码 `7a101e15…`，没有 ModelRelease，实际状态包含 `public_ingress_overload` 和 `reconciliation_required`，不能计作完整 QVI Shadow。身份、资源和样本计数见 [目标机审计](evidence/2026-11-16-target-audit.md)。
-- 目标实例 2 vCPU/约 1.86 GiB RAM/无 swap。`84dcc9b…` 的两份不可变 Linux 二进制已构建并通过目标机 manifest、ABI 和 `--help` 加载；详见 [Linux 记录](evidence/2026-11-16-linux-release-check.md)。未切换服务；这不覆盖后续 State23 源码，也不是完整 QVI Shadow。现有检查点 State15，不能直接用新 schema 恢复。
+- 目标实例 2 vCPU/约 1.86 GiB RAM/无 swap。`a5b1686…`（State23/Release10）的两份不可变 Linux 二进制已构建并通过目标机 manifest、ABI 和 `--help` 加载；详见 [Linux 记录](evidence/2026-11-16-linux-release-check.md)。未切换服务；这不覆盖后续连续演化改动，也不是完整 QVI Shadow。现有检查点 State15，不能直接用新 schema 恢复。
 - 未运行 CI、策略模拟器、数值 Oracle、真实下单或未经批准的故障注入。数学推导、有限输入检查、真实统计和账户经济表现分别验收。
 
 ## 5. 下一步关闭条件
