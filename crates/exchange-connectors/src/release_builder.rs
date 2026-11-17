@@ -3243,7 +3243,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             }),
             options: joint.options.clone(),
             exit: match (&joint.exit, &joint.generated_exit) {
-                (Some(exit), None) => Some(exit.clone()),
+                (Some(exit), None) => {
+                    if exit.dispose_until
+                        >= mm_core::joint::belief_qvi::model_time(
+                            g.time_origin_ns,
+                            g.next_funding_ns,
+                        )?
+                    {
+                        return Err("disposal g would run past the next funding settlement".into());
+                    }
+                    Some(exit.clone())
+                }
                 (None, Some(generated)) => {
                     let dispose_until = end + generated.dispose_seconds;
                     if !generated.dispose_seconds.is_finite()
@@ -3251,6 +3261,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         || dispose_until <= end
                     {
                         return Err("invalid generated disposal horizon".into());
+                    }
+                    // The disposal after T is inside the solved problem: it
+                    // must end before the next funding settlement, or a
+                    // funding cash flow would be unmodelled (§4.2).
+                    if dispose_until
+                        >= mm_core::joint::belief_qvi::model_time(
+                            g.time_origin_ns,
+                            g.next_funding_ns,
+                        )?
+                    {
+                        return Err("disposal g would run past the next funding settlement".into());
                     }
                     Some(mm_core::joint::qvi_runtime::JointExitContract {
                         dispose_until,
@@ -3883,7 +3904,7 @@ pub fn calibrate(
         "joint public/private notification law: explicit physical-time calibration, pending physical inventory, notification phases and partial quantities feed one joint posterior and fixed-T value kernel; public/private deliveries condition the same physical event and never repeat its wealth. Source identities and correlation survive WAL. Declared phase parameters are not statistical evidence; finite branch-dependent covariance and received-atom likelihood share the same positive operator; continuous observation density, continuation-domain approximation and certified total errors remain NotVerified".to_string(),
         "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
         "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; every reachable concurrent-order inventory requires an explicit IOC scope, and unidentified private batch laws remain unsupported".to_string(),
-        "funding: the authorization ends before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
+        "funding: the authorization and its disposal after T end before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
     ];
     // Hawkes of aggressor trades: the generator's one fixed plan, with the
     // deployment latency the release plan declared.
