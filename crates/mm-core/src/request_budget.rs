@@ -438,6 +438,39 @@ impl RequestBudget {
             Ok(())
         })
     }
+    /// New risk requires room for the whole independent protective plan,
+    /// including dimensions the risk request itself does not consume (for
+    /// example a zero-weight order still needs IP weight to cancel/reconcile).
+    fn check_protected_headroom(&self, time: TimeRange) -> Result<()> {
+        for (dimension, reserve) in &self.protected {
+            if let Some(rule) = self.token_buckets.get(dimension) {
+                let state = self
+                    .token_states
+                    .get(dimension)
+                    .ok_or("token bucket baseline missing")?;
+                let required = u128::from(*reserve) * u128::from(rule.refill_period_ms);
+                if state.credit_units < required {
+                    return Err("shared venue token capacity exceeded".into());
+                }
+            }
+            for start in self.windows(dimension, time)? {
+                let usage = self
+                    .usage
+                    .get(dimension)
+                    .and_then(|windows| windows.get(&start))
+                    .ok_or("missing server-counter baseline for possible request window")?;
+                if usage
+                    .upper_bound()?
+                    .checked_add(*reserve)
+                    .ok_or("protected request cost overflow")?
+                    > self.limits[dimension].capacity
+                {
+                    return Err("shared venue request capacity exceeded".into());
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn reserve(
         &mut self,
         id: &str,
@@ -477,6 +510,9 @@ impl RequestBudget {
             next.advance(time)?;
             if !on_open_connection && time.lower_ms < next.blocked_until_ms {
                 return Err("venue throttle/ban cooldown active".into());
+            }
+            if purpose == Purpose::IncreaseRisk {
+                next.check_protected_headroom(time)?;
             }
             for (key, cost) in &costs {
                 if let Some(rule) = next.token_buckets.get(key) {
@@ -591,6 +627,9 @@ impl RequestBudget {
                 || time.upper_ms > reservation.interval.upper_ms
             {
                 return Err("attempt outside reserved generation/time domain".into());
+            }
+            if reservation.purpose == Purpose::IncreaseRisk {
+                next.check_protected_headroom(time)?;
             }
             for (dimension, starts) in &reservation.windows {
                 for start in starts {
@@ -885,6 +924,12 @@ impl RequestBudget {
 }
 
 /// Runtime-owned capability costs; callers cannot choose a cheaper send class.
+/// Configuration is a local ceiling, not proof of current venue limits or
+/// protection readiness. Before IncreaseRisk, the runtime must durably install
+/// the concrete protective footprint with protect(), validate it against fresh
+/// exchange facts, and keep it current when the policy or capability costs
+/// change. Reserve and begin_attempt enforce every protected dimension, even
+/// when the risk request consumes only a different counter dimension.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedRequests {
     pub budget: RequestBudget,
@@ -1066,5 +1111,107 @@ mod throttle_tests {
         assert!(b.validate_throttle().is_err());
         b.throttle.maximum_ms = 65_000;
         b.validate_throttle().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod protection_tests {
+    use super::*;
+    #[test]
+    fn new_orders_need_cancel_weight_even_when_the_order_has_zero_weight() {
+        let time = TimeRange {
+            lower_ms: 1,
+            upper_ms: 2,
+        };
+        let mut budget = RequestBudget::new(
+            1,
+            BTreeMap::from([
+                (
+                    "orders".into(),
+                    Limit {
+                        capacity: 100,
+                        window_ms: 60_000,
+                    },
+                ),
+                (
+                    "weight".into(),
+                    Limit {
+                        capacity: 100,
+                        window_ms: 60_000,
+                    },
+                ),
+            ]),
+            10,
+            10,
+        )
+        .unwrap();
+        budget.open_exclusive_windows(time, 0).unwrap();
+        budget
+            .protect(Costs::from([("weight".into(), 20)]))
+            .unwrap();
+        budget
+            .observe(time, &Costs::from([("weight".into(), 81)]))
+            .unwrap();
+        let costs = Costs::from([("orders".into(), 1)]);
+        let before = serde_json::to_vec(&budget).unwrap();
+        assert!(
+            budget
+                .reserve("risk", 1, costs.clone(), time, Purpose::IncreaseRisk)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(&budget).unwrap(), before);
+        // Protective action can still use its own remaining order capacity.
+        budget
+            .reserve("safety", 1, costs, time, Purpose::Safety)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_admitted_order_is_rechecked_when_protection_weight_is_consumed() {
+        let time = TimeRange {
+            lower_ms: 1,
+            upper_ms: 2,
+        };
+        let mut budget = RequestBudget::new(
+            1,
+            BTreeMap::from([
+                (
+                    "orders".into(),
+                    Limit {
+                        capacity: 100,
+                        window_ms: 60_000,
+                    },
+                ),
+                (
+                    "weight".into(),
+                    Limit {
+                        capacity: 100,
+                        window_ms: 60_000,
+                    },
+                ),
+            ]),
+            10,
+            10,
+        )
+        .unwrap();
+        budget.open_exclusive_windows(time, 0).unwrap();
+        budget
+            .protect(Costs::from([("weight".into(), 20)]))
+            .unwrap();
+        let serial = budget
+            .reserve(
+                "risk",
+                1,
+                Costs::from([("orders".into(), 1)]),
+                time,
+                Purpose::IncreaseRisk,
+            )
+            .unwrap();
+        budget
+            .observe(time, &Costs::from([("weight".into(), 81)]))
+            .unwrap();
+        let before = serde_json::to_vec(&budget).unwrap();
+        assert!(budget.begin_attempt("risk", 1, serial, time).is_err());
+        assert_eq!(serde_json::to_vec(&budget).unwrap(), before);
     }
 }

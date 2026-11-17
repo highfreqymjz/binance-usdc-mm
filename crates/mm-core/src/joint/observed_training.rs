@@ -22,8 +22,8 @@ pub struct Received {
     pub label: Option<String>,
     /// Received value of every bound feature at `end`, as the live session
     /// read it (`Artifact::observed_features`); None for an unobserved one.
-    /// Empty: no feature is observed (the legacy unconditioned path).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always present and sized to every bound feature. Only a model with
+    /// no bound features may use an explicit empty vector.
     pub features: Vec<Option<f64>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,13 +34,43 @@ pub struct Sequence {
     pub start: f64,
     pub received: Vec<Received>,
     /// Observation rule of every bound feature (`Artifact::observation_rules`).
-    /// Required when any record carries features.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always present, including an explicit empty vector for zero features.
     pub observation: Vec<FeatureObservation>,
     /// Features received at `start`, conditioning `initial` as the live
-    /// prior is conditioned.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// prior is conditioned. Always present and sized to the bound features.
     pub initial_features: Vec<Option<f64>>,
+}
+impl Sequence {
+    /// Offline scoring and calibration must use the complete observation
+    /// contract of the same information state as live conditioning.
+    pub(crate) fn validate_observations(&self, model: &Model) -> Result<()> {
+        let posterior = model
+            .hidden_states
+            .checked_sub(1)
+            .ok_or("observed model has no hidden state")?;
+        let features = model
+            .dimension
+            .checked_sub(posterior)
+            .ok_or("observed model dimension excludes its posterior")?;
+        self.validate_feature_dimension(features)
+    }
+    fn validate_feature_dimension(&self, features: usize) -> Result<()> {
+        if self.observation.len() != features
+            || self.initial_features.len() != features
+            || self.received.iter().any(|r| r.features.len() != features)
+        {
+            return Err("observed sequence feature dimension mismatch".into());
+        }
+        if self.observation.iter().any(|rule| matches!(rule,
+            FeatureObservation::Predicted { tolerance } if !tolerance.is_finite() || *tolerance < 0.0))
+            || self.initial_features.iter()
+                .chain(self.received.iter().flat_map(|r| &r.features))
+                .flatten().any(|value| !value.is_finite())
+        {
+            return Err("invalid observed feature value or prediction tolerance".into());
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Score {
@@ -80,13 +110,11 @@ pub fn score(
     };
     for sequence in data {
         model.probabilities(&sequence.initial)?;
+        sequence.validate_observations(model)?;
         if !sequence.start.is_finite() || sequence.received.is_empty() {
             return Err("invalid observed sequence".into());
         }
         let condition = |state: &State, features: &[Option<f64>]| -> Result<State> {
-            if features.is_empty() {
-                return Ok(state.clone());
-            }
             super::qvi_runtime::condition_values(model, &sequence.observation, state, features)
         };
         let mut state = condition(&sequence.initial, &sequence.initial_features)?;
@@ -455,4 +483,59 @@ pub fn fit(request: &Request) -> Result<Fitted> {
         fit,
         training_score,
     })
+}
+
+#[cfg(test)]
+mod observation_contract_tests {
+    use super::*;
+
+    fn sequence() -> Sequence {
+        Sequence {
+            initial: State {
+                mode: 0,
+                coordinates: vec![],
+            },
+            start: 0.0,
+            received: vec![Received {
+                end: 1.0,
+                flow: "fixed-contract".into(),
+                label: None,
+                features: vec![],
+            }],
+            observation: vec![],
+            initial_features: vec![],
+        }
+    }
+    #[test]
+    fn current_observation_fields_are_required_even_when_empty() {
+        let value = serde_json::to_value(sequence()).unwrap();
+        assert!(serde_json::from_value::<Sequence>(value.clone()).is_ok());
+        for field in ["observation", "initial_features"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Sequence>(missing).is_err());
+        }
+        let mut missing = value;
+        missing["received"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("features");
+        assert!(serde_json::from_value::<Sequence>(missing).is_err());
+    }
+    #[test]
+    fn zero_features_are_explicit_and_partial_observations_cannot_bypass_dimensions() {
+        let mut sequence = sequence();
+        sequence.validate_feature_dimension(0).unwrap();
+        assert!(sequence.validate_feature_dimension(1).is_err());
+        sequence.observation = vec![FeatureObservation::Conditioned];
+        sequence.initial_features = vec![None];
+        assert!(sequence.validate_feature_dimension(1).is_err());
+        sequence.received[0].features = vec![None];
+        sequence.validate_feature_dimension(1).unwrap();
+        sequence.received[0].features[0] = Some(f64::NAN);
+        assert!(sequence.validate_feature_dimension(1).is_err());
+        sequence.received[0].features[0] = Some(0.0);
+        sequence.observation = vec![FeatureObservation::Predicted { tolerance: -1.0 }];
+        assert!(sequence.validate_feature_dimension(1).is_err());
+    }
 }

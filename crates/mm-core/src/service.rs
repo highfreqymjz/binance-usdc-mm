@@ -1,13 +1,17 @@
 //! Venue-neutral durable admission for authenticated reads and safety renewals.
 use crate::{
     Result,
-    request_budget::{ManagedRequests, Purpose, TimeRange},
+    request_budget::{Costs, ManagedRequests, Purpose, TimeRange},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
-    Query,
+    /// Minimum REQUEST_WEIGHT consumption derived by the trusted connector
+    /// from the exact endpoint/scope contract, in every matching window.
+    QueryWeighted {
+        weight: u64,
+    },
     WsConnect,
     WsMessage,
     PublicRead,
@@ -21,9 +25,36 @@ pub enum Kind {
     CancelAllAlgoOrders,
 }
 impl Kind {
+    pub fn is_query(self) -> bool {
+        matches!(self, Self::QueryWeighted { .. })
+    }
+    /// Runtime reservations and protective footprint calculations share this
+    /// exact cost derivation, including every configured weight window.
+    pub fn costs(self, requests: &ManagedRequests) -> Result<Costs> {
+        let mut costs = requests
+            .command_costs
+            .get(self.cost_key())
+            .ok_or("missing service request costs")?
+            .clone();
+        if let Kind::QueryWeighted { weight } = self {
+            if weight == 0 {
+                return Err("zero endpoint request weight".into());
+            }
+            for dimension in requests.budget.limits.keys() {
+                if dimension.starts_with("x-mbx-used-weight-") {
+                    costs
+                        .entry(dimension.clone())
+                        .and_modify(|cost| *cost = (*cost).max(weight))
+                        .or_insert(weight);
+                }
+            }
+        }
+        Ok(costs)
+    }
+
     pub fn cost_key(self) -> &'static str {
         match self {
-            Self::Query => "query",
+            Self::QueryWeighted { .. } => "query",
             Self::WsConnect => "ws_connect",
             Self::WsMessage => "ws_message",
             Self::PublicRead => "public_read",
@@ -64,11 +95,7 @@ pub fn begin(
     {
         return Err("invalid or reused service intent".into());
     }
-    let costs = requests
-        .command_costs
-        .get(attempt.kind.cost_key())
-        .ok_or("missing service request costs")?
-        .clone();
+    let costs = attempt.kind.costs(requests)?;
     let id = format!("service/{}", attempt.id);
     let version = requests.budget.version;
     // A message on an established WebSocket connection (a ping, a
@@ -126,4 +153,74 @@ pub fn finish(
         record.unknown = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request_budget::{Costs, Limit, RequestBudget};
+
+    #[test]
+    fn endpoint_weight_applies_to_every_window_and_keeps_stricter_local_costs() {
+        let limits = BTreeMap::from([
+            (
+                "x-mbx-used-weight-1m".into(),
+                Limit {
+                    capacity: 700,
+                    window_ms: 60_000,
+                },
+            ),
+            (
+                "x-mbx-used-weight-10s".into(),
+                Limit {
+                    capacity: 100,
+                    window_ms: 10_000,
+                },
+            ),
+        ]);
+        let mut requests = ManagedRequests {
+            budget: RequestBudget::new(1, limits, 16, 16).unwrap(),
+            command_costs: BTreeMap::from([(
+                "query".into(),
+                Costs::from([("x-mbx-used-weight-1m".into(), 40)]),
+            )]),
+        };
+        requests
+            .budget
+            .open_exclusive_windows(
+                TimeRange {
+                    lower_ms: 1,
+                    upper_ms: 2,
+                },
+                0,
+            )
+            .unwrap();
+        requests
+            .budget
+            .protect(Costs::from([("x-mbx-used-weight-1m".into(), 50)]))
+            .unwrap();
+        let mut records = BTreeMap::new();
+        let mut attempt = Attempt {
+            id: 1,
+            kind: Kind::QueryWeighted { weight: 30 },
+            request_hash: "a".repeat(64),
+            now_ns: 1,
+            accounting_time: TimeRange {
+                lower_ms: 1,
+                upper_ms: 2,
+            },
+        };
+        begin(&mut records, &mut requests, &attempt, None, 10).unwrap();
+        let costs = &requests.budget.reservations["service/1"].costs;
+        assert_eq!(costs["x-mbx-used-weight-1m"], 40);
+        assert_eq!(costs["x-mbx-used-weight-10s"], 30);
+        assert_eq!(requests.budget.protected["x-mbx-used-weight-1m"], 50);
+        let before = serde_json::to_vec(&requests).unwrap();
+        attempt.id = 2;
+        attempt.kind = Kind::QueryWeighted { weight: 0 };
+        assert!(begin(&mut records, &mut requests, &attempt, None, 10).is_err());
+        assert_eq!(serde_json::to_vec(&requests).unwrap(), before);
+        assert!(serde_json::from_str::<Kind>("\"Query\"").is_err());
+        assert!(serde_json::from_str::<Kind>("{\"QueryWeighted\":{}}").is_err());
+    }
 }

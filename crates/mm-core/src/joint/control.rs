@@ -87,6 +87,8 @@ pub struct Money {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivered {
+    /// Authoritative absolute receipt clock; numerical time uses the release origin.
+    pub received_ns: u64,
     pub time: f64,
     pub bids: BTreeMap<i64, i64>,
     pub asks: BTreeMap<i64, i64>,

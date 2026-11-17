@@ -1149,12 +1149,9 @@ fn label_calibration(
 ) -> Result<BTreeMap<String, LabelCount>> {
     let mut out: BTreeMap<String, LabelCount> = BTreeMap::new();
     for (sequence, k) in data.iter().zip(cut) {
+        sequence.validate_observations(model)?;
         let condition = |state: &super::qvi::State, f: &[Option<f64>]| {
-            if f.is_empty() {
-                Ok(state.clone())
-            } else {
-                super::qvi_runtime::condition_values(model, &sequence.observation, state, f)
-            }
+            super::qvi_runtime::condition_values(model, &sequence.observation, state, f)
         };
         let mut state = condition(&sequence.initial, &sequence.initial_features)?;
         let mut time = sequence.start;

@@ -112,6 +112,16 @@ fn reason_and_category_codes_are_stable() {
         "public_stopped_wal_reserve",
         "latency_wal_commit",
         "ingress_batch",
+        "latency_book",
+        "latency_belief",
+        "latency_qvi",
+        "latency_proposal",
+        "latency_admit",
+        "latency_durable",
+        "latency_send",
+        "latency_ack",
+        "latency_private",
+        "latency_reconciled",
         "core_checkpoint",
         "core_checkpoint_failed",
         "resume_checkpoint",
@@ -145,6 +155,18 @@ fn reason_and_category_codes_are_stable() {
         "fee_schedule_expired",
         "deadman_renewal_lost",
         "operator_halt_cleared",
+        "latency_receive_to_decode",
+        "latency_receive_to_book",
+        "latency_receive_to_observe",
+        "latency_receive_to_belief",
+        "latency_receive_to_qvi",
+        "latency_receive_to_proposal",
+        "latency_receive_to_admit",
+        "latency_receive_to_durable",
+        "latency_receive_to_send",
+        "latency_receive_to_ack",
+        "latency_receive_to_private",
+        "latency_receive_to_reconciled",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
@@ -340,6 +362,7 @@ fn full_queue_never_blocks_and_counts_drops() {
             Arc::new(Shared {
                 seq: AtomicU64::new(0),
                 dropped: AtomicU64::new(0),
+                persistence_errors: AtomicU64::new(0),
                 overflow: Mutex::new(Vec::new()),
                 origin: Instant::now(),
                 base_ns: 1,
@@ -442,13 +465,18 @@ fn incident_is_atomic_with_ring_window_and_summary() {
     guard.finish(Duration::from_secs(5)).unwrap();
     assert!(files(&config.directory, ".", ".tmp").is_empty());
     let incidents = files(&config.directory, "incident-", ".json");
-    assert_eq!(incidents.len(), 2, "pruned to maximum_incident_files");
+    assert_eq!(
+        incidents.len(),
+        2,
+        "unresolved evidence is preserved at capacity"
+    );
+    assert_eq!(log.persistence_errors(), 1);
     let first: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&incidents[0]).unwrap()).unwrap();
-    assert_eq!(first["trigger"], "recovery_mismatch");
+    assert_eq!(first["trigger"], "halt_private_connection_lost");
     let last: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&incidents[1]).unwrap()).unwrap();
-    assert_eq!(last["trigger"], "process_exit_error");
+    assert_eq!(last["trigger"], "recovery_mismatch");
     assert_eq!(last["suppressed_incidents"], 1);
     assert_eq!(last["summary"]["wal_sequence"], 9);
     assert_eq!(last["config_hash"], "0".repeat(64));
@@ -460,7 +488,7 @@ fn incident_is_atomic_with_ring_window_and_summary() {
         .collect();
     assert_eq!(epochs, [2, 3, 4], "ring keeps the most recent records");
 
-    // The first (since pruned) file redacted its detail; check on a fresh run.
+    // Incident details are redacted on every run.
     let (log, guard) = start(&Config::new(t.path().join("r")), Instant::now(), 0, meta()).unwrap();
     log.incident(
         Reason::HaltOther,
@@ -496,6 +524,8 @@ fn latency_windows_report_stage_quantiles() {
     assert_eq!(kept[0].reason, Reason::LatencyEvidenceAppend);
     assert_eq!(kept[0].values["count"], 1);
     assert_eq!(kept[0].values["max_ns"], 5_000);
+    assert_eq!(kept[0].values["p95_ns"], 5_000);
+    assert_eq!(kept[0].values["quantiles_are_bucket_upper_bounds"], 1);
 }
 
 /// Live soak 2: a public overload was shed while every processed record had
@@ -562,6 +592,7 @@ impl crate::ExecutionAdapter for Flaky {
             kind: kind.into(),
             payload: serde_json::json!({ "reason": reason }),
             raw: None,
+            authority: None,
         };
         if options.private {
             callback(record(0, "private_disconnect", "websocket closed"))
@@ -597,8 +628,10 @@ impl crate::ExecutionAdapter for Flaky {
 
 #[test]
 fn daemon_reconnect_and_trip_produce_reason_coded_records() {
-    let mut v: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../examples/binance-service.json")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     let t = tempfile::tempdir().unwrap();
     let logs = t.path().join("runlog");
     v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
@@ -651,8 +684,10 @@ fn daemon_reconnect_and_trip_produce_reason_coded_records() {
 // summary still name it, below a latched fault and a halt.
 #[test]
 fn model_outage_is_a_named_gate_and_in_the_summary() {
-    let raw: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../examples/binance-service.json")).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/binance-core-config.json"
+    ))
+    .unwrap();
     let mut state =
         mm_core::engine::State::new(serde_json::from_value(raw["core"].clone()).unwrap()).unwrap();
     // A fresh state is reconciliation-halted; look past that for this check.
@@ -702,4 +737,105 @@ fn decision_shadow_diagnostics_are_structured_and_bounded() {
     let wrong_category = Event::new(Category::Book, Reason::DecisionShadowEvaluated)
         .diagnostic(serde_json::json!({"send_authorized": false}));
     assert!(wrong_category.diagnostic.is_none());
+}
+
+#[test]
+fn debug_expiry_preserves_incident_and_learning_evidence() {
+    let t = tempfile::tempdir().unwrap();
+    let mut config = Config::new(t.path().join("log"));
+    // Existing configurations with long rotation ages must still expire debug.
+    config.maximum_file_age_ms = 3_600_000;
+    std::fs::create_dir_all(&config.directory).unwrap();
+    let old = config.directory.join("runlog-old-000001.ndjson");
+    let file = std::fs::File::create(&old).unwrap();
+    file.set_times(
+        std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(61)),
+    )
+    .unwrap();
+    let incident = config.directory.join("incident-old.json");
+    let evidence = config.directory.join("evidence-1-0001.ndjson");
+    std::fs::write(&incident, b"incident").unwrap();
+    std::fs::write(&evidence, b"learning").unwrap();
+    let (log, guard) = start(&config, Instant::now(), 0, meta()).unwrap();
+    log.emit(Event::new(Category::Process, Reason::ProcessStart));
+    guard.finish(Duration::from_secs(5)).unwrap();
+    assert!(!old.exists());
+    assert!(incident.exists());
+    assert!(evidence.exists());
+    assert_eq!(files(&config.directory, "runlog-", ".ndjson").len(), 1);
+}
+
+#[test]
+fn incident_preserves_available_after_window_and_never_clobbers() {
+    let t = tempfile::tempdir().unwrap();
+    let config = Config::new(t.path().join("log"));
+    let (log, guard) = start(&config, Instant::now(), 0, meta()).unwrap();
+    log.incident(Reason::HaltOther, None, Summary::default());
+    log.emit(Event::new(Category::Recovery, Reason::RecoveryCompleted).epoch(9));
+    guard.finish(Duration::from_secs(5)).unwrap();
+    let incident = files(&config.directory, "incident-", ".json").remove(0);
+    let body: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&incident).unwrap()).unwrap();
+    let after = config
+        .directory
+        .join(body["after"]["file"].as_str().unwrap());
+    let content = std::fs::read_to_string(after).unwrap();
+    let records: Vec<serde_json::Value> = content
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records[0]["reason"], "recovery_completed");
+    assert_eq!(
+        records.last().unwrap()["status"],
+        "process_exit_available_window_only"
+    );
+    assert_eq!(log.persistence_errors(), 0);
+    let saved = std::fs::read(&incident).unwrap();
+    assert!(
+        write_atomic(
+            &config.directory,
+            incident.file_name().unwrap().to_str().unwrap(),
+            b"replacement"
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(incident).unwrap(), saved);
+}
+
+#[test]
+fn disconnected_incident_writer_latches_persistence_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let (log, guard) = start(&Config::new(t.path().into()), Instant::now(), 0, meta()).unwrap();
+    guard.finish(Duration::from_secs(5)).unwrap();
+    log.incident(Reason::HaltOther, None, Summary::default());
+    assert_eq!(log.persistence_errors(), 1);
+}
+
+#[test]
+fn disconnected_debug_writer_latches_incident_unavailability() {
+    let t = tempfile::tempdir().unwrap();
+    let (log, guard) = start(&Config::new(t.path().into()), Instant::now(), 0, meta()).unwrap();
+    guard.finish(Duration::from_secs(5)).unwrap();
+    log.emit(Event::new(Category::Process, Reason::ProcessStart));
+    assert_eq!(log.persistence_errors(), 1);
+    assert_eq!(log.dropped(), 1);
+}
+
+#[test]
+fn oversize_debug_record_cannot_exceed_segment_cap() {
+    let t = tempfile::tempdir().unwrap();
+    let mut config = Config::new(t.path().into());
+    config.maximum_file_bytes = 1024;
+    let (log, guard) = start(&config, Instant::now(), 0, meta()).unwrap();
+    log.emit(
+        Event::new(Category::Model, Reason::DecisionShadowEvaluated)
+            .diagnostic(serde_json::json!({"payload":"x".repeat(2048)})),
+    );
+    guard.finish(Duration::from_secs(5)).unwrap();
+    assert!(log.dropped() > 0);
+    assert!(
+        files(&config.directory, "runlog-", ".ndjson")
+            .iter()
+            .all(|p| std::fs::metadata(p).unwrap().len() <= 1024)
+    );
 }

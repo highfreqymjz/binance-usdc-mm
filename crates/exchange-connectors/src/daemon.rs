@@ -82,6 +82,12 @@ pub struct ConfigFile {
     pub status_socket: Option<PathBuf>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
+    /// Local maximum accepted rule age; the exchange does not promise a TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_rules: Option<stream::OfficialRulesPolicy>,
+    /// Explicit public request ownership/time bounds for a run without execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_requests: Option<PublicRequestPolicy>,
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
@@ -132,6 +138,424 @@ pub struct ConfigFile {
     /// (`ArchiveCompression`). None (default): off.
     #[serde(default)]
     pub archive_compression: Option<ArchiveCompression>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicRequestPolicy {
+    pub bootstrap: crate::bootstrap::Policy,
+    pub server_uncertainty_ms: u64,
+}
+/// Read-only admission still belongs to the same durable Core budget.
+/// The initial quiet interval proves exclusive fresh windows; it does not
+/// manufacture a server counter or authorize orders.
+struct PublicRequests {
+    policy: PublicRequestPolicy,
+    proof: crate::bootstrap::Proof,
+    proof_hash: String,
+    timeout_ms: u64,
+    origin: Instant,
+    base_ns: u64,
+    maintenance_ms: Option<u64>,
+    available: bool,
+    bootstrap_pending: bool,
+}
+impl PublicRequests {
+    fn time(&self, wall_ms: u64, dispatch: bool) -> Result<mm_core::request_budget::TimeRange> {
+        let extra = if dispatch {
+            self.timeout_ms
+                .checked_mul(2)
+                .ok_or("public request timing overflow")?
+        } else {
+            0
+        };
+        Ok(mm_core::request_budget::TimeRange {
+            lower_ms: wall_ms.saturating_sub(self.policy.server_uncertainty_ms),
+            upper_ms: wall_ms
+                .checked_add(self.policy.server_uncertainty_ms)
+                .and_then(|now| now.checked_add(extra))
+                .ok_or("public request timing overflow")?,
+        })
+    }
+    fn new(
+        engine: &mut Engine,
+        policy: &PublicRequestPolicy,
+        timeout_ms: u64,
+        origin: Instant,
+        base_ns: u64,
+        wall_ms: u64,
+    ) -> Result<Self> {
+        let time = mm_core::request_budget::TimeRange {
+            lower_ms: wall_ms.saturating_sub(policy.server_uncertainty_ms),
+            upper_ms: wall_ms
+                .checked_add(policy.server_uncertainty_ms)
+                .ok_or("public bootstrap clock overflow")?,
+        };
+        let proof = crate::bootstrap::prepare(engine, &policy.bootstrap, time)?;
+        let bootstrap_pending =
+            time.lower_ms < engine.state().requests.budget.latest_server_lower_ms;
+        if !bootstrap_pending {
+            crate::bootstrap::commit(engine, &proof)?;
+            engine.commit_pending()?;
+        }
+        let proof_hash = mm_core::joint::controller::fingerprint(&proof)?;
+        Ok(Self {
+            policy: policy.clone(),
+            proof,
+            proof_hash,
+            timeout_ms,
+            origin,
+            base_ns,
+            maintenance_ms: None,
+            available: false,
+            bootstrap_pending,
+        })
+    }
+    fn reset(&mut self) {
+        self.bootstrap_pending = true;
+        self.available = false;
+        self.maintenance_ms = None;
+    }
+    fn tick(&mut self, engine: &mut Engine, wall_ms: u64) -> Result<bool> {
+        if self
+            .maintenance_ms
+            .is_none_or(|last| wall_ms < last || wall_ms.saturating_sub(last) >= 100)
+        {
+            self.available = self.refresh(engine, wall_ms)?;
+            self.maintenance_ms = Some(wall_ms);
+        }
+        Ok(self.available
+            && wall_ms.saturating_sub(self.policy.server_uncertainty_ms)
+                >= engine.state().requests.budget.blocked_until_ms)
+    }
+    fn refresh(&mut self, engine: &mut Engine, wall_ms: u64) -> Result<bool> {
+        let time = self.time(wall_ms, true)?;
+        if engine.state().requests.budget.version != self.proof.version {
+            self.reset();
+        }
+        if self.bootstrap_pending {
+            // A wall-clock regression cannot lower the canonical server bound.
+            // Keep admission closed until a valid new quiet interval exists.
+            if time.lower_ms < engine.state().requests.budget.latest_server_lower_ms {
+                return Ok(false);
+            }
+            let proof = crate::bootstrap::prepare(engine, &self.policy.bootstrap, time)?;
+            crate::bootstrap::commit(engine, &proof)?;
+            engine.commit_pending()?;
+            self.proof_hash = mm_core::joint::controller::fingerprint(&proof)?;
+            self.proof = proof;
+            self.bootstrap_pending = false;
+        }
+        if !crate::bootstrap::ready(&self.proof, time) {
+            return Ok(false);
+        }
+        let budget = &engine.state().requests.budget;
+        if budget.version != self.proof.version {
+            return Err("public request rules changed after bootstrap".into());
+        }
+        let mut next = budget.clone();
+        next.open_exclusive_windows(time, self.proof.exclusive_since_ms)?;
+        if mm_core::joint::controller::fingerprint(&next.usage)?
+            != mm_core::joint::controller::fingerprint(&budget.usage)?
+            || next.ready != budget.ready
+        {
+            engine.apply(Event::RequestExclusiveWindows {
+                time,
+                exclusive_since_ms: self.proof.exclusive_since_ms,
+                proof_hash: self.proof_hash.clone(),
+            })?;
+        }
+        let mut next = engine.state().requests.budget.clone();
+        next.retire_completed(time)?;
+        next.retire_service_windows(time)?;
+        if next.reservations.len() != engine.state().requests.budget.reservations.len() {
+            engine.apply(Event::RetireRequests { time })?;
+        }
+        Ok(time.lower_ms >= engine.state().requests.budget.blocked_until_ms)
+    }
+    fn admit(
+        &mut self,
+        engine: &mut Engine,
+        kind: mm_core::service::Kind,
+        wall_ms: u64,
+    ) -> Result<crate::broker::Ticket> {
+        use mm_core::service::Kind;
+        if !matches!(
+            kind,
+            Kind::QueryWeighted { weight: 1 }
+                | Kind::WsConnect
+                | Kind::WsMessage
+                | Kind::PublicRead
+        ) {
+            return Err("public request broker refuses private or mutation capability".into());
+        }
+        let ready = self.refresh(engine, wall_ms)?;
+        if !ready && kind != Kind::WsMessage {
+            return Err("public request bootstrap or cooldown pending".into());
+        }
+        let time = self.time(wall_ms, true)?;
+        if !crate::bootstrap::ready(&self.proof, time) {
+            return Err("public request bootstrap pending".into());
+        }
+        let admitted = Instant::now();
+        let now_ns = self
+            .base_ns
+            .checked_add(
+                u64::try_from(admitted.saturating_duration_since(self.origin).as_nanos())
+                    .map_err(|_| "public request clock overflow")?,
+            )
+            .ok_or("public request clock overflow")?;
+        let id = engine
+            .state()
+            .last_service_id
+            .checked_add(1)
+            .ok_or("public service id overflow")?;
+        engine.apply(Event::ServiceAttempt(mm_core::service::Attempt {
+            id,
+            kind,
+            request_hash: crate::hash(
+                format!("public:{kind:?}:{id}:{}", self.proof_hash).as_bytes(),
+            ),
+            now_ns,
+            accounting_time: time,
+        }))?;
+        // Ticket may reach a socket only after both raw and Core barriers.
+        engine.commit_pending()?;
+        let expires = admitted
+            .checked_add(Duration::from_millis(self.timeout_ms))
+            .ok_or("public ticket expiry overflow")?;
+        Ok(crate::broker::Ticket { id, expires })
+    }
+    fn finish(
+        &mut self,
+        engine: &mut Engine,
+        id: u64,
+        evidence: Option<String>,
+        status: Option<u16>,
+        retry_after: Option<u64>,
+        wall_ms: u64,
+    ) -> Result<()> {
+        if !engine.state().services.contains_key(&id) {
+            return Ok(());
+        }
+        engine.apply(Event::ServiceResult {
+            id,
+            evidence_hash: evidence,
+        })?;
+        let time = self.time(wall_ms, false)?;
+        if matches!(status, Some(418 | 429)) {
+            engine.apply(Event::RequestThrottled {
+                upper_server_ms: time.upper_ms,
+                retry_after_ms: retry_after.map(|seconds| seconds.saturating_mul(1000)),
+                ban: status == Some(418),
+            })?;
+        } else if status.is_some_and(|value| (200..300).contains(&value)) {
+            crate::execution::settle_throttle(engine, time.lower_ms)?;
+        }
+        Ok(())
+    }
+    fn observe(&self, engine: &mut Engine, usage: ObservedUsage) -> Result<()> {
+        if usage.sent_ms > usage.received_ms {
+            return Err("official usage wall time reversed".into());
+        }
+        let time = mm_core::request_budget::TimeRange {
+            lower_ms: usage
+                .sent_ms
+                .saturating_sub(self.policy.server_uncertainty_ms),
+            upper_ms: usage
+                .received_ms
+                .checked_add(self.policy.server_uncertainty_ms)
+                .ok_or("official usage time overflow")?,
+        };
+        let used = usage
+            .counters
+            .into_iter()
+            .filter(|(key, _)| {
+                engine
+                    .state()
+                    .requests
+                    .budget
+                    .limits
+                    .get(key)
+                    .map(|limit| limit.window_ms)
+                    == crate::rest::counter_window_ms(key)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if !used.is_empty() {
+            engine.apply(Event::RequestObserved { time, used })?;
+        }
+        Ok(())
+    }
+}
+struct ObservedUsage {
+    sent_ms: u64,
+    received_ms: u64,
+    counters: std::collections::BTreeMap<String, u64>,
+}
+/// Persist the original response before any canonical event refers to it.
+/// This and the next authorization share the same single-writer FIFO.
+fn persist_official_completion(
+    journal: &EvidenceLog,
+    public: &mut PublicRequests,
+    engine: &mut Engine,
+    record: &Record,
+    wall_ms: u64,
+    minimum_request_ns: u64,
+) -> Result<()> {
+    journal.input(record, false)?;
+    let authority = record.validate_authority()?;
+    if authority.request_started_ns >= minimum_request_ns {
+        if let Some((sent_ms, received_ms)) = record.payload["sent_ms"]
+            .as_u64()
+            .zip(record.wall_time_ns.map(|ns| ns / 1_000_000))
+        {
+            if sent_ms <= received_ms {
+                public.observe(
+                    engine,
+                    ObservedUsage {
+                        sent_ms,
+                        received_ms,
+                        counters: authority.counters.clone(),
+                    },
+                )?;
+            }
+        }
+    }
+    if let Some(id) = authority.service_id {
+        let response = crate::rest::Response {
+            complete: authority.error.is_none(),
+            status: authority.status.unwrap_or(0),
+            body: record
+                .raw
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+            retry_after_seconds: authority.retry_after_seconds,
+            counters: Default::default(),
+        };
+        let throttle = response.throttle();
+        let status = throttle
+            .as_ref()
+            .map(|value| if value.ban { 418 } else { 429 })
+            .or(authority.status);
+        let retry = throttle
+            .as_ref()
+            .and_then(|value| value.retry_after_ms.map(|ms| ms.saturating_add(999) / 1000));
+        let evidence = if authority.error.is_none() {
+            authority.raw_evidence_hash.clone()
+        } else {
+            None
+        };
+        public.finish(engine, id, evidence, status, retry, wall_ms)?;
+    }
+    Ok(())
+}
+fn apply_official_record(
+    config: &ConfigFile,
+    session: &mut Session,
+    engine: &mut Engine,
+    record: &Record,
+    now_ns: u64,
+    minimum_request_ns: u64,
+) -> Result<()> {
+    let authority = match record.validate_authority() {
+        Ok(authority) => authority,
+        Err(reason) => {
+            let endpoint = match record.kind.as_str() {
+                "exchange_rules" => Some("/fapi/v1/exchangeInfo"),
+                "server_time" => Some("/fapi/v1/time"),
+                "official_unavailable" => record
+                    .authority
+                    .as_ref()
+                    .map(|a| a.endpoint.as_str())
+                    .filter(|endpoint| {
+                        matches!(*endpoint, "/fapi/v1/exchangeInfo" | "/fapi/v1/time")
+                    }),
+                _ => None,
+            };
+            if let Some(endpoint) = endpoint {
+                engine.apply(Event::AuthorityUnavailable {
+                    endpoint: endpoint.into(),
+                    reason: reason.clone(),
+                    now_ns,
+                })?;
+            } else {
+                engine.apply(Event::Trip {
+                    reason: "official_evidence_invalid".into(),
+                })?;
+            }
+            return Err(reason);
+        }
+    };
+    if authority.request_started_ns < minimum_request_ns {
+        return Err("official response predates the latest clock discontinuity".into());
+    }
+    let applied = (|| -> Result<()> {
+        let uncertainty = config
+            .public_requests
+            .as_ref()
+            .map(|p| p.server_uncertainty_ms)
+            .or_else(|| config.execution.as_ref().map(|p| p.server_uncertainty_ms))
+            .ok_or("official request accounting policy absent")?;
+        if authority.status.is_some() {
+            let received_ms = record
+                .wall_time_ns
+                .ok_or("official response wall time absent")?
+                / 1_000_000;
+            let sent_ms = record.payload["sent_ms"]
+                .as_u64()
+                .ok_or("official request wall time absent")?;
+            if sent_ms > received_ms {
+                return Err("official request wall time reversed".into());
+            }
+            // Counters and HTTP/API-code throttles are reliably submitted to the
+            // canonical broker before this record and the next authorization.
+        }
+        if let Some(reason) = &authority.error {
+            engine.apply(Event::AuthorityUnavailable {
+                endpoint: authority.endpoint.clone(),
+                reason: reason.clone(),
+                now_ns,
+            })?;
+            return Ok(());
+        }
+        let raw = record
+            .raw
+            .as_ref()
+            .ok_or("official raw response absent")?
+            .as_bytes();
+        let offset = if authority.endpoint == "/fapi/v1/time" {
+            let sent = record.payload["sent_ms"]
+                .as_u64()
+                .ok_or("clock request time absent")?;
+            let received = record.payload["received_ms"]
+                .as_u64()
+                .ok_or("clock receipt time absent")?;
+            let offset = crate::rest::binance_clock_offset(sent, received, raw)?;
+            crate::rest::check_binance_clock(offset, uncertainty)?;
+            Some(offset)
+        } else {
+            None
+        };
+        session.official_at_with_validity(
+            engine,
+            &authority.endpoint,
+            raw,
+            record.receive_ns,
+            record.wall_time_ns,
+            offset,
+            authority.valid_until_ns,
+        )?;
+        Ok(())
+    })();
+    if let Err(reason) = &applied {
+        engine.apply(Event::AuthorityUnavailable {
+            endpoint: authority.endpoint.clone(),
+            reason: reason.clone(),
+            now_ns,
+        })?;
+    }
+    applied
 }
 /// Offline compression of archived WAL segments by a local command, run as
 /// argv (absolute program path first, no shell, only `PATH` in its
@@ -340,6 +764,36 @@ fn wall_ns() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
+fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
+    if wall_time_ns == 0 {
+        return Err("absolute economic clock is unavailable".into());
+    }
+    Ok(wall_time_ns.max(
+        previous_ns
+            .checked_add(1)
+            .ok_or("economic clock overflow")?,
+    ))
+}
+
+#[cfg(test)]
+mod absolute_clock_tests {
+    use super::absolute_clock_base;
+
+    #[test]
+    fn restart_counts_downtime_without_rebasing_the_authorized_terminal_time() {
+        let previous = 1_800_000_000_000_000_000u64;
+        let terminal = previous + 2_000_000_000;
+        let after_downtime = previous + 3_000_000_000;
+        assert!(absolute_clock_base(previous, after_downtime).unwrap() > terminal);
+        assert_eq!(
+            absolute_clock_base(previous, previous - 1).unwrap(),
+            previous + 1
+        );
+        assert!(absolute_clock_base(previous, 0).is_err());
+        assert!(absolute_clock_base(u64::MAX, previous).is_err());
+    }
+}
+
 /// A public connection whose records cannot be queued, or wait longer than
 /// the backlog bound, is overloaded: its queued backlog is dropped, the book
 /// is invalid (the gate admits no new risk on it and resting quotes are
@@ -439,10 +893,10 @@ fn default_wal_bytes() -> u64 {
 }
 /// About 16x the largest burst in the recorded Binance throughput profile.
 /// Memory: 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about
-/// 9 MiB), plus each queued record's raw frame, about 25 MiB when full.
+/// 10 MiB), plus each queued record's raw frame, about 26 MiB when full.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
 /// Upper bound of one preallocated ingress queue slot (pinned by a test).
-pub const INGRESS_SLOT_BYTES: usize = 144;
+pub const INGRESS_SLOT_BYTES: usize = 152;
 fn default_queue_capacity() -> usize {
     DEFAULT_QUEUE_CAPACITY
 }
@@ -614,13 +1068,13 @@ pub fn validate_execution_timing(
     }
     let needed = recovery
         .refresh_ms
-        .saturating_add(recovery.maximum_cycle_ms)
+        .saturating_add(recovery.maximum_cycle_ms.saturating_mul(2))
         .saturating_add(ping)
         .saturating_add(admission.saturating_mul(2));
     if needed >= ttl {
         return Err(format!(
             "execution.recovery.health_ttl_ms ({ttl}) must exceed recovery.refresh_ms ({}) + \
-             recovery.maximum_cycle_ms ({}) + ping_interval_ms ({ping}) + 2 × \
+             2 × recovery.maximum_cycle_ms ({}) + ping_interval_ms ({ping}) + 2 × \
              execution.maximum_admission_ms ({admission}) = {needed}: otherwise health expires \
              before a deadman renewal admitted late in a refresh period completes",
             recovery.refresh_ms, recovery.maximum_cycle_ms
@@ -654,29 +1108,52 @@ pub fn validate_execution_timing(
     #[cfg(not(test))]
     let unchecked = false;
     if !unchecked {
-        crate::binance_request_load::check(&config.binding, recovery, interval)?;
+        // Startup checks the configured ceiling; a fresh exchangeInfo response
+        // independently validates it against current venue capacities.
+        let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits)?;
+        crate::binance_request_load::check(&config.binding, recovery, interval, &pools)?;
     }
     // (what, queries each, period): the cycles that start at most once per
     // period.
     let binding = &config.binding;
     let full = crate::auto_recovery::full_queries_without_commission(binding);
     let commission = u64::from(crate::auto_recovery::reads_commission(binding));
-    let cycles: Vec<(&str, u64, u64)> = match &recovery.light {
-        None => vec![("recovery cycles", full + commission, recovery.refresh_ms)],
+    use crate::binance_request_load::{Work, work_cost_with_floor};
+    let cycles: Vec<(&str, u64, u64, Vec<Work>)> = match &recovery.light {
+        None => vec![(
+            "recovery cycles",
+            full + commission,
+            recovery.refresh_ms,
+            if commission > 0 {
+                vec![Work::Full, Work::Commission]
+            } else {
+                vec![Work::Full]
+            },
+        )],
         Some(light) => vec![
             (
                 "light refreshes",
                 crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
                 recovery.refresh_ms,
+                vec![Work::Light],
             ),
-            ("full cycles", full, light.full_spacing_ms),
-            ("commission reads", commission, light.commission_refresh_ms),
+            ("full cycles", full, light.full_spacing_ms, vec![Work::Full]),
+            (
+                "commission reads",
+                commission,
+                light.commission_refresh_ms,
+                if commission > 0 {
+                    vec![Work::Commission]
+                } else {
+                    Vec::new()
+                },
+            ),
         ],
     };
     let query_costs = core
         .requests
         .command_costs
-        .get(mm_core::service::Kind::Query.cost_key())
+        .get("query")
         .ok_or("missing query request costs")?;
     let deadman_costs = core
         .requests
@@ -687,20 +1164,35 @@ pub fn validate_execution_timing(
         let query = query_costs.get(dimension).copied().unwrap_or(0);
         let mut parts = Vec::new();
         let mut reads = 0u64;
-        for (what, queries, period) in &cycles {
+        for (what, queries, period, work) in &cycles {
             let count = (limit.window_ms / period.max(&1)).saturating_add(1);
-            let cost = query.saturating_mul(*queries).saturating_mul(count);
+            let each = if dimension.starts_with("x-mbx-used-weight-") {
+                work.iter()
+                    .try_fold(0u64, |sum, work| {
+                        sum.checked_add(work_cost_with_floor(*work, query))
+                    })
+                    .ok_or("recovery weight overflow")?
+            } else {
+                query
+                    .checked_mul(*queries)
+                    .ok_or("recovery request cost overflow")?
+            };
+            let cost = each
+                .checked_mul(count)
+                .ok_or("recovery cycle cost overflow")?;
             reads = reads.saturating_add(cost);
             parts.push(format!(
                 "{count} {what} of at least {queries} queries ({cost})"
             ));
         }
         let renewals = (limit.window_ms / interval.max(1)).saturating_add(1);
-        let deadman = deadman_costs
-            .get(dimension)
-            .copied()
-            .unwrap_or(0)
-            .saturating_mul(renewals);
+        let mut deadman_each = deadman_costs.get(dimension).copied().unwrap_or(0);
+        if dimension.starts_with("x-mbx-used-weight-") {
+            deadman_each = work_cost_with_floor(Work::Deadman, deadman_each);
+        }
+        let deadman = deadman_each
+            .checked_mul(renewals)
+            .ok_or("deadman cost overflow")?;
         let load = reads.saturating_add(deadman);
         if load > limit.capacity / 4 * 3 {
             return Err(format!(
@@ -903,6 +1395,39 @@ impl ConfigFile {
                 .as_millis(),
         )?;
         self.core.requests.budget.validate_throttle()?;
+        if let Some(policy) = self.official_rules {
+            policy.validate(self.timeout_ms)?;
+        }
+        if self.execution.is_none() {
+            self.official_rules
+                .ok_or("public run requires explicit official_rules policy")?;
+            let policy = self
+                .public_requests
+                .as_ref()
+                .ok_or("public run requires explicit public_requests policy")?;
+            if policy.server_uncertainty_ms == 0
+                || policy.bootstrap.transport_drain_ms < self.timeout_ms
+            {
+                return Err("public request uncertainty must be positive and bootstrap drain must cover request timeout".into());
+            }
+            let scopes: std::collections::BTreeSet<_> =
+                policy.bootstrap.exclusive_scopes.iter().cloned().collect();
+            if scopes.len() != policy.bootstrap.exclusive_scopes.len()
+                || scopes != self.core.requests.budget.limits.keys().cloned().collect()
+            {
+                return Err(
+                    "public bootstrap requires exclusive ownership of every request scope".into(),
+                );
+            }
+            for kind in [
+                mm_core::service::Kind::QueryWeighted { weight: 1 },
+                mm_core::service::Kind::WsConnect,
+                mm_core::service::Kind::WsMessage,
+                mm_core::service::Kind::PublicRead,
+            ] {
+                kind.costs(&self.core.requests)?;
+            }
+        }
         if self
             .execution
             .as_ref()
@@ -1112,12 +1637,14 @@ pub(crate) fn run_claimed(
 /// the venue through the adapter registry (`stream::run`).
 pub(crate) struct VenueIo {
     link: Box<LinkFactory>,
+    public_authorities: bool,
 }
 /// Builds the driver's link for a binding, REST timeout and body bound.
 type LinkFactory = dyn Fn(&Binding, Duration, usize) -> Result<crate::driver::Link>;
 impl VenueIo {
     pub(crate) fn production() -> Self {
         Self {
+            public_authorities: true,
             link: Box::new(|binding, timeout, maximum_bytes| {
                 Ok(crate::driver::Link {
                     client: crate::rest::Client::new(
@@ -1131,6 +1658,12 @@ impl VenueIo {
                 })
             }),
         }
+    }
+    #[cfg(test)]
+    fn scripted() -> Self {
+        let mut io = Self::production();
+        io.public_authorities = false;
+        io
     }
     fn link(
         &self,
@@ -1265,7 +1798,7 @@ pub(crate) fn run_with_clock(
         injected_exit,
         wall,
         None,
-        VenueIo::production(),
+        VenueIo::scripted(),
         false,
     )
 }
@@ -1287,6 +1820,7 @@ pub(crate) fn run_stoppable(
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
+    let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     if decision_shadow
         && (config.private || config.execution.is_some() || config.control_socket.is_some())
     {
@@ -1419,11 +1953,9 @@ pub(crate) fn run_stoppable(
         session.configure_model(&mut engine, release)?;
     }
     let origin = Instant::now();
-    let base_ns = engine
-        .state()
-        .clock_ns
-        .checked_add(1)
-        .ok_or("clock overflow")?;
+    // The economic deadline is absolute Unix time. Restart must count the
+    // wall interval spent stopped, while a regressed wall cannot rewind WAL.
+    let base_ns = absolute_clock_base(engine.state().clock_ns, wall())?;
     if config
         .execution
         .as_ref()
@@ -1451,6 +1983,14 @@ pub(crate) fn run_stoppable(
             ("execution", i128::from(config.execution.is_some())),
         ],
     );
+    // A failed configured logger must not look like healthy disabled logging.
+    // Funded execution needs durable incident evidence; retain the driver so
+    // cancellation/reconciliation can still protect existing venue exposure.
+    if runlog_guard.is_none() && (config.runlog.is_some() || config.execution.is_some()) {
+        engine.apply(Event::Trip {
+            reason: "incident_evidence_unavailable".into(),
+        })?;
+    }
     if resume {
         resume_after_stop(
             &config,
@@ -1479,8 +2019,40 @@ pub(crate) fn run_stoppable(
     let mut status_written: Option<Instant> = None;
     // Own-order learning evidence (final design §9.2): its own durable store.
     let learning_dir = state_dir(&config).join("learning");
-    let mut learning = crate::learning_store::Store::open(learning_dir, base_ns)?;
-    engine.restore_markouts(learning.pending());
+    let opened = crate::learning_store::Store::open(learning_dir, base_ns);
+    let mut learning_failure = opened.as_ref().err().cloned();
+    let mut learning = opened.ok();
+    if let Some(store) = &mut learning {
+        let from = store.durable_watermark();
+        let mut through = from.clone();
+        let recovered = engine.recover_learning(
+            from.as_ref().map(|w| (w.sequence, w.chain_hash.as_str())),
+            store.pending(),
+            |records, sequence, chain_hash| {
+                let next = crate::learning_store::CoreWatermark {
+                    sequence,
+                    chain_hash: chain_hash.into(),
+                };
+                store.append_through(records, through.as_ref(), &next)?;
+                through = Some(next);
+                Ok(())
+            },
+        );
+        if let Err(reason) = recovered {
+            learning_failure = Some(reason);
+        } else {
+            engine.restore_markouts(store.pending());
+        }
+    }
+    if let Some(reason) = &learning_failure {
+        engine.apply(Event::Trip {
+            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
+        })?;
+        runlog.emit(
+            Log::new(Category::Process, Reason::RunlogDropped)
+                .detail(&format!("learning WAL recovery unavailable: {reason}")),
+        );
+    }
     let mut learning_reported = 0u64;
     if decision_shadow && config.model_release.is_none() {
         runlog.emit(
@@ -1599,15 +2171,32 @@ pub(crate) fn run_stoppable(
         })
         .transpose()?;
     if let Some(driver) = &mut driver {
+        driver.require_watchdog(watchdog_configuration_hash, &config.binding)?;
         driver.set_runlog(runlog.clone());
     }
-    // The driver's startup request (the Binance clock measurement) is
-    // bounded by one request timeout; a stop that arrived meanwhile is
-    // taken before any stream connects.
+    // Clock measurement is a budgeted, durable driver operation. Observe
+    // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
-    let gate = Arc::new(AtomicBool::new(config.execution.is_none()));
+    let mut public_requests = if config.execution.is_none() && io.public_authorities {
+        Some(PublicRequests::new(
+            &mut engine,
+            config
+                .public_requests
+                .as_ref()
+                .ok_or("public request policy missing")?,
+            config.timeout_ms,
+            origin,
+            base_ns,
+            wall() / 1_000_000,
+        )?)
+    } else {
+        None
+    };
+    let gate = Arc::new(AtomicBool::new(
+        config.execution.is_none() && public_requests.is_none(),
+    ));
     let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
-    let broker = if config.execution.is_some() {
+    let broker = if config.execution.is_some() || public_requests.is_some() {
         Some(crate::broker::Broker::new(
             budget_tx,
             Duration::from_millis(config.timeout_ms),
@@ -1624,6 +2213,28 @@ pub(crate) fn run_stoppable(
     // the backlog bound): set by the workers and the service.
     let overload_public = stream::Restart::default();
     let overload_private = stream::Restart::default();
+    if public_requests.is_some() && !startup_interrupted {
+        let options = stream::OfficialOptions {
+            broker: broker.clone().ok_or("public authority broker missing")?,
+            venue: config.binding.venue,
+            environment: config.binding.environment,
+            symbol: config.binding.contract.identity.instrument.clone(),
+            timeout_ms: config.timeout_ms,
+            maximum_bytes: config.maximum_record_bytes,
+            duration,
+            origin,
+            base_ns,
+            stop: stop.clone(),
+            policy: config.official_rules,
+        };
+        let tx = tx.clone();
+        workers.push(std::thread::spawn(move || {
+            let result = stream::run_official(options);
+            if let Err(reason) = result {
+                let _ = tx.send(Err((false, reason)));
+            }
+        }));
+    }
     for private in [false, true] {
         startup_interrupted |= startup_stop();
         if (private && !config.private) || startup_interrupted {
@@ -1731,6 +2342,7 @@ pub(crate) fn run_stoppable(
     let mut public_stopped = false;
     let mut clock = ClockWatch::new(config.clock_jump);
     let mut clock_jumps = 0u64;
+    let mut authority_minimum_request_ns = base_ns;
     // Latest connections a record came from.
     let mut public_connection: Option<u32> = None;
     let mut private_connection: Option<u32> = None;
@@ -1793,6 +2405,21 @@ pub(crate) fn run_stoppable(
     };
     let result = (|| -> Result<()> {
         loop {
+            // A pending socket write must not race this turn's facts/control.
+            // A write already past the atomic start boundary remains in flight.
+            if let Some(driver) = &mut driver {
+                driver.invalidate_pending();
+            }
+            if runlog.persistence_errors() > 0
+                && !engine
+                    .state()
+                    .halted
+                    .contains("incident_evidence_unavailable")
+            {
+                engine.apply(Event::Trip {
+                    reason: "incident_evidence_unavailable".into(),
+                })?;
+            }
             // Sticky: no cancel/flatten is attempted because every request
             // would be refused locally. Resting orders fall to the venue
             // dead-man timer; the notice records the residual exposure.
@@ -1864,6 +2491,19 @@ pub(crate) fn run_stoppable(
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?;
             if let Some(jump) = clock.turn(mono, wall()) {
                 clock_jumps = clock_jumps.saturating_add(1);
+                authority_minimum_request_ns =
+                    base_ns.checked_add(mono).ok_or("clock reset overflow")?;
+                gate.store(false, Ordering::Relaxed);
+                if let Some(public) = &mut public_requests {
+                    public.reset();
+                }
+                for endpoint in ["/fapi/v1/exchangeInfo", "/fapi/v1/time"] {
+                    engine.apply(Event::AuthorityUnavailable {
+                        endpoint: endpoint.into(),
+                        reason: CLOCK_JUMP.into(),
+                        now_ns: authority_minimum_request_ns,
+                    })?;
+                }
                 commit(&journal, &mut engine)?;
                 let detail = format!(
                     "monotonic clock advanced {} ms while the wall clock advanced {} ms",
@@ -1907,7 +2547,7 @@ pub(crate) fn run_stoppable(
                     }
                 }
                 if let Some(driver) = &mut driver {
-                    driver.reset_recovery(&mut engine)?;
+                    driver.reset_clock_epoch(&mut engine)?;
                 }
                 commit(&journal, &mut engine)?;
             }
@@ -1920,6 +2560,9 @@ pub(crate) fn run_stoppable(
                 };
                 if let Some(driver) = &mut driver {
                     match message {
+                        crate::broker::Message::Official(_) => {
+                            return Err("official public worker routed to private driver".into());
+                        }
                         crate::broker::Message::Authorize { kind, reply } => {
                             let result = driver.admit_stream(&mut engine, kind);
                             if let Err(sent) = reply.send(result)
@@ -1937,7 +2580,88 @@ pub(crate) fn run_stoppable(
                             driver.finish_stream(&mut engine, id, evidence, status, retry_after)?
                         }
                     }
+                } else if let Some(public) = &mut public_requests {
+                    match message {
+                        crate::broker::Message::Official(record) => {
+                            if record.venue != config.binding.venue
+                                || record.environment != config.binding.environment
+                                || record.symbol != config.binding.contract.identity.instrument
+                            {
+                                return Err("foreign official response identity".into());
+                            }
+                            persist_official_completion(
+                                &journal,
+                                public,
+                                &mut engine,
+                                &record,
+                                wall() / 1_000_000,
+                                authority_minimum_request_ns,
+                            )?;
+                            records = records.checked_add(1).ok_or("record count overflow")?;
+                            let now = base_ns
+                                .checked_add(
+                                    u64::try_from(origin.elapsed().as_nanos())
+                                        .map_err(|_| "service clock overflow")?,
+                                )
+                                .ok_or("service clock overflow")?;
+                            if let Err(reason) = apply_official_record(
+                                &config,
+                                &mut session,
+                                &mut engine,
+                                &record,
+                                now,
+                                authority_minimum_request_ns,
+                            ) {
+                                failures = failures.saturating_add(1);
+                                append_fault(
+                                    &journal,
+                                    &alerts,
+                                    Evidence::Fault {
+                                        private: false,
+                                        reason,
+                                    },
+                                )?;
+                            }
+                        }
+
+                        crate::broker::Message::Authorize { kind, reply } => {
+                            let result = public.admit(&mut engine, kind, wall() / 1_000_000);
+                            if let Err(sent) = reply.send(result)
+                                && let Ok(ticket) = sent.0
+                            {
+                                public.finish(
+                                    &mut engine,
+                                    ticket.id,
+                                    None,
+                                    None,
+                                    None,
+                                    wall() / 1_000_000,
+                                )?;
+                            }
+                        }
+                        crate::broker::Message::Complete {
+                            id,
+                            evidence,
+                            status,
+                            retry_after,
+                        } => {
+                            public.finish(
+                                &mut engine,
+                                id,
+                                evidence,
+                                status,
+                                retry_after,
+                                wall() / 1_000_000,
+                            )?;
+                        }
+                    }
                 }
+            }
+            if let Some(public) = &mut public_requests {
+                gate.store(
+                    public.tick(&mut engine, wall() / 1_000_000)?,
+                    Ordering::Relaxed,
+                );
             }
             let now = base_ns
                 .checked_add(
@@ -2041,7 +2765,9 @@ pub(crate) fn run_stoppable(
                     }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
-                if let Ok(record) = &received {
+                if let Ok(record) = &received
+                    && record.authority.is_none()
+                {
                     let latest = if record.kind.starts_with("private") {
                         &mut private_connection
                     } else {
@@ -2053,6 +2779,7 @@ pub(crate) fn run_stoppable(
                 // they never entered the service. Private records are kept.
                 if let Ok(record) = &received
                     && !record.kind.starts_with("private")
+                    && record.authority.is_none()
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
@@ -2062,6 +2789,7 @@ pub(crate) fn run_stoppable(
                 // A successor's record: the shed backlog is behind it.
                 if let Ok(record) = &received
                     && !record.kind.starts_with("private")
+                    && record.authority.is_none()
                 {
                     note_overload(&runlog, &mut overload_pending, overload_dropped);
                 }
@@ -2071,6 +2799,7 @@ pub(crate) fn run_stoppable(
                 // would spend the evidence budget private records need.
                 if let Ok(record) = &received
                     && !record.kind.starts_with("private")
+                    && record.authority.is_none()
                     && (public_stopped || engine.routine_headroom_exhausted())
                 {
                     if !public_stopped {
@@ -2130,6 +2859,7 @@ pub(crate) fn run_stoppable(
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
                         if !record.kind.starts_with("private")
+                            && record.authority.is_none()
                             && now.saturating_sub(record.receive_ns) > backlog_ns
                         {
                             overload_public.request(record.connection);
@@ -2190,53 +2920,16 @@ pub(crate) fn run_stoppable(
                                 .map(|_| ()),
                             "disconnect" => session.disconnect(&mut engine, false),
                             "private_disconnect" => session.disconnect(&mut engine, true),
-                            "exchange_rules" => (|| {
-                                session
-                                    .official_at(
-                                        &mut engine,
-                                        "/fapi/v1/exchangeInfo",
-                                        raw.ok_or("rules response without raw evidence")?,
-                                        record.receive_ns,
-                                        record.wall_time_ns,
-                                        None,
-                                    )
-                                    .map(|_| ())
-                            })(),
-                            "server_time" => (|| {
-                                let body = raw.ok_or("clock response without raw evidence")?;
-                                let sent = record.payload["sent_ms"]
-                                    .as_u64()
-                                    .ok_or("missing clock send time")?;
-                                let received = record.payload["received_ms"]
-                                    .as_u64()
-                                    .ok_or("missing clock receive time")?;
-                                let offset =
-                                    crate::rest::binance_clock_offset(sent, received, body)?;
-                                session
-                                    .official_at(
-                                        &mut engine,
-                                        "/fapi/v1/time",
-                                        body,
-                                        record.receive_ns,
-                                        record.wall_time_ns,
-                                        Some(offset),
-                                    )
-                                    .map(|_| ())
-                            })(),
-                            "official_unavailable" => engine
-                                .apply(Event::AuthorityUnavailable {
-                                    endpoint: match record.payload["source"].as_str() {
-                                        Some("exchange_rules") => "/fapi/v1/exchangeInfo",
-                                        _ => "/fapi/v1/time",
-                                    }
-                                    .into(),
-                                    reason: record.payload["reason"]
-                                        .as_str()
-                                        .unwrap_or("official source unavailable")
-                                        .into(),
-                                    now_ns: now,
-                                })
-                                .map(|_| ()),
+                            "exchange_rules" | "server_time" | "official_unavailable" => {
+                                apply_official_record(
+                                    &config,
+                                    &mut session,
+                                    &mut engine,
+                                    &record,
+                                    now,
+                                    authority_minimum_request_ns,
+                                )
+                            }
                             "public" => {
                                 if let Some(raw) = raw {
                                     session
@@ -2271,6 +2964,7 @@ pub(crate) fn run_stoppable(
                                             record.receive_ns,
                                             now,
                                             record.wall_time_ns,
+                                            Some(record.connection),
                                         )
                                         .map(|_| ())
                                 } else {
@@ -2382,7 +3076,25 @@ pub(crate) fn run_stoppable(
             }
             if engine.checkpoint_due() {
                 let started = Instant::now();
-                match engine.checkpoint() {
+                // Retiring a WAL segment must not erase unexported evidence.
+                let checkpoint =
+                    flush_learning(&mut engine, &mut learning, &mut learning_failure, true)
+                        .and_then(|_| engine.checkpoint());
+                if learning_failure.is_some() {
+                    if let Some(driver) = &mut driver {
+                        driver.invalidate_pending();
+                    }
+                    if !engine
+                        .state()
+                        .halted
+                        .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
+                    {
+                        engine.apply(Event::Trip {
+                            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
+                        })?;
+                    }
+                }
+                match checkpoint {
                     Ok(report) => {
                         runlog.emit(
                             Log::new(Category::Wal, Reason::CoreCheckpoint)
@@ -2540,9 +3252,21 @@ pub(crate) fn run_stoppable(
                 let _ = write_status(&status_path, engine.state());
             }
             {
-                let records = engine.take_learning();
-                if let Err(reason) = learning.append(&records) {
-                    learning.dropped += records.len() as u64;
+                if let Err(reason) =
+                    flush_learning(&mut engine, &mut learning, &mut learning_failure, false)
+                {
+                    if let Some(driver) = &mut driver {
+                        driver.invalidate_pending();
+                    }
+                    if !engine
+                        .state()
+                        .halted
+                        .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
+                    {
+                        engine.apply(Event::Trip {
+                            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
+                        })?;
+                    }
                     runlog.emit(
                         crate::runlog::Event::new(
                             crate::runlog::Category::Process,
@@ -2551,14 +3275,27 @@ pub(crate) fn run_stoppable(
                         .detail(&format!("learning evidence store: {reason}")),
                     );
                 }
-                if learning.dropped > learning_reported {
-                    learning_reported = learning.dropped;
+                let learning_dropped = learning.as_ref().map_or(0, |store| store.dropped);
+                if learning_dropped > learning_reported {
+                    if let Some(driver) = &mut driver {
+                        driver.invalidate_pending();
+                    }
+                    if !engine
+                        .state()
+                        .halted
+                        .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
+                    {
+                        engine.apply(Event::Trip {
+                            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
+                        })?;
+                    }
+                    learning_reported = learning_dropped;
                     runlog.emit(
                         crate::runlog::Event::new(
                             crate::runlog::Category::Process,
                             crate::runlog::Reason::RunlogDropped,
                         )
-                        .value("learning_records_dropped", learning.dropped)
+                        .value("learning_records_dropped", learning_dropped)
                         .detail("learning evidence store at its cap or failing"),
                     );
                 }
@@ -2575,6 +3312,10 @@ pub(crate) fn run_stoppable(
         }
         Ok(())
     })();
+    // Stop any prepared socket write before the final canonical mutations.
+    if let Some(driver) = &mut driver {
+        driver.invalidate_pending();
+    }
     note_overload(&runlog, &mut overload_pending, overload_dropped);
     stop.store(true, Ordering::Relaxed);
     status_stop.store(true, Ordering::Relaxed);
@@ -2596,9 +3337,25 @@ pub(crate) fn run_stoppable(
         }
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
         alert_watch.observe(&alerts, engine.state());
+        // Final order state transitions and stop-exit records are evidence too.
+        let learning_flushed =
+            flush_learning(&mut engine, &mut learning, &mut learning_failure, true);
+        if learning_flushed.is_err() {
+            clean_shutdown = false;
+            if !engine
+                .state()
+                .halted
+                .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
+            {
+                engine.apply(Event::Trip {
+                    reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
+                })?;
+            }
+        }
         let committed = commit(&journal, &mut engine);
         result?;
         committed?;
+        learning_flushed?;
         journal.append(&Evidence::Stopped {
             clean: clean_shutdown,
         })?;
@@ -2653,7 +3410,57 @@ pub(crate) fn run_stoppable(
             .map_err(String::as_str),
         engine.state(),
     );
+    if runlog.persistence_errors() > 0 {
+        engine.apply(Event::Trip {
+            reason: "incident_evidence_unavailable".into(),
+        })?;
+        commit(&journal, &mut engine)?;
+        journal.append(&Evidence::Stopped { clean: false })?;
+        return Err(
+            "incident evidence persistence failed, including final flush; shutdown is unclean"
+                .into(),
+        );
+    }
     report
+}
+/// Publish a complete committed WAL interval or latch an explicit gap.
+/// A failed append can be rebuilt from canonical WAL on the next restart;
+/// this process must not skip over it by publishing a later watermark.
+fn flush_learning(
+    engine: &mut Engine,
+    store: &mut Option<crate::learning_store::Store>,
+    failure: &mut Option<String>,
+    must_cover_head: bool,
+) -> Result<()> {
+    if let Some(reason) = failure.as_ref() {
+        return Err(reason.clone());
+    }
+    let result: Result<()> = (|| {
+        if !engine.learning_outbox_complete() {
+            return Err("learning outbox incomplete; canonical WAL recovery required".into());
+        }
+        let store = store.as_mut().ok_or("learning store unavailable")?;
+        if !must_cover_head && !engine.has_pending_learning() && store.durable_watermark().is_some()
+        {
+            return Ok(());
+        }
+        let (sequence, chain_hash) = engine.learning_watermark()?;
+        let through = crate::learning_store::CoreWatermark {
+            sequence,
+            chain_hash,
+        };
+        let from = store.durable_watermark();
+        if from.as_ref() == Some(&through) {
+            return Ok(());
+        }
+        let records = engine.take_learning();
+        store.append_through(&records, from.as_ref(), &through)?;
+        Ok(())
+    })();
+    if let Err(reason) = &result {
+        *failure = Some(reason.clone());
+    }
+    result
 }
 /// The start of a stop (stop file or duration): this run's own
 /// `shutdown_requested` halt, which no reconciliation of this run may clear
@@ -3079,7 +3886,83 @@ fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<
 }
 pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
     let bytes = read_bounded_file(path, maximum_bytes as u64, "service config")?;
-    let mut config: ConfigFile = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    parse_config(&bytes)
+}
+
+/// Read the approved input once; identity, permissions and parsing all apply
+/// to the same bytes. A launcher check followed by an unchecked reopen is not
+/// sufficient because the file can be replaced between the two processes.
+pub fn load_approved(
+    path: &Path,
+    maximum_bytes: usize,
+    approved_sha256: &str,
+) -> Result<ConfigFile> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    if approved_sha256.len() != 64
+        || !approved_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("approved config SHA-256 must contain 64 lowercase hex digits".into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("approved service config: {e}"))?;
+    let before = file.metadata().map_err(|e| e.to_string())?;
+    let user = unsafe { libc::geteuid() };
+    if !before.is_file()
+        || (before.uid() != 0 && before.uid() != user)
+        || before.mode() & 0o022 != 0
+    {
+        return Err("approved service config requires an owner-controlled regular file".into());
+    }
+    let bound = u64::try_from(maximum_bytes).map_err(|_| "service config bound overflow")?;
+    if before.len() > bound {
+        return Err("service config exceeds byte bound".into());
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(
+            bound
+                .checked_add(1)
+                .ok_or("service config bound overflow")?,
+        )
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > bound
+        || bytes.len() as u64 != before.len()
+        || (
+            before.len(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (
+            after.len(),
+            after.mtime(),
+            after.mtime_nsec(),
+            after.ctime(),
+            after.ctime_nsec(),
+        )
+    {
+        return Err(
+            "approved service config changed while being read or exceeds byte bound".into(),
+        );
+    }
+    if crate::hash(&bytes) != approved_sha256 {
+        return Err("service config bytes differ from the approved SHA-256".into());
+    }
+    parse_config(&bytes)
+}
+
+fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
+    let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if let Some(file) = config.model_release_file.take() {
         if config.model_release.is_some() {
             return Err("model_release and model_release_file are exclusive".into());
@@ -3097,6 +3980,49 @@ pub fn load(path: &Path, maximum_bytes: usize) -> Result<ConfigFile> {
         config.model_release = Some(release);
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod approved_config_tests {
+    use super::load_approved;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn approved_identity_is_checked_on_the_exact_bytes_that_are_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let bytes = include_bytes!("../../../tests/fixtures/binance-core-config.json");
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = crate::hash(bytes);
+        assert!(load_approved(&path, bytes.len(), &identity).is_ok());
+        assert!(load_approved(&path, bytes.len() - 1, &identity).is_err());
+        assert!(load_approved(&path, bytes.len(), "bad").is_err());
+        std::fs::write(&path, b"changed after launcher authorization").unwrap();
+        let error = load_approved(&path, bytes.len(), &identity)
+            .err()
+            .expect("changed bytes must be rejected");
+        assert!(
+            error.contains("differ from the approved SHA-256"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn approved_config_rejects_writable_or_linked_paths_before_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let link = dir.path().join("config-link.json");
+        let bytes = include_bytes!("../../../tests/fixtures/binance-core-config.json");
+        std::fs::write(&path, bytes).unwrap();
+        let identity = crate::hash(bytes);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(load_approved(&path, bytes.len(), &identity).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&path, &link).unwrap();
+        assert!(load_approved(&link, bytes.len(), &identity).is_err());
+        assert!(load_approved(&path, bytes.len(), &identity).is_ok());
+    }
 }
 
 /// A clean stop requires facts, not elapsed time or a successful cancel HTTP.
@@ -3159,9 +4085,10 @@ mod stop_tests {
     #[test]
     fn a_stop_keeps_its_own_shutdown_halt_through_a_reconciliation() {
         for stopping in [false, true] {
-            let config: ConfigFile =
-                serde_json::from_str(include_str!("../../../examples/binance-service.json"))
-                    .unwrap();
+            let config: ConfigFile = serde_json::from_str(include_str!(
+                "../../../tests/fixtures/binance-core-config.json"
+            ))
+            .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut engine = Engine::create(
                 &dir.path().join("core.wal"),
@@ -3228,6 +4155,308 @@ mod stop_tests {
 }
 
 #[cfg(test)]
+mod public_authority_tests {
+    use super::*;
+
+    fn config() -> ConfigFile {
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn public_budget_waits_for_quiet_then_durably_admits_and_retires_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        // This check exercises Binance response-header accounting. The
+        // generic Core fixture's account dimension is not an official header.
+        let limit = config
+            .core
+            .requests
+            .budget
+            .limits
+            .remove("account")
+            .unwrap();
+        config
+            .core
+            .requests
+            .budget
+            .limits
+            .insert("x-mbx-used-weight-1m".into(), limit);
+        for costs in config.core.requests.command_costs.values_mut() {
+            let cost = costs.remove("account").unwrap();
+            costs.insert("x-mbx-used-weight-1m".into(), cost);
+        }
+        let path = dir.path().join("public.wal");
+        let mut engine = Engine::create(&path, config.core.clone(), 1 << 22).unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        let policy = PublicRequestPolicy {
+            bootstrap: crate::bootstrap::Policy {
+                exclusive_scopes: engine
+                    .state()
+                    .requests
+                    .budget
+                    .limits
+                    .keys()
+                    .cloned()
+                    .collect(),
+                transport_drain_ms: 10,
+            },
+            server_uncertainty_ms: 1,
+        };
+        let initial = 1_700_000_000_000;
+        let mut public =
+            PublicRequests::new(&mut engine, &policy, 10, Instant::now(), 0, initial).unwrap();
+        assert!(!public.refresh(&mut engine, initial).unwrap());
+        assert!(
+            public
+                .admit(
+                    &mut engine,
+                    mm_core::service::Kind::QueryWeighted { weight: 1 },
+                    initial
+                )
+                .is_err()
+        );
+        assert!(engine.state().services.is_empty());
+        assert!(
+            public
+                .proof
+                .upper_counters
+                .iter()
+                .all(|counter| counter.used
+                    == engine.state().requests.budget.limits[&counter.dimension].capacity)
+        );
+        let ready = public.proof.not_before_ms + policy.server_uncertainty_ms + 1;
+        assert!(public.refresh(&mut engine, ready).unwrap());
+        assert!(
+            public
+                .admit(&mut engine, mm_core::service::Kind::Deadman, ready)
+                .is_err()
+        );
+        let ticket = public
+            .admit(
+                &mut engine,
+                mm_core::service::Kind::QueryWeighted { weight: 1 },
+                ready,
+            )
+            .unwrap();
+        assert!(engine.state().services.contains_key(&ticket.id));
+        let rows = Journal::read(&path, 1 << 22).unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.payload.to_string().contains("ServiceAttempt"))
+        );
+        let raw_path = dir.path().join("official.raw");
+        let evidence = EvidenceLog(Arc::new(Mutex::new(
+            Journal::create(&raw_path, 1 << 22).unwrap(),
+        )));
+        let raw = "official response bytes";
+        let record = Record {
+            venue: config.binding.venue,
+            environment: config.binding.environment,
+            symbol: config.binding.contract.identity.instrument.clone(),
+            connection: 0,
+            receive_ns: 2,
+            wall_time_ns: Some(ready * 1_000_000),
+            kind: "exchange_rules".into(),
+            payload: serde_json::json!({"sent_ms":ready,"received_ms":ready}),
+            raw: Some(raw.into()),
+            authority: Some(Box::new(stream::AuthorityRecord {
+                endpoint: "/fapi/v1/exchangeInfo".into(),
+                service_id: Some(ticket.id),
+                request_started_ns: 1,
+                request_dispatched: true,
+                valid_until_ns: None,
+                status: Some(200),
+                retry_after_seconds: None,
+                counters: std::collections::BTreeMap::from([("x-mbx-used-weight-1m".into(), 1)]),
+                raw_evidence_hash: Some(crate::hash(raw.as_bytes())),
+                error: None,
+            })),
+        };
+        let checked_path = raw_path.clone();
+        let expected_hash = crate::hash(raw.as_bytes());
+        let barrier_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let barrier_calls_copy = barrier_calls.clone();
+        engine.set_journal_barrier(Box::new(move || {
+            let persisted = Journal::read(&checked_path, 1 << 22)?;
+            if !persisted.iter().any(|row| {
+                row.payload["Input"]["authority"]["raw_evidence_hash"].as_str()
+                    == Some(expected_hash.as_str())
+            }) {
+                return Err("official Core mutation preceded durable raw response".into());
+            }
+            barrier_calls_copy.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        persist_official_completion(&evidence, &mut public, &mut engine, &record, ready, 0)
+            .unwrap();
+        engine.commit_pending().unwrap();
+        assert!(barrier_calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            engine.state().services[&ticket.id].evidence_hash.as_deref(),
+            Some(crate::hash(raw.as_bytes()).as_str())
+        );
+        engine.set_journal_barrier(Box::new(|| Ok(())));
+        let horizon = engine
+            .state()
+            .requests
+            .budget
+            .limits
+            .values()
+            .map(|limit| limit.window_ms)
+            .max()
+            .unwrap();
+        public.refresh(&mut engine, ready + horizon + 100).unwrap();
+        assert!(!engine.state().services.contains_key(&ticket.id));
+        assert!(engine.state().last_service_id >= ticket.id);
+        let before_reset = ready + horizon + 100;
+        public.reset();
+        assert!(!public.refresh(&mut engine, initial).unwrap());
+        assert!(public.bootstrap_pending);
+        assert!(!public.refresh(&mut engine, before_reset).unwrap());
+        assert!(!public.bootstrap_pending);
+        let ready_again = public.proof.not_before_ms + policy.server_uncertainty_ms + 1;
+        assert!(public.refresh(&mut engine, ready_again).unwrap());
+        let counter = "x-mbx-used-weight-1m";
+        let capacity = engine.state().requests.budget.limits[counter].capacity;
+        public
+            .observe(
+                &mut engine,
+                ObservedUsage {
+                    sent_ms: ready_again,
+                    received_ms: ready_again,
+                    counters: std::collections::BTreeMap::from([(counter.into(), capacity)]),
+                },
+            )
+            .unwrap();
+        assert!(
+            public
+                .admit(
+                    &mut engine,
+                    mm_core::service::Kind::QueryWeighted { weight: 1 },
+                    ready_again
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn typed_time_failure_recovers_on_later_measured_official_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config();
+        let mut engine = Engine::create(
+            &dir.path().join("authority.wal"),
+            config.core.clone(),
+            1 << 22,
+        )
+        .unwrap();
+        config.binding.bind_engine(&mut engine).unwrap();
+        let mut session = Session::new(config.binding.clone(), &engine).unwrap();
+        let mut record = Record {
+            venue: config.binding.venue,
+            environment: config.binding.environment,
+            symbol: config.binding.contract.identity.instrument.clone(),
+            connection: 0,
+            receive_ns: 10,
+            wall_time_ns: Some(100_000_000),
+            kind: "official_unavailable".into(),
+            payload: serde_json::json!({"sent_ms":100,"received_ms":100}),
+            raw: None,
+            authority: Some(Box::new(stream::AuthorityRecord {
+                endpoint: "/fapi/v1/time".into(),
+                service_id: None,
+                request_started_ns: 5,
+                request_dispatched: false,
+                valid_until_ns: None,
+                status: None,
+                retry_after_seconds: None,
+                counters: Default::default(),
+                raw_evidence_hash: None,
+                error: Some("public request bootstrap pending".into()),
+            })),
+        };
+        apply_official_record(&config, &mut session, &mut engine, &record, 10, 0).unwrap();
+        assert!(
+            engine
+                .state()
+                .authority_faults
+                .contains_key("/fapi/v1/time")
+        );
+        record.kind = "server_time".into();
+        record.receive_ns = 20;
+        let raw = r#"{"serverTime":100}"#;
+        record.raw = Some(raw.into());
+        let authority = record.authority.as_mut().unwrap();
+        authority.request_started_ns = 15;
+        authority.request_dispatched = true;
+        authority.service_id = Some(1);
+        authority.status = Some(200);
+        authority.raw_evidence_hash = Some(crate::hash(raw.as_bytes()));
+        authority.error = None;
+        apply_official_record(&config, &mut session, &mut engine, &record, 20, 0).unwrap();
+        assert!(
+            !engine
+                .state()
+                .authority_faults
+                .contains_key("/fapi/v1/time")
+        );
+        assert_eq!(
+            engine.state().authority_sources["/fapi/v1/time"].clock_offset_ms,
+            Some((0, 0))
+        );
+        engine
+            .apply(Event::AuthorityUnavailable {
+                endpoint: "/fapi/v1/time".into(),
+                reason: CLOCK_JUMP.into(),
+                now_ns: 21,
+            })
+            .unwrap();
+        assert!(
+            apply_official_record(&config, &mut session, &mut engine, &record, 22, 21).is_err()
+        );
+        assert!(
+            engine
+                .state()
+                .authority_faults
+                .contains_key("/fapi/v1/time")
+        );
+        record.receive_ns = 24;
+        record.authority.as_mut().unwrap().request_started_ns = 22;
+        apply_official_record(&config, &mut session, &mut engine, &record, 24, 21).unwrap();
+        record.kind = "official_unavailable".into();
+        record.authority.as_mut().unwrap().error = Some("HTTP read failed".into());
+        record.payload["sent_ms"] = serde_json::json!(101);
+        assert!(
+            apply_official_record(&config, &mut session, &mut engine, &record, 25, 21).is_err()
+        );
+        assert!(
+            engine
+                .state()
+                .authority_faults
+                .contains_key("/fapi/v1/time")
+        );
+        record.kind = "server_time".into();
+        record.authority.as_mut().unwrap().error = None;
+        record.payload["sent_ms"] = serde_json::json!(100);
+        record.receive_ns = 26;
+        record.authority.as_mut().unwrap().request_started_ns = 25;
+        apply_official_record(&config, &mut session, &mut engine, &record, 26, 21).unwrap();
+        record.authority = None;
+        assert!(
+            apply_official_record(&config, &mut session, &mut engine, &record, 27, 21).is_err()
+        );
+        assert!(
+            engine
+                .state()
+                .authority_faults
+                .contains_key("/fapi/v1/time")
+        );
+    }
+}
+
+#[cfg(test)]
 mod evidence_barrier_tests {
     //! Review: no test failed with the core barrier unwired, although a core
     //! fsync started by its own group bound (or by any durable core record in
@@ -3247,8 +4476,10 @@ mod evidence_barrier_tests {
     #[test]
     fn every_core_fsync_first_makes_pending_evidence_durable() {
         let t = tempfile::tempdir().unwrap();
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         let config: mm_core::engine::Config = serde_json::from_value(v["core"].clone()).unwrap();
         let core = t.path().join("core.wal");
         let raw = t.path().join("raw.wal");
@@ -3283,7 +4514,10 @@ mod stream_config_tests {
     //! ticker period and far shorter than the ping interval, so reference,
     //! trade and book health flapped on a quiet but live connection.
     fn example() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap()
     }
     fn config(v: serde_json::Value) -> super::ConfigFile {
         serde_json::from_value(v).unwrap()
@@ -3296,8 +4530,8 @@ mod stream_config_tests {
     #[test]
     fn examples_carry_a_health_ttl_longer_than_the_ping_interval() {
         for text in [
-            include_str!("../../../examples/binance-service.json"),
-            include_str!("../../../examples/binance-service.json"),
+            include_str!("../../../tests/fixtures/binance-core-config.json"),
+            include_str!("../../../tests/fixtures/binance-core-config.json"),
         ] {
             let config: super::ConfigFile = serde_json::from_str(text).unwrap();
             config.validate().unwrap();
@@ -3308,7 +4542,10 @@ mod stream_config_tests {
     #[test]
     fn an_expired_fee_schedule_or_misnamed_usage_window_refuses_to_start() {
         let load = || -> super::ConfigFile {
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap()
+            serde_json::from_str(include_str!(
+                "../../../tests/fixtures/binance-core-config.json"
+            ))
+            .unwrap()
         };
         load().validate_venue_rules(1_000).unwrap();
         let mut expired = load();
@@ -3350,8 +4587,8 @@ mod stream_config_tests {
     #[test]
     fn examples_spell_out_every_setting_and_the_shadow_is_public_only() {
         for text in [
-            include_str!("../../../examples/binance-service.json"),
-            include_str!("../../../examples/binance-service.json"),
+            include_str!("../../../tests/fixtures/binance-core-config.json"),
+            include_str!("../../../tests/fixtures/binance-core-config.json"),
             include_str!("../../../examples/binance-shadow.json"),
             include_str!("../../../examples/binance-shadow.json"),
         ] {
@@ -3560,6 +4797,7 @@ mod public_restart_tests {
                     kind: kind.into(),
                     payload: serde_json::json!({}),
                     raw,
+                    authority: None,
                 })
                 .unwrap()
             };
@@ -3602,8 +4840,10 @@ mod public_restart_tests {
         script: Script,
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> crate::Result<super::Report> {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         edit(&mut v);
         let t = tempfile::tempdir().unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
@@ -3637,8 +4877,10 @@ mod public_restart_tests {
 
     /// Public-only service whose WALs are kept for inspection.
     fn serve_in(dir: &std::path::Path, script: Script) -> crate::Result<super::Report> {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -3667,8 +4909,10 @@ mod public_restart_tests {
     #[test]
     fn a_stop_signal_takes_the_stop_file_path_and_writes_stopped() {
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -3699,7 +4943,7 @@ mod public_restart_tests {
                 None,
                 &super::wall_ns,
                 Some(&SIGNALLED),
-                super::VenueIo::production(),
+                super::VenueIo::scripted(),
                 false,
             ));
         });
@@ -3764,8 +5008,10 @@ mod public_restart_tests {
     #[test]
     fn segmented_wals_rotate_archive_evidence_and_resume() {
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -3823,8 +5069,10 @@ mod public_restart_tests {
         dir: &std::path::Path,
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> super::ConfigFile {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -4689,8 +5937,10 @@ mod public_restart_tests {
     #[test]
     fn a_core_wal_at_its_reserve_stops_public_observation_without_resubscribing() {
         let t = tempfile::tempdir().unwrap();
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = t.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = t.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = t.path().join("stop").to_str().unwrap().into();
@@ -4827,6 +6077,7 @@ mod overload_tests {
                     kind: kind.into(),
                     payload: serde_json::json!({}),
                     raw,
+                    authority: None,
                 })
             };
             (self.0)(&options, &mut emit)
@@ -4915,8 +6166,10 @@ mod overload_tests {
     }
 
     fn serve(script: Script, edit: impl FnOnce(&mut serde_json::Value)) -> Run {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
@@ -4940,8 +6193,10 @@ mod overload_tests {
         exit: Box<dyn super::StopExit>,
         dir: tempfile::TempDir,
     ) -> Run {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.path().join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.path().join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.path().join("stop").to_str().unwrap().into();
@@ -5148,9 +6403,10 @@ mod overload_tests {
                 Ok(())
             },
             |v| {
-                let example: serde_json::Value =
-                    serde_json::from_str(include_str!("../../../examples/binance-service.json"))
-                        .unwrap();
+                let example: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../../tests/fixtures/binance-core-config.json"
+                ))
+                .unwrap();
                 // The example's queue and group commit, not the flood setup.
                 v["queue_capacity"] = example["queue_capacity"].clone();
                 v["wal_group_commit"] = example["wal_group_commit"].clone();
@@ -5445,8 +6701,10 @@ mod cooldown_clear_tests {
     use mm_core::engine::{Engine, Event};
 
     fn config(dir: &std::path::Path) -> ConfigFile {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();
@@ -5561,8 +6819,10 @@ mod operator_halt_clear_tests {
     use mm_core::engine::{Engine, Event};
 
     fn config(dir: &std::path::Path) -> ConfigFile {
-        let mut v: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         v["core_wal"] = dir.join("core.wal").to_str().unwrap().into();
         v["evidence_wal"] = dir.join("raw.wal").to_str().unwrap().into();
         v["stop_file"] = dir.join("stop").to_str().unwrap().into();

@@ -58,12 +58,47 @@ pub fn receipt(
     query_started_ns: u64,
 ) -> Result<Receipt> {
     binding.check_state(state)?;
+    if query_started_ns < state.clock_ns {
+        return Err("receipt query predates current state".into());
+    }
+    matched_receipt(binding, state, command_id, order)
+}
+
+/// A terminal private notification is identified by the managed client order
+/// and the outstanding command, not by the time a REST query began. A later
+/// unrelated public event must not make an already received terminal stale.
+pub fn private_terminal_receipt(
+    binding: &Binding,
+    state: &State,
+    command_id: u64,
+    order: &Order,
+    receive_ns: u64,
+) -> Result<Receipt> {
+    binding.check_state(state)?;
+    let intent = state.commands.get(&command_id).ok_or("unknown command")?;
+    if !order.terminal
+        || receive_ns < intent.created_ns
+        || !matches!(
+            intent.command.action,
+            Action::Post { .. } | Action::Reduce { .. } | Action::Cancel { .. }
+        )
+    {
+        return Err("private terminal lacks causal command identity".into());
+    }
+    matched_receipt(binding, state, command_id, order)
+}
+
+fn matched_receipt(
+    binding: &Binding,
+    state: &State,
+    command_id: u64,
+    order: &Order,
+) -> Result<Receipt> {
     let intent = state.commands.get(&command_id).ok_or("unknown command")?;
     if !matches!(
         intent.status,
         CommandStatus::Attempted | CommandStatus::Unknown
-    ) || query_started_ns < state.clock_ns
-    {
+    ) {
         return Err("receipt query predates current state or no attempt exists".into());
     }
     let (id, total, price, terminal) = match intent.command.action.clone() {
@@ -241,10 +276,17 @@ pub fn leverage_brackets(binding: &Binding, bytes: &[u8]) -> Result<Vec<mm_core:
     let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid leverage bracket JSON")?;
     let symbol = &binding.contract.identity.instrument;
     let entry = match &root {
-        Value::Array(rows) => rows
-            .iter()
-            .find(|r| r["symbol"].as_str() == Some(symbol))
-            .ok_or("leverage brackets of another symbol")?,
+        Value::Array(rows) => {
+            let matches = rows
+                .iter()
+                .filter(|r| r["symbol"].as_str() == Some(symbol))
+                .collect::<Vec<_>>();
+            match matches.as_slice() {
+                [entry] => *entry,
+                [] => return Err("leverage brackets of another symbol".into()),
+                _ => return Err("duplicate leverage bracket symbol".into()),
+            }
+        }
         Value::Object(_) if root["symbol"].as_str() == Some(symbol) => &root,
         _ => return Err("missing leverage bracket entry".into()),
     };
@@ -258,9 +300,19 @@ pub fn leverage_brackets(binding: &Binding, bytes: &[u8]) -> Result<Vec<mm_core:
         }
     };
     const RATIO_DECIMALS: u8 = 12;
-    let mut out = Vec::new();
+    // Account-specific notionalCoef changes the bracket interpretation.
+    // Until the venue contract confirms whether returned bounds/cumulative
+    // amounts are already adjusted, neither ignore nor apply it a second time.
+    if let Some(coefficient) = entry.get("notionalCoef") {
+        if mm_core::decimal::scaled_wide(&text(coefficient)?, RATIO_DECIMALS)?
+            != 10_i128.pow(u32::from(RATIO_DECIMALS))
+        {
+            return Err("nonunit notionalCoef leverage brackets are not verified".into());
+        }
+    }
+    let mut out: Vec<mm_core::risk::Bracket> = Vec::new();
     for b in entry["brackets"].as_array().ok_or("missing brackets")? {
-        out.push(mm_core::risk::Bracket {
+        let bracket = mm_core::risk::Bracket {
             floor: mm_core::decimal::scaled_wide(&text(&b["notionalFloor"])?, decimals)?,
             cap: mm_core::decimal::scaled_wide(&text(&b["notionalCap"])?, decimals)?,
             rate_numerator: mm_core::decimal::scaled_wide(
@@ -269,7 +321,18 @@ pub fn leverage_brackets(binding: &Binding, bytes: &[u8]) -> Result<Vec<mm_core:
             )?,
             rate_denominator: 10_i128.pow(u32::from(RATIO_DECIMALS)),
             cumulative: mm_core::decimal::scaled_wide(&text(&b["cum"])?, decimals)?,
-        });
+        };
+        if bracket.floor < 0
+            || bracket.cap <= bracket.floor
+            || bracket.rate_numerator < 0
+            || bracket.cumulative < 0
+        {
+            return Err("invalid leverage bracket interval or margin ratio".into());
+        }
+        if bracket.floor != out.last().map_or(0, |previous| previous.cap) {
+            return Err("unordered, overlapping or incomplete leverage brackets".into());
+        }
+        out.push(bracket);
     }
     if out.is_empty() {
         return Err("empty leverage brackets".into());
@@ -283,8 +346,13 @@ pub fn same_brackets(a: &[mm_core::risk::Bracket], b: &[mm_core::risk::Bracket])
             x.floor == y.floor
                 && x.cap == y.cap
                 && x.cumulative == y.cumulative
-                && x.rate_numerator.checked_mul(y.rate_denominator)
-                    == y.rate_numerator.checked_mul(x.rate_denominator)
+                && match (
+                    x.rate_numerator.checked_mul(y.rate_denominator),
+                    y.rate_numerator.checked_mul(x.rate_denominator),
+                ) {
+                    (Some(left), Some(right)) => left == right,
+                    _ => false,
+                }
         })
 }
 pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
@@ -314,4 +382,79 @@ pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
         return Err("duplicate active order identity".into());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod bracket_identity_tests {
+    #[test]
+    fn duplicate_symbols_and_incomplete_brackets_cannot_be_authority() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let binding: crate::execution::Binding =
+            serde_json::from_value(fixture["binding"].clone()).unwrap();
+        let entry = serde_json::json!({"symbol": binding.contract.identity.instrument, "brackets": [{"notionalFloor": "0", "notionalCap": "100", "maintMarginRatio": "0.01", "cum": "0"}]});
+        assert!(super::leverage_brackets(&binding, &serde_json::to_vec(&entry).unwrap()).is_ok());
+        for unit in [serde_json::json!(1), serde_json::json!("1.000")] {
+            let mut adjusted = entry.clone();
+            adjusted["notionalCoef"] = unit;
+            assert!(
+                super::leverage_brackets(&binding, &serde_json::to_vec(&adjusted).unwrap()).is_ok()
+            );
+        }
+        for unknown in [
+            serde_json::json!(1.5),
+            serde_json::json!("0.5"),
+            serde_json::Value::Null,
+        ] {
+            let mut adjusted = entry.clone();
+            adjusted["notionalCoef"] = unknown;
+            assert!(
+                super::leverage_brackets(&binding, &serde_json::to_vec(&adjusted).unwrap())
+                    .is_err()
+            );
+        }
+        assert!(
+            super::leverage_brackets(
+                &binding,
+                &serde_json::to_vec(&vec![entry.clone(), entry.clone()]).unwrap()
+            )
+            .is_err()
+        );
+        let mut gap = entry.clone();
+        gap["brackets"][0]["notionalFloor"] = "1".into();
+        assert!(super::leverage_brackets(&binding, &serde_json::to_vec(&gap).unwrap()).is_err());
+        let mut duplicate = entry;
+        let repeated = duplicate["brackets"][0].clone();
+        duplicate["brackets"].as_array_mut().unwrap().push(repeated);
+        assert!(
+            super::leverage_brackets(&binding, &serde_json::to_vec(&duplicate).unwrap()).is_err()
+        );
+    }
+    #[test]
+    fn overflowing_ratios_cannot_compare_equal_as_two_missing_products() {
+        let bracket = mm_core::risk::Bracket {
+            floor: 0,
+            cap: 100,
+            rate_numerator: i128::MAX,
+            rate_denominator: 2,
+            cumulative: 0,
+        };
+        assert!(!super::same_brackets(
+            std::slice::from_ref(&bracket),
+            std::slice::from_ref(&bracket)
+        ));
+        let exact = mm_core::risk::Bracket {
+            rate_numerator: 1,
+            rate_denominator: 100,
+            ..bracket
+        };
+        let equivalent = mm_core::risk::Bracket {
+            rate_numerator: 2,
+            rate_denominator: 200,
+            ..exact.clone()
+        };
+        assert!(super::same_brackets(&[exact], &[equivalent]));
+    }
 }

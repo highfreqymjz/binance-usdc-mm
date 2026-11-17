@@ -3,6 +3,7 @@ use crate::Result;
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trade {
     pub symbol: String,
     pub id: u64,
@@ -10,20 +11,26 @@ pub struct Trade {
     pub quantity: i64,
     pub price: i64,
     /// Fee in money atoms: positive a cost, negative a rebate; `None` unknown.
+    #[serde(deserialize_with = "required_fee")]
     pub fee: Option<i128>,
     /// The fee as the venue reported it minus `fee`, exactly, in `10^-18`
     /// money units, when the venue reports more decimals than the money
     /// unit (`crate::rounded_atoms`). Cash is booked in whole atoms;
     /// reconciliation subtracts the accumulated residual so the comparison
-    /// stays exact. Left out when zero.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// stays exact. Always present in the current serialized trade.
     pub fee_residual: i128,
+}
+fn required_fee<'de, D>(deserializer: D) -> std::result::Result<Option<i128>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i128>::deserialize(deserializer)
 }
 pub(crate) fn is_zero(v: &i128) -> bool {
     *v == 0
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "LedgerWire")]
+#[serde(try_from = "LedgerWire")]
 pub struct Ledger {
     pub symbol: String,
     pub position: i64,
@@ -33,14 +40,13 @@ pub struct Ledger {
     cash_events: OrdMap<String, i128>,
     /// For each cash event reported finer than the money unit: the reported
     /// amount minus the booked `cash_events` atoms, exactly, in `10^-18`
-    /// money units. Left out when empty.
-    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    /// money units. Individual zero residuals are not stored; the map itself
+    /// is always present in the current serialized ledger.
     cash_residuals: OrdMap<String, i128>,
     /// The cash events that are capital, not trading income: transfers in
     /// and out, conversions, bonuses. They move the cash (the wallet is
     /// compared with it) but are no gain or loss of the strategy, so
-    /// `trading_wealth` leaves them out. Left out when empty.
-    #[serde(default, skip_serializing_if = "imbl::OrdSet::is_empty")]
+    /// `trading_wealth` leaves them out. The set is always serialized, even when empty.
     capital_events: imbl::OrdSet<String>,
     /// Number of recorded trades whose fee is still unknown; kept in step with `trades`
     /// so that `missing_fees` does not scan the whole trade history. Derived data:
@@ -62,6 +68,7 @@ pub struct Ledger {
     capital_residual_total: i128,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LedgerWire {
     symbol: String,
     position: i64,
@@ -69,35 +76,84 @@ struct LedgerWire {
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
     cash_events: OrdMap<String, i128>,
-    #[serde(default)]
     cash_residuals: OrdMap<String, i128>,
-    #[serde(default)]
     capital_events: imbl::OrdSet<String>,
 }
-impl From<LedgerWire> for Ledger {
-    fn from(w: LedgerWire) -> Self {
+/// Sum unordered checkpoint entries without making their key ordering an
+/// economic constraint. Consume an opposite-sign item when possible; only
+/// when one sign is exhausted can checked_add overflow, in which case the
+/// exact total itself lies outside i128. A sorted prefix may overflow even
+/// though the original chronological bookings and final sum were valid.
+fn checked_unordered_sum(
+    values: impl Iterator<Item = i128> + Clone,
+    overflow: &str,
+) -> Result<i128> {
+    let mut positive = values.clone().filter(|v| *v > 0);
+    let mut negative = values.filter(|v| *v < 0);
+    let mut total = 0i128;
+    loop {
+        let value = if total >= 0 {
+            negative.next().or_else(|| positive.next())
+        } else {
+            positive.next().or_else(|| negative.next())
+        };
+        let Some(value) = value else { return Ok(total) };
+        total = total.checked_add(value).ok_or(overflow)?;
+    }
+}
+impl TryFrom<LedgerWire> for Ledger {
+    type Error = String;
+    fn try_from(w: LedgerWire) -> Result<Self> {
+        if w.notional_multiplier <= 0 {
+            return Err("invalid ledger notional multiplier".into());
+        }
+        for (id, trade) in &w.trades {
+            if *id != trade.id
+                || trade.symbol != w.symbol
+                || ![-1, 1].contains(&trade.side)
+                || trade.quantity <= 0
+                || trade.price <= 0
+                || (trade.fee.is_none() && trade.fee_residual != 0)
+            {
+                return Err("invalid recovered ledger trade identity or amount".into());
+            }
+        }
+        if w.cash_events.keys().any(String::is_empty)
+            || w.cash_residuals
+                .keys()
+                .any(|id| !w.cash_events.contains_key(id))
+            || w.capital_events
+                .iter()
+                .any(|id| !w.cash_events.contains_key(id))
+        {
+            return Err("recovered ledger cash metadata lacks its event".into());
+        }
         let missing_fee_count = w.trades.values().filter(|t| t.fee.is_none()).count();
-        // A sum that overflows cannot come from trades this ledger accepted.
-        let fee_residual_total = w
-            .trades
-            .values()
-            .filter(|t| t.fee.is_some())
-            .fold(0i128, |a, t| a.saturating_add(t.fee_residual));
-        let cash_residual_total = w
-            .cash_residuals
-            .values()
-            .fold(0i128, |a, r| a.saturating_add(*r));
-        let capital_total = w
-            .capital_events
-            .iter()
-            .filter_map(|id| w.cash_events.get(id))
-            .fold(0i128, |a, d| a.saturating_add(*d));
-        let capital_residual_total = w
-            .capital_events
-            .iter()
-            .filter_map(|id| w.cash_residuals.get(id))
-            .fold(0i128, |a, r| a.saturating_add(*r));
-        Self {
+        let fee_residual_total = checked_unordered_sum(
+            w.trades
+                .iter()
+                .filter(|(_, t)| t.fee.is_some())
+                .map(|(_, t)| t.fee_residual),
+            "recovered ledger fee residual overflow",
+        )?;
+        let cash_residual_total = checked_unordered_sum(
+            w.cash_residuals.iter().map(|(_, value)| *value),
+            "recovered ledger cash residual overflow",
+        )?;
+        let capital_total = checked_unordered_sum(
+            w.capital_events.iter().map(|id| w.cash_events[id]),
+            "recovered ledger capital flow overflow",
+        )?;
+        let capital_residual_total = checked_unordered_sum(
+            w.capital_events
+                .iter()
+                .filter_map(|id| w.cash_residuals.get(id).copied()),
+            "recovered ledger capital residual overflow",
+        )?;
+        fee_residual_total
+            .checked_sub(cash_residual_total)
+            .ok_or("recovered ledger net residual overflow")?;
+        Ok(Self {
             symbol: w.symbol,
             position: w.position,
             cash_product_atoms: w.cash_product_atoms,
@@ -111,7 +167,7 @@ impl From<LedgerWire> for Ledger {
             cash_residual_total,
             capital_total,
             capital_residual_total,
-        }
+        })
     }
 }
 impl Ledger {
@@ -133,7 +189,7 @@ impl Ledger {
         }
     }
     /// Construct an exact ledger whose cash and fees use the declared money scale.
-    /// The legacy field name cash_product_atoms is retained for WAL schema continuity.
+    /// Cash and fees use money atoms; notionals use the exact scale multiplier.
     pub fn with_money_scale(
         symbol: String,
         cash: i128,
@@ -192,6 +248,9 @@ impl Ledger {
                     .fee_residual_total
                     .checked_add(t.fee_residual)
                     .ok_or("fee residual overflow")?;
+                residual
+                    .checked_sub(self.cash_residual_total)
+                    .ok_or("net residual overflow")?;
                 self.cash_product_atoms = cash;
                 self.missing_fee_count = missing;
                 self.fee_residual_total = residual;
@@ -221,6 +280,9 @@ impl Ledger {
             .fee_residual_total
             .checked_add(t.fee_residual)
             .ok_or("fee residual overflow")?;
+        residual
+            .checked_sub(self.cash_residual_total)
+            .ok_or("net residual overflow")?;
         self.position = position;
         self.cash_product_atoms = cash;
         self.missing_fee_count = missing;
@@ -269,6 +331,9 @@ impl Ledger {
             .cash_residual_total
             .checked_add(residual)
             .ok_or("cash residual overflow")?;
+        self.fee_residual_total
+            .checked_sub(total)
+            .ok_or("net residual overflow")?;
         let (capital_total, capital_residual_total) = if capital {
             (
                 self.capital_total
@@ -370,20 +435,204 @@ impl Ledger {
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count
     }
+    /// Authoritative identity used by downstream evidence; repeated private
+    /// and REST reports must not create another fill or restart its clock.
+    pub fn recorded_trade(&self, id: u64) -> Option<&Trade> {
+        self.trades.get(&id)
+    }
+    /// Exact booked cash identity, including zero-value events. In the
+    /// current sparse maps, absent event metadata means zero/non-capital.
+    pub fn recorded_cash(&self, id: &str) -> Option<(i128, i128, bool)> {
+        self.cash_events.get(id).map(|delta| {
+            (
+                *delta,
+                self.cash_residuals.get(id).copied().unwrap_or(0),
+                self.capital_events.contains(id),
+            )
+        })
+    }
     /// Accumulated rounding residual, in `10^-18` money units: the exact
     /// cash is `cash_product_atoms` (in money atoms) minus this. It is the
     /// sum of `Trade::fee_residual` (a fee is a cost) less the cash events'
-    /// residuals (a cash event is a credit). Saturates; a sum that large
-    /// cannot agree with any account.
+    /// residuals (a cash event is a credit). Bookings and deserialization
+    /// check this difference before installing either private cache.
     pub fn fee_residual(&self) -> i128 {
-        self.fee_residual_total
-            .saturating_sub(self.cash_residual_total)
+        self.fee_residual_total - self.cash_residual_total
     }
 }
 
 #[cfg(test)]
 mod cash_residual_tests {
     use super::*;
+
+    fn recovered(ledger: &Ledger) -> Result<Ledger> {
+        serde_json::from_str(&serde_json::to_string(ledger).unwrap()).map_err(|e| e.to_string())
+    }
+    fn recovery_trade(id: u64, residual: i128) -> Trade {
+        Trade {
+            symbol: "BTCUSDC".into(),
+            id,
+            side: 1,
+            quantity: 1,
+            price: 1,
+            fee: Some(0),
+            fee_residual: residual,
+        }
+    }
+    #[test]
+    fn recovered_cache_overflow_and_orphan_metadata_are_rejected() {
+        let base = Ledger::new("BTCUSDC".into(), 0);
+        let mut fees = base.clone();
+        fees.trades.insert(1, recovery_trade(1, i128::MAX));
+        fees.trades.insert(2, recovery_trade(2, 1));
+        assert!(
+            recovered(&fees)
+                .unwrap_err()
+                .contains("fee residual overflow")
+        );
+
+        let mut cash = base.clone();
+        for (id, amount) in [("a", i128::MAX), ("b", 1)] {
+            cash.cash_events.insert(id.into(), 0);
+            cash.cash_residuals.insert(id.into(), amount);
+        }
+        assert!(
+            recovered(&cash)
+                .unwrap_err()
+                .contains("cash residual overflow")
+        );
+
+        let mut capital = base.clone();
+        for (id, amount) in [("a", i128::MAX), ("b", 1)] {
+            capital.cash_events.insert(id.into(), amount);
+            capital.capital_events.insert(id.into());
+        }
+        assert!(
+            recovered(&capital)
+                .unwrap_err()
+                .contains("capital flow overflow")
+        );
+
+        // Total cash residual is representable, but its capital subset is not.
+        let mut capital_residual = base.clone();
+        for (id, amount, is_capital) in [("a", i128::MAX, true), ("b", 1, true), ("c", -1, false)] {
+            capital_residual.cash_events.insert(id.into(), 0);
+            capital_residual.cash_residuals.insert(id.into(), amount);
+            if is_capital {
+                capital_residual.capital_events.insert(id.into());
+            }
+        }
+        assert!(
+            recovered(&capital_residual)
+                .unwrap_err()
+                .contains("capital residual overflow")
+        );
+
+        let mut orphan = base.clone();
+        orphan.capital_events.insert("missing".into());
+        assert!(recovered(&orphan).is_err());
+        let mut wrong_id = base;
+        wrong_id.trades.insert(1, recovery_trade(2, 0));
+        assert!(recovered(&wrong_id).is_err());
+    }
+    #[test]
+    fn valid_cache_totals_survive_different_chronological_and_key_orders() {
+        let mut ledger = Ledger::new("BTCUSDC".into(), 0);
+        // Chronological sums remain representable; sorted keys a,b,c have
+        // an overflowing prefix and must not change the recovered total.
+        ledger.cash_flow("a".into(), i128::MAX, 0, true).unwrap();
+        ledger.cash_flow("c".into(), -i128::MAX, 0, true).unwrap();
+        ledger.cash_flow("b".into(), i128::MAX, 0, true).unwrap();
+        assert_eq!(recovered(&ledger).unwrap(), ledger);
+        assert_eq!(
+            checked_unordered_sum([i128::MIN, i128::MAX, 1].into_iter(), "overflow").unwrap(),
+            0
+        );
+        assert!(checked_unordered_sum([i128::MIN, -1].into_iter(), "overflow").is_err());
+        assert!(checked_unordered_sum([i128::MAX, 1].into_iter(), "overflow").is_err());
+    }
+    #[test]
+    fn net_residual_overflow_rejects_bookings_without_mutation() {
+        let mut ledger = Ledger::new("BTCUSDC".into(), 100);
+        ledger.trade(recovery_trade(1, i128::MAX)).unwrap();
+        let before = ledger.clone();
+        assert!(ledger.cash_event("bad".into(), 0, -1).is_err());
+        assert_eq!(ledger, before);
+        let mut wire = before.clone();
+        wire.cash_events.insert("bad".into(), 0);
+        wire.cash_residuals.insert("bad".into(), -1);
+        assert!(
+            recovered(&wire)
+                .unwrap_err()
+                .contains("net residual overflow")
+        );
+
+        let mut ledger = Ledger::new("BTCUSDC".into(), 100);
+        ledger.cash_event("credit".into(), 0, -1).unwrap();
+        let before = ledger.clone();
+        assert!(ledger.trade(recovery_trade(1, i128::MAX)).is_err());
+        assert_eq!(ledger, before);
+        let mut unknown = recovery_trade(1, 0);
+        unknown.fee = None;
+        ledger.trade(unknown).unwrap();
+        let before = ledger.clone();
+        assert!(ledger.trade(recovery_trade(1, i128::MAX)).is_err());
+        assert_eq!(ledger, before);
+    }
+    #[test]
+    fn recorded_cash_preserves_zero_and_sparse_metadata() {
+        let mut ledger = Ledger::new("BTCUSDC".into(), 100);
+        assert_eq!(ledger.recorded_cash("absent"), None);
+        ledger.cash_flow("zero".into(), 0, 0, false).unwrap();
+        ledger.cash_flow("capital".into(), 7, -2, true).unwrap();
+        assert_eq!(ledger.recorded_cash("zero"), Some((0, 0, false)));
+        assert_eq!(ledger.recorded_cash("capital"), Some((7, -2, true)));
+        let recovered = recovered(&ledger).unwrap();
+        assert_eq!(recovered.recorded_cash("zero"), Some((0, 0, false)));
+        assert_eq!(recovered.recorded_cash("capital"), Some((7, -2, true)));
+    }
+    #[test]
+    fn current_wire_rejects_missing_economic_fields_and_unknown_metadata() {
+        let mut ledger = Ledger::new("BTCUSDC".into(), 100);
+        ledger.trade(recovery_trade(1, 0)).unwrap();
+        let wire = serde_json::to_value(&ledger).unwrap();
+        for field in ["cash_residuals", "capital_events"] {
+            let mut incomplete = wire.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Ledger>(incomplete).is_err());
+        }
+        for field in ["fee", "fee_residual"] {
+            let mut incomplete = wire.clone();
+            incomplete["trades"]["1"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(serde_json::from_value::<Ledger>(incomplete).is_err());
+        }
+        let mut unexpected = wire;
+        unexpected["obsolete_cache"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<Ledger>(unexpected).is_err());
+    }
+    #[test]
+    fn current_wire_and_late_fee_keep_the_same_ledger() {
+        let mut ledger = Ledger::new("BTCUSDC".into(), 100);
+        let mut trade = recovery_trade(1, 0);
+        trade.fee = None;
+        ledger.trade(trade.clone()).unwrap();
+        let wire = serde_json::to_string(&ledger).unwrap();
+        assert!(wire.contains("\"cash_residuals\":{}"));
+        assert!(wire.contains("\"capital_events\":[]"));
+        assert!(!wire.contains("missing_fee_count"));
+        let mut restored = recovered(&ledger).unwrap();
+        assert_eq!(restored.missing_fees(), 1);
+        trade.fee = Some(3);
+        assert_eq!(restored.trade(trade.clone()).unwrap(), 0);
+        assert_eq!(restored.trade(trade).unwrap(), 0);
+        assert_eq!(restored.position, 1);
+        assert_eq!(restored.cash_product_atoms, 96);
+        assert_eq!(restored.missing_fees(), 0);
+        assert_eq!(recovered(&restored).unwrap(), restored);
+    }
 
     /// Review 6 (fee rounding): a fixed maker rebate of -0.0000914 rounds
     /// to -0.0001 at 4 decimals on every fill, so the booked cash overstates

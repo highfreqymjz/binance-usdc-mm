@@ -14,6 +14,7 @@ pub enum Message {
         kind: Kind,
         reply: SyncSender<Result<Ticket>>,
     },
+    Official(Box<crate::stream::Record>),
     Complete {
         id: u64,
         evidence: Option<String>,
@@ -33,6 +34,16 @@ pub struct Broker {
 impl Broker {
     pub fn new(sender: SyncSender<Message>, timeout: Duration) -> Arc<Self> {
         Arc::new(Self { sender, timeout })
+    }
+    pub fn report_unadmitted(&self, record: crate::stream::Record) -> Result<()> {
+        if record
+            .authority
+            .as_ref()
+            .is_none_or(|authority| authority.service_id.is_some() || authority.request_dispatched)
+        {
+            return Err("unadmitted official response carries a request".into());
+        }
+        send_official(&self.sender, self.timeout, record)
     }
     pub fn authorize(&self, kind: Kind) -> Result<Permit> {
         let (tx, rx) = sync_channel(1);
@@ -55,6 +66,7 @@ impl Broker {
             sender: self.sender.clone(),
             ticket,
             complete: false,
+            timeout: self.timeout,
         })
     }
 }
@@ -62,8 +74,26 @@ pub struct Permit {
     sender: SyncSender<Message>,
     ticket: Ticket,
     complete: bool,
+    timeout: Duration,
 }
 impl Permit {
+    pub fn id(&self) -> u64 {
+        self.ticket.id
+    }
+    /// The raw response and completion travel together, before another read.
+    pub fn finish_reliably(mut self, record: crate::stream::Record) -> Result<()> {
+        if record
+            .authority
+            .as_ref()
+            .and_then(|authority| authority.service_id)
+            != Some(self.ticket.id)
+        {
+            return Err("official completion service identity mismatch".into());
+        }
+        send_official(&self.sender, self.timeout, record)?;
+        self.complete = true;
+        Ok(())
+    }
     pub fn check(&self) -> Result<()> {
         if Instant::now() >= self.ticket.expires {
             Err("stream request ticket expired before socket write".into())
@@ -110,5 +140,32 @@ pub fn permit(broker: &Option<Arc<Broker>>, kind: Kind) -> Result<Option<Permit>
 pub fn finish(permit: Option<Permit>, ok: bool, status: Option<u16>, retry: Option<u64>) {
     if let Some(p) = permit {
         p.finish(ok, status, retry);
+    }
+}
+
+fn send_official(
+    sender: &SyncSender<Message>,
+    timeout: Duration,
+    record: crate::stream::Record,
+) -> Result<()> {
+    record.validate_authority()?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("official evidence deadline overflow")?;
+    let mut message = Message::Official(Box::new(record));
+    loop {
+        match sender.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(pending)) => {
+                message = pending;
+                if Instant::now() >= deadline {
+                    return Err("official evidence queue timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err("official evidence consumer closed".into());
+            }
+        }
     }
 }

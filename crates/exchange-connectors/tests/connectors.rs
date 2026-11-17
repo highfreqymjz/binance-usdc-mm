@@ -137,6 +137,7 @@ fn state_command(b: &Binding, action: Action) -> (State, Command) {
     state.commands.insert(
         77,
         Intent {
+            decision_certificate: None,
             command: command.clone(),
             status: CommandStatus::Prepared,
             created_ns: 0,
@@ -321,7 +322,7 @@ fn service_attempts_are_durable_and_unknown_debits_survive() {
     .unwrap();
     let a = Attempt {
         id: 1,
-        kind: Kind::Query,
+        kind: Kind::QueryWeighted { weight: 1 },
         request_hash: "a".repeat(64),
         now_ns: 1,
         accounting_time: time,
@@ -368,9 +369,10 @@ fn order_not_found_never_confirms_rejection() {
 #[test]
 fn service_stop_and_resume_keep_account_locked_without_network() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut c: daemon::ConfigFile =
-        serde_json::from_slice(&std::fs::read(root.join("examples/binance-service.json")).unwrap())
-            .unwrap();
+    let mut c: daemon::ConfigFile = serde_json::from_slice(
+        &std::fs::read(root.join("tests/fixtures/binance-core-config.json")).unwrap(),
+    )
+    .unwrap();
     let t = tempfile::tempdir().unwrap();
     c.core_wal = t.path().join("core.wal");
     c.evidence_wal = t.path().join("raw.wal");
@@ -519,7 +521,7 @@ fn service_generation_cannot_be_reused_after_retirement() {
     .unwrap();
     let a = Attempt {
         id: 7,
-        kind: Kind::Query,
+        kind: Kind::QueryWeighted { weight: 1 },
         request_hash: "a".repeat(64),
         now_ns: 1,
         accounting_time: time,
@@ -686,7 +688,7 @@ fn model_projection_preserves_index_mark_and_canonical_book_identity() {
             3,
         )
         .unwrap();
-    let d = mm_core::contracts::delivered(e.state(), 3, &Default::default(), 100).unwrap();
+    let d = mm_core::contracts::delivered(e.state(), 0, 3, &Default::default(), 100).unwrap();
     assert_eq!(e.state().official_mark.as_ref().unwrap().price_atoms, 1005);
     assert_eq!(d.reference, 1004. / 5.);
     assert_eq!(d.bids.keys().next_back(), Some(&198));
@@ -702,8 +704,8 @@ fn model_projection_preserves_index_mark_and_canonical_book_identity() {
         maximum_spread_ticks: 1,
         ..Default::default()
     };
-    assert!(mm_core::contracts::delivered(e.state(), 3, &support, 100).is_err());
-    assert!(mm_core::contracts::delivered(e.state(), 1000, &Default::default(), 10).is_err());
+    assert!(mm_core::contracts::delivered(e.state(), 0, 3, &support, 100).is_err());
+    assert!(mm_core::contracts::delivered(e.state(), 0, 1000, &Default::default(), 10).is_err());
 }
 #[test]
 fn complete_batch_signature_retains_multiplicity_without_mark_fallback() {

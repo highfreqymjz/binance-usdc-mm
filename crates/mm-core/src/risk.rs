@@ -1,5 +1,12 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
+
+fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
@@ -10,28 +17,28 @@ pub struct RiskMandate {
     pub experiment_loss_product_atoms: i128,
     pub provenance: String,
     /// Final design §4.3: what the user must state explicitly before any
-    /// new risk (absent: no new risk, protection stays available). The
+    /// new risk (explicit null: no new risk, protection stays available). The
     /// absolute authorization end T (ns).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub expires_ns: Option<u64>,
     /// Which sides may be quoted (one-sided, two-sided, or neither).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub quote_sides: Option<QuoteSides>,
     /// Gross reachable quantity: |position| plus every remaining live,
     /// pending or unknown order on both sides (`max_absolute_quantity_atoms`
     /// bounds the net reachable position).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub max_gross_quantity_atoms: Option<i64>,
     /// Longest a nonzero position may be held before new risk stops (only
     /// protective cancels/reduces then).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub max_holding_ns: Option<u64>,
     /// Directional exposure-time budget: Σ |position| (quantity atoms) × ns
     /// over the authorization; used up, no new risk (§3.1 r, §4.3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub max_exposure_atom_ns: Option<u128>,
     /// Identity of the approved terminal/exit policy g (what happens at T).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_nullable")]
     pub exit_policy: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +107,60 @@ impl RiskMandate {
         Ok(())
     }
 }
+#[cfg(test)]
+mod mandate_schema_tests {
+    use super::RiskMandate;
+
+    fn explicit_unapproved() -> serde_json::Value {
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        config["core"]["mandate"].clone()
+    }
+
+    #[test]
+    fn every_mandate_field_is_required_even_when_its_value_is_nullable() {
+        let original = explicit_unapproved();
+        for key in original.as_object().unwrap().keys() {
+            let mut missing = original.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<RiskMandate>(missing).is_err(),
+                "accepted missing {key}"
+            );
+        }
+        let mut unknown = original;
+        unknown["implicit_approval"] = true.into();
+        assert!(serde_json::from_value::<RiskMandate>(unknown).is_err());
+    }
+
+    #[test]
+    fn explicit_null_round_trip_cannot_authorize_risk() {
+        let original = explicit_unapproved();
+        let mandate: RiskMandate = serde_json::from_value(original.clone()).unwrap();
+        mandate.validate().unwrap();
+        assert!(mandate.complete().is_err());
+        assert!(!mandate.allows_side(1) && !mandate.allows_side(-1));
+        assert_eq!(serde_json::to_value(&mandate).unwrap(), original);
+        for key in [
+            "capital_product_atoms",
+            "protected_product_atoms",
+            "maximum_loss_product_atoms",
+            "max_absolute_quantity_atoms",
+            "experiment_loss_product_atoms",
+            "provenance",
+        ] {
+            let mut invalid = original.clone();
+            invalid[key] = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<RiskMandate>(invalid).is_err(),
+                "accepted null {key}"
+            );
+        }
+    }
+}
+
 /// Weighted empirical ES; alpha is a risk preference, not a learned threshold.
 pub fn expected_shortfall(losses: &[(f64, f64)], alpha: f64) -> Result<f64> {
     if losses.is_empty()

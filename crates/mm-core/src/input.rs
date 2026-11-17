@@ -9,6 +9,7 @@ use crate::{
     request_budget,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Fact {
@@ -32,6 +33,16 @@ pub enum Fact {
         trade: Trade,
     },
     Receipt(Receipt),
+    /// Actual private-stream terminal status, atomically ordered after the
+    /// fills carried by that same message. Missing executions never become
+    /// synthetic fills or resolve an outstanding command.
+    OrderTerminal {
+        order: crate::joint::market::OrderKey,
+        total: i64,
+        filled: i64,
+        status: String,
+        receipt: Option<Receipt>,
+    },
     Cash {
         id: String,
         delta: i128,
@@ -59,7 +70,7 @@ pub enum Fact {
 }
 /// Verified official response metadata. Unknown validity stays unknown; this
 /// record alone never grants model qualification or account authority.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityObservation {
     pub endpoint: String,
@@ -69,10 +80,14 @@ pub struct AuthorityObservation {
     pub wall_time_ns: Option<u64>,
     pub valid_until_ns: Option<u64>,
     pub clock_offset_ms: Option<(i64, i64)>,
+    /// Actual exchangeInfo limits, keyed by their response-header dimension.
+    /// Required current schema field; an empty map conveys no rate authority.
+    pub rate_limits: BTreeMap<String, crate::request_budget::Limit>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicGap {
+    ProcessRestart,
     InitialHistory,
     ConnectionChanged,
     SnapshotAwaitingBridge,
@@ -396,12 +411,24 @@ pub struct ContinuousObservation {
     pub label: Option<String>,
     pub options: Propagation,
 }
+/// The same released joint law consumes this frame after its real facts have
+/// applied, within the same Core transaction and durable WAL record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointFrame {
+    pub observation: crate::joint::belief_qvi::JointObservation,
+    pub flow_id: String,
+    pub support: crate::contracts::SupportDomain,
+    pub maximum_market_age_ns: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Frame {
     /// 本地唯一运行 ID，与采集该帧的 session/工具实例绑定，防止跨实例混淆。
     pub run_id: String,
     pub identity: Identity,
     pub source: String,
+    /// Monotone ingress incarnation for this source; required in current WAL.
+    pub epoch: u64,
     pub sequence: u64,
     /// 本地单调接收时间（ns），不得被出队后的 now 覆盖。
     pub receive_ns: u64,
@@ -419,6 +446,7 @@ impl Frame {
         self.identity.validate()?;
         if self.run_id.is_empty()
             || self.source.is_empty()
+            || self.epoch == 0
             || self.sequence == 0
             || self.evidence_hash.len() != 64
             || !self.evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -430,6 +458,9 @@ impl Frame {
         let mut provenance = false;
         for fact in &self.facts {
             if let Fact::PublicObservation(observation) = fact {
+                if observation.epoch != self.epoch {
+                    return Err("canonical/public ingress epoch mismatch".into());
+                }
                 if provenance {
                     return Err("multiple public source identities in one frame".into());
                 }
@@ -447,7 +478,7 @@ impl Frame {
             return Err("public facts lack native source identity".into());
         }
         if let Some(d) = &self.delivered
-            && !crate::engine::same_instant(d.time, self.receive_ns)
+            && (d.received_ns != self.receive_ns || !d.time.is_finite() || d.time < 0.0)
         {
             return Err("frame delivery clock mismatch".into());
         }

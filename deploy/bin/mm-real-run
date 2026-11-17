@@ -37,18 +37,47 @@ fi
 etc=${MM_CONFIG_DIR:-/etc/mm}
 auth=$etc/$instance.authorization.json
 [[ -f $auth ]] || { echo "mm-real-run: no authorization $auth; Real is not started" >&2; exit 77; }
-want=$(python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])); assert a["approved_by"] and a["approved_at"] and a["scope"]; print(a["config_sha256"])' "$auth") \
-  || { echo "mm-real-run: invalid authorization $auth" >&2; exit 77; }
-have=$(sha256sum "$config" | cut -d' ' -f1)
-if [[ $want != "$have" ]]; then
-  echo "mm-real-run: authorization is for config $want, config is $have; Real is not started" >&2
-  exit 77
-fi
+set +e
+authorization=$(python3 -I - "$auth" "$config" "$bin" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "${BASH_SOURCE[0]}" <<'PY_AUTH'
+import importlib.util, platform, sys
+from pathlib import Path
+path, config_path, binary, venue, symbol, environment, launcher = sys.argv[1:]
+try:
+    binary_path = Path(binary).resolve(strict=True)
+    release = binary_path.parent.parent
+    if platform.system() != "Linux" or Path(launcher).resolve(strict=True) != release / "bin/mm-real-run":
+        raise ValueError("Real requires the launcher and binary from the same immutable Linux release")
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("release_manifest", release / "bin/mm-release-manifest.py")
+    manifest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(manifest)
+    manifest.verify(release, release.name, platform.machine(), production=True)
+    approved_config_sha = manifest.verify_authorization(path, config_path, binary_path, venue, symbol,
+                                  environment, allow_expired_protection=False)
+    if "\n" in str(binary_path) or "\r" in str(binary_path):
+        raise ValueError("invalid executable path")
+    print(approved_config_sha)
+    print(binary_path)
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    sys.exit("mm-real-run: " + str(error))
+PY_AUTH
+)
+status=$?
+set -e
+if ((status)); then exit 77; fi
+# Execute the exact immutable release path checked above, even if current
+# changes before the child starts. The first line is the approved config SHA.
+approved_config_sha=$(sed -n 1p <<<"$authorization")
+bin=$(sed -n 2p <<<"$authorization")
 
-paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" <<'PY'
+paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "$approved_config_sha" <<'PY'
 import hashlib, json, os, re, sys
-path, run, venue, symbol, environment = sys.argv[1:]
-c = json.load(open(path))
+path, run, venue, symbol, environment, approved_sha = sys.argv[1:]
+with open(path, "rb") as source:
+    config_bytes = source.read(16 * 1024 * 1024 + 1)
+if len(config_bytes) > 16 * 1024 * 1024 or hashlib.sha256(config_bytes).hexdigest() != approved_sha:
+    sys.exit("config bytes changed after authorization")
+c = json.loads(config_bytes)
 problems = []
 # Real config requires execution and model_release_file.
 if c.get("private") is not True:
@@ -126,7 +155,7 @@ fi
 report=$dir/report.json
 set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
-  real --config "$config" ${args[@]+"${args[@]}"} >"$report.new"
+  real --config "$config" --approved-config-sha256 "$approved_config_sha" ${args[@]+"${args[@]}"} >"$report.new"
 rc=$?
 set -e
 if [[ -s $report.new ]]; then

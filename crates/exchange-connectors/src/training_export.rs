@@ -53,6 +53,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
+    /// Immutable release origin; record times are seconds after this exact ns.
+    pub time_origin_ns: u64,
     pub features: Vec<Feature>,
     /// One rule per feature, as `Binding::observation` must declare.
     pub observation: Vec<FeatureObservation>,
@@ -62,8 +64,7 @@ pub struct Spec {
     pub initial_flow: String,
     pub support: SupportDomain,
     pub maximum_market_age_ns: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema: Option<Schema>,
+    pub schema: Schema,
     /// Release mapping of signatures to labels. Absent: discovery export,
     /// every signature is its own label (to study which signatures occur
     /// before a mapping is released; not a release law).
@@ -81,9 +82,7 @@ impl Spec {
                     .into(),
             );
         }
-        if let Some(schema) = &self.schema {
-            schema.validate()?;
-        }
+        self.schema.validate()?;
         Ok(())
     }
 }
@@ -124,7 +123,7 @@ pub struct Dataset {
     pub refused: BTreeMap<String, u64>,
     pub caveats: Vec<String>,
 }
-pub const FORMAT: &str = "mm-training-dataset-v1";
+pub const FORMAT: &str = "mm-training-dataset-v2";
 
 pub struct Exporter {
     _dir: tempfile_dir::Dir,
@@ -305,6 +304,7 @@ impl Exporter {
         self.spec.support.check(state)?;
         let received = delivered(
             state,
+            self.spec.time_origin_ns,
             batch.apply_ns,
             &self.spec.support,
             self.spec.maximum_market_age_ns,
@@ -389,7 +389,7 @@ impl Exporter {
             refused: self.refused,
             caveats: vec![
                 "replayed public recording; not verified against a live venue as an order outcome".into(),
-                "model clock is the receive time, not the service apply time".into(),
+                "model clock is exact integer receive_ns minus the fixed spec.time_origin_ns, then converted to relative seconds; the export uses receive time for apply time".into(),
                 "every record is conditioned on the release's initial flow (no decisions in a public recording)".into(),
             ],
         })
@@ -649,13 +649,14 @@ pub fn replay_evidence_wal(
                         )
                     };
                     exporter.clock(input.receive_ns)?;
-                    if let Err(reason) = exporter.session.official_at(
+                    if let Err(reason) = exporter.session.official_at_with_validity(
                         &mut exporter.engine,
                         endpoint,
                         body,
                         input.receive_ns,
                         input.wall_time_ns,
                         offset,
+                        input.validate_authority()?.valid_until_ns,
                     ) {
                         count(&mut exporter.refused, &reason);
                     }

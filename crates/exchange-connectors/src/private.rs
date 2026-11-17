@@ -130,7 +130,7 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
             filled: decimal(&o["z"], u.quantity_decimals)?,
             terminal: matches!(
                 o["X"].as_str(),
-                Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")
+                Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED")
             ),
             evidence_hash: h.clone(),
         });

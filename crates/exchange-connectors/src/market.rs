@@ -202,6 +202,7 @@ impl MarketAdapter {
             facts.push(Fact::PublicObservation(observation));
         }
         Ok(Some(Frame {
+            epoch: self.ingress_epoch,
             run_id: format!("{}:public:{}", self.identity.instrument, self.ingress_epoch),
             identity: self.identity.clone(),
             source,

@@ -259,11 +259,9 @@ impl handoff::Sender for Sender<'_> {
         crate::stage_marks::stamp(crate::stage_marks::Mark::Ack);
         let response = response?;
         let payload = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-        let complete = response.complete;
         self.response = Some(response);
-        if !complete {
-            return Err("incomplete HTTP response requires reconciliation; no retry".into());
-        }
+        // Partial bodies/headers are still durable transport evidence; the
+        // outcome classifier keeps incomplete responses UNKNOWN.
         Ok(handoff::Response {
             evidence_hash: hash(&payload),
             payload,
@@ -325,7 +323,8 @@ pub(crate) fn dispatch_with_observer(
     if options.timestamp_ms < options.accounting_time.lower_ms
         || options
             .timestamp_ms
-            .checked_add(duration)
+            .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
+            .and_then(|time| time.checked_add(duration))
             .is_none_or(|t| t > options.accounting_time.upper_ms)
     {
         return Err("signing time outside request accounting interval".into());
@@ -355,6 +354,9 @@ pub(crate) fn dispatch_with_observer(
         .get(&id)
         .ok_or("missing durable command")?
         .command;
+    if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+        return Err("risk-increasing writes require the watchdog-bound asynchronous driver".into());
+    }
     let registry = crate::registry::default_registry();
     let adapter = registry
         .get(binding.venue.name())
@@ -386,11 +388,9 @@ pub(crate) fn dispatch_with_observer(
         clock,
         &mut sender,
     )?;
-    if let Some(response) = sender.response {
+    if let (Some(response), Some(evidence)) = (sender.response, &outcome.response) {
         record_usage(engine, &response, options.accounting_time)?;
-        if let Some(evidence) = &outcome.response
-            && awaiting_response(engine, id)
-        {
+        if outcome.uncertainty.is_none() && awaiting_response(engine, id) {
             before_receipt(engine);
             outcome.uncertainty = settle(engine, binding, id, &response, &evidence.evidence_hash);
             if outcome.uncertainty.is_some() {
@@ -576,6 +576,7 @@ pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<
         let h = state.health.as_ref().ok_or("account health missing")?;
         deadline = [
             deadline,
+            state.risk_send_deadline_ns()?,
             h.valid_until_ns,
             h.public_valid_until_ns,
             h.private_valid_until_ns,
@@ -614,16 +615,17 @@ const WRITE_STARTED: u8 = 2;
 pub struct AsyncDispatch {
     id: u64,
     binding: Binding,
-    upper_server_ms: u64,
+    accounting_time: TimeRange,
     maximum_response_bytes: usize,
     handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
     receiver: std::sync::mpsc::Receiver<Result<Response>>,
     finished: bool,
     timeout_ns: u64,
+    completion_deadline: std::time::Instant,
 }
 impl AsyncDispatch {
     #[allow(clippy::too_many_arguments)]
-    pub fn start<C: MonotonicClock + Clone + Send + 'static>(
+    pub(crate) fn start<C: MonotonicClock + Clone + Send + 'static>(
         engine: &mut Engine,
         binding: &Binding,
         id: u64,
@@ -632,6 +634,7 @@ impl AsyncDispatch {
         options: DispatchOptions<'_>,
         clock: &mut C,
         authority_path: std::path::PathBuf,
+        watchdog: Option<crate::watchdog::Readiness>,
     ) -> Result<Self> {
         #[cfg(feature = "live-orders")]
         {
@@ -644,6 +647,7 @@ impl AsyncDispatch {
                 options,
                 clock,
                 authority_path,
+                watchdog,
             )
         }
         #[cfg(not(feature = "live-orders"))]
@@ -657,6 +661,7 @@ impl AsyncDispatch {
                 options,
                 clock,
                 authority_path,
+                watchdog,
             );
             Err("live order transport is disabled in this build".into())
         }
@@ -673,6 +678,7 @@ impl AsyncDispatch {
         options: DispatchOptions<'_>,
         clock: &mut C,
         authority_path: std::path::PathBuf,
+        watchdog: Option<crate::watchdog::Readiness>,
     ) -> Result<Self> {
         binding.check_state(engine.state())?;
         if client.venue != binding.venue || client.environment != binding.environment {
@@ -687,7 +693,8 @@ impl AsyncDispatch {
             || options.timestamp_ms < options.accounting_time.lower_ms
             || options
                 .timestamp_ms
-                .checked_add(timeout_ms)
+                .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
+                .and_then(|time| time.checked_add(timeout_ms))
                 .is_none_or(|t| t > options.accounting_time.upper_ms)
         {
             return Err("asynchronous write outside admitted resource bounds".into());
@@ -700,20 +707,61 @@ impl AsyncDispatch {
             .ok_or("missing durable command")?
             .command;
         let wire = prepare(binding, engine.state(), command)?;
+        let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
+        if increasing && watchdog.is_none() {
+            return Err(crate::watchdog::WATCHDOG_UNAVAILABLE.into());
+        }
         let deadline = write_deadline(engine.state(), id)?;
         let before = clock.now_ns()?;
+        let completion_deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_nanos(
+                options
+                    .maximum_admission_ns
+                    .checked_add(timeout_ns)
+                    .ok_or("asynchronous completion deadline overflow")?,
+            ))
+            .ok_or("asynchronous completion deadline overflow")?;
         if !write_fits(deadline, before, options.maximum_admission_ns, timeout_ns) {
             return Err(WRITE_NOT_COVERED.into());
         }
         // Fail before admission if authority cannot cover the complete request.
+        let sample = clock.fencing_sample()?;
         let guard = options.authority.guard(
             options.owner,
             options.term,
-            &clock.fencing_sample()?,
+            &sample,
             options.maximum_admission_ns,
         )?;
+        if increasing {
+            watchdog
+                .as_ref()
+                .ok_or(crate::watchdog::WATCHDOG_UNAVAILABLE)?
+                .check(&guard.lease, &sample, options.maximum_admission_ns)?;
+        }
         drop(guard);
         engine.take_command(id, before, options.accounting_time)?;
+        // fsync can consume freshness, risk/mandate or deadman validity. The
+        // canonical writer revalidates all admission checks only after that
+        // durable barrier, before publishing a worker permit.
+        let revalidated: Result<()> = (|| {
+            let after = clock.now_ns()?;
+            if after < before || after.saturating_sub(before) > options.maximum_admission_ns {
+                return Err("durable admission exceeded its time bound".into());
+            }
+            engine.state().attempt_still_admissible(id, after)?;
+            let refreshed_deadline = write_deadline(engine.state(), id)?;
+            if after
+                .checked_add(timeout_ns)
+                .is_none_or(|t| t >= refreshed_deadline)
+            {
+                return Err(WRITE_NOT_COVERED.into());
+            }
+            Ok(())
+        })();
+        if let Err(reason) = revalidated {
+            engine.apply(Event::Receipt(refusal(id, format!("not-sent:{reason}"))))?;
+            return Err(WRITE_NOT_COVERED.into());
+        }
         let client = client.clone();
         let credentials = Credentials::new(credentials.key.clone(), credentials.secret.clone())?;
         let mut worker_clock = clock.clone();
@@ -738,12 +786,35 @@ impl AsyncDispatch {
                     }
                     let authority =
                         Authority::open(&authority_path, maximum_response_bytes.max(4096))?;
-                    let _guard = authority.guard(
-                        &owner,
-                        term,
-                        &worker_clock.fencing_sample()?,
-                        timeout_ns,
-                    )?;
+                    let sample = worker_clock.fencing_sample()?;
+                    let guard = authority.guard(&owner, term, &sample, timeout_ns)?;
+                    let protector_deadline = if increasing {
+                        watchdog
+                            .as_ref()
+                            .ok_or(crate::watchdog::WATCHDOG_UNAVAILABLE)?
+                            .check(&guard.lease, &sample, timeout_ns)?
+                    } else {
+                        u64::MAX
+                    };
+                    // Reading authority/readiness can itself stall. Refresh both
+                    // clocks after that IO, then only the atomic socket handoff
+                    // remains. The same authority guard is still held.
+                    let final_now = worker_clock.now_ns()?;
+                    let final_sample = worker_clock.fencing_sample()?;
+                    if final_now < before
+                        || final_now.saturating_sub(before) > maximum_admission_ns
+                        || final_now
+                            .checked_add(timeout_ns)
+                            .is_none_or(|t| t >= deadline)
+                        || final_sample.epoch != guard.lease.epoch
+                        || final_sample.lower_ns < sample.lower_ns
+                        || final_sample
+                            .upper_ns
+                            .checked_add(timeout_ns)
+                            .is_none_or(|t| t >= guard.lease.valid_until_ns.min(protector_deadline))
+                    {
+                        return Err("asynchronous final write window expired".into());
+                    }
                     // The successful state transition is the start of the
                     // socket attempt. Cancellation cannot win afterward.
                     send_if_permitted(&worker_handoff, || {
@@ -771,12 +842,13 @@ impl AsyncDispatch {
         Ok(Self {
             id,
             binding: binding.clone(),
-            upper_server_ms: options.accounting_time.upper_ms,
+            accounting_time: options.accounting_time,
             maximum_response_bytes,
             handoff,
             receiver,
             finished: false,
             timeout_ns,
+            completion_deadline,
         })
     }
 
@@ -818,7 +890,23 @@ impl AsyncDispatch {
         }
         let result = match self.receiver.try_recv() {
             Ok(result) => result,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if std::time::Instant::now() < self.completion_deadline {
+                    return Ok(None);
+                }
+                // A lost/stalled worker must not suspend protection forever.
+                // Keep this slot and its request reservation: the thread may
+                // still own the sending lock or have reached the exchange.
+                // The caller enters its existing failed-driver/Unclean path;
+                // only independent takeover/reconciliation can resolve it.
+                self.cancel_unsent();
+                if awaiting_response(engine, self.id) {
+                    engine.apply(Event::Timeout {
+                        command_id: self.id,
+                    })?;
+                }
+                return Err("order worker exceeded its bounded completion deadline".into());
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 Err("order worker result lost".into())
             }
@@ -827,22 +915,21 @@ impl AsyncDispatch {
         let mut response = None;
         let uncertainty = match result {
             Ok(raw) => {
-                record_usage(
-                    engine,
-                    &raw,
-                    TimeRange {
-                        lower_ms: self.upper_server_ms,
-                        upper_ms: self.upper_server_ms,
-                    },
-                )?;
                 let payload = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
-                if payload.len() <= self.maximum_response_bytes && raw.complete {
+                if payload.len() <= self.maximum_response_bytes {
                     let evidence_hash = hash(&payload);
-                    engine.apply(Event::TransportEvidence {
+                    // The unique Core WAL retains the exact response before
+                    // counters or a command receipt derive facts from it.
+                    engine.apply(Event::TransportResponse {
                         command_id: self.id,
-                        evidence_hash: evidence_hash.clone(),
+                        payload: payload.clone(),
                     })?;
-                    let uncertainty = if awaiting_response(engine, self.id) {
+                    record_usage(engine, &raw, self.accounting_time)?;
+                    let uncertainty = if std::time::Instant::now() >= self.completion_deadline {
+                        Some("order response arrived outside bounded completion window".into())
+                    } else if !raw.complete {
+                        Some("incomplete order response requires reconciliation".into())
+                    } else if awaiting_response(engine, self.id) {
                         settle(engine, &self.binding, self.id, &raw, &evidence_hash)
                     } else {
                         Some("order write requires private/query reconciliation".into())
@@ -860,7 +947,12 @@ impl AsyncDispatch {
             // so nothing can exist at the exchange.
             Err(reason)
                 if self.handoff.load(std::sync::atomic::Ordering::Acquire) != WRITE_STARTED
-                    && awaiting_response(engine, self.id) =>
+                    && engine.state().commands.get(&self.id).is_some_and(|intent| {
+                        matches!(
+                            intent.status,
+                            CommandStatus::Attempted | CommandStatus::Unknown
+                        )
+                    }) =>
             {
                 engine
                     .apply(Event::Receipt(refusal(
@@ -923,6 +1015,43 @@ fn send_if_permitted<T>(
 mod asynchronous_write_tests {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering};
+    #[test]
+    fn stalled_worker_retains_its_slot_and_revokes_an_unsent_permit() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
+        let binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::create(&dir.path().join("wal"), config, 1 << 20).unwrap();
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut pending = AsyncDispatch {
+            id: 0,
+            binding,
+            accounting_time: TimeRange {
+                lower_ms: 0,
+                upper_ms: 1,
+            },
+            maximum_response_bytes: 4096,
+            handoff: std::sync::Arc::new(AtomicU8::new(WRITE_PERMITTED)),
+            receiver,
+            finished: false,
+            timeout_ns: 1,
+            completion_deadline: std::time::Instant::now(),
+        };
+        let sequence = engine.state().sequence;
+        assert!(
+            pending
+                .poll(&mut engine)
+                .unwrap_err()
+                .contains("completion deadline")
+        );
+        assert!(!pending.is_finished());
+        assert_eq!(pending.handoff.load(Ordering::Acquire), WRITE_REVOKED);
+        assert_eq!(engine.state().sequence, sequence);
+    }
+
     #[test]
     fn revoked_or_consumed_permit_never_calls_socket_sender() {
         let handoff = AtomicU8::new(WRITE_REVOKED);

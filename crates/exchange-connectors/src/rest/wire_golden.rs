@@ -189,6 +189,7 @@ fn prepared(b: &Binding, action: Action) -> WireRequest {
     state.commands.insert(
         77,
         Intent {
+            decision_certificate: None,
             command: command.clone(),
             status: CommandStatus::Prepared,
             created_ns: 0,

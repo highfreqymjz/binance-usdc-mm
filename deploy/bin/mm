@@ -8,7 +8,7 @@
 #   monitor  --socket <path> [--interval-ms N]  Read-only terminal status panel.
 #   incidents --runlog-dir <dir>  List Incident Ring records and evidence references.
 #
-# Thin wrapper around exchange-connectors; forwards all arguments unchanged.
+# Restricts the operator entry point to the three read-only commands.
 # The viewer never gains any control permission — status.sock is GetStatus-only.
 set -euo pipefail
 
@@ -19,4 +19,7 @@ if [[ ! -x "$BIN" ]]; then
   exit 78
 fi
 
-exec "$BIN" "$@"
+case ${1:-} in
+  status | monitor | incidents) exec "$BIN" "$@" ;;
+  *) echo "usage: mm {status|monitor|incidents} [arguments]" >&2; exit 64 ;;
+esac

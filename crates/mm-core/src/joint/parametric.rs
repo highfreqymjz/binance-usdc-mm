@@ -175,14 +175,6 @@ pub const EXECUTION_LABEL_SEPARATOR: &str = "=>";
 pub fn execution_label(base: &str, destination: &str) -> String {
     format!("{base}{EXECUTION_LABEL_SEPARATOR}{destination}")
 }
-/// Legacy Cartesian catalogs are retained only for old offline fixtures.
-/// Production catalogs declare calibrated reachable modes explicitly.
-/// A memory guard on an enumerated catalog, not a functional limit (final
-/// design §1.4, §17.4): legal multi-lot, multi-level and in-flight states
-/// are not to be dropped by a mode cap. Whether a catalog can be solved is
-/// the value domain's `maximum_nodes` check; this bound only keeps the mode
-/// list itself (a few dozen bytes per mode) from exhausting memory.
-pub const MAXIMUM_LEGACY_CATALOG_MODES: usize = 1 << 20;
 /// Generator of the finite execution mode set.
 ///
 /// Each entry in `sides` is one ordered logical slot. Repeating a side
@@ -211,7 +203,6 @@ pub struct Catalog {
     pub maximum_inventory_lots: i64,
     /// Calibrated reachable execution states; avoids materializing the
     /// full Cartesian product of every layer and command status.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structured_modes: Vec<CatalogState>,
     /// Allowed spacings (ticks) of a side's later orders behind the
     /// previous one (A1–D2 review, B1). Empty: spacing is not part of the
@@ -344,7 +335,8 @@ impl SideState {
 /// One mode of a catalog: its name (used in execution labels), its
 /// signature (what [`Execution::signature`] returns for a matching
 /// engine state) and its contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogMode {
     pub name: String,
     pub signature: String,
@@ -783,8 +775,8 @@ impl Catalog {
         let mut modes = Vec::new();
         // Distinct slot assignments the engine cannot tell apart (a resting
         // order with a waiting cancel on another slot of its side, and the
-        // order whose own cancel is waiting) are one mode: the first kept,
-        // as in the Cartesian catalog. The signature's equalities do not
+        // order whose own cancel is waiting) are one mode: the first kept.
+        // The signature's equalities do not
         // depend on the lot size.
         let mut seen = std::collections::BTreeSet::new();
         for inventory in self.minimum_inventory_lots..=self.maximum_inventory_lots {
@@ -891,65 +883,7 @@ impl Catalog {
             }
             return Ok(modes);
         }
-        // Bound the Cartesian product before allocating per-fill amendment
-        // states. A valid but oversized catalog must fail closed in bounded
-        // time and memory.
-        let mut side_state_count = 6u128; // empty plus five orphan command states
-        for &total in &self.order_lots {
-            side_state_count = side_state_count
-                .checked_add(1 + 5 * total as u128)
-                .ok_or("execution slot mode count overflow")?;
-        }
-        let inventory_modes =
-            self.maximum_inventory_lots
-                .checked_sub(self.minimum_inventory_lots)
-                .and_then(|span| span.checked_add(1))
-                .ok_or("execution inventory mode count overflow")? as u128;
-        let slot_count = u32::try_from(self.sides.len())
-            .map_err(|_| "execution slot count exceeds catalog limit")?;
-        let slot_modes = side_state_count
-            .checked_pow(slot_count)
-            .ok_or("execution slot mode count overflow")?;
-        let count = inventory_modes
-            .checked_mul(slot_modes)
-            .ok_or("execution mode count overflow")?;
-        if count > MAXIMUM_LEGACY_CATALOG_MODES as u128 {
-            return Err(format!(
-                "Cartesian execution catalog of {count} modes exceeds the memory guard \
-                 {MAXIMUM_LEGACY_CATALOG_MODES}; declare structured_modes (e.g. the sequential catalog)"
-            ));
-        }
-        let states = self.side_states();
-        let mut modes = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for inventory_lots in self.minimum_inventory_lots..=self.maximum_inventory_lots {
-            let mut combinations: Vec<Vec<(i8, SideState)>> = vec![vec![]];
-            for side in &self.sides {
-                combinations = combinations
-                    .into_iter()
-                    .flat_map(|prefix| {
-                        states.iter().map(move |s| {
-                            let mut next = prefix.clone();
-                            next.push((*side, *s));
-                            next
-                        })
-                    })
-                    .collect();
-            }
-            for sides in combinations {
-                let sides = self.canonical_slots(&sides);
-                let signature = self.signature(lot, inventory_lots, &sides)?;
-                if seen.insert(signature.clone()) {
-                    modes.push(CatalogMode {
-                        name: Self::name(inventory_lots, &sides),
-                        signature,
-                        inventory_lots,
-                        sides,
-                    });
-                }
-            }
-        }
-        Ok(modes)
+        Err("execution catalog requires explicit reachable structured_modes".into())
     }
     /// The mode right after `commands` of a template are prepared in
     /// `mode`, or why the template is outside the catalog.
@@ -1200,6 +1134,146 @@ impl Slot {
             .ok_or_else(|| "active logical order slot absent".into())
     }
 }
+/// A Reduce proof covers every competing physical IOC outcome, including
+/// zero execution, rather than demanding an invented full-fill witness.
+fn validate_reduce_execution(
+    program: &Program,
+    mode: usize,
+    command: &TemplateCommand,
+    side: i8,
+    lots: i64,
+    price: &Price,
+) -> Result<()> {
+    let joint = program
+        .joint
+        .as_ref()
+        .ok_or("IOC proof requires joint physical law")?;
+    let current = joint
+        .law
+        .catalog
+        .get(mode)
+        .ok_or("IOC source catalog absent")?;
+    if current
+        .sides
+        .iter()
+        .any(|(_, state)| *state != SideState::Empty)
+        || i128::from(current.inventory_lots) * i128::from(side) >= 0
+        || i128::from(lots) > i128::from(current.inventory_lots).abs()
+        || price.behind_slot.is_some()
+    {
+        return Err("IOC template outside empty-order branchwise reduction support".into());
+    }
+    let units = program
+        .contract
+        .as_ref()
+        .ok_or("IOC proof requires contract units")?
+        .units();
+    let mut expected = std::collections::BTreeSet::new();
+    let mut outcomes = 0usize;
+    for event in &joint.law.events {
+        let Some(completion) = &event.completion else {
+            continue;
+        };
+        let source = joint
+            .law
+            .catalog
+            .get(event.mode)
+            .ok_or("IOC physical source absent")?;
+        if source.inventory_lots != current.inventory_lots {
+            continue;
+        }
+        let Some((event_side, state)) = source.sides.get(completion.source_slot) else {
+            return Err("IOC completion slot absent".into());
+        };
+        if *event_side != side
+            || !matches!(state, SideState::Order { total_lots, filled_lots: 0,
+            pending: OrderPending::Reduce(CommandStatus::Attempted), reduce_only: true, .. } if *total_lots == lots)
+        {
+            continue;
+        }
+        if source
+            .sides
+            .iter()
+            .enumerate()
+            .any(|(slot, (_, state))| slot != completion.source_slot && *state != SideState::Empty)
+        {
+            continue;
+        }
+        outcomes += 1;
+        let attachment = program
+            .edge_wealth
+            .iter()
+            .find(|a| a.mode == event.mode && a.flow == event.flow && a.label == event.label);
+        if event.fill_legs.is_empty() {
+            if attachment.is_some() {
+                return Err("zero-execution IOC cannot book a fill reward".into());
+            }
+            continue;
+        }
+        if event.fill_legs.len() != 1 {
+            return Err("IOC scope requires one aggregate physical execution leg".into());
+        }
+        let leg = &event.fill_legs[0];
+        if leg.slot != completion.source_slot
+            || leg.quantity_atoms <= 0
+            || leg.quantity_atoms % units.lot != 0
+            || leg.quantity_atoms / units.lot > lots
+            || leg.price_offset_atoms % units.tick != 0
+        {
+            return Err("IOC physical leg contradicts submitted quantity or tick units".into());
+        }
+        let improvement = leg
+            .price_offset_atoms
+            .checked_div(units.tick)
+            .and_then(|n| n.checked_mul(-i64::from(side)))
+            .ok_or("IOC price proof overflow")?;
+        if improvement < 0 {
+            return Err("IOC execution worsens its limit price".into());
+        }
+        let attachment = attachment.ok_or("IOC physical fill lacks its taker wealth attachment")?;
+        if attachment.paths.is_empty() {
+            return Err("IOC fill has no hidden-state wealth paths".into());
+        }
+        for (index, path) in attachment.paths.iter().enumerate() {
+            if path.fills.len() != 1 {
+                return Err("IOC wealth path must match its one physical leg".into());
+            }
+            let fill = &path.fills[0];
+            if fill.liquidity != super::wealth::Liquidity::Taker
+                || fill.side != side
+                || fill.lots != leg.quantity_atoms / units.lot
+                || fill.edge_axis != price.axis
+                || fill.edge_offset_ticks != improvement
+            {
+                return Err("IOC template, execution price and taker wealth disagree".into());
+            }
+            expected.insert((
+                event.mode,
+                event.flow.clone(),
+                event.label.clone(),
+                index,
+                0usize,
+            ));
+        }
+    }
+    let actual: std::collections::BTreeSet<_> = command
+        .wealth_links
+        .iter()
+        .map(|link| {
+            (
+                link.mode,
+                link.flow.clone(),
+                link.label.clone(),
+                link.path,
+                link.fill,
+            )
+        })
+        .collect();
+    if outcomes == 0 || expected != actual || actual.len() != command.wealth_links.len() {
+        return Err("IOC proof must cover every supported physical fill exactly once".into());
+    }
+    Ok(())
+}
 impl Execution {
     pub fn validate(&self, program: &Program) -> Result<()> {
         if self.maximum_slots == 0 || self.templates.is_empty() {
@@ -1254,7 +1328,11 @@ impl Execution {
                     }
                 };
                 if let Some((side, price, lots)) = economic {
-                    if ![-1, 1].contains(&side) || lots <= 0 || command.wealth_links.is_empty() {
+                    let reduce = matches!(command.action, TemplateAction::Reduce { .. });
+                    if ![-1, 1].contains(&side)
+                        || lots <= 0
+                        || !reduce && command.wealth_links.is_empty()
+                    {
                         return Err("template lacks self-financing execution price proof".into());
                     }
                     let feature = price
@@ -1272,6 +1350,11 @@ impl Execution {
                         return Err(
                             "template price must use an authoritative integer tick coordinate"
                                 .into(),
+                        );
+                    }
+                    if reduce && !edge {
+                        return Err(
+                            "IOC templates require the same physical quote-edge wealth law".into(),
                         );
                     }
                     if edge {
@@ -1342,6 +1425,17 @@ impl Execution {
                             return Err(
                                 "edge template's reset does not move the edge by its offset".into(),
                             );
+                        }
+                        if reduce {
+                            validate_reduce_execution(
+                                program,
+                                template.mode,
+                                command,
+                                side,
+                                lots,
+                                price,
+                            )?;
+                            continue;
                         }
                         for link in &command.wealth_links {
                             let fill = program
@@ -1730,9 +1824,10 @@ mod tests {
     use crate::engine::{Config, Intent, ManagedOrder};
 
     pub(super) fn state() -> State {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../examples/binance-service.json"))
-                .unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
         State::new(config).unwrap()
     }
@@ -1763,6 +1858,7 @@ mod tests {
     }
     pub(super) fn intent(action: Action, status: CommandStatus) -> Intent {
         Intent {
+            decision_certificate: None,
             command: super::super::control::Command {
                 id: 0,
                 after_ack: vec![],
@@ -1799,18 +1895,33 @@ mod tests {
         }
     }
     fn execution(sides: Vec<i8>) -> Execution {
+        let mut catalog = Catalog {
+            sides,
+            order_lots: vec![2],
+            minimum_inventory_lots: -2,
+            maximum_inventory_lots: 2,
+            structured_modes: vec![],
+            gaps: vec![],
+        };
+        catalog.structured_modes = catalog.sequential_modes().unwrap();
         Execution {
-            maximum_slots: sides.len(),
+            maximum_slots: catalog.sides.len(),
             templates: vec![],
-            catalog: Some(Catalog {
-                sides,
-                order_lots: vec![2],
-                minimum_inventory_lots: -2,
-                maximum_inventory_lots: 2,
-                structured_modes: vec![],
-                gaps: vec![],
-            }),
+            catalog: Some(catalog),
         }
+    }
+
+    #[test]
+    fn catalog_requires_explicit_reachable_states() {
+        let mut catalog = execution(vec![1, -1]).catalog.unwrap();
+        let mut encoded = serde_json::to_value(&catalog).unwrap();
+        encoded.as_object_mut().unwrap().remove("structured_modes");
+        assert!(serde_json::from_value::<Catalog>(encoded).is_err());
+        catalog.structured_modes.clear();
+        assert_eq!(
+            catalog.modes(1).unwrap_err(),
+            "execution catalog requires explicit reachable structured_modes"
+        );
     }
 
     /// The catalog's signatures are the ones the engine state produces:
@@ -2108,5 +2219,163 @@ mod tests {
                 .instantiate(0, "cancel", &x, &state(), &[], 0)
                 .is_err()
         );
+    }
+}
+
+impl Execution {
+    /// Canonical order keys in the exact catalog slot order. Accounted fills
+    /// and terminal orders are not invented from a physical posterior.
+    pub fn joint_order_bindings(
+        &self,
+        state: &State,
+        features: &[Feature],
+    ) -> Result<Vec<Option<super::belief_qvi::JointOrderBinding>>> {
+        let catalog = self
+            .catalog
+            .as_ref()
+            .ok_or("joint order binding requires execution catalog")?;
+        let (mode, _) = self
+            .catalog_mode(state, features)?
+            .ok_or("joint canonical catalog mode missing")?;
+        let modes = catalog.modes(state.config.contract.units().lot)?;
+        let mut result = vec![None; modes[mode].sides.len()];
+        for side in [-1i8, 1] {
+            let orders: Vec<_> = state
+                .orders
+                .iter()
+                .filter(|(_, o)| !o.order.terminal && o.order.side == i64::from(side))
+                .collect();
+            let slots: Vec<_> = modes[mode]
+                .sides
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, o))| *s == side && matches!(o, SideState::Order { .. }))
+                .map(|(slot, _)| slot)
+                .collect();
+            if orders.len() != slots.len() {
+                return Err("canonical joint slot cardinality mismatch".into());
+            }
+            for ((id, order), slot) in orders.into_iter().zip(slots) {
+                result[slot] = Some(super::belief_qvi::JointOrderBinding {
+                    key: super::belief_qvi::JointOrderIdentity::Canonical(OrderKey {
+                        id: *id,
+                        generation: order.generation,
+                    }),
+                    side,
+                    price_atoms: Some(order.price),
+                });
+            }
+            let orphan_slots: Vec<_> = modes[mode]
+                .sides
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, (s, state))| {
+                    if *s == side && matches!(state, SideState::Orphan(CommandKind::Reduce, _)) {
+                        Some(slot)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let orphan_orders: Vec<_> = state
+                .commands
+                .values()
+                .filter(|intent| {
+                    matches!(intent.command.action, Action::Reduce { side: s, .. } if s == side)
+                        && !matches!(
+                            intent.status,
+                            CommandStatus::Confirmed
+                                | CommandStatus::Rejected
+                                | CommandStatus::Abandoned
+                        )
+                })
+                .filter_map(|intent| {
+                    state
+                        .orders
+                        .get(&intent.command.id)
+                        .filter(|order| order.order.terminal)
+                        .map(|order| (intent.command.id, order))
+                })
+                .collect();
+            if orphan_orders.len() != orphan_slots.len() {
+                return Err("unresolved IOC terminal identity and catalog differ".into());
+            }
+            for ((id, order), slot) in orphan_orders.into_iter().zip(orphan_slots) {
+                result[slot] = Some(super::belief_qvi::JointOrderBinding {
+                    key: super::belief_qvi::JointOrderIdentity::Canonical(OrderKey {
+                        id,
+                        generation: order.generation,
+                    }),
+                    side,
+                    price_atoms: Some(order.price),
+                });
+            }
+        }
+        Ok(result)
+    }
+    /// Bind newly prepared orders after a common action. Existing physical
+    /// bindings, including unreported partial fills, survive unchanged.
+    pub fn bind_joint_orders(
+        &self,
+        state: &State,
+        features: &[Feature],
+        posterior: &mut super::belief_qvi::JointPosterior,
+    ) -> Result<()> {
+        let canonical = self.joint_order_bindings(state, features)?;
+        posterior.known_order_keys = canonical.clone();
+        let catalog = self
+            .catalog
+            .as_ref()
+            .ok_or("joint order binding requires catalog")?;
+        let modes = catalog.modes(state.config.contract.units().lot)?;
+        for branch in &mut posterior.branches {
+            let mode = modes
+                .get(branch.state.mode)
+                .ok_or("unknown physical catalog mode")?;
+            if branch.order_keys.len() != mode.sides.len() {
+                return Err("physical binding and catalog slot mismatch".into());
+            }
+            for side in [-1i8, 1] {
+                let slots: Vec<_> = mode
+                    .sides
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (s, o))| *s == side && matches!(o, SideState::Order { .. }))
+                    .map(|(slot, _)| slot)
+                    .collect();
+                let existing: Vec<_> = branch
+                    .order_keys
+                    .iter()
+                    .flatten()
+                    .filter(|o| o.side == side)
+                    .cloned()
+                    .collect();
+                let candidates: Vec<_> = canonical
+                    .iter()
+                    .flatten()
+                    .filter(|o| {
+                        o.side == side
+                            && !existing.iter().any(|e| e.key == o.key)
+                            && !branch.pending.iter().any(|p| {
+                                p.fills.iter().any(|f| f.order.key == o.key)
+                                    || p.completion.as_ref().is_some_and(|c| c.order.key == o.key)
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                let mut unused = candidates.into_iter();
+                for slot in slots {
+                    if branch.order_keys[slot].as_ref().is_none_or(|o| {
+                        matches!(o.key, super::belief_qvi::JointOrderIdentity::Planned { .. })
+                    }) {
+                        branch.order_keys[slot] =
+                            Some(unused.next().ok_or(
+                                "new physical order lacks authoritative prepared binding",
+                            )?);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

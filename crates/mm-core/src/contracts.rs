@@ -456,8 +456,13 @@ impl SupportDomain {
                     _ => None,
                 };
                 if let Some((low, high)) = range {
+                    // Joint support is the exact installed sparse domain;
+                    // the coarse fact envelope does not assert interpolation.
+                    if artifact.joint.is_some() {
+                        continue;
+                    }
                     let axis = artifact
-                        .value
+                        .dense_value()?
                         .domain
                         .axes
                         .get(offset + i)
@@ -589,6 +594,7 @@ pub fn batch_signature(facts: &[Fact]) -> String {
                 Fact::BookInvalid(_) => "book_invalid",
                 Fact::Fill { .. } => "fill",
                 Fact::Receipt(_) => "receipt",
+                Fact::OrderTerminal { .. } => "order_terminal",
                 Fact::Cash { .. } => "cash",
                 Fact::Health(_) => "health",
                 Fact::SystemHealth(_) => "system_health",
@@ -761,15 +767,6 @@ pub struct ModelRelease {
     /// Required content quantization for current released observation law.
     /// Missing schema is not a release and cannot silently use fact-type tags.
     pub observation_schema: crate::observation::Schema,
-    /// Declared bound (ns) on the delivery of an own fill's private
-    /// notification after the public trade that caused it (review of #132
-    /// P0-B). Online, a public trade that could have hit an own order is held
-    /// until the private watermark passes it by this bound and is then
-    /// labelled with the own-fill outcome actually notified (one joint
-    /// event); a fill notified later, or with no held trade, is a model
-    /// fault. Absent: no joint deferral (own fills are then unknown).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_fill_delivery_ns: Option<u64>,
     /// Held-out real-data qualification of each fitted component
     /// ([`ComponentQualification`]); [`ModelRelease::admit`] requires at
     /// least one and every one to pass.
@@ -796,7 +793,13 @@ pub struct ModelRecovery {
 /// - 4: held-out real-data component qualifications; admission
 ///   ([`ModelRelease::admit`]) no longer depends on the model's structure
 ///   (hidden-state count, Hawkes or queue terms).
-pub const RELEASE_SCHEMA_VERSION: u32 = 4;
+/// - 5: required joint observation/seed contract, explicit Dense or Joint
+///   value representation, source epochs and fixed absolute T only.
+/// - 6: same-kernel terminal disposition, explicit official-mark wealth
+///   units, and action evidence summaries that confer no economic permission.
+/// - 7: atomic private completion/Fill, immutable disposal identity and finite
+///   absorbing tail contracts; explicit current observation and price units.
+pub const RELEASE_SCHEMA_VERSION: u32 = 7;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -812,7 +815,6 @@ impl ModelRelease {
             recovery: self.recovery.clone(),
             errors: self.errors.clone(),
             observation_schema: self.observation_schema.clone(),
-            private_fill_delivery_ns: self.private_fill_delivery_ns,
             qualifications: self.qualifications.clone(),
         }
     }
@@ -837,22 +839,19 @@ impl ModelRelease {
     /// names. Numerical terms can only be the re-solve sources, on this
     /// domain and this time step.
     fn validate_provenance(&self) -> Result<()> {
-        use crate::joint::compile::Estimate;
         use crate::joint::controller::fingerprint;
-        use crate::joint::qvi::ErrorSource;
         let program = &self.program;
         let model = program.model()?;
         let artifact = &self.artifact;
         if fingerprint(&model)? != fingerprint(&artifact.model)?
             || fingerprint(&program.binding)? != fingerprint(&artifact.binding)?
             || fingerprint(&program.execution)? != fingerprint(&artifact.execution)?
-            || fingerprint(&program.action_qualifications)?
-                != fingerprint(&artifact.action_qualifications)?
-            || fingerprint(&program.domain)? != fingerprint(&artifact.value.domain)?
+            || fingerprint(&program.action_support)? != fingerprint(&artifact.action_support)?
+            || fingerprint(&program.action_evidence_summaries)?
+                != fingerprint(&artifact.action_evidence_summaries)?
             || program.baseline_action != artifact.baseline_action
             || program.expires_ns != artifact.expires_ns
             || program.maximum_review_seconds != artifact.maximum_review_seconds
-            || program.clock != artifact.clock
             || program
                 .adverse_selection
                 .as_ref()
@@ -868,70 +867,42 @@ impl ModelRelease {
         {
             return Err("release artifact is not the compilation of its program".into());
         }
-        let error = &artifact.value.error;
-        let domain = &program.domain;
-        let mut refined = domain.clone();
-        for axis in &mut refined.axes {
-            *axis = crate::joint::qvi::refine_axis(axis)?;
-        }
-        refined.maximum_nodes = self.errors.maximum_nodes;
-        let numerical_ok = matches!(
-            error.interpolation.as_ref().map(|t| &t.source),
-            Some(ErrorSource::GridRefinement { nodes, refined_nodes, .. })
-                if *nodes == domain.size()? && *refined_nodes == refined.size()?
-        ) && matches!(
-            error.time_discretization.as_ref().map(|t| &t.source),
-            Some(ErrorSource::TimeStepHalving { time_step, cfl, .. })
-                if *time_step == program.numerical.time_step / 2.0
-                    && *cfl == program.numerical.cfl / 2.0
-        ) && matches!(
-            error.state_truncation.as_ref().map(|t| &t.source),
-            Some(ErrorSource::TruncationExtension { extended_axes, .. })
-                if *extended_axes == crate::joint::compile::truncated_axes(&model, domain)
-        );
-        if !numerical_ok {
-            return Err(
-                "release numerical error terms are not the re-solve estimates of its own domain \
-                 and time step"
-                    .into(),
-            );
-        }
-        let named = [
-            (
-                "action_restriction",
-                &self.errors.action_restriction,
-                &error.action_restriction,
-            ),
-            (
-                "belief_compression",
-                &self.errors.belief_compression,
-                &error.belief_compression,
-            ),
-            ("statistical", &self.errors.statistical, &error.statistical),
-            ("structural", &self.errors.structural, &error.structural),
-            ("event_tail", &self.errors.event_tail, &error.event_tail),
-        ];
-        for (name, input, term) in named {
-            let ok = match (input, term) {
-                (Estimate::Unknown { .. }, None) => true,
-                (Estimate::Declared(bound), Some(term)) => {
-                    term.money == bound.money
-                        && term.source
-                            == ErrorSource::Declared {
-                                evidence_sha256: bound.evidence_sha256.clone(),
-                                description: bound.description.clone(),
-                            }
+        match (&program.joint, &artifact.joint, &program.joint_seed) {
+            (Some(expected), Some(actual), Some(seed)) => {
+                if fingerprint(&(
+                    &expected.law,
+                    &expected.propagation,
+                    &expected.options,
+                    &expected.exit,
+                    &expected.mark_wealth,
+                    expected.price_atoms_per_tick,
+                ))? != fingerprint(&(
+                    &actual.law,
+                    &actual.propagation,
+                    &actual.options,
+                    &actual.exit,
+                    &actual.mark_wealth,
+                    actual.price_atoms_per_tick,
+                ))? {
+                    return Err("joint kernel and numerical contract differ from program".into());
                 }
-                (Estimate::Computed { .. } | Estimate::Perturbation { .. }, Some(term)) => {
-                    matches!(&term.source, ErrorSource::Declared { description, .. }
-                        if description.starts_with("computed by compile_release"))
+                let continuation = actual
+                    .continuation
+                    .as_ref()
+                    .ok_or("joint release lacks its actual continuation")?;
+                let root = continuation
+                    .full
+                    .nodes
+                    .get(continuation.full.root)
+                    .ok_or("joint release seed node missing")?;
+                if root.time != seed.time || fingerprint(&root.state)? != fingerprint(seed)? {
+                    return Err("joint release changes its causal posterior seed".into());
                 }
-                _ => false,
-            };
-            if !ok {
-                return Err(format!(
-                    "release {name} error term does not follow from its input"
-                ));
+            }
+            _ => {
+                return Err(
+                    "release program and artifact use different value representations".into(),
+                );
             }
         }
         if let Some(accounting) = &program.edge_accounting {
@@ -964,6 +935,12 @@ impl ModelRelease {
     /// still decides each proposal.
     pub fn admit(&self) -> Result<()> {
         self.validate()?;
+        if !matches!(
+            self.artifact.value,
+            crate::joint::qvi_runtime::ValueRepresentation::Joint
+        ) {
+            return Err("release admission: production requires the complete joint posterior value representation; dense values are mathematical diagnostics".into());
+        }
         let model = &self.artifact.model;
         if self.program.calibration_version.trim().is_empty()
             || model.calibration_version.trim().is_empty()
@@ -1040,27 +1017,22 @@ impl ModelRelease {
             ));
         }
         self.program.check_risk_release(&self.artifact)?;
-        if self.artifact.can_add_risk()? {
-            if self.artifact.restricted_value.is_none() {
-                return Err(
-                    "release admission: risk-capable release has no no-new-risk value".into(),
-                );
-            }
-            match &self.artifact.gated_value {
-                Some(gated)
-                    if gated.admission_bound.is_finite() && gated.admission_bound >= 0.0 => {}
-                _ => {
-                    return Err(
-                        "release admission: risk-capable release has no gated value with a finite admission bound"
-                            .into(),
-                    );
-                }
-            }
-        }
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
+        if self.artifact.joint.is_none()
+            || self.program.joint_seed.is_none()
+            || !matches!(
+                self.artifact.value,
+                crate::joint::qvi_runtime::ValueRepresentation::Joint
+            )
+        {
+            return Err(
+                "production release requires a joint kernel, causal seed and joint continuation"
+                    .into(),
+            );
+        }
         self.support.validate_release(&self.artifact, None)?;
         if self.schema_version != RELEASE_SCHEMA_VERSION
             || self.artifact_hash != crate::joint::controller::fingerprint(&self.artifact)?
@@ -1078,7 +1050,14 @@ impl ModelRelease {
             return Err("incomplete or incompatible fixed model release".into());
         }
         self.artifact.model.probabilities(&self.initial)?;
-        self.artifact.value.domain.weights(&self.initial)?;
+        if let Some(seed) = &self.program.joint_seed {
+            if crate::joint::controller::fingerprint(&self.artifact.model.known_projection(seed)?)?
+                != crate::joint::controller::fingerprint(&self.initial)?
+            {
+                return Err("release initial projection differs from causal joint seed".into());
+            }
+            self.artifact.check_joint_value_support(seed)?;
+        }
         if self.risk_resources.len() != self.artifact.model.risk_budgets.len() {
             return Err("release risk resource dimension mismatch".into());
         }
@@ -1148,15 +1127,6 @@ pub struct ReleaseBuild {
     pub errors: crate::joint::compile::ErrorEstimation,
     /// Required observation quantization; no legacy default.
     pub observation_schema: crate::observation::Schema,
-    /// Declared bound (ns) on the delivery of an own fill's private
-    /// notification after the public trade that caused it (review of #132
-    /// P0-B). Online, a public trade that could have hit an own order is held
-    /// until the private watermark passes it by this bound and is then
-    /// labelled with the own-fill outcome actually notified (one joint
-    /// event); a fill notified later, or with no held trade, is a model
-    /// fault. Absent: no joint deferral (own fills are then unknown).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_fill_delivery_ns: Option<u64>,
     /// Component qualifications written by the calibration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifications: Vec<ComponentQualification>,
@@ -1198,7 +1168,6 @@ impl ReleaseBuild {
             maximum_market_age_ns: self.maximum_market_age_ns,
             recovery: self.recovery,
             observation_schema: self.observation_schema,
-            private_fill_delivery_ns: self.private_fill_delivery_ns,
             qualifications: self.qualifications,
         };
         release.admit()?;
@@ -1210,6 +1179,7 @@ impl ReleaseBuild {
 /// mark 与 reference/index 分开；ticker 不替代盘口真相。
 pub fn delivered(
     state: &State,
+    time_origin_ns: u64,
     now_ns: u64,
     support: &SupportDomain,
     maximum_market_age_ns: u64,
@@ -1260,7 +1230,8 @@ pub fn delivered(
         return Err("cash projection exceeds released numerical error budget".into());
     }
     let mut d = Delivered {
-        time: now_ns as f64 / 1e9,
+        received_ns: now_ns,
+        time: crate::joint::belief_qvi::model_time(time_origin_ns, now_ns)?,
         bids: levels(&state.book.bids)?,
         asks: levels(&state.book.asks)?,
         reference: reference.price_atoms as f64 / tick as f64,
@@ -1271,7 +1242,10 @@ pub fn delivered(
         cumulative_fills: BTreeMap::new(),
         order_generations: BTreeMap::new(),
         terminal_orders: BTreeSet::new(),
-        market_source_time: state.book.receive_ns as f64 / 1e9,
+        market_source_time: crate::joint::belief_qvi::model_time(
+            time_origin_ns,
+            state.book.receive_ns,
+        )?,
     };
     for (id, o) in &state.orders {
         let unacknowledged = matches!(o.order.pending, Pending::Place | Pending::UnknownPlace);

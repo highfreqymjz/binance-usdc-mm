@@ -152,6 +152,9 @@ enum Mode {
     Watchdog {
         #[arg(long)]
         config: PathBuf,
+        /// SHA-256 passed by the verified launch authorization; checked before parsing.
+        #[arg(long)]
+        approved_config_sha256: String,
         #[arg(long)]
         emergency_wal: PathBuf,
         #[arg(long)]
@@ -206,6 +209,9 @@ enum Mode {
     Real {
         #[arg(long)]
         config: PathBuf,
+        /// SHA-256 passed by the verified launch authorization; checked before parsing.
+        #[arg(long)]
+        approved_config_sha256: String,
         #[arg(long)]
         resume: bool,
         /// Incomplete final WAL record on --resume: refuse, or quarantine and drop it.
@@ -275,7 +281,9 @@ enum Mode {
         #[arg(long)]
         note: String,
     },
-    /// Collect bounded public or private WebSocket evidence, with bounded reconnects.
+    /// Collect bounded raw public or private WebSocket evidence, with bounded reconnects.
+    /// This recorder provides no official rules/time authority or decision qualification;
+    /// use Shadow/Real with its canonical request broker for those official reads.
     Capture {
         #[arg(long)]
         output: PathBuf,
@@ -566,7 +574,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 );
             let generator: Generator =
                 serde_json::from_value(value).map_err(|e| format!("{}: {e}", mandate.display()))?;
-            let (modes, nodes) = generator.size()?;
+            let capacity = generator.size()?;
             write_new_json(spec, &generator.spec()?)?;
             write_new_json(gate, &generator.gate_table()?)?;
             write_new_json(
@@ -583,10 +591,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     observed: None,
                 },
             )?;
-            write_json(
-                &mut std::io::stdout().lock(),
-                &serde_json::json!({"modes": modes, "nodes": nodes}),
-            )
+            write_json(&mut std::io::stdout().lock(), &capacity)
         }
         #[cfg(feature = "offline-tools")]
         Mode::ExportActionEvidence {
@@ -636,13 +641,18 @@ fn run_cli(cli: Cli) -> Result<()> {
         ),
         Mode::Watchdog {
             config,
+            approved_config_sha256,
             emergency_wal,
             emergency_evidence,
             maximum_source_records,
             tail_policy,
             seconds,
         } => {
-            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            let mut config = exchange_connectors::daemon::load_approved(
+                config,
+                cli.maximum_bytes,
+                approved_config_sha256,
+            )?;
             if let Some(policy) = tail_policy {
                 config.wal_tail_policy = (*policy).into();
             }
@@ -835,11 +845,16 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Mode::Real {
             config,
+            approved_config_sha256,
             resume,
             tail_policy,
             seconds,
         } => {
-            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            let mut config = exchange_connectors::daemon::load_approved(
+                config,
+                cli.maximum_bytes,
+                approved_config_sha256,
+            )?;
             if let Some(policy) = tail_policy {
                 config.wal_tail_policy = (*policy).into();
             }
@@ -1278,6 +1293,9 @@ fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bo
         return Err("capture duration must be positive".into());
     }
     let mut out = create(path)?;
+    // Raw capture has no canonical request ledger. Official rules/time reads
+    // belong to the daemon's separate budgeted worker, never a brokerless REST
+    // fallback here. Capture output alone cannot qualify a trading decision.
     exchange_connectors::stream::run(
         exchange_connectors::stream::Options {
             broker: None,

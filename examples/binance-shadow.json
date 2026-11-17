@@ -121,7 +121,13 @@
       "maximum_loss_product_atoms": 100000,
       "max_absolute_quantity_atoms": 100000,
       "experiment_loss_product_atoms": 0,
-      "provenance": "public-shadow-observation-only; PLACEHOLDER grid: rewrite limits with deploy/bin/mm-mkconfig.py from this symbol exchangeInfo before use"
+      "provenance": "public-shadow-observation-only; PLACEHOLDER grid: rewrite limits with deploy/bin/mm-mkconfig.py from this symbol exchangeInfo before use",
+      "expires_ns": null,
+      "quote_sides": null,
+      "max_gross_quantity_atoms": null,
+      "max_holding_ns": null,
+      "max_exposure_atom_ns": null,
+      "exit_policy": null
     },
     "initial_cash": 10000000,
     "maximum_orders": 100,
@@ -207,6 +213,21 @@
   "maximum_batch_records": 4096,
   "maximum_record_bytes": 4194304,
   "timeout_ms": 10000,
+  "official_rules": {
+    "refresh_ms": 60000,
+    "valid_for_ms": 120000
+  },
+  "public_requests": {
+    "bootstrap": {
+      "exclusive_scopes": [
+        "x-mbx-order-count-10s",
+        "x-mbx-order-count-1m",
+        "x-mbx-used-weight-1m"
+      ],
+      "transport_drain_ms": 10000
+    },
+    "server_uncertainty_ms": 1000
+  },
   "reconnects": 100,
   "reconnect_reset_after_ms": 300000,
   "private": false,

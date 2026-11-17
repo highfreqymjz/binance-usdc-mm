@@ -1,4 +1,4 @@
-use super::numeric::{Random, positive_mass, sigmoid, stability_certificate};
+use super::numeric::{positive_mass, sigmoid, stability_certificate};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -99,78 +99,6 @@ impl MarkLaw {
         }
         Ok(self.log_probability(mark) - mass.ln())
     }
-    pub fn sample_bounded(&self, bounds: &BTreeMap<i64, i64>, rng: &mut Random) -> Result<Mark> {
-        self.bounded_mass(bounds)?;
-        let mut weights = Vec::with_capacity(self.bins.len() + 1);
-        for b in &self.bins {
-            let hi = b.upper.min(bounds.get(&b.offset).copied().unwrap_or(0));
-            weights.push(if hi >= b.lower {
-                b.probability * (hi - b.lower + 1) as f64 / (b.upper - b.lower + 1) as f64
-            } else {
-                0.0
-            });
-        }
-        let max = bounds.get(&self.tail_offset).copied().unwrap_or(0);
-        let cdf = if max >= self.tail_start {
-            -((max - self.tail_start + 1) as f64 * (-self.tail_success).ln_1p()).exp_m1()
-        } else {
-            0.0
-        };
-        weights.push(self.tail_probability * cdf);
-        let i = rng.categorical(&weights)?;
-        if i < self.bins.len() {
-            let b = &self.bins[i];
-            let hi = b.upper.min(bounds[&b.offset]);
-            let q = b.lower + (rng.uniform() * (hi - b.lower + 1) as f64).floor() as i64;
-            if q > hi {
-                return Err("bounded uniform mark rounding exceeded support".into());
-            }
-            Ok(Mark {
-                quantity: q,
-                offset: b.offset,
-            })
-        } else {
-            let n = (-rng.uniform() * cdf).ln_1p() / (-self.tail_success).ln_1p();
-            if !n.is_finite() || n >= i64::MAX as f64 {
-                return Err("bounded tail overflow".into());
-            }
-            let q = self
-                .tail_start
-                .checked_add(n.floor() as i64)
-                .ok_or("bounded tail overflow")?;
-            if q > max {
-                return Err("bounded geometric mark rounding exceeded support".into());
-            }
-            Ok(Mark {
-                quantity: q,
-                offset: self.tail_offset,
-            })
-        }
-    }
-    pub fn sample(&self, rng: &mut Random) -> Result<Mark> {
-        let mut weights: Vec<f64> = self.bins.iter().map(|b| b.probability).collect();
-        weights.push(self.tail_probability);
-        let i = rng.categorical(&weights)?;
-        if i == self.bins.len() {
-            let n = (rng.uniform().ln() / (-self.tail_success).ln_1p()).floor();
-            if !n.is_finite() || n >= i64::MAX as f64 {
-                return Err("mark tail quantity overflow".into());
-            }
-            Ok(Mark {
-                quantity: self
-                    .tail_start
-                    .checked_add(n as i64)
-                    .ok_or("mark overflow")?,
-                offset: self.tail_offset,
-            })
-        } else {
-            let b = &self.bins[i];
-            Ok(Mark {
-                quantity: b.lower + (rng.uniform() * (b.upper - b.lower + 1) as f64).floor() as i64,
-                offset: b.offset,
-            })
-        }
-    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EventKind {
@@ -193,15 +121,17 @@ pub struct Channel {
     pub mark_scale: f64,
     pub marks: MarkLaw,
 }
-/// Unit convention (normalised kernel; this differs from the text of design
-/// 5.1, which writes h(t+dt) = exp(-beta dt) h + g with A in 1/s):
+/// Unit convention (normalised kernel, final design §5.1):
 ///   phi_ejk(t) = A_ejk * beta_k * g * exp(-beta_k t),
 ///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),
 /// so mu and h are in 1/s, A and g = q/(q + mark_scale) are dimensionless,
 /// beta is in 1/s, and the integrated kernel (branching matrix) is
 ///   `B_ej = sum_k A_ejk * E[g_j]`,
-/// independent of beta. `validate` certifies stability of sum_k A_ejk, an
-/// upper bound of B because g < 1 (conservative, safe direction).
+/// independent of beta. `validate` bounds the baseline over its full feature
+/// domain by each channel's cap and certifies a subcritical sum_k A_ejk, an
+/// upper bound of B because 0 <= g < 1. With finite initial memory these
+/// provide a dominating non-explosive Hawkes process; they do not bound
+/// instantaneous intensity on every path or prove coupled-book stationarity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Parameters {
     pub beta: Vec<f64>,
@@ -267,11 +197,15 @@ impl Parameters {
             .collect()
     }
 }
-/// Certificate for every permitted switch, using one elementwise dominating B.
+/// Certificate for every permitted switch, using one pointwise dominating
+/// kernel. Distinct decays are separate basis functions: max_m integral(phi_m)
+/// does not dominate integral(max_m phi_m). For each beta take the largest
+/// nonnegative coefficient across the ensemble, then integrate their sum.
+/// The envelope can be conservative; failure is not proof of explosion.
 pub fn validate_ensemble(models: &[Parameters], margin: f64, iterations: usize) -> Result<f64> {
     let first = models.first().ok_or("empty parameter ensemble")?;
     let n = first.channels.len();
-    let mut dominating = vec![vec![0.0_f64; n]; n];
+    let mut basis = BTreeMap::<u64, Vec<Vec<f64>>>::new();
     for m in models {
         m.validate(margin, iterations)?;
         if m.channels.len() != n
@@ -282,9 +216,31 @@ pub fn validate_ensemble(models: &[Parameters], margin: f64, iterations: usize) 
         {
             return Err("incompatible hidden-state channels".into());
         }
-        for (i, row) in m.integrated().iter().enumerate() {
-            for (j, v) in row.iter().enumerate() {
-                dominating[i][j] = dominating[i][j].max(*v);
+        let mut coefficients = BTreeMap::<u64, Vec<Vec<f64>>>::new();
+        for (k, beta) in m.beta.iter().enumerate() {
+            let at = coefficients
+                .entry(beta.to_bits())
+                .or_insert_with(|| vec![vec![0.0; n]; n]);
+            for (i, row) in m.excitation.iter().enumerate() {
+                for (j, a) in row.iter().enumerate() {
+                    at[i][j] += a[k];
+                }
+            }
+        }
+        for (beta, coefficients) in coefficients {
+            let upper = basis.entry(beta).or_insert_with(|| vec![vec![0.0; n]; n]);
+            for (i, row) in coefficients.iter().enumerate() {
+                for (j, coefficient) in row.iter().enumerate() {
+                    upper[i][j] = upper[i][j].max(*coefficient);
+                }
+            }
+        }
+    }
+    let mut dominating = vec![vec![0.0_f64; n]; n];
+    for upper in basis.values() {
+        for (i, row) in upper.iter().enumerate() {
+            for (j, coefficient) in row.iter().enumerate() {
+                dominating[i][j] += coefficient;
             }
         }
     }
@@ -890,6 +846,25 @@ pub(crate) mod tests {
         );
         assert!(origin.history_rate_error(&p, &[], 1.0).is_err());
         assert!(origin.history_rate_error(&p, &[vec![1.5]], -1.0).is_err());
+    }
+
+    #[test]
+    fn ensemble_domination_cannot_reuse_integrated_bound_across_different_decays() {
+        let slow = single(1.0, 0.6, 1.0, 1.0);
+        let fast = single(1.0, 0.6, 10.0, 1.0);
+        // Both individual branching bounds are .6, but their pointwise
+        // exponential-kernel envelope is larger: .6 cannot certify switches.
+        slow.validate(0.0, 1000).unwrap();
+        fast.validate(0.0, 1000).unwrap();
+        assert!(validate_ensemble(&[slow.clone(), fast], 0.0, 1000).is_err());
+        let mut same_basis = slow.clone();
+        same_basis.channels[0].cap = 4.0;
+        assert!((validate_ensemble(&[slow, same_basis], 0.0, 1000).unwrap() - 0.6).abs() < 1e-12);
+        let mut repeated = single(1.0, 0.2, 1.0, 1.0);
+        repeated.beta.push(1.0);
+        repeated.excitation[0][0].push(0.3);
+        // Duplicate rates inside one law add before the ensemble maximum.
+        assert!((validate_ensemble(&[repeated], 0.0, 1000).unwrap() - 0.5).abs() < 1e-12);
     }
 
     /// Two events recorded at the same instant. The intensity is predictable

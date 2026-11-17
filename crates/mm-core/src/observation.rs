@@ -290,7 +290,7 @@ impl Schema {
     pub fn trade_bin(&self, lots: i64) -> usize {
         bin(&self.trade_lots, &lots)
     }
-    /// Quantized signature of `content`: the legacy fact types, then `|` and
+    /// Quantized signature of `content`: the canonical fact types, then `|` and
     /// the tokens this schema declares, in a fixed order.
     pub fn signature(&self, c: &Content) -> String {
         let mut tokens = Vec::new();
@@ -364,13 +364,11 @@ impl Schema {
 pub fn batch_with_content(
     before: &State,
     facts: &[Fact],
-    schema: Option<&Schema>,
+    schema: &Schema,
 ) -> Result<(String, Content)> {
+    schema.validate()?;
     let content = content(before, facts)?;
-    let signature = match schema {
-        None => crate::contracts::batch_signature(facts),
-        Some(schema) => schema.signature(&content),
-    };
+    let signature = schema.signature(&content);
     Ok((signature, content))
 }
 
@@ -389,8 +387,10 @@ mod tests {
     };
 
     fn state() -> State {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../examples/binance-service.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
+        ))
+        .unwrap();
         let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut state = State::new(config).unwrap();
         // tick 5, lot 1: bid 99.0 x 4 lots, 98.5 x 7; ask 101.0 x 1.
@@ -437,11 +437,22 @@ mod tests {
         assert_eq!(large, "trade+trade|tb=thru:v2,imb=2,qb=-,qa=-,xdev=na");
         let sell = schema.signature(&content(&s, &[trade(-1, 990, 3)]).unwrap());
         assert_eq!(sell, "trade|ts=at:v1,imb=2,qb=-,qa=-,xdev=na");
-        // The legacy signature cannot tell them apart.
+        // The metadata-only fact kinds are not a released content signature.
         assert_eq!(
             crate::contracts::batch_signature(&[trade(1, 1010, 1)]),
             crate::contracts::batch_signature(&[trade(1, 1010, 12)])
         );
+    }
+
+    #[test]
+    fn batch_content_requires_a_valid_explicit_schema() {
+        let state = state();
+        let facts = [trade(1, 1010, 1)];
+        let mut schema = full();
+        let (signature, content) = batch_with_content(&state, &facts, &schema).unwrap();
+        assert_eq!(signature, schema.signature(&content));
+        schema.version.clear();
+        assert!(batch_with_content(&state, &facts, &schema).is_err());
     }
 
     #[test]
