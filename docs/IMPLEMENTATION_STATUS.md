@@ -1,64 +1,66 @@
-# 实施状态（2026-11-16）：已合并源码与证据分级
+# 实施状态与证据分级（2026-11-16）
 
-唯一目标规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)；多 Agent 唯一写入责任、并行批次与验收包见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)；总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。本页只是**现状快照**，不改变最终设计，也不是资金授权。历史目标机数据不可套用到新代码。
+唯一目标规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)；文件所有权见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)，总控 #107。本页记录当前实现和已取得证据，不改变设计，不授予真实账户交易权限。
 
-## 本次审查身份
+## 1. 代码身份与交付结论
 
-- 起始 main：00cde1428e5fb771acdcb0cf405b1c7ddabd004c；设计更新提交 3e81256721150f5a69fd67df18d5b8d517a2b0f3；并行计划提交 34317a6889c61f441940b2af017f4e71418108a3。Agent 开工必须重新 fetch 最新 main/PR，以上 SHA 是本次审查来源，不是永久基线。
-- 未合并 [PR #145](https://github.com/highfreqymjz/binance-usdc-mm/pull/145)，head 776e5b650558cd072abf38f76e60b14ab45c3cb2；A1 共同因子、A3/A4、可变间距、Trade-ID 配对、隐藏生效及部分风险修复**不能当作已进入 main**。
-- 目标东京服务器只有较早 2026-11-15 **没有 ModelRelease 的 public Shadow** 记录（下方历史附录）；没有经本次查阅确认的最新代码 + 完整 ModelRelease + QVI Shadow + P99.9 完整报告。
-- 没有经本次查阅证实的 Real 真账户 Maker=0、所有订单/保护/核账安全验收，也没有可清算财富盈利证据。所有未实测项保持 NotVerified。
+- 审查基线 HEAD 为 5ca348292f7e6221bcb4f99f0a3462f71316572f，提交说明为 merge: integrate PR145 mathematical and causal observation fixes。#145 的既有修复已进入本地集成基线；不能继续写成全部未合并。
+- 本轮实现提交为 `53f24463dedef6b3818e8eb177c54a4949211080`，示例/fixture迁移另在 `22e98c4`；精确路径、检查和剩余项见 [检查记录](evidence/2026-11-16-implementation-checks.md)。基线 HEAD 不包含这些新增代码。已重新查询 GitHub：#107 仍 OPEN；PR #145 仍 OPEN/CONFLICTING。其修复已进入本地基线不表示远端 PR 已合并。
+- **最终设计 §16 尚未全部闭合。** 联合核、固定 T/g、有限可计算续值、事实/账务/恢复和发布保护已实质改进；连续域、未来统计/动作支持、完整路径风险、一般退出以及最新目标机与经济证据仍有明确缺口。
+- 当前普通新增风险仍被真实资格检查拒绝。ModelUnavailable 是对缺失证据的正确处置，不能被计作“整个生产系统已完成”。
 
-## 当前功能与最终缺口
+## 2. 当前代码能力与剩余验收
 
-| 模块 | 已有代码（不代表实测通过） | 待关闭 Issue |
+| 模块 | 当前实现 | 尚需证据或实现 |
 |---|---|---|
-| 两 crate/模式 | mm-core + exchange-connectors；Shadow/Real/Watchdog 与不可变安装脚本；mm-sim/CI 已移除 | #91 不可变模型共享及精简；#109/#112 正确启动权限和发布 |
-| Core 事务 | 单写者、State.clone、Raw/Core WAL 屏障、Risk/Routine/Safety 与 Group Commit | #91/#54 保持 WAL 序列语义的 Artifact 共享、恢复与目标机 sync 尾延迟 |
-| Binance Facts | 公共 L2、市场/账户 REST、auto_recovery；binance_mode 已硬拒绝 autoAddMargin!=false | #108 全动态来源/失效、外部配置修改、marginAsset/账户；#55 因果多来源 |
-| 联合模型 | Hawkes、有限后验、生存漂移、Release Builder；#145 有进一步隐藏执行与配对修复 | #96/#55 单一 K、H^(θ)、无消息条件观察、部分 Fill/通知、真实统计资格 |
-| QVI | Fixed T、V/Ŵ/Û、残差、数值生成元及候选框架 | #110/#56 A1–D2 全部适用条件、冲量时机/随机步数、非凸合法域、完整多档/多数量和 scope gap |
-| 财富/路径风险 | 自融资账务、费用/Funding、部分风险锁存、当前退出深度门槛 | #58/#110 联合 Mark/库存/保证金首次越界/强平、真实终端 T 后 g 的上下界 |
-| 自身学习 | 公共 export-training、真实 export-action-evidence、动作留出及成熟标签代码 | #96/#111 真实联合经济资格、删失/条件价格，二元 Fill 评分不足以证明完整动作 |
-| Execution | 命令 FSM、Sender、Authority.guard、Watchdog/Deadman/恢复基础 | #54 端到端远端 UNKNOWN/fencing/核账；#112 Real launcher private 配置矛盾 |
-| 日志与性能 | Stage marks、Value-only、一些缓存，60 秒 Incident Ring | #91 深度复制消除；#111 普通 Debug/长久学习恢复/P99.9；#110 离线节点与 RSS |
-| Release | verify-release、Immutable deploy、模型/值/证据哈希 | #112/#96 时间/状态/资格覆盖与旧订单迁移原子激活；最新 Linux Shadow 验收 |
-| 总交付 | §16 全局准入合同和全部开放 Issue | #107 全部源码 SHA、数学、统计、Linux/账户/保护证据同时关闭 |
+| 产品边界 | 两个 crate：mm-core、exchange-connectors；Shadow/Real；独立 watchdog、离线工具与只读状态 | 完整最新 Linux 运行验收，辅助命令不是第三策略模式 |
+| 因果观察 | Session 即时提交 EvidenceApplied；删除 Held/Frozen 等经济等待队列；真实事实与 joint posterior 同 WAL 事务 | 任意连续观测和一般缺失历史的受认证过滤域 |
+| 联合模型 | JointPosterior 保留隐藏物理库存/订单/通知、θ 记忆；public/private/no-message/reconciliation 同 K | 通知、队列、动作影响、参数支持的真实统计识别与统一误差 |
+| 财富 | 同路径 Fill/费用/官方 Mark 增量；连续原子用物理分支库存；编译和安装核对货币单位 | 全路径首次越界、强平/ADL、极端跳跃与失联结局 |
+| QVI | 稀疏可观察图；按可观察信息选一次动作；随机 duration 误差递推；有限常系数生成元的局部金额界与 CTMC 尾残差；共享不可变 Artifact；V/Ŵ/Û 查表 | 连续 t/X/b/r evaluator/误差、完整动作域/候选外差；有限原子不是全域资格 |
+| 固定 T/g | 删除滚动经济时钟；同 K 固定 g 有限处置图；有限平稳闭合 tail 保留正 survival；授权 g 身份核对 | 一般多分支/pending/连续状态退出；真实可执行处置及失败分支统计界 |
+| 减险 IOC | 显式 law 支持部分/全部/拒绝 outcome、更优成交价和最后 Fill 同批终态 | 终态早于 Fill、并发 IOC、真实参数资格及目标账户执行证据 |
+| 恢复/替换 | retained 统计与实际账务分别保存；显式 reactivate/refilter/原子替换；风险资源不重置 | 任意缺失历史/表示改变可迁移的证书；目标机断电/UNKNOWN 实测 |
+| 动态事实 | 官方规则/费用/账户/逐仓配置/限额等带来源和失效；未知保持未知 | 获授权账户的持续实际核验，不能由 fixture 推断 |
+| 长期学习 | 冻结决策预测、生命周期、真实 Fill/费用/成熟 mark、独立持久学习记录 | 真实自身样本及 action-conditioned 未来经济合同；诊断 summary 不授予风险 |
+| 执行/保护 | WAL durable-before-send、UNKNOWN、fencing、dead-man、普通/适用 Algo 撤单及核账 | 最新目标 Linux 及获授权账户的真实全链路保护/恢复 |
+| 发布 | 不可变 Linux manifest、完整文件/ELF 身份、配置/账户/市场/退出授权绑定、原子安装/回滚 | 对应架构/ABI 的实际构建和服务器验证；源码 shell 检查不等于部署 |
 
-## 已有能力与新增任务的明确区分
+risk_actions_qualified 不再把样本 hash、样本数、50–50 评分或历史已实现损失当成未来统一保证。普通风险动作没有实质 future-economics verifier 时不获资格。joint_continuous_domain/joint_statistical_scope/joint_path_risk 反映实际缺少的能力；不能删标签或硬编码 true。
 
-1. binance_account::binance_mode() 已检查 canTrade、one-way、single-asset、ISOLATED、isAutoAddMargin=false；auto_recovery::Proof 调用真实 AccountConfig 和 SymbolConfig。剩余为运行中账户变化、新鲜度及 marginAsset/逐仓资产的真实核验，**不要重造模式校验器**。
-2. fencing.rs 已有独占文件锁、Term/Lease、Authority::guard；异步发送再次 guard。剩余是远端可能已发送请求的安全语义和锁持有/延迟实测；不复制一套 mmap epoch。
-3. Journal 已有有界 Group Commit 与 Raw→Core 屏障；durable_sync 调用 sync_all。是否要独立异步 WAL writer 要先看真实 P99.9，不得一律给 Cancel/Reduce 豁免持久化。
-4. #145 的修复未进 main；定理证明、数值差异估计、现实模型统计资格和完整系统经济准入是四种不同证据。
-5. Engine::commit 事务式克隆 State，State 当前包括大型 Artifact/ValueFunction。存在模型规模相关深拷贝源码风险，但尚未实测具体毫秒；建议 #91 先保留事务并共享不可变 Release。
+## 3. Schema 与兼容性
 
-## Issue / 多 Agent 任务索引
+当前常量已升级 State schema 20 / Release schema 7；同版本 checkpoint fixture 使用真实 State 编码、解码及摘要一致性核验；时钟字段更新后重新编码。联合 pending/完成通知、wealth/tail/动作证据和 required price_atoms_per_tick 发生实质变化，旧版本没有固定时间原点的合同不能直接复用。旧 schema 明确拒绝，不手改版本号、不默认补零、不恢复永久兼容壳。保留原 WAL/资金证据；旧数据迁移须因果重过滤或有界相容证明。
 
-| Issue | 唯一职责 |
-|---|---|
-| [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91) | 代码所有权、共享不可变 Artifact、旧代码收敛 |
-| [#108](https://github.com/highfreqymjz/binance-usdc-mm/issues/108) | 实际交易所权威事实、来源/有效期、账户配置 |
-| [#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55) | 完整 Canonical/因果观察入口 |
-| [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96) | 单一联合 K、长期 Bayesian 与真实执行学习 |
-| [#110](https://github.com/highfreqymjz/binance-usdc-mm/issues/110) | 净财富 QVI、全动作、数值界、模型计算性能 |
-| [#58](https://github.com/highfreqymjz/binance-usdc-mm/issues/58) | 单一自融资财富、路径风险与终端 g |
-| [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54) | Durable/Execution/UNKNOWN/Fencing/Watchdog |
-| [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111) | 60 秒 Debug、真实长期订单证据和尾延迟 |
-| [#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109) | 一个硬无发送的完整 Shadow |
-| [#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) | Linux 发布、身份/激活、升级/回滚 |
-| [#56](https://github.com/highfreqymjz/binance-usdc-mm/issues/56) | 定理、反例、有限 Core 不变量与独立验收 |
-| [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) | §16 总控和证据齐全后的最终关闭 |
+时间合同新增必填 `Artifact/Program.time_origin_ns`，以整数差投影模型时间，最大 offset `2^52 ns`；绝对授权 `expires_ns` 保持整数。`Delivered.received_ns` 保留真实观察时刻；恢复/重过滤保持原安装谱系的固定原点。训练 dataset v2 和生成/拟合输入必须提供同一原点，不能从已经失去纳秒精度的旧绝对浮点秒恢复。该上限属于显式数值支持域，超出拒绝，不能滚动原点延长 T。
 
-## 历史真实目标机运行证据（严格限定到当时环境）
+Joint 与 Dense 是不同的 ValueRepresentation；生产 Release 要求 Joint。clock 滚动映射已从当前 runtime 删除。有限图证书重新计算实际边/合法动作/终端，而不是仅检查 hash；在线正常 Bayes 更新不重新求解整个 T。
 
-历史开发分支/草稿 #115 的行为不能自动用于现在 main；相关背景见 [INTEGRATION_REVIEW_20261115.md](INTEGRATION_REVIEW_20261115.md) 及 GitHub 对应 SHA。以下原始历史记录仅供识别待复现的目标机真实情况，不是最新模型通过的依据。
+## 4. 已执行检查与不能外推的范围
 
-## 目标服务器实测（2026-11-15，东京 Lightsail，2 核 / 1.9 GB）
+本页只收录总控/owner 实际回报；最终统一记录仍须补最终 SHA 与完整命令：
 
-- 安装：`mm-install.sh --no-build`；`mm-preflight.sh` 全部 PASS（chrony 偏移 2 µs；wal-bench 19 034 records/s，commit p99 10.4 ms）。
-- 实例 `binance-SOLUSDC`：配置由真实 `exchangeInfo`（sha256 `8707139a…`）生成；`mm-shadow@binance-SOLUSDC` 运行 `shadow`，无 Release，runlog `gate_blocked_model_unavailable`，退出报告 `"model":"ModelUnavailable: no ModelRelease configured"`、`failures: 0`、`clean_shutdown: true`。
-- 发现并修复：公开流每 45–55 s 误判"book snapshot timeout"断线重连（Binance 快照走 REST，`book_ready` 却只认旧 Kraken 格式的 WS 帧）。修复后 5 分钟内单连接、无重连。启动时偶发一次 `snapshot bridge missing`（REST 快照落后于 WS 流），重连后恢复。
-- 恢复修复：带 `RepairTorn` 的 resume 原先在只读身份检查处就被撕裂尾记录拒绝，永远走不到修复（main 上 `daemon_wal` 已失败）；`Engine::inspect_state` 改为按配置的尾策略只读到最后完整记录。
-- 本机内核处理延迟（runlog `latency_session_apply`，10 s 窗口）：p50 0.13 ms、p99 4.2 ms；这不是 Receive→Proposal 全链路，没有模型时也没有 Proposal。
-- 存储：约 10 GB/天；配置上限约 36 GB（archive 32 GiB + 在位 WAL 2+2 GiB + runlog 256 MiB）。
+- 固定时间原点迁移后的最终定向检查：联合通知 23/23、runtime 17/17、状态安全 4/4、Core 学习 14/14、财富 21/21、Session 恢复 7/7、学习报告 7/7、safe_exit 12/12 均通过。旧浮点时间兼容检查已删除，财富组数量由23变为21；新的 epoch/整数 duration/截止检查在联合通知与 runtime 组覆盖。稀疏 Bellman 8/8 此前通过，其源码随后未再改动。
+- 最新 whole-tree `cargo check --workspace --all-targets --features offline-tools --locked --offline` 已通过；本机为 Darwin arm64 / rustc 1.99.1。精确命令和适用边界见 [本轮检查记录](evidence/2026-11-16-implementation-checks.md)。这不是目标 Linux 运行证据。
+- 保护/执行安全定向检查 44 项、授权 18 项、发布清单 12 项、mandate schema 2 项、配置生成固定输入 25 项已有通过记录；没有运行 CI 或交易仿真。
+- 最新目标机 `ubuntu@13.114.88.41` 已成功只读访问。当前运行旧代码 `7a101e15…`，没有 ModelRelease，实际状态包含 `public_ingress_overload` 和 `reconciliation_required`，不能计作完整 QVI Shadow。身份、资源和样本计数见 [目标机审计](evidence/2026-11-16-target-audit.md)。
+- 目标实例无 Rust/C 构建工具链，2 vCPU/约 1.86 GiB RAM/无 swap。本轮未安装、部署、重启或切换其服务；本地代码尚无对应 Linux 完整模型运行证据。
+- 未运行 CI、策略模拟器、数值 Oracle、真实下单或未经批准的故障注入。数学推导、有限输入检查、真实统计和账户经济表现分别验收。
+
+## 5. 下一步关闭条件
+
+1. 连续过滤/价值 evaluator、法定动作边界、时间/状态域和局部到全局误差形成可重算证书。
+2. 统一 K 下的路径风险及一般处置失败/延迟/通知结局建模，连接真实执行 g 和独立授权身份。
+3. 冻结按时间顺序的真实预测/自身订单证据；识别完整动作条件未来 law，证明支持内置信范围及支持外差。
+4. 最终源码/schema/fixture 串行检查后提交；用精确 Rust 工具链在匹配架构/ABI 的 Linux 构建不可变 release。
+5. 在已确认目标机验证最新无发送 Shadow、P99.9/峰值资源、WAL/恢复/保护。Real 账户、交易对、资金/损失/动作和 T/g 必须另外明确批准。
+
+## 6. 历史目标机记录：仅限 2026-11-15
+
+以下来自既有记录，保留以便复现；没有在本轮重新验证，不能用于新 joint 模型或当前部署资格。
+
+- 东京 Lightsail：2 核 / 1.9 GB。历史 mm-install.sh --no-build 与 preflight 记录 chrony 偏移 2 µs、WAL 19,034 records/s、commit p99 10.4 ms。
+- binance-SOLUSDC 为无 ModelRelease 的 public Shadow；报告 ModelUnavailable: no ModelRelease configured、failures: 0、clean_shutdown: true，没有 QVI Proposal。
+- 当时修复公开快照判定和 RepairTorn 恢复路径；公开流 5 分钟内单连接、无重连，启动曾有 snapshot bridge missing。
+- latency_session_apply p50 0.13 ms、p99 4.2 ms；这是没有模型时的局部处理延迟，**不是 Receive→Proposal P99.9**。
+- 历史存储约 10 GB/天，上限配置约 36 GB；不代表当前长期学习/完整模型的磁盘或资源需求。
