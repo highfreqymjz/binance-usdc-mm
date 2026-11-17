@@ -65,6 +65,11 @@ pub struct ReceiptEvidence {
     pub canonical_quantity_decimals: u8,
     pub canonical_money_decimals: u8,
     pub encoding: SourceEncoding,
+    /// Bounds (ms) on server − local wall clock from a `/fapi/v1/time`
+    /// query (local send and receive bracket the server stamp). Only on
+    /// that query's receipt; what makes receive − exchange times a delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<(i64, i64)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -692,6 +697,7 @@ mod observation_contract_tests {
             encoding: SourceEncoding::CanonicalOnly {
                 reason: "fixed schema input, no exchange payload".into(),
             },
+            clock_offset_ms: None,
         }
     }
     fn sequence() -> Sequence {
