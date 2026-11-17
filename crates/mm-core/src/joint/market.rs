@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Error of a take that consumes more than the modelled depth. Callers that
-/// carry an explicit out-of-support mass (CTMC overflow state, particle
-/// beliefs) match it; everyone else fails closed on it.
+/// track explicit out-of-support mass account for it; everyone else fails
+/// closed on it.
 pub const UNKNOWN_DEPTH: &str = "service reaches unknown depth: expand support";
 /// Errors meaning a transition left the modelled depth support: a take
 /// beyond the known levels (`UNKNOWN_DEPTH`) or one that empties a side, so
@@ -545,7 +545,7 @@ fn log_choose(n: i64, k: i64, budget: usize) -> Result<f64> {
         .sum())
 }
 
-/// Shared bounded mark law for augmented likelihood and CTMC.
+/// Shared bounded mark support for augmented likelihood and market transitions.
 fn cancellation_bounds(
     market: &Market,
     kind: EventKind,

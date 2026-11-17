@@ -176,6 +176,38 @@ pub trait AlphaInformationModel {
     ) -> Result<bool>;
     fn terminal_admissible(&self, time: f64, chart: &Self::Chart, mass: &[f64]) -> Result<bool>;
     fn intervention_rank(&self, chart: &Self::Chart) -> Result<u64>;
+    /// Optional enclosure of the exact normalized binary `mass` input for the
+    /// represented finite family. This does not recover upstream posterior
+    /// rounding and does not certify the actual continuous joint process.
+    /// A missing implementation leaves finite bounds unknown.
+    fn finite_mass_enclosure(
+        &self,
+        _time: f64,
+        _chart: &Self::Chart,
+        _mass: &[f64],
+    ) -> Result<Option<cell_enclosure::MassBox>> {
+        Ok(None)
+    }
+    /// Prove the actual action guard on EVERY normalized mass in the box.
+    /// Missing evidence is None; missing model support remains an error.
+    /// MayLegal keeps the current point value but prevents a finite certificate.
+    fn finite_admissible(
+        &self,
+        _time: f64,
+        _chart: &Self::Chart,
+        _action_key: &str,
+        _mass: &cell_enclosure::MassBox,
+    ) -> Result<Option<cell_enclosure::Guard>> {
+        Ok(None)
+    }
+    fn finite_terminal_admissible(
+        &self,
+        _time: f64,
+        _chart: &Self::Chart,
+        _mass: &cell_enclosure::MassBox,
+    ) -> Result<Option<cell_enclosure::Guard>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +310,20 @@ pub struct AlphaActionValue {
     pub error: Option<f64>,
     pub lower: Option<f64>,
     pub upper: Option<f64>,
+    /// Separate represented-finite-family result, never a production error.
+    pub finite_bounds: Option<AlphaFiniteBounds>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaFiniteTarget {
+    /// Exact stored binary coefficients and conserved transition rows, at the
+    /// normalized exact binary query mass. Actual posterior/model/kernel
+    /// discretization errors and omitted actions are outside this target.
+    RepresentedFiniteFamily,
+}
+#[derive(Debug, Clone)]
+pub struct AlphaFiniteBounds {
+    pub target: AlphaFiniteTarget,
+    pub normalized_value: cell_enclosure::Interval,
 }
 #[derive(Debug, Clone)]
 pub struct AlphaEvaluation {
@@ -289,6 +335,7 @@ pub struct AlphaEvaluation {
     pub error: Option<f64>,
     pub lower: Option<f64>,
     pub upper: Option<f64>,
+    pub finite_bounds: Option<AlphaFiniteBounds>,
 }
 
 fn alpha_vector(values: &[f64], dimension: usize, nonnegative: bool) -> Result<()> {
@@ -601,6 +648,10 @@ mod alpha_family_invariants {
         belief_guard: bool,
         dead_child: bool,
         missing_operator: bool,
+        finite_enabled: bool,
+        missing_finite_terminal: bool,
+        rounded_row: bool,
+        large_terminal: bool,
     }
     fn identity() -> Vec<AlphaEntry> {
         (0..2)
@@ -631,8 +682,14 @@ mod alpha_family_invariants {
         type Chart = u8;
         fn version(&self) -> Result<String> {
             Ok(format!(
-                "fixed-tree-{}-{}-{}",
-                self.belief_guard, self.dead_child, self.missing_operator
+                "fixed-tree-{}-{}-{}-{}-{}-{}-{}",
+                self.belief_guard,
+                self.dead_child,
+                self.missing_operator,
+                self.finite_enabled,
+                self.missing_finite_terminal,
+                self.rounded_row,
+                self.large_terminal
             ))
         }
         fn basis_len(&self, _: &u8) -> Result<usize> {
@@ -646,7 +703,7 @@ mod alpha_family_invariants {
         }
         fn terminal(&self, _: f64, _: &u8) -> Result<AlphaTerminal> {
             Ok(AlphaTerminal {
-                coefficients: vec![0.0; 2],
+                coefficients: vec![if self.large_terminal { 1e308 } else { 0.0 }; 2],
                 error_by_atom: Some(vec![0.0; 2]),
             })
         }
@@ -654,7 +711,7 @@ mod alpha_family_invariants {
             if self.missing_operator {
                 return Err("legal action lacks K support".into());
             }
-            Ok(match chart {
+            let mut actions = match chart {
                 0 if self.dead_child => {
                     let mut split = action("split", 1, [4.0, 0.0]);
                     split.outcomes[0].entries = vec![AlphaEntry {
@@ -681,7 +738,11 @@ mod alpha_family_invariants {
                     action("right", 2, [0.0, 3.0]),
                 ],
                 _ => vec![],
-            })
+            };
+            if self.rounded_row && *chart == 0 {
+                actions[0].outcomes[0].entries[0].weight = 1.0f64.next_down();
+            }
+            Ok(actions)
         }
         fn admissible(&self, _: f64, _: &u8, key: &str, mass: &[f64]) -> Result<bool> {
             Ok(!self.belief_guard || key != "right" || mass[1] <= 0.6 * (mass[0] + mass[1]))
@@ -691,6 +752,47 @@ mod alpha_family_invariants {
         }
         fn intervention_rank(&self, _: &u8) -> Result<u64> {
             Ok(0)
+        }
+        fn finite_mass_enclosure(
+            &self,
+            _: f64,
+            _: &u8,
+            mass: &[f64],
+        ) -> Result<Option<cell_enclosure::MassBox>> {
+            if !self.finite_enabled {
+                return Ok(None);
+            }
+            Ok(Some(cell_enclosure::normalized_mass_box(mass)?))
+        }
+        fn finite_admissible(
+            &self,
+            _: f64,
+            _: &u8,
+            key: &str,
+            mass: &cell_enclosure::MassBox,
+        ) -> Result<Option<cell_enclosure::Guard>> {
+            use cell_enclosure::Guard;
+            if !self.finite_enabled {
+                return Ok(None);
+            }
+            Ok(Some(
+                if !self.belief_guard || key != "right" || mass.probabilities[1].upper <= 0.6 {
+                    Guard::MustLegal
+                } else if mass.probabilities[1].lower > 0.6 {
+                    Guard::Illegal
+                } else {
+                    Guard::MayLegal
+                },
+            ))
+        }
+        fn finite_terminal_admissible(
+            &self,
+            _: f64,
+            _: &u8,
+            _: &cell_enclosure::MassBox,
+        ) -> Result<Option<cell_enclosure::Guard>> {
+            Ok((self.finite_enabled && !self.missing_finite_terminal)
+                .then_some(cell_enclosure::Guard::MustLegal))
         }
     }
     fn options() -> SparseOptions {
@@ -707,6 +809,10 @@ mod alpha_family_invariants {
             belief_guard: false,
             dead_child: false,
             missing_operator: false,
+            finite_enabled: false,
+            missing_finite_terminal: false,
+            rounded_row: false,
+            large_terminal: false,
         }
     }
     #[test]
@@ -798,6 +904,104 @@ mod alpha_family_invariants {
             &evaluate_alpha_family(&model, &family, 0, &[0.5, 0.5], 1).unwrap_err()
         ));
     }
+    #[test]
+    fn finite_alpha_bounds_share_observation_and_keep_production_error_unknown() {
+        let model = SharedObservation {
+            finite_enabled: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&model, 0.0, &0, &options()).unwrap();
+        let evaluated = evaluate_alpha_family(&model, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        let bound = evaluated.finite_bounds.unwrap();
+        assert_eq!(bound.target, AlphaFiniteTarget::RepresentedFiniteFamily);
+        assert!(bound.normalized_value.lower <= 1.5 && bound.normalized_value.upper >= 1.5);
+        assert!(bound.normalized_value.upper < 1.5 + 1e-12); // hidden-wise max would be 2.5
+        assert!(
+            evaluated.error.is_none() && evaluated.lower.is_none() && evaluated.upper.is_none()
+        );
+        let scaled = evaluate_alpha_family(&model, &family, 0, &[9.0, 1.0], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(scaled.value, 18.0);
+        let bound = scaled.finite_bounds.unwrap().normalized_value;
+        assert!(bound.lower <= 1.8 && bound.upper >= 1.8 && bound.upper < 1.8 + 1e-12);
+        // The four point visits consume the whole budget. Optional bounds must
+        // not silently double it or turn a successful point result into Err.
+        let limited = evaluate_alpha_family(&model, &family, 0, &[0.5, 0.5], 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(limited.value, 1.5);
+        assert!(limited.finite_bounds.is_none());
+        // A legitimate terminal value must survive the optional finite pass;
+        // the former dual evaluation formed 1e308 + 1e308 before subtracting.
+        let large_model = SharedObservation {
+            large_terminal: true,
+            ..model
+        };
+        let terminal = compile_alpha_family(&large_model, 2.0, &2, &options()).unwrap();
+        let large = evaluate_alpha_family(&large_model, &terminal, 0, &[1.0, 0.0], 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(large.value, 1e308);
+        let interval = large.finite_bounds.unwrap().normalized_value;
+        assert!(interval.lower <= 1e308 && interval.upper >= 1e308);
+    }
+    #[test]
+    fn finite_alpha_guard_boundary_and_missing_child_proof_preserve_point_value() {
+        let guarded = SharedObservation {
+            finite_enabled: true,
+            belief_guard: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&guarded, 0.0, &0, &options()).unwrap();
+        let interior = evaluate_alpha_family(&guarded, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        assert!(interior.finite_bounds.is_some());
+        let boundary = evaluate_alpha_family(&guarded, &family, 0, &[0.4, 0.6], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(boundary.alpha, vec![0.0, 3.0]);
+        assert!(boundary.finite_bounds.is_none());
+        let missing = SharedObservation {
+            finite_enabled: true,
+            missing_finite_terminal: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&missing, 0.0, &0, &options()).unwrap();
+        let result = evaluate_alpha_family(&missing, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.value, 1.5);
+        assert!(result.finite_bounds.is_none());
+    }
+    #[test]
+    fn finite_alpha_exact_conservation_and_zero_face_are_required() {
+        let rounded = SharedObservation {
+            finite_enabled: true,
+            rounded_row: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&rounded, 0.0, &0, &options()).unwrap();
+        let result = evaluate_alpha_family(&rounded, &family, 0, &[0.5, 0.5], 16)
+            .unwrap()
+            .unwrap();
+        assert!(result.value.is_finite()); // old numerical consistency tolerance accepts row
+        assert!(result.finite_bounds.is_none()); // exact represented probability does not
+        let zero = SharedObservation {
+            finite_enabled: true,
+            dead_child: true,
+            ..model()
+        };
+        let family = compile_alpha_family(&zero, 0.0, &0, &options()).unwrap();
+        let result = evaluate_alpha_family(&zero, &family, 0, &[1.0, 0.0], 16)
+            .unwrap()
+            .unwrap();
+        let bound = result.finite_bounds.unwrap().normalized_value;
+        assert!(bound.lower <= 6.0 && bound.upper >= 6.0);
+    }
 }
 struct AlphaWork {
     node: usize,
@@ -819,9 +1023,11 @@ fn alpha_work(node: usize, mass: Vec<f64>) -> AlphaWork {
 /// Evaluate the complete guarded family at arbitrary masses in this physical
 /// chart. A zero-mass edge requires no continuation; a positive-mass dead child
 /// makes that policy infeasible. No value is memoized by chart alone.
-/// Local error vectors are retained as evidence, but are not yet a complete
-/// rounding/guard-boundary proof for this evaluator. Returned error intervals
-/// therefore remain Unknown, even when all supplied local vectors are finite.
+/// Local error vectors alone are not a complete rounding/guard-boundary proof.
+/// The optional finite-bound pass traverses this SAME immutable family and
+/// verifies exact represented row conservation plus whole-box guards. Its
+/// normalized finite target is separate from `error/lower/upper`, which remain
+/// Unknown for the actual joint process.
 pub fn evaluate_alpha_family<M: AlphaInformationModel>(
     model: &M,
     family: &AlphaFamily<M::Chart>,
@@ -829,6 +1035,7 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
     mass: &[f64],
     maximum_evaluations: usize,
 ) -> Result<Option<AlphaEvaluation>> {
+    let root_node = node;
     if family.validated.get().is_none() || family.model_version != model.version()? {
         return Err("alpha family has not been verified against this model".into());
     }
@@ -859,6 +1066,7 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                     error: None,
                     lower: None,
                     upper: None,
+                    finite_bounds: None,
                 }))
             } else {
                 Some(None)
@@ -874,6 +1082,7 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                     error: None,
                     lower: None,
                     upper: None,
+                    finite_bounds: None,
                 });
                 frame.current = None;
                 None
@@ -928,11 +1137,38 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                 error: None,
                 lower: None,
                 upper: None,
+                finite_bounds: None,
             }))
         };
         if let Some(completed) = completed {
             stack.pop();
             let Some(parent) = stack.last_mut() else {
+                let mut completed = completed;
+                if let Some(value) = completed.as_mut() {
+                    if let Some(bounds) = evaluate_finite_alpha_bounds(
+                        model,
+                        family,
+                        root_node,
+                        mass,
+                        maximum_evaluations.saturating_sub(evaluations),
+                    )? {
+                        value.finite_bounds = Some(AlphaFiniteBounds {
+                            target: AlphaFiniteTarget::RepresentedFiniteFamily,
+                            normalized_value: bounds.value,
+                        });
+                        for action in &mut value.actions {
+                            action.finite_bounds =
+                                bounds
+                                    .actions
+                                    .get(&action.key)
+                                    .copied()
+                                    .map(|normalized_value| AlphaFiniteBounds {
+                                        target: AlphaFiniteTarget::RepresentedFiniteFamily,
+                                        normalized_value,
+                                    });
+                        }
+                    }
+                }
                 return Ok(completed);
             };
             if let Some(child) = completed {
@@ -949,6 +1185,292 @@ pub fn evaluate_alpha_family<M: AlphaInformationModel>(
                 }
             } else {
                 parent.current = None;
+            }
+        }
+    }
+}
+
+struct FiniteAlphaNode {
+    value: cell_enclosure::Interval,
+    actions: std::collections::BTreeMap<String, cell_enclosure::Interval>,
+}
+enum FiniteAlphaResult {
+    Known(FiniteAlphaNode),
+    Infeasible,
+    Unidentified,
+}
+struct FiniteAlphaActionWork {
+    action: usize,
+    outcome: usize,
+    children: Vec<cell_enclosure::Interval>,
+    pending_probability: cell_enclosure::Interval,
+}
+struct FiniteAlphaWork {
+    node: usize,
+    mass: cell_enclosure::MassBox,
+    support: Vec<bool>,
+    next_action: usize,
+    current: Option<FiniteAlphaActionWork>,
+    values: std::collections::BTreeMap<String, cell_enclosure::Interval>,
+}
+fn finite_alpha_work(node: usize, mass: cell_enclosure::MassBox) -> Result<FiniteAlphaWork> {
+    Ok(FiniteAlphaWork {
+        node,
+        support: mass.possible_support()?,
+        mass,
+        next_action: 0,
+        current: None,
+        values: std::collections::BTreeMap::new(),
+    })
+}
+
+/// Algebra-only condition for the represented binary transition matrix. This
+/// does not normalize a nearly stochastic matrix or certify how it was built.
+fn finite_alpha_conserved(action: &AlphaFamilyAction, frame: &FiniteAlphaWork) -> Result<bool> {
+    use cell_enclosure::{Interval, MassBox};
+    for (source, possible) in frame.support.iter().enumerate() {
+        if !possible {
+            continue;
+        }
+        if !action.source_legal[source] {
+            return Ok(false);
+        }
+        let probabilities = action
+            .outcomes
+            .iter()
+            .flat_map(|edge| &edge.entries)
+            .filter(|entry| entry.source == source)
+            .map(|entry| Interval::point(entry.weight))
+            .collect::<Vec<_>>();
+        // Compile already checked positivity and dimensions. Failure here is
+        // a non-unit EXACT binary sum, so a finite proof is unavailable even
+        // when the old floating tolerance accepted the approximation.
+        if (MassBox { probabilities }).validate().is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn finite_alpha_child<C>(
+    family: &AlphaFamily<C>,
+    frame: &FiniteAlphaWork,
+    edge: &AlphaEdge,
+) -> Result<(cell_enclosure::Interval, Option<cell_enclosure::MassBox>)> {
+    use cell_enclosure::{Interval, conditional_mass_box, mass_box_extrema};
+    let dimension = family.nodes[edge.child].basis_len;
+    let mut masses = Vec::with_capacity(dimension);
+    let mut source_totals = vec![Interval::point(0.0); frame.mass.probabilities.len()];
+    for destination in 0..dimension {
+        let mut coefficients = vec![Interval::point(0.0); frame.mass.probabilities.len()];
+        for entry in edge
+            .entries
+            .iter()
+            .filter(|entry| entry.destination == destination && frame.support[entry.source])
+        {
+            // Entries are unique per (source,destination) on this observation.
+            coefficients[entry.source] = Interval::point(entry.weight);
+            source_totals[entry.source] =
+                source_totals[entry.source].add(Interval::point(entry.weight))?;
+        }
+        let value = mass_box_extrema(&frame.mass, &coefficients)?;
+        masses.push(Interval {
+            lower: value.lower.max(0.0),
+            upper: value.upper.min(1.0),
+        });
+    }
+    let probability = mass_box_extrema(&frame.mass, &source_totals)?;
+    let probability = Interval {
+        lower: probability.lower.max(0.0),
+        upper: probability.upper.min(1.0),
+    };
+    if probability.upper == 0.0 {
+        return Ok((probability, None));
+    }
+    Ok((probability, conditional_mass_box(&masses)?))
+}
+
+fn finite_alpha_action_value(
+    frame: &FiniteAlphaWork,
+    action: &AlphaFamilyAction,
+    children: &[cell_enclosure::Interval],
+) -> Result<cell_enclosure::Interval> {
+    use cell_enclosure::{Interval, MassBox, mass_box_extrema};
+    let mut by_source = Vec::with_capacity(frame.support.len());
+    for (source, possible) in frame.support.iter().enumerate() {
+        if !possible {
+            by_source.push(Interval::point(0.0));
+            continue;
+        }
+        let mut probabilities = Vec::new();
+        let mut values = Vec::new();
+        let mut reward = Interval::point(action.reward_by_atom[source]);
+        for (edge, child) in action.outcomes.iter().zip(children) {
+            reward = reward.add(Interval::point(edge.reward_by_atom[source]))?;
+            for entry in edge.entries.iter().filter(|entry| entry.source == source) {
+                probabilities.push(Interval::point(entry.weight));
+                values.push(*child);
+            }
+        }
+        by_source.push(reward.add(mass_box_extrema(&MassBox { probabilities }, &values)?)?);
+    }
+    mass_box_extrema(&frame.mass, &by_source)
+}
+
+/// The second pass is deliberately private and only called by the existing
+/// evaluator. It shares the validated graph, action identities, observation
+/// partition, terminal coefficients and capacity discipline with the point
+/// pass. No new model, interpolation, policy graph or hidden-wise max is built.
+fn evaluate_finite_alpha_bounds<M: AlphaInformationModel>(
+    model: &M,
+    family: &AlphaFamily<M::Chart>,
+    root: usize,
+    mass: &[f64],
+    maximum_evaluations: usize,
+) -> Result<Option<FiniteAlphaNode>> {
+    use cell_enclosure::{Guard, Interval, mass_box_extrema, normalized_mass_box};
+    if maximum_evaluations == 0 {
+        return Ok(None);
+    }
+    let root_node = &family.nodes[root];
+    let Some(initial) = model.finite_mass_enclosure(root_node.time, &root_node.chart, mass)? else {
+        return Ok(None);
+    };
+    initial.validate()?;
+    let exact_input = normalized_mass_box(mass)?;
+    if initial.probabilities.len() != root_node.basis_len
+        || initial
+            .probabilities
+            .iter()
+            .zip(&exact_input.probabilities)
+            .any(|(claimed, actual)| claimed.lower > actual.lower || claimed.upper < actual.upper)
+    {
+        return Err("finite alpha mass enclosure does not cover normalized binary input".into());
+    }
+    let mut evaluations = 1usize;
+    let mut stack = vec![finite_alpha_work(root, initial)?];
+    loop {
+        let frame = stack.last_mut().ok_or("missing finite alpha frame")?;
+        let node = &family.nodes[frame.node];
+        let completed = if let Some(terminal) = &node.terminal {
+            match model.finite_terminal_admissible(node.time, &node.chart, &frame.mass)? {
+                Some(Guard::MustLegal) => Some(FiniteAlphaResult::Known(FiniteAlphaNode {
+                    value: mass_box_extrema(
+                        &frame.mass,
+                        &terminal
+                            .coefficients
+                            .iter()
+                            .copied()
+                            .map(Interval::point)
+                            .collect::<Vec<_>>(),
+                    )?,
+                    actions: std::collections::BTreeMap::new(),
+                })),
+                Some(Guard::Illegal) => Some(FiniteAlphaResult::Infeasible),
+                Some(Guard::MayLegal) | None => Some(FiniteAlphaResult::Unidentified),
+            }
+        } else if frame.current.is_some() {
+            let current = frame
+                .current
+                .as_ref()
+                .ok_or("missing finite alpha action")?;
+            let action = &node.actions[current.action];
+            if current.outcome == action.outcomes.len() {
+                let value = finite_alpha_action_value(frame, action, &current.children)?;
+                frame.values.insert(action.key.clone(), value);
+                frame.current = None;
+                None
+            } else {
+                let edge = &action.outcomes[current.outcome];
+                let (probability, child) = finite_alpha_child(family, frame, edge)?;
+                let current = frame
+                    .current
+                    .as_mut()
+                    .ok_or("missing finite alpha action")?;
+                current.outcome += 1;
+                current.pending_probability = probability;
+                if let Some(child) = child {
+                    evaluations = evaluations.checked_add(1).ok_or(COMPUTE_DEADLINE)?;
+                    if evaluations > maximum_evaluations {
+                        return Ok(None);
+                    }
+                    stack.push(finite_alpha_work(edge.child, child)?);
+                } else {
+                    current.children.push(Interval::point(0.0));
+                }
+                None
+            }
+        } else if frame.next_action < node.actions.len() {
+            let action_index = frame.next_action;
+            frame.next_action += 1;
+            let action = &node.actions[action_index];
+            match model.finite_admissible(node.time, &node.chart, &action.key, &frame.mass)? {
+                Some(Guard::Illegal) => None,
+                Some(Guard::MustLegal) => {
+                    if !finite_alpha_conserved(action, frame)? {
+                        Some(FiniteAlphaResult::Unidentified)
+                    } else {
+                        frame.current = Some(FiniteAlphaActionWork {
+                            action: action_index,
+                            outcome: 0,
+                            children: vec![],
+                            pending_probability: Interval::point(0.0),
+                        });
+                        None
+                    }
+                }
+                Some(Guard::MayLegal) | None => Some(FiniteAlphaResult::Unidentified),
+            }
+        } else if frame.values.is_empty() {
+            Some(FiniteAlphaResult::Infeasible)
+        } else {
+            Some(FiniteAlphaResult::Known(FiniteAlphaNode {
+                value: Interval {
+                    lower: frame
+                        .values
+                        .values()
+                        .map(|v| v.lower)
+                        .fold(f64::NEG_INFINITY, f64::max),
+                    upper: frame
+                        .values
+                        .values()
+                        .map(|v| v.upper)
+                        .fold(f64::NEG_INFINITY, f64::max),
+                },
+                actions: std::mem::take(&mut frame.values),
+            }))
+        };
+        if let Some(completed) = completed {
+            stack.pop();
+            let Some(parent) = stack.last_mut() else {
+                return Ok(match completed {
+                    FiniteAlphaResult::Known(value) => Some(value),
+                    FiniteAlphaResult::Infeasible | FiniteAlphaResult::Unidentified => None,
+                });
+            };
+            match completed {
+                FiniteAlphaResult::Known(child) => parent
+                    .current
+                    .as_mut()
+                    .ok_or("missing finite alpha parent")?
+                    .children
+                    .push(child.value),
+                FiniteAlphaResult::Unidentified => return Ok(None),
+                FiniteAlphaResult::Infeasible => {
+                    if parent
+                        .current
+                        .as_ref()
+                        .ok_or("missing finite alpha parent")?
+                        .pending_probability
+                        .lower
+                        <= 0.0
+                    {
+                        // A dead child possible only on part of this box changes
+                        // the feasible policy set; no whole-box proof yet.
+                        return Ok(None);
+                    }
+                    parent.current = None;
+                }
             }
         }
     }

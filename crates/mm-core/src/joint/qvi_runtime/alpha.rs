@@ -70,6 +70,21 @@ impl Policy<'_> {
     }
 }
 
+/// A nonempty support shared by every normalized mass in the box.
+/// The representative is used only for predicates already proved structural;
+/// it is never a sample-based certificate for a numerical risk threshold.
+fn fixed_support_mass(mass: &qvi::cell_enclosure::MassBox) -> Result<Option<Vec<f64>>> {
+    mass.validate()?;
+    if mass
+        .probabilities
+        .iter()
+        .any(|p| p.lower == 0.0 && p.upper > 0.0)
+    {
+        return Ok(None);
+    }
+    Ok(Some(mass.probabilities.iter().map(|p| p.lower).collect()))
+}
+
 impl AlphaInformationModel for Policy<'_> {
     type Chart = JointAlphaChart;
     fn version(&self) -> Result<String> {
@@ -123,6 +138,104 @@ impl AlphaInformationModel for Policy<'_> {
         exit.validate_tail_scope()?;
         exit.tail_state(&posterior)?;
         Ok(true)
+    }
+    fn finite_mass_enclosure(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        mass: &[f64],
+    ) -> Result<Option<qvi::cell_enclosure::MassBox>> {
+        AlphaInformationModel::finite_mass_enclosure(&self.kernel(), time, chart, mass)
+    }
+    fn finite_terminal_admissible(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        mass: &qvi::cell_enclosure::MassBox,
+    ) -> Result<Option<qvi::cell_enclosure::Guard>> {
+        use qvi::cell_enclosure::Guard;
+        let Some(representative) = fixed_support_mass(mass)? else {
+            return Ok(None);
+        };
+        let kernel = self.kernel();
+        let exit = self.exit()?;
+        let mut all_resolved = true;
+        let mut active = 0;
+        for (i, value) in representative.iter().enumerate() {
+            if *value > 0.0 {
+                active += 1;
+                all_resolved &= exit.resolved(&kernel.alpha_atom(chart, i)?)?;
+            }
+        }
+        if all_resolved {
+            return Ok(Some(Guard::MustLegal));
+        }
+        // The stationary tail contract only admits one fully observed
+        // physical atom. Do not extend it by averaging hidden exit states.
+        if active != 1 {
+            return Ok(None);
+        }
+        self.terminal_admissible(time, chart, &representative)
+            .map(|yes| {
+                Some(if yes {
+                    Guard::MustLegal
+                } else {
+                    Guard::Illegal
+                })
+            })
+    }
+    fn finite_admissible(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        action_key: &str,
+        mass: &qvi::cell_enclosure::MassBox,
+    ) -> Result<Option<qvi::cell_enclosure::Guard>> {
+        use qvi::cell_enclosure::Guard;
+        let kernel = self.kernel();
+        if time >= self.runtime.options.end {
+            let Some(representative) = fixed_support_mass(mass)? else {
+                return Ok(None);
+            };
+            let posterior = kernel.alpha_posterior(chart, &representative)?;
+            let exit = self.exit()?;
+            // Resolution depends on physical position/pending claims, not on
+            // relative positive masses. The fixed-support proof preserves it.
+            let resolved = exit.resolved(&posterior)?;
+            if action_key == "resolved-disposal" {
+                return Ok(Some(if resolved {
+                    Guard::MustLegal
+                } else {
+                    Guard::Illegal
+                }));
+            }
+            let rule = exit
+                .contract
+                .rules
+                .iter()
+                .find(|rule| rule.mode == chart.known_mode())
+                .ok_or("fixed exit policy lacks the observed execution mode")?;
+            if resolved || kernel.alpha_action_id(action_key)? != rule.action_id {
+                return Ok(Some(Guard::Illegal));
+            }
+            // This check is branchwise in physical inventory and submitted
+            // commands; the representative includes the complete fixed support.
+            exit.check_action(&posterior, &rule.action_id)?;
+            return AlphaInformationModel::finite_admissible(
+                &kernel, time, chart, action_key, mass,
+            );
+        }
+        let id = kernel.alpha_action_id(action_key)?;
+        if self.artifact.adds_risk_offline(chart.known_mode(), &id)? {
+            match self.scope {
+                Scope::Restricted => return Ok(Some(Guard::Illegal)),
+                // Evidence gating is a separate policy restriction. There is
+                // no whole-box economic-advantage proof supplied here.
+                Scope::Gated { .. } => return Ok(None),
+                Scope::Full => {}
+            }
+        }
+        AlphaInformationModel::finite_admissible(&kernel, time, chart, action_key, mass)
     }
     fn actions(
         &self,

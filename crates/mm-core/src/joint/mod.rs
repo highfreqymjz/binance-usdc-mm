@@ -3,7 +3,6 @@
 //! is not execution authorization. All resource truncations are reported or fail.
 pub mod adverse_selection;
 pub mod control;
-pub mod ctmc;
 pub mod hawkes;
 pub mod latency;
 pub mod market;

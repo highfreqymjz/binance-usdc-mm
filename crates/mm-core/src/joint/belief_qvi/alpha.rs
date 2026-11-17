@@ -368,6 +368,49 @@ impl JointKernel<'_> {
         self.alpha_posterior(chart, &mass)
     }
 
+    /// Validate every possibly active physical atom before making any guard
+    /// claim. The represented finite certificate concerns exact normalized
+    /// binary input masses; it does not repair rounding in branch.mass * p_theta.
+    fn finite_guard_support(
+        &self,
+        time: f64,
+        chart: &JointAlphaChart,
+        mass: &qvi::cell_enclosure::MassBox,
+    ) -> Result<(Vec<usize>, bool, bool)> {
+        qvi::AlphaInformationModel::validate_chart(self, time, chart)?;
+        self.law.validate(self.model)?;
+        mass.validate()?;
+        if mass.probabilities.len() != chart.atoms.len() {
+            return Err("finite joint guard mass dimension mismatch".into());
+        }
+        let possible = mass.possible_support()?;
+        let mut support = Vec::new();
+        let mut fixed = true;
+        let mut risk_legal = true;
+        let mut groups = BTreeMap::new();
+        for (source, (atom, possible)) in chart.atoms.iter().zip(possible).enumerate() {
+            if !possible {
+                continue;
+            }
+            support.push(source);
+            fixed &= mass.probabilities[source].lower > 0.0;
+            let physical = branch_key(&atom.branch, self.model.hidden_states - 1, true)?;
+            if let Some(previous) = groups.insert(atom.group, physical.clone()) {
+                if previous != physical {
+                    return Err("alpha group merges distinct physical states".into());
+                }
+            }
+            // All model/Mark/observation support errors propagate. A resource
+            // budget violation is the sole ordinary inadmissibility here.
+            risk_legal &= guard_validation(qvi::SparseInformationModel::validate_state(
+                self,
+                time,
+                &self.alpha_row_prior(chart, source),
+            ))?;
+        }
+        Ok((support, fixed, risk_legal))
+    }
+
     fn alpha_row_prior(&self, chart: &JointAlphaChart, source: usize) -> JointPosterior {
         let mut p = chart.template.clone();
         p.branches = vec![chart.atoms[source].branch.clone()];
@@ -535,6 +578,207 @@ impl qvi::AlphaInformationModel for JointKernel<'_> {
             error_by_atom: None,
         })
     }
+    fn finite_mass_enclosure(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        mass: &[f64],
+    ) -> Result<Option<qvi::cell_enclosure::MassBox>> {
+        qvi::AlphaInformationModel::validate_chart(self, time, chart)?;
+        if mass.len() != chart.atoms.len() {
+            return Err("finite joint mass dimension mismatch".into());
+        }
+        // Scope: the supplied binary numbers themselves, normalized exactly.
+        // Upstream branch/probability multiplication has no inferred error bar.
+        Ok(Some(qvi::cell_enclosure::normalized_mass_box(mass)?))
+    }
+
+    fn finite_admissible(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        action_key: &str,
+        mass: &qvi::cell_enclosure::MassBox,
+    ) -> Result<Option<qvi::cell_enclosure::Guard>> {
+        use qvi::cell_enclosure::Guard;
+        let key: ActionKey = serde_json::from_str(action_key).map_err(|e| e.to_string())?;
+        let (support, fixed, risk_legal) = self.finite_guard_support(time, chart, mass)?;
+        // Common action/review/sequence predicates depend on the actual
+        // positive support. A box touching a support face needs a separate
+        // proof over all such faces, never a midpoint legality check.
+        let known = self
+            .model
+            .modes
+            .get(chart.known_mode())
+            .ok_or(qvi::OUTSIDE_SUPPORT)?;
+        let legal = if let Some(sequence) = key.sequence {
+            let Some(action) = known.interventions.iter().find(|a| a.id == key.id) else {
+                return Ok(Some(Guard::Illegal));
+            };
+            let mut maximum_sequence = 0;
+            let mut common = true;
+            for source in &support {
+                let prior = self.alpha_row_prior(chart, *source);
+                maximum_sequence = maximum_sequence.max(next_planned_sequence(&prior)?);
+                if !self.model.modes[chart.atoms[*source].branch.state.mode]
+                    .interventions
+                    .iter()
+                    .any(|a| a.id == key.id)
+                {
+                    common = false;
+                    continue;
+                }
+                // Evaluate the actual reset/wealth/slot/rank/resource contract.
+                // Invalid transport and unsupported coefficients are errors,
+                // not reasons to remove an otherwise feasible intervention.
+                self.model.joint_apply_intervention_with_sequence(
+                    self.law,
+                    &prior,
+                    &key.id,
+                    action.reset.mode,
+                    sequence,
+                )?;
+            }
+            common && maximum_sequence == sequence
+        } else {
+            let duration = f64::from_bits(key.duration_bits);
+            let remaining = f64::from_bits(key.remaining_bits);
+            if !duration.is_finite() || duration <= 0.0 {
+                return Err("invalid finite alpha review duration".into());
+            }
+            let mut review = f64::INFINITY;
+            let mut common = known.flows.iter().any(|f| f.id == key.id);
+            for source in &support {
+                let prior = self.alpha_row_prior(chart, *source);
+                // This evaluates all actual hazard fields and propagates
+                // invalid coefficients instead of treating them as illegality.
+                review = review.min(self.review_duration(&prior, remaining)?);
+                common &= self.model.modes[chart.atoms[*source].branch.state.mode]
+                    .flows
+                    .iter()
+                    .any(|f| f.id == key.id);
+            }
+            common && duration == review
+        };
+        let mut physical_groups = BTreeSet::new();
+        if !fixed
+            || support
+                .iter()
+                .any(|source| !physical_groups.insert(chart.atoms[*source].group))
+        {
+            // alpha_posterior stores only n-1 theta coordinates. For a mixed
+            // group, division and remainder reconstruction can erase a tiny
+            // supported theta or manufacture a positive final theta. Therefore
+            // even an exact fixed-support MassBox does not certify the runtime
+            // review-hazard support. Single-theta groups reconstruct exact 0/1.
+            // A full mass/support representation or a proved floating bridge is
+            // required before extending this finite certificate to mixed groups.
+            return Ok(None);
+        }
+        Ok(Some(if legal && risk_legal {
+            Guard::MustLegal
+        } else {
+            Guard::Illegal
+        }))
+    }
+
+    fn finite_terminal_admissible(
+        &self,
+        time: f64,
+        chart: &Self::Chart,
+        mass: &qvi::cell_enclosure::MassBox,
+    ) -> Result<Option<qvi::cell_enclosure::Guard>> {
+        use qvi::cell_enclosure::{Guard, Interval, mass_box_extrema};
+        let (support, fixed, risk_legal) = self.finite_guard_support(time, chart, mass)?;
+        if !fixed {
+            return Ok(None);
+        }
+        let prefix = self.model.hidden_states - 1;
+        if self.model.risk_budgets.iter().any(|b| {
+            b.terminal_loss
+                .iter()
+                .flatten()
+                .any(|loss| !independent(loss, prefix))
+        }) {
+            // Pure-theta evaluations cannot establish the mixed posterior's
+            // risk predicate when its loss coefficients depend on that mixture.
+            return Ok(None);
+        }
+        let mut unresolved = false;
+        let mut illegal = !risk_legal;
+        let groups: BTreeSet<_> = support.iter().map(|i| chart.atoms[*i].group).collect();
+        for group in groups {
+            let members: Vec<_> = support
+                .iter()
+                .copied()
+                .filter(|source| chart.atoms[*source].group == group)
+                .collect();
+            for budget in &self.model.risk_budgets {
+                if members.len() > 1 {
+                    let first = &chart.atoms[members[0]];
+                    let mut all_zero = true;
+                    // Include every theta, even a zero-mass final theta: the
+                    // n-1 floating representation can recreate its mass. If
+                    // every loss is exactly zero, all runtime products/sums are
+                    // exactly zero for any reconstructed probability vector.
+                    for loss in &budget.terminal_loss[first.branch.state.mode] {
+                        let value = loss.at(&first.branch.state.coordinates)?;
+                        if !value.is_finite() {
+                            return Err("invalid terminal risk loss".into());
+                        }
+                        all_zero &= value == 0.0;
+                    }
+                    if !all_zero {
+                        // Exact linear mass inequalities do not bound the
+                        // separate floating normalization/remainder/expectation
+                        // path. In particular seven equal masses and loss=r=0.1
+                        // produce runtime expectation 0.10000000000000002.
+                        // This is an unproved bridge, not a widened tolerance.
+                        unresolved = true;
+                        continue;
+                    }
+                }
+                let mut loss_coefficients = vec![Interval::point(0.0); chart.atoms.len()];
+                let mut excess_coefficients = loss_coefficients.clone();
+                for source in support.iter().filter(|i| chart.atoms[**i].group == group) {
+                    let atom = &chart.atoms[*source];
+                    let loss = budget.terminal_loss[atom.branch.state.mode][atom.hidden]
+                        .at(&atom.branch.state.coordinates)?;
+                    if !loss.is_finite() {
+                        return Err("invalid terminal risk loss".into());
+                    }
+                    let resource = atom.branch.state.coordinates[budget.axis];
+                    loss_coefficients[*source] = Interval::point(loss);
+                    excess_coefficients[*source] =
+                        Interval::point(loss).sub(Interval::point(resource))?;
+                }
+                // Do not normalize each theta atom or pool distinct physical
+                // groups. Positive group mass permits multiplying the exact
+                // conditional expectation inequality by that same group mass.
+                let loss = mass_box_extrema(mass, &loss_coefficients)?;
+                let excess = mass_box_extrema(mass, &excess_coefficients)?;
+                if loss.upper < 0.0 {
+                    return Err("invalid terminal risk loss".into());
+                }
+                if loss.lower < 0.0 {
+                    unresolved = true;
+                }
+                if excess.lower > 0.0 {
+                    illegal = true;
+                } else if excess.upper > 0.0 {
+                    unresolved = true;
+                }
+            }
+        }
+        Ok(if illegal {
+            Some(Guard::Illegal)
+        } else if unresolved {
+            None
+        } else {
+            Some(Guard::MustLegal)
+        })
+    }
+
     fn terminal_admissible(&self, time: f64, chart: &Self::Chart, mass: &[f64]) -> Result<bool> {
         let posterior = self.alpha_posterior(chart, mass)?;
         if !guard_validation(qvi::SparseInformationModel::validate_state(

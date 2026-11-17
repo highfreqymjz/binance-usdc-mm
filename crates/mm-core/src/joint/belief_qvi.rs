@@ -6275,6 +6275,58 @@ mod joint_notification_invariants {
             kernel.alpha_mass(&chart, &endpoint.posterior).unwrap(),
             mass
         );
+        let finite_mass = AlphaInformationModel::finite_mass_enclosure(&kernel, 0.0, &chart, &mass)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            AlphaInformationModel::finite_terminal_admissible(&kernel, 0.0, &chart, &finite_mass)
+                .unwrap(),
+            None
+        );
+        let action = AlphaInformationModel::actions(&kernel, 0.0, 0.1, &chart)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            AlphaInformationModel::finite_admissible(
+                &kernel,
+                0.0,
+                &chart,
+                &action.key,
+                &finite_mass
+            )
+            .unwrap(),
+            None
+        );
+        let face = qvi::cell_enclosure::MassBox {
+            probabilities: vec![
+                qvi::cell_enclosure::Interval {
+                    lower: 0.0,
+                    upper: 1.0
+                };
+                2
+            ],
+        };
+        assert!(
+            AlphaInformationModel::finite_admissible(&kernel, 0.0, &chart, &action.key, &face)
+                .unwrap()
+                .is_none()
+        );
+        let mut posterior_loss = model.clone();
+        posterior_loss.risk_budgets[0].terminal_loss[0][0].coefficients[0] = 1.0;
+        let unproved = JointKernel {
+            model: &posterior_loss,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: kernel.maximum_review_seconds,
+            mark_wealth: kernel.mark_wealth,
+            observation: kernel.observation.clone(),
+        };
+        assert!(
+            AlphaInformationModel::finite_terminal_admissible(&unproved, 0.0, &chart, &finite_mass)
+                .unwrap()
+                .is_none()
+        );
+
         assert!(AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &mass).unwrap());
         assert!(
             !AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &[0.0, 1.0]).unwrap()
@@ -6291,9 +6343,122 @@ mod joint_notification_invariants {
                 .contains("merges distinct conditional")
         );
         let (split_chart, split_mass) = kernel.alpha_chart(&split).unwrap();
+        let split_box =
+            AlphaInformationModel::finite_mass_enclosure(&kernel, 0.0, &split_chart, &split_mass)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            AlphaInformationModel::finite_terminal_admissible(
+                &kernel,
+                0.0,
+                &split_chart,
+                &split_box
+            )
+            .unwrap(),
+            Some(qvi::cell_enclosure::Guard::Illegal)
+        );
         assert!(
             !AlphaInformationModel::terminal_admissible(&kernel, 0.0, &split_chart, &split_mass)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn finite_terminal_guard_requires_float_simplex_bridge() {
+        use qvi::AlphaInformationModel;
+        let (mut model, mut law, mut prior, propagation) = fixture();
+        let n = 7;
+        let field = |value| Affine {
+            intercept: value,
+            coefficients: vec![0.0; n],
+            nonlinear: vec![],
+        };
+        model.hidden_states = n;
+        model.dimension = n;
+        for mode in &mut model.modes {
+            mode.terminal = vec![field(0.0); n];
+            let flow = &mut mode.flows[0];
+            flow.hidden_rates = vec![vec![field(0.0); n]; n];
+            flow.hidden_wealth = vec![vec![field(0.0); n]; n];
+            flow.drift = vec![field(0.0); n];
+            flow.variance = vec![field(0.0); n];
+            flow.wealth_rate = vec![field(0.0); n];
+            for mark in &mut flow.observations {
+                mark.kernel = vec![vec![field(0.0); n]; n];
+                for i in 0..n {
+                    mark.kernel[i][i] = field(2.0);
+                }
+                mark.wealth = vec![vec![field(7.0); n]; n];
+                mark.reset.scale = vec![1.0; n];
+                mark.reset.shift = vec![0.0; n];
+            }
+        }
+        model.risk_budgets.push(RiskBudget {
+            axis: n - 1,
+            minimum: 0.0,
+            maximum: 1.0,
+            terminal_loss: vec![vec![field(0.1); n]; model.modes.len()],
+        });
+        law.delivery.hypotheses = vec![law.delivery.hypotheses[0].clone(); n];
+        prior.known_coordinates = vec![1.0 / n as f64; n];
+        prior.known_coordinates[n - 1] = 0.1;
+        prior.branches[0].state.coordinates = prior.known_coordinates.clone();
+        let kernel = JointKernel {
+            model: &model,
+            law: &law,
+            propagation: &propagation,
+            maximum_review_seconds: 0.01,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                quote_edges: vec![],
+            },
+        };
+        let (chart, _) = kernel.alpha_chart(&prior).unwrap();
+        let mass = vec![1.0; n];
+        let posterior = kernel.alpha_posterior(&chart, &mass).unwrap();
+        assert_eq!(
+            model
+                .expectation(
+                    &posterior.branches[0].state,
+                    &model.risk_budgets[0].terminal_loss[0]
+                )
+                .unwrap(),
+            0.1_f64.next_up()
+        );
+        assert!(!AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &mass).unwrap());
+        let mass_box = AlphaInformationModel::finite_mass_enclosure(&kernel, 0.0, &chart, &mass)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            AlphaInformationModel::finite_terminal_admissible(&kernel, 0.0, &chart, &mass_box)
+                .unwrap(),
+            None
+        );
+        // A pure conditional theta reconstructs exact 0/1, so equality has
+        // the same semantics in finite and production guards without slack.
+        let mut pure = vec![0.0; n];
+        pure[0] = 1.0;
+        let pure_box = AlphaInformationModel::finite_mass_enclosure(&kernel, 0.0, &chart, &pure)
+            .unwrap()
+            .unwrap();
+        assert!(AlphaInformationModel::terminal_admissible(&kernel, 0.0, &chart, &pure).unwrap());
+        assert_eq!(
+            AlphaInformationModel::finite_terminal_admissible(&kernel, 0.0, &chart, &pure_box)
+                .unwrap(),
+            Some(qvi::cell_enclosure::Guard::MustLegal)
+        );
+        let mut zero_model = model.clone();
+        zero_model.risk_budgets[0].terminal_loss = vec![vec![field(0.0); n]; model.modes.len()];
+        let zero_kernel = JointKernel {
+            model: &zero_model,
+            ..kernel
+        };
+        assert_eq!(
+            AlphaInformationModel::finite_terminal_admissible(&zero_kernel, 0.0, &chart, &mass_box)
+                .unwrap(),
+            Some(qvi::cell_enclosure::Guard::MustLegal)
         );
     }
 
@@ -6327,6 +6492,25 @@ mod joint_notification_invariants {
             mark_wealth: Some(&mark),
             ..base
         };
+        let finite_mass = AlphaInformationModel::finite_mass_enclosure(&marked, 0.0, &chart, &mass)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            AlphaInformationModel::finite_admissible(
+                &marked,
+                0.0,
+                &chart,
+                &action.key,
+                &finite_mass
+            )
+            .unwrap_err(),
+            qvi::OUTSIDE_SUPPORT
+        );
+        assert_eq!(
+            AlphaInformationModel::finite_terminal_admissible(&marked, 0.0, &chart, &finite_mass)
+                .unwrap_err(),
+            qvi::OUTSIDE_SUPPORT
+        );
         assert_eq!(
             AlphaInformationModel::admissible(&marked, 0.0, &chart, &action.key, &mass)
                 .unwrap_err(),
@@ -6371,6 +6555,11 @@ mod joint_notification_invariants {
             ..risk
         };
         let key = serde_json::json!({ "id": "missing-transport", "duration_bits": 0, "remaining_bits": 0, "sequence": 1 }).to_string();
+        assert_eq!(
+            AlphaInformationModel::finite_admissible(&missing, 0.0, &chart, &key, &finite_mass)
+                .unwrap_err(),
+            "unbound joint intervention"
+        );
         assert_eq!(
             AlphaInformationModel::admissible(&missing, 0.0, &chart, &key, &mass).unwrap_err(),
             "known impulse has no slot transport"

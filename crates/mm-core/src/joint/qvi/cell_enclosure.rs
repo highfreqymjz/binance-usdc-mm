@@ -46,7 +46,9 @@ impl Interval {
         result.validate()?;
         Ok(result)
     }
-    fn add(self, other: Self) -> Result<Self> {
+    pub fn add(self, other: Self) -> Result<Self> {
+        self.validate()?;
+        other.validate()?;
         if self == Self::point(0.0) {
             return Ok(other);
         }
@@ -61,13 +63,17 @@ impl Interval {
             upper: -self.lower,
         }
     }
-    fn sub(self, other: Self) -> Result<Self> {
+    pub fn sub(self, other: Self) -> Result<Self> {
+        self.validate()?;
+        other.validate()?;
         if self.lower == self.upper && self == other {
             return Ok(Self::point(0.0));
         }
         self.add(other.neg())
     }
-    fn mul(self, other: Self) -> Result<Self> {
+    pub fn mul(self, other: Self) -> Result<Self> {
+        self.validate()?;
+        other.validate()?;
         if self == Self::point(0.0) || other == Self::point(0.0) {
             return Ok(Self::point(0.0));
         }
@@ -89,6 +95,31 @@ impl Interval {
         Self::rounded(
             products.iter().copied().fold(f64::INFINITY, f64::min),
             products.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+
+    /// Division by an interval strictly above zero, rounded outwards.
+    pub fn div_positive(self, other: Self) -> Result<Self> {
+        self.validate()?;
+        other.validate()?;
+        if other.lower <= 0.0 {
+            return Err("interval denominator is not strictly positive".into());
+        }
+        if self == Self::point(0.0) {
+            return Ok(self);
+        }
+        if other == Self::point(1.0) {
+            return Ok(self);
+        }
+        let quotients = [
+            self.lower / other.lower,
+            self.lower / other.upper,
+            self.upper / other.lower,
+            self.upper / other.upper,
+        ];
+        Self::rounded(
+            quotients.iter().copied().fold(f64::INFINITY, f64::min),
+            quotients.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         )
     }
 }
@@ -153,6 +184,92 @@ impl MassBox {
         }
         Ok(())
     }
+
+    /// Exact support implication from the unit-mass constraint. No positive
+    /// upper endpoint is dropped because it is small.
+    pub fn possible_support(&self) -> Result<Vec<bool>> {
+        self.validate()?;
+        let fixed = sum_cmp_one(self.probabilities.iter().map(|p| p.lower))? == Ordering::Equal;
+        Ok(self
+            .probabilities
+            .iter()
+            .map(|p| p.upper > 0.0 && (!fixed || p.lower > 0.0))
+            .collect())
+    }
+}
+
+/// Enclose the exact normalization of the supplied finite binary numbers.
+/// This does not recover rounding in the computation that produced `mass` and
+/// is not by itself an enclosure of an actual physical posterior.
+pub fn normalized_mass_box(mass: &[f64]) -> Result<MassBox> {
+    if mass.is_empty()
+        || mass.iter().any(|p| !p.is_finite() || *p < 0.0)
+        || !mass.iter().any(|p| *p > 0.0)
+    {
+        return Err("invalid finite mass normalization input".into());
+    }
+    if sum_cmp_one(mass.iter().copied())? == Ordering::Equal {
+        return Ok(MassBox {
+            probabilities: mass.iter().copied().map(Interval::point).collect(),
+        });
+    }
+    conditional_mass_box(
+        &mass
+            .iter()
+            .copied()
+            .map(Interval::point)
+            .collect::<Vec<_>>(),
+    )?
+    .ok_or_else(|| "empty finite mass normalization".into())
+}
+
+/// Conditional normalization of a nonnegative joint-mass enclosure. If the
+/// event can have zero mass, bounds apply only when it occurs; a zero lower
+/// likelihood therefore widens the posterior, never manufactures a density.
+/// None is reserved for an event proven to have zero mass everywhere.
+pub fn conditional_mass_box(mass: &[Interval]) -> Result<Option<MassBox>> {
+    if mass.is_empty() {
+        return Err("empty conditional mass dimension".into());
+    }
+    let mut total = Interval::point(0.0);
+    let mut positive = 0;
+    for value in mass {
+        value.validate()?;
+        if value.lower < 0.0 {
+            return Err("negative conditional mass".into());
+        }
+        positive += usize::from(value.upper > 0.0);
+        total = total.add(*value)?;
+    }
+    if positive == 0 {
+        return Ok(None);
+    }
+    let probabilities = mass
+        .iter()
+        .map(|value| {
+            if value.upper == 0.0 {
+                return Ok(Interval::point(0.0));
+            }
+            if positive == 1 {
+                return Ok(Interval::point(1.0));
+            }
+            let enclosure = if total.lower > 0.0 {
+                value.div_positive(total)?
+            } else {
+                Interval {
+                    lower: value.div_positive(Interval::point(total.upper))?.lower,
+                    upper: 1.0,
+                }
+            };
+            Ok(Interval {
+                lower: enclosure.lower.max(0.0),
+                upper: enclosure.upper.min(1.0),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let result = MassBox { probabilities };
+    result.validate()?;
+    Ok(Some(result))
 }
 
 /// Enclose the minimum/maximum of sum p_i v_i over the conserved probability
@@ -188,6 +305,20 @@ pub fn mass_box_extrema(mass: &MassBox, values: &[Interval]) -> Result<Interval>
 }
 
 fn dual_extremum(mass: &MassBox, values: &[f64], maximize: bool) -> Result<f64> {
+    // The public entry point has already validated every interval and proved
+    // the conserved simplex nonempty. A convex combination always lies in
+    // the coefficient hull. If the optional sharper dual calculation cannot
+    // represent an intermediate outward endpoint, this hull remains a valid
+    // finite bound. No model callback or support error is caught here.
+    let hull = if maximize {
+        values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+    } else {
+        values.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    Ok(dual_extremum_sharpen(mass, values, maximize).unwrap_or(hull))
+}
+
+fn dual_extremum_sharpen(mass: &MassBox, values: &[f64], maximize: bool) -> Result<f64> {
     let mut order: Vec<usize> = (0..values.len()).collect();
     order.sort_by(|i, j| values[*i].total_cmp(&values[*j]));
     // Below lambda: a maximum selects l, a minimum u. Above: conversely.
@@ -225,7 +356,9 @@ fn dual_extremum(mass: &MassBox, values: &[f64], maximize: bool) -> Result<f64> 
         let lambda = Interval::point(values[order[k]]);
         let probability = prefix_mass[k].add(suffix_mass[k])?;
         let weighted = prefix_value[k].add(suffix_value[k])?;
-        let dual = lambda.add(weighted)?.sub(lambda.mul(probability)?)?;
+        // Algebraically identical to lambda + weighted - lambda*probability,
+        // but a unit row with value 1e308 must not first form 2e308.
+        let dual = weighted.add(lambda.mul(Interval::point(1.0).sub(probability)?)?)?;
         bound = if maximize {
             bound.min(dual.upper)
         } else {
@@ -703,6 +836,32 @@ mod cell_enclosure_invariants {
             .is_err()
         );
         assert_eq!(sum_cmp_one([0.5, 0.25, 0.25]).unwrap(), Ordering::Equal);
+        let large = 1e308;
+        let point = MassBox {
+            probabilities: vec![Interval::point(1.0)],
+        };
+        assert_eq!(
+            mass_box_extrema(&point, &[Interval::point(large)]).unwrap(),
+            Interval::point(large)
+        );
+        // Dual prefix/suffix sums can overflow even though every convex
+        // combination is finite. The coefficient hull is still a proof.
+        let broad = MassBox {
+            probabilities: vec![
+                Interval {
+                    lower: 0.0,
+                    upper: 1.0,
+                },
+                Interval {
+                    lower: 0.0,
+                    upper: 1.0,
+                },
+            ],
+        };
+        assert_eq!(
+            mass_box_extrema(&broad, &[Interval::point(large), Interval::point(large)]).unwrap(),
+            Interval::point(large)
+        );
     }
 
     #[test]

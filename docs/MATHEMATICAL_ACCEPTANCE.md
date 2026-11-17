@@ -112,11 +112,11 @@ B(S) ≤ sup_π E_π[Σ_{k<N_π(T)} ε(S_k,a_k)+ε_T(S_T)] + 其他已证明项�
 |---|---|---|
 | A1 common factor | qvi::row 找所有 loaded coordinate 的共同网格点。率 r±=σ²/[h±(h++h−)]，一阶矩0、二阶矩σ²，协方差σ²uuᵀ | 网格节点且共同步长趋零时矩匹配；不自动给财富 value 误差 |
 | A1 反例 | u=(1,1)，间距 h/2h，φ=(x−y)² 沿真方向恒0，off-mesh 插值却产生正生成元缺陷 | 非负权重不等于一致；无共同 level 实现拒绝 |
-| A2 有限生成元/观察 | ctmc::SparseGenerator::propagate，R=I+Q/ν，ν≥max退出率，exp(Qt)=exp(−νt)Σ(νt)^nR^n/n!；outside 显式吸收 | 常系数有限 Q 下成立；Poisson 尾仅界同一矩阵级数，不界缺失状态/观察 |
+| A2 有限生成元/观察（旧后端证据已退役） | 原 ctmc::SparseGenerator::propagate 所实现的 uniformization：R=I+Q/ν，ν≥max退出率，exp(Qt)=exp(−νt)Σ(νt)^nR^n/n!，outside 显式吸收；该无调用后端现已删除，不再作为当前实现证据 | 公式在常系数有限 Q 下成立；Poisson 尾仅界同一矩阵级数，不界缺失状态/观察；当前生产证书仅适用下文 FiniteJointProof 的受限域 |
 | A3 固定 T/远窗口 | qvi::rate_bounds 在相关节点 unsupported 时不发全域增长界；Artifact 验证终端 end 与绝对 expires | 时间齐次不允许每次重获 H；当前 runtime 已删除 Clock/decision_time 滚动映射；严格 schema 拒绝旧合同 |
 | A4 gated/stop | stencil 包含关系、共同合法 action set、独立 exit_value 时间 | 仍需停止可积性和 J_exit 下界，不能把终点 G 无证明套到早停 |
 
-ctmc::build_from_model 保留 memory_variance_rate。对 h 仿射函数一阶矩匹配不等于任意继续价值精确；Taylor 界需要适用函数族 Hessian 上界及截断/交叉项。正性不替代一致性、边界或比较原理。
+原 ctmc::build_from_model 的 memory_variance_rate 及其三个后端专用检查（short_steps_keep_their_reward、overflowing_transitions_keep_their_known_jump_reward、hawkes_memory_decays_and_jumps_inside_the_chain）随无调用后端一并退役，不再作为当前生产实现的验收证据。数学限制仍适用：对 h 仿射函数一阶矩匹配不等于任意继续价值精确；Taylor 界需要适用函数族 Hessian 上界及截断/交叉项。正性不替代一致性、边界或比较原理。删除旧后端不证明其数学能力已在生产链路完整替代。
 
 ## 8. B1–B3 / C2–C3：执行、观察及识别
 

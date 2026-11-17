@@ -4616,6 +4616,43 @@ pub(crate) mod runtime_invariants {
     }
     #[cfg(feature = "offline-model-tools")]
     #[test]
+    fn finite_alpha_bounds_reach_runtime_without_qualifying_the_release() {
+        let (mut artifact, mut state) = terminal_fixture();
+        state.time = 0.5;
+        let continuation = artifact
+            .compile_joint_continuation(state.time, &state)
+            .unwrap();
+        artifact.joint.as_mut().unwrap().continuation = Some(continuation);
+        let runtime = artifact.joint.as_ref().unwrap();
+        let continuation = runtime.continuation.as_ref().unwrap();
+        let index = artifact.validate_joint_continuation().unwrap();
+        let (full, restricted, gated) =
+            alpha::evaluate(&artifact, runtime, continuation, index, &state).unwrap();
+        for evaluation in [full, restricted, gated] {
+            let finite = evaluation.finite_bounds.unwrap();
+            assert_eq!(
+                finite.target,
+                qvi::AlphaFiniteTarget::RepresentedFiniteFamily
+            );
+            assert!(finite.normalized_value.lower <= evaluation.value);
+            assert!(finite.normalized_value.upper >= evaluation.value);
+            assert!(evaluation.error.is_none());
+            assert!(evaluation.lower.is_none() && evaluation.upper.is_none());
+        }
+        assert!(!index.finite_operator_errors_complete);
+        let gaps = artifact.unknown_value_errors();
+        for required in [
+            "joint_finite_operator_error",
+            "joint_continuous_domain",
+            "joint_statistical_scope",
+            "joint_path_risk",
+        ] {
+            assert!(gaps.contains(&required));
+        }
+    }
+
+    #[cfg(feature = "offline-model-tools")]
+    #[test]
     fn alpha_family_preserves_fixed_disposal_without_manufacturing_error_bounds() {
         let (mut artifact, mut state) = recurrent_cancel_fixture();
         state.time = 0.8;
