@@ -34,6 +34,26 @@ pub enum Mark {
     /// Venue query, private facts and ledger reconciled.
     Reconciled,
 }
+impl Mark {
+    // Exhaustive at compile time: a newly added stage cannot silently
+    // contaminate the first (Decode) latency histogram.
+    fn index(self) -> usize {
+        match self {
+            Self::Decode => 0,
+            Self::Book => 1,
+            Self::Observe => 2,
+            Self::Belief => 3,
+            Self::Qvi => 4,
+            Self::Proposal => 5,
+            Self::Admit => 6,
+            Self::Durable => 7,
+            Self::Send => 8,
+            Self::Ack => 9,
+            Self::Private => 10,
+            Self::Reconciled => 11,
+        }
+    }
+}
 pub const MARKS: [Mark; 12] = [
     Mark::Decode,
     Mark::Book,
@@ -81,7 +101,7 @@ pub fn begin(lag_ns: u64) {
 pub fn stamp(mark: Mark) {
     CURRENT.with(|c| {
         if let Some(m) = c.borrow_mut().as_mut() {
-            let i = MARKS.iter().position(|x| *x == mark).unwrap_or(0);
+            let i = mark.index();
             let elapsed = u64::try_from(m.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             m.at[i] = Some(m.lag_ns.saturating_add(elapsed));
         }
