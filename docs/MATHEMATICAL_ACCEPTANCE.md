@@ -237,3 +237,30 @@ g 的一般 pending/Unknown、丢失通知、退出失败/延期、API 中断、
 ## 同核 alpha family 实现记录（2026-11-16 本地日期）
 
 生产继续价值现以同一未归一化观察矩阵计算当前信念下的共同策略，删除精确种子质量查表依赖。固定 chart 内任意质量、非凸合法域和零支持面通过动态 guard 处理；T 后继续合同规定的 g。实际代码、反例与检查见 [alpha family 记录](evidence/2026-11-16-alpha-family-checks.md)。这没有给出任意连续 t/X/r 的近似误差，也没有把局部系数误差自动升级为跨 guard 的全局证书；新求值器上下界保持 Unknown。
+
+## 14. U：rooted window 末端继续价值上界（#107 第 2 项，2026-11-17）
+
+目标：在窗口末端 W<T，对任意可容许续行策略给出 V(W,S) 的认证上界 V(W,S) ≤ Ū(S, D−W)，D=dispose_until。下界仍为 J_g(W,S)。所有奖励都是相对 W 的增量财富，处置结束时为零仓，所以 V(W,S) = E[(W,D] 内增量财富]。
+
+**结构前提**（必须在生成模型上逐项机器核验，任何一项不成立即保持 Unknown）：
+
+1. 布朗系统 Z=(m, b, a)，即 MarkPrice、BestBid、BestAsk 三轴。其漂移、方差和因子只依赖 Z 本身，且是常数或仿射：mark 漂移为 0；盘口边际 e_b=m−b、e_a=a−m 是 OU 过程（κ, θ, σ_e）。
+2. 除自身成交的 displacement 之外，没有任何事件重置 Z 轴；交易事件只重置 Hawkes 记忆、槽价、命令价和风险预算轴。
+3. 交易强度 λ 只依赖 Hawkes 记忆和深度不平衡，与 Z 无关，并且 baseline ≤ cap。
+4. 自身成交的价格就是槽价或命令价，而槽价在下单时由盘口加一个有界偏移设定，偏移 |o| ≤ O。Maker 费为 0，taker 费 ≥ 0。
+
+**引理 U1（计数一阶矩，已实现：`hawkes::Memory::expected_events_upper`）**：E[N(τ)] ≤ (I−B)⁻¹(cap·τ + c(h))。见 §3。
+
+**引理 U2（独立的支配计数）**：取常数 cap 和点态支配核，用同一个泊松随机测度做 thinning，得到 N ≤ N_dom 的逐路径耦合。N_dom 的驱动只有独立的泊松测度，所以与 Z 独立。
+
+**引理 U3（Z 的路径上确界）**：OU 的随机卷积 Y_s = ∫e^{−κ(s−u)}σ dW_u = σW_s − κ∫e^{−κ(s−u)}σW_u du，因此 |Y_s| ≤ 2σ·sup_{u≤s}|W_u|。由 Doob L² 不等式，E sup_{u≤τ}|W_u| ≤ 2√τ。所以：
+- E[sup_{s≤τ} e(s)⁺] ≤ max(e(W), θ)⁺ + 4σ_e√τ；
+- E[sup|M_s − M_W|] ≤ 2σ_m√τ（mark 无漂移）。
+
+**命题 U（成立条件：前提 1–4，加下列开放子引理 U4）**：每个自身成交手的增量财富 ≤ v·(sup e⁺ + O + 2·sup|ΔM|)。每个交易事件的自身成交不超过 L = levels × 最大手数；IOC 减仓手数 ≤ |q_W| + 被动成交手数，而 IOC 越价不增加收益。持仓的 mark 盯市对可预测有界库存是鞅，期望为 0。由 U2 的独立性，
+
+Ū(S, τ) = v·L·(1+1)·E[N_dom(τ)]·(E[sup e⁺] + O + 2E sup|ΔM|) + v·|q_W|·(E[sup e⁺] + 2E sup|ΔM|)。
+
+**开放子引理 U4**：自身成交时 mark 有 displacement 跳跃（相对幅度 δ），它会改变其后其他挂单的收益，因此要对 Σ 跳跃 ≤ δ·N·L·sup m 定界。sup m 本身含跳跃，逐路径只有 (1+δ)^{N·L} 型的界，需要 Hawkes 计数的指数矩 E[e^{δLN}]。次临界多类型分支过程的指数矩在 δ 足够小时有限，但需要不动点证明及数值包络；可行的代替路线是二阶矩 E[N²]（多类型 Galton–Watson 总后代：q=(I−Bᵀ)⁻¹(v∘v)，v=(I−Bᵀ)⁻¹1）配合 δ·sup m 的线性化余项界。U4 未证明前 `value_rate_upper`/continuation upper 保持 Unknown，门控不放行新增风险。
+
+状态：U1、U2、U3 ProvenUnderAssumptions；前提 1–4 尚无机器核验器（下一步实现）；U4 Open。
