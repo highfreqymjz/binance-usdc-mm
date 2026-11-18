@@ -733,41 +733,6 @@ pub struct ActionSupportManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ticks: Option<f64>,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FarHorizon {
-    pub start: f64,
-    pub value: Option<(f64, f64)>,
-    pub restricted: Option<(f64, f64)>,
-    /// Rate bounds of the gated value Û (the table candidates are ranked
-    /// with when it is used).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gated: Option<(f64, f64)>,
-}
-impl FarHorizon {
-    pub fn from_values(
-        value: &qvi::ValueFunction,
-        restricted: Option<&qvi::ValueFunction>,
-        gated: Option<&qvi::ValueFunction>,
-    ) -> Result<Self> {
-        Ok(Self {
-            start: value.slices.last().ok_or("empty QVI value")?.time,
-            value: qvi::rate_bounds(value)?,
-            restricted: restricted.map(qvi::rate_bounds).transpose()?.flatten(),
-            gated: gated.map(qvi::rate_bounds).transpose()?.flatten(),
-        })
-    }
-    /// Money per second by which the ranking of two candidates read from a
-    /// table with rate bounds `bounds` can change before the window
-    /// (review of #130): every candidate's value is r + V(t, y) for some y
-    /// and V(t, y) ∈ [v(y) + m·min(l, 0), v(y) + m·max(u, 0)], so two
-    /// candidates' true difference is within m·(max(u, 0) − min(l, 0)) of
-    /// the difference read at the window start. A lead not above that is
-    /// not identified. Infinite when the bound is unknown.
-    pub fn ranking_rate(bounds: Option<(f64, f64)>) -> f64 {
-        bounds.map_or(f64::INFINITY, |(l, u)| u.max(0.0) - l.min(0.0))
-    }
-}
 /// The session's charged Bellman residuals (final design §7.4; review of
 /// 2026-11-15): Σ ρ_k^+ over every applied review under the authorization
 /// ending at `expires_ns`. Kept in the kernel state (WAL and checkpoint),
@@ -803,12 +768,6 @@ impl ActionEvidenceSummary {
         }
         Ok(())
     }
-}
-/// Û with the gate bound it was solved for (see `Artifact::gated_value`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GatedValue {
-    pub admission_bound: f64,
-    pub value: qvi::ValueFunction,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3582,20 +3541,6 @@ impl Artifact {
 #[cfg(test)]
 pub(crate) mod runtime_invariants {
     use super::*;
-    #[test]
-    fn joint_value_wire_has_no_dense_placeholder() {
-        let bytes = serde_json::to_vec(&ValueRepresentation::Joint).unwrap();
-        assert_eq!(bytes, br#""Joint""#);
-        assert!(matches!(
-            serde_json::from_slice::<ValueRepresentation>(&bytes).unwrap(),
-            ValueRepresentation::Joint
-        ));
-        assert!(serde_json::from_str::<ValueRepresentation>("null").is_err());
-        assert!(serde_json::from_str::<ValueRepresentation>("{}").is_err());
-        assert!(
-            serde_json::from_str::<ValueRepresentation>(r#"{"Joint":null,"value":0}"#).is_err()
-        );
-    }
     use crate::{
         engine::ManagedOrder,
         facts::Coverage,

@@ -1332,25 +1332,6 @@ impl InformationModel for Model {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Request {
-    pub model: Model,
-    pub domain: qvi::Domain,
-    pub options: qvi::Options,
-}
-impl Request {
-    #[cfg(any(feature = "offline-model-tools", test))]
-    pub fn solve(&self) -> Result<qvi::ValueFunction> {
-        self.model.validate()?;
-        if self.domain.modes != self.model.modes.len()
-            || self.domain.axes.len() != self.model.dimension
-            || self.domain.simplex_prefix != self.model.hidden_states - 1
-        {
-            return Err("belief grid/schema mismatch".into());
-        }
-        qvi::solve(&self.model, &self.domain, &self.options, None)
-    }
-}
 
 /// Populate exponential memory decay and mark excitation using the same
 /// Parameters/Memory convention as inference, likelihood fitting and rollout.

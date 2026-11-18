@@ -20,8 +20,6 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 /// price predictor is attached after compilation.
 pub type Flow = FlowSpec;
 
-/// Closure used to rebuild a model for error estimation on a domain.
-pub type ModelRebuild<'a> = dyn Fn(&qvi::Domain) -> Result<Model> + 'a;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModeSpec {
@@ -291,29 +289,6 @@ pub struct Compiled {
     pub program_hash: String,
     pub artifact: qvi_runtime::Artifact,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RefinementReport {
-    pub rounds: usize,
-    pub last_grid_change: Option<f64>,
-    pub stabilized: bool,
-}
-/// Assumed convergence order p of the monotone scheme, in mesh width and in
-/// time step. One halving then changes the error by the factor 2^-p, and the
-/// error of the coarser solution is estimated as
-/// |coarse − fine| / (1 − 2^-p) (Richardson). p = 1/2 is the order monotone
-/// schemes may reach under additional comparison/regularity/consistency
-/// assumptions. This implementation does not establish those assumptions
-/// globally; the extrapolation is a diagnostic estimate, never an admission
-/// certificate or a proven conservative upper bound.
-pub const ASSUMED_CONVERGENCE_ORDER: f64 = 0.5;
-/// Factor on the change seen when the truncated axes are widened once: it
-/// assumes each further widening changes the value by at most half the
-/// previous one (geometric decay with ratio 1/2), so the total is at most
-/// twice the first change. This is an assumption, not a proof.
-pub const TRUNCATION_FACTOR: f64 = 2.0;
-/// Each truncated axis is widened on both sides by a quarter of its cells
-/// (at least one), with the spacing of its edge cells.
-const TRUNCATION_EXTENSION_FRACTION: f64 = 0.25;
 
 /// A release-declared bound for an error the solver cannot compute.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,16 +301,6 @@ pub struct DeclaredBound {
     pub description: String,
 }
 impl DeclaredBound {
-    #[cfg(any(feature = "offline-model-tools", test))]
-    fn term(&self) -> qvi::ErrorTerm {
-        qvi::ErrorTerm {
-            money: self.money,
-            source: qvi::ErrorSource::Declared {
-                evidence_sha256: self.evidence_sha256.clone(),
-                description: self.description.clone(),
-            },
-        }
-    }
 }
 /// How one error term the solver cannot obtain from mesh changes is
 /// obtained. Untagged in JSON: a [`DeclaredBound`] object, or
@@ -418,22 +383,6 @@ impl From<DeclaredBound> for Estimate {
     }
 }
 impl Estimate {
-    /// The term when it needs no re-solve: declared, or unknown (None).
-    #[cfg(any(feature = "offline-model-tools", test))]
-    fn simple(&self, name: &str) -> Result<Option<qvi::ErrorTerm>> {
-        match self {
-            Estimate::Declared(bound) => Ok(Some(bound.term())),
-            Estimate::Unknown { unknown } => {
-                if unknown.trim().is_empty() {
-                    return Err(format!("unknown {name} error needs its reason"));
-                }
-                Ok(None)
-            }
-            Estimate::Computed { .. } | Estimate::Perturbation { .. } => Err(format!(
-                "computed {name} error is only available through Program::compile_release"
-            )),
-        }
-    }
 }
 /// Inputs of the release error budget. The numerical terms are computed by
 /// re-solving the model; these are the ones that cannot be.
@@ -462,240 +411,6 @@ pub struct ErrorEstimation {
     pub event_tail: Estimate,
 }
 
-/// Largest |base − other| over `points` at every slice time of `base`:
-/// [`qvi::largest_value_change`] without the same-model requirement, for a
-/// comparison model that differs from the base only where the comparison
-/// says (a moved edge taper, a longer horizon, perturbed parameters).
-#[cfg(any(feature = "offline-model-tools", test))]
-fn value_change(
-    base: &qvi::ValueFunction,
-    other: &qvi::ValueFunction,
-    points: &[qvi::State],
-) -> Result<Option<(f64, usize)>> {
-    let mut largest: f64 = 0.0;
-    let mut compared = 0;
-    for slice in &base.slices {
-        for point in points {
-            let a = base.value(slice.time, point, &base.model_version);
-            let b = other.value(slice.time, point, &other.model_version);
-            match (a, b) {
-                (Ok(a), Ok(b)) => {
-                    let d = (a - b).abs();
-                    if !d.is_finite() {
-                        return Err("nonfinite value change".into());
-                    }
-                    largest = largest.max(d);
-                    compared += 1;
-                }
-                (Err(a), Err(b))
-                    if qvi::outside_value_support(&a) && qvi::outside_value_support(&b) => {}
-                (Err(e), _) | (_, Err(e)) if qvi::outside_value_support(&e) => {
-                    return Err(format!(
-                        "value support differs at t={} mode {} {:?}: {e}",
-                        slice.time, point.mode, point.coordinates
-                    ));
-                }
-                (Err(e), _) | (_, Err(e)) => return Err(e),
-            }
-        }
-    }
-    Ok((compared > 0).then_some((largest, compared)))
-}
-/// Error budget of `value` (a solution of `model` under `options`, decided
-/// online with review bound `maximum_review_seconds`): the numerical terms
-/// re-solve the same model, the online step term re-evaluates the online
-/// hold values with split substeps, the others are declared.
-#[cfg(any(feature = "offline-model-tools", test))]
-pub fn estimate_errors(
-    model: &Model,
-    value: &qvi::ValueFunction,
-    options: &qvi::Options,
-    maximum_review_seconds: f64,
-    estimation: &ErrorEstimation,
-) -> Result<qvi::ErrorBudget> {
-    estimate_errors_with(
-        model,
-        &|_| Ok(model.clone()),
-        value,
-        options,
-        maximum_review_seconds,
-        estimation,
-    )
-}
-/// Rebuild the physical model on numerical domains whose boundary may
-/// define coefficients (for example a tapered quote edge).
-#[cfg(any(feature = "offline-model-tools", test))]
-pub fn estimate_errors_with(
-    model: &Model,
-    rebuild: &dyn Fn(&qvi::Domain) -> Result<Model>,
-    value: &qvi::ValueFunction,
-    options: &qvi::Options,
-    maximum_review_seconds: f64,
-    estimation: &ErrorEstimation,
-) -> Result<qvi::ErrorBudget> {
-    let risk_axes = model.risk_budgets.iter().map(|b| b.axis).collect();
-    estimate_model_errors(
-        model,
-        &risk_axes,
-        value,
-        options,
-        maximum_review_seconds,
-        estimation,
-        &|domain, numerical| qvi::solve(&rebuild(domain)?, domain, numerical, None),
-    )
-}
-#[cfg(any(feature = "offline-model-tools", test))]
-fn estimate_model_errors(
-    model: &impl qvi::InformationModel,
-    risk_axes: &std::collections::BTreeSet<usize>,
-    value: &qvi::ValueFunction,
-    options: &qvi::Options,
-    maximum_review_seconds: f64,
-    estimation: &ErrorEstimation,
-    solve_on: &dyn Fn(&qvi::Domain, &qvi::Options) -> Result<qvi::ValueFunction>,
-) -> Result<qvi::ErrorBudget> {
-    use qvi::{ErrorSource, ErrorTerm};
-    let richardson = 1.0 / (1.0 - 2_f64.powf(-ASSUMED_CONVERGENCE_ORDER));
-    let base = &value.domain;
-    let nodes = base.size()?;
-    let base_points = base.nodes()?;
-    let change = |other: &qvi::ValueFunction, points: &[qvi::State], what: &str| {
-        value_change(value, other, points)?.ok_or_else(|| {
-            format!("{what} error estimate unavailable: value support changes or is empty")
-        })
-    };
-    // Interpolation: every axis refined at its midpoints.
-    let mut refined = base.clone();
-    for axis in &mut refined.axes {
-        *axis = qvi::refine_axis(axis)?;
-    }
-    refined.maximum_nodes = estimation.maximum_nodes;
-    let refined_nodes = refined
-        .size()
-        .map_err(|e| format!("interpolation error estimate: {e}"))?;
-    let fine = solve_on(&refined, options)?;
-    let (observed, compared) = change(&fine, &refined.nodes()?, "interpolation")?;
-    let interpolation = ErrorTerm {
-        money: richardson * observed,
-        source: ErrorSource::GridRefinement {
-            nodes,
-            refined_nodes,
-            compared_points: compared,
-            observed_change: observed,
-            factor: richardson,
-        },
-    };
-    // Time discretization: the step and the CFL number halved, so that a
-    // CFL-limited step halves too.
-    let mut halved = options.clone();
-    halved.time_step /= 2.0;
-    halved.cfl /= 2.0;
-    halved.maximum_steps = options
-        .maximum_steps
-        .checked_mul(2)
-        .ok_or("halved time step capacity overflow")?;
-    let finer = solve_on(base, &halved)?;
-    let (observed, compared) = change(&finer, &base_points, "time discretization")?;
-    let time_discretization = ErrorTerm {
-        money: richardson * observed,
-        source: ErrorSource::TimeStepHalving {
-            time_step: halved.time_step,
-            cfl: halved.cfl,
-            compared_points: compared,
-            observed_change: observed,
-            factor: richardson,
-        },
-    };
-    // State truncation: widen every axis that is not complete by
-    // construction (posterior simplex, path-risk resources).
-    let extended_axes: Vec<usize> = (base.simplex_prefix..base.axes.len())
-        .filter(|a| !risk_axes.contains(a))
-        .collect();
-    // Plus, for the artificially truncated axes (`truncated_axes`), the
-    // exit probability bound times the value amplitude (`qvi::exit_bound`):
-    // the widening shows the change of one wider mesh, the exit term bounds
-    // the effect of the boundary value on every path that leaves the mesh.
-    let exit = qvi::exit_bound(model, value)?;
-    let exit_money = exit.as_ref().map_or(0.0, |e| e.amplitude * e.probability);
-    let state_truncation = if extended_axes.is_empty() {
-        ErrorTerm {
-            money: exit_money,
-            source: ErrorSource::TruncationExtension {
-                extended_axes,
-                compared_points: 0,
-                observed_change: 0.0,
-                factor: TRUNCATION_FACTOR,
-                exit,
-            },
-        }
-    } else {
-        let mut wide = base.clone();
-        wide.maximum_nodes = estimation.maximum_nodes;
-        for &a in &extended_axes {
-            wide.axes[a] = widened_axis(&wide.axes[a]);
-        }
-        wide.size()
-            .map_err(|e| format!("state truncation error estimate: {e}"))?;
-        let widened = solve_on(&wide, options)?;
-        let (observed, compared) = change(&widened, &base_points, "state truncation")?;
-        ErrorTerm {
-            money: TRUNCATION_FACTOR * observed + exit_money,
-            source: ErrorSource::TruncationExtension {
-                extended_axes,
-                compared_points: compared,
-                observed_change: observed,
-                factor: TRUNCATION_FACTOR,
-                exit,
-            },
-        }
-    };
-    // Online step: the hold integral is exact for the released value (see
-    // `qvi::ValueFunction::decide`); what splitting the substeps changes is
-    // the freezing of time-dependent coefficients, a first-order effect
-    // estimated with the same Richardson factor as the time step.
-    let (observed, compared) = value
-        .online_step_change(model, maximum_review_seconds)?
-        .ok_or("online step error estimate unavailable: no supported state")?;
-    let online_step = ErrorTerm {
-        money: richardson * observed,
-        source: ErrorSource::OnlineStepHalving {
-            maximum_review_seconds,
-            compared_points: compared,
-            observed_change: observed,
-            factor: richardson,
-        },
-    };
-    let budget = qvi::ErrorBudget {
-        interpolation: Some(interpolation),
-        time_discretization: Some(time_discretization),
-        state_truncation: Some(state_truncation),
-        action_restriction: estimation.action_restriction.simple("action_restriction")?,
-        belief_compression: estimation.belief_compression.simple("belief_compression")?,
-        statistical: estimation.statistical.simple("statistical")?,
-        structural: estimation.structural.simple("structural")?,
-        event_tail: match &estimation.event_tail {
-            Estimate::Computed {
-                computed: ComputedTerm::MultiEventStep,
-            } => {
-                let scale = value
-                    .slices
-                    .iter()
-                    .flat_map(|s| s.value.iter().zip(&s.supported))
-                    .filter(|(_, ok)| **ok)
-                    .fold(0.0_f64, |m, (v, _)| m.max(v.abs()));
-                let bound = value.multi_event_bound;
-                Some(ErrorTerm {
-                    money: bound.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE)),
-                    source: ErrorSource::MultiEventStep { bound },
-                })
-            }
-            other => other.simple("event_tail")?,
-        },
-        online_step: Some(online_step),
-    };
-    budget.validate()?;
-    Ok(budget)
-}
 /// Axes the truncation estimate widens: every axis that is not complete
 /// by construction (posterior simplex, path-risk resources).
 pub fn truncated_axes(model: &Model, domain: &qvi::Domain) -> Vec<usize> {
@@ -704,23 +419,6 @@ pub fn truncated_axes(model: &Model, domain: &qvi::Domain) -> Vec<usize> {
     (domain.simplex_prefix..domain.axes.len())
         .filter(|a| !risk_axes.contains(a))
         .collect()
-}
-/// `axis` widened on both sides by a quarter of its cells (at least one),
-/// with the spacing of its edge cells.
-pub fn widened_axis(axis: &[f64]) -> Vec<f64> {
-    let n = axis.len();
-    let cells = ((n - 1) as f64 * TRUNCATION_EXTENSION_FRACTION)
-        .ceil()
-        .max(1.0) as usize;
-    let low = axis[1] - axis[0];
-    let high = axis[n - 1] - axis[n - 2];
-    let mut next: Vec<f64> = (1..=cells)
-        .rev()
-        .map(|k| axis[0] - k as f64 * low)
-        .collect();
-    next.extend_from_slice(axis);
-    next.extend((1..=cells).map(|k| axis[n - 1] + k as f64 * high));
-    next
 }
 /// Fill legs with their proportional fee rate taken from the contract's fee
 /// schedule (maker or taker by the leg's liquidity role). A leg that states
@@ -1671,93 +1369,6 @@ impl Program {
         // Dense estimates cannot qualify this distinct joint operator.
         compiled.artifact.validate()?;
         Ok(compiled)
-    }
-    /// Largest value change and its scale (largest |value|) over the
-    /// released window, against `other`.
-    #[cfg(feature = "offline-model-tools")]
-    fn window_change(
-        value: &qvi::ValueFunction,
-        other: &qvi::ValueFunction,
-        what: &str,
-    ) -> Result<(f64, usize, f64)> {
-        let points = value.domain.nodes()?;
-        let (change, compared) = value_change(value, other, &points)?.ok_or_else(|| {
-            format!("{what} error estimate unavailable: value support changes or is empty")
-        })?;
-        let scale = value
-            .slices
-            .iter()
-            .flat_map(|s| s.value.iter().zip(&s.supported))
-            .filter(|(_, ok)| **ok)
-            .fold(0.0_f64, |m, (v, _)| m.max(v.abs()));
-        Ok((change, compared, scale))
-    }
-    /// A positive amount: `amount`, or the rounding level of the values
-    /// when the measured change is exactly zero (a declared term must be
-    /// positive; zero would read as an unknown written as zero).
-    #[cfg(feature = "offline-model-tools")]
-    fn positive(amount: f64, scale: f64) -> f64 {
-        amount.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE))
-    }
-    /// The value of `model` (this program's) on its domain and options:
-    /// adaptive refinement when declared, the fixed authorization horizon's released
-    /// slices only when it has one. Shared by `compile` and the error-term
-    /// re-solves, which need the value alone.
-    #[cfg(feature = "offline-model-tools")]
-    fn solved(&self, model: &Model) -> Result<(qvi::ValueFunction, Option<RefinementReport>)> {
-        let (value, refinement) = if let Some(options) = &self.refinement {
-            let result = qvi::solve_adaptive(model, &self.domain, &self.numerical, options)?;
-            let report = RefinementReport {
-                rounds: result.rounds,
-                last_grid_change: result.last_grid_change,
-                stabilized: result.stabilized,
-            };
-            (result.value, Some(report))
-        } else {
-            (
-                qvi::solve(model, &self.domain, &self.numerical, None)?,
-                None,
-            )
-        };
-        Ok((value, refinement))
-    }
-    /// The value function alone (no no-new-risk or gated value): what an
-    /// error-term re-solve compares with the released value. A moved
-    /// program's full compile would also solve its gate baselines, which the
-    /// comparison never reads, at the same cost and memory again.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn value_only(&self) -> Result<qvi::ValueFunction> {
-        if self.joint.is_some() {
-            return Err("joint value cannot use dense diagnostic solve".into());
-        }
-        let model = self.model()?;
-        Ok(self.solved(&model)?.0)
-    }
-    /// A positive error term from re-solving `variants` (programs that
-    /// differ from this one only in the assumption the term measures:
-    /// queue position, latency, a wider action set) and comparing each with
-    /// `base`, the released value, over its whole window: the largest
-    /// change over the variants. Every variant is solved on all slices so
-    /// the base window's times are covered.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn resolve_change(
-        &self,
-        base: &qvi::ValueFunction,
-        variants: &[Program],
-        what: &str,
-    ) -> Result<f64> {
-        if variants.is_empty() {
-            return Err(format!("{what}: no variant to re-solve"));
-        }
-        let (mut change, mut scale) = (0.0_f64, 0.0_f64);
-        for variant in variants {
-            let moved = variant.clone();
-            let other = moved.value_only()?;
-            let (c, _, s) = Self::window_change(base, &other, what)?;
-            change = change.max(c);
-            scale = scale.max(s);
-        }
-        Ok(Self::positive(change, scale))
     }
     /// Compile with every error term unknown (an offline artifact that cannot
     /// add risk). Releases go through [`Program::compile_release`].
