@@ -261,9 +261,7 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
     ) else {
         return Ok(None);
     };
-    let Some(runtime) = &artifact.joint else {
-        return Ok(None);
-    };
+    let runtime = &artifact.joint;
     let (artifact_sha256, model_version) = artifact.identity()?;
     let frozen = FrozenPredictor {
         schema: 1,
@@ -433,10 +431,8 @@ pub fn expand_selected_action(
         .continuous
         .as_ref()
         .ok_or("selected-action artifact absent")?;
-    let runtime = artifact
-        .joint
-        .as_ref()
-        .ok_or("selected-action joint runtime absent")?;
+    let runtime = &artifact
+        .joint;
     let mut kernel = artifact.joint_kernel(runtime);
     let prior = &frozen.predictor.posterior;
     let duration = frozen.review_time - prior.time;

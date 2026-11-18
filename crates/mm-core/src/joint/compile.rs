@@ -1480,12 +1480,12 @@ impl Program {
         if self.refinement.is_some() && !self.edge_taper.is_empty() {
             return Err("adaptive refinement moves the domain an edge taper is tied to".into());
         }
-        if self.joint.is_none() {
-            return Err("a release program needs the joint runtime".into());
-        }
         let artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
             time_origin_ns: self.time_origin_ns,
-            joint: self.joint.clone(),
+            joint: self
+                .joint
+                .clone()
+                .ok_or("a release program needs the joint runtime")?,
             execution: self.execution.clone(),
             contract_hash: self
                 .contract
@@ -1504,8 +1504,9 @@ impl Program {
             maximum_review_seconds: self.maximum_review_seconds,
             action_support: self.action_support.clone(),
         });
-        match (&artifact.joint, &self.joint_seed) {
-            (Some(runtime), Some(seed)) => {
+        match &self.joint_seed {
+            Some(seed) => {
+                let runtime = &artifact.joint;
                 artifact.model.validate_live_joint(&runtime.law, seed)?;
                 // Values are solved online from the live posterior; the
                 // release carries the actual seed instead of a seed graph.
@@ -1515,8 +1516,7 @@ impl Program {
                     return Err("rooted window seed differs from the program's causal seed".into());
                 }
             }
-            (None, None) => {}
-            _ => {
+            None => {
                 return Err(
                     "joint runtime and actual posterior seed must be supplied together".into(),
                 );

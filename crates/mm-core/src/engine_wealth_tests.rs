@@ -181,7 +181,6 @@ fn a_frame_after_three_hours_matches_its_delivery_clock() {
                 evidence_hash: "a".repeat(64),
                 facts: vec![],
                 delivered: Some(delivered(ns)),
-                continuous: None,
             };
             frame.validate(8).unwrap_or_else(|e| panic!("{ns}: {e}"));
         }

@@ -4,7 +4,7 @@
 use super::{
     control::Plan,
     controller::Identity,
-    qvi::{self, Flow, InformationModel, Intervention, Jump, State},
+    qvi::{self, Flow, Jump, State},
 };
 mod commands;
 mod continuous_receipt;
@@ -1043,20 +1043,6 @@ impl Model {
             wealth_change: wealth / rate,
         }))
     }
-    fn check_terminal_risk(&self, state: &State) -> Result<()> {
-        for budget in &self.risk_budgets {
-            let remaining = state.coordinates[budget.axis];
-            let loss = self.expectation(state, &budget.terminal_loss[state.mode])?;
-            if remaining < budget.minimum
-                || remaining > budget.maximum
-                || loss < 0.0
-                || loss > remaining
-            {
-                return Err("terminal path-risk claim exceeds remaining delegated resource".into());
-            }
-        }
-        Ok(())
-    }
     pub fn plan(&self, mode: usize, id: &str) -> Result<Plan> {
         let mode = self.modes.get(mode).ok_or("unknown control mode")?;
         mode.flows
@@ -1072,136 +1058,19 @@ impl Model {
             .ok_or_else(|| "unknown QVI action".into())
     }
 }
-impl InformationModel for Model {
-    /// Local generator coefficients are time homogeneous; the authorization
-    /// terminal remains one fixed absolute T.
-    fn time_homogeneous(&self) -> bool {
-        true
-    }
-    fn viable(&self, _time: f64, state: &State, terminal: bool) -> Result<bool> {
-        if state.coordinates.len() != self.dimension || state.mode >= self.modes.len() {
-            return Err("invalid information state dimensions".into());
-        }
-        let probabilities = &state.coordinates[..self.hidden_states - 1];
-        if qvi::posterior_remainder(probabilities).is_none() {
-            return Ok(false);
-        }
-        for budget in &self.risk_budgets {
-            let resource = state.coordinates[budget.axis];
-            if resource < budget.minimum || resource > budget.maximum {
-                return Ok(false);
-            }
-            if terminal {
-                let loss = self.expectation(state, &budget.terminal_loss[state.mode])?;
-                if !loss.is_finite() || loss < 0.0 {
-                    return Err("invalid terminal risk loss".into());
-                }
-                if loss > resource {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-    fn version(&self) -> Result<String> {
+impl Model {
+    pub(crate) fn version(&self) -> Result<String> {
         self.validate()?;
         super::controller::fingerprint(self)
     }
-    fn truncated_axes(&self) -> Result<Vec<bool>> {
-        if self.truncated_axes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut mask = vec![false; self.dimension];
-        for axis in &self.truncated_axes {
-            *mask.get_mut(*axis).ok_or("invalid truncated axis")? = true;
-        }
-        Ok(mask)
-    }
-    /// An immediate exit needs its own resolved law. G_g at the fixed
-    /// terminal T cannot be reused at an earlier truncation/stop time.
-    fn exit_value(&self, _time: f64, state: &State) -> Result<Option<f64>> {
-        let mode = self.modes.get(state.mode).ok_or("unknown exit mode")?;
-        if self.check_terminal_risk(state).is_err() {
-            return Ok(None);
-        }
-        mode.resolved_boundary
-            .as_ref()
-            .map(|law| self.expectation(state, law))
-            .transpose()
-    }
-    fn stopping_value(&self, time: f64, state: &State) -> Result<Option<f64>> {
-        self.exit_value(time, state)
-    }
-    fn terminal(&self, _time: f64, state: &State) -> Result<f64> {
-        self.check_terminal_risk(state)?;
-        self.expectation(
-            state,
-            &self
-                .modes
-                .get(state.mode)
-                .ok_or("unknown terminal mode")?
-                .terminal,
-        )
-    }
-    fn boundary(&self, _time: f64, state: &State) -> Result<Option<f64>> {
-        self.modes
-            .get(state.mode)
-            .ok_or("unknown boundary mode")?
-            .resolved_boundary
-            .as_ref()
-            .map(|v| {
-                self.check_terminal_risk(state)?;
-                self.expectation(state, v)
-            })
-            .transpose()
-    }
-    fn intervention_rank(&self, state: &State) -> Result<u64> {
+    pub(crate) fn intervention_rank(&self, state: &State) -> Result<u64> {
         Ok(self
             .modes
             .get(state.mode)
             .ok_or("unknown resource mode")?
             .resource_rank)
     }
-    fn batches(&self, _time: f64, state: &State) -> Result<Vec<qvi::BatchAction>> {
-        let mut result = Vec::new();
-        for flow in &self
-            .modes
-            .get(state.mode)
-            .ok_or("unknown local mode")?
-            .flows
-        {
-            if flow.scheduled.is_some() {
-                let outcomes = self.batch_outcomes(state, flow)?;
-                result.push(qvi::BatchAction {
-                    id: flow.id.clone(),
-                    duration: flow.scheduled.as_ref().ok_or("missing batch law")?.interval,
-                    outcomes: outcomes.into_iter().map(|(_, p, s, r)| (p, s, r)).collect(),
-                });
-            }
-        }
-        Ok(result)
-    }
-    fn interventions(&self, _time: f64, state: &State) -> Result<Vec<Intervention>> {
-        self.modes
-            .get(state.mode)
-            .ok_or("unknown intervention mode")?
-            .interventions
-            .iter()
-            .map(|a| {
-                let destination = a.reset.apply(state)?;
-                for budget in &self.risk_budgets {
-                    if destination.coordinates[budget.axis] > state.coordinates[budget.axis] {
-                        return Err("intervention replenishes path-risk budget".into());
-                    }
-                }
-                Ok(Intervention {
-                    id: a.id.clone(),
-                    outcomes: vec![(1.0, destination, a.wealth.at(&state.coordinates)?)],
-                })
-            })
-            .collect()
-    }
-    fn flows(&self, _time: f64, state: &State) -> Result<Vec<Flow>> {
+    pub(crate) fn flows(&self, _time: f64, state: &State) -> Result<Vec<Flow>> {
         let p = self.probabilities(state)?;
         let n = self.hidden_states;
         self.modes[state.mode]
@@ -1733,101 +1602,6 @@ mod reset_tests {
 }
 
 #[cfg(test)]
-mod simplex_rounding_tests {
-    use super::*;
-    fn constant(v: f64, dimension: usize) -> Affine {
-        Affine {
-            intercept: v,
-            coefficients: vec![0.0; dimension],
-            nonlinear: vec![],
-        }
-    }
-    /// Three hidden states, one flow whose single mark excludes the last
-    /// state (the last kernel column is zero), with the kernel and prior
-    /// of a case where fl(Σ_{j<2} post_j / rate) = 1 + 2^-52 in the
-    /// accumulation order of `mark_jump`.
-    fn excluding_model() -> Model {
-        let d = 2;
-        let kernel = [[0.53, 1.75, 0.0], [2.58, 2.4, 0.0], [2.39, 2.45, 0.0]];
-        Model {
-            execution_hash: None,
-            identity: Identity {
-                venue: "synthetic".into(),
-                account: "simplex".into(),
-                instrument: "rounding".into(),
-                settlement_currency: "USDC".into(),
-                rules_version: 1,
-                model_version: 1,
-                mandate_version: 1,
-            },
-            feature_version: "f".into(),
-            observation_version: "o".into(),
-            calibration_version: "c".into(),
-            hidden_states: 3,
-            hypotheses: vec![],
-            dimension: d,
-            modes: vec![Mode {
-                resource_rank: 1,
-                flows: vec![FlowSpec {
-                    scheduled: None,
-                    id: "keep".into(),
-                    plan: Plan::default(),
-                    hidden_rates: vec![vec![constant(0.0, d); 3]; 3],
-                    hidden_wealth: vec![vec![constant(0.0, d); 3]; 3],
-                    drift: vec![constant(0.0, d); d],
-                    variance: vec![constant(0.0, d); d],
-                    factors: Vec::new(),
-                    wealth_rate: vec![constant(0.0, d); 3],
-                    observations: vec![MarkedObservation {
-                        label: "fill".into(),
-                        kernel: kernel
-                            .iter()
-                            .map(|r| r.iter().map(|v| constant(*v, d)).collect())
-                            .collect(),
-                        wealth: vec![vec![constant(0.0, d); 3]; 3],
-                        reset: Reset {
-                            couplings: vec![],
-                            mode: 0,
-                            scale: vec![1.0; d],
-                            shift: vec![0.0; d],
-                        },
-                    }],
-                }],
-                interventions: vec![],
-                terminal: vec![constant(0.0, d); 3],
-                resolved_boundary: None,
-            }],
-            risk_budgets: vec![],
-            truncated_axes: vec![],
-        }
-    }
-    /// A mark that rules out the last hidden state leaves a posterior on
-    /// the face p_3 = 0. Its stored prefix may exceed 1 by a few ulps; it
-    /// must still be a valid posterior (and is stored with Σ ≤ 1).
-    #[test]
-    fn a_posterior_on_the_simplex_face_survives_rounding() {
-        let model = excluding_model();
-        model.validate().unwrap();
-        let prior = State {
-            mode: 0,
-            coordinates: vec![0.017, 0.092],
-        };
-        let next = model.observe(&prior, "keep", "fill").unwrap();
-        let p = model.probabilities(&next).unwrap();
-        assert!(p.iter().all(|x| (0.0..=1.0).contains(x)), "{p:?}");
-        assert!(next.coordinates.iter().sum::<f64>() <= 1.0);
-        assert_eq!(p[2], 0.0);
-        assert!(model.viable(0.0, &next, false).unwrap());
-        // Outside the rounding slack is still refused.
-        let beyond = State {
-            mode: 0,
-            coordinates: vec![0.5, 0.5 + 1e-9],
-        };
-        assert!(model.probabilities(&beyond).is_err());
-    }
-}
-
-#[cfg(test)]
 mod hawkes_basis_tests {
     use super::super::hawkes::{Channel, EventKind, MarkLaw, Parameters};
     use super::*;
@@ -1999,20 +1773,6 @@ mod hawkes_basis_tests {
                 .unwrap_err()
                 .contains("duplicate")
         );
-    }
-    #[test]
-    fn fixed_terminal_value_does_not_imply_an_earlier_exit() {
-        let mut model = model();
-        let state = State {
-            mode: 0,
-            coordinates: vec![0.25, 2.0, 3.0],
-        };
-        model.modes[0].terminal = vec![constant(10.0); 2];
-        assert_eq!(model.terminal(10.0, &state).unwrap(), 10.0);
-        assert_eq!(model.exit_value(1.0, &state).unwrap(), None);
-        assert_eq!(model.stopping_value(1.0, &state).unwrap(), None);
-        model.modes[0].resolved_boundary = Some(vec![constant(4.0); 2]);
-        assert_eq!(model.stopping_value(1.0, &state).unwrap(), Some(4.0));
     }
 }
 

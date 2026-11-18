@@ -180,7 +180,6 @@ fn unrenewed(name: &str) -> Fixture {
             evidence_hash: "e".repeat(64),
             facts: vec![],
             delivered: None,
-            continuous: None,
         })))
         .unwrap();
     engine

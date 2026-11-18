@@ -792,8 +792,9 @@ impl ModelRelease {
         {
             return Err("release artifact is not the compilation of its program".into());
         }
-        match (&program.joint, &artifact.joint, &program.joint_seed) {
-            (Some(expected), Some(actual), Some(seed)) => {
+        match (&program.joint, &program.joint_seed) {
+            (Some(expected), Some(seed)) => {
+                let actual = &artifact.joint;
                 if fingerprint(&(
                     &expected.law,
                     &expected.propagation,
@@ -932,9 +933,7 @@ impl ModelRelease {
     }
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
-        if self.artifact.joint.is_none()
-            || self.program.joint_seed.is_none()
-        {
+        if self.program.joint_seed.is_none() {
             return Err(
                 "production release requires a joint kernel, causal seed and joint continuation"
                     .into(),
@@ -999,7 +998,7 @@ impl ModelRelease {
                 .iter()
                 .find(|f| f.id == self.initial_flow)
                 .ok_or("release initial flow missing in a mode")?;
-            let joint = self.artifact.joint.as_ref();
+            let joint = Some(&self.artifact.joint);
             for label in self.batch_labels.values().flatten() {
                 let base = |l: &str| l.split_once("=>").map_or(l, |(b, _)| b).to_owned();
                 // A joint mark is split by destination as `label=>dest`, and

@@ -70,9 +70,7 @@ pub(super) fn certify_online_bounds(
 ) -> Result<std::result::Result<FlatOnlineBounds, OnlineBoundsUnavailable>> {
     use OnlineBoundsUnavailable::*;
 
-    let Some(runtime) = artifact.joint.as_ref() else {
-        return Ok(Err(OutsideRootedWindow));
-    };
+    let runtime = &artifact.joint;
     if now_ns < artifact.time_origin_ns || now_ns >= artifact.expires_ns {
         return Ok(Err(OutsideRootedWindow));
     }

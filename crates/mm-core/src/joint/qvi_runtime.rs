@@ -6,7 +6,7 @@ use super::{
     },
     control::{Delivered, Plan},
     controller::{self, Identity},
-    qvi::{self, InformationModel, SparseInformationModel},
+    qvi::{self, SparseInformationModel},
 };
 use crate::{
     Result,
@@ -560,21 +560,14 @@ fn required_exit<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<JointExitContract>, D::Error> {
     Option::<JointExitContract>::deserialize(deserializer)
 }
-fn required_joint<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<JointRuntime>, D::Error> {
-    Option::<JointRuntime>::deserialize(deserializer)
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactData {
     /// Immutable absolute origin of every numerical time coordinate in this
     /// release. Authorization deadlines remain integer absolute nanoseconds.
     pub time_origin_ns: u64,
-    /// Required nullable wire field. A joint release filters and evaluates
-    /// its full observable posterior; absence cannot select an old schema.
-    #[serde(deserialize_with = "required_joint")]
-    pub joint: Option<JointRuntime>,
+    /// The joint kernel with its rooted window: the only value problem.
+    pub joint: JointRuntime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<super::parametric::Execution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,11 +643,7 @@ impl Artifact {
     /// Version of `joint_kernel(runtime)`, cached when `runtime` is this
     /// artifact's own joint runtime (the only kernel the hot path uses).
     pub(crate) fn joint_kernel_version(&self, runtime: &JointRuntime) -> Result<String> {
-        if self
-            .joint
-            .as_ref()
-            .is_some_and(|own| std::ptr::eq(own, runtime))
-        {
+        if std::ptr::eq(&self.joint, runtime) {
             if let Some(version) = self.kernel_version_cache.get() {
                 return Ok(version.clone());
             }
@@ -669,10 +658,7 @@ impl Artifact {
         &self,
     ) -> std::result::Result<&continuation_bound::ContinuationBound, &str> {
         self.continuation_bound_cache
-            .get_or_init(|| match self.joint.as_ref() {
-                Some(joint) => continuation_bound::ContinuationBound::derive(self, joint),
-                None => Err("no joint runtime".into()),
-            })
+            .get_or_init(|| continuation_bound::ContinuationBound::derive(self, &self.joint))
             .as_ref()
             .map_err(String::as_str)
     }
@@ -1002,56 +988,6 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         &state.terminal_reports,
     ))
 }
-/// A model whose version is known: every operator is the model's, the
-/// version is the one computed once at the first decision.
-pub struct Versioned<'a> {
-    pub model: &'a Model,
-    pub version: &'a str,
-}
-impl qvi::InformationModel for Versioned<'_> {
-    fn version(&self) -> Result<String> {
-        Ok(self.version.to_owned())
-    }
-    fn viable(&self, time: f64, state: &qvi::State, terminal: bool) -> Result<bool> {
-        self.model.viable(time, state, terminal)
-    }
-    fn terminal(&self, time: f64, state: &qvi::State) -> Result<f64> {
-        self.model.terminal(time, state)
-    }
-    fn stopping_value(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
-        self.model.stopping_value(time, state)
-    }
-    fn time_homogeneous(&self) -> bool {
-        self.model.time_homogeneous()
-    }
-    fn required_times(&self) -> Result<Vec<f64>> {
-        self.model.required_times()
-    }
-    fn truncated_axes(&self) -> Result<Vec<bool>> {
-        self.model.truncated_axes()
-    }
-    fn exit_value(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
-        self.model.exit_value(time, state)
-    }
-    fn drops_off_mesh_interventions(&self, state: &qvi::State, action: &str) -> Result<bool> {
-        self.model.drops_off_mesh_interventions(state, action)
-    }
-    fn boundary(&self, time: f64, state: &qvi::State) -> Result<Option<f64>> {
-        self.model.boundary(time, state)
-    }
-    fn flows(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::Flow>> {
-        self.model.flows(time, state)
-    }
-    fn batches(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::BatchAction>> {
-        self.model.batches(time, state)
-    }
-    fn interventions(&self, time: f64, state: &qvi::State) -> Result<Vec<qvi::Intervention>> {
-        self.model.interventions(time, state)
-    }
-    fn intervention_rank(&self, state: &qvi::State) -> Result<u64> {
-        self.model.intervention_rank(state)
-    }
-}
 type ExitKey = (u64, Vec<u8>);
 struct JointExitPolicy<'a> {
     kernel: JointKernel<'a>,
@@ -1217,7 +1153,8 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
         };
         // The artifact's own exit policy on its own default kernel is fixed:
         // fingerprint the whole model, law and templates once, not per solve.
-        let default = self.artifact.joint.as_ref().is_some_and(|joint| {
+        let joint = &self.artifact.joint;
+        let default = {
             std::ptr::eq(self.kernel.law, &joint.law)
                 && std::ptr::eq(self.kernel.propagation, &joint.propagation)
                 && std::ptr::eq(self.kernel.model, &self.artifact.model)
@@ -1226,7 +1163,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
                     .exit
                     .as_ref()
                     .is_some_and(|exit| std::ptr::eq(exit, self.contract))
-        });
+        };
         if !default {
             return compute();
         }
@@ -1455,11 +1392,7 @@ impl FiniteJointProof {
         let Some(seed) = Self::canonical(kernel, seed)? else {
             return Ok(None);
         };
-        let runtime = policy
-            .artifact
-            .joint
-            .as_ref()
-            .ok_or("joint runtime missing")?;
+        let runtime = &policy.artifact.joint;
         let mut states = vec![seed];
         let mut index = std::collections::BTreeMap::new();
         index.insert(kernel.state_key(0.0, &states[0])?, 0);
@@ -1845,7 +1778,7 @@ impl Artifact {
     /// binds the online policy semantics; a per-root diagnostic hash is
     /// deliberately not a send-compatible value hash.
     pub fn value_hash(&self) -> Result<String> {
-        let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let runtime = &self.joint;
         controller::fingerprint(&(
             window::ONLINE_POLICY_VERSION,
             "value-contract",
@@ -1853,13 +1786,10 @@ impl Artifact {
         ))
     }
     pub fn value_terminal_time(&self) -> Result<f64> {
-        self.joint
-            .as_ref()
-            .map(|joint| joint.options.end)
-            .ok_or_else(|| "joint runtime missing".into())
+        Ok(self.joint.options.end)
     }
     pub fn value_start(&self) -> Result<f64> {
-        let joint = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let joint = &self.joint;
         Ok(joint.rooted_window.seed.time)
     }
     fn joint_observation_map(&self, runtime: &JointRuntime) -> JointObservationMap {
@@ -1962,7 +1892,7 @@ impl Artifact {
     /// graph/capacity/tolerance. Includes fixed T and selected execution and
     /// physical laws: changing only solver resources never changes consent.
     pub fn approved_exit_policy_identity(&self) -> Result<String> {
-        let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let runtime = &self.joint;
         let contract = self.validate_joint_exit_contract(runtime)?;
         let mut selected = Vec::with_capacity(contract.rules.len());
         for rule in &contract.rules {
@@ -2172,9 +2102,8 @@ impl Artifact {
                     && !matches!(reservation.state, AttemptState::Resolved | AttemptState::Abandoned)
             })
             || !self.model.identity.same_market_rules(&state.config.contract.identity)
-            || self.joint.as_ref().is_none_or(|runtime| {
-                runtime.law.lot_atoms != units.lot || runtime.price_atoms_per_tick != units.tick
-            })
+            || self.joint.law.lot_atoms != units.lot
+            || self.joint.price_atoms_per_tick != units.tick
             || mandate.complete().is_err()
             || mandate.expires_ns != Some(self.expires_ns)
             || self.contract_hash.as_deref()
@@ -2241,44 +2170,9 @@ impl Artifact {
         // directly preserves its wire identity without cloning its values.
         let computed = (
             controller::fingerprint(self)?,
-            qvi::InformationModel::version(&self.model)?,
+            self.model.version()?,
         );
         Ok(self.identity_cache.get_or_init(|| computed).clone())
-    }
-    /// Dense mathematics diagnostics use their feature observation rules.
-    /// Production joint evidence goes through condition_joint_observation,
-    /// where continuous and point dynamics advance within the same step.
-    pub fn propagation_model(&self) -> &Model {
-        self.propagation_cache.get_or_init(|| {
-            let mut model = self.model.clone();
-            let offset = model.hidden_states - 1;
-            let rules = self.observation_rules();
-            for mode in &mut model.modes {
-                for flow in &mut mode.flows {
-                    for (i, rule) in rules.iter().enumerate() {
-                        if *rule == FeatureObservation::Conditioned {
-                            // A factor no longer moves a conditioned axis
-                            // (its value is read, not propagated).
-                            for common in &mut flow.factors {
-                                if let Some(u) = common.loadings.get_mut(offset + i) {
-                                    *u = 0.0;
-                                }
-                            }
-                        }
-                        if *rule == FeatureObservation::Conditioned
-                            && let Some(v) = flow.variance.get_mut(offset + i)
-                        {
-                            *v = super::belief_qvi::Affine {
-                                intercept: 0.0,
-                                coefficients: vec![0.0; v.coefficients.len()],
-                                nonlinear: vec![],
-                            };
-                        }
-                    }
-                }
-            }
-            model
-        })
     }
     /// Initialize only from a causally reconstructed state; this is not a
     /// migration of unresolved fills or an old posterior into a new law.
@@ -2288,10 +2182,8 @@ impl Artifact {
         information: &qvi::State,
         time: f64,
     ) -> Result<JointPosterior> {
-        let runtime = self
-            .joint
-            .as_ref()
-            .ok_or("joint runtime contract missing")?;
+        let runtime = &self
+            .joint;
         if self.binding.mode_signatures.get(information.mode)
             != Some(&self.execution_signature(state)?)
         {
@@ -2419,7 +2311,7 @@ impl Artifact {
     /// Exact reusable-domain validation at install, migration and recovery.
     /// This never consults an unrelated dense mesh or rebuilds a continuation.
     pub fn check_joint_value_support(&self, posterior: &JointPosterior) -> Result<()> {
-        let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let runtime = &self.joint;
         // Every live posterior the kernel accepts is a window root.
         self.model.validate_live_joint(&runtime.law, posterior)?;
         qvi::SparseInformationModel::validate_state(
@@ -2437,10 +2329,8 @@ impl Artifact {
         posterior: &mut JointPosterior,
     ) -> Result<()> {
         use super::belief_qvi::JointCommandIdentity;
-        let runtime = self
-            .joint
-            .as_ref()
-            .ok_or("joint local execution contract missing")?;
+        let runtime = &self
+            .joint;
         let initial_count = posterior.known_commands.len();
         for _ in 0..=initial_count {
             let catalog = runtime
@@ -2546,10 +2436,8 @@ impl Artifact {
         known_mode: usize,
         observed: &[(usize, f64)],
     ) -> Result<super::belief_qvi::JointTransition> {
-        let runtime = self
-            .joint
-            .as_ref()
-            .ok_or("joint runtime contract missing")?;
+        let runtime = &self
+            .joint;
         self.joint_kernel(runtime)
             .condition_canonical_received_with_projection(
                 prior,
@@ -2679,10 +2567,8 @@ impl Artifact {
         posterior: &JointPosterior,
         delivered: &Delivered,
     ) -> Result<qvi::State> {
-        let runtime = self
-            .joint
-            .as_ref()
-            .ok_or("joint runtime contract missing")?;
+        let runtime = &self
+            .joint;
         self.model.validate_joint(&runtime.law, posterior)?;
         if posterior.time != delivered.time {
             return Err("joint posterior has not consumed current evidence".into());
@@ -2732,21 +2618,11 @@ impl Artifact {
         {
             return Err("continuous policy belongs to another account/product".into());
         }
-        if self.joint.is_some() {
-            let posterior = state
-                .continuous_joint
-                .as_ref()
-                .ok_or("joint posterior is not initialized from causal evidence")?;
-            return self.joint_projection(state, posterior, delivered);
-        }
-        if let Some(continuous) = &state.continuous_state {
-            if state.continuous_time != Some(delivered.time) {
-                return Err("continuous posterior has not consumed current evidence".into());
-            }
-            self.check_received(state, continuous, delivered)?;
-            return Ok(continuous.clone());
-        }
-        Err("observed local belief must be initialized from causal evidence".into())
+        let posterior = state
+            .continuous_joint
+            .as_ref()
+            .ok_or("joint posterior is not initialized from causal evidence")?;
+        self.joint_projection(state, posterior, delivered)
     }
     /// Discrete authoritative execution signature the binding's modes refer to.
     pub fn execution_signature(&self, state: &EngineState) -> Result<String> {
@@ -2767,33 +2643,6 @@ impl Artifact {
             Some(qvi::Choice::Intervene(_)) => self.baseline_action.clone(),
             _ => initial_flow.to_owned(),
         }
-    }
-    /// Label of a received batch with released base label `base` (None:
-    /// deterministic side evidence or a clock tick). Without an execution
-    /// catalog, or while the authoritative execution state is still the
-    /// posterior's mode, it is `base`. When the batch moved the execution
-    /// state, it is `base=>destination` (an empty base for a change without
-    /// a received batch, such as an unsent command expiring), so that the
-    /// model's law, not the session, says which execution changes it
-    /// supports.
-    pub fn observation_label(
-        &self,
-        state: &EngineState,
-        base: Option<&str>,
-    ) -> Result<Option<String>> {
-        let (Some(execution), Some(posterior)) = (&self.execution, &state.continuous_state) else {
-            return Ok(base.map(str::to_owned));
-        };
-        let Some((mode, name)) = execution.catalog_mode(state, &self.binding.features)? else {
-            return Ok(base.map(str::to_owned));
-        };
-        if mode == posterior.mode {
-            return Ok(base.map(str::to_owned));
-        }
-        Ok(Some(super::parametric::execution_label(
-            base.unwrap_or(""),
-            &name,
-        )))
     }
     /// Required explicit observation rules for every bound feature.
     pub fn observation_rules(&self) -> &[FeatureObservation] {
@@ -2839,9 +2688,6 @@ impl Artifact {
             || information.coordinates.iter().any(|x| !x.is_finite())
         {
             return Err("invalid received information projection".into());
-        }
-        if self.joint.is_none() {
-            self.model.probabilities(information)?;
         }
         if self.binding.mode_signatures.get(information.mode)
             != Some(&self.execution_signature(state)?)
@@ -2911,7 +2757,7 @@ impl Artifact {
         // Artifact identity excludes ephemeral identity and propagation
         // memoization; model semantics remain immutable.
         let (artifact_hash, _) = self.identity()?;
-        let joint = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let joint = &self.joint;
         let (decision, joint_solution_hash) = {
             let posterior = state
                 .continuous_joint
@@ -3198,7 +3044,7 @@ impl Artifact {
                     template.mode == information.mode && template.action_id == selected
                 })
         });
-        let action = if risk_increasing && self.joint.is_some() {
+        let action = if risk_increasing {
             // Independent of the window's candidate ranking and the release's
             // statistical qualification: the plan reconstructed for commit
             // cannot add risk under an unbound online continuation.
@@ -3286,8 +3132,9 @@ impl Artifact {
         })
     }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
-        if let Some(joint) = &self.joint {
+        {
             {
+                let joint = &self.joint;
                 let window = &joint.rooted_window;
                 // The window is solved from the live state, so arbitrary
                 // t/X/b/r is in scope; what remains open is listed here.
@@ -3313,8 +3160,6 @@ impl Artifact {
                 }
                 missing
             }
-        } else {
-            vec!["value_representation"]
         }
     }
     fn decision_value_errors(&self, report: &qvi::DecisionErrorReport) -> Vec<&'static str> {
@@ -3323,7 +3168,7 @@ impl Artifact {
 
     fn value_errors_for_policy(&self, certified_policy: bool) -> Vec<&'static str> {
         let mut missing = self.unknown_value_errors();
-        if certified_policy && self.joint.is_some() {
+        if certified_policy {
             // The rooted candidate already has its own bound and a resolved
             // path. Missing all-template errors cannot veto that proof.
             missing.retain(|error| {
@@ -3341,9 +3186,6 @@ impl Artifact {
     }
     pub fn validate(&self) -> Result<()> {
         self.model_time(self.expires_ns)?;
-        if self.joint.is_none() {
-            return Err("a release needs the joint runtime and its rooted window".into());
-        }
         self.model.validate()?;
         if !self.maximum_review_seconds.is_finite() || self.maximum_review_seconds <= 0.0 {
             return Err("invalid continuous review contract".into());
@@ -3353,7 +3195,8 @@ impl Artifact {
         )) {
             return Err("invalid feature prediction tolerance".into());
         }
-        if let Some(joint) = &self.joint {
+        {
+            let joint = &self.joint;
             if !(1..=9_007_199_254_740_991).contains(&joint.price_atoms_per_tick) {
                 return Err("joint tick unit is not an exact positive price-atom integer".into());
             }
@@ -3439,9 +3282,7 @@ impl Artifact {
                 );
             }
         }
-        if let Some(joint) = &self.joint {
-            self.validate_rooted_window(joint, &joint.rooted_window)?;
-        }
+        self.validate_rooted_window(&self.joint, &self.joint.rooted_window)?;
         if self.value_terminal_time()? != self.model_time(self.expires_ns)? {
             return Err(
                 "released terminal value must equal the fixed absolute authorization T".into(),
@@ -3548,17 +3389,6 @@ pub(crate) mod runtime_invariants {
         orders::{Order, Pending},
     };
 
-    #[test]
-    fn joint_wire_field_is_required_even_when_explicitly_null() {
-        #[derive(Deserialize)]
-        struct Wire {
-            #[serde(deserialize_with = "required_joint")]
-            joint: Option<JointRuntime>,
-        }
-        assert!(serde_json::from_value::<Wire>(serde_json::json!({})).is_err());
-        let wire = serde_json::from_value::<Wire>(serde_json::json!({"joint": null})).unwrap();
-        assert!(wire.joint.is_none());
-    }
 
 
 
@@ -3701,60 +3531,4 @@ pub(crate) mod runtime_invariants {
         assert!(depth_imbalance(&state, 1).is_err());
     }
 
-    #[test]
-    fn versioned_preserves_stopping_and_truncation_contracts() {
-        let constant = |value| Affine {
-            intercept: value,
-            coefficients: vec![0.0],
-            nonlinear: vec![],
-        };
-        let mut model = Model {
-            execution_hash: None,
-            identity: Identity {
-                venue: "kernel-invariant".into(),
-                account: "kernel-invariant".into(),
-                instrument: "kernel-invariant".into(),
-                settlement_currency: "USDC".into(),
-                rules_version: 1,
-                model_version: 1,
-                mandate_version: 1,
-            },
-            feature_version: "invariant".into(),
-            observation_version: "invariant".into(),
-            calibration_version: "invariant".into(),
-            hidden_states: 1,
-            hypotheses: vec![],
-            dimension: 1,
-            modes: vec![Mode {
-                resource_rank: 0,
-                flows: vec![],
-                interventions: vec![],
-                terminal: vec![constant(10.0)],
-                resolved_boundary: Some(vec![constant(4.0)]),
-            }],
-            risk_budgets: vec![],
-            truncated_axes: vec![0],
-        };
-        let state = qvi::State {
-            mode: 0,
-            coordinates: vec![0.0],
-        };
-        let versioned = Versioned {
-            model: &model,
-            version: "computed-once",
-        };
-        assert_eq!(versioned.version().unwrap(), "computed-once");
-        assert_eq!(versioned.terminal(1.0, &state).unwrap(), 10.0);
-        assert_eq!(versioned.stopping_value(0.0, &state).unwrap(), Some(4.0));
-        assert_eq!(versioned.exit_value(0.0, &state).unwrap(), Some(4.0));
-        assert_eq!(versioned.truncated_axes().unwrap(), vec![true]);
-        assert!(versioned.time_homogeneous());
-        model.modes[0].resolved_boundary = None;
-        let versioned = Versioned {
-            model: &model,
-            version: "computed-once",
-        };
-        assert_eq!(versioned.stopping_value(0.0, &state).unwrap(), None);
-        assert_eq!(versioned.exit_value(0.0, &state).unwrap(), None);
-    }
 }

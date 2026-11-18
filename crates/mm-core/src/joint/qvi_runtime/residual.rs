@@ -115,7 +115,7 @@ impl FlatSafeClosure {
 
         let artifact = policy.artifact;
         let kernel = &policy.kernel;
-        let runtime = artifact.joint.as_ref().ok_or("joint runtime missing")?;
+        let runtime = &artifact.joint;
         if kernel.law.path_risk.is_some()
             || !kernel.model.risk_budgets.is_empty()
             || !policy.resolved(rooted)?
@@ -237,9 +237,7 @@ impl<'a> FiniteResidualDomain<'a> {
         if start_ns >= artifact.expires_ns {
             return Ok(Err(Unavailable::OutsideOperatingWindow));
         }
-        let Some(runtime) = &artifact.joint else {
-            return Ok(Err(Unavailable::UnsupportedDomain));
-        };
+        let runtime = &artifact.joint;
         if root.time != artifact.model_time(start_ns)?
             || artifact.model_time(artifact.expires_ns)? != runtime.options.end
         {

@@ -724,7 +724,6 @@ impl Recovery {
                         ),
                         facts: vec![],
                         delivered: None,
-                        continuous: None,
                     })))?;
                 }
                 if let Some(strategy_until) = strategy_valid_until_ns {
@@ -1701,7 +1700,6 @@ impl Refresh {
                         evidence_hash,
                         facts: vec![],
                         delivered: None,
-                        continuous: None,
                     })))?;
                     grant_health(
                         engine,

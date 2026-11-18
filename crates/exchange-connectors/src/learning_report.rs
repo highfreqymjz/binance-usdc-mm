@@ -711,10 +711,8 @@ impl PredictionReport {
                     .as_ref()
                     .ok_or("frozen predictor lacks prior archived model")?;
                 let (identity, version) = artifact.identity()?;
-                let joint = artifact
-                    .joint
-                    .as_ref()
-                    .ok_or("frozen predictor lacks joint model")?;
+                let joint = &artifact
+                    .joint;
                 if predictor.artifact_sha256 != identity
                     || predictor.model_version != version
                     || predictor.value_sha256 != artifact.value_hash().ok()

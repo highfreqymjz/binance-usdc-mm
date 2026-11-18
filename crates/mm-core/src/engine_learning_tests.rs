@@ -211,7 +211,6 @@ fn frame(state: &State, sequence: u64, receive_ns: u64, facts: Vec<Fact>) -> Eve
             evidence_hash: format!("{sequence:064x}"),
             facts,
             delivered: None,
-            continuous: None,
         }),
         applied_ns: receive_ns,
         public_transport: false,

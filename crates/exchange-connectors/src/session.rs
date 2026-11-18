@@ -672,7 +672,7 @@ impl Session {
                     received: Box::new(received.clone()),
                     now_ns,
                 })?;
-            } else if artifact.joint.is_some() {
+            } else {
                 // A drained frame retains its receipt time. Do not claim
                 // silence through queue residence while later receipts may
                 // still be waiting; the drained-queue timer advances belief.
@@ -710,61 +710,6 @@ impl Session {
                         now_ns,
                     })?;
                 }
-            } else {
-                let last = engine
-                    .state()
-                    .continuous_time
-                    .ok_or("posterior time absent")?;
-                let base = signature
-                    .map(|s| {
-                        config.batch_labels.get(s).ok_or_else(|| {
-                            format!("received batch outside released observation schema: {s}")
-                        })
-                    })
-                    .transpose()?
-                    .cloned()
-                    .flatten();
-                // The label names the execution change the batch caused, and
-                // the flow is the one the last decision left active (the
-                // baseline after an intervention, not the initial flow).
-                // There is no connector-side no-fill override. Only the
-                // released observation law may condition execution state.
-                let label = artifact.observation_label(engine.state(), base.as_deref())?;
-                let flow_id = artifact.evidence_flow(engine.state(), &config.initial_flow);
-                let scheduled = artifact
-                    .model
-                    .modes
-                    .get(
-                        engine
-                            .state()
-                            .continuous_state
-                            .as_ref()
-                            .ok_or("posterior absent")?
-                            .mode,
-                    )
-                    .and_then(|mode| mode.flows.iter().find(|flow| flow.id == flow_id))
-                    .is_some_and(|flow| flow.scheduled.is_some());
-                // Equal model times: a zero-time conditional update for an
-                // event, nothing for a zero interval without one
-                // (`belief_qvi::evidence_step`); never a fault of the feed.
-                crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
-                if !mm_core::joint::belief_qvi::evidence_step(
-                    last,
-                    received.time,
-                    label.as_deref(),
-                    scheduled,
-                )? {
-                    return Ok(());
-                }
-                engine.apply(Event::ContinuousEvidence {
-                    flow_id,
-                    label,
-                    received: received.clone(),
-                    options: config.support.propagation(),
-                    now_ns,
-                    log_likelihood: None,
-                })?;
-                crate::stage_marks::stamp(crate::stage_marks::Mark::Belief);
             }
             let id = engine
                 .state()
@@ -1037,9 +982,9 @@ impl Session {
                     // supplies the observation label; no generic ACK fallback.
                     let labels: std::collections::BTreeSet<_> = artifact
                         .joint
-                        .as_ref()
-                        .into_iter()
-                        .flat_map(|runtime| &runtime.law.events)
+                        .law
+                        .events
+                        .iter()
                         .filter_map(|event| event.completion.as_ref())
                         .filter(|completion| {
                             matches!(completion.kind, CommandCompletionKind::AmendCancelled)
@@ -1345,7 +1290,6 @@ impl Session {
                 evidence_hash,
                 facts: vec![mm_core::input::Fact::AuthorityObservation(observation)],
                 delivered: None,
-                continuous: None,
             },
             receive_ns.max(engine.state().clock_ns),
         )
@@ -1466,7 +1410,6 @@ impl Session {
                     historical_trade,
                 ],
                 delivered: None,
-                continuous: None,
             };
             let result = self.apply_frame(engine, frame, apply_ns, false);
             if let Err(reason) = &result {
@@ -1515,7 +1458,7 @@ impl Session {
             }
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when statistical observations are not supported. Do not
-            // attach a placeholder ContinuousObservation without Delivered.
+            // attach a placeholder observation without Delivered.
             // Commit adapter cursors only after the core accepts the frame.
             let kernel_health = self.kernel_health;
             let (source, sequence, hash) = (
@@ -1793,7 +1736,6 @@ impl Session {
             evidence_hash: evidence.evidence_hash.clone(),
             facts,
             delivered: None,
-            continuous: None,
         };
         let source = frame.source.clone();
         let evidence_hash = frame.evidence_hash.clone();
@@ -1893,7 +1835,6 @@ impl Session {
                 evidence_hash,
                 facts: vec![],
                 delivered: None,
-                continuous: None,
             }),
             applied_ns: apply_ns,
             public_transport: false,
@@ -1939,7 +1880,6 @@ impl Session {
                 evidence_hash: evidence.evidence_hash.clone(),
                 facts,
                 delivered: None,
-                continuous: None,
             },
             now_ns,
             false,
@@ -2079,7 +2019,7 @@ impl Session {
         let base_state_sequence = filtered.core_sequence;
         // This pass must finish before the first receive: otherwise even a
         // later refusal has already treated a missing interval as survival.
-        if recovery_history_problem(engine, base_state_sequence, artifact.joint.is_some())?
+        if recovery_history_problem(engine, base_state_sequence, true)?
             .is_some()
         {
             *self.shadow_proposal.borrow_mut() = None;
@@ -2088,252 +2028,7 @@ impl Session {
             }
             return Ok(false);
         }
-        if artifact.joint.is_some() {
-            return self.reactivate_joint(engine, &retained, &config, now_ns);
-        }
-        let mut information = retained.information.clone();
-        let mut model_time = retained.model_time;
-        let mut batch_time = retained.batch_time;
-        let mut active_flow = retained
-            .active_flow
-            .clone()
-            .unwrap_or_else(|| config.initial_flow.clone());
-        let mut likelihood = retained.likelihood.clone();
-        let mut risk_resources = retained.risk_resources.clone();
-        let mut reconstruction_unsupported = false;
-        let base = engine.visit_state_history_after(
-            base_state_sequence,
-            |sequence, before, event, after| {
-                if matches!(
-                    event,
-                    Event::ContractChanged { .. }
-                        | Event::InstallContinuous { .. }
-                        | Event::ReplaceObservedModel { .. }
-                ) {
-                    return Err("statistical recovery crosses a model/contract replacement".into());
-                }
-                if let Event::ContinuousDecision { .. } = event {
-                    information = after
-                        .continuous_state
-                        .clone()
-                        .ok_or("recorded decision lost continuous state")?;
-                    model_time = after
-                        .continuous_time
-                        .ok_or("recorded decision lost continuous time")?;
-                    active_flow = after
-                        .continuous_flow
-                        .clone()
-                        .ok_or("recorded decision lost active flow")?;
-                    risk_resources = after.continuous_resources.clone();
-                    return Ok(());
-                }
-                if reconstruction_unsupported {
-                    return Ok(());
-                }
-                let (frame, applied_ns) = match event {
-                    Event::EvidenceApplied {
-                        frame, applied_ns, ..
-                    } => (frame.as_ref(), *applied_ns),
-                    Event::EvidenceFrame(frame) => (frame.as_ref(), frame.receive_ns),
-                    _ => return Ok(()),
-                };
-                let gap_identified = !before
-                    .public_sources
-                    .get(&frame.source)
-                    .is_some_and(|source| source.identified_gap())
-                    && after
-                        .public_sources
-                        .get(&frame.source)
-                        .is_some_and(|source| source.identified_gap());
-                let metadata_only = !gap_identified
-                    && (before.public_reconstruction(frame)?
-                        || frame.facts.iter().all(|fact| {
-                            matches!(
-                                fact,
-                                mm_core::input::Fact::PublicObservation(_)
-                                    | mm_core::input::Fact::AuthorityObservation(_)
-                            )
-                        }));
-                if metadata_only {
-                    return Ok(());
-                }
-                let mut content = mm_core::observation::content(before, &frame.facts)?;
-                if gap_identified {
-                    // Gap discovery is a causal observation at the time Core
-                    // learns it. It is not a trade at a fabricated historical
-                    // time, and it must have its own released observation law.
-                    content.kinds = format!("public_gap:{}", frame.source);
-                    content.trades = [None, None];
-                    content.fills = [None, None];
-                    content.imbalance = None;
-                    content.queue = [None, None];
-                    content.queue_unknown = [false, false];
-                    content.external_deviation_ticks = None;
-                } else if frame.source.starts_with("private/") {
-                    content.kinds = if content.kinds.is_empty() {
-                        frame.source.clone()
-                    } else {
-                        format!("{}+{}", frame.source, content.kinds)
-                    };
-                }
-                let signature = config.observation_schema.signature(&content);
-                let Some(base_label) = config.batch_labels.get(&signature).cloned() else {
-                    // The exact evidence remains in the journal. A release that
-                    // does not identify this delayed/gap-conditioned observation
-                    // cannot safely reconstruct the posterior, so remain frozen.
-                    reconstruction_unsupported = true;
-                    return Ok(());
-                };
-                let received = contracts::delivered(
-                    after,
-                    artifact.time_origin_ns,
-                    applied_ns,
-                    &config.support,
-                    config.maximum_market_age_ns,
-                )?;
-                let mut conditioned = after.clone();
-                conditioned.continuous_state = Some(information.clone());
-                conditioned.continuous_time = Some(model_time);
-                conditioned.continuous_flow = Some(active_flow.clone());
-                let label = artifact.observation_label(&conditioned, base_label.as_deref())?;
-                let scheduled = artifact
-                    .model
-                    .modes
-                    .get(information.mode)
-                    .and_then(|mode| mode.flows.iter().find(|flow| flow.id == active_flow))
-                    .is_some_and(|flow| flow.scheduled.is_some());
-                // The live filter's rule, so recovery reproduces it exactly.
-                if !mm_core::joint::belief_qvi::evidence_step(
-                    model_time,
-                    received.time,
-                    label.as_deref(),
-                    scheduled,
-                )
-                .map_err(|e| format!("recovery batch {sequence}: {e}"))?
-                {
-                    return Ok(());
-                }
-                let (next, log_likelihood) = match (scheduled, label.as_deref()) {
-                    (true, None) => (information.clone(), 0.0),
-                    (true, Some(label)) => artifact.propagation_model().receive(
-                        &information,
-                        &active_flow,
-                        batch_time.ok_or("scheduled recovery lacks batch clock")?,
-                        received.time,
-                        Some(label),
-                        &config.support.propagation(),
-                    )?,
-                    (false, label) => artifact.propagation_model().receive(
-                        &information,
-                        &active_flow,
-                        model_time,
-                        received.time,
-                        label,
-                        &config.support.propagation(),
-                    )?,
-                };
-                if !log_likelihood.is_finite() {
-                    return Err("nonfinite recovered evidence likelihood".into());
-                }
-                let next = artifact.condition(&conditioned, &next, &received)?;
-                artifact.check_received(&conditioned, &next, &received)?;
-                information = next;
-                model_time = received.time;
-                if label.is_some() {
-                    batch_time = Some(received.time);
-                }
-                risk_resources = artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .map(|budget| information.coordinates[budget.axis])
-                    .collect();
-                let (batches, cumulative) = likelihood
-                    .as_ref()
-                    .map_or((0, 0.0), |record| (record.batches, record.cumulative));
-                likelihood = Some(mm_core::engine::LikelihoodRecord {
-                    time: received.time,
-                    flow_id: active_flow.clone(),
-                    label,
-                    log_likelihood,
-                    batches: batches
-                        .checked_add(1)
-                        .ok_or("recovery batch counter overflow")?,
-                    cumulative: cumulative + log_likelihood,
-                });
-                Ok(())
-            },
-        )?;
-
-        if base.continuous_time != Some(retained.model_time)
-            || base.continuous_flow != retained.active_flow
-            || base.continuous_state.as_ref().is_none_or(|state| {
-                mm_core::joint::controller::fingerprint(state).ok()
-                    != mm_core::joint::controller::fingerprint(&retained.information).ok()
-            })
-            || reconstruction_unsupported
-        {
-            return Ok(false);
-        }
-
-        let current = engine.state();
-        let received = contracts::delivered(
-            current,
-            artifact.time_origin_ns,
-            now_ns,
-            &config.support,
-            config.maximum_market_age_ns,
-        )?;
-        if received.time < model_time {
-            return Err("recovery target precedes retained model time".into());
-        }
-        let mut conditioned = current.clone();
-        conditioned.continuous_state = Some(information.clone());
-        conditioned.continuous_time = Some(model_time);
-        conditioned.continuous_flow = Some(active_flow.clone());
-        if received.time > model_time {
-            let (next, log_likelihood) = artifact.propagation_model().receive(
-                &information,
-                &active_flow,
-                model_time,
-                received.time,
-                None,
-                &config.support.propagation(),
-            )?;
-            if !log_likelihood.is_finite() {
-                return Err("nonfinite recovery survival likelihood".into());
-            }
-            information = next;
-            model_time = received.time;
-        }
-        information = artifact.condition(&conditioned, &information, &received)?;
-        artifact.check_received(&conditioned, &information, &received)?;
-        risk_resources = artifact
-            .model
-            .risk_budgets
-            .iter()
-            .map(|budget| information.coordinates[budget.axis])
-            .collect();
-        let execution_signature = artifact.execution_signature(current)?;
-        let filtered_sources = mm_core::engine::FilteredSources {
-            core_sequence: current.sequence,
-            source_sequences: current.source_sequences.clone(),
-            public_sources: current.public_sources.clone(),
-        };
-        engine.apply(Event::ReactivateContinuous {
-            artifact_sha256: retained.artifact_sha256,
-            information: Box::new(information),
-            joint: None,
-            model_time,
-            batch_time,
-            filtered_sources: Box::new(filtered_sources),
-            risk_resources,
-            likelihood,
-            active_flow,
-            execution_signature,
-            now_ns,
-        })?;
-        Ok(true)
+        self.reactivate_joint(engine, &retained, &config, now_ns)
     }
 
     fn reactivate_joint(
@@ -2644,7 +2339,6 @@ impl Session {
                 evidence_hash: crate::hash(raw_status),
                 facts,
                 delivered: None,
-                continuous: None,
             },
             receive_ns,
             false,
