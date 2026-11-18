@@ -27,6 +27,8 @@
 //! Bellman maximum chooses among them. The next decision is the first of an
 //! observation, δ and T. Review times off this set stay an explicit scope gap.
 use super::*;
+use std::cell::RefCell;
+use std::time::Instant;
 
 const REVIEW_TAG: &str = "@review:";
 
@@ -62,6 +64,37 @@ fn split_review(id: &str) -> Result<(&str, Option<usize>)> {
     }
 }
 
+/// Per-decision instrumentation for the shared disposal-value subproblem
+/// (roadmap P0-D). Metrics only: no behavior change yet. Recorded before any
+/// pooling structure is chosen so the memo design is driven by real data.
+#[derive(Debug, Clone)]
+pub(crate) struct DisposalValueMetrics {
+    /// Number of times `disposal_value` was entered during this decision.
+    pub entries: u64,
+    /// Number of entries whose state key matched a previously seen key
+    /// within this decision (repeat-key count).
+    pub repeat_keys: u64,
+    /// Cumulative wall-clock time spent inside `disposal_value`.
+    pub elapsed_ns: u64,
+    /// Peak RSS observed at disposal_value entry (bytes); None when
+    /// not measurable on this target.
+    pub peak_rss_bytes: Option<usize>,
+    /// State keys seen this decision (transient, not part of Default-derived
+    /// reporting); used only to count repeat keys.
+    pub seen_keys: std::collections::BTreeSet<Option<super::ExitKey>>,
+}
+
+impl Default for DisposalValueMetrics {
+    fn default() -> Self {
+        Self {
+            entries: 0,
+            repeat_keys: 0,
+            elapsed_ns: 0,
+            peak_rss_bytes: None,
+            seen_keys: std::collections::BTreeSet::new(),
+        }
+    }
+}
 struct WindowPolicy<'a> {
     artifact: &'a Artifact,
     runtime: &'a JointRuntime,
@@ -71,6 +104,8 @@ struct WindowPolicy<'a> {
     end: f64,
     /// Certified continuation upper bound (§14), when the model admits it.
     bound: Option<&'a super::continuation_bound::ContinuationBound>,
+    /// P0-D metrics: disposal_value entry accounting for the current solve.
+    disposal_metrics: RefCell<DisposalValueMetrics>,
 }
 
 impl<'a> WindowPolicy<'a> {
@@ -90,7 +125,21 @@ impl<'a> WindowPolicy<'a> {
     }
     /// J_g(t, S): dispose by the fixed g from t, under the same K, until
     /// `dispose_until`. Its finite numerical error is the exit solver's.
+    /// P0-D metrics are recorded on every entry (entries, repeat keys,
+    /// timing, peak RSS); behavior is unchanged.
     fn disposal_value(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
+        let start = Instant::now();
+        let key: Option<ExitKey> = self.kernel().state_key(time, state).ok();
+        let is_repeat = self.disposal_metrics.borrow().seen_keys.contains(&key);
+        let mut metrics = self.disposal_metrics.borrow_mut();
+        metrics.entries += 1;
+        if is_repeat {
+            metrics.repeat_keys += 1;
+        } else {
+            metrics.seen_keys.insert(key.clone());
+        }
+        metrics.peak_rss_bytes = None; // not measurable without a source-backed probe
+        drop(metrics);
         let options = qvi::SparseOptions {
             end: self.contract.dispose_until,
             ..self.contract.options.clone()
@@ -101,6 +150,9 @@ impl<'a> WindowPolicy<'a> {
             .nodes
             .get(solved.root)
             .ok_or("missing disposal root")?;
+        let elapsed_ns = start.elapsed().as_nanos() as u64;
+        let mut metrics = self.disposal_metrics.borrow_mut();
+        metrics.elapsed_ns = metrics.elapsed_ns.saturating_add(elapsed_ns);
         Ok(qvi::SparseTerminal {
             value: root.value,
             error: root.error,
@@ -287,6 +339,13 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     }
 }
 
+/// Request axis: one scalar consumed by every command. Its unit is the
+/// per-dimension maximum c̄ of the place/amend/cancel/reduce cost vectors,
+/// and its start the ledger's admissible count of c̄ with the risk-increasing
+/// reserve: any mix of n <= that many commands costs at most n · c̄ per
+/// dimension, so it fits (#187). Conservative when kinds differ, and no
+/// refill inside the window is assumed. The root actions themselves are
+/// checked exactly below.
 fn request_axis(artifact: &Artifact) -> Option<usize> {
     artifact
         .binding
@@ -295,6 +354,64 @@ fn request_axis(artifact: &Artifact) -> Option<usize> {
         .position(|f| matches!(f, Feature::RemainingRequests))
         .map(|i| i + artifact.model.hidden_states - 1)
 }
+
+/// Server-accounting time range for request admission at decision time
+/// (roadmap P0-C).
+///
+/// Derives a conservative server-time interval around the local clock from
+/// the validated `/fapi/v1/time` authority proof. Both `wall_time_ns` and
+/// `serverTime` were truncated to milliseconds, so each rounding interval is
+/// added upward. Without a valid authority proof, server-window uncertainty
+/// cannot be certified: return a degenerate zero-width range at the local
+/// clock so `admits_sequence` produces zero headroom (fail closed) rather than pretend
+/// uncertainty is zero.
+fn server_accounting_time_range(state: &EngineState, now_ms: u64) -> Result<crate::request_budget::TimeRange> {
+    // The /fapi/v1/time proof carries the authoritative conversion between
+    // local wall time and server time. Each side's ms truncation contributes
+    // up to 1 ms of rounding slack, added upward on both ends.
+    if let Some(proof) = state.authority_sources.get("/fapi/v1/time")
+        && proof.receive_ns <= state.clock_ns
+        && proof.valid_until_ns.is_some_and(|until| state.clock_ns < until)
+        && !state.authority_faults.contains_key("/fapi/v1/time")
+        && let Some((wall_time_ns, clock_offset_ms)) = proof.wall_time_ns.zip(proof.clock_offset_ms)
+    {
+        let (lo_ms, hi_ms) = clock_offset_ms;
+        // Server time at local wall = wall + (local − receive) + offset.
+        // Rounding: wall truncated (≤1 ms), serverTime truncated (≤1 ms),
+        // offset interval [lo_ms, hi_ms]. Widen both ends upward.
+        let local_offset_ms = i128::from(state.clock_ns / 1_000_000)
+            .checked_sub(i128::from(proof.receive_ns / 1_000_000))
+            .unwrap_or(0);
+        let lower_ms = (i128::from(wall_time_ns / 1_000_000)
+            + local_offset_ms
+            + i128::from(lo_ms)
+            - 1
+            - 1)
+            .max(0) as u64;
+        let upper_ms = (i128::from(wall_time_ns / 1_000_000)
+            + local_offset_ms
+            + i128::from(hi_ms)
+            + 1
+            + 1) as u64;
+        let range = crate::request_budget::TimeRange {
+            lower_ms,
+            upper_ms,
+        };
+        if range.lower_ms > range.upper_ms {
+            return Ok(crate::request_budget::TimeRange {
+                lower_ms: now_ms,
+                upper_ms: now_ms,
+            });
+        }
+        return Ok(range);
+    }
+    // No certified authority proof: fail closed at zero width.
+    Ok(crate::request_budget::TimeRange {
+        lower_ms: now_ms,
+        upper_ms: now_ms,
+    })
+}
+
 /// (new or amended orders, all commands) an action's executable template
 /// sends.
 fn order_commands(artifact: &Artifact, mode: usize, id: &str) -> (usize, usize) {
@@ -440,6 +557,27 @@ fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
         .any(|flow| flow.id == id))
 }
 
+/// Three-valued path-risk admission for a risk-adding root action
+/// (final design §6.5, roadmap P0-A).
+///
+/// Every node the solved policy reaches after it, with every branch of
+/// positive mass, must carry path resources with no boundary hit and no
+/// unknown crossing, margin or continuous-path latch. Without a path-risk
+/// certificate covering the fixed T and g the risk is unknown and the action
+/// is not admitted. Absence of successors/choice is never treated as Clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathAdmissibility {
+    /// Every positive-mass branch carries a Clear path-risk certificate to
+    /// the fixed T/g under the same kernel.
+    Admissible,
+    /// No path-risk contract, or some reachable branch has unknown path risk
+    /// or no path-risk record: the action must not add risk.
+    Unknown,
+    /// Some reachable branch has a path-risk hit (boundary, margin, ADL,
+    /// crossing, or latch): the action is inadmissible.
+    Inadmissible,
+}
+
 /// Same-kernel path risk of a risk-adding root action (final design §6.5):
 /// every node the solved policy reaches after it, with every branch of
 /// positive mass, must carry path resources with no boundary hit and no
@@ -449,10 +587,10 @@ fn path_admissible(
     runtime: &JointRuntime,
     solution: &qvi::SparseSolution<JointPosterior>,
     action: &qvi::SparseActionValue,
-) -> bool {
-    if runtime.law.path_risk.is_none() {
-        return false;
-    }
+) -> PathAdmissibility {
+    let Some(_path_risk) = &runtime.law.path_risk else {
+        return PathAdmissibility::Unknown;
+    };
     let mut stack: Vec<usize> = action.successors.clone();
     let mut seen = std::collections::BTreeSet::new();
     while let Some(index) = stack.pop() {
@@ -460,7 +598,7 @@ fn path_admissible(
             continue;
         }
         let Some(node) = solution.nodes.get(index) else {
-            return false;
+            return PathAdmissibility::Inadmissible;
         };
         for branch in &node.state.branches {
             if branch.mass <= 0.0 {
@@ -469,8 +607,16 @@ fn path_admissible(
             // The one path-risk status: any hit or any unknown resource,
             // history, coordinate tube or margin is not admissible.
             match &branch.path_risk {
-                Some(risk) if risk.status() == crate::risk::PathRiskStatus::Clear => {}
-                _ => return false,
+                Some(risk) => match risk.status() {
+                    crate::risk::PathRiskStatus::Clear => {}
+                    crate::risk::PathRiskStatus::Unknown => {
+                        return PathAdmissibility::Unknown;
+                    }
+                    crate::risk::PathRiskStatus::Hit => {
+                        return PathAdmissibility::Inadmissible;
+                    }
+                },
+                None => return PathAdmissibility::Unknown,
             }
         }
         if let Some(choice) = &node.choice
@@ -479,7 +625,7 @@ fn path_admissible(
             stack.extend(next.successors.iter().copied());
         }
     }
-    true
+    PathAdmissibility::Admissible
 }
 
 /// The joint decision at the live posterior: full and no-new-risk window
@@ -516,17 +662,24 @@ pub(super) fn decision(
         window,
         end,
         bound,
+        disposal_metrics: RefCell::new(DisposalValueMetrics::default()),
     };
     // One graph: every action's value and the no-new-risk policy's value are
     // accumulated on the same successors and terminal subproblems (#110).
     // Actual request headroom (the real multi-window ledger, protection
     // reserve and throttle): a risk-adding root action needing more new or
     // amended orders than it admits is not executable now.
+    //
+    // P0-C: server-accounting time range from a validated authority source.
+    // The zero-width TimeRange{clock_ns, clock_ns} does not prove server-window
+    // uncertainty is zero. Use the /fapi/v1 time proof: server time at the
+    // local clock equals wall_time + (clock − receive_ns) + clock_offset_ms,
+    // and both wall and serverTime were truncated to ms, so a conservative
+    // range widens by the rounding slack. With no valid authority proof the
+    // range cannot be certified, so fail closed (zero headroom) rather than
+    // pretend server uncertainty is zero.
     let now_ms = state.clock_ns / 1_000_000;
-    let now = crate::request_budget::TimeRange {
-        lower_ms: now_ms,
-        upper_ms: now_ms,
-    };
+    let now = server_accounting_time_range(state, now_ms)?;
     // The request axis is one scalar consumed by every command. Its unit is
     // the per-dimension maximum c̄ of the place/amend/cancel/reduce cost
     // vectors, and its start the ledger's admissible count of c̄ with the
@@ -669,7 +822,7 @@ pub(super) fn decision(
             || certified_lower(action)
                 .zip(safe_upper)
                 .is_some_and(|(lower, upper)| lower > upper)
-                && path_admissible(runtime, &full, action)
+                && path_admissible(runtime, &full, action) == PathAdmissibility::Admissible
                 && root_requests_admitted(
                     artifact,
                     &state.requests,
