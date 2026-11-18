@@ -121,7 +121,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         controller::fingerprint(&(
             "joint-rooted-window-v1",
             self.artifact.time_origin_ns,
-            self.kernel().version()?,
+            self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
             self.window.seconds.to_bits(),
             self.window.value_rate_upper.map(f64::to_bits),
