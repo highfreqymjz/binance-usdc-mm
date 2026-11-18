@@ -285,6 +285,8 @@ pub enum Reason {
     LatencyReceiveToAck,
     LatencyReceiveToPrivate,
     LatencyReceiveToReconciled,
+    // Added with the separated operational rates (#111).
+    OperationalRates,
 }
 impl Reason {
     pub fn code(self) -> &'static str {
@@ -557,6 +559,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
         Reason::LatencyReceiveToReconciled,
         "latency_receive_to_reconciled",
     ),
+    (Reason::OperationalRates, "operational_rates"),
 ];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
@@ -1726,6 +1729,20 @@ pub struct Latency {
     /// flush: each batch summary carries those of its window.
     fsyncs: (u64, u64),
     flushed_fsyncs: (u64, u64),
+    rates: Rates,
+}
+/// The five separated operational rates (#111): real market/private events
+/// applied, decision evaluations, proposals, decisions ending in
+/// ComputeDeadline, real sends and real fills. Kept apart so a bottleneck is
+/// visible where it is, never inferred from one blended counter.
+#[derive(Default, Clone, Copy)]
+pub struct Rates {
+    pub events: u64,
+    pub decisions: u64,
+    pub proposals: u64,
+    pub compute_deadlines: u64,
+    pub sends: u64,
+    pub fills: u64,
 }
 impl Latency {
     pub fn new(window_ms: u64) -> Self {
@@ -1736,7 +1753,18 @@ impl Latency {
             batches: Batches::default(),
             fsyncs: (0, 0),
             flushed_fsyncs: (0, 0),
+            rates: Rates::default(),
         }
+    }
+    /// Adds this window's operational counts.
+    pub fn record_rates(&mut self, delta: Rates) {
+        let r = &mut self.rates;
+        r.events = r.events.saturating_add(delta.events);
+        r.decisions = r.decisions.saturating_add(delta.decisions);
+        r.proposals = r.proposals.saturating_add(delta.proposals);
+        r.compute_deadlines = r.compute_deadlines.saturating_add(delta.compute_deadlines);
+        r.sends = r.sends.saturating_add(delta.sends);
+        r.fills = r.fills.saturating_add(delta.fills);
     }
     /// The WALs' batch fsync totals so far (`Journal::fsyncs`).
     pub fn record_fsyncs(&mut self, core: u64, evidence: u64) {
@@ -1805,6 +1833,24 @@ impl Latency {
             );
             self.flushed_fsyncs = self.fsyncs;
         }
+        let r = std::mem::take(&mut self.rates);
+        let seconds = self.started.elapsed().as_secs_f64().max(1e-9);
+        let per = |n: u64| n as f64 / seconds;
+        log.emit(
+            Event::new(Category::Latency, Reason::OperationalRates)
+                .value("window_ms", (seconds * 1e3) as u64)
+                .value("events", r.events)
+                .value("decisions", r.decisions)
+                .value("proposals", r.proposals)
+                .value("compute_deadlines", r.compute_deadlines)
+                .value("sends", r.sends)
+                .value("fills", r.fills)
+                .value("events_per_s_milli", (per(r.events) * 1e3) as u64)
+                .value("decisions_per_s_milli", (per(r.decisions) * 1e3) as u64)
+                .value("proposals_per_s_milli", (per(r.proposals) * 1e3) as u64)
+                .value("sends_per_s_milli", (per(r.sends) * 1e3) as u64)
+                .value("fills_per_s_milli", (per(r.fills) * 1e3) as u64),
+        );
         self.started = Instant::now();
     }
 }

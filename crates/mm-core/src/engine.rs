@@ -5466,6 +5466,9 @@ pub struct Engine {
     learning: Vec<serde_json::Value>,
     learning_complete: bool,
     markouts: Vec<crate::learning::PendingMarkout>,
+    /// Commands handed to the venue since this process started (each a real
+    /// send attempt; observability only, never journaled).
+    taken_commands: u64,
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5893,6 +5896,7 @@ impl Engine {
             learning: Vec::new(),
             learning_complete: true,
             markouts: Vec::new(),
+            taken_commands: 0,
         }
     }
     /// Restores fills whose markouts had not all matured before a restart
@@ -7059,6 +7063,10 @@ impl Engine {
         }
         Ok(sequence)
     }
+    /// Commands handed to the venue since this process started.
+    pub fn taken_commands(&self) -> u64 {
+        self.taken_commands
+    }
     /// Returning a command is the durable handoff boundary. Failure after this
     /// point is UNKNOWN; no automatic retry or replay of external effects.
     pub fn take_command(
@@ -7072,6 +7080,7 @@ impl Engine {
             now_ns,
             accounting_time,
         })?;
+        self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(self.state.commands[&command_id].command.clone())
     }
     #[cfg(feature = "offline-model-tools")]
