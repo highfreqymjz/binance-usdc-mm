@@ -42,6 +42,8 @@ pub(super) struct ContinuationBound {
     price_coefficient: f64,
     mark_coefficient: f64,
     constant: f64,
+    /// Largest |intercept| (fees and other costs), for the loss side.
+    constant_abs: f64,
     /// Largest lots one event can fill (|c_p| / tick-lot value, rounded up).
     lots_per_event: f64,
     /// Largest |inventory| (lots) of any mode, and its tick-lot value.
@@ -148,6 +150,7 @@ impl ContinuationBound {
         let mut mark_variance: Option<f64> = None;
         let mut edges: [Option<(f64, f64)>; 2] = [None, None];
         let (mut price_coefficient, mut mark_coefficient, mut constant) = (0.0f64, 0.0f64, 0.0f64);
+        let mut constant_abs = 0.0f64;
         let mut displacement = 0.0f64;
         let same = |a: Option<f64>, b: f64, what: &str| -> Result<f64> {
             match a {
@@ -421,6 +424,7 @@ impl ContinuationBound {
                         price_coefficient = price_coefficient.max(price.abs());
                         mark_coefficient = mark_coefficient.max((price + cm).abs().next_up());
                         constant = constant.max(w.intercept.max(0.0));
+                        constant_abs = constant_abs.max(w.intercept.abs());
                     }
                 }
             }
@@ -471,6 +475,7 @@ impl ContinuationBound {
             price_coefficient,
             mark_coefficient,
             constant,
+            constant_abs,
             lots_per_event: (price_coefficient / tick_lot_value).next_up().ceil(),
             inventory,
             tick_lot_value,
@@ -481,6 +486,15 @@ impl ContinuationBound {
     /// Ū for one branch's coordinates over τ seconds (money), or None when a
     /// moment is not certified finite.
     fn branch_upper(&self, coordinates: &[f64], tau: f64) -> Result<Option<f64>> {
+        self.branch_bound(coordinates, tau, self.constant)
+    }
+    /// Bound on the expected absolute incremental wealth: every term of the
+    /// upper bound already bounds |W| except the intercept, taken as |c₀|.
+    /// Any fixed admissible policy loses at most this, so V >= −Ū_abs.
+    fn branch_abs(&self, coordinates: &[f64], tau: f64) -> Result<Option<f64>> {
+        self.branch_bound(coordinates, tau, self.constant_abs)
+    }
+    fn branch_bound(&self, coordinates: &[f64], tau: f64, constant: f64) -> Result<Option<f64>> {
         let up = |x: f64| x.next_up();
         let root = up(tau.sqrt());
         let m0 = coordinates[self.mark_axis];
@@ -515,7 +529,7 @@ impl ContinuationBound {
         let growth = up(1.0 + self.lots_per_event);
         let k = up(up(growth * events) + self.inventory);
         let per_event =
-            up(up(self.price_coefficient * x) + up(up(self.mark_coefficient * y) + self.constant));
+            up(up(self.price_coefficient * x) + up(up(self.mark_coefficient * y) + constant));
         let mut total = up(k * per_event);
         if self.displacement > 0.0 {
             // J <= Y (z1^K − 1); K z1^K <= z1^{2K} / (e ln z1).
@@ -542,13 +556,25 @@ impl ContinuationBound {
     /// Ū(S, τ) for the posterior: the full-information bound of every branch
     /// weighted by its mass (more information never lowers the value).
     pub(super) fn upper(&self, state: &JointPosterior, tau: f64) -> Result<Option<f64>> {
+        self.weighted(state, tau, false)
+    }
+    /// Ū_abs(S, τ): the posterior-weighted absolute bound; V(S) >= −Ū_abs.
+    pub(super) fn absolute(&self, state: &JointPosterior, tau: f64) -> Result<Option<f64>> {
+        self.weighted(state, tau, true)
+    }
+    fn weighted(&self, state: &JointPosterior, tau: f64, absolute: bool) -> Result<Option<f64>> {
         if !tau.is_finite() || tau < 0.0 {
             return Err("invalid continuation bound horizon".into());
         }
         let mut total = 0.0f64;
         let mut mass = 0.0f64;
         for branch in &state.branches {
-            let Some(value) = self.branch_upper(&branch.state.coordinates, tau)? else {
+            let bound = if absolute {
+                self.branch_abs(&branch.state.coordinates, tau)?
+            } else {
+                self.branch_upper(&branch.state.coordinates, tau)?
+            };
+            let Some(value) = bound else {
                 return Ok(None);
             };
             total = (total + (branch.mass * value).next_up()).next_up();
