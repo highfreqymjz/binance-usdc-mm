@@ -2810,9 +2810,10 @@ impl Artifact {
                         || b.order_keys.iter().any(Option::is_some)
                         || b.state.mode != seed.known_mode
                 });
-            // Own fills consume the path-loss resource r; carrying the seed
-            // past any would reset r to the seed's amount (§4.3).
-            if hidden_execution || time < seed.time || state.ledger.trade_count() > 0 {
+            // The delegated resource r is not taken from the seed: the
+            // known projection carries the Engine's continuous_resources,
+            // which ObservedPrior checks against the installation (§4.3).
+            if hidden_execution || time < seed.time {
                 return Err(qvi::OUTSIDE_SUPPORT.into());
             }
             let mut p = seed.clone();

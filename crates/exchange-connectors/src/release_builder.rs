@@ -3661,6 +3661,14 @@ pub fn joint_seed_from_state(
             // lineage with none still holds the full budget; one with fills
             // must carry its consumed resource by refiltering (§4.3: r is
             // never reset to its initial amount).
+            // The Engine's delegated resource is authoritative when a model
+            // was installed on this lineage.
+            (None, Feature::RiskBudget { index }) if !state.continuous_resources.is_empty() => {
+                *state
+                    .continuous_resources
+                    .get(*index)
+                    .ok_or("recorded delegated resource index absent")?
+            }
             (None, Feature::RiskBudget { .. }) if state.ledger.trade_count() == 0 => {
                 request.loss_budget
             }
