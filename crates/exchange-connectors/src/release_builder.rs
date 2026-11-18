@@ -112,6 +112,81 @@ pub struct JointGeneration {
     pub reduce: Option<ReduceGeneration>,
 }
 
+/// Authorized capital of the quantity domain, in money atoms. The base
+/// C_base = capital − protected; candidate sizes are q_min·2^k ≤ q_max with
+/// q_min the venue's legal minimum lots at the mark and q_max the least of
+/// the venue maximum, the mandate's inventory bound and the lots C_base can
+/// margin at the contract's initial-margin rate. The QVI chooses among
+/// them; ρ = notional / C_base is reported, never imposed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteSizing {
+    pub capital_product_atoms: i128,
+    pub protected_product_atoms: i128,
+    /// Filled by `release-plan`: (lots, ρ at the recorded mark) per size.
+    #[serde(default)]
+    pub resolved: Vec<(i64, f64)>,
+    /// The official mark (price atoms) the sizes were derived at.
+    #[serde(default)]
+    pub mark_price_atoms: Option<i64>,
+}
+
+/// Derive the capital-normalized candidate sizes at `mark_price_atoms`.
+pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
+    let Some(sizing) = g.sizing.as_mut() else {
+        return Ok(());
+    };
+    if !g.order_lots.is_empty() {
+        return Err("a sized mandate derives order_lots; leave them empty".into());
+    }
+    let base = sizing
+        .capital_product_atoms
+        .checked_sub(sizing.protected_product_atoms)
+        .filter(|b| *b > 0)
+        .ok_or("NoFeasibleOrder: authorized capital does not exceed the protected amount")?;
+    let contract = &g.contract;
+    let tick = contract.units().tick;
+    let price = mark_price_atoms - mark_price_atoms % tick;
+    let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? else {
+        return Err("NoFeasibleOrder: no legal quantity at the recorded mark".into());
+    };
+    let lot = contract.units().lot;
+    let per_lot = contract.notional(price, lot)?;
+    // Lots C_base can margin: notional ≤ C_base / initial-margin rate.
+    let marginable = base
+        .checked_mul(contract.initial_margin_denominator)
+        .ok_or("sizing overflow")?
+        / contract
+            .initial_margin_numerator
+            .checked_mul(per_lot)
+            .filter(|d| *d > 0)
+            .ok_or("invalid initial margin or notional")?;
+    let maximum = i128::from(venue_maximum)
+        .min(i128::from(g.maximum_inventory_lots))
+        .min(marginable);
+    if i128::from(minimum) > maximum {
+        return Err(format!(
+            "NoFeasibleOrder: the venue minimum of {minimum} lots exceeds the {maximum} lots the authorized capital and inventory bound allow"
+        ));
+    }
+    let mut lots = Vec::new();
+    let mut q = i128::from(minimum);
+    while q <= maximum {
+        lots.push(i64::try_from(q).map_err(|_| "sizing overflow")?);
+        q = q.checked_mul(2).ok_or("sizing overflow")?;
+    }
+    sizing.resolved = lots
+        .iter()
+        .map(|q| {
+            let notional = contract.notional(price, q * lot)? as f64;
+            Ok((*q, notional / base as f64))
+        })
+        .collect::<Result<_>>()?;
+    sizing.mark_price_atoms = Some(price);
+    g.order_lots = lots;
+    Ok(())
+}
+
 /// Horizon and capacities of the generated disposal policy g.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -731,8 +806,14 @@ pub struct Generator {
     pub levels: usize,
     /// Independent unresolved-command capacity, including waiting DAG children.
     pub maximum_commands: usize,
-    /// Order sizes (lots) a post, an amend or a reduce may use.
+    /// Order sizes (lots) a post, an amend or a reduce may use. With
+    /// `sizing` it is left empty in the mandate and derived by `release-plan`.
     pub order_lots: Vec<i64>,
+    /// Capital-normalized quantity domain (Jacky 2026-11-17): the candidate
+    /// sizes are derived from the authorized capital and the venue's legal
+    /// quantity at the recorded official mark, never a fixed amount table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing: Option<QuoteSizing>,
     pub maximum_inventory_lots: i64,
     /// Price offsets (ticks from the touch, 0 joins it, negative behind)
     /// a post may use.
