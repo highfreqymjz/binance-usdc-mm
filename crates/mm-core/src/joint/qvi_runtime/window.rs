@@ -456,7 +456,7 @@ pub(super) fn decision(
         &root.actions,
         &safe_root.actions,
     ))?;
-    let error_report = qvi::DecisionErrorReport::from_bounds(
+    let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,
         root.actions
             .iter()
@@ -479,13 +479,24 @@ pub(super) fn decision(
                 (Err(_), Some(_)) => "window-end continuation enclosed by disposal value and a certified value-rate bound".into(),
                 (Err(reason), None) => format!("window-end continuation is the disposal lower bound only; upper unknown: {reason}"),
             },
-            "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into(),
+            if bound.is_some() {
+                "out-of-candidate actions: every lawful action's Q is bounded by the certified Ū(S, D − t) (branch-and-bound root, one group); scope_gap = max(Ū − L_best, 0)".into()
+            } else {
+                "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
+            },
             format!(
             "review plan chosen by the Bellman maximum among D/2^k >= {} s (D the maximum review); other lawful review times remain outside the evaluated scope",
             window.minimum_review_seconds
         ),
         ],
     )?;
+    // Branch-and-bound root over all lawful actions: Ū bounds every
+    // admissible policy from the live posterior to the disposal end.
+    if let Some(bound) = bound
+        && let Some(upper) = bound.upper(posterior, contract.dispose_until - time)?
+    {
+        error_report.bound_scope(upper)?;
+    }
     Ok((
         qvi::Decision {
             time,
