@@ -1,6 +1,6 @@
 # Binance USDC 永续做市系统：统一内核设计规范
 
-权威目标设计；现行实施审查基线 main `f81fff3d`（2026-11-18，#193 已合并）。本规范规定预期行为与闭合条件；历史源码合并、实际进度和目标机实测**只见** [实施状态](IMPLEMENTATION_STATUS.md)，不得把这里的设计目标当作已完成代码。本文规定目标行为与验收条件；当前代码实现状态另见[实施状态](IMPLEMENTATION_STATUS.md)。
+本文件规定目标行为，不报告当前通过状态。工程完整是指冻结的真实 ModelRelease 在预先声明的支持域内可验证决策，域外安全拒绝并保护已有风险；不要求证明任意市场盈利。
 
 本文是活动项目唯一的架构、数学、风险、经济计量和交付规范，整体替代此前内容，不再采用“后续补充章节覆盖旧章节”的规则。具体的并行 Agent 文件所有权、交接与验收包见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)，它只解释执行安排，不得更改本文件的规范。实现进度及复核范围见[实施状态](IMPLEMENTATION_STATUS.md)。
 
@@ -966,9 +966,8 @@ P(\Delta t)=e^{-\nu\Delta t}\sum_{n=0}^\infty(\nu\Delta t)^n R^n/n!,\quad \nu\ge
 
 ### 20.6 必须实现的关闭条件
 
-优先解决 #96 后验容量并核验联合观测、财富和路径风险；并行验证到 T/g 的未来路径风险与服务器请求资源，再完成同 K 有证 weak first-arrival、Residual–Advantage、整数价量分组和真实 Own Fill 条件统计。#193 已移除 #189 的早期处置下界，早期处置可作为有明确授权的未来研究。最终在冻结 SHA 上测量 hard no-send Linux Shadow 的 P99.9/RSS/backlog，并另行核验账户资格及授权。所有未证项保持 Unknown。
+按[四轮交付及关闭表](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)验收。各项技术要求服务于同一实际策略和终点；域内缺证不能改称 EconomicWait。
 
-
-### 20.7 第一阻断：后验容量（PR #193，2026-11-18）
+### 20.7 历史容量反例（非当前排期）
 
 PR #193 报告东京 BTCUSDC m12 在约 5 秒超过 1,024 个分支，包含未交付物理事件、Hawkes 记忆、盘口不平衡、Mark 与买卖边缘的乘积。实时后验必须保留联合权重、因果观测和风险资源。在保持同一核的基础上累加等价的充分状态，针对真正不同的支持证明可用的条件表示或对值与风险有显式传递界的有证近似。当前有限稀疏表示及其剩余边界见[实施状态](IMPLEMENTATION_STATUS.md)。
