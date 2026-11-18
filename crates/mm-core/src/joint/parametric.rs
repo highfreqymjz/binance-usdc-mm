@@ -3214,7 +3214,6 @@ mod tests {
             minimum_inventory_lots: -2,
             maximum_inventory_lots: 2,
             structured_modes: vec![],
-            gaps: vec![],
         };
         catalog.structured_modes = catalog.sequential_modes().unwrap();
         Execution {
@@ -3259,7 +3258,6 @@ mod tests {
                         filled_lots: 0,
                         pending: OrderPending::Resting,
                         reduce_only: false,
-                        gap_ticks: 0
                     }
                 );
                 2
@@ -3272,7 +3270,6 @@ mod tests {
             minimum_inventory_lots: -4,
             maximum_inventory_lots: 4,
             structured_modes: vec![source],
-            gaps: vec![],
         };
         let template = Template {
             mode: 0,
@@ -3374,7 +3371,6 @@ mod tests {
                     price: Price {
                         axis: 0,
                         offset_ticks: 0,
-                        behind_slot: None,
                     },
                     lots: 1,
                 },
@@ -3419,7 +3415,6 @@ mod tests {
             filled_lots: 0,
             pending: OrderPending::Resting,
             reduce_only: false,
-            gap_ticks: 0,
         };
         let mut source = CatalogMode {
             name: "source".into(),
@@ -3523,7 +3518,6 @@ mod tests {
                         filled_lots: 0,
                         pending: OrderPending::Resting,
                         reduce_only: false,
-                        gap_ticks: 0,
                     },
                 ),
                 (1, SideState::Empty),
@@ -3596,7 +3590,6 @@ mod tests {
                     filled_lots: 2,
                     pending: OrderPending::Resting,
                     reduce_only: false,
-                    gap_ticks: 0,
                 },
             )],
             commands: vec![],
@@ -3629,7 +3622,6 @@ mod tests {
                 new_total_lots: 5,
             },
             reduce_only: false,
-            gap_ticks: 0,
         };
         assert_eq!(expanded.remaining_bound(), 2);
     }
@@ -3662,11 +3654,7 @@ mod tests {
     }
     #[test]
     fn template_price_is_an_exact_positive_tick_offset() {
-        let price = |axis, offset_ticks| Price {
-            axis,
-            offset_ticks,
-            behind_slot: None,
-        };
+        let price = |axis, offset_ticks| Price { axis, offset_ticks };
         let x = information(vec![0.5, 198.0]);
         assert_eq!(price(1, -2).at(&x).unwrap(), 196);
         assert!(price(0, 0).at(&x).is_err(), "not an integer tick");
@@ -3694,11 +3682,7 @@ mod tests {
                 after_ack: vec![],
                 action: TemplateAction::Post {
                     side,
-                    price: Price {
-                        axis,
-                        offset_ticks,
-                        behind_slot: None,
-                    },
+                    price: Price { axis, offset_ticks },
                     lots,
                 },
                 wealth_links: vec![link()],

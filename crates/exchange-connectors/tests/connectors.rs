@@ -123,7 +123,6 @@ fn config(b: &Binding) -> Config {
             delivery_budget_ms: 100,
             renewal_interval_ms: None,
         },
-        fee_gate: Default::default(),
         price_band_gate: Default::default(),
     }
 }

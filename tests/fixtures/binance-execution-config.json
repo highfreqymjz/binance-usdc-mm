@@ -241,10 +241,6 @@
       "delivery_budget_ms": 500,
       "renewal_interval_ms": 3100
     },
-    "fee_gate": {
-      "enabled": true,
-      "safety_margin_millibp": 100
-    },
     "price_band_gate": {
       "safety_margin_bp": 10,
       "maximum_mark_age_ms": 3000

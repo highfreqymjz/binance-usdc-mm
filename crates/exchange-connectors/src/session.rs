@@ -1197,6 +1197,10 @@ impl Session {
                 (Some(signature), content)
             });
         let metadata_only = engine.state().public_reconstruction(&frame)?
+            || frame.facts.iter().any(|fact| {
+                matches!(fact,
+                mm_core::input::Fact::PublicObservation(observation) if observation.historical)
+            })
             || frame.facts.iter().all(|f| {
                 matches!(
                     f,
@@ -1324,6 +1328,7 @@ impl Session {
             wall_time_ns,
             valid_until_ns,
             clock_offset_ms,
+            accounting_time_policy: None,
             rate_limits,
         };
         self.canonical(
@@ -1372,26 +1377,6 @@ impl Session {
         wall_time_ns: Option<u64>,
     ) -> Result<Option<u64>> {
         self.binding.bind_engine(engine)?;
-        // Check exchange identity before touching parser cursors. Re-delivery
-        // after a restart is evidence of transport, not a second market event.
-        if let Ok(observation) = self.market.observation(raw) {
-            match engine
-                .state()
-                .public_sources
-                .get(observation.stream.source())
-                .map_or(Ok(false), |cursor| -> Result<bool> {
-                    Ok(cursor.duplicate(&observation)? && !cursor.reconstructs_depth(&observation))
-                }) {
-                Ok(true) => return Ok(None),
-                Err(reason) => {
-                    engine.apply(Event::ModelFault {
-                        reason: reason.clone(),
-                    })?;
-                    return Err(reason);
-                }
-                Ok(false) => {}
-            }
-        }
         if let Some(connection) = connection {
             if self
                 .last_public_connection
@@ -1410,7 +1395,29 @@ impl Session {
             }
             self.last_public_connection = Some(connection);
         }
-        if let Ok(mut observation) = self.market.observation(raw)
+        // Connection transitions are transport evidence even when the first
+        // packet on the new connection repeats an exchange event.
+        let packet = crate::market::PublicPacket::new(raw);
+        let observation = self.market.observation(&packet);
+        if let Ok(observation) = &observation {
+            match engine
+                .state()
+                .public_sources
+                .get(observation.stream.source())
+                .map_or(Ok(false), |cursor| -> Result<bool> {
+                    Ok(cursor.duplicate(observation)? && !cursor.reconstructs_depth(observation))
+                }) {
+                Ok(true) => return Ok(None),
+                Err(reason) => {
+                    engine.apply(Event::ModelFault {
+                        reason: reason.clone(),
+                    })?;
+                    return Err(reason);
+                }
+                Ok(false) => {}
+            }
+        }
+        if let Ok(mut observation) = observation.clone()
             && observation.stream == mm_core::input::PublicStream::AggregateTrade
             && engine
                 .state()
@@ -1424,7 +1431,7 @@ impl Session {
             // trade or past policy. Preserve the complete observed trade so a
             // verified conditional reconstruction has price/quantity/side,
             // not only an identity hash.
-            let mut historical_facts = self.market.decode_historical_trade(raw, receive_ns)?;
+            let historical_trade = self.market.decode_historical_trade(&packet, receive_ns)?;
             observation.historical = true;
             observation.connection = connection;
             observation.environment = connection.map(|_| {
@@ -1442,14 +1449,8 @@ impl Session {
                 .map_or(Ok(1), |(s, _)| {
                     s.checked_add(1).ok_or("public source sequence overflow")
                 })?;
-            let exchange_time_ns = observation
-                .transaction_ms
-                .or(observation.event_ms)
-                .map(|ms| {
-                    ms.checked_mul(1_000_000)
-                        .ok_or("exchange timestamp overflow")
-                })
-                .transpose()?;
+            let exchange_time_ns = crate::market::exchange_time_ns(&observation)?;
+            let evidence_hash = observation.raw_sha256.clone();
             let frame = Frame {
                 epoch: observation.epoch,
                 run_id: self.binding.deployment.clone(),
@@ -1459,12 +1460,11 @@ impl Session {
                 receive_ns,
                 wall_time_ns: wall_time_ns.unwrap_or(0),
                 exchange_time_ns,
-                evidence_hash: crate::hash(raw),
-                facts: {
-                    let mut facts = vec![mm_core::input::Fact::PublicObservation(observation)];
-                    facts.append(&mut historical_facts);
-                    facts
-                },
+                evidence_hash,
+                facts: vec![
+                    mm_core::input::Fact::PublicObservation(observation),
+                    historical_trade,
+                ],
                 delivered: None,
                 continuous: None,
             };
@@ -1490,7 +1490,12 @@ impl Session {
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
         let committed = (|| {
-            let Some(mut frame) = next.decode_canonical(raw, receive_ns, &engine.state().book)?
+            let Some(mut frame) = next.decode_canonical_packet(
+                &packet,
+                observation,
+                receive_ns,
+                &engine.state().book,
+            )?
             else {
                 self.refresh_health(engine, apply_ns)?;
                 return Ok(None);

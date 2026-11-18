@@ -246,26 +246,6 @@ fn documented_commission_rate_is_exact_millibp_and_checks_the_schedule() {
     assert!(binance_commission(&b, fine.to_string().as_bytes()).is_err());
 }
 
-/// The fee gate with the example's 0 maker fee and a -0.5 bp rebate.
-#[test]
-fn zero_and_rebate_maker_fees_pass_the_spread_gate_exactly() {
-    use mm_core::contracts::{
-        half_spread_covers_maker_fee, minimum_profitable_passive_spread_ticks,
-    };
-    // 0 maker + 100 millibp margin on a 100000.0 bid with a 0.1 tick.
-    let tick = 1;
-    let bid = 1_000_000;
-    assert_eq!(
-        minimum_profitable_passive_spread_ticks(-500, tick, bid).unwrap(),
-        1
-    );
-    assert!(half_spread_covers_maker_fee(-500, tick, bid, 1).unwrap());
-    let with_margin = minimum_profitable_passive_spread_ticks(100, tick, bid).unwrap();
-    assert!(with_margin > 1);
-    assert!(!half_spread_covers_maker_fee(100, tick, bid, with_margin - 1).unwrap());
-    assert!(half_spread_covers_maker_fee(100, tick, bid, with_margin).unwrap());
-}
-
 /// Auto-Cancel-All-Open-Orders example `{"symbol":"BTCUSDT","countdownTime":"100000"}`.
 #[test]
 fn documented_countdown_reply_confirms_only_the_requested_countdown() {

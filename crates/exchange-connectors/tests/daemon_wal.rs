@@ -42,7 +42,7 @@ fn defaults_are_strict_with_proportional_reserves() {
 }
 
 #[test]
-fn service_resume_repairs_a_torn_core_tail_only_when_configured() {
+fn service_repairs_torn_tail_only_when_configured_and_refuses_detached_cursor() {
     let t = tempfile::tempdir().unwrap();
     let c = example(t.path());
     daemon::run(reload(&c), false, Some(Duration::ZERO)).unwrap();
@@ -69,18 +69,21 @@ fn service_resume_repairs_a_torn_core_tail_only_when_configured() {
     assert_eq!(std::fs::metadata(&c.core_wal).unwrap().len(), cut);
     assert!(!t.path().join("quarantine").exists());
 
-    // Opt-in: quarantine, truncate, resume, and report it.
+    // The truncated record was already referenced by learning evidence.
+    // Quarantine the bytes, but do not resume from a detached cursor.
     let mut repair = reload(&c);
     repair.wal_tail_policy = TailPolicy::RepairTorn;
-    let report = daemon::run(repair, true, Some(Duration::ZERO)).unwrap();
-    assert_eq!(report.repaired_tails.len(), 1);
-    let tail = &report.repaired_tails[0];
-    assert_eq!((tail.offset, tail.bytes), (offset, bytes));
+    let refused = daemon::run(repair, true, Some(Duration::ZERO))
+        .err()
+        .expect("a detached learning cursor must prevent resume");
+    assert!(refused.contains("learning cursor does not belong to the canonical WAL chain"));
+    let mut quarantine = std::fs::read_dir(t.path().join("quarantine")).unwrap();
+    let tail = quarantine.next().unwrap().unwrap().path();
+    assert!(quarantine.next().is_none());
     assert_eq!(
-        std::fs::read(tail.quarantine.as_ref().unwrap()).unwrap(),
+        std::fs::read(tail).unwrap(),
         &complete[offset as usize..cut as usize]
     );
-    assert!(!report.halted.is_empty());
     assert_eq!(
         Journal::inspect_tail(&c.core_wal, c.maximum_record_bytes).unwrap(),
         Tail::Clean

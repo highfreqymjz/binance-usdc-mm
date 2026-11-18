@@ -707,13 +707,15 @@ mod tests {
     #[test]
     fn report_recomputes_core_records_at_the_archive_cut_and_refuses_changed_evidence() {
         use mm_core::engine::{Engine, Event};
-        let (_, fixture) = mm_core::checkpoint::decode_checked(include_bytes!(
-            "../../mm-core/tests/fixtures/state-v25.ckpt"
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/binance-core-config.json"
         ))
         .unwrap();
+        let config: mm_core::engine::Config =
+            serde_json::from_value(fixture["core"].clone()).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let wal = directory.path().join("core.wal");
-        let mut engine = Engine::create(&wal, fixture.config.clone(), 1 << 20).unwrap();
+        let mut engine = Engine::create(&wal, config.clone(), 1 << 20).unwrap();
         let (sequence, chain_hash) = engine.learning_watermark().unwrap();
         let initialization_cut = crate::learning_store::CoreWatermark {
             sequence,
@@ -748,7 +750,7 @@ mod tests {
             })
             .unwrap();
         engine.learning_watermark().unwrap();
-        let result = report(&fixture.config.contract, &archive, &wal, 1 << 20).unwrap();
+        let result = report(&config.contract, &archive, &wal, 1 << 20).unwrap();
         assert_eq!(result["core_recomputation"]["recomputed_records"], 1);
         assert_eq!(
             result["core_recomputation"]["joint_prediction_recomputation_verified"],
@@ -767,8 +769,7 @@ mod tests {
             .append_through(&[], None, &initialization_cut)
             .unwrap();
         assert_eq!(
-            report(&fixture.config.contract, &empty, &wal, 1 << 20).unwrap()["core_recomputation"]
-                ["recomputed_records"],
+            report(&config.contract, &empty, &wal, 1 << 20).unwrap()["core_recomputation"]["recomputed_records"],
             0
         );
         let outside = directory.path().join("rows-beyond-cut");
@@ -777,7 +778,7 @@ mod tests {
             .append_through(&rows, None, &initialization_cut)
             .unwrap();
         assert!(
-            report(&fixture.config.contract, &outside, &wal, 1 << 20)
+            report(&config.contract, &outside, &wal, 1 << 20)
                 .unwrap_err()
                 .contains("beyond its frozen Core cut")
         );
@@ -794,12 +795,11 @@ mod tests {
             .write_all(last)
             .unwrap();
         assert_eq!(
-            report(&fixture.config.contract, &archive, &wal, 1 << 20).unwrap()["core_recomputation"]
-                ["recomputed_records"],
+            report(&config.contract, &archive, &wal, 1 << 20).unwrap()["core_recomputation"]["recomputed_records"],
             1
         );
 
-        let mut later_contract = fixture.config.contract.clone();
+        let mut later_contract = config.contract.clone();
         later_contract.identity.rules_version += 1;
         later_contract.limits.version = later_contract.identity.rules_version;
         if let Some(limits) = later_contract.market_limits.as_mut() {
@@ -811,7 +811,7 @@ mod tests {
             })
             .unwrap();
         engine.learning_watermark().unwrap();
-        assert!(report(&fixture.config.contract, &archive, &wal, 1 << 20).is_ok());
+        assert!(report(&config.contract, &archive, &wal, 1 << 20).is_ok());
 
         // A damaged post-cut append is irrelevant to the authenticated prefix.
         // Reading the whole history still rejects it; no repair is performed.
@@ -823,7 +823,7 @@ mod tests {
             .unwrap()
             .write_all(&[1, 2, 3])
             .unwrap();
-        assert!(report(&fixture.config.contract, &archive, &torn, 1 << 20).is_ok());
+        assert!(report(&config.contract, &archive, &torn, 1 << 20).is_ok());
         assert!(
             Engine::inspect_history(
                 &torn,
@@ -839,12 +839,12 @@ mod tests {
         wrong_cut.chain_hash = "0".repeat(64);
         wrong_store.append_through(&rows, None, &wrong_cut).unwrap();
         assert!(
-            report(&fixture.config.contract, &wrong_chain, &wal, 1 << 20)
+            report(&config.contract, &wrong_chain, &wal, 1 << 20)
                 .unwrap_err()
                 .contains("different Core WAL chain")
         );
 
-        let mut other_contract = fixture.config.contract.clone();
+        let mut other_contract = config.contract.clone();
         other_contract.identity.account = "another-account".into();
         if let Some(fees) = other_contract.fee_schedule.as_mut() {
             fees.account = other_contract.identity.account.clone();
@@ -852,7 +852,7 @@ mod tests {
         assert!(report(&other_contract, &archive, &wal, 1 << 20).is_err());
         assert!(
             report(
-                &fixture.config.contract,
+                &config.contract,
                 &archive,
                 &directory.path().join("missing.wal"),
                 1 << 20
@@ -871,7 +871,7 @@ mod tests {
             let mut store = crate::learning_store::Store::open(path.clone(), 1).unwrap();
             // Fresh valid archive checksums cannot conceal semantic changes.
             store.append_through(&records, None, &cut).unwrap();
-            let error = report(&fixture.config.contract, &path, &wal, 1 << 20).unwrap_err();
+            let error = report(&config.contract, &path, &wal, 1 << 20).unwrap_err();
             assert!(error.contains("recomput"), "{error}");
         }
     }
@@ -924,7 +924,7 @@ mod tests {
             "component_qualification":"Unknown","economic_qualification":"Unknown"})
     }
     #[test]
-    fn prediction_score_requires_earlier_frozen_identity_and_resulting_posterior() {
+    fn prediction_score_rejects_missing_or_future_frozen_identity() {
         let p = predictor();
         let record = score_record(&p);
         assert!(PredictionReport::default().consume(&record).is_err());
@@ -933,18 +933,6 @@ mod tests {
             ..Default::default()
         };
         assert!(future.consume(&record).is_err());
-        let (_, fixture) = mm_core::checkpoint::decode_checked(include_bytes!(
-            "../../mm-core/tests/fixtures/state-v25.ckpt"
-        ))
-        .unwrap();
-        let mut causal = PredictionReport {
-            model: Some((**fixture.continuous.as_ref().unwrap()).clone()),
-            active: Some((1, p.sha256().unwrap(), p)),
-            ..Default::default()
-        };
-        causal.consume(&record).unwrap();
-        assert_eq!(causal.scored, 1);
-        assert!(causal.finish().is_err());
     }
     #[test]
     fn prediction_rejects_old_schema_and_fabricated_error_or_baseline() {

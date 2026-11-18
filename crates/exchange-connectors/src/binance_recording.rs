@@ -467,7 +467,7 @@ impl<P: std::io::BufRead, M: std::io::BufRead> Reader<P, M> {
                 if let Some(id) = aggregate_id(&data) {
                     let gap = self
                         .last_aggregate_id
-                        .is_some_and(|l| l.checked_add(1) != Some(id));
+                        .is_some_and(|last| id > last && last.checked_add(1) != Some(id));
                     let receive_ns = if gap { Some(self.stamp(at)?) } else { None };
                     if self.last_aggregate_id.is_none_or(|l| id > l) {
                         self.last_aggregate_id = Some(id);
@@ -689,6 +689,28 @@ mod tests {
         );
         assert_eq!(reader.report.snapshots_unused_while_valid, 1);
         assert_eq!(reader.report.snapshots_used, 2);
+    }
+
+    #[test]
+    fn repeated_and_late_trades_do_not_create_new_gaps() {
+        let market: Vec<_> = [1, 3, 3, 2, 4]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| data(1, 10 + i as u64, &trade("DOGEUSDC", *id)))
+            .collect();
+        let mut reader = Reader::new(
+            std::io::Cursor::new(String::new()),
+            std::io::Cursor::new(market.join("\n")),
+            "DOGEUSDC",
+        );
+        let mut gaps = 0;
+        while let Some(record) = reader.next(false).unwrap() {
+            if matches!(record, Record::MarketGap { .. }) {
+                gaps += 1;
+            }
+        }
+        assert_eq!(gaps, 1);
+        assert_eq!(reader.report.market_gaps, 1);
     }
 
     // After the caller reports an invalid book, depth is held until the

@@ -1,6 +1,6 @@
 # 当前实施状态与验收证据（单一有效状态页）
 
-> **源码审查基线：main `4c17feb700bee5e7f8ee118b7adc583940c34e3a`（2026-11-18 UTC，PR #191 已合并）**。本页只回答**已经在代码中、尚未完成、已量测/未量测**三个问题，不重述历史实现日志，也不授予交易权限。下一次更新必须读取更新后的 main SHA。经济/数学和权限目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；实施顺序和每一条 DoD 以 [CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准；12 个开放 Issue 由 [Agent 计划](AGENT_IMPLEMENTATION_PLAN.md) 统一管理。
+> **源码审查基线：main `f81fff3d09d77b8107f4c178036aeff36a4f47fc`（2026-11-18 UTC，PR #193 已合并）**。本页只回答**已经在代码中、尚未完成、已量测/未量测**三个问题，不重述历史实现日志，也不授予交易权限。下一次更新必须读取更新后的 main SHA。经济/数学和权限目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；实施顺序和每一条 DoD 以 [CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准；12 个开放 Issue 由 [Agent 计划](AGENT_IMPLEMENTATION_PLAN.md) 统一管理。
 
 ## 1. 本次统一结论
 
@@ -14,24 +14,26 @@
 | 联合模型 | QR-Marked Hawkes、参数索引记忆、Joint Bayesian 与同 K 的等待/观察/执行模型；`wealth.rs` 自融资奖励 | 参数/Own Fill 未全部识别；连续首达总误差未认证 |
 | QVI 图 | #180 Full/Restricted **共享稀疏图**；#184 anytime 停时使用严格但可能非常宽的**价值**包络 | 不能证明未来全部路径风险，也未证明 300Hz/正经济优势 |
 | 根数值范围 | #166–#168 continuation bound；#175 宽根 Q；#188 将 `template_scope_upper` 与**未知**的全合法 `scope_gap` 分开 | 模板上界不界住模板外合法价量 |
-| #189 条件比较 | 完全 resolved-flat 及零财富闭包的 `V_safe=0`；已带数值误差的某干预动作`r+J_g(S')−ε_g` 候选下界 | **不等于**真正 Keep/Cancel 共同随机性耦合、Residual verifier；立即 g 的 t<T 权限及同策略风险仍要独立验证 |
+| #189 条件比较 | 完全结清的 flat 零财富闭包可得 `V_safe=0`；#193 移除早期处置下界 | Keep/Cancel 的共同随机性耦合和 Residual verifier 仍待证 |
 | 动态数量 | #182 从合法规则、资本与 mark 构造 `q_min·2^k` 候选 | 不是整数 [q_min,q_max] 完整量域，更非全合法动作域最优 |
-| 请求额度 | #187/#188/#189 与随后 `e0db931` 更新每命令成本、请求轴/schema、真实 root 每类成本准入 | QVI 仍用零宽服务器时间，未来无 refill 的安全策略值不能作完整上界 |
+| 请求额度 | #187/#188/#189 与随后 `e0db931` 更新每命令成本、请求轴/schema、真实 root 每类成本准入 | 本地使用有来源的服务器区间；完整未来可用额度及安全策略上界仍待认证 |
 | 真实流诊断 | #177/#178 改缓存指纹热路径；#179 修 WS 在途帧无消息竞态；#181 修 consumed 无界增长和计算截止；#185 分离事件/决策/Proposal/Send/Fill 速率 | 旧东京有因果崩溃/状态爆炸，不能迁移旧性能结论 |
-| 最新诊断 #191 | `ComputeDeadline` 错误带来源调用位置；learning-store 错误不再每圈刷日志；PR 作者报告东京 Shadow 正在运行且手工 `cargo check` 通过 | **不是**持续稳定、完整 QVI proposal P99.9、RSS、合法 Real 的验收证据；还定位到 posterior 超 `maximum_branches=64` 的真实瓶颈 |
+| 最新报告 #193 | 自仿射 Hawkes 衰减用精确积分；移除早期处置门控。PR 报告东京 m12 约 5 秒超过 1,024 分支 | 再组合的有限稀疏后验本地实现可复核；真实混合扩散容量、连续误差和完整运行指标尚待验收 |
+
+**本轮本地验证。** 工作区离线 `cargo check --workspace --all-features --offline` 通过。公共行情定向测试覆盖连接切换、重复及迟到成交、训练排除和录制缺口。沙箱外工作区测试除一项 QVI 测试外通过，该轮构建早于 QVI 修复；修复后 QVI 定向套件 39 项通过。最终源码尚未重新完成整套测试，本轮没有目标机执行或部署。旧 checkpoint fixture 相关测试按清理要求删除，当前版本仍需补齐对应回归覆盖。有限常系数首达算子尚未接入生产等待动作，固定策略残差界不构成全部安全策略上界。后验截断尾部与浮点累积误差、真实混合扩散容量、完整未来路径风险以及真实 Own Fill 均未完成认证。
 
 ### 仍然 OPEN 的必需功能
 
 | 优先级 | 负责人 | 未闭合且不得误报完成的内容 |
 |---|---|---|
-| P0 | #110 / #58 / #56 | `BudgetLeaf`、W<T 和早停未展开的**未来风险到固定 T/g**；当前节点 Clear 不代表未来路径 Clear |
-| P0 | #110 / #58 / #56 | #189 立即运行 g 在 t<T 时的真实账户/减仓/请求授权、所有随机后继、数值误差和**同一候选续行策略**的路径风险 |
-| P0 | #54 / #108 / #110 | 根部服务器记账时间保守区间、RequestBudget 保护额度；不 refill 只能给受限策略内逼近，不可低估全部安全策略的 `U_safe` |
-| P0 性能 | #110 / #96 | #189 候选循环 `disposal_value→solve_sparse` 可能重复开子图；证明正确 state-key 后缓存/复用，保留真实错误界 |
+| P0 第一阻断 | #96 / #56 | 区分真正不同的后验支持与可合并历史。用同源条件分布/可验证误差处理前者；保持 1,024 来源报告和现有配置上限 |
+| P0 | #110 / #58 / #56 | 本地拒绝缺少续行证书的 BudgetLeaf、W<T 和未结清尾部；一般首次越界、ADL 和失败处置仍待同策略认证 |
+| P1 | #54 / #108 / #110 | 本地根准入和发送共用保守服务器时间；未来额度恢复下覆盖全部安全策略的上界仍待证明 |
+| P1 性能 | #110 / #96 | #189 的逐候选早期处置子求解已移除，本地也移除了 W<T 处的提前处置求解；后续可按完整状态键研究终端共享 |
 | 数学主线 | #96 / #110 / #56 / #58 | 真实 JointKernel 上的 observable generator、带条件的自融资期望约减、有证 weak first-arrival、Residual 上下界 `L_π,U_safe`、Hawkes/扩散/失联尾误差 |
-| 完整优化 | #110 / #96 | 全合法整数组合价量/层数/命令 DAG/复核 δ 动作组覆盖及 `U(G)`；统计模型未支持的动作须 Unknown |
+| 首条严格正优势 | #110 / #56 | 本地比较和报告与动作覆盖解耦；真实 Release 的可执行策略下界与完整安全上界仍待取证 |
+| 后续完整优化 | #110 / #96 | 全合法整数组合价量/层数/命令 DAG/复核 δ 动作组覆盖及 `U(G)`；统计模型未支持的动作须 Unknown |
 | 真实风险/统计 | #96 / #58 / #111 | 动作条件真实 Own Fill / Partial / 主动删失 / 费用 / Markout / T/g；随机首次越界、强平/ADL、失败/失联/UNKNOWN 处置 |
-| 真实计算 | #96 / #109 / #110 / #111 | 最新东京 Shadow #191 定位到 `belief_qvi:3902` 后验分支超过 `maximum_branches=64`；须在不丢真实 pending 事件/扩散概率的前提下用可证表示/尾界或声明 Unknown。不能直接增大上限并宣布解决 |
 | 发布/实测 | #109 / #111 / #112 / #54 / #108 | 最新冻结 SHA 同一完整 Release 的 no-send Shadow、分阶段 P99.9、Peak RSS/backlog、WAL/UNKNOWN/Watchdog/真实账户事实；授权前不测试 Real 资金 |
 
 **数值语义：** `V_safe=0` 只在完全 flat、无未决命令/claims 且安全可达模式财富恒零闭包成立；`r+J_g(S')−ε_g` 只是一条**经证明可实施**续行策略的下界，不能用另一条 QVI 贪婪策略的路径风险证书替它背书。`local_error=None` 意味着该算子尚未取得严格误差证明，而不是误差为零。`template_scope_upper` 不得赋给 `scope_gap`。
@@ -40,7 +42,7 @@
 
 源码实际可读的标识：`engine.rs::STATE_VERSION=27`；联合 `belief_qvi.rs` release law schema 检查为 4；`release_builder.rs` builder 版本字符串包含 `builder-v13`。其它 Release/Action Evidence schema 必须由构建 owner **在所部署的确切二进制**上核对，不能从历史 markdown 数字推导为当前常量。WAL/Checkpoint 不允许根据版本名称自动假设相容；旧证据/订单的真实承诺和已使用资源不可回滚。
 
-**目标机事实：** 先前东京 2 vCPU / 约 1.9 GiB，10 秒/60 秒窗口均曾出现超过 20 万稀疏状态，`verify-release` 与 Shadow 并行曾耗尽内存；这些是此前提交的诊断，不是本次最新发布的容量结论。#191 作者报告 Shadow 已在跑，但未提供足以关闭 P99.9/RSS/稳定性门的完整结果。
+**目标机事实：** 先前东京 2 vCPU / 约 1.9 GiB，10 秒/60 秒窗口均曾出现超过 20 万稀疏状态，`verify-release` 与 Shadow 并行曾耗尽内存；这些是此前提交的诊断，不是本次最新发布的容量结论。#193 报告了 m12 的容量失败。此轮本地修改未执行或部署 Shadow。
 
 ## 3. 证据分级与统一关闭规则
 

@@ -1,30 +1,22 @@
-//! Out-of-time prequential comparison of two installed joint models on the
-//! SAME real observations (#96 statistical qualification).
+//! Offline prequential score diagnostics on matched observation sequences.
 //!
 //! The only scores used are the `prediction_scored` records the installed
-//! kernel itself added to the canonical filter (`mm_core::learning`): each is
-//! the log predictive density of an actual observation given only the past,
-//! so their sum is a prequential log score. Two lineages (the release and a
-//! baseline, the latter refiltered over the same evidence with
-//! `Engine::replace_model_refiltered`) are joined on the observation identity.
-//!
-//! Test (anytime-valid, no boundedness assumed): under the null that the
-//! baseline is the true law of the observations, the likelihood ratio
-//! Π q_model / q_baseline over the held-out observations is a nonnegative
-//! martingale with mean one, so by Ville's inequality
-//!   P(sup_n Σ_{i≤n} (ℓ_model − ℓ_baseline) >= ln(1/α)) <= α.
-//! `rejects_baseline` is that event. It rejects the baseline in favour of the
-//! model; it does not prove the model true, qualify actions it never scored,
-//! or bound future losses. Observation sets that differ are refused.
+//! kernel emits (`mm_core::learning`). Matching log records alone does not
+//! verify their Core WAL provenance, prospectively fixed models/split, or a
+//! complete, common observation law. The nominal likelihood-ratio threshold
+//! is descriptive until those conditions can be independently verified.
 use crate::Result;
+use mm_core::joint::belief_qvi::JointObservation;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, Read};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
 struct Scored {
+    identity: String,
+    sequence: u64,
     clock_ns: u64,
     kind: String,
     log_likelihood: f64,
@@ -46,60 +38,117 @@ pub struct Comparison {
     pub holdout_observations: u64,
     /// Σ over held-out observations of ℓ_model − ℓ_baseline.
     pub holdout_log_likelihood_ratio: f64,
-    /// Largest running sum over the held-out sequence (the Ville statistic).
+    /// Largest running sum in causal score order, not a verified test statistic.
     pub holdout_running_maximum: f64,
+    pub crosses_nominal_threshold: bool,
+    pub prospective_contract_verified: bool,
+    /// Never asserted by this log-only diagnostic.
     pub rejects_baseline: bool,
     pub by_kind: BTreeMap<String, KindSummary>,
     pub caveats: Vec<String>,
 }
 
-fn find_scored(value: &Value) -> Option<&Value> {
-    if value.get("kind").and_then(Value::as_str) == Some("prediction_scored") {
-        return Some(value);
+fn append_score(record: &Value, out: &mut Vec<Scored>, seen: &mut BTreeSet<String>) -> Result<()> {
+    if record["kind"]
+        .as_str()
+        .ok_or("learning record without kind")?
+        != "prediction_scored"
+    {
+        return Ok(());
     }
-    value.as_object()?.values().find_map(find_scored)
+    if record["schema"].as_u64() != Some(1)
+        || record["semantics"] != mm_core::learning::PREDICTION_SEMANTICS
+    {
+        return Err("unsupported prequential score schema or observation measure".into());
+    }
+    let sequence = record["seq"]
+        .as_u64()
+        .ok_or("scored record without sequence")?;
+    let clock_ns = record["clock_ns"]
+        .as_u64()
+        .ok_or("scored record without clock")?;
+    if record["before_sequence"]
+        .as_u64()
+        .and_then(|n| n.checked_add(1))
+        != Some(sequence)
+        || out
+            .last()
+            .is_some_and(|last| last.sequence >= sequence || last.clock_ns > clock_ns)
+    {
+        return Err("prequential scores are not in causal Core order".into());
+    }
+    let observation: mm_core::input::JointFrame =
+        serde_json::from_value(record["observation"].clone())
+            .map_err(|e| format!("invalid scored joint observation: {e}"))?;
+    let frame: Option<mm_core::input::Frame> = serde_json::from_value(
+        record
+            .get("canonical_frame")
+            .ok_or("scored record without canonical frame field")?
+            .clone(),
+    )
+    .map_err(|e| format!("invalid scored canonical frame: {e}"))?;
+    let identity = mm_core::joint::controller::fingerprint(&(&observation, &frame))?;
+    if record["observation_sha256"] != identity || !seen.insert(identity.clone()) {
+        return Err("scored observation identity mismatch or duplicate".into());
+    }
+    let kind = match observation.observation {
+        JointObservation::Public { .. } => "public_arrival",
+        JointObservation::Private { .. } => "private_notification",
+        JointObservation::Other { .. } => "other_arrival",
+        JointObservation::NoMessage { .. } => "covered_no_message",
+        JointObservation::Side { .. } => "received_side_evidence",
+        JointObservation::Reconciliation { .. } => "exogenous_reconciliation",
+    };
+    if record["observation_kind"] != kind {
+        return Err("scored observation kind does not match its payload".into());
+    }
+    let log_likelihood = record["log_likelihood"]
+        .as_f64()
+        .filter(|x| x.is_finite())
+        .ok_or("scored record without finite log likelihood")?;
+    out.push(Scored {
+        identity,
+        sequence,
+        clock_ns,
+        kind: kind.into(),
+        log_likelihood,
+    });
+    Ok(())
 }
 
-fn read(path: &Path, maximum_bytes: u64) -> Result<BTreeMap<String, Scored>> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.len() > maximum_bytes {
+fn read(path: &Path, maximum_bytes: u64) -> Result<Vec<Scored>> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > maximum_bytes {
         return Err(format!("{} exceeds the byte bound", path.display()));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut out = BTreeMap::new();
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut batches = crate::learning_store::BatchReader::default();
+    let mut reader = std::io::BufReader::new(file.take(maximum_bytes.saturating_add(1)));
+    let mut line = String::new();
+    let mut bytes = 0u64;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())? as u64;
+        if n == 0 {
+            break;
+        }
+        bytes += n;
+        if bytes > maximum_bytes {
+            return Err(format!("{} exceeds the byte bound", path.display()));
+        }
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let Some(record) = find_scored(&value) else {
-            continue;
-        };
-        let identity = record["observation_sha256"]
-            .as_str()
-            .ok_or("scored record without observation identity")?
-            .to_owned();
-        let log_likelihood = record["log_likelihood"]
-            .as_f64()
-            .ok_or("scored record without log likelihood")?;
-        if !log_likelihood.is_finite() {
-            return Err("nonfinite prequential log likelihood".into());
-        }
-        let scored = Scored {
-            clock_ns: record["clock_ns"]
-                .as_u64()
-                .ok_or("scored record without clock")?,
-            kind: record["observation_kind"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_owned(),
-            log_likelihood,
-        };
-        if out.insert(identity, scored).is_some() {
-            return Err("one observation scored twice in a lineage".into());
+        let value: Value = serde_json::from_str(&line)
+            .map_err(|e| format!("invalid learning JSON in {}: {e}", path.display()))?;
+        if value["kind"] == "core_batch" {
+            for record in batches.records(value)? {
+                append_score(&record, &mut out, &mut seen)?;
+            }
+        } else {
+            append_score(&value, &mut out, &mut seen)?;
         }
     }
     Ok(out)
@@ -118,21 +167,21 @@ pub fn compare(
     }
     let model = read(model, maximum_bytes)?;
     let baseline = read(baseline, maximum_bytes)?;
-    if model.len() != baseline.len() || model.keys().any(|k| !baseline.contains_key(k)) {
+    if model.len() != baseline.len() {
         return Err(
             "the lineages scored different observation sets; a prequential comparison needs the same real observations".into(),
         );
     }
-    let mut rows: Vec<(&Scored, &Scored)> = model.iter().map(|(k, m)| (m, &baseline[k])).collect();
-    rows.sort_by_key(|(m, _)| m.clock_ns);
     let mut training = 0u64;
     let mut holdout = 0u64;
     let mut sum = 0.0f64;
     let mut running_maximum = f64::NEG_INFINITY;
     let mut by_kind: BTreeMap<String, KindSummary> = BTreeMap::new();
-    for (m, b) in rows {
-        if m.clock_ns != b.clock_ns || m.kind != b.kind {
-            return Err("joined observation differs in time or kind between lineages".into());
+    for (m, b) in model.into_iter().zip(baseline) {
+        if m.identity != b.identity || m.clock_ns != b.clock_ns || m.kind != b.kind {
+            return Err(
+                "lineages differ in scored observation identity, order, time or kind".into(),
+            );
         }
         if m.clock_ns < split_ns {
             training += 1;
@@ -142,17 +191,17 @@ pub fn compare(
         holdout += 1;
         sum += difference;
         running_maximum = running_maximum.max(sum);
-        let entry = by_kind.entry(m.kind.clone()).or_insert(KindSummary {
+        let entry = by_kind.entry(m.kind).or_insert(KindSummary {
             observations: 0,
             log_likelihood_ratio: 0.0,
         });
         entry.observations += 1;
         entry.log_likelihood_ratio += difference;
+        if !sum.is_finite() || !entry.log_likelihood_ratio.is_finite() {
+            return Err("prequential log likelihood ratio overflow".into());
+        }
     }
-    if !sum.is_finite() {
-        return Err("prequential log likelihood ratio overflow".into());
-    }
-    let threshold = (1.0 / alpha).ln();
+    let threshold = -alpha.ln();
     let running_maximum = if holdout == 0 { 0.0 } else { running_maximum };
     Ok(Comparison {
         semantics: mm_core::learning::PREDICTION_SEMANTICS,
@@ -163,13 +212,127 @@ pub fn compare(
         holdout_observations: holdout,
         holdout_log_likelihood_ratio: sum,
         holdout_running_maximum: running_maximum,
-        rejects_baseline: holdout > 0 && running_maximum >= threshold,
+        crosses_nominal_threshold: holdout > 0 && running_maximum >= threshold,
+        prospective_contract_verified: false,
+        rejects_baseline: false,
         by_kind,
         caveats: vec![
-            "Ville test of the baseline as the true observation law; it never proves the model true".into(),
-            "covers only observations both lineages scored; unscored, gap or duplicate observations are outside it".into(),
+            "Diagnostic only: raw scores do not verify Core WAL provenance, a prospective split, frozen model choices, or complete common likelihood coverage.".into(),
+            "A nominal threshold crossing is not a baseline rejection; unscored observations and gaps are outside the comparison.".into(),
             "public-market scores qualify no own-order component; own-order components need real own orders".into(),
             "no future loss bound or economic permission follows".into(),
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::{
+        input::{Frame, JointFrame},
+        joint::controller::fingerprint,
+    };
+    use serde_json::json;
+    use std::io::Write;
+
+    fn score(sequence: u64, receive_ns: u64, log_likelihood: f64) -> Value {
+        let observation = JointFrame {
+            observation: JointObservation::NoMessage {
+                receive_ns,
+                coverage_complete: true,
+            },
+            flow_id: "wait".into(),
+            support: Default::default(),
+            maximum_market_age_ns: 1,
+        };
+        json!({"kind":"prediction_scored", "schema":1, "seq":sequence,
+            "before_sequence":sequence - 1, "clock_ns":20,
+            "semantics":mm_core::learning::PREDICTION_SEMANTICS,
+            "observation_kind":"covered_no_message",
+            "observation_sha256":fingerprint(&(&observation, None::<Frame>)).unwrap(),
+            "observation":observation, "canonical_frame":null, "log_likelihood":log_likelihood})
+    }
+
+    fn log(rows: &[Value]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for row in rows {
+            writeln!(file, "{row}").unwrap();
+        }
+        file
+    }
+
+    fn batch(records: &[Value]) -> Value {
+        use crate::learning_store::CoreWatermark;
+        let from: Option<CoreWatermark> = None;
+        let through = CoreWatermark {
+            sequence: 3,
+            chain_hash: "a".repeat(64),
+        };
+        let sha256 = fingerprint(&(&from, &through, records)).unwrap();
+        json!({"kind":"core_batch","schema":1,"from":from,"through":through,"records":records,"sha256":sha256})
+    }
+
+    #[test]
+    fn reads_all_batched_scores_without_hash_reordering_tied_clocks() {
+        let mut rows = [score(2, 11, 0.0), score(3, 12, 0.0)];
+        // Put the larger hash first. Its negative increment must be applied
+        // before the positive increment (which alone would cross the threshold).
+        rows.sort_by(|a, b| {
+            b["observation_sha256"]
+                .as_str()
+                .cmp(&a["observation_sha256"].as_str())
+        });
+        for (offset, row) in rows.iter_mut().enumerate() {
+            row["seq"] = json!(offset + 2);
+            row["before_sequence"] = json!(offset + 1);
+        }
+        let baseline = log(&rows);
+        rows[0]["log_likelihood"] = json!(-5.0);
+        rows[1]["log_likelihood"] = json!(6.0);
+        let model = log(&[batch(&rows)]);
+        let result = compare(model.path(), baseline.path(), 20, 0.01, 4096).unwrap();
+        assert_eq!(result.holdout_observations, 2);
+        assert_eq!(result.holdout_running_maximum, 1.0);
+        assert!(!result.crosses_nominal_threshold);
+    }
+
+    #[test]
+    fn threshold_crossing_is_not_statistical_qualification() {
+        let model = log(&[score(3, 11, 8.0)]);
+        let baseline = log(&[score(2, 11, 0.0)]);
+        let result = compare(model.path(), baseline.path(), 20, 0.01, 4096).unwrap();
+        assert!(result.crosses_nominal_threshold);
+        assert!(!result.prospective_contract_verified);
+        assert!(!result.rejects_baseline);
+        let tiny = compare(model.path(), baseline.path(), 20, f64::from_bits(1), 4096).unwrap();
+        assert!(tiny.threshold.is_finite());
+    }
+
+    #[test]
+    fn refuses_reordered_malformed_and_misidentified_scores() {
+        let baseline = log(&[score(2, 11, 0.0), score(3, 12, 0.0)]);
+        let reversed_observations = log(&[score(2, 12, 0.0), score(3, 11, 0.0)]);
+        let reversed_sequences = log(&[score(3, 11, 0.0), score(2, 12, 0.0)]);
+        let mut tampered = score(2, 11, 0.0);
+        tampered["observation_sha256"] = json!("0".repeat(64));
+        let wrong_hash = log(&[tampered, score(3, 12, 0.0)]);
+        let mut kind_mismatch = score(2, 11, 0.0);
+        kind_mismatch["observation_kind"] = json!("public_arrival");
+        let wrong_kind = log(&[kind_mismatch, score(3, 12, 0.0)]);
+        let mut malformed = log(&[score(2, 11, 0.0), score(3, 12, 0.0)]);
+        writeln!(malformed, "{{").unwrap();
+        let mut edited_batch = batch(&[score(2, 11, 0.0), score(3, 12, 0.0)]);
+        edited_batch["records"][0]["log_likelihood"] = json!(8.0);
+        let forged_batch = log(&[edited_batch]);
+        for model in [
+            reversed_observations,
+            reversed_sequences,
+            wrong_hash,
+            wrong_kind,
+            malformed,
+            forged_batch,
+        ] {
+            assert!(compare(model.path(), baseline.path(), 20, 0.01, 4096).is_err());
+        }
+    }
 }

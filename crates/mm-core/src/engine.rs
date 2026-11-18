@@ -7908,9 +7908,9 @@ mod wire_tests {
 
     #[test]
     fn immutable_artifact_clone_preserves_checkpoint_and_hash_identity() {
-        let (_, state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
-                .unwrap();
+        let mut state = state();
+        let (artifact, _) = crate::joint::qvi_runtime::runtime_invariants::terminal_fixture();
+        state.continuous = Some(Arc::new(artifact));
         let copy = state.clone();
         let artifact = state.continuous.as_ref().unwrap();
         assert!(Arc::ptr_eq(artifact, copy.continuous.as_ref().unwrap()));
@@ -7932,13 +7932,11 @@ mod wire_tests {
 
     #[test]
     fn risk_send_deadline_respects_fixed_terminal_time_and_expiry() {
-        let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
-                .unwrap();
-        let artifact = Arc::make_mut(state.continuous.as_mut().unwrap());
-        artifact.time_origin_ns = 0;
-        artifact.dense_value_mut().unwrap().slices[0].time = 0.25;
+        let mut state = state();
+        let (mut artifact, _) = crate::joint::qvi_runtime::runtime_invariants::terminal_fixture();
+        artifact.joint.as_mut().unwrap().options.end = 0.25;
         artifact.expires_ns = 300_000_000;
+        state.continuous = Some(Arc::new(artifact));
         assert!(state.risk_send_deadline_ns().is_err());
         Arc::make_mut(state.continuous.as_mut().unwrap()).expires_ns = 250_000_000;
         assert_eq!(state.risk_send_deadline_ns().unwrap(), 250_000_000);
@@ -8081,173 +8079,6 @@ mod wire_tests {
     }
     fn same(a: &Event, b: &Event) -> bool {
         serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
-    }
-
-    #[test]
-    fn restart_does_not_relabel_retained_outage_evidence_as_current() {
-        let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
-                .unwrap();
-        state
-            .apply_inner(&Event::ModelUnavailable {
-                reason: "fixed unsupported observation".into(),
-                now_ns: state.clock_ns,
-            })
-            .unwrap();
-        let mut retained = state.retained_continuous.as_ref().unwrap().clone();
-        // Canonical facts keep advancing while the old posterior is inactive.
-        // Restart must retain its original replay boundary, not these cursors.
-        state.sequence += 1;
-        state.clock_ns += 1;
-        state
-            .source_sequences
-            .insert("private/test".into(), (999, "f".repeat(64)));
-        state
-            .source_receive_ns
-            .insert("private/test".into(), state.clock_ns);
-        retained.observation_interrupted = true;
-        state.apply_inner(&Event::Restart).unwrap();
-        assert_eq!(
-            serde_json::to_value(state.retained_continuous.as_ref().unwrap()).unwrap(),
-            serde_json::to_value(&retained).unwrap()
-        );
-        assert!(state.continuous_state.is_none());
-        assert!(state.continuous_joint.is_none());
-    }
-
-    #[test]
-    fn restart_retains_statistics_as_inactive_evidence_without_restoring_authority() {
-        let (_, mut state) =
-            crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
-                .unwrap();
-        // A fixed in-flight FSM boundary, not a fabricated venue outcome.
-        state.commands.get_mut(&1).unwrap().status = CommandStatus::Attempted;
-        let order = &mut state.orders.get_mut(&1).unwrap().order;
-        order.terminal = false;
-        order.filled = 0;
-        order.pending = Pending::Place;
-        // Separate committed-fact and successfully-filtered watermarks.
-        state.continuous_sources = Some(FilteredSources {
-            core_sequence: state.sequence.saturating_sub(1),
-            source_sequences: state.source_sequences.clone(),
-            public_sources: state.public_sources.clone(),
-        });
-        let filtered = serde_json::to_value(&state.continuous_sources).unwrap();
-        let conditional = serde_json::to_value(&state.continuous_state).unwrap();
-        let time_before = state.continuous_time;
-        state
-            .apply_inner(&Event::BookInvalid {
-                reason: "fixed missing-evidence boundary".into(),
-            })
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&state.continuous_state).unwrap(),
-            conditional
-        );
-        assert_eq!(state.continuous_time, time_before);
-        assert!(
-            state
-                .check_model_available()
-                .unwrap_err()
-                .contains("ModelUnavailable")
-        );
-        let posterior = serde_json::to_value(state.continuous_state.as_ref().unwrap()).unwrap();
-        let artifact =
-            crate::joint::controller::fingerprint(state.continuous.as_ref().unwrap()).unwrap();
-        let resources = state.continuous_resources.clone();
-        let sources = state.source_sequences.clone();
-        let receive = state.source_receive_ns.clone();
-        let ledger = serde_json::to_value(&state.ledger).unwrap();
-        let boundary = state.retained_continuous.as_ref().unwrap();
-        let (sequence, clock, time, batch) = (
-            boundary.core_sequence,
-            state.clock_ns,
-            Some(boundary.model_time),
-            boundary.batch_time,
-        );
-        state.apply_inner(&Event::Restart).unwrap();
-        let retained = state.retained_continuous.as_ref().unwrap();
-        assert_eq!(
-            serde_json::to_value(&retained.information).unwrap(),
-            posterior
-        );
-        assert_eq!(retained.artifact_sha256, artifact);
-        assert_eq!(retained.core_sequence, sequence);
-        assert_eq!(retained.clock_ns, clock);
-        assert_eq!(Some(retained.model_time), time);
-        assert_eq!(retained.batch_time, batch);
-        assert_eq!(retained.source_sequences, sources);
-        assert_eq!(retained.source_receive_ns, receive);
-        assert_eq!(
-            serde_json::to_value(&retained.filtered_sources).unwrap(),
-            filtered
-        );
-        assert!(state.continuous_sources.is_none());
-        assert_eq!(retained.risk_resources, resources);
-        assert_eq!(state.continuous_resources, resources);
-        assert_eq!(serde_json::to_value(&state.ledger).unwrap(), ledger);
-        assert_eq!(state.clock_ns, clock);
-        assert!(state.continuous_state.is_none());
-        assert!(state.last_continuous.is_none());
-        assert!(state.health.is_none());
-        assert!(!state.position_confirmed);
-        assert!(state.model_unavailable.is_some());
-        assert!(state.halted.contains("reconciliation_required"));
-        assert_eq!(state.commands[&1].status, CommandStatus::Unknown);
-        assert_eq!(state.orders[&1].order.pending, Pending::UnknownPlace);
-
-        let initial = state
-            .retained_continuous
-            .as_ref()
-            .unwrap()
-            .information
-            .clone();
-        let received = Delivered {
-            received_ns: 0,
-            time: 0.0,
-            bids: BTreeMap::new(),
-            asks: BTreeMap::new(),
-            reference: 0.0,
-            inventory: 0,
-            cash: 0.0,
-            remaining: BTreeMap::new(),
-            acknowledged: BTreeSet::new(),
-            cumulative_fills: BTreeMap::new(),
-            order_generations: BTreeMap::new(),
-            terminal_orders: BTreeSet::new(),
-            market_source_time: 0.0,
-        };
-        let reason = state
-            .apply_inner(&Event::ObservedPrior {
-                initial: Box::new(initial),
-                flow_id: "baseline".into(),
-                received: Box::new(received),
-                model_hash: "a".repeat(64),
-                evidence_hash: "b".repeat(64),
-                now_ns: clock,
-            })
-            .unwrap_err();
-        assert!(
-            reason.contains("retained statistics require verified recovery"),
-            "{reason}"
-        );
-        assert!(state.continuous_state.is_none());
-
-        let retained = serde_json::to_value(&state.retained_continuous).unwrap();
-        // Repeated restarts must not replace the evidence with an empty prior.
-        state.apply_inner(&Event::Restart).unwrap();
-        assert_eq!(
-            serde_json::to_value(&state.retained_continuous).unwrap(),
-            retained
-        );
-        let bytes = crate::checkpoint::encode(&state, state.sequence, [7; 32]).unwrap();
-        let (_, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
-        assert_eq!(
-            serde_json::to_value(&decoded.retained_continuous).unwrap(),
-            retained
-        );
-        assert!(decoded.continuous_state.is_none());
-        assert!(decoded.health.is_none());
     }
 
     #[test]

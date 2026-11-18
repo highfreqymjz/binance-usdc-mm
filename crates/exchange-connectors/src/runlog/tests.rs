@@ -167,6 +167,7 @@ fn reason_and_category_codes_are_stable() {
         "latency_receive_to_ack",
         "latency_receive_to_private",
         "latency_receive_to_reconciled",
+        "operational_rates",
     ];
     let table: Vec<&str> = REASON_CODES.iter().map(|(_, c)| *c).collect();
     assert_eq!(table, expected);
@@ -517,9 +518,12 @@ fn latency_windows_report_stage_quantiles() {
     let mut latency = Latency::new(10_000);
     latency.record(Stage::EvidenceAppend, 5_000);
     latency.flush(&log);
-    latency.flush(&log); // empty window emits nothing
+    latency.flush(&log); // empty window emits no stage samples
     guard.finish(Duration::from_secs(5)).unwrap();
-    let kept = lines(t.path());
+    let kept: Vec<_> = lines(t.path())
+        .into_iter()
+        .filter(|entry| entry.reason != Reason::OperationalRates)
+        .collect();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].reason, Reason::LatencyEvidenceAppend);
     assert_eq!(kept[0].values["count"], 1);
@@ -547,7 +551,10 @@ fn latency_windows_report_ingress_batches_and_wal_commits() {
     latency.record_batch(0);
     latency.flush(&log); // nothing drained: no batch record
     guard.finish(Duration::from_secs(5)).unwrap();
-    let kept = lines(t.path());
+    let kept: Vec<_> = lines(t.path())
+        .into_iter()
+        .filter(|entry| entry.reason != Reason::OperationalRates)
+        .collect();
     assert_eq!(
         kept.len(),
         2,

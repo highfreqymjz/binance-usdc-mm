@@ -96,6 +96,9 @@ pub fn binance_clock_offset(sent_ms: u64, received_ms: u64, body: &[u8]) -> Resu
 pub fn check_binance_clock(offset: (i64, i64), server_uncertainty_ms: u64) -> Result<()> {
     let bound = i64::try_from(server_uncertainty_ms).map_err(|_| "uncertainty overflow")?;
     let (lower, upper) = offset;
+    if lower > upper {
+        return Err("inverted server clock offset interval".into());
+    }
     if lower < -bound || upper > bound {
         return Err(format!(
             "server clock offset {lower}..{upper} ms exceeds server_uncertainty_ms {bound}"
@@ -518,18 +521,27 @@ impl Client {
         self.egress.observe("rest", host, path, status)?;
         let retry_after_seconds = response
             .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok());
-        let counters = response
-            .headers()
+            .get_all("retry-after")
             .iter()
-            .filter_map(|(name, value)| {
-                let name = name.as_str().to_ascii_lowercase();
-                counter_window_ms(&name)?;
-                Some((name, value.to_str().ok()?.trim().parse::<u64>().ok()?))
-            })
-            .collect();
+            .filter_map(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .max();
+        // Repeated valid headers must not lower the debit just because a
+        // smaller value happened to arrive later in the same response.
+        let mut counters = BTreeMap::<String, u64>::new();
+        for (name, value) in response.headers() {
+            let name = name.as_str();
+            if counter_window_ms(name).is_some()
+                && let Some(used) = value
+                    .to_str()
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                counters
+                    .entry(name.into())
+                    .and_modify(|n| *n = (*n).max(used))
+                    .or_insert(used);
+            }
+        }
         let body = response
             .body_mut()
             .with_config()
@@ -817,6 +829,29 @@ mod egress_tests {
         assert_eq!(counter_window_ms("x-mbx-used-weight-1m"), Some(60_000));
         assert_eq!(counter_window_ms("x-mbx-used-weight-1x"), None);
         assert_eq!(counter_window_ms("x-mbx-used-weight-0m"), None);
+    }
+
+    #[test]
+    fn repeated_rate_headers_never_shorten_cooldown_or_lower_usage() {
+        for headers in [
+            "Retry-After: 33\r\nRetry-After: 1\r\nX-MBX-USED-WEIGHT-1M: 2345\r\nx-mbx-used-weight-1m: 1\r\n",
+            "Retry-After: 1\r\nRetry-After: 33\r\nX-MBX-USED-WEIGHT-1M: 1\r\nx-mbx-used-weight-1m: 2345\r\n",
+        ] {
+            let edge = edge(Venue::Binance, 429, headers);
+            let response = edge
+                .client
+                .query(Query::Instruments, "BTCUSDC", None, 0, None)
+                .unwrap();
+            assert_eq!(response.throttle().unwrap().retry_after_ms, Some(33_000));
+            assert_eq!(response.counters["x-mbx-used-weight-1m"], 2345);
+        }
+    }
+
+    #[test]
+    fn inverted_server_time_interval_never_passes_the_clock_gate() {
+        assert!(check_binance_clock((2, -2), 10).is_err());
+        assert!(check_binance_clock((-2, 2), 10).is_ok());
+        assert!(check_binance_clock((2, 2), 10).is_ok());
     }
 
     fn reply(status: u16, body: &str, retry: Option<u64>) -> Response {

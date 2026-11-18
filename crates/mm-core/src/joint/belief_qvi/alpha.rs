@@ -50,6 +50,12 @@ fn strip_audits(p: &mut JointPosterior, prefix: usize) {
 fn branch_key(branch: &JointBranch, prefix: usize, erase_hidden: bool) -> Result<Vec<u8>> {
     let mut b = branch.clone();
     b.mass = 1.0;
+    b.pending.retain(pending_notification_unresolved);
+    // Match the live filter's phase-type quotient so alpha rows that reach
+    // the same sufficient atom contribute to the same destination index.
+    for pending in &mut b.pending {
+        pending.occurred_at = 0.0;
+    }
     if erase_hidden {
         b.state.coordinates[..prefix].fill(0.0);
         b.theta.masses.fill(0.0);
@@ -610,7 +616,10 @@ impl JointKernel<'_> {
 impl qvi::AlphaInformationModel for JointKernel<'_> {
     type Chart = JointAlphaChart;
     fn version(&self) -> Result<String> {
-        qvi::SparseInformationModel::version(self)
+        super::super::controller::fingerprint(&(
+            "joint-alpha-phase-quotient-v2",
+            qvi::SparseInformationModel::version(self)?,
+        ))
     }
     fn basis_len(&self, chart: &Self::Chart) -> Result<usize> {
         Ok(chart.atoms.len())

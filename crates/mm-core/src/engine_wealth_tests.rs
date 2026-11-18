@@ -1,6 +1,5 @@
 //! Review P10 (wealth): the risk mandate is measured on trading results,
-//! the fee gate on the leg a quote adds, and kernel time in integer
-//! nanoseconds.
+//! and kernel time is measured in integer nanoseconds.
 use super::*;
 
 fn state() -> State {
@@ -187,78 +186,6 @@ fn a_frame_after_three_hours_matches_its_delivery_clock() {
             frame.validate(8).unwrap_or_else(|e| panic!("{ns}: {e}"));
         }
     }
-}
-
-/// The example BTCUSDC book at 100000.0 / 100000.5 (tick 0.5), maker
-/// `maker` and taker 4 bp, the default 0.1 bp margin, inventory `position`.
-fn gated(maker: i64, position: i64) -> State {
-    let mut s = state();
-    let fees = s.config.contract.fee_schedule.as_mut().unwrap();
-    fees.maker_fee_millibp = maker;
-    fees.taker_fee_millibp = 4_000;
-    s.book.bids = [(1_000_000i64, 10i64)].into_iter().collect();
-    s.book.asks = [(1_000_005i64, 10i64)].into_iter().collect();
-    s.ledger.position = position;
-    s
-}
-fn post(side: i8, price: i64, lots: i64) -> Action {
-    Action::Post {
-        key: crate::joint::market::OrderKey {
-            id: 1,
-            generation: 1,
-        },
-        side,
-        price,
-        lots,
-    }
-}
-
-/// Review P10 (fee gate): a passive sell at the ask that reduces a long
-/// pays one maker fee, not a round trip, and beats exiting at the bid
-/// (half spread plus taker fee). Maker 0 (Binance USDC), a 2 bp maker
-/// a signed maker fee and a rebate all admit it; the same sell opening a short does
-/// not pass the round-trip gate, nor one larger than the long.
-#[test]
-fn a_passive_reduce_pays_its_own_leg_not_a_round_trip() {
-    for maker in [0, 2_000, -500] {
-        let mut s = gated(maker, 2);
-        s.config.fee_gate.adverse_selection = Some(crate::joint::adverse_selection::GateTable {
-            estimate_sha256: "a".repeat(64),
-            bins: crate::joint::adverse_selection::GateBins {
-                imbalance_permille: vec![],
-                spread_cap: 10,
-            },
-            cells: [-1, 1]
-                .into_iter()
-                .flat_map(|side| {
-                    (1..=10).map(
-                        move |spread_ticks| crate::joint::adverse_selection::GateCell {
-                            side,
-                            level_ticks: 0,
-                            spread_ticks,
-                            imbalance_bin: 0,
-                            lower_millibp: 0,
-                        },
-                    )
-                })
-                .collect(),
-        });
-        s.fee_gate(&post(-1, 200_001, 2))
-            .unwrap_or_else(|e| panic!("maker {maker}: {e}"));
-        // Bigger than the inventory: may open a short, round-trip gate,
-        // which a one-tick spread fails unless a rebate beats the margin.
-        assert_eq!(
-            s.fee_gate(&post(-1, 200_001, 3)).is_ok(),
-            maker + 100 < 0,
-            "{maker}"
-        );
-        // Through the bid: not passive.
-        assert!(s.fee_gate(&post(-1, 200_000, 1)).is_err(), "{maker}");
-    }
-    let flat = gated(0, 0);
-    assert!(flat.fee_gate(&post(-1, 200_001, 1)).is_err());
-    // A buy adds to the long: the round-trip gate as before.
-    assert!(gated(0, 2).fee_gate(&post(1, 200_000, 1)).is_err());
 }
 
 fn health(equity: i128, position_equity: Option<i128>) -> AccountHealth {
@@ -510,6 +437,7 @@ fn reconciled(s: &mut State, position_equity: Option<i128>) {
             wall_time_ns: Some(0),
             valid_until_ns: Some(10),
             clock_offset_ms: Some((0, 0)),
+            accounting_time_policy: None,
             rate_limits: BTreeMap::new(),
         },
     );
@@ -697,113 +625,6 @@ fn admission_judges_an_isolated_position_on_its_own_equity() {
     // The same account under cross margin is admitted on its equity.
     reconciled(&mut s, None);
     s.check_risk(1).unwrap();
-}
-
-fn resting(side: i64, quantity: i64, filled: i64) -> ManagedOrder {
-    let mut order = Order::new(side, quantity).unwrap();
-    order.filled = filled;
-    order.pending = Pending::None;
-    ManagedOrder {
-        order,
-        generation: 1,
-        price: 1_000_005,
-        reduce_only: false,
-    }
-}
-
-/// Review P10 (fee gate): a quote counts as reducing only while it and
-/// every other live order on its side together stay within the inventory.
-/// Long 2 with a 1-lot sell already resting: one more lot at the ask is a
-/// reduction; two more could open a short and face the round-trip gate
-/// (maker 0, margin 0.1 bp, one-tick spread: refused).
-#[test]
-fn other_live_orders_on_the_side_count_against_the_inventory() {
-    let mut s = gated(0, 2);
-    s.orders.insert(9, resting(-1, 1, 0));
-    s.fee_gate(&post(-1, 200_001, 1)).unwrap();
-    assert!(s.fee_gate(&post(-1, 200_001, 2)).is_err());
-    // A resting buy is on the other side and does not count.
-    s.orders.insert(8, resting(1, 5, 0));
-    s.fee_gate(&post(-1, 200_001, 1)).unwrap();
-}
-
-/// An amendment is judged on what it leaves open: a 3-lot sell with 2
-/// lots filled, amended at 3 lots, has 1 lot left, a reduction of a 1-lot
-/// long. Raised to 4 lots it could open a short: round-trip gate.
-#[test]
-fn an_amendment_reduces_by_its_unfilled_remainder() {
-    let mut s = gated(0, 1);
-    s.orders.insert(5, resting(-1, 3, 2));
-    let amend = |total_lots| Action::Amend {
-        key: crate::joint::market::OrderKey {
-            id: 5,
-            generation: 1,
-        },
-        new_generation: 2,
-        price: 200_001,
-        total_lots,
-    };
-    s.fee_gate(&amend(3)).unwrap();
-    assert!(s.fee_gate(&amend(4)).is_err());
-}
-
-/// The reducing leg in exact arithmetic, independent of the kernel's
-/// integers: passive, and worth more against the mid after its own maker
-/// fee and margin than taking the touch (half spread plus taker fee).
-fn reducing_leg_is_worth_it(side: i128, price: i128, bid: i128, ask: i128, s: &State) -> bool {
-    let fees = s.config.contract.fee_schedule.as_ref().unwrap();
-    let rate = 10_000_000i128;
-    let fee = i128::from(fees.maker_fee_millibp + s.config.fee_gate.safety_margin_millibp);
-    let taker = i128::from(fees.taker_fee_millibp);
-    let passive = if side > 0 { price < ask } else { price > bid };
-    let touch = if side > 0 { ask } else { bid };
-    // All terms times 2 * rate: side*(mid - p) - fee*p > -(ask-bid)/2 - taker*touch.
-    passive
-        && side * (bid + ask - 2 * price) * rate - 2 * fee * price
-            > -(ask - bid) * rate - 2 * taker * touch
-}
-
-/// Review P10 (fee gate): on both sides, at every price within 60 ticks of
-/// a one-tick and a wide book, for maker fees of zero (Binance USDC),
-/// positive and negative, the gate admits a reducing quote exactly when
-/// the leg is worth more than exiting at the touch; and the same quote
-/// with no inventory to reduce is never admitted more easily.
-#[test]
-fn the_reducing_gate_follows_its_inequality_for_zero_positive_and_negative_fees() {
-    for maker in [0, 2_000, 5_000, -50, -500, -3_000] {
-        for (bid, ask) in [(1_000_000i64, 1_000_005i64), (1_000_000, 1_000_100)] {
-            for side in [1i8, -1] {
-                let mut s = gated(maker, -3 * i64::from(side));
-                s.book.bids = [(bid, 10i64)].into_iter().collect();
-                s.book.asks = [(ask, 10i64)].into_iter().collect();
-                let mut flat = s.clone();
-                flat.ledger.position = 0;
-                for ticks in (bid / 5 - 60)..=(ask / 5 + 60) {
-                    let admitted = s.fee_gate(&post(side, ticks, 3)).is_ok();
-                    assert_eq!(
-                        admitted,
-                        reducing_leg_is_worth_it(
-                            i128::from(side),
-                            i128::from(ticks) * 5,
-                            i128::from(bid),
-                            i128::from(ask),
-                            &s
-                        ),
-                        "maker {maker} book {bid}/{ask} side {side} price {ticks}"
-                    );
-                    // Opening is never easier than reducing at a passive price.
-                    let passive = if side > 0 {
-                        ticks * 5 < ask
-                    } else {
-                        ticks * 5 > bid
-                    };
-                    if passive && flat.fee_gate(&post(side, ticks, 3)).is_ok() {
-                        assert!(admitted, "maker {maker} side {side} price {ticks}");
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// The replay event path consumes the same persistent budget as live apply;

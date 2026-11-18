@@ -1139,6 +1139,7 @@ pub fn score(
     plan: &QualificationPlan,
 ) -> Result<Vec<Score>> {
     if dataset.format != FORMAT
+        || dataset.maturity_ns == 0
         || !(0.0 < holdout_fraction && holdout_fraction < 1.0)
         || plan.minimum_train_samples == 0
         || plan.minimum_holdout_samples == 0
@@ -1152,6 +1153,18 @@ pub fn score(
         BTreeMap::new();
     let mut identities = BTreeSet::new();
     for observation in &dataset.observations {
+        if observation.proposal_sequence == 0
+            || observation.proposal_sequence > dataset.last_sequence
+            || observation.mature_ns > dataset.last_clock_ns
+            || observation
+                .decision_ns
+                .checked_add(dataset.maturity_ns)
+                .is_none_or(|earliest| observation.mature_ns < earliest)
+        {
+            return Err(
+                "action evidence maturity or proposal lies outside the declared Core cut".into(),
+            );
+        }
         if let Some(predictor) = &observation.pre_action_predictor {
             predictor.validate()?;
             if predictor.artifact_sha256 != observation.source_artifact_sha256
@@ -1253,7 +1266,6 @@ pub fn score(
             }
         }
         if !identities.insert(observation.proposal_sequence)
-            || observation.mature_ns < observation.decision_ns
             || observation.mature_mark_atoms <= 0
             || observation.expires_ns <= observation.decision_ns
             || observation.command_ids.is_empty()
@@ -1392,6 +1404,10 @@ mod tests {
             support_sha256: "5".repeat(64),
             decision_state_sha256: "6".repeat(64),
             frozen_proposal_sha256: "7".repeat(64),
+            pre_action_predictor: None,
+            selected_action_forecast: ActionForecast::Unavailable {
+                reason: "no selected forecast in test fixture".into(),
+            },
             proposal_sequence: sequence,
             decision_ns,
             expires_ns: decision_ns + 5,
@@ -1494,6 +1510,27 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[test]
+    fn scoring_rejects_immature_labels_and_labels_outside_the_core_cut() {
+        let valid = row(100, 998, 1000);
+        assert!(score(&dataset(vec![valid.clone()]), 0.5, &plan()).is_ok());
+        let mut missing_horizon = dataset(vec![valid.clone()]);
+        missing_horizon.maturity_ns = 0;
+        assert!(score(&missing_horizon, 0.5, &plan()).is_err());
+        for invalid in [
+            row(1, 10, 11),    // Before the declared maturity horizon.
+            row(1, 999, 1001), // After the final Core clock.
+            row(101, 10, 12),  // Beyond the final Core sequence.
+            row(0, 10, 12),    // Not a committed proposal sequence.
+        ] {
+            assert!(score(&dataset(vec![invalid]), 0.5, &plan()).is_err());
+        }
+        let mut overflowing = dataset(vec![valid]);
+        overflowing.observations[0].decision_ns = u64::MAX - 1;
+        overflowing.observations[0].mature_ns = u64::MAX;
+        overflowing.last_clock_ns = u64::MAX;
+        assert!(score(&overflowing, 0.5, &plan()).is_err());
     }
     #[test]
     fn bounded_proper_scores_reject_invalid_probabilities() {

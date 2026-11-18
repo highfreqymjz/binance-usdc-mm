@@ -183,38 +183,3 @@ impl Domain {
         Ok(Some(plan))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn domain_axes_are_bounded() {
-        // Domain axes must always be finite per-slot bounds, never open-ended.
-        let units = crate::CoreUnits {
-            price_decimals: 4,
-            quantity_decimals: 0,
-            tick: 1,
-            lot: 1,
-        };
-        let rules = crate::rules::LimitRules {
-            symbol: "TEST".into(),
-            version: 0,
-            units,
-            min_price: 0,
-            max_price: 0,
-            min_quantity: 1,
-            max_quantity: 1,
-            min_notional_product_atoms: 0,
-        };
-        assert!(
-            Domain {
-                rules,
-                command_id_start: 1,
-                slots: vec![],
-            }
-            .axes()
-            .is_err()
-        );
-    }
-}

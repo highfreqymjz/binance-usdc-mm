@@ -1129,6 +1129,7 @@ mod path_risk_tests {
         }
     }
     fn prove(
+        contract: &PathRiskContract,
         flow: &crate::joint::belief_qvi::FlowSpec,
         state: &PathRiskState,
         end: f64,
@@ -1147,21 +1148,32 @@ mod path_risk_tests {
                 }),
                 initial: state,
                 end_seconds: end,
-                contract: None,
+                contract: Some(contract),
             },
         )
         .unwrap()
     }
     #[test]
     fn stationary_whole_path_proof_preserves_clear_and_exact_resource_boundaries() {
-        let c = contract();
+        let mut c = contract();
+        c.isolated_margin = Some(IsolatedMarginLaw {
+            brackets: vec![Bracket {
+                floor: 0,
+                cap: 10_000,
+                rate_numerator: 1,
+                rate_denominator: 100,
+                cumulative: 0,
+            }],
+            price_atoms_per_tick: 1,
+            notional_multiplier: 1,
+        });
         let flow = stationary_flow();
         let mut i = initial();
         i.wealth = PathInterval::point(80.0); // exactly the authorized loss/floor
         i.quantity_atoms = 1;
         let mut s = PathRiskState::new(&c, i.clone()).unwrap();
         assert_eq!(s.status(), PathRiskStatus::Clear);
-        let proof = prove(&flow, &s, 1.0).unwrap();
+        let proof = prove(&c, &flow, &s, 1.0).unwrap();
         s.advance_enclosed_segment(&c, &proof).unwrap();
         assert_eq!(s.status(), PathRiskStatus::Clear);
         assert_eq!(s.holding_age_seconds, Some(PathInterval::point(1.0)));
@@ -1169,7 +1181,7 @@ mod path_risk_tests {
         assert!(!s.continuous_path_unknown);
         i.quantity_atoms = 5;
         let mut s = PathRiskState::new(&c, i).unwrap();
-        let proof = prove(&flow, &s, 1.0).unwrap();
+        let proof = prove(&c, &flow, &s, 1.0).unwrap();
         s.advance_enclosed_segment(&c, &proof).unwrap();
         assert_eq!(s.exposure_atom_seconds, Some(PathInterval::point(5.0)));
         assert_eq!(s.first_hits.len(), 1);
@@ -1180,7 +1192,7 @@ mod path_risk_tests {
         let c = contract();
         let s = PathRiskState::new(&c, initial()).unwrap();
         let flow = stationary_flow();
-        let proof = prove(&flow, &s, 1.0).unwrap();
+        let proof = prove(&c, &flow, &s, 1.0).unwrap();
         let mut changed = s.clone();
         changed
             .apply_physical_jump(&c, 0, PathInterval::point(-1.0), None)
@@ -1192,18 +1204,22 @@ mod path_risk_tests {
         unknown
             .advance_segment(&c, 0.5, PathInterval::point(0.0))
             .unwrap();
-        let continuation = prove(&flow, &unknown, 1.0).unwrap();
-        unknown.advance_enclosed_segment(&c, &continuation).unwrap();
+        assert!(prove(&c, &flow, &unknown, 1.0).is_none());
         assert_eq!(unknown.status(), PathRiskStatus::Unknown);
         let mut diffusion = flow.clone();
         diffusion.variance[0].intercept = -100.0;
         diffusion.variance[0].coefficients[0] = 1.0;
         assert_eq!(diffusion.variance[0].at(&[100.0]).unwrap(), 0.0);
-        assert!(prove(&diffusion, &s, 1.0).is_none());
+        assert!(prove(&c, &diffusion, &s, 1.0).is_none());
         let mut cash = flow;
         cash.drift[0].intercept = 1.0;
         cash.wealth_rate[0].coefficients[0] = 1.0;
-        assert!(prove(&cash, &s, 1.0).is_none());
+        // The model supplies a deterministic clock and a cash rate of
+        // 100 + t. The wealth tube must cover its exact integral, 100.5.
+        let cash_witness = prove(&c, &cash, &s, 1.0).unwrap();
+        let endpoint = cash_witness.endpoint_wealth();
+        assert!(endpoint.lower <= 200.5 && endpoint.upper >= 200.5);
+        assert!(cash_witness.endpoint_margin().is_none());
     }
     #[test]
     fn affine_wealth_crossing_is_retained_and_does_not_prove_margin() {
@@ -1213,7 +1229,7 @@ mod path_risk_tests {
         let mut s = PathRiskState::new(&c, i).unwrap();
         let mut flow = stationary_flow();
         flow.drift[0].intercept = -25.0;
-        let proof = prove(&flow, &s, 1.0).unwrap();
+        let proof = prove(&c, &flow, &s, 1.0).unwrap();
         s.advance_enclosed_segment(&c, &proof).unwrap();
         assert_eq!(s.wealth, PathInterval::point(75.0));
         assert!(

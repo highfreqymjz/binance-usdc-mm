@@ -181,7 +181,7 @@ pub mod action_evidence;
 pub mod binance_recording;
 #[cfg(feature = "offline-tools")]
 pub mod evidence_report;
-/// Out-of-time prequential (Ville) comparison of two model lineages on the
+/// Out-of-time prequential diagnostic comparison of two model lineages on the
 /// same real observations.
 #[cfg(feature = "offline-tools")]
 pub mod prequential;

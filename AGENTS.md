@@ -1,6 +1,6 @@
 # Agent 协作规则：一个经济目标、一份当前合同
 
-> **执行入口（先后顺序）：** [最终设计](docs/FINAL_SYSTEM_DESIGN.md) §1–§20（经济/数学/权限）→ [Certified QVI 交付路线](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)（当前依赖和 DoD）→ [独占文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [单一当前实施状态](docs/IMPLEMENTATION_STATUS.md)。总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。代码核对审查基线 `4c17feb`（2026-11-18，#191 已合并）；**任何 Agent 开工必须重新读取最新 main，旧 SHA 不能冒充最新事实。**
+> **执行入口（先后顺序）：** [最终设计](docs/FINAL_SYSTEM_DESIGN.md) §1–§20（经济/数学/权限）→ [Certified QVI 交付路线](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)（当前依赖和 DoD）→ [独占文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [单一当前实施状态](docs/IMPLEMENTATION_STATUS.md)。总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。代码核对审查基线 `f81fff3d`（2026-11-18，#193 已合并）；**任何 Agent 开工必须重新读取最新 main，旧 SHA 不能冒充最新事实。**
 
 ## 生产和数学红线
 
@@ -13,8 +13,8 @@
 
 ## 当前必须优先解决，不得按旧 PR 描述重做
 
-- 已有 #180 Full/Restricted 共享稀疏图、#184 anytime **价值界**、#182 动态资本 `q_min·2^k` **候选**、#188 模板域/完整动作域分离、#189 完全 flat 安全零值及**有条件的即刻 g 候选下界**；#191 改进计算截止错误位置并暴露真实 posterior 分支容量问题。**这些不是完整连续首达/Residual/合法全域/未来路径风险/真实 Maker 正优势证明。**
-- 四项 P0：BudgetLeaf/窗口尾必须覆盖到 T/g 的真实路径风险；#189 即刻 g 在 t<T 的权限与同一 π_a 风险；服务器请求记账时间范围和未来额度对 `U_safe` 的上界方向；#189 每候选可能重复解 g 的有证状态缓存/计算截止。#191 分支超过 `maximum_branches` 时必须保留真实未通知事件和概率，不能加常数或删分支伪造计算成功。
+- #193 修复自仿射 Hawkes 衰减，并移除 #189 的立即处置下界门控及逐候选处置求解。#180 共享图、#184 anytime 价值、#182 候选手数和 #188 作用域区分继续使用。
+- 首先由 #96 处理 #193 报告的约 5 秒超过 1,024 后验原子的故障，由 #56 核验联合概率、财富和路径风险。保持配置边界和有质量的真实未通知事件。#58 的未来路径风险与 #54/#108 的服务器时间和请求安全可并行；一般 Residual–Advantage 接口使用冻结签名。
 - `risk_actions_qualified()` 当前仍拒绝普通新增风险；实现真正的同核经济/统计/数值/风险资格后才能按支持域改资格逻辑，**禁止改成 true**。
 
 ## 唯一 Agent 工作规则
@@ -24,3 +24,24 @@
 3. 一次 PR 清楚写出：base/latest main SHA、文件 Owner、实际代码差异、同 K/Value/Posterior/T/g/RiskMandate/Request 身份、模型支持域、定理假设和反例、已跑检查与原始证据、仍为 Unknown/NotVerified 的内容、对发送/WAL/保护/时延的影响及相应路线图 DoD。**不要声称编译/数学/东京 Shadow 已验证，除非本 PR 在相应 SHA/环境实际完成。**
 4. 不以 PR 合并、测试数量、性能估计或仿真 PnL 关闭生产 Issue；全部 §16 硬门还须真实来源证据与另外授权。历史 PR 与 docs/evidence 仅是带 SHA 的历史材料，不能产生当前待办或 PASS。修复任何错误优先写反例、证明义务和同源修复路径，不掩盖为 Unknown=false。
 5. 清理冗余前先证明无人调用/无需迁移，保留生产与研究必要数据及事故证据。已有共享 Artifact/cache、#180 共享图、#181 watermark 均不得重复实现；优化需有最新真实热点和严格版本化 state key。
+
+## 4. #107 冻结的 JointKernel → 认证接口
+
+版本 `joint-generator-on-potential-v1`。#96 在 `mm-core/src/joint/belief_qvi.rs` 实现，#110 通过下列只读接口消费，#56 独立验证。
+
+```rust
+pub trait JointGeneratorOnPotential {
+    fn generator_on_potential(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        potential: &dyn Fn(&JointPosterior) -> Result<Option<JointPotentialAtState>>,
+    ) -> Result<Option<JointGeneratorEvaluation>>;
+}
+```
+
+`JointPotentialAtState { value, time_derivative }` 使用向外舍入的 `Interval`。回调输入是同一 K 下的本地信息状态，估值以增量财富计、以秒为时间单位，回调必须对历史累计财富、诊断时间戳与去重日志不变。输出 `JointGeneratorEvaluation { kernel_version, reward_rate, potential_rate, residual_rate }`，依次为 \(r\)、\(\partial_t H+G^aH\)、其和，各以模型货币单位每秒计。返回值只约束传入的状态/流，不外推到邻域。调用者应额外绑定候选版本、固定 T/g、授权、状态域及终端/冲量/域外误差；该速率接口本身不认证首次越界、退出或策略优势。`Ok(None)` 表示状态/流或候选证据不受支持，`Err` 表示输入无效、核不一致或区间计算失败。证书消费者在两种情况下均不得据此添加风险。首版允许有限、全观察、状态坐标无连续运动的同核域；连续扩散和隐藏交付须有独立证明后扩展。
+
+## 6. Owner PR 与 #107 串行验收
+
+#54 交付实际发送预算和保护路径，#108 交付官方时钟及有效期，#109 交付单写者 no-send Shadow 与可定位的诊断，#111 交付同一 SHA 的来源、延迟和资源证据。PR 按本文件工作规则第 3 条逐字段交付，由 #107 依赖顺序集成，并按最终设计 §16 在集成 SHA 上验收。缺少实际环境或数据的验收项记录为 NotVerified。

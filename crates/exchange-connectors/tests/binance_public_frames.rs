@@ -431,6 +431,13 @@ fn native_identity_survives_redelivery_restart_and_rejects_conflicts() {
     let mut engine = Engine::resume(&path, 1 << 20).unwrap();
     let mut session = Session::new(binding, &engine).unwrap();
     let sequence = engine.state().sequence;
+    let resumed = serde_json::to_value(&engine.state().public_sources).unwrap();
+    let source = &resumed["public/aggTrade"];
+    assert_eq!(source["gap"], "process_restart");
+    assert_eq!(source["history_incomplete"], true);
+    for field in ["last", "native_sequence", "recent", "order"] {
+        assert_eq!(source[field], sources["public/aggTrade"][field], "{field}");
+    }
     assert!(
         session
             .public(&mut engine, &first, SECOND + 40)
@@ -440,7 +447,7 @@ fn native_identity_survives_redelivery_restart_and_rejects_conflicts() {
     assert_eq!(engine.state().sequence, sequence);
     assert_eq!(
         serde_json::to_value(&engine.state().public_sources).unwrap(),
-        sources
+        resumed
     );
     let trade = serde_json::to_value(&engine.state().last_public_trade).unwrap();
     let mut conflict = original;
@@ -467,6 +474,44 @@ fn native_identity_survives_redelivery_restart_and_rejects_conflicts() {
             .contains("conflicting payload")
     );
     assert_eq!(engine.state().ledger.position, 0);
+}
+
+#[test]
+fn duplicate_trade_on_new_connection_invalidates_book_before_deduplication() {
+    let fixture = service();
+    let binding: Binding = serde_json::from_value(fixture["binding"].clone()).unwrap();
+    let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::create(&dir.path().join("connection.wal"), config, 1 << 20).unwrap();
+    let mut session = Session::new(binding, &engine).unwrap();
+    for (raw, at) in [
+        (bridged_snapshot(), SECOND),
+        (combined(fixture!("depthUpdate"), "depth"), SECOND + 1),
+        (combined(fixture!("aggTrade"), "trade"), SECOND + 2),
+    ] {
+        session
+            .public_provenance_at(&mut engine, &raw, at, at, Some(1), None)
+            .unwrap();
+    }
+    assert!(engine.state().book.invalid.is_none());
+    let trade = combined(fixture!("aggTrade"), "trade");
+    let latest = serde_json::to_value(&engine.state().last_public_trade).unwrap();
+    assert!(
+        session
+            .public_provenance_at(&mut engine, &trade, SECOND + 3, SECOND + 3, Some(2), None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(engine.state().book.invalid.is_some());
+    assert_eq!(
+        serde_json::to_value(&engine.state().last_public_trade).unwrap(),
+        latest
+    );
+    assert!(
+        session
+            .public_provenance_at(&mut engine, &trade, SECOND + 4, SECOND + 4, Some(1), None)
+            .is_err()
+    );
 }
 
 #[test]
@@ -499,9 +544,17 @@ fn a_trade_gap_closes_only_after_backfill_and_a_new_missing_id_reopens_it() {
     let latest = serde_json::to_value(&engine.state().last_public_trade).unwrap();
     trade["a"] = 5_933_015u64.into();
     let historical = combined(&trade.to_string(), "backfill");
+    #[cfg(feature = "offline-tools")]
+    session.set_observation_tap(Some(observation_tap()));
     session
         .public(&mut engine, &historical, SECOND + 3)
         .unwrap();
+    #[cfg(feature = "offline-tools")]
+    {
+        let batches = session.take_tapped();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].training_exclusion.is_some());
+    }
     assert_eq!(
         serde_json::to_value(&engine.state().last_public_trade).unwrap(),
         latest
@@ -593,7 +646,15 @@ fn funding_forecast_and_clock_evidence_do_not_book_cash_or_training_events() {
     assert_eq!(clock.valid_until_ns, None);
     assert_eq!(clock.wall_time_ns, None);
     #[cfg(feature = "offline-tools")]
-    assert!(session.take_tapped().is_empty());
+    {
+        let batches = session.take_tapped();
+        assert!(!batches.is_empty());
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.training_exclusion.is_some())
+        );
+    }
     engine
         .apply(mm_core::engine::Event::AuthorityUnavailable {
             endpoint: "/fapi/v1/time".into(),
@@ -691,5 +752,13 @@ fn repeated_depth_can_reconstruct_a_new_snapshot_without_relearning_the_events()
             .is_healthy(SECOND + 5)
     );
     #[cfg(feature = "offline-tools")]
-    assert!(session.take_tapped().is_empty());
+    {
+        let batches = session.take_tapped();
+        assert!(!batches.is_empty());
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.training_exclusion.is_some())
+        );
+    }
 }

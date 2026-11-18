@@ -59,6 +59,7 @@ fn run(failures: Vec<network::ConnectError>) -> (exchange_connectors::Result<()>
         overload: Restart::default(),
         stop: stop.clone(),
         tuning: Default::default(),
+        inflight: None,
     };
     let rest = production_client(&options);
     let result = stream::run_with_clock(

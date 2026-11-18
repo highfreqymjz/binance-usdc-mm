@@ -27,8 +27,10 @@ pub struct DepthDelta {
 impl DepthDelta {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let e: Self = serde_json::from_value(raw.get("data").unwrap_or(&raw).clone())
-            .map_err(|e| e.to_string())?;
+        Self::from_payload(raw.get("data").unwrap_or(&raw))
+    }
+    pub(crate) fn from_payload(payload: &serde_json::Value) -> Result<Self> {
+        let e = Self::deserialize(payload).map_err(|e| e.to_string())?;
         if e.e != "depthUpdate" || e.first > e.u {
             return Err("invalid depth event".into());
         }

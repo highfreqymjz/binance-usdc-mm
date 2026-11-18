@@ -494,6 +494,7 @@ mod safety_invariants {
                 wall_time_ns: Some(1_000_000_000),
                 valid_until_ns: Some(UNTIL),
                 clock_offset_ms: Some((0, 0)),
+                accounting_time_policy: None,
                 rate_limits: Default::default(),
             },
         );

@@ -75,7 +75,9 @@ pub struct AggTrade {
 impl AggTrade {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let wrapper: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
-        let v = wrapper.get("data").unwrap_or(&wrapper);
+        Self::from_payload(wrapper.get("data").unwrap_or(&wrapper))
+    }
+    pub(crate) fn from_payload(v: &Value) -> Result<Self> {
         let event = v["e"].as_str().ok_or("missing aggregate trade event")?;
         if event != "aggTrade" {
             return Err("not an aggregate trade event".into());
@@ -84,7 +86,7 @@ impl AggTrade {
             .as_str()
             .ok_or("missing aggregate trade symbol")?
             .to_owned();
-        Ok(Self {
+        let trade = Self {
             symbol,
             id: integer(v, "a")?,
             first_trade_id: integer(v, "f")?,
@@ -95,7 +97,20 @@ impl AggTrade {
             buyer_is_maker: v["m"].as_bool().ok_or("invalid maker direction")?,
             event_ms: integer(v, "E")?,
             transaction_ms: integer(v, "T")?,
-        })
+        };
+        if trade.price.atoms <= 0
+            || trade.total_quantity.atoms <= 0
+            || trade.first_trade_id > trade.last_trade_id
+            || trade.normal_quantity.is_some_and(|q| q.atoms < 0)
+            || trade
+                .normal_quantity
+                .map(|q| q.compare(trade.total_quantity))
+                .transpose()?
+                .is_some_and(|x| x.is_gt())
+        {
+            return Err("invalid aggregate trade".into());
+        }
+        Ok(trade)
     }
     pub fn price_atoms(&self, scale: u8) -> Result<i64> {
         self.price
@@ -133,7 +148,9 @@ pub struct Mark {
 impl Mark {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let wrapper: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
-        let v = wrapper.get("data").unwrap_or(&wrapper);
+        Self::from_payload(wrapper.get("data").unwrap_or(&wrapper))
+    }
+    pub(crate) fn from_payload(v: &Value) -> Result<Self> {
         let event = v["e"].as_str().ok_or("missing mark price event")?;
         if event != "markPriceUpdate" {
             return Err("not a mark price update event".into());
@@ -142,7 +159,7 @@ impl Mark {
             .as_str()
             .ok_or("missing mark price symbol")?
             .to_owned();
-        Ok(Self {
+        let mark = Self {
             symbol,
             price: decimal(v, "p")?,
             index: decimal(v, "i")?,
@@ -151,7 +168,15 @@ impl Mark {
             moving_average: optional_decimal(v, "ap")?,
             event_ms: integer(v, "E")?,
             next_funding_ms: integer(v, "T")?,
-        })
+        };
+        if mark.price.atoms <= 0
+            || mark.index.atoms <= 0
+            || mark.estimated_settle.is_some_and(|p| p.atoms < 0)
+            || mark.moving_average.is_some_and(|p| p.atoms < 0)
+        {
+            return Err("invalid mark/index observation".into());
+        }
+        Ok(mark)
     }
     pub fn price_atoms(&self, scale: u8) -> Result<i64> {
         self.price
@@ -190,37 +215,8 @@ pub fn decode(raw: &[u8], symbol: &str, source: &str) -> Result<PublicEvent> {
         return Err("unsupported public event or source route".into());
     }
     match event {
-        "depthUpdate" => Ok(PublicEvent::Depth(DepthDelta::parse(raw)?)),
-        "aggTrade" => {
-            let trade = AggTrade {
-                symbol: v["s"]
-                    .as_str()
-                    .ok_or("missing aggregate trade symbol")?
-                    .to_owned(),
-                id: integer(v, "a")?,
-                first_trade_id: integer(v, "f")?,
-                last_trade_id: integer(v, "l")?,
-                price: decimal(v, "p")?,
-                total_quantity: decimal(v, "q")?,
-                normal_quantity: optional_decimal(v, "nq")?,
-                buyer_is_maker: v["m"].as_bool().ok_or("invalid maker direction")?,
-                event_ms: integer(v, "E")?,
-                transaction_ms: integer(v, "T")?,
-            };
-            if trade.price.atoms <= 0
-                || trade.total_quantity.atoms <= 0
-                || trade.first_trade_id > trade.last_trade_id
-                || trade.normal_quantity.is_some_and(|q| q.atoms < 0)
-                || trade
-                    .normal_quantity
-                    .map(|q| q.compare(trade.total_quantity))
-                    .transpose()?
-                    .is_some_and(|x| x.is_gt())
-            {
-                return Err("invalid aggregate trade".into());
-            }
-            Ok(PublicEvent::Trade(trade))
-        }
+        "depthUpdate" => Ok(PublicEvent::Depth(DepthDelta::from_payload(v)?)),
+        "aggTrade" => Ok(PublicEvent::Trade(AggTrade::from_payload(v)?)),
         "bookTicker" => {
             let ticker = Ticker {
                 update_id: integer(v, "u")?,
@@ -241,26 +237,7 @@ pub fn decode(raw: &[u8], symbol: &str, source: &str) -> Result<PublicEvent> {
             }
             Ok(PublicEvent::Ticker(ticker))
         }
-        "markPriceUpdate" => {
-            let mark = Mark {
-                symbol: symbol.to_owned(),
-                price: decimal(v, "p")?,
-                index: decimal(v, "i")?,
-                estimated_settle: optional_decimal(v, "P")?,
-                funding_rate: decimal(v, "r")?,
-                moving_average: optional_decimal(v, "ap")?,
-                event_ms: integer(v, "E")?,
-                next_funding_ms: integer(v, "T")?,
-            };
-            if mark.price.atoms <= 0
-                || mark.index.atoms <= 0
-                || mark.estimated_settle.is_some_and(|p| p.atoms < 0)
-                || mark.moving_average.is_some_and(|p| p.atoms < 0)
-            {
-                return Err("invalid mark/index observation".into());
-            }
-            Ok(PublicEvent::Mark(mark))
-        }
+        "markPriceUpdate" => Ok(PublicEvent::Mark(Mark::from_payload(v)?)),
         _ => Err("unsupported public event".into()),
     }
 }

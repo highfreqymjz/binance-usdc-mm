@@ -1274,6 +1274,8 @@ mod timestamp_tests {
             mark_diffusion: None,
             mean_reverting: vec![],
             hawkes: None,
+            physical_hawkes: None,
+            public_delivery_seconds: None,
             hawkes_marks: vec![],
             latency: vec![],
             observed: Some(serde_json::from_value(summary).unwrap()),

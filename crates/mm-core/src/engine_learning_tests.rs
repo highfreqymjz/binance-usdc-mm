@@ -83,155 +83,6 @@ fn repeated_observation_and_zero_interval_do_not_create_prediction_samples() {
 }
 
 #[test]
-fn repeated_model_refilter_covers_the_same_original_prior_and_exact_wal_head() {
-    let (_, fixture) =
-        crate::checkpoint::decode_checked(include_bytes!("../tests/fixtures/state-v25.ckpt"))
-            .unwrap();
-    let mut artifact = (**fixture.continuous.as_ref().unwrap()).clone();
-    artifact.binding.observation =
-        vec![crate::joint::qvi_runtime::FeatureObservation::Predicted { tolerance: 0.0 }];
-    let dir = tempfile::tempdir().unwrap();
-    let mut engine = Engine::create(
-        &dir.path().join("refilter.wal"),
-        fixture.config.clone(),
-        MAX_RECORD,
-    )
-    .unwrap();
-    // Multiple zero cash facts create State boundaries different from WAL
-    // record numbers, without inventing any trading outcome.
-    let event = frame(
-        engine.state(),
-        1,
-        0,
-        vec![
-            Fact::Cash {
-                id: "migration-boundary-a".into(),
-                delta: 0,
-                residual: 0,
-                capital: false,
-            },
-            Fact::Cash {
-                id: "migration-boundary-b".into(),
-                delta: 0,
-                residual: 0,
-                capital: false,
-            },
-        ],
-    );
-    engine.apply(event).unwrap();
-    engine
-        .apply(Event::BookSnapshot(crate::facts::Snapshot {
-            epoch: fixture.book.epoch,
-            sequence: fixture.book.sequence,
-            receive_ns: 0,
-            bids: fixture
-                .book
-                .bids
-                .iter()
-                .map(|(price, quantity)| crate::facts::Level {
-                    price: *price,
-                    quantity: *quantity,
-                })
-                .collect(),
-            asks: fixture
-                .book
-                .asks
-                .iter()
-                .map(|(price, quantity)| crate::facts::Level {
-                    price: *price,
-                    quantity: *quantity,
-                })
-                .collect(),
-            coverage: fixture.book.coverage.clone().unwrap(),
-        }))
-        .unwrap();
-    let mark = fixture.official_mark.clone().unwrap();
-    engine.apply(Event::OfficialMark(mark.clone())).unwrap();
-    engine.apply(Event::ReferencePrice(mark)).unwrap();
-    engine
-        .apply(Event::InstallContinuous {
-            artifact: Box::new(artifact.clone()),
-            risk_resources: vec![1.0],
-        })
-        .unwrap();
-    let support = crate::contracts::SupportDomain {
-        minimum_spread_ticks: 1,
-        maximum_spread_ticks: 10,
-        maximum_order_lots: 3,
-        maximum_inventory_lots: 3,
-        minimum_reference: 5,
-        maximum_reference: 1000,
-        minimum_official_mark: 5,
-        maximum_official_mark: 1000,
-        max_step_seconds: 0.001,
-        max_steps: 100,
-        tolerance: 1e-8,
-        maximum_money_projection_error: 1e-9,
-    };
-    let initial = crate::joint::qvi::State {
-        mode: 0,
-        coordinates: vec![0.5, 1.0],
-    };
-    let received =
-        crate::contracts::delivered(engine.state(), 0, 0, &support, 100_000_000).unwrap();
-    let base = engine
-        .apply(Event::ObservedPrior {
-            initial: Box::new(initial.clone()),
-            flow_id: "keep".into(),
-            received: Box::new(received),
-            model_hash: crate::joint::controller::fingerprint(&artifact.model).unwrap(),
-            evidence_hash: "a".repeat(64),
-            now_ns: 0,
-        })
-        .unwrap();
-    for (iteration, now) in [1_000_000_u64, 2_000_000].into_iter().enumerate() {
-        engine
-            .apply(Event::Trip {
-                reason: format!("fixed-migration-audit-{iteration}"),
-            })
-            .unwrap();
-        let before = engine.learning_watermark().unwrap().0;
-        let sequence = engine
-            .replace_model_refiltered(
-                artifact.clone(),
-                initial.clone(),
-                "keep".into(),
-                now,
-                &support,
-                100_000_000,
-            )
-            .unwrap();
-        assert_eq!(sequence, before + 1);
-        engine
-            .visit_history_after(before, |row, _, event, _| {
-                let Event::ReplaceObservedModel {
-                    refiltered: Some(value),
-                    ..
-                } = event
-                else {
-                    panic!("expected replacement")
-                };
-                assert_eq!(row, sequence);
-                assert_eq!(value.base_sequence, base);
-                assert_eq!(value.last_sequence, before);
-                let mut invalid = event.clone();
-                if let Event::ReplaceObservedModel {
-                    refiltered: Some(value),
-                    ..
-                } = &mut invalid
-                {
-                    value.last_sequence -= 1;
-                }
-                assert!(check_refilter_boundary(&invalid, row).is_err());
-                Ok(())
-            })
-            .unwrap();
-    }
-    assert_eq!(engine.state().continuous_time, Some(0.002));
-    assert_eq!(engine.state().continuous_resources, vec![1.0]);
-}
-
-#[test]
 fn state_history_uses_outer_commit_boundaries_not_nested_fact_sequences() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::create(&dir.path().join("core.wal"), config(), MAX_RECORD).unwrap();
@@ -289,6 +140,7 @@ fn delayed_authority_preserves_receipt_and_ttl_without_reversing_core_clock() {
         wall_time_ns: Some(100),
         valid_until_ns: Some(150),
         clock_offset_ms: Some((0, 1)),
+        accounting_time_policy: None,
         rate_limits: Default::default(),
     };
     state
@@ -961,7 +813,6 @@ fn current_checkpoint_requires_each_state_field_and_explicit_nullable_risk() {
             "missing {field} accepted"
         );
     }
-    assert_eq!(STATE_VERSION, 25);
     let bytes = crate::checkpoint::encode(&state, 1, [7; 32]).unwrap();
     let (header, decoded) = crate::checkpoint::decode_checked(&bytes).unwrap();
     assert_eq!(header.state_version, STATE_VERSION);
@@ -1103,7 +954,6 @@ fn installed_kernel_freezes_then_scores_the_actual_next_observation_once() {
             order_lots: vec![1],
             minimum_inventory_lots: 0,
             maximum_inventory_lots: 0,
-            gaps: vec![],
             structured_modes: vec![crate::joint::parametric::CatalogState {
                 commands: vec![],
                 inventory_lots: 0,

@@ -346,6 +346,18 @@ impl ClockCheck {
                 wall_time_ns: Some(wall_time_ns),
                 valid_until_ns: valid_until,
                 clock_offset_ms: Some(offset),
+                accounting_time_policy: crate::rest::check_binance_clock(
+                    offset,
+                    self.uncertainty_ms,
+                )
+                .is_ok()
+                .then_some(mm_core::input::AccountingTimePolicy {
+                    uncertainty_ms: self.uncertainty_ms,
+                    admission_ms: u64::try_from(self.admission.as_millis())
+                        .map_err(|_| "clock admission overflow")?,
+                    timeout_ms: u64::try_from(self.timeout.as_millis())
+                        .map_err(|_| "clock timeout overflow")?,
+                }),
                 rate_limits: Default::default(),
             },
         ))?;

@@ -1287,6 +1287,11 @@ pub struct Report {
     /// Incomplete final records dropped on resume (core WAL, evidence WAL).
     pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
+    pub decision_shadow_no_send: bool,
+    pub compute_deadlines: u64,
+    /// Maximum receive-to-apply lag sampled on admitted ingress.
+    pub maximum_ingress_lag_ns: u64,
+    pub peak_rss_bytes: Option<u64>,
     pub records: u64,
     pub failures: u64,
     /// Public records dropped unjournaled: queued backlog of overloaded
@@ -1955,7 +1960,8 @@ pub(crate) fn run_stoppable(
     let origin = Instant::now();
     // The economic deadline is absolute Unix time. Restart must count the
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
-    let base_ns = absolute_clock_base(engine.state().clock_ns, wall())?;
+    let startup_wall_ns = wall();
+    let base_ns = absolute_clock_base(engine.state().clock_ns, startup_wall_ns)?;
     if config
         .execution
         .as_ref()
@@ -2326,6 +2332,7 @@ pub(crate) fn run_stoppable(
     }
     drop(tx);
     let mut records = 0u64;
+    let mut maximum_ingress_lag_ns = 0u64;
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
@@ -2354,6 +2361,8 @@ pub(crate) fn run_stoppable(
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
     let mut clock = ClockWatch::new(config.clock_jump);
+    // Anchor the first turn to the same wall sample as the reactor epoch.
+    clock.turn(0, startup_wall_ns);
     let mut clock_jumps = 0u64;
     let mut authority_minimum_request_ns = base_ns;
     // Latest connections a record came from.
@@ -2867,8 +2876,10 @@ pub(crate) fn run_stoppable(
                                     .map_err(|_| "service clock overflow")?,
                             )
                             .ok_or("service clock overflow")?;
-                        latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
-                        crate::stage_marks::begin_if_idle(now.saturating_sub(record.receive_ns));
+                        let ingress_lag = now.saturating_sub(record.receive_ns);
+                        maximum_ingress_lag_ns = maximum_ingress_lag_ns.max(ingress_lag);
+                        latency.record(Stage::IngressLag, ingress_lag);
+                        crate::stage_marks::begin_if_idle(ingress_lag);
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
                         if !record.kind.starts_with("private")
@@ -3413,6 +3424,10 @@ pub(crate) fn run_stoppable(
         Ok(Report {
             repaired_tails,
             clean_shutdown,
+            decision_shadow_no_send: decision_shadow,
+            compute_deadlines: session.compute_deadlines(),
+            maximum_ingress_lag_ns,
+            peak_rss_bytes: crate::runlog::peak_rss_bytes(),
             records,
             failures,
             shed_records: dropped,
@@ -4637,12 +4652,9 @@ mod stream_config_tests {
     /// public data only: no private stream, execution, model or control.
     #[test]
     fn examples_spell_out_every_setting_and_the_shadow_is_public_only() {
-        for text in [
-            include_str!("../../../tests/fixtures/binance-core-config.json"),
-            include_str!("../../../tests/fixtures/binance-core-config.json"),
-            include_str!("../../../examples/binance-shadow.json"),
-            include_str!("../../../examples/binance-shadow.json"),
-        ] {
+        let fixture = include_str!("../../../tests/fixtures/binance-core-config.json");
+        let template = include_str!("../../../examples/binance-shadow.json");
+        for text in [fixture, template] {
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
             for key in [
                 "queue_capacity",
@@ -4665,32 +4677,31 @@ mod stream_config_tests {
                 assert!(v.get(key).is_some(), "{key} missing");
             }
             let config: super::ConfigFile = serde_json::from_value(v).unwrap();
-            config.validate().unwrap();
             assert_eq!(config.queue_capacity, super::DEFAULT_QUEUE_CAPACITY);
         }
-        for text in [
-            include_str!("../../../examples/binance-shadow.json"),
-            include_str!("../../../examples/binance-shadow.json"),
-        ] {
-            let shadow: super::ConfigFile = serde_json::from_str(text).unwrap();
-            assert_eq!(shadow.binding.environment, crate::Environment::Live);
-            assert!(!shadow.private);
-            assert!(shadow.execution.is_none() && shadow.model_release.is_none());
-            assert!(shadow.control_socket.is_none());
-            assert!(shadow.runlog.is_some());
-            let alerts = shadow.alerts.as_ref().unwrap();
-            assert!(alerts.command.is_none());
-            let caps = &shadow.binding.contract.capabilities;
-            assert!(
-                !(caps.post_only
-                    || caps.cancel
-                    || caps.reduce_only_limit
-                    || caps.reduce_only_market
-                    || caps.amend_loses_priority)
-            );
-            assert!(shadow.binding.contract.fee_schedule.is_none());
-            shadow.validate_venue_rules(1_000).unwrap();
-        }
+        let config: super::ConfigFile = serde_json::from_str(fixture).unwrap();
+        config.validate().unwrap();
+
+        // The public-only template is not a runtime config: mm-mkconfig
+        // supplies official rules and request costs before runtime validation.
+        let shadow: super::ConfigFile = serde_json::from_str(template).unwrap();
+        assert_eq!(shadow.binding.environment, crate::Environment::Live);
+        assert!(!shadow.private);
+        assert!(shadow.execution.is_none() && shadow.model_release.is_none());
+        assert!(shadow.control_socket.is_none());
+        assert!(shadow.runlog.is_some());
+        let alerts = shadow.alerts.as_ref().unwrap();
+        assert!(alerts.command.is_none());
+        let caps = &shadow.binding.contract.capabilities;
+        assert!(
+            !(caps.post_only
+                || caps.cancel
+                || caps.reduce_only_limit
+                || caps.reduce_only_market
+                || caps.amend_loses_priority)
+        );
+        assert!(shadow.binding.contract.fee_schedule.is_none());
+        shadow.validate_venue_rules(1_000).unwrap();
     }
 
     /// The Binance shadow budgets by the venue's own usage headers, each
@@ -5580,8 +5591,8 @@ mod public_restart_tests {
             }
             Ok(())
         };
-        // Reading 1 is the first turn's, the first sample: nothing to
-        // compare it with. From reading 2 on every check site is reached.
+        // Reading 1 anchors the reactor epoch. A step from reading 2
+        // onward must be detected before the tick uses the new wall time.
         for k in 2..=9u64 {
             let t = tempfile::tempdir().unwrap();
             let config = checkpointed(t.path(), |v| {

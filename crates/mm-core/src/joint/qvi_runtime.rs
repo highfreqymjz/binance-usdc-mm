@@ -15,6 +15,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 mod alpha;
 mod continuation_bound;
+#[cfg(feature = "offline-model-tools")]
+pub mod residual;
 mod window;
 use super::belief_qvi::JointAlphaChart;
 
@@ -515,10 +517,9 @@ pub struct RootedWindowContract {
     /// The actual causal posterior the release was built from; activation
     /// refilters recorded history from it, it is never a fresh prior.
     pub seed: JointPosterior,
-    /// Certified upper bound U on the rate (money per second) at which any
-    /// admissible continuation can add expected net wealth under M; the
-    /// window-end continuation is [J_g, J_g + U (T - W)]. None: unknown,
-    /// and every window value carries an unknown error.
+    /// Legacy release metadata in money per second. Retained for wire
+    /// compatibility; a rate cannot certify early disposal or replace a
+    /// continuation bound through the fixed T and g.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_rate_upper: Option<f64>,
     /// Shortest review plan δ the controller may choose (seconds, at least
@@ -775,7 +776,11 @@ impl Artifact {
     /// Version of `joint_kernel(runtime)`, cached when `runtime` is this
     /// artifact's own joint runtime (the only kernel the hot path uses).
     pub(crate) fn joint_kernel_version(&self, runtime: &JointRuntime) -> Result<String> {
-        if self.joint.as_ref().is_some_and(|own| std::ptr::eq(own, runtime)) {
+        if self
+            .joint
+            .as_ref()
+            .is_some_and(|own| std::ptr::eq(own, runtime))
+        {
             if let Some(version) = self.kernel_version_cache.get() {
                 return Ok(version.clone());
             }
@@ -1545,7 +1550,9 @@ impl JointExitPolicy<'_> {
                     *target
                 } else {
                     if states.len() >= options.maximum_states {
-                        return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
+                        return Err(
+                            format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into(),
+                        );
                     }
                     let target = states.len();
                     index.insert(key, target);
@@ -1779,7 +1786,10 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
                 && std::ptr::eq(self.kernel.propagation, &joint.propagation)
                 && std::ptr::eq(self.kernel.model, &self.artifact.model)
                 && self.kernel.maximum_review_seconds == self.artifact.maximum_review_seconds
-                && joint.exit.as_ref().is_some_and(|exit| std::ptr::eq(exit, self.contract))
+                && joint
+                    .exit
+                    .as_ref()
+                    .is_some_and(|exit| std::ptr::eq(exit, self.contract))
         });
         if !default {
             return compute();
@@ -1788,7 +1798,11 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
             return Ok(version.clone());
         }
         let version = compute()?;
-        Ok(self.artifact.exit_version_cache.get_or_init(|| version).clone())
+        Ok(self
+            .artifact
+            .exit_version_cache
+            .get_or_init(|| version)
+            .clone())
     }
     fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
         self.kernel.state_key(time, state)
@@ -1798,20 +1812,29 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     }
     /// Certified enclosure of an unexpanded disposal state: g is one
     /// admissible policy, so its value lies in [−Ū_abs, Ū] to dispose_until.
-    fn budget_leaf(&self, time: f64, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
+    fn budget_leaf(
+        &self,
+        time: f64,
+        state: &JointPosterior,
+    ) -> Result<Option<qvi::SparseTerminal>> {
         let Ok(bound) = self.artifact.continuation_bound() else {
             return Ok(None);
         };
         let horizon = self.contract.dispose_until - time;
-        match (bound.upper(state, horizon)?, bound.absolute(state, horizon)?) {
+        match (
+            bound.upper(state, horizon)?,
+            bound.absolute(state, horizon)?,
+        ) {
             (Some(upper), Some(absolute)) => {
                 let lower = -absolute;
                 let value = 0.5 * (lower + upper);
                 let error = (0.5 * (upper - lower)).next_up();
-                Ok((value.is_finite() && error.is_finite()).then_some(qvi::SparseTerminal {
-                    value,
-                    error: Some(error),
-                }))
+                Ok(
+                    (value.is_finite() && error.is_finite()).then_some(qvi::SparseTerminal {
+                        value,
+                        error: Some(error),
+                    }),
+                )
             }
             _ => Ok(None),
         }
@@ -1844,7 +1867,9 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
                         .try_fold(solution.states.len(), |n, s| n.checked_add(s.states.len()))
                         .ok_or(qvi::COMPUTE_DEADLINE)?;
                     if total > self.tail_contract()?.maximum_states {
-                        return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
+                        return Err(
+                            format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into(),
+                        );
                     }
                     let terminal = qvi::SparseTerminal {
                         value: solution.values[0],
@@ -2049,7 +2074,12 @@ impl FiniteJointProof {
                     let key = kernel.state_key(0.0, &next)?;
                     if !index.contains_key(&key) {
                         if states.len() >= runtime.options.maximum_states {
-                            return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
+                            return Err(format!(
+                                "{}: qvi_runtime:{}",
+                                qvi::COMPUTE_DEADLINE,
+                                line!()
+                            )
+                            .into());
                         }
                         index.insert(key, states.len());
                         states.push(next);
@@ -2058,7 +2088,9 @@ impl FiniteJointProof {
                     jump_sum = upper_add(jump_sum, upper_mul(edge.rate, edge.reward.abs()));
                     count = count.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
                     if count > runtime.options.maximum_outcomes {
-                        return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
+                        return Err(
+                            format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into(),
+                        );
                     }
                 }
                 maximum_rate = maximum_rate.max(rate_sum);
@@ -3514,8 +3546,14 @@ impl Artifact {
                 .continuous_joint
                 .as_ref()
                 .ok_or("joint posterior is not initialized from causal evidence")?;
-            let (decision, hash) =
-                self.joint_decision(state, &information, posterior, joint, delivered.time)?;
+            let (decision, hash) = self.joint_decision(
+                state,
+                &information,
+                posterior,
+                joint,
+                delivered.time,
+                now_ns,
+            )?;
             (decision, Some(hash))
         } else {
             // Before a fixed-T window: decide at its start with the certified
@@ -3606,7 +3644,7 @@ impl Artifact {
         let mut readiness = self.readiness(
             state,
             &information,
-            &decision.choice,
+            &decision,
             &plan,
             &artifact_hash,
             now_ns,
@@ -3624,7 +3662,8 @@ impl Artifact {
                 readiness.value = ReadinessConclusion::Unknown {
                     reason: format!(
                         "joint value qualification is unknown: {}",
-                        self.unknown_value_errors().join(", ")
+                        self.decision_value_errors(&decision.error_report)
+                            .join(", ")
                     ),
                 };
             }
@@ -3658,6 +3697,7 @@ impl Artifact {
         posterior: &JointPosterior,
         runtime: &JointRuntime,
         time: f64,
+        now_ns: u64,
     ) -> Result<(qvi::Decision, String)> {
         if runtime.options.end != self.model_time(self.expires_ns)?
             || time >= runtime.options.end
@@ -3666,7 +3706,16 @@ impl Artifact {
             return Err("joint Bellman state violates fixed absolute T".into());
         }
         if let Some(window) = &runtime.rooted_window {
-            return window::decision(self, state, information, posterior, runtime, window, time);
+            return window::decision(
+                self,
+                state,
+                information,
+                posterior,
+                runtime,
+                window,
+                time,
+                now_ns,
+            );
         }
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
         let index = self
@@ -3974,14 +4023,14 @@ impl Artifact {
         &self,
         state: &EngineState,
         information: &qvi::State,
-        choice: &qvi::Choice,
+        decision: &qvi::Decision,
         plan: &Plan,
         artifact_hash: &str,
         now_ns: u64,
         observation_only: bool,
     ) -> Result<ReadinessCertificate> {
         let risk_increasing = Self::adds_risk(plan);
-        let selected = match choice {
+        let selected = match &decision.choice {
             qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => id.as_str(),
             qvi::Choice::Boundary | qvi::Choice::Terminal => "terminal",
         };
@@ -4046,7 +4095,7 @@ impl Artifact {
                 .time
         };
         let terminal_matches_expiry = terminal_time == self.model_time(self.expires_ns)?;
-        let unknown_value_errors = self.unknown_value_errors();
+        let unknown_value_errors = self.decision_value_errors(&decision.error_report);
         let excluded = if self.joint.is_some() {
             0
         } else {
@@ -4169,7 +4218,7 @@ impl Artifact {
                 state.ledger.position,
                 state.ledger.cash_product_atoms,
             ))?,
-            candidate_hash: controller::fingerprint(&(choice, plan))?,
+            candidate_hash: controller::fingerprint(&(&decision.choice, plan))?,
             terminal_hash: controller::fingerprint(&(artifact_hash, terminal_time))?,
             authorization_hash: controller::fingerprint(&(
                 &state.config.contract,
@@ -4192,6 +4241,9 @@ impl Artifact {
             if let Some(window) = &joint.rooted_window {
                 // The window is solved from the live state, so arbitrary
                 // t/X/b/r is in scope; what remains open is listed here.
+                // This concerns the candidate and its continuation's
+                // statistical support. Global action optimality is reported
+                // independently and is not an admission requirement.
                 let mut missing = vec!["joint_statistical_scope"];
                 // With a path contract every branch carries its physical
                 // resources and the window gate checks them; liquidation
@@ -4222,6 +4274,30 @@ impl Artifact {
             }
         }
     }
+    fn decision_value_errors(&self, report: &qvi::DecisionErrorReport) -> Vec<&'static str> {
+        self.value_errors_for_policy(report.safe_policy_advantage.is_some())
+    }
+
+    fn value_errors_for_policy(&self, certified_policy: bool) -> Vec<&'static str> {
+        let mut missing = self.unknown_value_errors();
+        if certified_policy
+            && self
+                .joint
+                .as_ref()
+                .is_some_and(|runtime| runtime.rooted_window.is_some())
+        {
+            // The rooted candidate already has its own bound and a resolved
+            // path. Missing all-template errors cannot veto that proof.
+            missing.retain(|error| {
+                !matches!(
+                    *error,
+                    "joint_window_continuation_rate" | "joint_finite_operator_error"
+                )
+            });
+        }
+        missing
+    }
+
     pub fn has_unknown_value_error(&self) -> bool {
         !self.unknown_value_errors().is_empty()
     }
@@ -4999,6 +5075,7 @@ pub(crate) mod runtime_invariants {
                     mark_wealth: None,
                     exit: Some(exit),
                     continuation: None,
+                    rooted_window: None,
                 }),
                 execution: None,
                 contract_hash: None,
@@ -5022,7 +5099,7 @@ pub(crate) mod runtime_invariants {
             posterior,
         )
     }
-    fn recurrent_cancel_fixture() -> (Artifact, JointPosterior) {
+    pub(super) fn recurrent_cancel_fixture() -> (Artifact, JointPosterior) {
         use super::super::belief_qvi::{
             CommandActivationBinding, CommandEffect, JointCommandBinding, JointCommandIdentity,
             JointOrderBinding, JointOrderIdentity, JointOtherBinding,
@@ -5054,7 +5131,6 @@ pub(crate) mod runtime_invariants {
                 filled_lots: 0,
                 pending: OrderPending::Cancel(CommandStatus::Attempted),
                 reduce_only: false,
-                gap_ticks: 0,
             },
         )];
         mode.commands = vec![CatalogCommand {
@@ -5165,13 +5241,15 @@ pub(crate) mod runtime_invariants {
         assert_ne!(identity, changed.approved_exit_policy_identity().unwrap());
         // g binds risk limits without hashing the mandate's reference to g
         // back into itself. Updating that reference must reach a fixed identity.
-        let (_, fixture) = crate::checkpoint::decode_checked(include_bytes!(
-            "../../tests/fixtures/state-v25.ckpt"
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/binance-core-config.json"
         ))
         .unwrap();
+        let config: crate::engine::Config =
+            serde_json::from_value(fixture["core"].clone()).unwrap();
         let mut risk_bound = artifact.clone();
         risk_bound.joint.as_mut().unwrap().law.path_risk = Some(crate::risk::PathRiskContract {
-            mandate: fixture.config.mandate.clone(),
+            mandate: config.mandate,
             time_origin_ns: 0,
             initial_cash_product_atoms: 100,
             money_decimals: 2,
@@ -5331,7 +5409,7 @@ pub(crate) mod runtime_invariants {
             tails: None,
         };
         assert!(matches!(FiniteJointProof::build(&limited_policy, &state),
-            Err(reason) if reason == qvi::COMPUTE_DEADLINE));
+            Err(reason) if qvi::compute_deadline(&reason)));
     }
     #[cfg(feature = "offline-model-tools")]
     #[test]

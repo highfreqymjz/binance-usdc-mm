@@ -28,13 +28,8 @@ fn frame<T>(result: Result<T>) -> std::result::Result<T, Reject> {
 }
 /// Mark and index prices are published with more digits than the price grid.
 /// Round half-up to the nearest price atom; they are never order prices.
-fn nearest_price(v: &Value, scale: u8) -> Result<i64> {
-    let text = match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => return Err("missing reference decimal".into()),
-    };
-    let wide = mm_core::wide_atoms(&text, 18)?;
+fn nearest_price(price: crate::protocol::market::Exact, scale: u8) -> Result<i64> {
+    let wide = price.scaled(18)?;
     let unit = 10i128.pow(u32::from(18 - scale.min(18)));
     if wide <= 0 {
         return Err("non-positive reference price".into());
@@ -42,6 +37,37 @@ fn nearest_price(v: &Value, scale: u8) -> Result<i64> {
     let atoms = wide.checked_add(unit / 2).ok_or("reference overflow")? / unit;
     i64::try_from(atoms).map_err(|_| "reference overflow".into())
 }
+/// Keep the wire bytes and the parsed JSON together so exchange identity,
+/// depth normalization and historical backfill all read the same payload.
+pub(crate) struct PublicPacket<'a> {
+    raw: &'a [u8],
+    wrapper: Result<Value>,
+}
+impl<'a> PublicPacket<'a> {
+    pub(crate) fn new(raw: &'a [u8]) -> Self {
+        Self {
+            raw,
+            wrapper: serde_json::from_slice(raw).map_err(|_| "invalid public JSON".into()),
+        }
+    }
+
+    fn payload(&self) -> Result<&Value> {
+        let wrapper = self.wrapper.as_ref().map_err(Clone::clone)?;
+        Ok(wrapper.get("data").unwrap_or(wrapper))
+    }
+}
+
+pub(crate) fn exchange_time_ns(observation: &PublicObservation) -> Result<Option<u64>> {
+    observation
+        .transaction_ms
+        .or(observation.event_ms)
+        .map(|ms| {
+            ms.checked_mul(1_000_000)
+                .ok_or_else(|| "exchange timestamp overflow".into())
+        })
+        .transpose()
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct MarketAdapter {
     venue: Venue,
@@ -82,24 +108,29 @@ impl MarketAdapter {
 
     /// Decode a late aggregate trade without mutating the adapter's live book
     /// or current-market cursors. The fact is reconstruction evidence only.
-    pub(crate) fn decode_historical_trade(&self, raw: &[u8], receive_ns: u64) -> Result<Vec<Fact>> {
-        let wrapper: Value = serde_json::from_slice(raw).map_err(|_| "invalid public JSON")?;
-        let v = wrapper.get("data").unwrap_or(&wrapper);
-        if v.get("e").and_then(Value::as_str) != Some("aggTrade") {
-            return Err("historical public evidence is not an aggregate trade".into());
-        }
-        let trade = crate::protocol::AggTrade::parse(raw)?;
+    pub(crate) fn decode_historical_trade(
+        &self,
+        packet: &PublicPacket<'_>,
+        receive_ns: u64,
+    ) -> Result<Fact> {
+        Ok(Fact::HistoricalPublicTrade(
+            self.trade(packet.payload()?, receive_ns)?,
+        ))
+    }
+
+    fn trade(&self, payload: &Value, receive_ns: u64) -> Result<PublicTrade> {
+        let trade = crate::protocol::AggTrade::from_payload(payload)?;
         if trade.symbol != self.identity.instrument {
             return Err("foreign Binance aggregate trade".into());
         }
-        Ok(vec![Fact::HistoricalPublicTrade(PublicTrade {
+        Ok(PublicTrade {
             trade_id: trade.id,
             side: if trade.buyer_is_maker { -1 } else { 1 },
             price: trade.price_atoms(self.book.units.price_decimals)?,
             quantity: trade.quantity_atoms(self.book.units.quantity_decimals)?,
             receive_ns,
             trade_ids: Some((trade.first_trade_id, trade.last_trade_id)),
-        })])
+        })
     }
     pub fn disconnect(&mut self) -> Result<()> {
         self.book.invalid = Some("connection_lost_snapshot_required".into());
@@ -144,8 +175,20 @@ impl MarketAdapter {
         receive_ns: u64,
         canonical: &Book,
     ) -> Result<Option<Frame>> {
+        let packet = PublicPacket::new(raw);
+        let observation = self.observation(&packet);
+        self.decode_canonical_packet(&packet, observation, receive_ns, canonical)
+    }
+
+    pub(crate) fn decode_canonical_packet(
+        &mut self,
+        packet: &PublicPacket<'_>,
+        observation: Result<PublicObservation>,
+        receive_ns: u64,
+        canonical: &Book,
+    ) -> Result<Option<Frame>> {
         self.book = canonical.clone();
-        let result = self.decode(raw, receive_ns);
+        let result = self.decode_packet(packet, observation, receive_ns);
         self.book.bids.clear();
         self.book.asks.clear();
         self.book.coverage = None;
@@ -154,9 +197,30 @@ impl MarketAdapter {
     /// `Ok(None)`: nothing to commit. `Err`: a malformed non-book frame; the
     /// book is untouched. Book protocol violations become `BookInvalid` facts.
     pub fn decode(&mut self, raw: &[u8], receive_ns: u64) -> Result<Option<Frame>> {
-        let observation = self.observation(raw);
+        let packet = PublicPacket::new(raw);
+        let observation = self.observation(&packet);
+        self.decode_packet(&packet, observation, receive_ns)
+    }
+
+    fn decode_packet(
+        &mut self,
+        packet: &PublicPacket<'_>,
+        observation: Result<PublicObservation>,
+        receive_ns: u64,
+    ) -> Result<Option<Frame>> {
+        // Reject an unrepresentable exchange clock before advancing book/cursors.
+        let exchange_time_ns = observation
+            .as_ref()
+            .ok()
+            .map(exchange_time_ns)
+            .transpose()?
+            .flatten();
         let waiting_for_bridge = self.first_binance;
-        let mut facts = match self.decode_facts(raw, receive_ns) {
+        let mut facts = match packet
+            .payload()
+            .map_err(Reject::from)
+            .and_then(|v| self.decode_facts(v, receive_ns))
+        {
             Ok(facts) => facts,
             Err(Reject::Frame(e)) => return Err(e),
             Err(Reject::Book(e)) => {
@@ -190,14 +254,9 @@ impl MarketAdapter {
             .checked_add(1)
             .ok_or("public source sequence overflow")?;
         self.source_sequences.insert(source.clone(), sequence);
-        let exchange_time_ns = observation
+        let evidence_hash = observation
             .as_ref()
-            .and_then(|o| o.transaction_ms.or(o.event_ms))
-            .map(|t| {
-                t.checked_mul(1_000_000)
-                    .ok_or("exchange timestamp overflow")
-            })
-            .transpose()?;
+            .map_or_else(|| hash(packet.raw), |o| o.raw_sha256.clone());
         if let Some(observation) = observation {
             facts.push(Fact::PublicObservation(observation));
         }
@@ -210,15 +269,14 @@ impl MarketAdapter {
             receive_ns,
             wall_time_ns: 0,
             exchange_time_ns,
-            evidence_hash: hash(raw),
+            evidence_hash,
             facts,
             delivered: None,
             continuous: None,
         }))
     }
-    pub(crate) fn observation(&self, raw: &[u8]) -> Result<PublicObservation> {
-        let wrapper: Value = serde_json::from_slice(raw).map_err(|_| "invalid public JSON")?;
-        let v = wrapper.get("data").unwrap_or(&wrapper);
+    pub(crate) fn observation(&self, packet: &PublicPacket<'_>) -> Result<PublicObservation> {
+        let v = packet.payload()?;
         if v["s"]
             .as_str()
             .is_some_and(|s| s != self.identity.instrument)
@@ -296,38 +354,29 @@ impl MarketAdapter {
                 v["T"].as_u64()
             },
             payload_sha256: hash(&serde_json::to_vec(v).map_err(|e| e.to_string())?),
-            raw_sha256: hash(raw),
+            raw_sha256: hash(packet.raw),
         })
     }
-    /// Mark plus the independent index. A missing index stays missing; mark is
-    /// never its fallback.
-    fn reference(&self, mark: &Value, index: &Value, receive_ns: u64) -> Result<Vec<Fact>> {
-        let scale = self.book.units.price_decimals;
-        let mut facts = vec![Fact::OfficialMark(mm_core::facts::OfficialMark {
-            price_atoms: nearest_price(mark, scale)?,
-            receive_ns,
-        })];
-        if !index.is_null() {
-            facts.push(Fact::ReferencePrice(mm_core::facts::OfficialMark {
-                price_atoms: nearest_price(index, scale)?,
-                receive_ns,
-            }));
-        }
-        Ok(facts)
-    }
-    fn levels(&self, v: &Value, objects: bool) -> Result<Vec<Level>> {
+    fn levels(&self, v: &Value) -> Result<Vec<Level>> {
         v.as_array()
             .ok_or("missing book levels")?
             .iter()
             .map(|r| {
-                let (p, q) = if objects {
-                    (&r["price"], &r["qty"])
-                } else {
-                    (&r[0], &r[1])
-                };
                 Ok(Level {
-                    price: decimal(p, self.book.units.price_decimals)?,
-                    quantity: decimal(q, self.book.units.quantity_decimals)?,
+                    price: decimal(&r[0], self.book.units.price_decimals)?,
+                    quantity: decimal(&r[1], self.book.units.quantity_decimals)?,
+                })
+            })
+            .collect()
+    }
+
+    fn depth_levels(&self, levels: &[[String; 2]]) -> Result<Vec<Level>> {
+        levels
+            .iter()
+            .map(|[p, q]| {
+                Ok(Level {
+                    price: mm_core::atoms(p, self.book.units.price_decimals)?,
+                    quantity: mm_core::atoms(q, self.book.units.quantity_decimals)?,
                 })
             })
             .collect()
@@ -361,23 +410,21 @@ impl MarketAdapter {
     }
     fn decode_facts(
         &mut self,
-        raw: &[u8],
+        v: &Value,
         receive_ns: u64,
     ) -> std::result::Result<Vec<Fact>, Reject> {
-        let wrapper: Value = serde_json::from_slice(raw).map_err(|_| "invalid public JSON")?;
-        let v = wrapper.get("data").unwrap_or(&wrapper);
         // Binance USDC perpetual public streams.
         // Depth snapshot (REST) carries lastUpdateId/bids/asks.
         if let Some(seq) = v["lastUpdateId"].as_u64() {
-            let bids = self.levels(&v["bids"], false)?;
-            let asks = self.levels(&v["asks"], false)?;
+            let bids = self.levels(&v["bids"])?;
+            let asks = self.levels(&v["asks"])?;
             let fact = self.snapshot(seq, receive_ns, bids, asks)?;
             self.first_binance = true;
             return Ok(vec![fact]);
         }
         // Depth update delta carries e=depthUpdate and U/u.
         if v.get("e").and_then(|v| v.as_str()) == Some("depthUpdate") {
-            let d = crate::protocol::DepthDelta::parse(raw)?;
+            let d = crate::protocol::DepthDelta::from_payload(v)?;
             if d.s != self.identity.instrument {
                 return Err("foreign Binance product".into());
             }
@@ -403,8 +450,8 @@ impl MarketAdapter {
                 parent_sequence: self.book.sequence,
                 sequence: d.u,
                 receive_ns,
-                bids: self.levels(&v["b"], false)?,
-                asks: self.levels(&v["a"], false)?,
+                bids: self.depth_levels(&d.b)?,
+                asks: self.depth_levels(&d.a)?,
             };
             self.book.delta(&delta)?;
             return Ok(vec![Fact::BookDelta(delta)]);
@@ -415,35 +462,38 @@ impl MarketAdapter {
         // Aggregated trade: e=aggTrade. Not latent order counts; one observed print.
         let event = v.get("e").and_then(|v| v.as_str());
         if event == Some("aggTrade") {
-            let trade = frame(crate::protocol::AggTrade::parse(raw))?;
-            if trade.symbol != self.identity.instrument {
+            if v["s"]
+                .as_str()
+                .is_some_and(|s| s != self.identity.instrument)
+            {
                 return Err("foreign Binance aggregate trade".into());
             }
-            let t = PublicTrade {
-                trade_id: trade.id,
-                side: if trade.buyer_is_maker { -1 } else { 1 },
-                price: frame(trade.price_atoms(self.book.units.price_decimals))?,
-                quantity: frame(trade.quantity_atoms(self.book.units.quantity_decimals))?,
-                receive_ns,
-                trade_ids: Some((trade.first_trade_id, trade.last_trade_id)),
-            };
-            return Ok(vec![Fact::PublicTrade(t)]);
+            return Ok(vec![Fact::PublicTrade(frame(self.trade(v, receive_ns))?)]);
         }
         // Mark price update: e=markPriceUpdate. T is next funding time, not a trade clock.
         if event == Some("markPriceUpdate") {
-            let mark = frame(crate::protocol::Mark::parse(raw))?;
+            let mark = frame(crate::protocol::Mark::from_payload(v))?;
             if mark.symbol != self.identity.instrument {
                 return Err("foreign Binance mark price".into());
             }
-            let mut facts = frame(self.reference(&v["p"], &v["i"], receive_ns))?;
-            facts.push(Fact::FundingForecast(mm_core::facts::FundingForecast {
-                rate_atoms: mark.funding_rate.atoms,
-                rate_scale: mark.funding_rate.scale,
-                next_funding_ms: mark.next_funding_ms,
-                event_ms: mark.event_ms,
-                receive_ns,
-            }));
-            return Ok(facts);
+            let scale = self.book.units.price_decimals;
+            return Ok(vec![
+                Fact::OfficialMark(mm_core::facts::OfficialMark {
+                    price_atoms: frame(nearest_price(mark.price, scale))?,
+                    receive_ns,
+                }),
+                Fact::ReferencePrice(mm_core::facts::OfficialMark {
+                    price_atoms: frame(nearest_price(mark.index, scale))?,
+                    receive_ns,
+                }),
+                Fact::FundingForecast(mm_core::facts::FundingForecast {
+                    rate_atoms: mark.funding_rate.atoms,
+                    rate_scale: mark.funding_rate.scale,
+                    next_funding_ms: mark.next_funding_ms,
+                    event_ms: mark.event_ms,
+                    receive_ns,
+                }),
+            ]);
         }
         // Book ticker: u, s, b, B, a, A. Best bid/ask touch.
         let is_book_ticker = v.get("u").is_some_and(|v| v.is_u64())

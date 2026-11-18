@@ -172,7 +172,6 @@ fn config(b: &Binding) -> Config {
             countdown_ms: DEADMAN_MS,
             delivery_budget_ms: 100,
         },
-        fee_gate: Default::default(),
         price_band_gate: Default::default(),
     }
 }

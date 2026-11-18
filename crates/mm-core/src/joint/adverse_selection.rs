@@ -616,41 +616,6 @@ mod tests {
     }
 
     #[test]
-    fn gate_cells_pool_the_dimensions_the_gate_cannot_see() {
-        let o = options();
-        let mut s: Vec<Sample> = (0..300).map(|i| sample(1, 0, i * 100, 1.0)).collect();
-        s.extend((0..300).map(|i| sample(1, 2, i * 100, -3.0)));
-        let t = table(&s, Measure::FromPlacement, &o).unwrap();
-        assert_eq!(t.cells.len(), 2);
-        assert_eq!(t.gate_cells.len(), 1);
-        let pooled = &t.gate_cells[0];
-        assert_eq!(pooled.samples, 600);
-        assert!((pooled.horizons[0].mean_bp + 1.0).abs() < 1e-12);
-        let bins = Bins {
-            imbalance_permille: vec![-200, 200],
-            spread_cap: 3,
-            volume_lots: vec![1.0, 10.0],
-            reference_bp: vec![],
-            since_change_ms: vec![],
-        };
-        let sha = "ab".repeat(32);
-        let gate = gate_table(&t, &bins, &sha).unwrap();
-        assert_eq!(gate.cells.len(), 1);
-        assert!(gate.cells[0].lower_millibp < -1_000);
-        // From-fill tables are not admission tables.
-        let f = table(&s, Measure::FromFill, &o).unwrap();
-        assert!(gate_table(&f, &bins, &sha).is_err());
-        // Lookup: a join bid on a 1-tick touch, bid-heavy book.
-        let found = gate
-            .lookup(1, 1000, 10, (1000, 5), (1010, 5))
-            .expect("cell");
-        assert_eq!(found, &gate.cells[0]);
-        // Behind the touch, or the other side: no cell, withheld.
-        assert!(gate.lookup(1, 990, 10, (1000, 5), (1010, 5)).is_none());
-        assert!(gate.lookup(-1, 1010, 10, (1000, 5), (1010, 5)).is_none());
-    }
-
-    #[test]
     fn imbalance_bins_are_exact_on_integer_quantities() {
         let bins = Bins {
             imbalance_permille: vec![-200, 200],

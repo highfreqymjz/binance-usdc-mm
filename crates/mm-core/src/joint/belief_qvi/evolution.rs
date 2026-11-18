@@ -56,17 +56,7 @@ impl JointKernel<'_> {
     where
         F: FnOnce(&mut JointPosterior) -> Result<()>,
     {
-        // The common message path must still check conflicting duplicates and
-        // apply newly supplied fee evidence. It must not condition a duplicate
-        // packet's market coordinates a second time.
-        let already_consumed = observation.identity().is_some_and(|identity| {
-            prior.consumed.iter().any(|old| {
-                old.source == identity.source
-                    && old.epoch == identity.epoch
-                    && old.sequence == identity.sequence
-            })
-        }) || private_notification_consumed(prior, observation)?;
-        let mut transition = self.model.condition_joint_with_evolution(
+        self.model.condition_joint_with_evolution(
             self.law,
             prior,
             flow,
@@ -74,38 +64,45 @@ impl JointKernel<'_> {
             time_origin_ns,
             known_mode,
             |end, duration, unobserved| self.evolve_hybrid(prior, flow, end, duration, unobserved),
-        )?;
-        if already_consumed {
-            return Ok(transition);
-        }
-        project(&mut transition.posterior)?;
-        let source_label = match observation {
-            JointObservation::Public { label, .. } => Some(format!("public:{label}")),
-            JointObservation::Other { label, .. } => Some(format!("other:{label}")),
-            JointObservation::Private { .. }
-            | JointObservation::Reconciliation { .. }
-            | JointObservation::NoMessage { .. } => Some("silent".into()),
-            JointObservation::Side { .. } => None,
-        };
-        if let Some(label) = source_label {
-            let allowed =
-                self.observation
-                    .axes_for_source(self.model, &transition.posterior, &label)?;
-            if observed.iter().any(|(axis, _)| !allowed.contains(axis)) {
-                return Err("received coordinate is not observed by this source".into());
-            }
-        }
-        if transition.posterior.known_mode != known_mode {
-            return Err("projected local command facts differ from canonical known mode".into());
-        }
-        // Evolution has already included every continuous increment and its
-        // self-financing wealth. A zero-duration projection only selects the
-        // actually received endpoint; it cannot advance either a second time.
-        let mut conditioned =
-            self.condition_continuous(&transition.posterior, flow, 0.0, observed)?;
-        conditioned.log_likelihood += transition.log_likelihood;
-        conditioned.error = None;
-        Ok(conditioned)
+            |mut transition| {
+                project(&mut transition.posterior)?;
+                let source_label = match observation {
+                    JointObservation::Public { label, .. } => Some(format!("public:{label}")),
+                    JointObservation::Other { label, .. } => Some(format!("other:{label}")),
+                    JointObservation::Private { .. }
+                    | JointObservation::Reconciliation { .. }
+                    | JointObservation::NoMessage { .. } => Some("silent".into()),
+                    JointObservation::Side { .. } => None,
+                };
+                if let Some(label) = source_label {
+                    let allowed = self.observation.axes_for_source(
+                        self.model,
+                        &transition.posterior,
+                        &label,
+                    )?;
+                    if observed.iter().any(|(axis, _)| !allowed.contains(axis)) {
+                        return Err("received coordinate is not observed by this source".into());
+                    }
+                }
+                if transition.posterior.known_mode != known_mode {
+                    return Err(
+                        "projected local command facts differ from canonical known mode".into(),
+                    );
+                }
+                // Evolution has already included every continuous increment and its
+                // self-financing wealth. A zero-duration projection only selects the
+                // actually received endpoint; it cannot advance either a second time.
+                let mut conditioned = self.condition_validated_coordinates(
+                    &transition.posterior,
+                    flow,
+                    0.0,
+                    observed,
+                )?;
+                conditioned.log_likelihood += transition.log_likelihood;
+                conditioned.error = None;
+                Ok(conditioned)
+            },
+        )
     }
 
     pub(super) fn latent_continuous_endpoint(
@@ -119,7 +116,7 @@ impl JointKernel<'_> {
         endpoint.time = end;
         self.observation
             .advance_known_clocks(self.model, &mut endpoint, flow, duration)?;
-        let mut raw = self.diffusion_raw_for_axes(&endpoint, flow, duration, &[])?;
+        let mut raw = self.diffusion_raw_for_axes(&endpoint, flow, duration, &[], &[])?;
         if raw.len() != 1 {
             return Err("joint latent continuous step lacks a single observation group".into());
         }
@@ -170,7 +167,11 @@ impl JointKernel<'_> {
         let mut log_likelihood = 0.0;
         // Same released clock as first-arrival control, independent of support.
         for dt in self.propagation_mesh(prior.time, end, duration)? {
-            let next_elapsed = (elapsed + dt).min(duration);
+            let next_elapsed = if dt >= duration - elapsed {
+                duration
+            } else {
+                elapsed + dt
+            };
             let next_time = if next_elapsed == duration {
                 end
             } else {

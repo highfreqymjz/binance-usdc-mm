@@ -8,18 +8,8 @@
 //! the same fixed-T problem from the actual posterior over [t, W],
 //! W = min(t + seconds, T), with the same joint kernel K and, at and after T,
 //! the same disposal policy g up to `dispose_until`. At a window end W < T
-//! the continuation is the enclosure (final design §4.2, §7: a truncated
-//! window must end in a continue value of the same T/g with an error bound)
-//!
-//!   J_g(W, S) <= V(W, S) <= J_g(W, S) + U (T - W),
-//!
-//! where J_g(W, S) is the value of disposing by g from W (a policy admissible
-//! at every W, so a lower bound) and U is a certified upper bound on the rate
-//! at which any admissible continuation can add expected net wealth. Without a
-//! certified U the enclosure is unknown: the window value is the lower bound
-//! with error None, never a filled-in number. A risk-adding action is selectable
-//! only when its lower bound exceeds the upper bound of the policy that adds
-//! no risk (the same gate as the alpha path).
+//! the continuation uses the same T/g wealth envelope where available.
+//! Its value bound cannot certify the omitted path risk or authorize early g.
 //!
 //! The review plan δ is part of the action (final design §8.1, a = (u, δ)):
 //! every wait flow is offered with δ = D / 2^k for k = 0, 1, ... while
@@ -27,8 +17,6 @@
 //! Bellman maximum chooses among them. The next decision is the first of an
 //! observation, δ and T. Review times off this set stay an explicit scope gap.
 use super::*;
-use std::cell::RefCell;
-use std::time::Instant;
 
 const REVIEW_TAG: &str = "@review:";
 
@@ -64,37 +52,6 @@ fn split_review(id: &str) -> Result<(&str, Option<usize>)> {
     }
 }
 
-/// Per-decision instrumentation for the shared disposal-value subproblem
-/// (roadmap P0-D). Metrics only: no behavior change yet. Recorded before any
-/// pooling structure is chosen so the memo design is driven by real data.
-#[derive(Debug, Clone)]
-pub(crate) struct DisposalValueMetrics {
-    /// Number of times `disposal_value` was entered during this decision.
-    pub entries: u64,
-    /// Number of entries whose state key matched a previously seen key
-    /// within this decision (repeat-key count).
-    pub repeat_keys: u64,
-    /// Cumulative wall-clock time spent inside `disposal_value`.
-    pub elapsed_ns: u64,
-    /// Peak RSS observed at disposal_value entry (bytes); None when
-    /// not measurable on this target.
-    pub peak_rss_bytes: Option<usize>,
-    /// State keys seen this decision (transient, not part of Default-derived
-    /// reporting); used only to count repeat keys.
-    pub seen_keys: std::collections::BTreeSet<Option<super::ExitKey>>,
-}
-
-impl Default for DisposalValueMetrics {
-    fn default() -> Self {
-        Self {
-            entries: 0,
-            repeat_keys: 0,
-            elapsed_ns: 0,
-            peak_rss_bytes: None,
-            seen_keys: std::collections::BTreeSet::new(),
-        }
-    }
-}
 struct WindowPolicy<'a> {
     artifact: &'a Artifact,
     runtime: &'a JointRuntime,
@@ -104,8 +61,6 @@ struct WindowPolicy<'a> {
     end: f64,
     /// Certified continuation upper bound (§14), when the model admits it.
     bound: Option<&'a super::continuation_bound::ContinuationBound>,
-    /// P0-D metrics: disposal_value entry accounting for the current solve.
-    disposal_metrics: RefCell<DisposalValueMetrics>,
 }
 
 impl<'a> WindowPolicy<'a> {
@@ -123,48 +78,13 @@ impl<'a> WindowPolicy<'a> {
     fn business_end(&self) -> f64 {
         self.runtime.options.end
     }
-    /// J_g(t, S): dispose by the fixed g from t, under the same K, until
-    /// `dispose_until`. Its finite numerical error is the exit solver's.
-    /// P0-D metrics are recorded on every entry (entries, repeat keys,
-    /// timing, peak RSS); behavior is unchanged.
-    fn disposal_value(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
-        let start = Instant::now();
-        let key: Option<ExitKey> = self.kernel().state_key(time, state).ok();
-        let is_repeat = self.disposal_metrics.borrow().seen_keys.contains(&key);
-        let mut metrics = self.disposal_metrics.borrow_mut();
-        metrics.entries += 1;
-        if is_repeat {
-            metrics.repeat_keys += 1;
-        } else {
-            metrics.seen_keys.insert(key.clone());
-        }
-        metrics.peak_rss_bytes = None; // not measurable without a source-backed probe
-        drop(metrics);
-        let options = qvi::SparseOptions {
-            end: self.contract.dispose_until,
-            ..self.contract.options.clone()
-        };
-        let exit = self.exit();
-        let solved = qvi::solve_sparse(&exit, time, state, &options)?;
-        let root = solved
-            .nodes
-            .get(solved.root)
-            .ok_or("missing disposal root")?;
-        let elapsed_ns = start.elapsed().as_nanos() as u64;
-        let mut metrics = self.disposal_metrics.borrow_mut();
-        metrics.elapsed_ns = metrics.elapsed_ns.saturating_add(elapsed_ns);
-        Ok(qvi::SparseTerminal {
-            value: root.value,
-            error: root.error,
-        })
-    }
 }
 
 impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v1",
+            "joint-rooted-window-v3",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -191,44 +111,12 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         if time >= self.business_end() || time != self.end {
             return Err("rooted window terminal off its fixed window end".into());
         }
-        let lower = self.disposal_value(time, state)?;
-        let remaining = self.business_end() - time;
-        if let (Some(bound), Some(error)) = (self.bound, lower.error)
-            && let Some(upper) = bound.upper(state, self.contract.dispose_until - time)?
-        {
-            // [J_g − ε, max(Ū, J_g + ε)]: J_g is a feasible policy value
-            // (lower), Ū bounds every admissible continuation (upper).
-            let lo = lower.value - error;
-            let hi = upper.max(lower.value + error);
-            let value = 0.5 * (lo + hi);
-            let width = (0.5 * (hi - lo)).next_up();
-            if !value.is_finite() || !width.is_finite() {
-                return Err("rooted window continuation enclosure overflow".into());
-            }
-            return Ok(qvi::SparseTerminal {
-                value,
-                error: Some(width),
-            });
-        }
-        match (self.window.value_rate_upper, lower.error) {
-            (Some(rate), Some(error)) if rate.is_finite() && rate >= 0.0 => {
-                let width = rate * remaining;
-                let value = lower.value + 0.5 * width;
-                let error = 0.5 * width + error;
-                if !value.is_finite() || !error.is_finite() {
-                    return Err("rooted window continuation enclosure overflow".into());
-                }
-                Ok(qvi::SparseTerminal {
-                    value,
-                    error: Some(error),
-                })
-            }
-            // No certified rate: only the disposal lower bound is known.
-            _ => Ok(qvi::SparseTerminal {
-                value: lower.value,
+        Ok(self
+            .budget_leaf(time, state)?
+            .unwrap_or(qvi::SparseTerminal {
+                value: 0.0,
                 error: None,
-            }),
-        }
+            }))
     }
     fn actions(
         &self,
@@ -309,8 +197,8 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         ) {
             (Some(upper), Some(absolute)) => {
                 let lower = -absolute;
-                let value = 0.5 * (lower + upper);
-                let error = (0.5 * (upper - lower)).next_up();
+                let value = 0.5 * lower + 0.5 * upper;
+                let error = (value - lower).max(upper - value).next_up();
                 Ok(
                     (value.is_finite() && error.is_finite()).then_some(qvi::SparseTerminal {
                         value,
@@ -355,61 +243,20 @@ fn request_axis(artifact: &Artifact) -> Option<usize> {
         .map(|i| i + artifact.model.hidden_states - 1)
 }
 
-/// Server-accounting time range for request admission at decision time
-/// (roadmap P0-C).
-///
-/// Derives a conservative server-time interval around the local clock from
-/// the validated `/fapi/v1/time` authority proof. Both `wall_time_ns` and
-/// `serverTime` were truncated to milliseconds, so each rounding interval is
-/// added upward. Without a valid authority proof, server-window uncertainty
-/// cannot be certified: return a degenerate zero-width range at the local
-/// clock so `admits_sequence` produces zero headroom (fail closed) rather than pretend
-/// uncertainty is zero.
-fn server_accounting_time_range(state: &EngineState, now_ms: u64) -> Result<crate::request_budget::TimeRange> {
-    // The /fapi/v1/time proof carries the authoritative conversion between
-    // local wall time and server time. Each side's ms truncation contributes
-    // up to 1 ms of rounding slack, added upward on both ends.
-    if let Some(proof) = state.authority_sources.get("/fapi/v1/time")
-        && proof.receive_ns <= state.clock_ns
-        && proof.valid_until_ns.is_some_and(|until| state.clock_ns < until)
-        && !state.authority_faults.contains_key("/fapi/v1/time")
-        && let Some((wall_time_ns, clock_offset_ms)) = proof.wall_time_ns.zip(proof.clock_offset_ms)
-    {
-        let (lo_ms, hi_ms) = clock_offset_ms;
-        // Server time at local wall = wall + (local − receive) + offset.
-        // Rounding: wall truncated (≤1 ms), serverTime truncated (≤1 ms),
-        // offset interval [lo_ms, hi_ms]. Widen both ends upward.
-        let local_offset_ms = i128::from(state.clock_ns / 1_000_000)
-            .checked_sub(i128::from(proof.receive_ns / 1_000_000))
-            .unwrap_or(0);
-        let lower_ms = (i128::from(wall_time_ns / 1_000_000)
-            + local_offset_ms
-            + i128::from(lo_ms)
-            - 1
-            - 1)
-            .max(0) as u64;
-        let upper_ms = (i128::from(wall_time_ns / 1_000_000)
-            + local_offset_ms
-            + i128::from(hi_ms)
-            + 1
-            + 1) as u64;
-        let range = crate::request_budget::TimeRange {
-            lower_ms,
-            upper_ms,
-        };
-        if range.lower_ms > range.upper_ms {
-            return Ok(crate::request_budget::TimeRange {
-                lower_ms: now_ms,
-                upper_ms: now_ms,
-            });
-        }
-        return Ok(range);
+/// Coverage from decision through dispatch under this clock proof. The
+/// driver's send-time reservation is still checked against fresh facts.
+fn server_accounting_time_range(
+    state: &EngineState,
+    now_ns: u64,
+) -> Option<crate::request_budget::TimeRange> {
+    const ENDPOINT: &str = "/fapi/v1/time";
+    if state.authority_faults.contains_key(ENDPOINT) {
+        return None;
     }
-    // No certified authority proof: fail closed at zero width.
-    Ok(crate::request_budget::TimeRange {
-        lower_ms: now_ms,
-        upper_ms: now_ms,
-    })
+    state
+        .authority_sources
+        .get(ENDPOINT)?
+        .request_accounting_range(now_ns)
 }
 
 /// (new or amended orders, all commands) an action's executable template
@@ -450,7 +297,7 @@ fn no_new_risk_value_is_zero(
     posterior: &JointPosterior,
 ) -> Result<bool> {
     use super::super::parametric::SideState;
-    if policy.bound.is_none() || !policy.exit().resolved(posterior)? {
+    if !policy.exit().resolved(posterior)? {
         return Ok(false);
     }
     let zero = |a: &super::super::belief_qvi::Affine| {
@@ -467,7 +314,10 @@ fn no_new_risk_value_is_zero(
         let catalog = runtime.law.catalog.get(m).ok_or(qvi::OUTSIDE_SUPPORT)?;
         if catalog.inventory_lots != 0
             || !catalog.commands.is_empty()
-            || !catalog.sides.iter().all(|(_, s)| matches!(s, SideState::Empty))
+            || !catalog
+                .sides
+                .iter()
+                .all(|(_, s)| matches!(s, SideState::Empty))
         {
             return Ok(false);
         }
@@ -513,7 +363,8 @@ fn no_new_risk_value_is_zero(
 }
 /// Exact Core admission of a root action's template at decision time: every
 /// command with its own kind's cost vector and purpose, in template order,
-/// on a clone of the actual ledger (#187). Missing cost kinds refuse.
+/// on a clone of the actual ledger (#187). Missing cost kinds or an
+/// unbound network command refuse.
 fn root_requests_admitted(
     artifact: &Artifact,
     requests: &crate::request_budget::ManagedRequests,
@@ -529,7 +380,10 @@ fn root_requests_admitted(
             .iter()
             .find(|t| t.mode == mode && t.action_id == id)
     }) else {
-        return true;
+        return artifact
+            .model
+            .plan(mode, id)
+            .is_ok_and(|plan| plan.commands.is_empty());
     };
     let mut commands = Vec::with_capacity(template.commands.len());
     for command in &template.commands {
@@ -584,14 +438,15 @@ pub(crate) enum PathAdmissibility {
 /// unknown crossing, margin or continuous-path latch. Without a path
 /// contract the risk is unknown and the action is not admitted.
 fn path_admissible(
-    runtime: &JointRuntime,
+    policy: &WindowPolicy<'_>,
     solution: &qvi::SparseSolution<JointPosterior>,
     action: &qvi::SparseActionValue,
 ) -> PathAdmissibility {
-    let Some(_path_risk) = &runtime.law.path_risk else {
+    if policy.runtime.law.path_risk.is_none() || action.successors.is_empty() {
         return PathAdmissibility::Unknown;
-    };
+    }
     let mut stack: Vec<usize> = action.successors.clone();
+    stack.push(solution.root);
     let mut seen = std::collections::BTreeSet::new();
     while let Some(index) = stack.pop() {
         if !seen.insert(index) {
@@ -619,10 +474,23 @@ fn path_admissible(
                 None => return PathAdmissibility::Unknown,
             }
         }
-        if let Some(choice) = &node.choice
-            && let Some(next) = node.actions.iter().find(|a| &a.id == choice)
-        {
+        if index == solution.root {
+            continue;
+        }
+        if let Some(choice) = &node.choice {
+            let Some(next) = node.actions.iter().find(|a| &a.id == choice) else {
+                return PathAdmissibility::Unknown;
+            };
+            if next.successors.is_empty() {
+                return PathAdmissibility::Unknown;
+            }
             stack.extend(next.successors.iter().copied());
+        } else if node.time != policy.contract.dispose_until
+            || !matches!(policy.exit().resolved(&node.state), Ok(true))
+        {
+            // Budget leaves, window tails and unresolved terminal value
+            // lookups have no certificate for the omitted continuation.
+            return PathAdmissibility::Unknown;
         }
     }
     PathAdmissibility::Admissible
@@ -638,6 +506,7 @@ pub(super) fn decision(
     runtime: &JointRuntime,
     window: &RootedWindowContract,
     time: f64,
+    now_ns: u64,
 ) -> Result<(qvi::Decision, String)> {
     let contract = artifact.validate_joint_exit_contract(runtime)?;
     let business_end = runtime.options.end;
@@ -662,7 +531,6 @@ pub(super) fn decision(
         window,
         end,
         bound,
-        disposal_metrics: RefCell::new(DisposalValueMetrics::default()),
     };
     // One graph: every action's value and the no-new-risk policy's value are
     // accumulated on the same successors and terminal subproblems (#110).
@@ -670,16 +538,7 @@ pub(super) fn decision(
     // reserve and throttle): a risk-adding root action needing more new or
     // amended orders than it admits is not executable now.
     //
-    // P0-C: server-accounting time range from a validated authority source.
-    // The zero-width TimeRange{clock_ns, clock_ns} does not prove server-window
-    // uncertainty is zero. Use the /fapi/v1 time proof: server time at the
-    // local clock equals wall_time + (clock − receive_ns) + clock_offset_ms,
-    // and both wall and serverTime were truncated to ms, so a conservative
-    // range widens by the rounding slack. With no valid authority proof the
-    // range cannot be certified, so fail closed (zero headroom) rather than
-    // pretend server uncertainty is zero.
-    let now_ms = state.clock_ns / 1_000_000;
-    let now = server_accounting_time_range(state, now_ms)?;
+    let now = server_accounting_time_range(state, now_ns);
     // The request axis is one scalar consumed by every command. Its unit is
     // the per-dimension maximum c̄ of the place/amend/cancel/reduce cost
     // vectors, and its start the ledger's admissible count of c̄ with the
@@ -696,11 +555,16 @@ pub(super) fn decision(
             }
         }
     }
-    let headroom = if state.requests.command_costs.contains_key("place")
+    let headroom = if let Some(now) = now
+        && state.requests.command_costs.contains_key("place")
         && state.requests.command_costs.contains_key("amend")
         && state.requests.command_costs.contains_key("cancel")
     {
-        state.requests.budget.admissible_count(&unit, now)?
+        state
+            .requests
+            .budget
+            .admissible_count(&unit, now)
+            .unwrap_or(0)
     } else {
         0
     };
@@ -722,10 +586,7 @@ pub(super) fn decision(
         .nodes
         .get(full.root)
         .ok_or("missing rooted window root")?;
-    let safe_root = root
-        .restricted
-        .clone()
-        .ok_or("rooted window has no no-new-risk policy at the root")?;
+    let safe_root = root.restricted.as_ref();
     // Certified operator enclosure (MATHEMATICAL_ACCEPTANCE §15, coarsest
     // cover): every exact Q(S, a) lies in [r − Ū_abs(S'), r + Ū(S')] for an
     // intervention with deterministic successor S', and in [−Ū_abs(S), Ū(S)]
@@ -735,112 +596,87 @@ pub(super) fn decision(
     let horizon = contract.dispose_until - time;
     let mut certified_q: std::collections::BTreeMap<String, (Option<f64>, Option<f64>)> =
         std::collections::BTreeMap::new();
-    let mut certified_safe_upper = None;
     let state_bounds = match bound {
-        Some(bound) => match (
+        Some(bound) => (
             bound.upper(posterior, horizon)?,
             bound.absolute(posterior, horizon)?,
-        ) {
-            (Some(u), Some(a)) => Some((u, a)),
-            _ => None,
-        },
-        None => None,
+        ),
+        None => (None, None),
     };
-    if let Some((state_upper, _)) = state_bounds {
-        certified_safe_upper = Some(state_upper);
-    }
-    let kernel = artifact.joint_kernel(runtime);
-    for action in &root.actions {
-        let (base, _) = split_review(&action.id)?;
-        let interval = if mode_is_flow(artifact, posterior.known_mode, base)? {
-            state_bounds.map(|(upper, absolute)| (Some(-absolute), Some(upper)))
-        } else {
-            let step = kernel.selected_action(time, horizon, posterior, base)?;
-            match step.outcomes.as_slice() {
-                [outcome] => {
-                    let (mut lower, mut upper) = (None, None);
-                    if let Some(bound) = bound
-                        && let (Some(u), Some(a)) = (
-                            bound.upper(&outcome.state, horizon)?,
-                            bound.absolute(&outcome.state, horizon)?,
-                        )
-                    {
-                        lower = Some((outcome.reward - a).next_down());
-                        upper = Some((outcome.reward + u).next_up());
-                    }
-                    // No immediate-disposal lower bound here (roadmap P0-B):
-                    // Q*(S,a) >= r + J_g(S') bounds the optimum, but after
-                    // the gate admits a the executed continuation is this
-                    // solver's policy, not g at once, and g before T is not
-                    // shown to be authorized. Only bounds valid for every
-                    // admissible policy may gate new risk.
-                    (lower.is_some() || upper.is_some()).then_some((lower, upper))
+    if let Some(bound) = bound {
+        let kernel = artifact.joint_kernel(runtime);
+        for action in &root.actions {
+            let (base, _) = split_review(&action.id)?;
+            let interval = if mode_is_flow(artifact, posterior.known_mode, base)? {
+                (state_bounds.1.map(|absolute| -absolute), state_bounds.0)
+            } else {
+                let step = kernel.selected_action(time, horizon, posterior, base)?;
+                match step.outcomes.as_slice() {
+                    [outcome] => (
+                        bound
+                            .absolute(&outcome.state, horizon)?
+                            .map(|absolute| (outcome.reward - absolute).next_down()),
+                        bound
+                            .upper(&outcome.state, horizon)?
+                            .map(|upper| (outcome.reward + upper).next_up()),
+                    ),
+                    _ => (None, None),
                 }
-                _ => None,
-            }
-        };
-        if let Some(interval) = interval {
+            };
             certified_q.insert(action.id.clone(), interval);
         }
     }
+    // Use the recorded policy's own error or a lower bound on every
+    // admissible template continuation. The optimum's lower is separate.
     let certified_lower = |action: &qvi::SparseActionValue| {
         let operator = certified_q.get(&action.id).and_then(|c| c.0);
-        match (action.lower, operator) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+        match (action.executable_policy_lower(), operator) {
+            (Some(policy), Some(operator)) => Some(policy.max(operator)),
+            (policy, operator) => policy.or(operator),
         }
     };
-    let certified_upper = |action: &qvi::SparseActionValue| {
-        let operator = certified_q.get(&action.id).and_then(|c| c.1);
-        match (action.upper, operator) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    };
-    let operator_certified = root
-        .actions
-        .iter()
-        .all(|a| certified_q.get(&a.id).is_some_and(|c| c.0.is_some() && c.1.is_some()));
-    let unidentified = artifact.has_unknown_value_error()
-        || !operator_certified && (root.error.is_none() || safe_root.error.is_none());
-    // Exact no-new-risk value at a resolved flat state (MATHEMATICAL_ACCEPTANCE
-    // §16): no admissible no-new-risk policy can move wealth, so V_safe = 0.
+    let certified_upper =
+        |action: &qvi::SparseActionValue| certified_q.get(&action.id).and_then(|c| c.1);
+
+    // Only the proved flat closure currently covers the whole safe class.
+    // The restricted graph and template envelope cannot supply this bound.
     let safe_zero = no_new_risk_value_is_zero(artifact, runtime, &policy, posterior)?;
-    let safe_upper = [
-        safe_root.error.map(|e| safe_root.value + e),
-        certified_safe_upper,
-        safe_zero.then_some(0.0),
-    ]
-    .into_iter()
-    .flatten()
-    .min_by(f64::total_cmp);
+    let safe_upper = safe_zero.then_some(0.0);
+    let safe_advantage =
+        |action| qvi::SafePolicyAdvantage::certify(certified_lower(action), safe_upper);
     let mut eligible = Vec::new();
     for action in &root.actions {
-        let risky =
-            artifact.adds_risk_offline(posterior.known_mode, split_review(&action.id)?.0)?;
-        if !risky
-            || certified_lower(action)
-                .zip(safe_upper)
-                .is_some_and(|(lower, upper)| lower > upper)
-                && path_admissible(runtime, &full, action) == PathAdmissibility::Admissible
-                && root_requests_admitted(
-                    artifact,
-                    &state.requests,
-                    posterior.known_mode,
-                    split_review(&action.id)?.0,
-                    now,
-                )
+        let (base, _) = split_review(&action.id)?;
+        if !artifact.adds_risk_offline(posterior.known_mode, base)? {
+            eligible.push((action, None));
+        } else if let Some(proof) = safe_advantage(action)
+            && path_admissible(&policy, &full, action) == PathAdmissibility::Admissible
+            && now.is_some_and(|now| {
+                root_requests_admitted(artifact, &state.requests, posterior.known_mode, base, now)
+            })
         {
-            eligible.push(action);
+            eligible.push((action, Some(proof)));
         }
     }
-    let selectable: std::collections::BTreeSet<_> =
-        eligible.iter().map(|action| action.id.as_str()).collect();
-    let chosen = eligible
+    let selectable: std::collections::BTreeSet<_> = eligible
+        .iter()
+        .map(|(action, _)| action.id.as_str())
+        .collect();
+    // Any certified policy dominates the safe class. Among certified
+    // candidates prefer the largest proved floor. Neither ranking uses a
+    // bound on unrelated risk-adding candidates.
+    let (chosen, selected_advantage) = eligible
         .into_iter()
-        .max_by(|a, b| {
-            a.value
-                .total_cmp(&b.value)
+        .max_by(|(a, a_proof), (b, b_proof)| {
+            a_proof
+                .is_some()
+                .cmp(&b_proof.is_some())
+                .then_with(|| match (a_proof, b_proof) {
+                    (Some(a), Some(b)) => a
+                        .executable_policy_lower
+                        .total_cmp(&b.executable_policy_lower),
+                    _ => a.value.total_cmp(&b.value),
+                })
                 .then_with(|| {
                     (a.id == artifact.baseline_action).cmp(&(b.id == artifact.baseline_action))
                 })
@@ -870,6 +706,14 @@ pub(super) fn decision(
     {
         return Err("joint action risk differs from its executable command".into());
     }
+    let unidentified = !artifact
+        .value_errors_for_policy(selected_advantage.is_some())
+        .is_empty()
+        || if Artifact::adds_risk(&plan) {
+            selected_advantage.is_none()
+        } else {
+            safe_upper.is_none() || (certified_lower(chosen).is_none() && chosen.error.is_none())
+        };
     let mut flow_values = Vec::new();
     for action in &root.actions {
         if is_flow(&action.id)? {
@@ -880,17 +724,31 @@ pub(super) fn decision(
         .into_iter()
         .max_by(f64::total_cmp)
         .unwrap_or(chosen.value);
-    let rounded_advantage = chosen.value - safe_root.value;
-    let advantage = (chosen.id != artifact.baseline_action).then_some(rounded_advantage);
-    let epsilon_a = match (chosen.lower, chosen.upper, safe_root.error) {
-        (Some(lower), Some(upper), Some(safe_error)) => {
+    let safe_estimate = safe_zero
+        .then_some(0.0)
+        .or_else(|| safe_root.map(|safe| safe.value));
+    let rounded_advantage = safe_estimate.map(|safe| chosen.value - safe);
+    let advantage = rounded_advantage.filter(|_| chosen.id != artifact.baseline_action);
+    // The no-refill graph supplies a diagnostic value estimate. The
+    // complete safe class currently has an enclosure only in the flat closure.
+    let safe_lower = safe_zero.then_some(0.0);
+    let epsilon_a = match (
+        certified_lower(chosen),
+        certified_upper(chosen),
+        safe_lower,
+        safe_upper,
+        rounded_advantage,
+    ) {
+        (Some(lower), Some(upper), Some(safe_lower), Some(safe_upper), Some(estimate)) => {
             use qvi::cell_enclosure::Interval;
-            let difference = Interval { lower, upper }.sub(Interval {
-                lower: safe_root.value - safe_error,
-                upper: safe_root.value + safe_error,
-            })?;
-            let distance = Interval::point(rounded_advantage).sub(difference)?;
-            Some(distance.lower.abs().max(distance.upper.abs()))
+            Interval { lower, upper }
+                .sub(Interval {
+                    lower: safe_lower,
+                    upper: safe_upper,
+                })
+                .and_then(|difference| Interval::point(estimate).sub(difference))
+                .ok()
+                .map(|distance| distance.lower.abs().max(distance.upper.abs()))
         }
         _ => None,
     };
@@ -921,9 +779,9 @@ pub(super) fn decision(
                 break;
             };
             let Some(best) = successor
-                .actions
-                .iter()
-                .max_by(|a, b| a.value.total_cmp(&b.value))
+                .choice
+                .as_ref()
+                .and_then(|choice| successor.actions.iter().find(|action| &action.id == choice))
             else {
                 break;
             };
@@ -943,8 +801,10 @@ pub(super) fn decision(
         &full.model_version,
         time.to_bits(),
         &root.actions,
-        safe_root.value.to_bits(),
-        safe_root.error.map(f64::to_bits),
+        &chosen.id,
+        selected_advantage,
+        safe_root.map(|safe| safe.value.to_bits()),
+        safe_root.and_then(|safe| safe.error.map(f64::to_bits)),
     ))?;
     let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,
@@ -964,10 +824,9 @@ pub(super) fn decision(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
             ),
-            match (&certified, window.value_rate_upper) {
-                (Ok(_), _) => "window-end continuation enclosed by the disposal value J_g and the certified bound Ū (MATHEMATICAL_ACCEPTANCE §14)".into(),
-                (Err(_), Some(_)) => "window-end continuation enclosed by disposal value and a certified value-rate bound".into(),
-                (Err(reason), None) => format!("window-end continuation is the disposal lower bound only; upper unknown: {reason}"),
+            match certified {
+                Ok(_) => "window-end continuation uses the template wealth envelope through T/g; path risk remains Unknown at the cut".into(),
+                Err(reason) => format!("window-end continuation value and path risk are Unknown: {reason}"),
             },
             if bound.is_some() {
                 "out-of-candidate actions inside the execution templates: their Q is bounded by the certified Ū(S, D − t), derived from the templates' price offsets and lot coefficients (branch-and-bound root, one group); template_scope_upper = max(Ū − L_best, 0). Lawful prices, quantities and levels outside the templates have no bound: scope_gap stays unknown".into()
@@ -987,12 +846,11 @@ pub(super) fn decision(
         ),
         ],
     )?;
+    error_report.safe_policy_advantage = selected_advantage;
     // Branch-and-bound root over the template action set: Ū bounds every
     // policy whose commands stay inside the execution templates, from the
     // live posterior to the disposal end. Not the full lawful set (#172).
-    if let Some(bound) = bound
-        && let Some(upper) = bound.upper(posterior, contract.dispose_until - time)?
-    {
+    if let Some(upper) = state_bounds.0 {
         error_report.bound_template_scope(upper)?;
     }
     Ok((
@@ -1011,4 +869,157 @@ pub(super) fn decision(
         },
         hash,
     ))
+}
+
+#[cfg(test)]
+mod path_admission_tests {
+    use super::*;
+    use crate::risk::{
+        PathInterval, PathRiskContract, PathRiskInitial, PathRiskState, RiskMandate,
+    };
+
+    #[test]
+    fn verified_candidate_retains_independent_value_qualification_gaps() {
+        let (mut artifact, posterior) = super::super::runtime_invariants::terminal_fixture();
+        let runtime = artifact.joint.as_mut().unwrap();
+        runtime.rooted_window = Some(RootedWindowContract {
+            seconds: 0.5,
+            seed: posterior,
+            value_rate_upper: None,
+            minimum_review_seconds: 0.1,
+            options: runtime.options.clone(),
+        });
+
+        let missing_without_proof = artifact.value_errors_for_policy(false);
+        let missing_with_proof = artifact.value_errors_for_policy(true);
+        for error in [
+            "joint_statistical_scope",
+            "joint_path_risk",
+            "joint_adl_and_exit_branches",
+        ] {
+            assert!(missing_with_proof.contains(&error));
+        }
+        for error in [
+            "joint_window_continuation_rate",
+            "joint_finite_operator_error",
+        ] {
+            assert!(missing_without_proof.contains(&error));
+            assert!(!missing_with_proof.contains(&error));
+        }
+    }
+
+    #[test]
+    fn clear_prefix_requires_resolved_disposal_through_fixed_horizon() {
+        let (artifact, mut posterior) = super::super::runtime_invariants::terminal_fixture();
+        posterior.time = 0.0;
+        let mut runtime = artifact.joint.as_ref().unwrap().clone();
+        let risk = PathRiskContract {
+            mandate: RiskMandate {
+                capital_product_atoms: 10_000,
+                protected_product_atoms: 8_000,
+                maximum_loss_product_atoms: 2_000,
+                max_absolute_quantity_atoms: 10,
+                experiment_loss_product_atoms: 0,
+                provenance: "path continuation invariant".into(),
+                expires_ns: Some(1_000_000_000),
+                quote_sides: Some(crate::risk::QuoteSides {
+                    bid: true,
+                    ask: true,
+                }),
+                max_gross_quantity_atoms: Some(10),
+                max_holding_ns: Some(1_000_000_000),
+                max_exposure_atom_ns: Some(5_000_000_000),
+                exit_policy: Some("fixed disposal".into()),
+            },
+            time_origin_ns: 0,
+            initial_cash_product_atoms: 10_000,
+            money_decimals: 2,
+            isolated_margin: None,
+        };
+        let contract = runtime.exit.as_ref().unwrap().clone();
+        let risk_state = PathRiskState::new(
+            &risk,
+            PathRiskInitial {
+                at_seconds: posterior.time,
+                quantity_atoms: 0,
+                wealth: PathInterval::point(100.0),
+                holding_age_seconds: Some(PathInterval::point(0.0)),
+                exposure_atom_seconds: Some(PathInterval::point(0.0)),
+                margin_buffer: Some(PathInterval::point(20.0)),
+            },
+        )
+        .unwrap();
+        assert_eq!(risk_state.status(), crate::risk::PathRiskStatus::Clear);
+        posterior.branches[0].path_risk = Some(risk_state);
+        runtime.law.path_risk = Some(risk);
+        let window = RootedWindowContract {
+            seconds: 0.5,
+            seed: posterior.clone(),
+            value_rate_upper: None,
+            minimum_review_seconds: 0.1,
+            options: runtime.options.clone(),
+        };
+        let policy = WindowPolicy {
+            artifact: &artifact,
+            runtime: &runtime,
+            contract: &contract,
+            window: &window,
+            end: runtime.options.end,
+            bound: None,
+        };
+        let action = qvi::SparseActionValue {
+            id: "wait".into(),
+            value: 0.0,
+            error: Some(0.0),
+            lower: Some(0.0),
+            upper: Some(0.0),
+            policy_error: None,
+            maximum_expected_reviews: 0.0,
+            successors: vec![1],
+        };
+        let node = qvi::SparseNode {
+            time: posterior.time,
+            state: posterior,
+            value: 0.0,
+            error: Some(0.0),
+            choice: None,
+            actions: vec![],
+            maximum_expected_reviews: 0.0,
+            restricted: None,
+        };
+        let mut solution = qvi::SparseSolution {
+            model_version: "path admission invariant".into(),
+            start: node.time,
+            end: contract.dispose_until,
+            root: 0,
+            nodes: vec![node.clone(), node],
+        };
+        assert_eq!(
+            path_admissible(&policy, &solution, &action),
+            PathAdmissibility::Unknown
+        );
+
+        let terminal = &mut solution.nodes[1];
+        terminal.time = contract.dispose_until;
+        terminal.state.time = terminal.time;
+        terminal.state.branches[0]
+            .path_risk
+            .as_mut()
+            .unwrap()
+            .at_seconds = terminal.time;
+        assert_eq!(
+            path_admissible(&policy, &solution, &action),
+            PathAdmissibility::Admissible
+        );
+
+        solution.nodes[1].state.branches[0]
+            .path_risk
+            .as_mut()
+            .unwrap()
+            .continuous_path_unknown = true;
+        assert_eq!(
+            path_admissible(&policy, &solution, &action),
+            PathAdmissibility::Unknown
+        );
+    }
 }

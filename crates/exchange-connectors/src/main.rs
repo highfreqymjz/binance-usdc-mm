@@ -125,7 +125,7 @@ enum Mode {
     },
     /// Offline: anytime-valid prequential comparison of two model lineages
     /// (learning logs with `prediction_scored` records) on the same real
-    /// observations, held out from --split-ns (Ville's inequality at --alpha).
+    /// observations, held out from --split-ns (nominal threshold at --alpha).
     #[cfg(feature = "offline-tools")]
     ComparePrequential {
         #[arg(long)]

@@ -22,6 +22,17 @@ fn mkconfig(symbol: &str, instruments: &Path, out: &Path) -> daemon::ConfigFile 
         .arg(example)
         .arg("--out")
         .arg(out)
+        .args([
+            "--rules-refresh-ms",
+            "10000",
+            "--rules-valid-for-ms",
+            "60000",
+            "--transport-drain-ms",
+            "10000",
+            "--server-uncertainty-ms",
+            "10",
+            "--exclusive-request-scopes",
+        ])
         .output()
         .expect("python3 is needed for this test");
     assert!(

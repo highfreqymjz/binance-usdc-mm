@@ -1,8 +1,8 @@
 # 完整系统交付路线：Certified QVI / Joint Hawkes / True Shadow → Authorized Real
 
-> **权威实施合同 · 源码审查基线** `4c17feb700bee5e7f8ee118b7adc583940c34e3a`（2026-11-18 UTC）。开工必须先 fetch 最新 `main`；此 SHA 是本轮审计基线，不是对未来合并的保证。目标的经济/数学/权限定义仍以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；本文件给出从当前代码到 §16 的可执行顺序。与其他实施/历史快照冲突时，当前步骤及最新真实源码优先，由 #107 最终裁定，不通过文字修改经济授权。
+> **权威实施合同 · 源码审查基线** `f81fff3d09d77b8107f4c178036aeff36a4f47fc`（2026-11-18 UTC）。开工必须先 fetch 最新 `main`；此 SHA 是本轮审计基线，不是对未来合并的保证。目标的经济/数学/权限定义仍以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；本文件给出从当前代码到 §16 的可执行顺序。与其他实施/历史快照冲突时，当前步骤及最新真实源码优先，由 #107 最终裁定，不通过文字修改经济授权。
 >
-> **当前结论：NOT READY FOR ORDINARY REAL MAKER.** 已合并 PR #180（共享 Full/Restricted 图）、#184（anytime 叶子）、#182（资本归一化的候选手数）、#187/#188（请求状态及真实单类命令准入）、#189（空仓安全零值和立即处置候选下界），以及 `e0db931` 的 request-axis schema 修复；**没有**已证连续首达算子误差、Residual 上下界、真实完整 action scope、所有未来风险和统计经济资格，亦未测最新完整 Shadow 的 P99.9。
+> **当前结论：NOT READY FOR ORDINARY REAL MAKER.** 已合并 PR #180（共享 Full/Restricted 图）、#184（anytime 叶子）、#182（资本归一化的候选手数）、#187/#188（请求状态及真实单类命令准入）、#189（条件性空仓安全零值；其早期处置下界在 #193 后移除），以及 `e0db931` 的 request-axis schema 修复；**没有**已证连续首达算子误差、Residual 上下界、真实完整 action scope、所有未来风险和统计经济资格，亦未测最新完整 Shadow 的 P99.9。
 
 ## 0. 不改变的边界
 
@@ -24,41 +24,35 @@
 | #182 `QuoteSizing::resolve_sizing` 从资本生成合法候选 `q_min·2^k` | 缺全整数区间价量联合搜索和不同资本下统计/风险支持 |
 | #187/#188/#189 + `e0db931` request-axis/schema/per-kind 根准入 | 未来无 refill 不能充当真实安全策略的上界；每类命令时钟/请求成本须一致；保持真实多窗口 RequestBudget 权威 |
 | `risk_actions_qualified()` 目前拒绝所有含普通新增风险的 Release | 必须由实质 common-domain future-economics verifier 替换，**不得硬编码 true** |
-| 东京 BTCUSDC 真实 Shadow 和 #191 定位后验分支超过 maximum_branches=64 | 10s/60s 图曾 >20万状态；#191 只增加定位信息，没有最新整条链路 P99.9 / Peak RSS，也不能丢失正质量 pending 事件 |
+| #193 东京 BTCUSDC m12 报告约 5 秒超过 1,024 个后验分支 | #191 的 64 是较早记录；持续运行和整条链路 P99.9 / Peak RSS 仍待验证 |
 
-## 2. 四个硬 P0：先解决数学和安全一致性，再追求速度
+## 2. 第一阻断与并行安全工作
+
+#96 先处理 Bayesian 后验容量，#56 核验联合观测、财富、路径风险的保持与误差，#110 通过冻结接口消费。合并等价历史时在线累加联合质量；对已收到的坐标只保存其匹配观测组。彼此不同的后验支持需要更一般的条件化表示或有证尾界，超预算时维持 ComputeDeadline。本地有限算子回归不替代 #193 的真实持续运行证据。
 
 ### P0-A（#110 + #58）：anytime 叶子与未来路径风险
 
-当前 `window.rs::path_admissible()` 仅遍历已展开 `choice`；`budget_leaf` 是价值界，不是路径风险证书。终端、正常完全展开、BudgetLeaf、窗口 W<T 的尾部边界必须有明确的节点分类/证书。
+本地 `window.rs::path_admissible()` 检查同一候选的续行，只有固定处置终点已经结清且风险 Clear 才接受。一般连续风险证书仍需覆盖未展开后缀。
 
 **修改合同：** 非真正终止的 BudgetLeaf 或任何未展开的未来分支在没有覆盖至固定 T 和 T 后 g 的同核路径风险证书时，返回 `PathRiskUnknown`；不能因没有 successors/choice 就认为后续 Clear。停止计算时保持保守保护，不放行新增风险。风险证书必须验证首达、强平/ADL/失联、未通知成交和授权的概率/损失预算。**任何概率路径风险预算都必须来自明确 RiskMandate**，不能借开发任务静默将最坏情况硬约束改为概率阈值。
 
 **反例/DoD：** 构造保持当前分支 Clear、预算在未来首次越界前截断的真实 K 子域，资格必须 Unknown；真实完全终止且已认证风险清楚的叶子可 Clear。另检查 W<T 的截断继续风险。不得把增密网格或“数值求解成功”作为连续穿越的证明。
 
-### P0-B（#56 + #110 + #58）：#189 立即 g 的合法性与证书身份
+### 历史修复与可选研究：#189 早期 g
 
-`Q(S,a)≥r+J_g(S')−ε_g` **只在** a 的确定/完整随机后继正确、立即调用 g 在 t<T 合法且账户授权、请求/命令 DAG、退出时间和风险资源均允许时成立。即刻 g 不能默认享受只在 T 后才授权的 reduceOnly / 特殊处置权限。
-
-**修改合同：** 下界绑定 `(K_hash, model, posterior support, action, first-step outcome law, specific continuation π, T, g, mandate, request/risk state, terminal residual, proof interval)`；认证相同策略 π 的全路径风险，不拿不同的 QVI 最优续行策略的风险检查给立即 g 下界背书。若即时 g 未授权则该 lower=None。#189 的 `V_safe=0` 仅限完整空仓且所有非风险可达模式报酬恒零的闭包；非空仓不扩展该命题。
-
-**反例/DoD：** t<T 时早期清算权限缺失、多个随机后继、请求安全预留不足、隐藏成交/通知未清零，各自不得获得伪 lower。独立审查 §16 的证明与源码条件。
+#193 已移除生产新增风险路径中的早期处置下界和逐候选子求解。本地 W<T 尾部也已移除提前运行 g 的求解。日后如研究早期处置下界，必须证明授权、所有随机后继和同一续行策略的路径风险，详见数学验收 §16。
 
 ### P0-C（#54 + #108 + #110）：请求账本与时间域一致
 
-线上 `window.rs::decision` 用 `TimeRange{lower_ms: state.clock_ns/1e6, upper_ms: same}` 作根评估，而真实 driver 使用墙钟/服务器不确定区间及最大准入/超时。即使 `clock_ns` 对齐 Unix 经济时钟，零宽并不证明服务器窗口不确定性为零。
+本地根部准入从官方时钟证据取得保守记账区间，实际发送重新预留。未来窗口恢复及其对完整安全策略上界的影响仍需证成。
 
 **修改合同：** 从已校验的 authority/driver 时间来源提供**有来源、有效期和保守不确定性**的 server-accounting time range；根部候选和 `RequestBudget::admits_sequence` 使用不会窄于实际发送门的口径，发送前仍重新预留、复核最新事实。未来请求资源可用性按命令类型成本向量和窗口状态认证；无补充额度模型通常只是可行策略集的**内逼近**，不能直接作为真实 `V_safe` 上界（它可能低估未来合法安全动作）。保持 Safety 请求独立保护通道，不能因模拟资源单位为零而拒绝必要撤险。
 
 **DoD：** 时间接近窗口边界、place/amend/cancel/reduce 费用不同、429/418 冷却、请求时延、窗口 rollover 和保护预留的真实账本前缀都得到保守一致结论；不声称这一检查已在远端跑过。
 
-### P0-D（#110 + #96）：消除重复 g 求解，不偷换数值语义
+### 后续性能工作：固定 T/g 终端复用
 
-#189 `window.rs` 遍历干预候选时调用 `policy.disposal_value`，该函数会调用 `qvi::solve_sparse`。真实候选数多时可能重复展开处置图，并放大此前 >20 万状态问题。
-
-**修改合同：** 与 #180 同一个 K、同一个已证明有效的状态身份和所有资源/时间/后验/执行版本，使用共享处置值子问题 memo；优先复用已验证的子图和 terminal 结果，必要时按需求解并给出计算截止。**禁止**将不同时间/请求/订单/θ 后验映射成同一状态键；缓存失效后必须重新认证。最重要的是先记录一条决策实际进入 `disposal_value` 的次数、重复键数、耗时和 RSS，再决定池化数据结构。
-
-**DoD：** 在同一真实 Release root 上检验缓存命中不改变 value/error/identity 和实盘资格，未证明缓存适用不能启用。
+在后验稳定后，评估处置子图和终端缓存。共享键须保留完整的核、时钟、请求、订单、后验及终端身份；复用以值、误差和作用域一致为验收条件。
 
 ## 3. 核心新算法——保持 QVI，只换它的数值候选与严格认证（#96/#110/#56）
 
@@ -72,9 +66,10 @@
 - 对每条可实施候选续行策略 π_a，求 `L_{π_a}(S)≤J_{π_a}(S)≤Q(S,a)`。
 - 对全部合法的 no-new-risk 策略类，求 `V_safe(S)≤U_safe(S)`。
 - 当 `L_{π_a}>U_safe` 时，仅证明该动作在此 Release/状态/预算域比全部安全策略有更高的**模型内**条件净财富；尚不代表全合法域最优，更不代表真实世界必然盈利。
+- 首条正价值证书先完成 Proof A/B 及候选自身的安全、统计、请求和执行资格。Proof C、`candidate_gap`、`scope_gap` 和 `template_scope_upper` 均不作为这条经济比较的前置条件。
 - 真正的全合法域 `scope_gap` 要另外证明 `sup_{a∉C}Q(S,a)−Q(S,chosen)` 的上界；不能把 `template_scope_upper`、候选内部差距或者“全部合法命令”的有限模板目录冒充它。
 
-**首选验证法：** 生成元残差 + 可实施策略下界 + 安全超解；Keep/Cancel 成对耦合作为有严格边际分布的排序或差值验证辅助。#189 的“立即 g”是某个合法时刻可实施策略的弱下界，不是完整两动作共同随机驱动耦合。
+**首选验证法：** 生成元残差 + 可实施策略下界 + 安全超解；Keep/Cancel 成对耦合作为有严格边际分布的排序或差值验证辅助。#189 的早期 g 已由 #193 移出生产路径。候选策略下界必须绑定真正可执行的同一续行。
 
 ### 3.2 解析财富分离（#58/#96，Proof A）
 
@@ -96,13 +91,13 @@
 - 对候选函数或 action pair 的共享噪声可在同一严格边际 K 下耦合；候选差值和安全最优上界必须分别有证。**小量检验**：首先只针对一个真实 flat→Post、已存在订单 Keep→Cancel 状态给出数值明确的误差来源及下/上界，证明比 `[−Ū_abs,Ū]` 实际更紧，再推广。
 - **Fail closed**：没有域上界、缺退出尾、未知统计，输出 `Unknown`，不可只因为 residual point estimate 很小就标 `Certified`。
 
-### 3.5 完整价量、DAG、δ 分组搜索（#110，Proof C）
+### 3.5 首条正价值证书之后的全域优化（#110，Proof C）
 
 以整数 atoms 和 `rules::quantity_domain`、`actions::authoritative_domain` 为权威；按动作类型 × bid/ask × tick 区间 × 合法 lot 区间 × 槽位 × ACK 依赖 DAG × review δ 区间构造覆盖的分组。候选优先从 #182 的 `q_min·2^k`、已有模板出发，但其他合法手数/价格/多层必须保留在未搜索分组中。利用真正保守的共享 Sweep 尾分布、资本/风险资源和合法松弛构造 `U(G)≥sup_{a∈G}Q(S,a)`，只有 `U(G)≤L_best` 才能剪枝。全合法域与已校准统计支持域分别输出；无法证明覆盖就明确 `scope_gap=Unknown`，不得默默裁掉大账户订单。
 
 ### 3.6 缓存、热路径和语义迁移（#109/#110/#91）
 
-**新增容量阻断（#191）：** 东京真实 Shadow 已出现联合过滤分支超过 `maximum_branches=64`，涉及 pending 物理事件和扩散 atoms。#96 负责严格同核的后验表示/尾界与保留因果信息，#110 验证对值/路径证书的误差传播，#109/#111 记录源事件、分支数、ComputeDeadline 与实际 CPU/RSS；直接增限额、丢正质量分支、硬编码压缩都不等于解决问题。
+**第一容量阻断（#193）：** 东京 m12 报告约 5 秒超过 1,024。相同充分状态的稀疏累加和实际观测的早期筛选已在本地实现；真正不同的扩散和执行状态仍需要严格条件分布或误差界。#109/#111 应按同一 Release 记录源事件、支持数、CPU/RSS 和 ComputeDeadline。
 
 每次公共/私有/计时事实实时推进 Core；300 Hz 仅指快速动作/证书求值能力，不降采样丢弃观察；根候选验证依赖 ModelRelease、T/g、账户、后验、版本、队列、请求/风险、在途真实状态的确切身份或有证状态 Tube。旧证书过时则重新求值、逾时不新增风险；保护动作不等待完整 QVI。只使用现有两个 crates、Rust 内存预分配、共享只读 Artifact 和必要增量更新；不要第二策略或以缓存冒充时间齐次经济终点。
 
@@ -118,10 +113,12 @@
 | 波次 | 唯一 Owner | 文件所有权/确切交付 | 前置与关闭证据 |
 |---|---|---|---|
 | 0：合同冻结 | #107 + #56 | 修改权威文档和 Issue，锁定 K→Generator/Residual/PathCertificate/API、单位、时间、版本和字段，回收旧冲突描述 | 最新 main、独占文件 Owner；不误说已验证 |
-| 1：安全 P0 | #110 `joint/qvi_runtime/window.rs`；#58 `risk.rs`；#54/#108 request 事实 | BudgetLeaf/WindowTail 全风险资格；即刻 g 可实施/同策略风险；服务器请求不确定时间；处置重复求解基线 | 四个 P0 的具体反例和 fail-closed 行为；可与其他 owner 隔离并行 |
+| 1a：后验表示 | #96 + #56 | 受限稀疏传播、条件表示或尾界与误差传播 | 同核因果、概率、财富、路径风险及持续运行证据 |
+| 1b：安全 P0 | #110 `joint/qvi_runtime/window.rs`；#58 `risk.rs`；#54/#108 request 事实 | BudgetLeaf/WindowTail 全风险资格；服务器请求不确定时间与未来额度恢复 | 路径截断、服务器时间跨窗与额度恢复反例；可与其他 owner 隔离并行 |
 | 2：数学原语 | #96 `joint/belief_qvi.rs`、`hawkes.rs`、`release_builder.rs`；#58 财富/风险；#56 独立证明 | 同源 observable generator/weak first-arrival operator、财富解析分离、残差证明的前提及高斯/Hawkes 尾界 | 同 K 与原联合核身份，局部误差逐项为 Known/Unknown |
-| 3：QVI 算法 | #110 `qvi.rs`、`qvi_runtime.rs`、`window.rs`、`actions.rs`（跨 owner 提前冻结合同） | Candidate lower / safe upper / coupled advantage / 全价量动作组 & scope_gap / anytime 缓存 | 真实 BTCUSDC 有来源状态的具体误差表；不能空手勾选 |
+| 3：首个严格正优势 | #110 `qvi.rs`、`qvi_runtime.rs`、`window.rs` | 候选可实施策略下界与全部安全策略上界，单独记录 `safe_policy_advantage` | 同一真实 BTCUSDC 状态、T/g 与策略的具体误差和候选自身资格 |
 | 4：资格与安全 | #96 统计+自身订单；#58 g/路径；#55 因果；#54 执行；#108 真实账户 | 完整成熟数据、未来动作经济不确定性、尾损/退出、UNKNOWN/全部订单保护 | 实质性 `risk_actions_qualified()` 逐动作共同支持证据；没有证据仍 Blocked |
+| 首条证书后全域优化 | #110 `actions.rs`、`qvi.rs` | Proof C、全价量动作组、`scope_gap`、有证 anytime 搜索 | 合法动作覆盖和遗漏域上界 |
 | 5：性能 | #109 Reactor；#111 指标；#91 代码收敛；#112 Linux | 完整版本真实无发送 Shadow、分阶段 P99.9、Peak RSS、Backlog、缺模型原因及资源曲线 | 冻结 commit+Release+机器+配置+原始运行报告；未运行 => NotVerified |
 | 6：授权真实 | #107 协调 #112/#54/#108/#111 | 合法账户及独立授权范围下的 Post-only→ACK/Fill→账务→Cancel/exit/UNKNOWN 安全闭环 | 所有 G0-G5 门通过；不以 50 美元或 PR 合并作为绕过理由 |
 

@@ -5,7 +5,6 @@ use mm_core::{
     engine::{AccountHealth, CommandStatus, Config, Engine, Event},
     joint::{
         control::{Action, Command, Plan},
-        controller::fingerprint,
         market::OrderKey,
     },
     request_budget::{CounterSnapshot, TimeRange},
@@ -33,33 +32,7 @@ fn config(limit: bool, market: bool) -> Config {
         config.contract.market_limits = Some(config.contract.limits.clone());
     }
     config.contract.fee_schedule = Some(fees(0));
-    // Test-only: an explicit neutral (zero displacement) cell for the
-    // fixture's join bid; the adverse selection tests below replace it.
-    config.fee_gate.adverse_selection = Some(adverse_selection(0));
     config
-}
-
-/// Admission table for a join bid on the fixture's balanced touch
-/// (495 x 1 / 505 x 1: 2 ticks, or 1 tick once narrowed), displaced by
-/// `lower_millibp`.
-fn adverse_selection(lower_millibp: i64) -> mm_core::joint::adverse_selection::GateTable {
-    use mm_core::joint::adverse_selection::{GateBins, GateCell, GateTable};
-    GateTable {
-        estimate_sha256: fingerprint(&"test-only adverse selection table").unwrap(),
-        bins: GateBins {
-            imbalance_permille: vec![-200, 200],
-            spread_cap: 4,
-        },
-        cells: [1, 2]
-            .map(|spread_ticks| GateCell {
-                side: 1,
-                level_ticks: 0,
-                spread_ticks,
-                imbalance_bin: 1,
-                lower_millibp,
-            })
-            .to_vec(),
-    }
 }
 
 /// Maker fee in 1/1000 bp for the fixture's account and product.

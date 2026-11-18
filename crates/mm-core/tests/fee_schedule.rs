@@ -1,6 +1,4 @@
-use mm_core::contracts::{
-    FeeSchedule, half_spread_covers_maker_fee, minimum_profitable_passive_spread_ticks,
-};
+use mm_core::contracts::FeeSchedule;
 use serde_json::json;
 
 fn schedule() -> FeeSchedule {
@@ -95,77 +93,4 @@ fn ambiguous_missing_or_inexact_rates_are_rejected() {
             .and_then(|s| s.validate());
         assert!(admitted.is_err(), "accepted {rates}");
     }
-}
-
-/// Independent statement of the gate: profit of buying at `bid` and selling
-/// `spread` ticks higher, scaled by 10^7, after the maker fee on both legs.
-fn round_trip_profit(fee: i64, tick: i64, bid: i64, spread: i64) -> i128 {
-    let (fee, bid) = (i128::from(fee), i128::from(bid));
-    let ask = bid + i128::from(spread) * i128::from(tick);
-    (ask - bid) * 10_000_000 - fee * (ask + bid)
-}
-
-#[test]
-fn minimum_profitable_spread_matches_exact_round_trip() {
-    // Synthetic exact-unit calculation for the canonical product identity.
-    let (tick, bid) = (5, 1_000_000);
-    // 2 bp per leg costs ~40.0 per unit; 81 ticks (40.5) is the first spread whose
-    // gain exceeds the fee, which itself grows with the higher ask.
-    assert_eq!(
-        minimum_profitable_passive_spread_ticks(2_000, tick, bid).unwrap(),
-        81
-    );
-    assert_eq!(
-        minimum_profitable_passive_spread_ticks(1_750, tick, bid).unwrap(),
-        71
-    );
-    assert_eq!(
-        minimum_profitable_passive_spread_ticks(750, tick, bid).unwrap(),
-        31
-    );
-    // Zero fee or a rebate: any one-tick spread is enough.
-    assert_eq!(
-        minimum_profitable_passive_spread_ticks(0, tick, bid).unwrap(),
-        1
-    );
-    assert_eq!(
-        minimum_profitable_passive_spread_ticks(-300, tick, bid).unwrap(),
-        1
-    );
-    for fee in [-300, 0, 1, 750, 1_250, 1_750, 2_000, 5_000, 9_999_999] {
-        // The extreme rate needs more ticks than i64 holds at the extreme price.
-        let top = if fee == 9_999_999 { 1 << 30 } else { i64::MAX };
-        for (tick, bid) in [(5, 1_000_000), (1, 1), (1, 37), (25, 3_000_125), (1, top)] {
-            let minimum = minimum_profitable_passive_spread_ticks(fee, tick, bid).unwrap();
-            assert!(round_trip_profit(fee, tick, bid, minimum) > 0);
-            assert!(half_spread_covers_maker_fee(fee, tick, bid, minimum).unwrap());
-            if minimum > 1 {
-                assert!(round_trip_profit(fee, tick, bid, minimum - 1) <= 0);
-                assert!(!half_spread_covers_maker_fee(fee, tick, bid, minimum - 1).unwrap());
-            }
-        }
-    }
-}
-
-#[test]
-fn break_even_spread_is_not_profitable() {
-    // fee 1 bp, bid 9999, tick 1: two ticks earn exactly the fee 2*(9999+10001)/10^4.
-    assert_eq!(round_trip_profit(1_000, 1, 9_999, 2), 0);
-    assert!(!half_spread_covers_maker_fee(1_000, 1, 9_999, 2).unwrap());
-    assert_eq!(
-        minimum_profitable_passive_spread_ticks(1_000, 1, 9_999).unwrap(),
-        3
-    );
-}
-
-#[test]
-fn spread_gate_rejects_invalid_operands() {
-    assert!(minimum_profitable_passive_spread_ticks(2_000, 0, 100).is_err());
-    assert!(minimum_profitable_passive_spread_ticks(2_000, 1, 0).is_err());
-    assert!(minimum_profitable_passive_spread_ticks(10_000_000, 1, 100).is_err());
-    assert!(minimum_profitable_passive_spread_ticks(-10_000_000, 1, 100).is_err());
-    assert!(half_spread_covers_maker_fee(2_000, 1, 100, 0).is_err());
-    // Results that do not fit are errors, never wrapped values.
-    assert!(minimum_profitable_passive_spread_ticks(9_999_999, 1, i64::MAX).is_err());
-    assert!(half_spread_covers_maker_fee(0, i64::MAX, i64::MAX, i64::MAX).is_err());
 }

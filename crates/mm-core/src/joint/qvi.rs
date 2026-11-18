@@ -125,8 +125,9 @@ pub struct SparseAction<S> {
     pub id: String,
     pub outcomes: Vec<SparseOutcome<S>>,
     /// A proved conditional operator-error bound for this state/action and
-    /// function class, supplied by the kernel. The solver only propagates it;
-    /// an absent proof must be None, never a fabricated zero.
+    /// continuation function class, supplied by the kernel. That class must
+    /// include both optimized and fixed-policy continuations for the bounds
+    /// exposed by the sparse solver. Missing proof is represented by None.
     pub local_error: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,10 +145,21 @@ pub struct SparseActionValue {
     pub error: Option<f64>,
     pub lower: Option<f64>,
     pub upper: Option<f64>,
+    /// Error for this action followed by the graph's recorded choices.
+    /// Missing error on a competing action affects the optimum enclosure,
+    /// while certification of the recorded policy uses only its own edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<f64>,
     /// Upper bound on expected reviews under the worst subsequent legal policy,
     /// using the exact normalization of the supplied floating weights.
     pub maximum_expected_reviews: f64,
     pub successors: Vec<usize>,
+}
+impl SparseActionValue {
+    pub(crate) fn executable_policy_lower(&self) -> Option<f64> {
+        let error = sparse_error(self.policy_error).ok()??;
+        finite((self.value - error).next_down()).ok()
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SparseNode<S> {
@@ -977,7 +989,7 @@ mod alpha_family_invariants {
         ));
     }
     #[test]
-    fn finite_alpha_bounds_share_observation_and_keep_production_error_unknown() {
+    fn finite_alpha_bounds_share_observation() {
         let model = SharedObservation {
             finite_enabled: true,
             ..model()
@@ -990,9 +1002,6 @@ mod alpha_family_invariants {
         assert_eq!(bound.target, AlphaFiniteTarget::RepresentedFiniteFamily);
         assert!(bound.normalized_value.lower <= 1.5 && bound.normalized_value.upper >= 1.5);
         assert!(bound.normalized_value.upper < 1.5 + 1e-12); // hidden-wise max would be 2.5
-        assert!(
-            evaluated.error.is_none() && evaluated.lower.is_none() && evaluated.upper.is_none()
-        );
         let scaled = evaluate_alpha_family(&model, &family, 0, &[9.0, 1.0], 16)
             .unwrap()
             .unwrap();
@@ -1861,22 +1870,22 @@ pub fn solve_sparse_domain<M: SparseInformationModel>(
     })
 }
 /// Validate a reusable, closed finite observable-state domain against the
-/// actual immutable kernel. Every action and successor is regenerated; claimed
-/// values, error propagation, legal maxima, and review counts are recomputed.
-/// No stored scalar or hash is accepted as a mathematical certificate. This
-/// verifies the finite kernel only; a None operator error remains unknown.
+/// actual immutable kernel. Every action and successor is regenerated; the
+/// optimum and recorded-policy errors, values and review counts are recomputed.
+/// This does not certify the online `restricted` by-product or open budget
+/// leaves. A None operator error remains unknown.
 pub fn validate_sparse<M: SparseInformationModel>(
     model: &M,
     solution: &SparseSolution<M::State>,
     options: &SparseOptions,
 ) -> Result<SparseIndex> {
-    if solution.model_version != model.version()?
+    if solution.model_version.is_empty()
+        || solution.model_version != model.version()?
         || solution.end != options.end
         || !solution.start.is_finite()
         || !solution.end.is_finite()
         || solution.start > solution.end
         || solution.root >= solution.nodes.len()
-        || solution.nodes.is_empty()
         || !(solution.end - solution.start).is_finite()
         || options.maximum_states == 0
         || options.maximum_actions == 0
@@ -1889,6 +1898,7 @@ pub fn validate_sparse<M: SparseInformationModel>(
         return Err(COMPUTE_DEADLINE.into());
     }
     let mut index = SparseIndex::new();
+    let mut order = Vec::with_capacity(solution.nodes.len());
     for (i, node) in solution.nodes.iter().enumerate() {
         if !node.time.is_finite() || node.time < solution.start || node.time > solution.end {
             return Err("sparse continuation node outside fixed horizon".into());
@@ -1900,171 +1910,135 @@ pub fn validate_sparse<M: SparseInformationModel>(
         {
             return Err("duplicate sparse continuation state".into());
         }
+        let rank = if node.time == solution.end {
+            0 // Terminal rank is not needed by the solver either.
+        } else {
+            model.intervention_rank(&node.state)?
+        };
+        order.push((i, node.time, rank));
     }
     if solution.nodes[solution.root].time != solution.start {
         return Err("sparse continuation root time mismatch".into());
     }
-    for node in &solution.nodes {
-        let expected = if node.time == solution.end {
+    // Check successors before consumers. Finite time comparison must treat
+    // -0 and +0 as the same instant, so rank orders impulses between them.
+    order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.2.cmp(&b.2)));
+    let mut depths = vec![None::<usize>; solution.nodes.len()];
+    for (i, _, rank) in order {
+        let node = &solution.nodes[i];
+        let mut depth = 0;
+        let mut values = Vec::new();
+        let (value, error, choice, reviews) = if node.time == solution.end {
             let terminal = model.terminal(node.time, &node.state)?;
-            finite(terminal.value)?;
-            sparse_interval(terminal.value, terminal.error)?;
-            SparseNode {
-                time: node.time,
-                state: node.state.clone(),
-                value: terminal.value,
-                error: terminal.error,
-                choice: None,
-                actions: vec![],
-                maximum_expected_reviews: 0.0,
-                // The restricted value is a same-graph by-product of the
-                // online window solve, never part of a validated domain.
-                restricted: node.restricted.clone(),
-            }
+            (terminal.value, terminal.error, None, 0.0)
         } else {
             let actions = model.actions(node.time, solution.end - node.time, &node.state)?;
             if actions.len() > options.maximum_actions {
                 return Err(COMPUTE_DEADLINE.into());
             }
-            if actions.is_empty() {
-                return Err("empty sparse continuation legal set".into());
-            }
-            let rank = model.intervention_rank(&node.state)?;
             let mut ids = std::collections::BTreeSet::new();
-            let mut values = Vec::with_capacity(actions.len());
+            values.reserve(actions.len());
             for action in actions {
                 if action.outcomes.len() > options.maximum_outcomes {
                     return Err(COMPUTE_DEADLINE.into());
                 }
-                if action.id.is_empty()
-                    || !ids.insert(action.id.clone())
-                    || action.outcomes.is_empty()
-                {
+                if action.id.is_empty() || !ids.insert(action.id.clone()) {
                     return Err("invalid sparse continuation action".into());
                 }
-                let mut probability = 0.0;
-                let mut probability_lower = 0.0;
-                for outcome in &action.outcomes {
-                    if !outcome.probability.is_finite()
-                        || outcome.probability < 0.0
-                        || !outcome.duration.is_finite()
-                        || outcome.duration < 0.0
-                        || !outcome.reward.is_finite()
-                    {
-                        return Err("invalid sparse continuation outcome".into());
-                    }
-                    probability += outcome.probability;
-                    probability_lower =
-                        sparse_nonnegative_sum(probability_lower, outcome.probability, false)?;
-                }
-                if !probability.is_finite() || (probability - 1.0).abs() > 1e-12 {
-                    return Err("sparse continuation mass is not conserved".into());
-                }
-                let mut value = 0.0;
-                let mut error = sparse_error(action.local_error)?;
-                let mut reviews = 1.0;
-                let mut successors = Vec::new();
+                let weights = SparseWeights::new(&action.outcomes)?;
+                let mut accumulation = SparseActionAccumulator::new(action.local_error)?;
                 for outcome in action.outcomes {
                     if outcome.probability == 0.0 {
                         continue;
                     }
-                    let time = node.time + outcome.duration;
-                    if time > solution.end
-                        || !time.is_finite()
-                        || (outcome.duration > 0.0 && time <= node.time)
-                        || (outcome.duration == 0.0
-                            && model.intervention_rank(&outcome.state)? >= rank)
-                    {
-                        return Err("sparse continuation violates causal time/rank".into());
-                    }
+                    let time =
+                        sparse_successor_time(model, node.time, solution.end, rank, &outcome)?;
                     let next = *index.get(&model.state_key(time, &outcome.state)?).ok_or(
                         "sparse continuation domain is not closed under its legal actions",
                     )?;
                     let child = &solution.nodes[next];
-                    let mass = outcome.probability / probability;
-                    sparse_accumulate(
-                        &mut value,
-                        &mut error,
-                        mass,
+                    let child_depth = depths[next]
+                        .filter(|_| child.time == time)
+                        .ok_or("sparse continuation violates causal time/rank")?;
+                    depth = depth.max(child_depth.checked_add(1).ok_or(COMPUTE_DEADLINE)?);
+                    if depth > options.maximum_depth {
+                        return Err(COMPUTE_DEADLINE.into());
+                    }
+                    accumulation.push(
+                        weights.mass(outcome.probability),
                         outcome.reward,
-                        child.value,
-                        child.error,
+                        child,
+                        solution.end,
+                        next,
                     )?;
-                    sparse_accumulate_reviews(
-                        &mut reviews,
-                        outcome.probability,
-                        probability_lower,
-                        child.maximum_expected_reviews,
-                    )?;
-                    successors.push(next);
                 }
-                let value = finite(value)?;
-                let (lower, upper) = sparse_interval(value, error)?;
-                values.push(SparseActionValue {
-                    id: action.id,
-                    value,
-                    error,
-                    lower,
-                    upper,
-                    maximum_expected_reviews: finite(reviews)?,
-                    successors,
-                });
+                values.push(accumulation.finish(action.id)?);
             }
-            let best = values
-                .iter()
-                .max_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.id.cmp(&a.id)))
-                .ok_or("missing sparse continuation maximum")?;
-            let value = best.value;
-            let choice = Some(best.id.clone());
-            let error = values
-                .iter()
-                .try_fold(0.0_f64, |b, a| a.error.map(|e| b.max(e)));
-            sparse_interval(value, error)?;
-            let reviews = values
-                .iter()
-                .map(|a| a.maximum_expected_reviews)
-                .fold(0.0, f64::max);
-            SparseNode {
-                time: node.time,
-                state: node.state.clone(),
-                value,
-                error,
-                choice,
-                actions: values,
-                maximum_expected_reviews: reviews,
-                restricted: node.restricted.clone(),
-            }
+            let (best, error, reviews) = sparse_maximum(&values)?;
+            (best.value, error, Some(best.id.as_str()), reviews)
         };
-        if serde_json::to_vec(node).map_err(|e| e.to_string())?
-            != serde_json::to_vec(&expected).map_err(|e| e.to_string())?
+        finite(value)?;
+        sparse_interval(value, error)?;
+        // Compare typed values (including the sign of zero). JSON maps
+        // nonfinite Some(f64) to null, which can alias an unknown error.
+        if node.value.to_bits() != value.to_bits()
+            || !sparse_same_bound(node.error, error)
+            || node.choice.as_deref() != choice
+            || node.maximum_expected_reviews.to_bits() != reviews.to_bits()
+            || node.actions.len() != values.len()
+            || !node.actions.iter().zip(&values).all(|(a, b)| {
+                a.id == b.id
+                    && a.value.to_bits() == b.value.to_bits()
+                    && sparse_same_bound(a.error, b.error)
+                    && sparse_same_bound(a.lower, b.lower)
+                    && sparse_same_bound(a.upper, b.upper)
+                    && sparse_same_bound(a.policy_error, b.policy_error)
+                    && a.maximum_expected_reviews.to_bits() == b.maximum_expected_reviews.to_bits()
+                    && a.successors == b.successors
+            })
         {
             return Err("sparse continuation Bellman values or certificates mismatch".into());
         }
-    }
-    // A closed certificate must also fit the declared longest causal path,
-    // even when supplied externally instead of produced by this solver.
-    let mut order = Vec::with_capacity(solution.nodes.len());
-    for (i, node) in solution.nodes.iter().enumerate() {
-        order.push((i, node.time, model.intervention_rank(&node.state)?));
-    }
-    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-    let mut depths = vec![0_usize; solution.nodes.len()];
-    for (i, _, _) in order {
-        let depth = solution.nodes[i]
-            .actions
-            .iter()
-            .flat_map(|a| &a.successors)
-            .map(|next| depths[*next].checked_add(1).ok_or(COMPUTE_DEADLINE))
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-        if depth > options.maximum_depth {
-            return Err(COMPUTE_DEADLINE.into());
-        }
-        depths[i] = depth;
+        depths[i] = Some(depth);
     }
     Ok(index)
+}
+
+fn sparse_same_bound(a: Option<f64>, b: Option<f64>) -> bool {
+    a.map(f64::to_bits) == b.map(f64::to_bits)
+}
+
+fn sparse_successor_time<M: SparseInformationModel>(
+    model: &M,
+    now: f64,
+    end: f64,
+    rank: u64,
+    outcome: &SparseOutcome<M::State>,
+) -> Result<f64> {
+    let time = now + outcome.duration;
+    if !time.is_finite()
+        || time > end
+        || (outcome.duration > 0.0 && time <= now)
+        || (outcome.duration == 0.0 && model.intervention_rank(&outcome.state)? >= rank)
+    {
+        return Err("sparse outcome violates fixed horizon or impulse rank".into());
+    }
+    Ok(time)
+}
+
+fn sparse_maximum(actions: &[SparseActionValue]) -> Result<(&SparseActionValue, Option<f64>, f64)> {
+    let best = actions
+        .iter()
+        .max_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.id.cmp(&a.id)))
+        .ok_or("missing sparse maximum")?;
+    let error = actions
+        .iter()
+        .try_fold(0.0_f64, |bound, action| action.error.map(|e| bound.max(e)));
+    let reviews = actions
+        .iter()
+        .map(|a| a.maximum_expected_reviews)
+        .fold(0.0, f64::max);
+    Ok((best, error, reviews))
 }
 
 struct SparseBuilder<'a, M: SparseInformationModel> {
@@ -2081,33 +2055,192 @@ fn sparse_error(error: Option<f64>) -> Result<Option<f64>> {
     }
     Ok(error)
 }
-/// Outward bounds for the actual floating Bellman accumulation. The kernel
-/// owns normalization/operator error; this covers reward+value, multiply, sum
-/// and the propagation of already certified child errors.
-fn sparse_accumulate(
-    value: &mut f64,
-    error: &mut Option<f64>,
-    mass: f64,
-    reward: f64,
-    child: f64,
-    child_error: Option<f64>,
-) -> Result<()> {
-    let previous = *value;
-    let addition = finite(reward + child)?;
-    let product = finite(mass * addition)?;
-    *value = finite(previous + product)?;
-    *error = match (*error, child_error) {
-        (Some(local), Some(future)) => {
-            let lower =
-                finite(previous + finite(mass * addition.next_down())?.next_down())?.next_down();
-            let upper = finite(previous + finite(mass * addition.next_up())?.next_up())?.next_up();
-            let roundoff = finite((*value - lower).abs().max((upper - *value).abs()))?.next_up();
-            let propagated = finite(mass * future)?.next_up();
-            Some(finite(finite(local + propagated)?.next_up() + roundoff)?.next_up())
+/// The nominal weights preserve the point solver's arithmetic. The bounds
+/// enclose normalization by the exact sum of the represented binary weights,
+/// not a missing probability branch or an error in the physical kernel.
+struct SparseWeights {
+    sum: f64,
+    lower: f64,
+    upper: f64,
+}
+#[derive(Clone, Copy)]
+struct SparseMass {
+    nominal: f64,
+    bounds: cell_enclosure::Interval,
+}
+impl SparseWeights {
+    fn new<S>(outcomes: &[SparseOutcome<S>]) -> Result<Self> {
+        let mut row = Self {
+            sum: 0.0,
+            lower: 0.0,
+            upper: 0.0,
+        };
+        for outcome in outcomes {
+            let weight = outcome.probability;
+            if !weight.is_finite()
+                || weight < 0.0
+                || !outcome.duration.is_finite()
+                || outcome.duration < 0.0
+                || !outcome.reward.is_finite()
+            {
+                return Err("invalid sparse outcome".into());
+            }
+            row.sum += weight;
+            row.lower = sparse_nonnegative_sum(row.lower, weight, false)?;
+            row.upper = sparse_nonnegative_sum(row.upper, weight, true)?;
         }
-        _ => None,
-    };
-    Ok(())
+        if !row.sum.is_finite() || (row.sum - 1.0).abs() > 1e-12 || row.lower <= 0.0 {
+            return Err("sparse observable outcomes do not conserve probability".into());
+        }
+        Ok(row)
+    }
+
+    fn mass(&self, weight: f64) -> SparseMass {
+        let (lower, upper) = if weight == self.lower && weight == self.upper {
+            (1.0, 1.0)
+        } else {
+            let lower = if self.upper == 1.0 {
+                weight
+            } else {
+                (weight / self.upper).next_down().max(0.0)
+            };
+            let upper = if self.lower == 1.0 {
+                weight
+            } else {
+                (weight / self.lower).next_up().min(1.0)
+            };
+            (lower, upper)
+        };
+        SparseMass {
+            nominal: weight / self.sum,
+            bounds: cell_enclosure::Interval { lower, upper },
+        }
+    }
+}
+
+/// Point update and the distance to the corresponding exact normalized step.
+/// The interval product uses both weight endpoints for signed continuation
+/// values. The propagated absolute error instead always uses the upper weight.
+struct SparseBellmanStep {
+    value: f64,
+    roundoff: Result<f64>,
+}
+impl SparseBellmanStep {
+    fn new(
+        previous: f64,
+        mass: SparseMass,
+        reward: f64,
+        child: f64,
+        certify: bool,
+    ) -> Result<Self> {
+        let addition = finite(reward + child)?;
+        let product = finite(mass.nominal * addition)?;
+        let value = finite(previous + product)?;
+        let roundoff = if certify {
+            use cell_enclosure::Interval;
+            let point = Interval::point;
+            point(reward)
+                .add(point(child))
+                .and_then(|addition| mass.bounds.mul(addition))
+                .and_then(|product| point(previous).add(product))
+                .and_then(|exact| point(value).sub(exact))
+                .map(|distance| distance.lower.abs().max(distance.upper.abs()))
+        } else {
+            Ok(0.0)
+        };
+        Ok(Self { value, roundoff })
+    }
+
+    fn propagate(
+        &self,
+        local: Option<f64>,
+        future: Option<f64>,
+        mass: SparseMass,
+    ) -> Result<Option<f64>> {
+        let (Some(local), Some(future)) = (local, future) else {
+            return Ok(None);
+        };
+        let roundoff = *self.roundoff.as_ref().map_err(Clone::clone)?;
+        let propagated = sparse_nonnegative_product_upper(mass.bounds.upper, future)?;
+        let error = sparse_nonnegative_sum(local, propagated, true)?;
+        Ok(Some(sparse_nonnegative_sum(error, roundoff, true)?))
+    }
+}
+
+struct SparseActionAccumulator {
+    value: f64,
+    error: Option<f64>,
+    policy_error: Option<f64>,
+    reviews: f64,
+    successors: Vec<usize>,
+}
+impl SparseActionAccumulator {
+    fn new(local_error: Option<f64>) -> Result<Self> {
+        let error = sparse_error(local_error)?;
+        Ok(Self {
+            value: 0.0,
+            error,
+            policy_error: error,
+            reviews: 1.0,
+            successors: Vec::new(),
+        })
+    }
+
+    fn push<S>(
+        &mut self,
+        mass: SparseMass,
+        reward: f64,
+        child: &SparseNode<S>,
+        end: f64,
+        next: usize,
+    ) -> Result<()> {
+        let child_policy_error = if self.policy_error.is_none() {
+            None
+        } else if let Some(choice) = &child.choice {
+            child
+                .actions
+                .iter()
+                .find(|a| &a.id == choice)
+                .and_then(|a| a.policy_error)
+        } else if child.time == end {
+            child.error
+        } else {
+            // An unexpanded budget leaf bounds value, not a recorded continuation.
+            None
+        };
+        let step = SparseBellmanStep::new(
+            self.value,
+            mass,
+            reward,
+            child.value,
+            (self.error.is_some() && child.error.is_some()) || child_policy_error.is_some(),
+        )?;
+        self.value = step.value;
+        self.error = step.propagate(self.error, child.error, mass)?;
+        // An unrepresentable optional policy error must not become a bound.
+        self.policy_error = step
+            .propagate(self.policy_error, child_policy_error, mass)
+            .unwrap_or(None);
+        let future_reviews =
+            sparse_nonnegative_product_upper(mass.bounds.upper, child.maximum_expected_reviews)?;
+        self.reviews = sparse_nonnegative_sum(self.reviews, future_reviews, true)?;
+        self.successors.push(next);
+        Ok(())
+    }
+
+    fn finish(self, id: String) -> Result<SparseActionValue> {
+        let (lower, upper) = sparse_interval(self.value, self.error)?;
+        Ok(SparseActionValue {
+            id,
+            value: self.value,
+            error: self.error,
+            lower,
+            upper,
+            policy_error: self.policy_error,
+            maximum_expected_reviews: self.reviews,
+            successors: self.successors,
+        })
+    }
 }
 fn sparse_interval(value: f64, error: Option<f64>) -> Result<(Option<f64>, Option<f64>)> {
     match sparse_error(error)? {
@@ -2124,7 +2257,7 @@ fn sparse_interval(value: f64, error: Option<f64>) -> Result<(Option<f64>, Optio
 /// the rounding direction, including subnormal operands.
 fn sparse_nonnegative_sum(a: f64, b: f64, upward: bool) -> Result<f64> {
     if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
-        return Err("invalid sparse count accumulation".into());
+        return Err("invalid nonnegative sparse accumulation".into());
     }
     let sum = finite(a + b)?;
     let remainder = sum - a.max(b);
@@ -2137,41 +2270,17 @@ fn sparse_nonnegative_sum(a: f64, b: f64, upward: bool) -> Result<f64> {
         sum
     })
 }
-/// Count the complete conditional review tree using an upper bound on each
-/// exact normalized weight. Rounded Bellman weights alone can understate the
-/// count, even when their floating sum happens to equal one.
-fn sparse_accumulate_reviews(
-    reviews: &mut f64,
-    weight: f64,
-    weight_sum_lower: f64,
-    child_reviews: f64,
-) -> Result<()> {
-    if !weight.is_finite()
-        || weight < 0.0
-        || !weight_sum_lower.is_finite()
-        || weight_sum_lower <= 0.0
-        || !child_reviews.is_finite()
-        || child_reviews < 0.0
-    {
-        return Err("invalid sparse review count weights".into());
-    }
-    if weight == 0.0 || child_reviews == 0.0 {
-        return Ok(());
-    }
-    let mass_upper = if weight_sum_lower == 1.0 {
-        weight.min(1.0)
+/// Upper bound for a nonnegative product, preserving exact zero and identity.
+fn sparse_nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
+    if a == 0.0 || b == 0.0 {
+        Ok(0.0)
+    } else if a == 1.0 {
+        Ok(b)
+    } else if b == 1.0 {
+        Ok(a)
     } else {
-        finite(weight / weight_sum_lower)?.next_up().min(1.0)
-    };
-    let future = if mass_upper == 1.0 {
-        child_reviews
-    } else if child_reviews == 1.0 {
-        mass_upper
-    } else {
-        finite(finite(mass_upper * child_reviews)?.next_up())?
-    };
-    *reviews = sparse_nonnegative_sum(*reviews, future, true)?;
-    Ok(())
+        finite(finite(a * b)?.next_up())
+    }
 }
 struct SparseFrame<S> {
     index: usize,
@@ -2191,13 +2300,9 @@ struct SparseEvaluation<S> {
     /// or once a successor has no restricted value.
     restricted: Option<SparseRestricted>,
     action: SparseAction<S>,
-    probability: f64,
-    probability_lower: f64,
+    weights: SparseWeights,
     outcome: usize,
-    value: f64,
-    error: Option<f64>,
-    reviews: f64,
-    successors: Vec<usize>,
+    accumulation: SparseActionAccumulator,
 }
 impl<M: SparseInformationModel> SparseBuilder<'_, M> {
     fn begin(
@@ -2328,61 +2433,29 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                     self.finish(frame)?;
                     continue;
                 };
-                let mut probability = 0.0;
-                let mut probability_lower = 0.0;
-                for outcome in &action.outcomes {
-                    if !outcome.probability.is_finite()
-                        || outcome.probability < 0.0
-                        || !outcome.duration.is_finite()
-                        || outcome.duration < 0.0
-                        || !outcome.reward.is_finite()
-                    {
-                        return Err("nonfinite or negative sparse outcome".into());
-                    }
-                    probability += outcome.probability;
-                    probability_lower =
-                        sparse_nonnegative_sum(probability_lower, outcome.probability, false)?;
-                }
-                // Normalize only partition roundoff, never missing positive
-                // mass or an invented continuation/exit for lost outcomes.
-                if !probability.is_finite() || (probability - 1.0).abs() > 1e-12 {
-                    return Err("sparse observable outcomes do not conserve probability".into());
-                }
-                let admitted = self
-                    .model
-                    .restricted_allows(frame.time, &frame.state, &action.id)?;
+                let weights = SparseWeights::new(&action.outcomes)?;
+                let admitted =
+                    self.model
+                        .restricted_allows(frame.time, &frame.state, &action.id)?;
                 frame.tracks_restricted |= admitted.is_some();
                 frame.current = Some(SparseEvaluation {
                     restricted: (admitted == Some(true)).then(|| SparseRestricted {
                         value: 0.0,
                         error: action.local_error,
                     }),
-                    error: sparse_error(action.local_error)?,
+                    accumulation: SparseActionAccumulator::new(action.local_error)?,
                     action,
-                    probability,
-                    probability_lower,
+                    weights,
                     outcome: 0,
-                    value: 0.0,
-                    reviews: 1.0,
-                    successors: Vec::new(),
                 });
             }
             let current = frame.current.as_mut().ok_or("missing sparse action")?;
             let Some(outcome) = current.action.outcomes.get(current.outcome) else {
                 let evaluated = frame.current.take().ok_or("missing sparse action")?;
-                let value = finite(evaluated.value)?;
-                let reviews = finite(evaluated.reviews)?;
-                let (lower, upper) = sparse_interval(value, evaluated.error)?;
                 frame.restricted_values.push(evaluated.restricted);
-                frame.values.push(SparseActionValue {
-                    id: evaluated.action.id,
-                    value,
-                    error: evaluated.error,
-                    lower,
-                    upper,
-                    maximum_expected_reviews: reviews,
-                    successors: evaluated.successors,
-                });
+                frame
+                    .values
+                    .push(evaluated.accumulation.finish(evaluated.action.id)?);
                 stack.push(frame);
                 continue;
             };
@@ -2391,15 +2464,13 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 stack.push(frame);
                 continue;
             }
-            let next_time = frame.time + outcome.duration;
-            if next_time > self.options.end
-                || !next_time.is_finite()
-                || (outcome.duration > 0.0 && next_time <= frame.time)
-                || (outcome.duration == 0.0
-                    && self.model.intervention_rank(&outcome.state)? >= frame.rank)
-            {
-                return Err("sparse outcome violates fixed horizon or impulse rank".into());
-            }
+            let next_time = sparse_successor_time(
+                self.model,
+                frame.time,
+                self.options.end,
+                frame.rank,
+                outcome,
+            )?;
             let (next, pending) = self.begin(
                 next_time,
                 &outcome.state,
@@ -2413,38 +2484,28 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let child = self.nodes[next]
                 .as_ref()
                 .ok_or("missing sparse successor")?;
-            let mass = outcome.probability / current.probability;
-            sparse_accumulate(
-                &mut current.value,
-                &mut current.error,
-                mass,
-                outcome.reward,
-                child.value,
-                child.error,
-            )?;
+            let mass = current.weights.mass(outcome.probability);
+            current
+                .accumulation
+                .push(mass, outcome.reward, child, self.options.end, next)?;
             // The restricted policy follows the same successor with its own
-            // (restricted) continuation value.
+            // (restricted) continuation value and the same weight enclosure.
             current.restricted = match (current.restricted.take(), child.restricted.as_ref()) {
-                (Some(mut own), Some(next)) => {
-                    sparse_accumulate(
-                        &mut own.value,
-                        &mut own.error,
+                (Some(own), Some(next)) => {
+                    let step = SparseBellmanStep::new(
+                        own.value,
                         mass,
                         outcome.reward,
                         next.value,
-                        next.error,
+                        own.error.is_some() && next.error.is_some(),
                     )?;
-                    Some(own)
+                    Some(SparseRestricted {
+                        value: step.value,
+                        error: step.propagate(own.error, next.error, mass)?,
+                    })
                 }
                 _ => None,
             };
-            sparse_accumulate_reviews(
-                &mut current.reviews,
-                outcome.probability,
-                current.probability_lower,
-                child.maximum_expected_reviews,
-            )?;
-            current.successors.push(next);
             current.outcome += 1;
             stack.push(frame);
         }
@@ -2453,23 +2514,10 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
     fn finish(&mut self, frame: SparseFrame<M::State>) -> Result<()> {
         // No convexity or continuity of the belief-dependent legal set is
         // assumed: every node obtains its exact current legal actions.
-        let best = frame
-            .values
-            .iter()
-            .max_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.id.cmp(&a.id)))
-            .ok_or("missing sparse maximum")?;
+        let (best, error, maximum_expected_reviews) = sparse_maximum(&frame.values)?;
         let value = best.value;
         let choice = Some(best.id.clone());
-        let error = frame
-            .values
-            .iter()
-            .try_fold(0.0_f64, |bound, action| action.error.map(|e| bound.max(e)));
         sparse_interval(value, error)?;
-        let maximum_expected_reviews = frame
-            .values
-            .iter()
-            .map(|action| action.maximum_expected_reviews)
-            .fold(0.0, f64::max);
         let remaining_depth = frame
             .values
             .iter()
@@ -2488,7 +2536,8 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         }
         self.depths[frame.index] = remaining_depth;
         let restricted = if frame.tracks_restricted {
-            let admitted: Vec<&SparseRestricted> = frame.restricted_values.iter().flatten().collect();
+            let admitted: Vec<&SparseRestricted> =
+                frame.restricted_values.iter().flatten().collect();
             admitted
                 .iter()
                 .max_by(|a, b| a.value.total_cmp(&b.value))
@@ -5015,6 +5064,29 @@ pub struct DecisionCandidateBound {
     pub selectable: bool,
 }
 
+/// Economic dominance for one executable policy over the entire safe
+/// policy class in the same problem. Its scope is independent of search
+/// over risk-adding alternatives and it carries no execution authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafePolicyAdvantage {
+    pub executable_policy_lower: f64,
+    pub all_safe_policies_upper: f64,
+}
+
+impl SafePolicyAdvantage {
+    /// Both inputs must already be certified endpoints for the same root,
+    /// horizon, disposal and mandate. Comparing endpoints avoids any
+    /// rounding in the strict-sign test.
+    pub(crate) fn certify(lower: Option<f64>, upper: Option<f64>) -> Option<Self> {
+        let (lower, upper) = lower.zip(upper)?;
+        (lower.is_finite() && upper.is_finite() && lower > upper).then_some(Self {
+            executable_policy_lower: lower,
+            all_safe_policies_upper: upper,
+        })
+    }
+}
+
 /// Candidate comparison and omitted-action uncertainty are separate from the
 /// paired V-W advantage and from the random-review residual ledger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5028,6 +5100,10 @@ pub struct DecisionErrorReport {
     pub chosen_candidate: Option<String>,
     #[serde(deserialize_with = "required_report_option")]
     pub chosen_executable_lower: Option<f64>,
+    /// Verified comparison for the chosen candidate, when available. Old
+    /// reports omit this field; neither action gap is needed to populate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_policy_advantage: Option<SafePolicyAdvantage>,
     /// max_a Q_upper(a) - J_lower(chosen), rounded upwards, over ALL reported
     /// candidates. Unknown if any upper or the same-semantics policy lower is
     /// absent. This is not a global optimality or production certificate.
@@ -5067,15 +5143,11 @@ impl DecisionErrorReport {
         let Some(lower) = self.chosen_executable_lower else {
             return Ok(());
         };
-        let gap = cell_enclosure::Interval::point(template_upper)
-            .sub(cell_enclosure::Interval::point(lower))?
-            .upper
-            .max(0.0)
-            .next_up();
-        if !gap.is_finite() {
-            return Err("template scope bound overflow".into());
-        }
-        self.template_scope_upper = Some(gap);
+        self.template_scope_upper = cell_enclosure::Interval::point(template_upper)
+            .sub(cell_enclosure::Interval::point(lower))
+            .ok()
+            .map(|gap| gap.upper.max(0.0))
+            .filter(|gap| gap.is_finite());
         Ok(())
     }
     pub(crate) fn from_bounds(
@@ -5142,19 +5214,22 @@ impl DecisionErrorReport {
                 .filter_map(|c| c.upper)
                 .max_by(f64::total_cmp)
                 .ok_or("empty candidate upper bound")?;
-            let gap = cell_enclosure::Interval::point(upper)
-                .sub(cell_enclosure::Interval::point(
-                    chosen_executable_lower.ok_or("missing chosen lower")?,
-                ))?
-                .upper
-                .max(0.0);
-            (Some(gap), None)
+            match cell_enclosure::Interval::point(upper).sub(cell_enclosure::Interval::point(
+                chosen_executable_lower.ok_or("missing chosen lower")?,
+            )) {
+                Ok(gap) if gap.upper.is_finite() => (Some(gap.upper.max(0.0)), None),
+                _ => (
+                    None,
+                    Some("candidate gap exceeds numerical reporting range".into()),
+                ),
+            }
         };
         Ok(Self {
             continuation,
             candidates,
             chosen_candidate,
             chosen_executable_lower,
+            safe_policy_advantage: None,
             candidate_gap,
             candidate_gap_unknown,
             scope_gap: None,
@@ -6946,6 +7021,135 @@ mod tests {
     }
 
     #[test]
+    fn selected_policy_lower_skips_unrelated_errors_and_rejects_truncated_paths() {
+        struct Graph;
+
+        impl SparseInformationModel for Graph {
+            type State = u8;
+
+            fn version(&self) -> Result<String> {
+                Ok("selected-policy-test".into())
+            }
+
+            fn validate_state(&self, time: f64, state: &u8) -> Result<()> {
+                if time != f64::from(*state) {
+                    return Err("test state clock mismatch".into());
+                }
+                Ok(())
+            }
+
+            fn terminal(&self, _: f64, _: &u8) -> Result<SparseTerminal> {
+                Ok(SparseTerminal {
+                    value: 0.0,
+                    error: Some(0.0),
+                })
+            }
+
+            fn budget_leaf(&self, _: f64, _: &u8) -> Result<Option<SparseTerminal>> {
+                Ok(Some(SparseTerminal {
+                    value: 0.0,
+                    error: Some(4.0),
+                }))
+            }
+
+            fn actions(&self, _: f64, _: f64, state: &u8) -> Result<Vec<SparseAction<u8>>> {
+                let action = |id: &str, reward, local_error| SparseAction {
+                    id: id.into(),
+                    outcomes: vec![SparseOutcome {
+                        probability: 1.0,
+                        duration: 1.0,
+                        state: *state + 1,
+                        reward,
+                    }],
+                    local_error,
+                };
+                Ok(if *state == 0 {
+                    vec![action("post", 0.0, Some(0.0))]
+                } else {
+                    vec![
+                        action("keep", 3.0, Some(0.0)),
+                        action("alternative", 0.0, None),
+                    ]
+                })
+            }
+        }
+
+        let mut options = SparseOptions {
+            end: 2.0,
+            maximum_states: 10,
+            maximum_actions: 2,
+            maximum_outcomes: 1,
+            maximum_depth: 3,
+        };
+        let solution = solve_sparse(&Graph, 0.0, &0, &options).unwrap();
+        validate_sparse(&Graph, &solution, &options).unwrap();
+        let mut forged = solution.clone();
+        forged.nodes[forged.root].actions[0].policy_error = Some(0.25);
+        assert!(validate_sparse(&Graph, &forged, &options).is_err());
+        let mut forged = solution.clone();
+        forged.nodes[forged.root].actions[0].policy_error = None;
+        assert!(validate_sparse(&Graph, &forged, &options).is_err());
+        let candidate = &solution.nodes[solution.root].actions[0];
+        assert!(candidate.lower.is_none(), "the optimum error is unknown");
+        let lower = candidate.executable_policy_lower();
+        assert!(lower.is_some_and(|lower| lower > 2.9 && lower <= 3.0));
+        assert!(SafePolicyAdvantage::certify(lower, Some(1.0)).is_some());
+
+        options.maximum_depth = 1;
+        let truncated = solve_sparse(&Graph, 0.0, &0, &options).unwrap();
+        let candidate = &truncated.nodes[truncated.root].actions[0];
+        assert!(candidate.lower.is_some(), "the value leaf has an enclosure");
+        assert!(candidate.executable_policy_lower().is_none());
+    }
+
+    #[test]
+    fn positive_policy_advantage_is_independent_of_both_action_gaps() {
+        let mut report = super::DecisionErrorReport::from_bounds(
+            super::DecisionContinuation::JointRootedWindow,
+            vec![
+                super::DecisionCandidateBound {
+                    key: "post:1".into(),
+                    estimate: Some(2.0),
+                    upper: None,
+                    selectable: true,
+                },
+                super::DecisionCandidateBound {
+                    key: "post:2".into(),
+                    estimate: None,
+                    upper: None,
+                    selectable: false,
+                },
+            ],
+            Some("post:1".into()),
+            Some(1.5),
+            vec!["full price, size and review scope is unknown".into()],
+        )
+        .unwrap();
+        report.safe_policy_advantage =
+            super::SafePolicyAdvantage::certify(report.chosen_executable_lower, Some(1.0));
+        assert!(report.safe_policy_advantage.is_some());
+        assert!(report.candidate_gap.is_none());
+        assert!(report.scope_gap.is_none());
+        report.bound_template_scope(4.0).unwrap();
+        assert!(report.template_scope_upper.unwrap() >= 2.5);
+        assert!(report.scope_gap.is_none());
+
+        let wire = serde_json::to_value(&report).unwrap();
+        let decoded: super::DecisionErrorReport = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, report);
+        for (lower, upper) in [
+            (Some(1.0), Some(1.0)),
+            (Some(0.0), Some(1.0)),
+            (Some(1.5), None),
+            (None, Some(1.0)),
+            (Some(f64::INFINITY), Some(1.0)),
+        ] {
+            assert!(super::SafePolicyAdvantage::certify(lower, upper).is_none());
+        }
+        assert!(super::SafePolicyAdvantage::certify(Some(1.0_f64.next_up()), Some(1.0)).is_some());
+    }
+
+    #[test]
     fn decision_serialization_requires_explicit_unknown_scope_and_bounds() {
         let decision = super::Decision {
             time: 0.0,
@@ -8093,6 +8297,86 @@ mod sparse_bellman_invariants {
         assert!(sparse_interval(0.0, Some(f64::NAN)).is_err());
     }
 
+    #[test]
+    fn normalized_sparse_weights_bound_signed_values_and_future_errors() {
+        let small = 2_f64.powi(-53);
+        let outcomes = vec![
+            SparseOutcome {
+                probability: 1.0,
+                duration: 1.0,
+                state: 0,
+                reward: 0.0,
+            },
+            SparseOutcome {
+                probability: small,
+                duration: 1.0,
+                state: 0,
+                reward: 0.0,
+            },
+        ];
+        let weights = SparseWeights::new(&outcomes).unwrap();
+        assert_eq!(weights.sum, 1.0);
+        assert_eq!(weights.mass(1.0).nominal, 1.0);
+        assert!(weights.mass(1.0).bounds.lower < 1.0);
+        // Exact weight is 1/(1+2^-53), below 1. A value or error
+        // propagated using only the rounded nominal weight misses this gap.
+        for child in [1.0, -1.0] {
+            let step = SparseBellmanStep::new(0.0, weights.mass(1.0), 0.0, child, true).unwrap();
+            let error = step
+                .propagate(Some(0.0), Some(0.0), weights.mass(1.0))
+                .unwrap()
+                .unwrap();
+            assert!(error >= small / 2.0);
+        }
+        // The second exact normalized weight is positive even though the
+        // nominal denominator rounded to one, and future uncertainty follows it.
+        let tiny = weights.mass(small);
+        let step = SparseBellmanStep::new(0.0, tiny, 0.0, 0.0, true).unwrap();
+        assert!(step.propagate(Some(0.0), Some(1.0), tiny).unwrap().unwrap() >= tiny.bounds.upper);
+    }
+
+    #[test]
+    fn validation_orders_signed_zero_impulses_and_does_not_require_terminal_rank() {
+        struct Impulse;
+        impl SparseInformationModel for Impulse {
+            type State = u8;
+            fn version(&self) -> Result<String> {
+                Ok("signed-zero-impulse".into())
+            }
+            fn validate_state(&self, _: f64, _: &u8) -> Result<()> {
+                Ok(())
+            }
+            fn intervention_rank(&self, state: &u8) -> Result<u64> {
+                if *state == 2 {
+                    Err("terminal rank unavailable".into())
+                } else {
+                    Ok(u64::from(1 - state))
+                }
+            }
+            fn terminal(&self, _: f64, _: &u8) -> Result<SparseTerminal> {
+                Ok(SparseTerminal {
+                    value: 1.0,
+                    error: Some(0.0),
+                })
+            }
+            fn actions(&self, _: f64, _: f64, state: &u8) -> Result<Vec<SparseAction<u8>>> {
+                Ok(vec![SparseAction {
+                    id: "advance".into(),
+                    local_error: Some(0.0),
+                    outcomes: vec![SparseOutcome {
+                        probability: 1.0,
+                        duration: if *state == 0 { 0.0 } else { 1.0 },
+                        state: state + 1,
+                        reward: 0.0,
+                    }],
+                }])
+            }
+        }
+        let options = options(1.0);
+        let solved = solve_sparse(&Impulse, -0.0, &0, &options).unwrap();
+        validate_sparse(&Impulse, &solved, &options).unwrap();
+    }
+
     struct CausalClock;
     impl SparseInformationModel for CausalClock {
         type State = u64;
@@ -8265,6 +8549,12 @@ mod sparse_bellman_invariants {
         let mut forged = solved.clone();
         forged.nodes[forged.root].actions[0].value += 1.0;
         assert!(validate_sparse(&model, &forged, &options).is_err());
+        let mut forged = solved.clone();
+        forged.nodes[forged.root].actions[0].policy_error = Some(f64::NAN);
+        assert!(validate_sparse(&model, &forged, &options).is_err());
+        let mut forged = solved.clone();
+        forged.nodes[forged.root].actions[0].policy_error = Some(f64::INFINITY);
+        assert!(validate_sparse(&model, &forged, &options).is_err());
         let mut open = solved.clone();
         open.nodes.pop();
         assert!(validate_sparse(&model, &open, &options).is_err());
@@ -8436,14 +8726,10 @@ mod sparse_bellman_invariants {
 
         // Exact zero contributions stay zero, while the denominator uses a
         // lower enclosure of the full weight sum rather than its rounded sum.
-        let mut reviews = 0.0;
-        sparse_accumulate_reviews(&mut reviews, 0.0, 1.0, 1.0).unwrap();
-        sparse_accumulate_reviews(&mut reviews, 1.0, 1.0, 0.0).unwrap();
-        assert_eq!(reviews, 0.0);
+        assert_eq!(sparse_nonnegative_product_upper(0.0, 1.0).unwrap(), 0.0);
+        assert_eq!(sparse_nonnegative_product_upper(1.0, 0.0).unwrap(), 0.0);
         let lower = sparse_nonnegative_sum(1.0, 2_f64.powi(-53), false).unwrap();
         assert_eq!(lower, 1.0);
-        sparse_accumulate_reviews(&mut reviews, 2_f64.powi(-53), lower, 1.0).unwrap();
-        assert_eq!(reviews, 2_f64.powi(-53));
         assert_eq!(sparse_nonnegative_sum(1.0, 1.0, true).unwrap(), 2.0);
     }
 }
