@@ -502,7 +502,11 @@ pub fn enclose_deterministic_path(
                     Ok(*value)
                 } else {
                     Ok(*value
-                        + (end_seconds - initial.at_seconds) * flow.drift[axis].at(coordinates)?)
+                        + flow.drift[axis].flow_increment(
+                            axis,
+                            coordinates,
+                            end_seconds - initial.at_seconds,
+                        )?)
                 }
             })
             .collect::<Result<Vec<_>>>()?,
