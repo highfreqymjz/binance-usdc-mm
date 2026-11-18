@@ -1,5 +1,16 @@
 # 运行手册：当前入口、发布与验收
 
+## 0. 当前运行验收门禁（2026-11-18 UTC；main e0db931 审查快照）
+
+执行前先读 [Certified QVI 完整实施路线](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 以及 [实施状态最新段](IMPLEMENTATION_STATUS.md)；旧日期的机器数据不等于新 SHA 的运行证据。当前普通新增风险资格仍 Blocked，**操作员不得据本页直接启用 Real 普通 Maker**。
+
+- 冻结源码 SHA、目标 Linux ELF/manifest、Release/Model/K/Value/T/g、Raw→Canonical source、真实账户规则/fee/request 间隔及硬无发送 Shadow 配置；在独立目录部署，绝不直接拿旧 State/WAL schema 当已迁移。
+- Shadow 必须真正使用完整市场/联合后验/QVI/错误资格路径，保留 Shadow 无发送硬约束；没有 Release 的只读 Recorder 数据不能填完整 Receive→Proposal。
+- 每次运行记录真实 Binance 源覆盖/有效期、Hawkes/过滤数、QVI 决策数/秒、Proposal 数、真实 Send/Fill 数（在 Shadow 应为零）、ComputeDeadline、根部 g 处置求解次数、P99.9/RSS/backlog、Unknown 分类和保护状态。目标 300Hz 是轻量决策研究目标；不得用 300 次发送代替该指标。
+- 当启用/改变服务器时间或请求额度相关代码，至少核实 source-clock uncertainty 与 driver/RequestBudget 使用一致的保守窗口，所有 Safety 预算/权限和实时重核仍有效；未知只使增加风险失败，不使保护性核账/撤单被禁止。
+- 所有普通 Real 必须先具备数值/统计/同策略路径风险/完整 g/真实账户许可和独立用户授权；普通新风险诊断 gate 不得修改为硬编码放行。未执行/无目标机时明确 `NotVerified`；不启动 CI/模拟 PnL/未获准真实发送。
+
+
 更新于 2026-11-16。唯一规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，当前能力及缺口见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)，数学边界见 [MATHEMATICAL_ACCEPTANCE.md](MATHEMATICAL_ACCEPTANCE.md)。运行模式只有 Shadow Run 与 Real Run；Recorder、Query、Stop、Warmup、离线发布和 Watchdog 是辅助职责。
 
 **当前状态：普通新增风险模型尚未取得完整准入，最新目标机部署未验证。** 用户确认的新目标 `ubuntu@13.114.88.41` 已可只读访问；当前旧发布无 ModelRelease 且出现行情入站过载。完整身份和实际性能样本见 [目标机审计](evidence/2026-11-16-target-audit.md)。本轮没有远端构建、安装或服务切换。以下命令是操作合同，不表示本轮已执行。历史 2026-11-15 无模型 Shadow 不覆盖当前实现。

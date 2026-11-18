@@ -1,10 +1,15 @@
 # 实施状态与证据分级（2026-11-17）
 
+> **当前有效审查快照（2026-11-18 UTC；main `e0db93128c94`）**：本页旧 §1–§6 中的 `9e10329e`、旧 PR #145 及历史路径/状态均是**当时的快照**，不能用作当前完成或生产准入判断。完整可执行 DoD 见 [Certified QVI Roadmap](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)；当前唯一经济规范见 [FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md) §20。此次更新为文档/Issue 调度，不代表本次进行了 Rust 构建、CI、东京 Shadow 或下单。
+>
+> **源码已合并局部：** #180 Full/Restricted 共享图；#184 BudgetLeaf 仅有保守价值包络；#182 资本归一化 `q_min·2^k` 优先候选；#188 分清 `template_scope_upper` 与全合法 `scope_gap` 并增加真实分类型 root request admission；#189 仅在 resolved-flat 闭包下 `V_safe=0` 且对部分干预加入合法立即 g 的条件性下界；最新 `e0db931` 为 request-axis/schema 4 修复。**仍未解决**：预算叶子和窗口尾的未来路径风险、提前 g 的合法性/同策略风险、服务器时间区间和安全策略请求恢复上界方向、#189 循环重复求解 g 的潜在延迟、首达连续误差、Generator Residual、安全上界/可行下界、全价量/动作组覆盖、Own Fill 统计、ADL/失败退出及最新 Shadow P99.9/RSS。`risk_actions_qualified()` 仍阻止普通新增风险。全部相关 Issue 保持 OPEN。
+>
+
 唯一目标规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)；文件所有权见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)，总控 #107。本页记录当前实现和已取得证据，不改变设计，不授予真实账户交易权限。
 
 ## 1. 代码身份与交付结论
 
-- 当前集成基线为 main `9e10329e`（2026-11-18，PR #182 已合并）。
+- 历史集成基线为 main `9e10329e`（2026-11-18，PR #182 已合并）。
 - **2026-11-17/18 新增（#160–#182）**：
   - 已认证：Ū（#166–#168）；根节点 Q 的认证包络（#175，宽）；候选外缺口的根上界（#172）。
   - 风险与执行：强制平仓事实停机（#173）；r 来自 Engine（#169/#170）；T 后处置在资金费结算前结束（#165）。

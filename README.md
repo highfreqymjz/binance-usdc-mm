@@ -1,55 +1,67 @@
-# Binance USDC 永续做市系统
+# Binance USDC 永续做市系统（QR-Hawkes × Joint Bayesian × Certified QVI）
 
-最终目标：**一个 `mm-core`、一个 `exchange-connectors`、Shadow Run 和 Real Run 两种模式**。唯一目标产品为 Binance USDⓈ-M 独立单账户/USDC 永续交易对实例；全部能力**一次性交付，不设第一版/第二版**。在**固定绝对授权期限 T** 内以合法 Post-only/Maker 提供流动性承担新增风险，主动成交仅用于授权减险/清算；在方向/资金/尾损/学习预算约束下只优化**期望可清算净财富**，真实成交量仅为 KPI；不保证盈利。
+> **目标是完整可执行的自适应 Maker，不是已经赚钱或具备 Real 资格的系统。** 本页对应 2026-11-18 UTC 源码审查基线 `e0db931`；执行前始终重新核对最新 `main`。当前状态：**真实 Shadow 能处理部分联合行情/后验，但完整数学资格、真实自身订单统计、路径风险、退出 g 和最新 Linux P99.9 尚未闭合；普通新增风险 Real 被明确阻止**。
 
-**文档权威：**[最终设计](docs/FINAL_SYSTEM_DESIGN.md) → [多 Agent 实施与文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [当前实施状态](docs/IMPLEMENTATION_STATUS.md) → [运行手册](docs/OPERATIONS.md) → [部署说明](deploy/README.md) → [协作规则](AGENTS.md)。任务以[总控 #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)为唯一主线。
+**开发入口（Agent 必须按此顺序读）：** [最终设计](docs/FINAL_SYSTEM_DESIGN.md)（经济/数学/授权唯一规范）→ **[完整交付路线与每个 DoD](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)**（最新版可执行步骤）→ [并行 Agent 文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [实施状态与历史证据](docs/IMPLEMENTATION_STATUS.md) → [数学证明/Unknown](docs/MATHEMATICAL_ACCEPTANCE.md) → [运行手册](docs/OPERATIONS.md) / [部署说明](deploy/README.md) / [协作规则](AGENTS.md)。唯一总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。
 
-## 最终架构
+## 唯一生产架构
 
 ```text
-Binance public/private/REST + real API fees, rules, budgets, account
-        |
-exchange-connectors: network, timestamps, protocol, true account evidence
-        |
-mm-core: complete observable L2 / QR-Hawkes / joint belief b(Z,Theta), resource r
-         fixed authorized T + closeout g / one net-wealth Bellman-QVI
-         joint adaptive layers: price, quantity, number, TTL, cancel/replace
-         real own-order survival/partial fill learning -> immediate belief update under same M
-         changed model/coverage/mandate -> qualified value + posterior migration + atomic release
-         risk / executable wealth / WAL / orders FSM / latency / incidents
-        |
-        +-- Shadow Run: real evidence and no-send candidate decisions
-        |
-        +-- Real Run: separately authorized real orders -> private fills/ledger
-                 + independent watchdog / deadman / cancel all / reconcile
+真实 Binance 公共 L2/Trades + 私有订单/账户 + 官方规则/费率/请求额度
+      │
+exchange-connectors: 网络/因果接收/有效期/请求/发送协议/恢复
+      │
+mm-core: 单写者 Canonical / 精确 atoms / WAL / 真实 FSM
+         QR-Marked Hawkes（市场物理强度、事件记忆）
+         Joint Bayesian b(Z,Θ)（队列/隐藏成交/延迟/参数）
+         一个 Joint K（观察、价格、Fill、mark、风险、资源、财富）
+         一个固定 T/g 下的期望可清算净财富 Bellman/QVI
+         ├─ 候选：合法价量层数、Keep/Cancel/Amend/Replace、复核 δ
+         ├─ 数值：共享稀疏图/anytime/结构化动作组
+         └─ 待完成认证：策略下界、最优安全策略上界、Residual、
+             有证首达、全域 scope gap、真实统计/路径风险/终端退出
+      │
+      ├─ Shadow：真实数据、真正 QVI/证据、硬 no-send
+      └─ Real：另外的账户权限/风险/资金/T/g 授权 + 保护链才允许发送
 ```
 
-### 必须遵守
+**经济目标不变**：`V(S)=sup_{a∈A_adm(S)}Q(S,a)`，`S=(t,X,b,r)`；`T` 是绝对授权终点，`g` 是延迟/失败/未通知成交也必须计入的真实净财富处置。普通新增风险必须是交易所确证的 Post-only、目标账户 Maker=0；应急主动成交只属于单独授权减险/处置。无 RL、固定 spread/TTL/仓位比例、第二库存控制器或虚拟盈利模型。
 
-1. **所有 Binance 能权威提供的动态事实都从真实 API 获取**，包括账户实际费率、合约过滤器、资金费、限额、真实资金/仓位和所有已知订单；数据有来源/有效期，不拿示例值补全未知项。
-2. 唯一净财富 Semi-Markov Bellman/QVI 联合决定全部双侧层数/价/量、Keep/Cancel/Amend、库存和下一复核；成交量仅为 KPI。QR-Hawkes 保留为真实市场模型，未知执行 Z 与未知规律 Θ 使用联合信念，所有真实可得多档信息不能固定压成八维。真实自身订单（未成交删失/部分成交/费用/成熟价格）使同一 M 内后验即时更新，已认证 V^M 直接处理新信念；**模型语义/支持域/T-g/风险合同改变时**才重新确认相容继续价值、处理未决订单后验迁移并原子发布。候选内部最优与候选外 scope gap 分开报告，未知不等于全域最优。无固定 TTL/spread/单手降级或第二策略。
-3. Shadow 必须技术上无下单能力；Real 必须用户单独批准资金、风险、交易产品、保护与退出政策，不能因模型通过而自动开单。
-4. 发生卡死或关停时停止新增、触发交易所 deadman / watchdog / Cancel All / 核对订单，必要时经许可 reduceOnly。**撤单请求不是零活动订单确认，零挂单也不是零仓位**。
-5. 普通全量 Debug 默认保留 60 秒并有容量上限；真实 WAL 和异常证据独立保留，逐阶段测量 Receive→Proposal/Send/ACK。完整系统 P99.9 目标 5ms / 10ms，**尚未实测**。
-6. 本地开发、兼容 Linux 环境构建不可变二进制、目标机 Shadow、独立授权 Real；不建立 CI、第二测试平台、策略 Replay、虚拟交易或假成交盈利框架。
+**自适应订单量**：合法整数 lot 来自规则、当前授权资本及共同可达保证金/库存/退出风险。#182 的 `q_min·2^k` 是随资本变化的**优先候选**，不是全合法整数数量最优，其他 lot 的 `scope_gap` 必须单列 Unknown。`ρ=notional/C_base` 是优化结果的归一化报告，不是固定百分比或 $500/$50,000 档位。
 
-## 当前代码与目标的区别
+**发送能力**：内部 300 Hz 是有证轻量决策的研究目标，**绝非每秒 300 条交易所订单**。真实下单受当前 Binance/账户所有 ORDER_COUNT/REQUEST_WEIGHT 窗口、保护预留、已有队列价值和经济增量支配。性能目标为 Receive→Proposal P99.9 ≤5ms 与 Receive→Authorized Send P99.9 ≤10ms，**最新完整模型尚未实测达标**。
 
-workspace 已只剩 `mm-core` 与 `exchange-connectors`；`mm-sim`、虚拟 venue、数值 Oracle、合成 fixture 和重复的 Python 采集已删除。运行模式是 `shadow` 与 `real`：
+## 2026-11-18 已有代码 vs 未完成
 
-- `shadow` 没有 `model_release_file` 时只读采集真实公开行情，runlog 和退出报告写 `ModelUnavailable`；有合格 Release 时记录 no-send QVI 候选。部署只有一个 `mm-shadow-run` / `mm-shadow@`。
-- 模型发布步骤在离线二进制 `exchange-offline`（不含发送入口）：公共市场链为 `export-training`；真实自身订单链为只读 `export-action-evidence`；二者由 `calibrate-release` 合并评分后再进入 `build-release` → `verify-release`。公共数据不能生成 ActionQualification，模板内手写资格会被校准器清空。
+| 已合并的局部能力 | 不能据此宣称完成的部分 |
+|---|---|
+| #180 共用 Full/Restricted 稀疏图；#184 带宽包络的 anytime 叶子 | 叶子之后的路径风险、紧的连续首达数值证书 |
+| #175 / #166–168 认证的宽 Q/终端包络 | 真实正优势所需的策略下界和安全上界 |
+| #188 把 `template_scope_upper` 和全合法 `scope_gap` 分开 | 任意合法价量/层数/DAG/δ 的全面覆盖与上界 |
+| #189 flat state 时 `V_safe=0`、立即执行 g 的条件性下界 | 真正的 Keep/Cancel 共同随机驱动耦合、残差验证；即刻 g 的提前权限和同策略风险 |
+| #182 比例化候选；#187/#189 / `e0db931` 请求单位/schema | 全整数数量最优、未来额度恢复、安全命令及真实服务器时间的不确定区间 |
+| 单写者、真实订单/资金事实、WAL/Fencing/Watchdog、过滤/退出部分实现 | latest SHA Tokyo Shadow P99.9/RSS；真实 Own Fill 经济支持、首次越界、ADL 和 g 的全部失败分支 |
 
-**仍未完成（审查截至 2026-11-16）**：完整因果联合 K、参数索引 Hawkes 记忆与无消息更新的一致价值算子、全动作范围和 scope gap 证明、真实 T 后 G_g/路径风险界、成熟自身订单的完整经济资格、最新目标 Linux 完整 QVI Shadow 和 Real 保护/核账验收。生成式 release-plan/release_builder 已有源码，不应再说仍需手写 ReleaseBuild 模板。待集成 PR #145 不是 main 已合并。Engine::commit 对含 Value 的 State 深克隆、Real launcher private 模式冲突、WAL/fencing 尾延迟核验列入现有 Issue；职责见 [多 Agent 计划](docs/AGENT_IMPLEMENTATION_PLAN.md)。
+**当前特别危险的四个 P0（详见[路线图 §2](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)）：** (1) `BudgetLeaf` 不能凭没有后续节点证明未来风险 Clear；(2) `r+J_g(S')−ε_g` 只能在 t<T 立即处置确实合法且绑定同一后续策略及风险证书时使用；(3) QVI 根请求时间不能把真实服务器不确定性假定为零、保守不 refill 不能冒充安全最优值上界；(4) #189 对每个候选重新 `solve_sparse` 处置可能令延迟回退。
 
-**模型准入**：构建、`verify-release`、Shadow/Real 安装都调用同一个 Core `ModelRelease::admit`：必须有真实数据的分量留出资格、全部已知误差项；能增加风险的 Release 还要有联合 b(Z,Θ)、结构化执行模式、固定 T 和逐动作真实自身订单资格。不再检查隐藏状态个数或是否有 Hawkes/Queue 项。分量资格必须来自同一次校准（数据、计划、拟合报告的 sha256 写在资格里），`verify-release --dataset --plan` 重新计算校准并要求结果完全一致；声明了基线却没有基线分数的分量算 Unknown。只要有一个能加风险的动作缺少自身订单资格，整个 Release 只能做诊断 Shadow，不开任何新增风险（继续价值里算进了不合格动作）。分量资格只证明该分量，不是完整多档自身执行的经济/风险资格。草稿 PR #115 已过时、不合并。详情见[实施状态](docs/IMPLEMENTATION_STATUS.md)。
+**普通新增风险仍被源码 `risk_actions_qualified()` 的诊断保护拒绝。** 不允许直接改为 `true`；必须有共同合法域的实际前瞻经济认证、路径/退出/授权和真实 Own Order 证据。
 
-## 公开只读示例
+## 当前最短开发路线
+
+1. **#107** 冻结联合 K→Generator/Residual/PathCertificate/API、固定 T/g、文件 Owner 与验收表。
+2. **#110 + #58 + #54/#108** 修复叶子未来风险、即刻 g 合法性、服务器记账时间/多窗口预算及重复处置求解。
+3. **#96 + #56 + #58** 从真实 Hawkes/Joint K 生成可观察信息生成元、已认证弱首达作用于候选价值、解析自融资鞅项（条件成立才消去）、生成元残差/尾界的独立证明。
+4. **#110** 用单一 QVI 的可实施策略下界 `L_{π_a}` 与最优安全策略上界 `U_safe` 比较，配对 Keep/Cancel 加速，完整价量动作分组上界证明遗漏范围；要求 `L_{π_a}>U_safe` 才有模型内正优势资格，仍不自动获得 Real 权限。
+5. **#96/#58/#54/#55** 补真实自身执行统计、随机路径首次越界、在途/退出/ADL/失联、执行因果及 WAL 保护；#109/#111/#112 最后在最新完整硬 no-send Shadow 上实测。
+6. **#107** 仅在 §16 的数学、统计、协议、性能、账户许可与**另行用户授权**全部满足时裁定是否允许 Real。
+
+只维护两个 Rust crates 和真实 Shadow/授权 Real；**不建立 CI/Actions、第二策略、虚拟撮合、合成 PnL、回放做市平台或第三 crate**。允许必要手工 Rust 编译、数学定向证明和真实 Shadow，但没运行就标 `NotVerified`。历史 PR、旧状态 SHA 和文档证据不得自动代替新提交的验收。
+
+## 只读入口（不会授予交易权限）
 
 ```sh
 cargo build --locked --release -p exchange-connectors
 target/release/exchange-connectors --venue binance --environment live --symbol SOLUSDC query instruments
-target/release/exchange-connectors --venue binance --environment live --symbol SOLUSDC shadow --config <mm-mkconfig 生成的 config.json>
 ```
 
-配置由 `deploy/bin/mm-mkconfig.py` 从 Binance 实际 exchangeInfo 生成；`examples/` 中的配置含合成值、交易能力关闭，不能改个开关就作真实订单配置。
+Shadow 配置应由 `deploy/bin/mm-mkconfig.py` 使用目标账户和实际官方事实生成，并通过 [OPERATIONS](docs/OPERATIONS.md) 的 hard no-send 审核；示例配置含非真实占位值，不能通过修改开关直接发单。
