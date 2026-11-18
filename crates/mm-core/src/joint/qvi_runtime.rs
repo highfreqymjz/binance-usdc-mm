@@ -1833,17 +1833,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
             bound.upper(state, horizon)?,
             bound.absolute(state, horizon)?,
         ) {
-            (Some(upper), Some(absolute)) => {
-                let lower = -absolute;
-                let value = 0.5 * (lower + upper);
-                let error = (0.5 * (upper - lower)).next_up();
-                Ok(
-                    (value.is_finite() && error.is_finite()).then_some(qvi::SparseTerminal {
-                        value,
-                        error: Some(error),
-                    }),
-                )
-            }
+            (Some(upper), Some(absolute)) => Ok(window::enclosed_leaf(-absolute, upper)),
             _ => Ok(None),
         }
     }

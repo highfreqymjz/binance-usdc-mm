@@ -363,7 +363,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     }
 }
 
-fn enclosed_leaf(lower: f64, upper: f64) -> Option<qvi::SparseTerminal> {
+pub(super) fn enclosed_leaf(lower: f64, upper: f64) -> Option<qvi::SparseTerminal> {
     if !lower.is_finite() || !upper.is_finite() || lower > upper {
         return None;
     }
