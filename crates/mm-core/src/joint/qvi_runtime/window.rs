@@ -428,6 +428,45 @@ pub(super) fn decision(
         .error
         .map(|e| safe_root.value + e)
         .or(certified_safe_upper);
+    // Actual request headroom (the real multi-window ledger, protection
+    // reserve and throttle): a risk-adding root action needing more new or
+    // amended orders than it admits is not executable now.
+    let now_ms = state.clock_ns / 1_000_000;
+    let headroom = state
+        .requests
+        .command_costs
+        .get("place")
+        .map(|costs| {
+            state.requests.budget.admissible_count(
+                costs,
+                crate::request_budget::TimeRange {
+                    lower_ms: now_ms,
+                    upper_ms: now_ms,
+                },
+            )
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let order_commands = |id: &str| -> usize {
+        artifact.execution.as_ref().map_or(0, |execution| {
+            execution
+                .templates
+                .iter()
+                .find(|t| t.mode == posterior.known_mode && t.action_id == id)
+                .map_or(0, |t| {
+                    t.commands
+                        .iter()
+                        .filter(|c| {
+                            matches!(
+                                c.action,
+                                super::super::parametric::TemplateAction::Post { .. }
+                                    | super::super::parametric::TemplateAction::Amend { .. }
+                            )
+                        })
+                        .count()
+                })
+        })
+    };
     let mut eligible = Vec::new();
     for action in &root.actions {
         let risky =
@@ -437,6 +476,7 @@ pub(super) fn decision(
                 .zip(safe_upper)
                 .is_some_and(|(lower, upper)| lower > upper)
                 && path_admissible(runtime, &full, action)
+                && order_commands(split_review(&action.id)?.0) as u64 <= headroom
         {
             eligible.push(action);
         }
@@ -581,6 +621,9 @@ pub(super) fn decision(
             } else {
                 "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
             },
+            format!(
+                "request headroom: {headroom} more new/amended orders admitted by the actual ledger at decision time; the window's future request consumption is not modelled, so later sends remain subject to the Core's admission"
+            ),
             format!(
             "review plan chosen by the Bellman maximum among D/2^k >= {} s (D the maximum review); other lawful review times remain outside the evaluated scope",
             window.minimum_review_seconds
