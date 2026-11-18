@@ -1,5 +1,8 @@
 # 2026-11-15 历史更新集成记录
 
+> **归档提示（更新于 2026-11-18）**：此文仅记录 2026-11-15 的集成背景。可执行最新需求、Owner 和资格状态以 [Certified QVI 实施路线](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)、[最新实施状态](IMPLEMENTATION_STATUS.md) 为准；不得基于此历史 PR/编译证据关闭任何生产 Issue。
+
+
 **历史审查快照，不是当前进度或验收权威。** 最新规范见 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，当前状态见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)，Agent 并行安排见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)。历史 PASS 只适用于记录的 SHA/环境，不可用于 PR #145 或目标 Linux 完整模型验收。
 
 本记录覆盖 PR #132–#141、本地 main 的三个运维提交（02ab72d、ea96a95、012d190）及本地 feat/96-release-readiness-pipeline-20261115 的 b5d809f、bedd43b。#132 包括复查时获取的 8733e7d（每侧共享价格轴）。最终设计仍是唯一规范；本记录不代表模型或真实账户验收。

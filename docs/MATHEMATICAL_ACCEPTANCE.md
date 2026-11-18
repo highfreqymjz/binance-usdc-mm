@@ -345,3 +345,31 @@ rooted window 的根节点动作用这些区间作为认证的 Q 包络，`joint
 - **非空仓状态的安全上界：** 命题 Z 只适用于已解决的空仓状态，其他状态仍用图上的受限值或 Ū。
 
 状态：命题 Z 和命题 C ProvenUnderAssumptions（前提逐项在真实发布上检查），等待 #56 独立复核。
+
+
+## 17. 当前新增证明义务：Certified Residual–Advantage QVI（2026-11-18；e0db931）
+
+> 这是 §14–16 的**开放证明任务列表**，不是新定理已经证明。执行依赖 [路线图 §2–§3](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)，Owner #56 独立复核，#96/#110/#58 分别实现实际同 K 的接口。
+
+### P0 反例 A：截断价值叶子 ≠ 未来风险为 Clear
+`qvi::SparseBuilder` 的预算耗尽分支构造 value enclosure、无继续 choice；`window::path_admissible` 当前遍历已有 successor/choice。必须证明任何风险动作所依据的路径风险证书包含**每一个**未展开 BudgetLeaf、W<T 数值窗口尾部及固定 T/g 的退出；或者在无法证明时返回 Unknown。可构造当前节点保证金正、未来连续 Mark 路径可能穿越 0、节点在首达前预算截断的反例。任何用“没后继”推出“安全”的断言为 False。
+
+### P0 反例 B：立即处置下界的授权/状态一致性
+#189 命题 C 给 `Q(S,a)≥r+J_g(S')−ε_g`。#56 需核查即刻 g 在 t<T 的权限与延迟、请求容量、失联/部分成交/未通知成交、随机后继的完整条件；证明它作为 π_a 可实施，并对相同 π_a 给出风险证书（不同的贪婪后续策略不可借用）。不成立时下界 None，不以 #189 合并视为 Proven。命题 Z 仅经完全无风险可达模式的 flat/zero-wealth 闭包证明 `V_safe=0`。
+
+### Proof A：自融资 Mark 鞅化简
+从 `LinearWealth::transition_affine` 出发，列出 `dW=q_{-}dm+Σsigned_fill(m'−p)−fees+funding+cash` 的全部记账项；在 Mark 连续部分鞅、库存可预测且平方可积、合法停时的子域证明 `E∫q_{-}σdB=0`。价格/Fill 的条件跳跃、Brownian 首次越界、terminal g 和真实 funding 均仍留在原 K。给出非鞅漂移/跳跃或风险停时违反假设的反例。
+
+### Proof B：同源信息生成元与双向策略误差
+从 `JointKernel` 的可见/不可见事件、H^(θ) 记忆、交付、无消息过滤、Mark/Book 联合因子和费用/资源生成一份**同一可观察信息状态**的 `G^a`；不引入独立真实物理核。对已知函数 H 计算带向外舍入的 `∂tH+G^aH+r^a`；对合法 π 证明适用域内 Dynkin 公式、冲量剩余、终端差、非 Zeno、可积和域外尾贡献共同给出价值上/下界。安全超解必须对**所有**真实可用 no-new-risk 动作（含未来请求恢复）成立，候选下解只针对完整可实施的 π_a；只在 `L_{π_a}>U_safe` 时输出模型内严格优势。真实统计仍有独立误差/资格，不自动由确定参数数学界替代。
+
+### Proof B2：弱首达/强 Hawkes
+指数 H^(θ) 可解析衰减；仅固定相关基线的 `integrated_rate_enabled` 可直接作为条件累计危险率。随机 QR baseline、mark/Book 相关性、隐藏事件/交付与本地观察需建立 killed semigroup 或针对 H 的有证 weak first-arrival operator，给首达概率、财富、后验、guard、数值分裂及 tail 的分别误差。`local_error=None`、守恒概率和 mesh halving 不构成完整连续时间证书。Hawkes 仅在有适用次临界支配时推有限期事件数期望；禁止引入未证固定路径 λ_max。
+
+### Proof C：动作域与群组剪枝
+整组可执行 Post/Keep/Cancel/Amend/Replace/授权 Reduce 与双侧整数 ticks/lots、层数、ACK DAG、时钟 δ 必须被合法动作组并集覆盖，且其单组上界 `U(G)≥sup_{a∈G}Q(S,a)` 来自相同 K 和正确可行域的外松弛。#182 的 `q_min·2^k` 只作优先候选；#188 的 `template_scope_upper` 不得覆盖模板外；未证上界的组必须保留并声明 `scope_gap=Unknown`。
+
+### P0 C：请求与尾部上下界方向
+若未来 `RequestBudget` 允许恢复容量，禁止以“永远不 refill”的较小安全可行集合求得的 `V_safe` 冒充原问题上界。根部必须匹配实际有来源的服务器时间范围；严格概率模型下随机首次越界风险不得因价值图截断而消失。无完整 RiskMandate 不授权概率型尾损阈值。
+
+**证据登记规范：** 每条证明绑定 K/Release/Posterior/State/T/g/风险及请求身份、数学假设、生成元算子差/适用域、向外界算法、反例和源码 SHA；标签分开 `ProvenUnderAssumptions`、`NumericallyChecked`、`StatisticallySupported`、`Unknown`；不运行就不填写 PASS。

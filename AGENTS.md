@@ -1,5 +1,8 @@
 # 项目协作规则：最终设计是唯一目标
 
+> **当前必须首先阅读**：[Certified QVI 完整交付路线](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 与 [最新多 Agent 独占 Owner/批次](docs/AGENT_IMPLEMENTATION_PLAN.md)；审查基线 `e0db931`，开工重新 fetch 最新 `main`。旧 #145 合并冲突描述不再是当前工作清单。#180/#184/#182/#187/#188/#189 是局部实现，绝非已完成连续残差/全域动作/风险/性能/Real。全部新 PR 必须标记 `ProvenUnderAssumptions/NumericallyChecked/StatisticallySupported/Unknown/NotVerified`，不得把没跑的检查写成 PASS。
+
+
 **必须首先阅读 [FINAL_SYSTEM_DESIGN.md](docs/FINAL_SYSTEM_DESIGN.md)**，再阅读 [多 Agent 实施计划](docs/AGENT_IMPLEMENTATION_PLAN.md) 的独占文件 owner、并行批次与交接契约。目标、数学、授权、安全、经济和部署以此为唯一规范；[IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) 只描述代码现状和缺口，[OPERATIONS.md](docs/OPERATIONS.md) 只记录实际运行步骤。旧 issue/PR、测试夹具或过渡源代码不能覆盖最终规范。
 
 ## 唯一完整产品边界（不允许阶段性降级）
