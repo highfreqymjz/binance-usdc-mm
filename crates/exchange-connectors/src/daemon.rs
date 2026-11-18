@@ -2235,6 +2235,12 @@ pub(crate) fn run_stoppable(
             }
         }));
     }
+    // Receive stamps read by the public and private stream workers and not
+    // yet handed to this thread (see `stream::Options::inflight`).
+    let inflight = [
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    ];
     for private in [false, true] {
         startup_interrupted |= startup_stop();
         if (private && !config.private) || startup_interrupted {
@@ -2267,6 +2273,7 @@ pub(crate) fn run_stoppable(
             },
             stop: stop.clone(),
             tuning: config.stream_tuning(),
+            inflight: Some(inflight[usize::from(private)].clone()),
         };
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
@@ -3175,7 +3182,18 @@ pub(crate) fn run_stoppable(
                 && shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
             {
-                session.tick_model(&mut engine, now)?;
+                // Never claim silence at or after a frame a worker has
+                // stamped but not yet handed over: it would then arrive with
+                // a receipt time before the advanced posterior.
+                let ceiling = inflight
+                    .iter()
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .filter(|stamp| *stamp > 0)
+                    .min()
+                    .map_or(now, |stamp| now.min(stamp - 1));
+                if ceiling >= engine.state().clock_ns {
+                    session.tick_model(&mut engine, ceiling)?;
+                }
             }
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet
