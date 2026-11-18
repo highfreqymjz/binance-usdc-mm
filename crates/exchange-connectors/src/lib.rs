@@ -181,6 +181,10 @@ pub mod action_evidence;
 pub mod binance_recording;
 #[cfg(feature = "offline-tools")]
 pub mod evidence_report;
+/// Out-of-time prequential (Ville) comparison of two model lineages on the
+/// same real observations.
+#[cfg(feature = "offline-tools")]
+pub mod prequential;
 #[cfg(feature = "offline-tools")]
 pub mod release_builder;
 /// Offline fit of a `ReleaseBuild` from an exported dataset.
