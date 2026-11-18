@@ -20,6 +20,9 @@ use mm_core::{
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap};
 #[derive(Clone, Serialize, Deserialize)]
+/// A canonical batch whose signature the release gives no observation law.
+const UNRELEASED_BATCH: &str = "canonical batch outside released observation schema";
+
 pub struct Session {
     pub binding: Binding,
     #[serde(default)]
@@ -1038,7 +1041,7 @@ impl Session {
             let base = config
                 .batch_labels
                 .get(signature.ok_or("joint batch lacks observation signature")?)
-                .ok_or("canonical batch outside released observation schema")?;
+                .ok_or(UNRELEASED_BATCH)?;
             match base {
                 None => JointObservation::Side { identity },
                 Some(label) if frame.source.starts_with("public/") => {
@@ -1165,6 +1168,19 @@ impl Session {
         {
             match self.joint_frame(engine.state(), &frame, signature.as_deref()) {
                 Ok(input) => Some(Box::new(input)),
+                // A batch the release has no observation law for (a book
+                // snapshot after a reconnect, an invalid book, a historical
+                // trade): the release's own contract is that the posterior
+                // freezes and is re-filtered, not that the model is broken.
+                Err(reason) if reason == UNRELEASED_BATCH => {
+                    if engine.state().model_unavailable.is_none() {
+                        engine.apply(Event::ModelUnavailable {
+                            reason,
+                            now_ns: frame.receive_ns.max(engine.state().clock_ns),
+                        })?;
+                    }
+                    None
+                }
                 Err(reason) => {
                     engine.apply(Event::ModelFault { reason })?;
                     None
