@@ -17,19 +17,6 @@
 
 PR 写明 base/被测 SHA、ModelRelease/配置、支持域与域外反例、同 K/π/T/g/风险/请求身份、执行的检查与原始证据、剩余缺口及对恢复、保护与截止时间的影响。允许最小确定性概率/区间反例、账务与 WAL 检查；未执行不得写 PASS。不因警告直接删代码，先核调用、迁移和证明用途。
 
-## 技术接口： JointKernel → 认证接口
+## 生成元接口
 
-版本 `joint-generator-on-potential-v1`。A 在 `mm-core/src/joint/belief_qvi.rs` 实现，求解器通过下列只读接口消费，按 #56 留存独立复核证据。
-
-```rust
-pub trait JointGeneratorOnPotential {
-    fn generator_on_potential(
-        &self,
-        state: &JointPosterior,
-        flow: &str,
-        potential: &dyn Fn(&JointPosterior) -> Result<Option<JointPotentialAtState>>,
-    ) -> Result<Option<JointGeneratorEvaluation>>;
-}
-```
-
-`JointPotentialAtState { value, time_derivative }` 使用向外舍入的 `Interval`。回调输入是同一 K 下的本地信息状态，估值以增量财富计、以秒为时间单位，回调必须对历史累计财富、诊断时间戳与去重日志不变。输出 `JointGeneratorEvaluation { kernel_version, reward_rate, potential_rate, residual_rate }`，依次为 \(r\)、\(\partial_t H+G^aH\)、其和，各以模型货币单位每秒计。返回值只约束传入的状态/流，不外推到邻域。调用者应额外绑定候选版本、固定 T/g、授权、状态域及终端/冲量/域外误差；该速率接口本身不认证首次越界、退出或策略优势。`Ok(None)` 表示状态/流或候选证据不受支持，`Err` 表示输入无效、核不一致或区间计算失败。证书消费者在两种情况下均不得据此添加风险。首版允许有限、全观察、状态坐标无连续运动的同核域；连续扩散和隐藏交付须有独立证明后扩展。
+`JointGeneratorOnPotential` 的签名与返回类型以 [Core 定义](crates/mm-core/src/joint/belief_qvi.rs)为准。该点证书不覆盖邻域、首达、退出或实际策略价值；`Ok(None)` 和错误都不能据以新增风险。变更单位、状态身份或失效语义时，按 A/B 交接规则更新消费者与数学验收。

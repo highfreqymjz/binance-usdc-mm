@@ -23,7 +23,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config /absolu
 
 BTCUSDC 仅示例；实际地区、账户和产品权限分别确认，451/403 不绕过。capture 只保存原始公开证据，不赋予规则/账户/模型资格。完整 Shadow 通过 canonical 请求账获取真实规则、时间、市场来源和运行状态。
 
-Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送能力。没有 model_release_file 时只做真实公开采集，报告 ModelUnavailable，没有 Proposal；不会自动启用简化报价策略。有文件与 SHA 也必须通过 ModelRelease::admit，不能用“诊断”绕过风险模型准入。公共样本和 Shadow 候选不是自身 Fill 或动作因果训练证据。
+Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送能力。没有 model_release_file 时只做真实公开采集，报告 ModelUnavailable，没有 Proposal；不会自动启用简化报价策略。有文件与 SHA 不等于通过生产准入：硬无发送 Shadow 可按 §4 加载结构有效的诊断 Release；Real 仍需生产准入与独立授权。公共样本和 Shadow 候选不是自身 Fill 或动作因果训练证据。
 
 生成配置使用 deploy/bin/mm-mkconfig.py，并显式给出规则刷新周期/最大接受年龄、传输排空与服务器时间不确定度、请求范围独占合同。真实 rateLimits 重建每个窗口/维度/成本；模板数值不是实际保证。共享 IP/账户范围未隔离时不能声明独占。参数与完整调用见 [deploy/README.md](../deploy/README.md)。
 
@@ -36,7 +36,7 @@ Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送�
 
 ## 3. 因果观察、学习与固定 M
 
-Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-message/reconciliation 观察立即以 Event::EvidenceApplied 进入 Core，同事务保存真实 canonical 事实与 JointPosterior。隐藏物理成交先改变分支财富/库存，通知随后条件化；真实 Ledger 按实际 Fill 身份记一次。未知交付期限和空历史页面不能标 no-fill。
+public/private/side/no-message/reconciliation 观察立即以 Event::EvidenceApplied 进入 Core，同事务保存真实 canonical 事实与 JointPosterior。隐藏物理成交先改变分支财富/库存，通知随后条件化；真实 Ledger 按实际 Fill 身份记一次。未知交付期限和空历史页面不能标 no-fill。
 
 固定 M 中，真实观察只移动同一 b(Z,Θ)、账户和 r，并读取已安装的 V/Ŵ/Û；不逐笔重新求解整个 T。官方 Mark 的连续财富采用分支物理库存和实际合同单位。当前有限 continuation/有限 cubature 不覆盖任意连续实时状态；域外与计算超限分别报告 OutOfDomain/ComputeDeadline。
 
@@ -61,6 +61,8 @@ exchange-offline build-release --input build.json --output release.json
 exchange-offline verify-release --input release.json --dataset dataset.json --plan plan.json
 ~~~
 
+以上演示市场数据管线，并不提供自身执行资格。有获授权的真实自身订单 WAL 时，用 `exchange-offline export-action-evidence --wal CORE_WAL --output ACTION_DATA --maturity-ns HORIZON_NS` 导出动作证据，再在 `calibrate-release` 和对应的 `verify-release` 中传入同一 `--action-evidence ACTION_DATA`。成熟期限须与所评估的动作一致；导出文件本身不等于统计通过。
+
 上述普通 build/verify 均保留严格的 **Real 生产准入**。在完整联合模型尚保留连续域/统计/路径风险 Unknown 时，只有真正硬无发送的 Shadow 可以显式选择诊断版本：
 
 ~~~sh
@@ -70,7 +72,7 @@ exchange-offline verify-release --diagnostic-only --input diagnostic-release.jso
 
 `--diagnostic-only` 只跳过发布时的生产经济资格断言，**不会**跳过 Joint 结构、来源、支持域、数值构建条件、模型身份或完整重建；输出的 `production_admitted=false` 不能用作资金许可。Shadow 由 `run_shadow` 硬拒绝私有数据、执行及控制 socket 后才允许加载结构有效的诊断 Release；Real 的 Session 仍强制 `ModelRelease::admit()`。诊断过程中碰到 `OutsideSupport`、错误上界 Unknown 或传播失败，应记录真实反例而不是退回 Dense、使用固定报价或者在 Real 放松门禁。
 
-`--core-wal` 从真实 Core WAL 的最终状态生成 `joint.seed`/`seed_catalog`（与在线条件化和训练导出相同的观测特征；有活动订单或未决命令时拒绝，须重过滤）；`--execution-latency-seconds` 是实测部署延迟，写入计划的 Hawkes 方案。`joint.physical_hawkes` 为 null 时，`calibrate-release` 以交易所事件时钟（成交 T、深度 E）拟合物理时间 Hawkes 并绑定通知律的校准身份；单相位公开交付率由实测“接收−交易所时间”得出，私有交付保持 Θ 先验。生成器的 `minimum_review_seconds`（不小于实测的接收到决策回路时间）给出在线可选复核计划 δ = maximum_review_seconds/2^k 的下限，由 Bellman 最大化在其中选。订单数量由资本归一化：mandate 给 `sizing: {capital_product_atoms, protected_product_atoms}` 并留空 `order_lots`，`release-plan --core-wal` 在记录的官方 mark 下推出候选数量：q_min 为交易所最小合法量，q_max = min(交易所最大量, 最大持仓, C_base/初始保证金率可支撑的名义额)，候选为 q_min·2^k ≤ q_max，每个候选的 ρ = 名义额/C_base 记入计划。QVI 在这些候选中选，固定比例不被采用；候选只是优先生成器，其余整数手数未评估，不声称数量最优；q_min > q_max 时报 NoFeasibleOrder。统计资格的前瞻检验用 `exchange-offline compare-prequential --model 发布谱系学习日志 --baseline 基线谱系学习日志 --split-ns 留出起点 --alpha α`：两份日志须对同一批真实观测打分（基线谱系用 `replace_model_refiltered` 在同一段证据上重过滤）。按 Core 序列对齐 `prediction_scored` 记录，报告留出期累计对数似然比的运行最大值是否达到名义阈值 ln(1/α)。日志本身尚未验证 Ville 检验所需假设，因此不会据此拒绝基线。公开行情分数不给任何自身订单分量授予资格。T 后处置 g 用 `joint.generated_exit`（`dispose_seconds`、容量、`tail`）在生成的目录上自动产生：有在途命令时等回报，有报价单时并发全部撤单，之后用已识别的 reduceOnly IOC 平仓；`joint.exit` 与 `generated_exit` 只能给一个，手写模式编号的 `exit` 仅用于审计复现。输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
+`--core-wal` 从真实 Core WAL 中最后一个满足市场交付条件的状态生成 `joint.seed`/`seed_catalog`；该状态的合同身份及账务、订单、命令、健康指纹须与 WAL 末状态相符。有活动订单、未解决命令或事后不一致时拒绝，须重过滤；`--execution-latency-seconds` 是实测部署延迟，写入计划的 Hawkes 方案。`joint.physical_hawkes` 为 null 时，`calibrate-release` 以交易所事件时钟（成交 T、深度 E）拟合物理时间 Hawkes 并绑定通知律的校准身份；单相位公开交付率由实测“接收−交易所时间”得出，私有交付保持 Θ 先验。生成器的 `minimum_review_seconds`（不小于实测的接收到决策回路时间）给出在线可选复核计划 δ = maximum_review_seconds/2^k 的下限，由 Bellman 最大化在其中选。订单数量由资本归一化：mandate 给 `sizing: {capital_product_atoms, protected_product_atoms}` 并留空 `order_lots`，`release-plan --core-wal` 在记录的官方 mark 下推出候选数量：q_min 为交易所最小合法量，q_max = min(交易所最大量, 最大持仓, C_base/初始保证金率可支撑的名义额)，候选为 q_min·2^k ≤ q_max，每个候选的 ρ = 名义额/C_base 记入计划。QVI 在这些候选中选，固定比例不被采用；候选只是优先生成器，其余整数手数未评估，不声称数量最优；q_min > q_max 时报 NoFeasibleOrder。统计资格的前瞻检验用 `exchange-offline compare-prequential --model 发布谱系学习日志 --baseline 基线谱系学习日志 --split-ns 留出起点 --alpha α`：两份日志须对同一批真实观测打分（基线谱系用 `replace_model_refiltered` 在同一段证据上重过滤）。按 Core 序列对齐 `prediction_scored` 记录，报告留出期累计对数似然比的运行最大值是否达到名义阈值 ln(1/α)。日志本身尚未验证 Ville 检验所需假设，因此不会据此拒绝基线。公开行情分数不给任何自身订单分量授予资格。T 后处置 g 用 `joint.generated_exit`（`dispose_seconds`、容量、`tail`）在生成的目录上自动产生：有在途命令时等回报，有报价单时并发全部撤单，之后用已识别的 reduceOnly IOC 平仓；`joint.exit` 与 `generated_exit` 只能给一个，手写模式编号的 `exit` 仅用于审计复现。输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
 
 训练导出使用 dataset v3：保留逐包 source/epoch/receive/apply/交易所时间语义、覆盖游标、本次真实观测字段，以及有容量限制的原始 JSON 内容表。CanonicalOnly 明确原始字面编码不可得；不能补写默认精度。每段初始 canonical 快照与真实来源时间独立于模型 `prior_time` 和首包新观测。需要模型先验的评分要求初值时刻与序列开始一致，不能把旧 seed 随分段平移。市场拟合只消费实际收到的字段；Mark/BBO 差值是各自最近收到值构成的异步信息坐标，其拟合不证明同步物理价格或连续观测密度已识别。
 

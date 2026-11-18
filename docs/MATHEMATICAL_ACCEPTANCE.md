@@ -1,4 +1,4 @@
-# 数学验收：已证条件性结果、历史核验与当前开放证明（审查基线 f81fff3d）
+# 数学验收：条件命题、历史核验与证明义务
 
 > **阅读规则：** §1–§15 包含 2026-11-16/17 带来源的数学与数值核验快照，其中的“当时已实现/最新编译”仅对其记录 SHA 有效。§16 命题 Z/C 是严格依赖前提的局部结果，命题 C 的当前生产适用性仍是 Unknown；§17 列的是**开放证明义务**。当前代码/运行状态请以 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md) 和 [路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准，不能拿历史编译日志充当最新实现的 Pass。
 
@@ -353,14 +353,14 @@ rooted window 的根节点动作用这些区间作为认证的 Q 包络，`joint
 状态分级：**命题 Z** 是条件性代数/闭包论证（源码有条件检查，仍需 #56 对真实 Release 作用域独立复核）；**命题 C** 的一般数学推论是 `ProvenUnderAssumptions`，但 **t<T 立即 g 的可实施性、随机后继完整覆盖与同一继续策略风险**在当前实现尚未认证，因此 **当前生产适用状态为 Unknown**，不得以 PR #189 合并写成新增风险经济资格。
 
 
-## 17. 当前新增证明义务：Certified Residual–Advantage QVI（2026-11-18；当前审查基线 f81fff3d）
+## 17. Residual–Advantage QVI 证明义务与反例（记录基线 f81fff3d）
 
 > 这是 §14–16 的**开放证明任务列表**，不是新定理已经证明。按[交付合同](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)由 A 实现同 K 接口，并提交 #56 独立复核。
 
-### P0 反例 A：截断价值叶子 ≠ 未来风险为 Clear
-`qvi::SparseBuilder` 的预算耗尽分支构造 value enclosure、无继续 choice；`window::path_admissible` 当前遍历已有 successor/choice。必须证明任何风险动作所依据的路径风险证书包含**每一个**未展开 BudgetLeaf、W<T 数值窗口尾部及固定 T/g 的退出；或者在无法证明时返回 Unknown。可构造当前节点保证金正、未来连续 Mark 路径可能穿越 0、节点在首达前预算截断的反例。任何用“没后继”推出“安全”的断言为 False。
+### 反例 A：截断价值叶子 ≠ 未来风险为 Clear
+`qvi::SparseBuilder` 的预算耗尽分支构造 value enclosure、无继续 choice；该基线的 `window::path_admissible` 遍历已有 successor/choice。必须证明任何风险动作所依据的路径风险证书包含**每一个**未展开 BudgetLeaf、W<T 数值窗口尾部及固定 T/g 的退出；或者在无法证明时返回 Unknown。可构造当前节点保证金正、未来连续 Mark 路径可能穿越 0、节点在首达前预算截断的反例。任何用“没后继”推出“安全”的断言为 False。
 
-### P0 反例 B：立即处置下界的授权/状态一致性
+### 历史条件命题的反例 B：立即处置下界的授权/状态一致性
 #189 命题 C 给 `Q(S,a)≥r+J_g(S')−ε_g`。#56 需核查即刻 g 在 t<T 的权限与延迟、请求容量、失联/部分成交/未通知成交、随机后继的完整条件；证明它作为 π_a 可实施，并对相同 π_a 给出风险证书（不同的贪婪后续策略不可借用）。不成立时下界 None，不以 #189 合并视为 Proven。命题 Z 仅经完全无风险可达模式的 flat/zero-wealth 闭包证明 `V_safe=0`。
 
 ### Proof A：自融资 Mark 鞅化简

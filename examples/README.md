@@ -2,17 +2,15 @@
 
 唯一目标是[FINAL_SYSTEM_DESIGN.md](../docs/FINAL_SYSTEM_DESIGN.md)定义的两个 crate 和 Shadow/Real 两模式。本文只说明**当前仓库仍存在的示例文件**，不为它们追加新的运行模式、虚拟收益或长期兼容承诺。真正运行条件见[操作手册](../docs/OPERATIONS.md)。
 
-## 文件用途和清理裁决
+## 示例文件用途
 
 | 文件 | 当前用途 |
 |---|---|
 | `binance-shadow.json` | 唯一运行配置生成器模板，必须用真实官方规则生成；缺合格模型为 `ModelUnavailable` |
-| `control-status-request.json` | 唯一运维入口的只读控制请求 |
+| `control-status-request.json` | 控制协议的 status 请求样例；Shadow 不开放控制 socket |
 | `binance-real.env.example` | 凭据环境变量名称说明，不包含授权或密钥 |
 
-旧 service、demo-execution 和 connection 配置入口已删除，不保留旧路径兼容。必要固定输入移到 `tests/fixtures/`，只供现有协议、账务、WAL 和恢复不变量检查，不得作为运行配置。
-
-`observed-local-model.json`、`fit-observed-local.json`、`finite-belief.json`、`observable-smdp.json`、`account-economics-synthetic.json` 已删除；上表其余行是现存文件及后续清理目标。真实市场模型须使用 Shadow 的真实可观测来源、实际证据与支持域；只有获授权发送的 Real 订单能产生自身 Fill/删失/后续价格证据。**同一模型合同 M 下的 b(Z,Θ) 随真实观察即时更新，不逐笔重发已认证 V^M(t,X,b,r)**；非热模型语义/覆盖域变更才需要相容价值/旧单后验迁移与受控原子发布。不能从模板取虚拟费率、延迟或自有 Fill。
+固定输入保存在 `tests/fixtures/`，不能作为运行配置。真实市场模型须使用 Shadow 的真实可观测来源、实际证据与支持域；自身执行证据须来自可核验的真实自身订单记录（包括获授权使用的历史记录），不能从未发送的 Proposal 推断。**同一模型合同 M 下的 b(Z,Θ) 随真实观察即时更新，不逐笔重发已认证 V^M(t,X,b,r)**；非热模型语义/覆盖域变更才需要相容价值/旧单后验迁移与受控原子发布。不能从模板取虚拟费率、延迟或自有 Fill。
 
 ## Binance 权威输入优先
 
@@ -25,10 +23,10 @@ RiskMandate（绝对授权期限 T、终端撤单与清算 g、Post-only Maker �
 ```sh
 cargo build --locked --release -p exchange-connectors
 target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC query instruments
-target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkconfig 生成的 config.json>
+target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC shadow --config /absolute/path/to/config.json
 ```
 
-`BTCUSDC` 只是命令示例。`shadow` 无 `model_release_file` 时只读采集并报告 `ModelUnavailable`；有 SHA 绑定的完整 ModelRelease 才记录 no-send 候选，当前并无可证明已校准完整的发布包。任何示例配置不因拥有合法 JSON schema 或能编译就取得真实交易许可。
+`BTCUSDC` 只是命令示例。`shadow` 无 `model_release_file` 时只读采集并报告 `ModelUnavailable`；有 SHA 绑定的完整 ModelRelease 才记录 no-send 候选，完整验收须另附同版本证据。任何示例配置不因拥有合法 JSON schema 或能编译就取得真实交易许可。
 
 ## 风险与停止
 
@@ -36,4 +34,4 @@ target/release/exchange-connectors --venue binance --environment live --symbol B
 
 ## 对维护者
 
-以后不在这里维护几百行陈旧阈值和模拟命令；源码字段与协议必须读最新实际代码和 Binance 文档。修改配置 schema 时同步最终设计（如涉及经济/权限）、操作手册和当前实施状态。清理旧 JSON 之前核对实际调用者；不删恢复仍引用的真实记录、订单身份和关键账户证据。
+源码字段与协议必须读最新实际代码和 Binance 文档。修改配置 schema 时同步最终设计（如涉及经济/权限）、操作手册和当前实施状态。清理旧 JSON 之前核对实际调用者；不删恢复仍引用的真实记录、订单身份和关键账户证据。
