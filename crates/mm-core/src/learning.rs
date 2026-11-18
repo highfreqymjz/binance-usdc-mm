@@ -20,7 +20,7 @@ pub const MARKOUT_HORIZONS_S: [u64; 4] = [1, 10, 60, 300];
 pub const MAX_PENDING_MARKOUTS: usize = 65_536;
 
 /// A fill waiting for its markouts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMarkout {
     pub order_id: u64,
     pub trade_id: u64,
@@ -42,14 +42,18 @@ pub fn records(
     let seq = after.sequence;
     let clock = after.clock_ns;
     match event {
-        Event::Restart => {
+        Event::Restart | Event::ClockDiscontinuity { .. } => {
+            let reason = match event {
+                Event::Restart => "restart_without_certified_physical_time_and_market_continuity",
+                _ => "physical_clock_discontinuity",
+            };
             for p in pending.drain(..) {
                 for horizon in p.remaining {
                     out.push(json!({
                         "kind": "markout_unavailable", "seq": seq,
                         "order_id": p.order_id, "trade_id": p.trade_id,
                         "horizon_s": horizon, "filled_ns": p.filled_ns,
-                        "reason": "restart_without_certified_physical_time_and_market_continuity",
+                        "reason": reason,
                     }));
                 }
             }
@@ -83,7 +87,10 @@ pub fn records(
         }
         Event::Cash { id, .. } => cash_record(before, after, id, None, &mut out),
         Event::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
-        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
+        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+            if before.source_sequences.get(&frame.source)
+                != after.source_sequences.get(&frame.source) =>
+        {
             let mut seen_trades = std::collections::BTreeSet::new();
             let mut seen_cash = std::collections::BTreeSet::new();
             for fact in &frame.facts {

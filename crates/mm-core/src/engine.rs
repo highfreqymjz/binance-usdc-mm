@@ -5922,30 +5922,84 @@ impl Engine {
     {
         self.journal.commit()?;
         let start_sequence = from.map_or(0, |(sequence, _)| sequence);
-        let mut reader = Journal::reader(&self.path, self.journal.maximum_record_bytes())?;
-        let mut replay = Replay::scratch();
-        // If archived history requires a checkpoint, it must not skip the
-        // learning cursor: missing evidence can never be recreated from state.
+        // A state checkpoint does not contain the history of outstanding learning
+        // labels. Reconstruct it from the complete canonical chain before the
+        // sink is allowed to append any recovered records.
         if crate::journal::gap(&self.path)?.is_some() {
-            for (sequence, path) in crate::checkpoint::list(&self.path)? {
-                if sequence <= start_sequence {
-                    if let Ok(checkpoint) = crate::checkpoint::load(&path) {
-                        replay = Replay::from(checkpoint)?;
-                        break;
+            return Err("learning recovery requires the complete canonical WAL".into());
+        }
+        let mut audit_reader = Journal::reader(&self.path, self.journal.maximum_record_bytes())?;
+        let mut audit = Replay::scratch();
+        let mut reconstructed = Vec::new();
+        let mut cursor_verified = from.is_none();
+        if from.is_none() && !pending.is_empty() {
+            return Err("learning pending labels lack a durable cursor".into());
+        }
+        while let Some(row) = audit_reader.next() {
+            let row = row?;
+            let before = audit.state.clone();
+            let event = if before.is_some() {
+                Some(unwire(before.as_ref(), &row.payload)?)
+            } else {
+                None
+            };
+            audit.visit(&row)?;
+            if let (Some(before), Some(event), Some(after)) =
+                (before.as_ref(), event.as_ref(), audit.state.as_ref())
+            {
+                if row.sequence <= start_sequence && !reconstructed.is_empty() {
+                    let old_derivation_affected = match event {
+                        Event::ClockDiscontinuity { .. } => true,
+                        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
+                            before.source_sequences.get(&frame.source)
+                                == after.source_sequences.get(&frame.source)
+                                && frame
+                                    .facts
+                                    .iter()
+                                    .any(|fact| matches!(fact, crate::input::Fact::OfficialMark(_)))
+                        }
+                        _ => false,
+                    };
+                    if old_derivation_affected {
+                        return Err("learning archive predates the current markout derivation; rebuild it from canonical WAL".into());
                     }
                 }
-            }
-        }
-        let mut verified = from.is_none();
-        if let (Some((sequence, expected)), Some((base, hash))) = (from, replay.base) {
-            if sequence == base {
-                let actual: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-                if actual != expected {
-                    return Err("learning cursor disagrees with retained checkpoint".into());
+                let records = crate::learning::records(before, event, after, &mut reconstructed);
+                if records
+                    .iter()
+                    .any(|record| record["kind"] == "learning_gap")
+                {
+                    return Err(
+                        "canonical evidence cannot establish complete learning coverage".into(),
+                    );
                 }
-                verified = true;
+            }
+            if row.sequence == start_sequence {
+                let hash: String = audit_reader
+                    .head()
+                    .1
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if from.is_some_and(|(_, expected)| expected != hash) {
+                    return Err("learning cursor does not belong to the canonical WAL chain".into());
+                }
+                let mut expected_pending = reconstructed.clone();
+                let mut stored_pending = pending.clone();
+                expected_pending.sort_by_key(|entry| entry.trade_id);
+                stored_pending.sort_by_key(|entry| entry.trade_id);
+                if expected_pending != stored_pending {
+                    return Err("learning pending labels disagree with canonical WAL".into());
+                }
+                cursor_verified = true;
             }
         }
+        if !cursor_verified || audit_reader.head() != self.journal.head() {
+            return Err("learning recovery did not verify the complete canonical WAL".into());
+        }
+        let mut reader = Journal::reader(&self.path, self.journal.maximum_record_bytes())?;
+        let mut replay = Replay::scratch();
+        let mut verified = from.is_none();
         let mut batch = Vec::new();
         let mut batch_rows = 0usize;
         let mut batch_bytes = 0usize;
