@@ -19,10 +19,9 @@ use mm_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap};
-#[derive(Clone, Serialize, Deserialize)]
 /// A canonical batch whose signature the release gives no observation law.
 const UNRELEASED_BATCH: &str = "canonical batch outside released observation schema";
-
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub binding: Binding,
     #[serde(default)]
