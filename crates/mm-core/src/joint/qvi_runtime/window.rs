@@ -25,7 +25,7 @@ const REVIEW_TAG: &str = "@review:";
 pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v2";
 pub(super) const UNBOUND_ONLINE_CONTINUATION: &str = "OnlineContinuationUnbound: the live controller reoptimizes from fresh facts; no executable-policy certificate covers that continuation, and the recorded graph policy is not enforced";
 
-const FLAT_CERTIFICATE_VERSION: &str = "flat-rooted-online-certificate-v2";
+const FLAT_CERTIFICATE_VERSION: &str = "flat-rooted-online-certificate-v3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnlineBoundsUnavailable {
@@ -35,11 +35,10 @@ pub enum OnlineBoundsUnavailable {
     Model(residual::Unavailable),
 }
 
-/// Incremental model money through the same absolute T and resolved g. The
-/// safe upper covers economic no-new-risk policies in the reconciled flat
-/// invariant, including protection independently of request refill. The lower
-/// remains unknown without a certificate for the installed controller and its
-/// fallback behavior through T/g.
+/// Incremental model money through the same absolute T and resolved g.
+/// The verified flat closure describes the model domain. The executable safe
+/// upper and online lower remain unknown until the actual controller, cash
+/// events and protection fallbacks are covered through T/g.
 /// Both are conditional on the same release, single writer/account and no
 /// external account activity or separately authorized risk-adding experiment.
 /// They do not certify path-risk budgets, statistical support or send authority.
@@ -57,7 +56,7 @@ pub struct FlatOnlineBounds {
     pub terminal_ns: u64,
     pub held_flow: Option<String>,
     pub reachable_modes: usize,
-    pub safe_policy_upper: f64,
+    pub safe_policy_upper: Option<f64>,
     /// None until the actual online continuation and its fallback behavior
     /// have an executable-policy certificate through the fixed T and g.
     pub online_policy_lower: Option<f64>,
@@ -136,7 +135,7 @@ pub(super) fn certify_online_bounds(
         terminal_ns: artifact.expires_ns,
         held_flow,
         reachable_modes: flat.reachable_modes(),
-        safe_policy_upper: 0.0,
+        safe_policy_upper: None,
         online_policy_lower,
     }))
 }
@@ -919,7 +918,7 @@ pub(super) fn decision(
     if let Some(certificate) = online_bounds.as_ref() {
         error_report.safe_policy_advantage = qvi::SafePolicyAdvantage::certify(
             chosen_lower,
-            Some(certificate.safe_policy_upper),
+            certificate.safe_policy_upper,
         );
     }
     Ok((
