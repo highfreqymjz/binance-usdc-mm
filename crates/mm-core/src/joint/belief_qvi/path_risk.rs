@@ -50,7 +50,12 @@ impl JointBranch {
         wealth_delta: PathInterval,
     ) -> Result<()> {
         if let Some((contract, state)) = contract_state(law, self)? {
-            state.advance_segment(contract, end, wealth_delta)?;
+            let mut next = state.clone();
+            if end > next.at_seconds || wealth_delta != PathInterval::point(0.0) {
+                next.mark_wealth_unknown();
+            }
+            next.advance_segment(contract, end, wealth_delta)?;
+            *state = next;
         }
         Ok(())
     }
@@ -62,12 +67,15 @@ impl JointBranch {
             // quantity and zero numerical wealth delta, the reset could move
             // the mark or change margin. Drop both anchors and latch Unknown
             // in the same transactional resource update.
-            state.apply_physical_jump(
+            let mut next = state.clone();
+            next.mark_wealth_unknown();
+            next.apply_physical_jump(
                 contract,
                 quantity(law, mode)?,
                 PathInterval::point(wealth_delta),
                 None,
             )?;
+            *state = next;
         }
         Ok(())
     }

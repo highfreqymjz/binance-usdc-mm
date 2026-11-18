@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State schema identity. Checkpoints with any other
 /// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 27;
+pub const STATE_VERSION: u32 = 29;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -4544,6 +4544,9 @@ impl State {
                 proposal,
                 delivered,
             } => {
+                if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION {
+                    return Err("unsupported continuous proposal replay version".into());
+                }
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale continuous proposal".into());
                 }
@@ -4644,6 +4647,9 @@ impl State {
                 proposal,
                 delivered,
             } => {
+                if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION {
+                    return Err("unsupported continuous proposal replay version".into());
+                }
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale readiness assessment".into());
                 }
