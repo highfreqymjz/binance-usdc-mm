@@ -1,4 +1,4 @@
-//! Exact scalar endpoint disintegration on a restricted part of JointKernel.
+//! Exact endpoint disintegration on a restricted part of JointKernel.
 //! No likelihood is inferred from a control cubature node or its distance to a receipt.
 use super::*;
 
@@ -10,10 +10,132 @@ fn constant_field(field: &Affine, dimension: usize) -> Option<f64> {
     .then_some(field.intercept)
 }
 
+// Bound the dense receipt calculation independently of the posterior atom limit.
+const MAX_RECEIPT_AXES: usize = 16;
+
+fn unsupported() -> String {
+    qvi::OUTSIDE_SUPPORT.into()
+}
+
+/// Log density of the endpoint of independent self-affine drifts driven by
+/// possibly correlated Brownian increments. Only the lower covariance triangle
+/// is stored. Single-axis noise gives a structural rank check; the Cholesky
+/// pivots below are numerical breakdown checks, not a rank proof.
+fn endpoint_log_density(
+    f: &FlowSpec,
+    axes: &[(usize, f64)],
+    dimension: usize,
+    mean: &[f64],
+    dt: f64,
+) -> Result<f64> {
+    let d = axes.len();
+    let mut covariance = [[0.0; MAX_RECEIPT_AXES]; MAX_RECEIPT_AXES];
+    let mut independent = [false; MAX_RECEIPT_AXES];
+    for (axis, field) in f.variance.iter().enumerate() {
+        let v = constant_field(field, dimension).ok_or_else(unsupported)?;
+        if v < 0.0 {
+            return Err(unsupported());
+        }
+        if v > 0.0 {
+            let i = axes
+                .iter()
+                .position(|(a, _)| *a == axis)
+                .ok_or_else(unsupported)?;
+            covariance[i][i] = v;
+            independent[i] = true;
+        }
+    }
+    for factor in &f.factors {
+        let v = constant_field(&factor.variance, dimension).ok_or_else(unsupported)?;
+        if v < 0.0 {
+            return Err(unsupported());
+        }
+        if v == 0.0 {
+            continue;
+        }
+        let mut loaded = [0; MAX_RECEIPT_AXES];
+        let mut count = 0;
+        for (axis, &loading) in factor.loadings.iter().enumerate() {
+            if loading != 0.0 {
+                // A noisy unmeasured coordinate would require a conditional
+                // distribution, not a finite list of exact endpoint atoms.
+                let i = axes
+                    .iter()
+                    .position(|(a, _)| *a == axis)
+                    .ok_or_else(unsupported)?;
+                loaded[count] = i;
+                count += 1;
+            }
+        }
+        if count == 1 {
+            independent[loaded[0]] = true;
+        }
+        let sd = v.sqrt();
+        for (k, &i) in loaded[..count].iter().enumerate() {
+            let left = sd * factor.loadings[axes[i].0];
+            for &j in &loaded[..=k] {
+                let right = sd * factor.loadings[axes[j].0];
+                let contribution = left * right;
+                if contribution == 0.0 || !contribution.is_finite() {
+                    return Err(unsupported());
+                }
+                covariance[i.max(j)][i.min(j)] += contribution;
+            }
+        }
+    }
+    // Positive noise confined to each single axis gives an SPD diagonal term;
+    // shared factors add PSD terms. Do not treat singular or unproved-rank laws
+    // as having a density with respect to d-dimensional Lebesgue measure.
+    if independent[..d].contains(&false) {
+        return Err(unsupported());
+    }
+
+    let mut whitened = [0.0; MAX_RECEIPT_AXES];
+    let mut log_density = -0.5 * d as f64 * std::f64::consts::TAU.ln();
+    for (i, &(axis, value)) in axes.iter().enumerate() {
+        let slope = f.drift[axis].coefficients[axis];
+        let mut residual = value - mean[axis];
+        for (j, &(other, _)) in axes[..=i].iter().enumerate() {
+            // C_ij(dt) = Q_ij integral_0^dt exp((b_i+b_j)u) du.
+            let b = slope + f.drift[other].coefficients[other];
+            let integral = if b == 0.0 { dt } else { (b * dt).exp_m1() / b };
+            if !b.is_finite() || !integral.is_finite() || integral <= 0.0 {
+                return Err(unsupported());
+            }
+            let q = covariance[i][j];
+            let mut entry = q * integral;
+            if !entry.is_finite() || (entry == 0.0 && q != 0.0) {
+                return Err(unsupported());
+            }
+            for k in 0..j {
+                entry -= covariance[i][k] * covariance[j][k];
+            }
+            if i == j {
+                if !entry.is_finite() || entry <= 0.0 {
+                    return Err(unsupported());
+                }
+                let sd = entry.sqrt();
+                covariance[i][i] = sd;
+                whitened[i] = residual / sd;
+                log_density -= sd.ln() + 0.5 * whitened[i] * whitened[i];
+            } else {
+                covariance[i][j] = entry / covariance[j][j];
+                residual -= covariance[i][j] * whitened[j];
+            }
+        }
+    }
+    if !log_density.is_finite() {
+        return Err(unsupported());
+    }
+    Ok(log_density)
+}
+
 impl JointKernel<'_> {
-    /// Existing canonical decoders do not declare an exact continuous measurement law.
-    /// Preserve coordinate-free updates, duplicates and the deterministic finite path;
-    /// never interpret a stochastic cubature hit as evidence from a real packet.
+    /// Canonical coordinates contain rounded mark/reference atoms, reconstructed
+    /// book features or local receipt ages. Source identity and receipt time do
+    /// not certify simultaneous, exact measurement of a diffusion endpoint.
+    /// Preserve coordinate-free updates, duplicates and finite endpoint matching
+    /// for non-diffusive models, not continuous likelihoods from cubature hits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn condition_canonical_received_with_projection<F>(
         &self,
@@ -35,10 +157,20 @@ impl JointKernel<'_> {
                 })
             })
             && self.model.modes.iter().flat_map(|m| &m.flows).any(|f| {
+                let dim = self.model.dimension;
                 f.variance
                     .iter()
-                    .chain(f.factors.iter().map(|f| &f.variance))
-                    .any(|v| constant_field(v, self.model.dimension) != Some(0.0))
+                    .any(|v| constant_field(v, dim) != Some(0.0))
+                    || f.factors
+                        .iter()
+                        .any(|factor| match constant_field(&factor.variance, dim) {
+                            Some(0.0) => false,
+                            Some(v) if v > 0.0 => {
+                                factor.loadings.len() != dim
+                                    || factor.loadings.iter().any(|loading| *loading != 0.0)
+                            }
+                            _ => true,
+                        })
             })
         {
             return Err(qvi::OUTSIDE_SUPPORT.into());
@@ -54,16 +186,11 @@ impl JointKernel<'_> {
         )
     }
 
-    /// Consume one authoritative **exact** scalar endpoint and its existing `Other`
-    /// source mark, with complete source coverage since the supplied atomic prior.
-    /// The caller must know that the packet measures the state coordinate itself,
-    /// not a rounded tick, bin, delayed sample, proxy, or noisy measurement. The
-    /// starting coordinate must already be exactly anchored by the caller; this
-    /// operator cannot recover a true prior from an earlier cubature approximation.
-    ///
-    /// The likelihood is a joint density with respect to receive-time seconds,
-    /// counting measure on the source label, and Lebesgue measure in the released
-    /// coordinate units. It is not a probability mass or a certified error bound.
+    /// Condition on one authoritative exact coordinate and its `Other` mark.
+    /// The caller must establish complete source coverage, an exact anchored
+    /// atomic prior, and measurement contemporaneous with the mark on the model
+    /// receive clock. The returned log density is a point estimate, not a
+    /// probability mass or a certified error bound.
     #[allow(clippy::too_many_arguments)]
     pub fn condition_exact_continuous_receipt(
         &self,
@@ -74,6 +201,40 @@ impl JointKernel<'_> {
         known_mode: usize,
         axis: usize,
         value: f64,
+    ) -> Result<JointTransition> {
+        self.condition_exact_continuous_endpoints(
+            prior,
+            flow,
+            observation,
+            time_origin_ns,
+            known_mode,
+            &[(axis, value)],
+        )
+    }
+
+    /// Condition on one exact vector endpoint and its existing `Other` mark.
+    /// The caller must establish complete source coverage, an exact atomic
+    /// prior (including common anchors on the measured axes), and a source
+    /// whose mark and measurements are contemporaneous on the model receive
+    /// clock. `observed` must be the complete set of direct axes for this mark
+    /// in released coordinate units and derived from the evidence bound to
+    /// `observation.identity()`. Matching field names and exact wire decimals
+    /// do not establish this contract: no rounded, noisy, batched,
+    /// delayed or derived measurements, nor a prior made by cubature.
+    ///
+    /// The conditional law has a closed form on this subdomain; the returned
+    /// binary64 log likelihood is a point estimate of the joint density with
+    /// respect to receive-time seconds, mark counting measure and Lebesgue
+    /// measure on the measured axes. `error: None` is not a certificate.
+    #[allow(clippy::too_many_arguments)]
+    fn condition_exact_continuous_endpoints(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        observation: &JointObservation,
+        time_origin_ns: u64,
+        known_mode: usize,
+        observed: &[(usize, f64)],
     ) -> Result<JointTransition> {
         let JointObservation::Other { label, .. } = observation else {
             return Err(qvi::OUTSIDE_SUPPORT.into());
@@ -88,29 +249,48 @@ impl JointKernel<'_> {
             known_mode,
             |end, dt, _| {
                 if dt <= 0.0
-                    || !value.is_finite()
-                    || !self.observation.direct_axes.contains(&axis)
-                    || self.observation.axes_for_source(
-                        self.model,
-                        prior,
-                        &format!("other:{label}"),
-                    )? != [axis]
+                    || observed.is_empty()
+                    || observed.len() > MAX_RECEIPT_AXES
+                    || observed_joint_label(label) != label
+                    || observed.iter().any(|(axis, value)| {
+                        !value.is_finite() || !self.observation.direct_axes.contains(axis)
+                    })
                 {
-                    return Err(qvi::OUTSIDE_SUPPORT.into());
+                    return Err(unsupported());
                 }
-                self.disintegrate_scalar(prior, flow, label, end, dt, axis, value)
+                let source = format!("other:{label}");
+                if !self
+                    .observation
+                    .source_axes
+                    .iter()
+                    .any(|map| map.label == source)
+                {
+                    return Err(unsupported());
+                }
+                let mut axes = self
+                    .observation
+                    .axes_for_source(self.model, prior, &source)?;
+                axes.sort_unstable();
+                let mut observed = observed.to_vec();
+                observed.sort_unstable_by_key(|(axis, _)| *axis);
+                if !axes.into_iter().eq(observed.iter().map(|(axis, _)| *axis)) {
+                    return Err(unsupported());
+                }
+                self.disintegrate_endpoints(prior, flow, label, end, dt, &observed)
             },
             |transition| {
                 let p = &transition.posterior;
                 if p.known_mode != known_mode
-                    || p.known_coordinates[axis] != value
-                    || p.branches
-                        .iter()
-                        .any(|b| b.state.coordinates[axis] != value)
+                    || observed.iter().any(|&(axis, value)| {
+                        p.known_coordinates[axis] != value
+                            || p.branches
+                                .iter()
+                                .any(|b| b.state.coordinates[axis] != value)
+                    })
                     || !transition.log_likelihood.is_finite()
                     || !joint_wealth(p).is_finite()
                 {
-                    return Err(qvi::OUTSIDE_SUPPORT.into());
+                    return Err(unsupported());
                 }
                 Ok(transition)
             },
@@ -118,22 +298,22 @@ impl JointKernel<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn disintegrate_scalar(
+    fn disintegrate_endpoints(
         &self,
         prior: &JointPosterior,
         flow: &str,
         label: &str,
         end: f64,
         dt: f64,
-        axis: usize,
-        value: f64,
+        observed: &[(usize, f64)],
     ) -> Result<JointTransition> {
-        let unsupported = || qvi::OUTSIDE_SUPPORT.to_owned();
         if self.law.path_risk.is_some()
             || self.mark_wealth.is_some()
             || !self.model.risk_budgets.is_empty()
             || !self.observation.quote_edges.is_empty()
-            || self.model.truncated_axes.contains(&axis)
+            || observed
+                .iter()
+                .any(|(axis, _)| self.model.truncated_axes.contains(axis))
             || !prior.known_commands.is_empty()
             || prior.known_order_keys.iter().any(Option::is_some)
             || !prior.terminal_claims.is_empty()
@@ -148,7 +328,9 @@ impl JointKernel<'_> {
             if !branch.pending.is_empty()
                 || !branch.commands.is_empty()
                 || branch.order_keys.iter().any(Option::is_some)
-                || branch.state.coordinates[axis] != prior.known_coordinates[axis]
+                || observed.iter().any(|&(axis, _)| {
+                    branch.state.coordinates[axis] != prior.known_coordinates[axis]
+                })
             {
                 return Err(unsupported());
             }
@@ -159,37 +341,6 @@ impl JointKernel<'_> {
                 || self.law.command_activations.iter().any(|a| a.mode == mode)
             {
                 return Err(unsupported());
-            }
-            let mut variance = 0.0;
-            for (i, field) in f.variance.iter().enumerate() {
-                let v = constant(field)?;
-                if v < 0.0 || (i != axis && v != 0.0) {
-                    return Err(unsupported());
-                }
-                if i == axis {
-                    variance = v;
-                }
-            }
-            for factor in &f.factors {
-                let v = constant(&factor.variance)?;
-                if v < 0.0
-                    || (v > 0.0
-                        && factor
-                            .loadings
-                            .iter()
-                            .enumerate()
-                            .any(|(i, l)| i != axis && *l != 0.0))
-                {
-                    return Err(unsupported());
-                }
-                if v > 0.0 {
-                    let loading = factor.loadings[axis];
-                    let contribution = v * loading * loading;
-                    if loading != 0.0 && contribution == 0.0 {
-                        return Err(unsupported());
-                    }
-                    variance += contribution;
-                }
             }
             let mut advanced = branch.clone();
             for (i, field) in f.drift.iter().enumerate().skip(prefix) {
@@ -205,21 +356,14 @@ impl JointKernel<'_> {
                 advanced.state.coordinates[i] +=
                     field.flow_increment(i, &branch.state.coordinates, dt)?;
             }
-            // dX=(a+bX)dt+sqrt(v)dB; the stochastic integral has variance
-            // v * int_0^dt exp(2bu) du. Every other coordinate is deterministic.
-            let twice_slope = 2.0 * f.drift[axis].coefficients[axis];
-            let integral = if twice_slope == 0.0 {
-                dt
-            } else {
-                (twice_slope * dt).exp_m1() / twice_slope
-            };
-            let endpoint_variance = variance * integral;
-            if !endpoint_variance.is_finite() || endpoint_variance <= 0.0 {
+            if advanced.state.coordinates.iter().any(|x| !x.is_finite()) {
                 return Err(unsupported());
             }
-            let z = (value - advanced.state.coordinates[axis]) / endpoint_variance.sqrt();
-            let log_density = -0.5 * (std::f64::consts::TAU.ln() + endpoint_variance.ln() + z * z);
-            advanced.state.coordinates[axis] = value;
+            let log_density =
+                endpoint_log_density(f, observed, n, &advanced.state.coordinates, dt)?;
+            for &(axis, value) in observed {
+                advanced.state.coordinates[axis] = value;
+            }
             for (i, theta) in branch.theta.probabilities()?.into_iter().enumerate() {
                 if theta == 0.0 {
                     continue;
@@ -240,15 +384,16 @@ impl JointKernel<'_> {
                         .events
                         .iter()
                         .any(|e| e.mode == mode && e.flow == flow && e.label == mark.label);
-                    let matching = observed_joint_label(&mark.label) == label;
-                    if matching
-                        && (mark.reset.scale[axis] != 1.0
-                            || mark.reset.shift[axis] != 0.0
-                            || mark
-                                .reset
-                                .couplings
-                                .get(axis)
-                                .is_some_and(|row| row.iter().any(|c| *c != 0.0)))
+                    if observed_joint_label(&mark.label) == label
+                        && observed.iter().any(|&(axis, _)| {
+                            mark.reset.scale[axis] != 1.0
+                                || mark.reset.shift[axis] != 0.0
+                                || mark
+                                    .reset
+                                    .couplings
+                                    .get(axis)
+                                    .is_some_and(|row| row.iter().any(|c| *c != 0.0))
+                        })
                     {
                         return Err(unsupported());
                     }
@@ -297,7 +442,9 @@ impl JointKernel<'_> {
             .collect::<Result<Vec<_>>>()?;
         let mut posterior = prior.with_branches(branches);
         posterior.time = end;
-        posterior.known_coordinates[axis] = value;
+        for &(axis, value) in observed {
+            posterior.known_coordinates[axis] = value;
+        }
         self.observation
             .advance_known_clocks(self.model, &mut posterior, flow, dt)?;
         let log_likelihood = scale + normalize_joint(&mut posterior)?.ln();

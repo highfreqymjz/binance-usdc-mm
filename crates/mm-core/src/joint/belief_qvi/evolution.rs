@@ -26,15 +26,10 @@ fn represented_mass(branches: &[JointBranch]) -> Result<Interval> {
 }
 
 impl JointKernel<'_> {
-    /// Consume one actual source packet using the full hybrid generator.
-    ///
-    /// Coordinates are selected by the actual source, rather than reobserving
-    /// a stale market snapshot on every private receipt. Intermediate cubature
-    /// coordinates are latent: they are integrated before any observation or
-    /// decision. Only the endpoint's supplied coordinates are conditioned.
-    /// The discrete message and feature likelihoods are factors of this same
-    /// finite path law; neither accumulated wealth nor hidden inventory is an
-    /// observation. Missing continuous density support is OUTSIDE_SUPPORT.
+    /// Consume one canonical source packet. On a fresh packet with coordinate
+    /// evidence, a stochastic cubature hit cannot stand in for a measurement
+    /// law. Without such evidence, the hybrid generator still gives a finite
+    /// approximation (not a certified likelihood bound).
     pub fn condition_received(
         &self,
         prior: &JointPosterior,
@@ -44,7 +39,7 @@ impl JointKernel<'_> {
         known_mode: usize,
         observed: &[(usize, f64)],
     ) -> Result<JointTransition> {
-        self.condition_received_with_projection(
+        self.condition_canonical_received_with_projection(
             prior,
             flow,
             observation,

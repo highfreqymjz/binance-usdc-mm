@@ -290,7 +290,7 @@ pub fn enclose_deterministic_path(
     {
         return Err("deterministic path input does not match physical branch".into());
     }
-    if initial.physical_coordinate_tube_unknown {
+    if !initial.has_physical_coordinate_support() {
         return Ok(None);
     }
     initial.wealth.validate()?;
@@ -458,32 +458,44 @@ pub fn enclose_deterministic_path(
     }
     let endpoint_wealth = add_interval(initial.wealth, endpoint_delta)?;
     let whole_path_wealth = add_interval(initial.wealth, path_delta)?;
-    // The exchange margin path on the same mark tube, when the contract
-    // carries the venue's isolated margin law and the start buffer is known.
+    // Only the isolated position's mark PnL is identified on a no-jump
+    // segment with no modeled cash flow. Trading cash rates (including a
+    // credit) cannot be assigned to the isolated wallet by this witness.
     let (whole_path_margin, endpoint_margin) = match (
         contract.and_then(|c| c.isolated_margin.as_ref().map(|law| (c, law))),
         initial.margin_buffer,
         mark_wealth,
     ) {
         _ if end_seconds == initial.at_seconds => (initial.margin_buffer, initial.margin_buffer),
-        (Some((contract, law)), Some(margin), Some(mark)) => (
-            Some(law.segment_margin(
-                contract,
-                initial.quantity_atoms,
-                margin,
-                start[mark.mark_axis],
-                tube[mark.mark_axis],
-                path_delta,
-            )?),
-            Some(law.segment_margin(
-                contract,
-                initial.quantity_atoms,
-                margin,
-                start[mark.mark_axis],
-                endpoint[mark.mark_axis],
-                endpoint_delta,
-            )?),
-        ),
+        (Some((contract, law)), Some(margin), Some(mark))
+            if cash_rate == PathInterval::point(0.0) =>
+        {
+            // The consumer matches the initial state; bind the law used to
+            // create the margin witness to that state's contract as well.
+            if initial.contract_sha256 != contract.fingerprint()? {
+                return Err("deterministic path contract does not match initial resources".into());
+            }
+            let signed_atoms_per_tick = i128::from(initial.quantity_atoms)
+                .checked_mul(i128::from(law.price_atoms_per_tick))
+                .and_then(|v| v.checked_mul(law.notional_multiplier))
+                .ok_or("isolated margin mark PnL scale overflow")?;
+            let signed_value_per_tick = contract.money_interval(signed_atoms_per_tick)?;
+            let start_mark = start[mark.mark_axis];
+            let buffer = |marks| {
+                law.segment_margin(
+                    contract,
+                    initial.quantity_atoms,
+                    margin,
+                    start_mark,
+                    marks,
+                    mul_interval(signed_value_per_tick, sub_interval(marks, start_mark)?)?,
+                )
+            };
+            (
+                Some(buffer(tube[mark.mark_axis])?),
+                Some(buffer(endpoint[mark.mark_axis])?),
+            )
+        }
         _ => (None, None),
     };
     Ok(Some(DeterministicPathEnclosure {

@@ -3937,7 +3937,24 @@ fn joint_wealth(p: &JointPosterior) -> f64 {
     p.branches.iter().map(|b| b.mass * b.accrued_wealth).sum()
 }
 fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
-    let total: f64 = p.branches.iter().map(|b| b.mass).sum();
+    // Preserve small positive components when summing a highly imbalanced
+    // posterior. This improves the computed normalizer but does not certify
+    // upstream products, discarded tails, or normalization roundoff.
+    let mut sum = 0.0_f64;
+    let mut correction = 0.0_f64;
+    for branch in &p.branches {
+        if !branch.mass.is_finite() || branch.mass < 0.0 {
+            return Err("invalid joint branch mass during normalization".into());
+        }
+        let next = sum + branch.mass;
+        correction += if sum >= branch.mass {
+            (sum - next) + branch.mass
+        } else {
+            (branch.mass - next) + sum
+        };
+        sum = next;
+    }
+    let total = sum + correction;
     if !total.is_finite() || total <= 0.0 {
         return Err("joint observation has no supported physical path".into());
     }
@@ -6515,6 +6532,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
     fn version(&self) -> Result<String> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
+            "joint-normalization-neumaier-v1",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,

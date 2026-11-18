@@ -331,9 +331,9 @@ impl IsolatedMarginLaw {
         range.ok_or_else(|| "empty isolated maintenance range".into())
     }
     /// Margin buffer over a no-jump segment: the observed start buffer plus
-    /// the equity change on the segment (`equity_delta`, the same mark-PnL
-    /// and cash enclosure K books), minus the maintenance change from the
-    /// start marks to `marks`.
+    /// the change in *isolated position equity*, minus the maintenance change
+    /// from the start marks to `marks`. A joint trading-wealth delta is not
+    /// an equity delta unless its isolated-wallet treatment is established.
     pub(crate) fn segment_margin(
         &self,
         contract: &PathRiskContract,
@@ -669,12 +669,18 @@ impl PathRiskState {
     fn has_covered_clock(&self) -> bool {
         self.at_seconds.is_finite() && self.covered_through_seconds == Some(self.at_seconds)
     }
+    pub(crate) fn has_physical_coordinate_support(&self) -> bool {
+        // A point seed is only available at the origin. At positive times a
+        // numerical coordinate alone cannot stand in for a propagated tube.
+        !self.physical_coordinate_tube_unknown
+            && (self.at_seconds == 0.0 || self.physical_coordinate_tube.is_some())
+    }
     fn resources_clear(&self) -> bool {
         self.first_hits.is_empty()
             && !self.continuous_path_unknown
             && !self.boundary_unknown
             && !self.history_unknown
-            && !self.physical_coordinate_tube_unknown
+            && self.has_physical_coordinate_support()
             && self.holding_age_seconds.is_some()
             && self.exposure_atom_seconds.is_some()
             && self.margin_buffer.is_some_and(|margin| margin.lower > 0.0)
@@ -934,8 +940,11 @@ impl PathRiskState {
             next.margin_buffer = None;
         } else if wealth_delta != PathInterval::point(0.0) {
             // Nontrivial instantaneous wealth changes must use the physical
-            // jump path, which also accounts for the post-jump margin.
+            // jump path. Do not carry pre-change margin or coordinates into
+            // a subsequent proof from this endpoint-only update.
             next.boundary_unknown = true;
+            next.margin_buffer = None;
+            next.invalidate_physical_coordinates();
         }
         next.check_boundaries(contract, start)?;
         next.validate(contract)?;

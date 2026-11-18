@@ -1,4 +1,4 @@
-//! Offline residual bounds on a closed, fully observed constant finite
+//! Residual bounds on a closed, fully observed constant finite
 //! JointKernel, with fixed absolute T and disposal policy g.
 //!
 //! For predictable flow selection, bounded marked jump rates give non-explosion
@@ -122,7 +122,9 @@ impl<'a> FiniteResidualDomain<'a> {
         {
             return Err("residual clock or fixed T mismatch".into());
         }
-        if runtime.mark_wealth.is_some()
+        if artifact.model.hidden_states != 1
+            || root.branches.len() != 1
+            || runtime.mark_wealth.is_some()
             || runtime.law.path_risk.is_some()
             || !artifact.model.risk_budgets.is_empty()
             || artifact.binding.features.iter().any(|feature| {
@@ -168,7 +170,7 @@ impl<'a> FiniteResidualDomain<'a> {
         if !policy.resolved(root)? && policy.contract.tail.is_none() {
             return Ok(Err(Unavailable::MissingDisposalTail));
         }
-        let Some(graph) = FiniteJointProof::build(&policy, root)? else {
+        let Some(graph) = FiniteJointProof::build_for_residual(&policy, root)? else {
             return Ok(Err(Unavailable::UnsupportedDomain));
         };
 
@@ -265,13 +267,11 @@ impl<'a> FiniteResidualDomain<'a> {
         }))
     }
 
-    fn operating_ledger(
+    fn operating_rates(
         &self,
-        root: &JointPosterior,
         at_start: &BTreeMap<usize, f64>,
         at_terminal: &BTreeMap<usize, f64>,
-        disposal: DisposalLedger,
-    ) -> Verification<(Ledger, Interval, usize)> {
+    ) -> Verification<(Interval, usize)> {
         let mut rate_hull = None;
         let mut row_count = 0_usize;
         for (state, row) in self.graph.states.iter().zip(&self.graph.rows) {
@@ -282,7 +282,13 @@ impl<'a> FiniteResidualDomain<'a> {
             }
             for flow in row.keys() {
                 self.policy.check_action(state, flow)?;
-                for endpoint in [at_start, at_terminal] {
+                // A stationary potential needs only one point evaluation per row.
+                let endpoints = if std::ptr::eq(at_start, at_terminal) {
+                    1
+                } else {
+                    2
+                };
+                for endpoint in [at_start, at_terminal].into_iter().take(endpoints) {
                     let Some(rate) =
                         residual_rate(&self.policy, &self.kernel_version, state, flow, &|next| {
                             self.graph.state_index(&self.policy.kernel, next)?;
@@ -303,7 +309,21 @@ impl<'a> FiniteResidualDomain<'a> {
                     .ok_or("residual row count overflow")?;
             }
         }
-        let operating_residual_rate = rate_hull.ok_or("empty residual closure")?;
+        Ok(Ok((rate_hull.ok_or("empty residual closure")?, row_count)))
+    }
+
+    fn operating_ledger(
+        &self,
+        root: &JointPosterior,
+        at_start: &BTreeMap<usize, f64>,
+        at_terminal: &BTreeMap<usize, f64>,
+        disposal: DisposalLedger,
+    ) -> Verification<(Ledger, Interval, usize)> {
+        let (operating_residual_rate, row_count) =
+            match self.operating_rates(at_start, at_terminal)? {
+                Ok(rates) => rates,
+                Err(reason) => return Ok(Err(reason)),
+            };
         let operating_residual = operating_residual_rate.mul(self.seconds)?;
         let root_potential = at_start[&root.known_mode];
         let value = Interval::point(root_potential)
@@ -321,6 +341,102 @@ impl<'a> FiniteResidualDomain<'a> {
             disposal_tail: disposal.tail,
         };
         Ok(Ok((ledger, value, row_count)))
+    }
+}
+
+/// A decision-scoped numeric enclosure for every continuation inside the
+/// proved model, not a commitment to a graph policy. With H=0 the same
+/// bounds apply to the next freshly optimized flow and review, not just to
+/// the greedy choices computed by the current window. No proof is cached
+/// across actual observations or changes of authority.
+pub(super) struct FiniteReoptimizationEnvelope<'a> {
+    domain: FiniteResidualDomain<'a>,
+    operating_rate: Interval,
+    disposal: Interval,
+    root_value: Interval,
+}
+
+impl<'a> FiniteReoptimizationEnvelope<'a> {
+    pub(super) fn build(
+        artifact: &'a Artifact,
+        start_ns: u64,
+        root: &JointPosterior,
+    ) -> Verification<Self> {
+        let domain = match FiniteResidualDomain::build(artifact, start_ns, root)? {
+            Ok(domain) => domain,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        // Unlike the abstract comparison, a live wait can still be held
+        // while an observation is processed and the next decision commits.
+        // Do not use this envelope online if that same flow could disappear.
+        for row in &domain.graph.rows {
+            for (flow, generator) in row {
+                for edge in &generator.rates {
+                    let next = domain
+                        .graph
+                        .state_index(&domain.policy.kernel, &edge.state)?;
+                    if !domain.graph.rows[next].contains_key(flow) {
+                        return Ok(Err(Unavailable::UnsupportedDomain));
+                    }
+                }
+            }
+        }
+        let zero = domain
+            .graph
+            .states
+            .iter()
+            .map(|s| (s.known_mode, 0.0))
+            .collect();
+        let (operating_rate, _) = match domain.operating_rates(&zero, &zero)? {
+            Ok(rates) => rates,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let disposal = match domain.disposal_ledger(&zero)? {
+            Ok(ledger) => ledger.boundary.add(ledger.tail)?,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let root_value = operating_rate.mul(domain.seconds)?.add(disposal)?;
+        Ok(Ok(Self {
+            domain,
+            operating_rate,
+            disposal,
+            root_value,
+        }))
+    }
+
+    pub(super) fn root_value(&self) -> Interval {
+        self.root_value
+    }
+
+    /// At a model window/budget cut, use the represented model clock; the
+    /// real root duration instead comes from the absolute nanosecond clock.
+    /// A post-T cut has only g left, with no operating rewards after T.
+    pub(super) fn at_cut(
+        &self,
+        time: f64,
+        terminal: f64,
+        state: &JointPosterior,
+    ) -> Result<Option<Interval>> {
+        if time != state.time
+            || self
+                .domain
+                .graph
+                .lookup_state(&self.domain.policy.kernel, state)?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        if time >= terminal {
+            return Ok(Some(if self.domain.policy.resolved(state)? {
+                Interval::point(0.0)
+            } else {
+                self.disposal
+            }));
+        }
+        let remaining = Interval::point(terminal).sub(Interval::point(time))?;
+        Ok(Some(
+            self.operating_rate.mul(remaining)?.add(self.disposal)?,
+        ))
     }
 }
 
