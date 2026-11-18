@@ -606,6 +606,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&read_bounded(mandate, cli.maximum_bytes)?)
                     .map_err(|e| format!("{}: {e}", mandate.display()))?;
+            let mut recorded_mark: Option<i64> = None;
             if let Some(wal) = core_wal {
                 let request: exchange_connectors::release_builder::SeedRequest =
                     serde_json::from_value(value.clone())
@@ -655,6 +656,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 if state.config.contract.identity != config.binding.contract.identity {
                     return Err("core WAL belongs to another contract identity".into());
                 }
+                recorded_mark = state.official_mark.as_ref().map(|m| m.price_atoms);
                 let (seed, catalog) =
                     exchange_connectors::release_builder::joint_seed_from_state(&request, &state)?;
                 let joint = value
@@ -677,8 +679,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "contract".into(),
                     serde_json::to_value(&config.binding.contract).map_err(|e| e.to_string())?,
                 );
-            let generator: Generator =
+            let mut generator: Generator =
                 serde_json::from_value(value).map_err(|e| format!("{}: {e}", mandate.display()))?;
+            if generator.sizing.is_some() {
+                let mark = recorded_mark
+                    .ok_or("a capital-sized mandate needs --core-wal: sizes are derived at the recorded official mark")?;
+                exchange_connectors::release_builder::resolve_sizing(&mut generator, mark)?;
+            }
             let capacity = generator.size()?;
             write_new_json(spec, &generator.spec()?)?;
             write_new_json(
