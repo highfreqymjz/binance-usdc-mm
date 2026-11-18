@@ -2008,6 +2008,19 @@ pub struct ObservationIdentity {
     pub receive_ns: u64,
     pub evidence_sha256: String,
 }
+/// Record a consumed observation as its source's watermark. Each source's
+/// (epoch, sequence) is monotone, so the latest identity alone decides
+/// both checks the posterior makes: equal is a duplicate, earlier is a
+/// backward watermark. Keeping every past identity would grow without
+/// bound on a live feed (and hit `maximum_observations` within minutes).
+pub(crate) fn record_consumed(consumed: &mut Vec<ObservationIdentity>, identity: &ObservationIdentity) {
+    consumed.retain(|old| {
+        old.source != identity.source
+            || old.epoch > identity.epoch
+            || old.epoch == identity.epoch && old.sequence > identity.sequence
+    });
+    consumed.push(identity.clone());
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveredFillLeg {
@@ -4534,7 +4547,7 @@ impl Model {
                     }
                 }
             }
-            posterior.consumed.push(identity.clone());
+            record_consumed(&mut posterior.consumed, identity);
             self.validate_joint(law, &posterior)?;
             return Ok(JointTransition {
                 expected_wealth: joint_wealth(&posterior),
@@ -4693,7 +4706,7 @@ impl Model {
             }
         }
         if let Some(identity) = observation.identity() {
-            posterior.consumed.push(identity.clone());
+            record_consumed(&mut posterior.consumed, identity);
         }
         compact_joint_branches(&mut posterior.branches, law.maximum_branches)?;
         self.validate_joint(law, posterior)?;
