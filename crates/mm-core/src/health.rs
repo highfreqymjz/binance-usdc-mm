@@ -90,15 +90,6 @@ pub struct SystemHealth {
 }
 
 impl SystemHealth {
-    /// True only when every feed the controller depends on is healthy.
-    pub fn all_healthy(&self, now: u64) -> bool {
-        self.book.is_healthy(now)
-            && self.trade.is_healthy(now)
-            && self.reference.is_healthy(now)
-            && self.private.is_healthy(now)
-            && self.account.is_healthy(now)
-            && self.model.is_healthy(now)
-    }
 
     /// True when feeds required for new risk (book, private, account) are usable.
     pub fn risk_usable(&self, now: u64) -> bool {

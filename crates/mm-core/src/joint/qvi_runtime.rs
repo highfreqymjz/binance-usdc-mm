@@ -2035,20 +2035,6 @@ impl Artifact {
         }
         Ok(contract)
     }
-    /// Diagnostic report lookup only; never a future economic certificate.
-    pub fn action_evidence_summary(
-        &self,
-        mode: usize,
-        action_id: &str,
-        at_ns: u64,
-    ) -> Option<&ActionEvidenceSummary> {
-        self.action_evidence_summaries.iter().find(|summary| {
-            summary.mode == mode
-                && summary.action_id == action_id
-                && summary.valid_from_ns <= at_ns
-                && at_ns < summary.valid_until_ns
-        })
-    }
     /// Bind the flat economic invariant to authoritative Core facts. A
     /// zero reported position alone is not enough (conditional orders,
     /// unnotified fills, terminal claims and unresolved intents can trade).
@@ -3181,9 +3167,6 @@ impl Artifact {
         missing
     }
 
-    pub fn has_unknown_value_error(&self) -> bool {
-        !self.unknown_value_errors().is_empty()
-    }
     pub fn validate(&self) -> Result<()> {
         self.model_time(self.expires_ns)?;
         self.model.validate()?;

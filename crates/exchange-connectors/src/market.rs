@@ -166,19 +166,6 @@ impl MarketAdapter {
             }
         }
     }
-    /// The production decoder borrows the one committed book for protocol
-    /// validation. Only the candidate owns a temporary copy; no depth survives
-    /// inside the session parser after normalization.
-    pub fn decode_canonical(
-        &mut self,
-        raw: &[u8],
-        receive_ns: u64,
-        canonical: &Book,
-    ) -> Result<Option<Frame>> {
-        let packet = PublicPacket::new(raw);
-        let observation = self.observation(&packet);
-        self.decode_canonical_packet(&packet, observation, receive_ns, canonical)
-    }
 
     pub(crate) fn decode_canonical_packet(
         &mut self,

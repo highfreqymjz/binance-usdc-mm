@@ -286,10 +286,6 @@ impl Schema {
         }
         Ok(())
     }
-    /// Bin of a traded quantity in lots.
-    pub fn trade_bin(&self, lots: i64) -> usize {
-        bin(&self.trade_lots, &lots)
-    }
     /// Quantized signature of `content`: the canonical fact types, then `|` and
     /// the tokens this schema declares, in a fixed order.
     pub fn signature(&self, c: &Content) -> String {
@@ -358,19 +354,6 @@ impl Schema {
     }
 }
 
-/// 已发布批次签名命名完整的接收批次（包含重复性），而非将每个事实视为独立似然。
-/// 与 [`content`] 共享同一次扫描：先算出量化内容，再从其中取 `kinds` 作为签名前缀，
-/// 避免会话与训练导出各自遍历两遍事实。
-pub fn batch_with_content(
-    before: &State,
-    facts: &[Fact],
-    schema: &Schema,
-) -> Result<(String, Content)> {
-    schema.validate()?;
-    let content = content(before, facts)?;
-    let signature = schema.signature(&content);
-    Ok((signature, content))
-}
 
 /// The fact-type part of a (possibly quantized) signature.
 pub fn kinds(signature: &str) -> &str {
@@ -444,16 +427,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn batch_content_requires_a_valid_explicit_schema() {
-        let state = state();
-        let facts = [trade(1, 1010, 1)];
-        let mut schema = full();
-        let (signature, content) = batch_with_content(&state, &facts, &schema).unwrap();
-        assert_eq!(signature, schema.signature(&content));
-        schema.version.clear();
-        assert!(batch_with_content(&state, &facts, &schema).is_err());
-    }
 
     #[test]
     fn own_queue_is_an_upper_bound_of_the_visible_level_ahead() {

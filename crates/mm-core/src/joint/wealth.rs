@@ -164,34 +164,6 @@ impl LinearWealth {
             -q as f64 * settled_rate * self.tick_lot_value,
         )
     }
-    /// At session end W_mark has already been accumulated. Only executable
-    /// liquidation relative to mark remains as the terminal continuation value.
-    pub fn exit_continuation(
-        &self,
-        dimension: usize,
-        mode: usize,
-        hidden: usize,
-        exit_ticks: f64,
-        total_exit_cost: f64,
-    ) -> Result<Affine> {
-        let q = *self
-            .inventory
-            .get(mode)
-            .and_then(|r| r.get(hidden))
-            .ok_or("exit inventory law missing")?;
-        if !exit_ticks.is_finite()
-            || exit_ticks <= 0.0
-            || !total_exit_cost.is_finite()
-            || total_exit_cost < 0.0
-        {
-            return Err("invalid executable terminal exit".into());
-        }
-        self.affine(
-            dimension,
-            q as f64 * exit_ticks * self.tick_lot_value - total_exit_cost,
-            -q as f64 * self.tick_lot_value,
-        )
-    }
 }
 
 /// Analytic enclosure produced only by inspecting a joint flow's coefficients.

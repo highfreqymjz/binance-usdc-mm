@@ -1006,12 +1006,6 @@ pub struct Flow {
 }
 impl Flow {
 }
-#[derive(Debug, Clone)]
-pub struct Intervention {
-    pub id: String,
-    /// Observable post-command state, including in-flight execution uncertainty.
-    pub outcomes: Vec<(f64, State, f64)>,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Options {
     pub start: f64,

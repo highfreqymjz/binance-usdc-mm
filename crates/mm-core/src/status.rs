@@ -128,11 +128,6 @@ fn assessment_current(
             ))?)
 }
 
-/// Evaluate at the canonical clock for existing callers. Published snapshots
-/// use their actual publication clock below, so quiet/stalled streams expire.
-pub fn evaluate_semantic(state: &State) -> StatusSemantic {
-    evaluate_semantic_at(state, state.clock_ns)
-}
 
 fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
     if now_ns < state.clock_ns || state.halted.contains(crate::engine::SHUTDOWN_HALT) {
