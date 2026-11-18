@@ -43,6 +43,8 @@ pub struct Session {
     /// Kernel time of the last Shadow attempt to reactivate retained
     /// statistics (`observe_model`).
     reactivation_attempt_ns: std::cell::Cell<u64>,
+    /// Decisions that ended in ComputeDeadline (no proposal, no new risk).
+    compute_deadlines: std::cell::Cell<u64>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
     #[serde(skip, default = "enabled")]
@@ -337,6 +339,7 @@ impl Session {
             decision_shadow: false,
             shadow_proposal: RefCell::new(None),
             reactivation_attempt_ns: std::cell::Cell::new(0),
+            compute_deadlines: std::cell::Cell::new(0),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
@@ -778,12 +781,34 @@ impl Session {
             {
                 use crate::stage_marks::{Mark, stamp};
                 if self.decision_shadow {
+                    // A decision that exceeds its compute budget is
+                    // ComputeDeadline for this decision only (#110): no
+                    // proposal, no new risk; the posterior keeps filtering.
                     *self.shadow_proposal.borrow_mut() =
-                        Some(engine.observe_continuous(received, now_ns)?);
+                        match engine.observe_continuous(received, now_ns) {
+                            Ok(proposal) => Some(proposal),
+                            Err(reason) if mm_core::joint::qvi::compute_deadline(&reason) => {
+                                self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                                None
+                            }
+                            Err(reason) => return Err(reason),
+                        };
                     stamp(Mark::Qvi);
                     stamp(Mark::Proposal);
                 } else {
-                    let assessment = engine.assess_continuous(&received, now_ns)?;
+                    let assessment = match engine.assess_continuous(&received, now_ns) {
+                        Ok(assessment) => assessment,
+                        Err(reason) if mm_core::joint::qvi::compute_deadline(&reason) => {
+                            self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                            Self::cancel_resting(
+                                engine,
+                                Self::cancel_ttl_ns(engine, config)?,
+                                now_ns,
+                            )?;
+                            return Ok(());
+                        }
+                        Err(reason) => return Err(reason),
+                    };
                     stamp(Mark::Qvi);
                     if assessment.readiness.admits_send() {
                         engine.decide_continuous(received, now_ns)?;
@@ -819,6 +844,10 @@ impl Session {
             }
         }
         Ok(())
+    }
+    /// Decisions that ended in ComputeDeadline since the session started.
+    pub fn compute_deadlines(&self) -> u64 {
+        self.compute_deadlines.get()
     }
     fn cancel_ttl_ns(engine: &Engine, config: &ModelIngress) -> Result<u64> {
         match &config.recovery {
