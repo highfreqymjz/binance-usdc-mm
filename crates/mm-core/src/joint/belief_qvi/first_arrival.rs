@@ -9,7 +9,7 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-deterministic-clock-timer-v2";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-deterministic-clock-timer-v5";
 
 pub(super) struct StationaryFirstArrival {
     pub(super) survival: Interval,
@@ -143,6 +143,8 @@ impl JointKernel<'_> {
     }
 
     /// No orders, commands, claims, risk resources or pending deliveries.
+    /// Inventory is permitted when its continuous mark wealth is zero on
+    /// the entire path. Running wealth is enclosed over the swept tube.
     /// The physical path stays fixed except on explicit unit-speed clocks.
     /// Check zero hazards over the whole swept box, not just the timer or
     /// the observed mesh row: either can miss an earlier physical event.
@@ -162,7 +164,6 @@ impl JointKernel<'_> {
             || duration <= 0.0
             || self.law.path_risk.is_some()
             || !self.model.risk_budgets.is_empty()
-            || mode.inventory_lots != 0
             || !mode.commands.is_empty()
             || !mode
                 .sides
@@ -262,7 +263,13 @@ impl JointKernel<'_> {
             if tube[mark.mark_axis].lower <= 0.0 {
                 return Ok(None);
             }
-            // Flat inventory makes the continuous mark wealth increment zero.
+            // A fixed mark or flat inventory makes continuous mark wealth
+            // identically zero, including at every production mesh step.
+            if mode.inventory_lots != 0
+                && tube[mark.mark_axis].lower != tube[mark.mark_axis].upper
+            {
+                return Ok(None);
+            }
         }
         // Empty commands/pending remove activation and delivery hazards.
         // Zero off-diagonal theta rates keep the point atom fixed; diagonal
@@ -303,10 +310,13 @@ impl JointKernel<'_> {
         let Some(wealth_rate) = f.wealth_rate.get(hidden) else {
             return Err("missing joint running wealth rate".into());
         };
-        let Some(running) = point_field(wealth_rate, &tube)? else {
+        let FieldEnclosure::Known(running) = wealth_rate.enclose(&tube)? else {
             return Ok(None);
         };
-        let reward = Interval::point(duration).mul(Interval::point(running))?;
+        running.validate()?;
+        // The integral of a rate enclosed throughout the tube lies within
+        // duration times that enclosure. Keep its width as explicit error.
+        let reward = Interval::point(duration).mul(running)?;
         let mut endpoint = state.clone();
         endpoint.time = end;
         for &axis in clocks {
