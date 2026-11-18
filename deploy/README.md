@@ -2,15 +2,13 @@
 
 部署验收只认冻结版本、配置、模型与主机的原始记录；参见[关闭表](../docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。先核保护职责，不在活跃 Real 上争抢资源。
 
-本页按照[最终设计 §12–19](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标；多 Agent 文件 Owner 和集成次序见 [AGENT_IMPLEMENTATION_PLAN.md](../docs/AGENT_IMPLEMENTATION_PLAN.md)。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
-
-> **2026-11-16 历史源码修复（非当前版本验收）：** Real 启动器已要求 `private=true`；Shadow/Watchdog 默认使用 `/opt/mm/current/bin/`。Watchdog 不再创建空 WAL 或发送无效 `--resume` 参数，默认持续监视租约；停止只通知自身及 `emergency/core.stop`。不可变安装与回滚执行相同的完整文件/平台校验，且所有 mm 单元停止后才切换。这些是源码与本地定向核验；目标 Linux、账户保护和全链路时延仍为 NotVerified。
+仓库提供 Shadow、Real 和独立 watchdog 的 systemd 单元及安装脚本；文件存在不表示已安装、正在运行或目标机验收通过。权限及操作见[运行手册](../docs/OPERATIONS.md)。
 
 ## 最终部署合同
 
 - **Linux Release Build**：使用锁定 Rust toolchain / Cargo.lock / Release profile，在原生 GNU Linux 或显式 Zig 交叉工具链中产生目标 Linux 二进制。交叉路径必须声明 CPU triple 与目标 glibc 上限，并检查实际 ELF 的加载器、共享依赖和 GLIBC 版本要求。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
-- **双 crate、双运行模式**：最终只安装 `mm-core` 嵌入的 `exchange-connectors` 主二进制。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三个策略。
-- **不可变 Release**：二进制 SHA、代码提交、配置 schema、不可变模型语义/后验表示/认证域与净财富继续价值一致的 SHA、绝对授权 T/处置 g、方向/持有时限及风险/学习委托、Binance 最新规则/费率身份与权限共同构成发布 manifest；交易所事实必须在启动时重新从 API 获取，不因 manifest 就认定永久有效。
+- **双 crate、双运行模式**：交易进程使用链接 `mm-core` 的 `exchange-connectors`；另有不含发送入口的 `exchange-offline` 工具。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三个策略。
+- **不可变 Release**：manifest 记录源码、锁文件、工具链、目标平台、发布文件及可选模型的哈希。实例配置与资金许可另行绑定；动态交易所规则、费率和权限不是构建产物，启动和运行期间须重新核验。
 - **部署目录**：`/opt/mm/releases/<sha>/`、`/opt/mm/current`、`/etc/mm/`、`/var/lib/mm/model/`、`/var/lib/mm/state/`、`/var/lib/mm/logs/{rolling,incidents,reports}`；凭据最小权限，不入 Git 或日志。
 - **保护**：Real 首单前启用 Binance 交易所 `countdownCancelAll`，独立 watchdog 已可接管/Cancel All/查询；停止后必须核验普通及适用条件/Algo 订单和真实仓位。`Clean` 只有真实核账才可声明，无法联系交易所则保留 `Unclean`。
 - **日志**：正常完整 Debug 默认 60 秒（可 30–60 秒）有界循环；关键交易 WAL 与异常前后证据独立留存。分段记录 Receive→Proposal→Send/ACK、因果和交易所时间，真实 P99.9 目标不是当前实测。
@@ -30,7 +28,7 @@
 - `mm-watchdog-run` + `mm-watchdog@.service`：独立 fenced watchdog，紧急接管后只能 cancel/reduce/reconcile，不可 post/amend，使用独立 emergency WAL；
 - `mm-mkconfig.py`、`mm-preflight.sh`、`mm-report.py`、`mm-shadow-stop`、`mm-real-stop`、`mm-watchdog-stop`。
 
-不再安装 `mm-sim`/`account-economics`、第二套 Shadow 或 `RUNTIME_BOUNDARIES.md`。**当前没有经核验的完整联合 Release，也没有已经完整交付的 Real + watchdog 安装/接管链**；安装成功不等于完整 QVI Shadow，更不能开启真实资金。
+开发安装成功不等于生产部署或完整 QVI Shadow 验收，不能据此启用 Real。
 
 ### 当前 Shadow 安装步骤
 
@@ -107,8 +105,8 @@ Real 实例需单独配置、单独启动，且只在账户/交易对/资金/风
 
 ```sh
 sudo -u mm mkdir -m 0750 /var/lib/mm/binance-BTCUSDC-real
-sudo cp /etc/mm/real.env.example /etc/mm/binance-BTCUSDC-real.env
-sudo chmod 0600 /etc/mm/binance-BTCUSDC-real.env
+# 仅首次创建；如文件已存在，保留已有凭据。
+sudo test -e /etc/mm/binance-BTCUSDC-real.env || sudo install -m 0600 -o mm -g mm /etc/mm/real.env.example /etc/mm/binance-BTCUSDC-real.env
 # 编辑 /etc/mm/binance-BTCUSDC-real.env，填入 BINANCE_API_KEY / BINANCE_API_SECRET
 # 编写 /var/lib/mm/binance-BTCUSDC-real/config.json，包含 model_release_file 与 execution
 # 创建上述单独批准的 authorization.json 后才可人工启动 Real。
@@ -194,11 +192,11 @@ Real 与 watchdog 启动器均核验同一不可变 Linux release 的完整 mani
 /var/lib/mm/<instance>/config.json   实例配置（含 model_release_file）
 /var/lib/mm/<instance>/status.sock   只读状态 Socket（mm status/monitor）
 /var/lib/mm/<instance>/control.sock  控制 Socket（Real 仅高权限，Shadow 不开放）
-/var/lib/mm/model/release.json       经核验的模型 Release
+/var/lib/mm/<instance>/release.json  实例内模型文件（示例名）；配置绑定绝对路径、SHA 和大小上限
 /var/lib/mm/state/<instance>/        耐久 WAL + 检查点
 /var/lib/mm/logs/{rolling,incidents,reports}/  60 秒 Debug / 事故证据 / 报告
 ```
 
 ## 最终部署交付完成条件
 
-`mm-install.sh` 或其唯一替代物（已不再安装 `mm-sim`、第二套 Shadow 和 `RUNTIME_BOUNDARIES`）还需要：能安装不可变二进制、单 Shadow、受权 Real 与受限 watchdog，能安全停止/恢复/回滚，能输出实际延迟、资金和事故状态。**直到代码和目标服务器都满足，部署状态仍是 NotVerified。**
+生产发布使用 `mm-release-build.sh` 和 `mm-release-install.sh`。在目标机核对不可变二进制、硬无发送 Shadow、保护接管、停止/恢复/回滚与实际资源、延迟；没有该冻结版本的运行证据就记 NotVerified。
