@@ -583,6 +583,16 @@ pub(super) fn decision(
     time: f64,
     now_ns: u64,
 ) -> Result<(qvi::Decision, String)> {
+    // The residual envelope and continuation cache are built from the
+    // artifact's installed runtime. Do not combine either with a decision
+    // evaluated against a different kernel or disposal contract.
+    if !artifact
+        .joint
+        .as_ref()
+        .is_some_and(|installed| std::ptr::eq(installed, runtime))
+    {
+        return Err("rooted window runtime does not match the artifact".into());
+    }
     let contract = artifact.validate_joint_exit_contract(runtime)?;
     let business_end = runtime.options.end;
     if !window.seconds.is_finite() || window.seconds <= 0.0 || time >= business_end {
