@@ -106,9 +106,11 @@ impl CoreBatch {
                         || kind.starts_with("selected_action_prediction_")
                 })
             {
-                let seq = record["seq"]
+                // The canonical WAL sequence of the record's event, not the
+                // Core state sequence in `seq` (several steps per WAL record).
+                let seq = record["wal_seq"]
                     .as_u64()
-                    .ok_or("prediction record lacks Core sequence")?;
+                    .ok_or("prediction record lacks its canonical WAL sequence")?;
                 if seq == 0
                     || seq > self.through.sequence
                     || seq < previous
@@ -793,7 +795,7 @@ mod tests {
     fn prediction_records_must_be_inside_their_committed_core_interval() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().into(), 1).unwrap();
-        let record = json!({"kind":"prediction_unscored","seq":2,"reason":"no_prior"});
+        let record = json!({"kind":"prediction_unscored","seq":2,"wal_seq":2,"reason":"no_prior"});
         assert!(
             store
                 .append_through(&[record], None, &watermark(1))

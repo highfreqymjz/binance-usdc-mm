@@ -43,7 +43,7 @@ Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送�
 
 Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-message/reconciliation 观察立即以 Event::EvidenceApplied 进入 Core，同事务保存真实 canonical 事实与 JointPosterior。隐藏物理成交先改变分支财富/库存，通知随后条件化；真实 Ledger 按实际 Fill 身份记一次。未知交付期限和空历史页面不能标 no-fill。
 
-固定 M 中，真实观察只移动同一 b(Z,Θ)、账户和 r，并读取已安装的 V/Ŵ/Û；不逐笔重新求解整个 T。官方 Mark 的连续财富采用分支物理库存和实际合同单位。当前有限 continuation/有限 cubature 不覆盖任意连续实时状态；域外与计算超限分别报告 OutOfDomain/ComputeDeadline。
+固定 M 中，真实观察只移动同一 b(Z,Θ)、账户和 r，由 rooted window 在线求解根决策；不逐笔重新求解整个 T。官方 Mark 的连续财富采用分支物理库存和实际合同单位。当前有限 continuation/有限 cubature 不覆盖任意连续实时状态；域外与计算超限分别报告 OutOfDomain/ComputeDeadline。
 
 长期自身学习从持久 Core 事件派生冻结决策预测、真实命令/订单生命周期、成交/费用和成熟 Mark。独立 LearningStore 保留索引/游标/段完整性，与恢复 WAL 和60秒 Debug 分开；存储失败锁存并阻断相关新风险，不能丢标签后重新起 prior。具体容量来自当前运行配置与实现，不能依赖本文件旧常量。没有真实自身订单则没有这些执行样本。
 
@@ -156,6 +156,6 @@ status.sock 只有读权限；control.sock 不对 Shadow 开放。status 也可�
 
 剩余部署阻塞必须如实记录：目标机当前没有构建工具链，旧 public Shadow 入站过载且无 ModelRelease；完整连续/统计/路径/一般 g 模型仍未知；真实账户未授权。解除其中一项不自动解除其他项。
 
-### Joint alpha family 的当前运行边界
+### 唯一的在线联合控制路径
 
-生产继续价值已移除按完整后验质量查表的路径。新 Release 保存同 K 的观察算子与带合法性约束的价值族，安装时重新生成核对；同一物理支持域内的质量变化不重发模型。时间、价格、记忆和资源仍需处在已编译 chart；任意连续域和总误差证书尚未完成。不得把本次格式迁移解释为普通新增风险已合格，不能用旧 State15 目标机数据改版本号后启动。
+在线只有一条受支持的入口：以实时联合后验为根的 Rooted Sparse Window（`joint.rooted_window`，发布时必须存在）。Alpha continuation、Dense 网格值及其门控已从代码中删除，不再作为发布或运行模式存在。带 `continuation` 或 `value` 字段的旧 release JSON、带 `ContinuousEvidence` 记录的旧 Core WAL 不再能解析，需按当前 schema 重新生成 release、重新建立会话；有未结清的真实订单或 UNKNOWN 命令时不得这样做，必须先完成核账。

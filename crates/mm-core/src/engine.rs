@@ -5748,7 +5748,7 @@ impl Engine {
                 let records = if let (Some(before), Some(event), Some(after)) =
                     (before.as_ref(), event.as_ref(), replay.state.as_ref())
                 {
-                    crate::learning::records(before, event, after, &mut pending)
+                    crate::learning::records_at(before, event, after, &mut pending, row.sequence)
                 } else {
                     Vec::new()
                 };
@@ -6771,7 +6771,8 @@ impl Engine {
         // Keep the committed account fact even if the evidence outbox is
         // exhausted. A separate durable halt makes any omitted learning
         // records explicit and stops new risk while protection can continue.
-        let records = crate::learning::records(&self.state, &event, &next, &mut self.markouts);
+        let records =
+            crate::learning::records_at(&self.state, &event, &next, &mut self.markouts, sequence);
         let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
         let evidence_gap =
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
