@@ -223,6 +223,8 @@ struct FiniteResidualDomain<'a> {
     policy: JointExitPolicy<'a>,
     graph: FiniteJointProof,
     kernel_version: String,
+    start_time: f64,
+    terminal_time: f64,
     seconds: Interval,
 }
 
@@ -306,6 +308,8 @@ impl<'a> FiniteResidualDomain<'a> {
             kernel_version: policy.kernel.version()?,
             policy,
             graph,
+            start_time: root.time,
+            terminal_time: runtime.options.end,
             seconds,
         }))
     }
@@ -540,7 +544,10 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         terminal: f64,
         state: &JointPosterior,
     ) -> Result<Option<Interval>> {
-        if time != state.time
+        if !time.is_finite()
+            || terminal != self.domain.terminal_time
+            || time < self.domain.start_time
+            || time != state.time
             || self
                 .domain
                 .graph
