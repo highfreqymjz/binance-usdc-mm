@@ -239,6 +239,17 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     }
 }
 
+fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
+    Ok(artifact
+        .model
+        .modes
+        .get(mode)
+        .ok_or("known joint mode missing")?
+        .flows
+        .iter()
+        .any(|flow| flow.id == id))
+}
+
 /// Same-kernel path risk of a risk-adding root action (final design §6.5):
 /// every node the solved policy reaches after it, with every branch of
 /// positive mass, must carry path resources with no boundary hit and no
@@ -327,16 +338,72 @@ pub(super) fn decision(
         .nodes
         .get(safe.root)
         .ok_or("missing rooted safe root")?;
-    let unidentified =
-        artifact.has_unknown_value_error() || root.error.is_none() || safe_root.error.is_none();
-    let safe_upper = safe_root.error.map(|e| safe_root.value + e);
+    // Certified operator enclosure (MATHEMATICAL_ACCEPTANCE §15, coarsest
+    // cover): every exact Q(S, a) lies in [r − Ū_abs(S'), r + Ū(S')] for an
+    // intervention with deterministic successor S', and in [−Ū_abs(S), Ū(S)]
+    // for a wait; the no-new-risk value is at most Ū(S). Cell refinement is
+    // not attempted: at this model's price diffusion widths a recursive cell
+    // cover to the window end exceeds every compute budget.
+    let horizon = contract.dispose_until - time;
+    let mut certified_q: std::collections::BTreeMap<String, (f64, f64)> =
+        std::collections::BTreeMap::new();
+    let mut certified_safe_upper = None;
+    if let Some(bound) = bound
+        && let (Some(state_upper), Some(state_abs)) = (
+            bound.upper(posterior, horizon)?,
+            bound.absolute(posterior, horizon)?,
+        )
+    {
+        certified_safe_upper = Some(state_upper);
+        let kernel = artifact.joint_kernel(runtime);
+        for action in &root.actions {
+            let (base, _) = split_review(&action.id)?;
+            let interval = if mode_is_flow(artifact, posterior.known_mode, base)? {
+                Some((-state_abs, state_upper))
+            } else {
+                let step = kernel.selected_action(time, horizon, posterior, base)?;
+                match step.outcomes.as_slice() {
+                    [outcome] => match (
+                        bound.upper(&outcome.state, horizon)?,
+                        bound.absolute(&outcome.state, horizon)?,
+                    ) {
+                        (Some(u), Some(a)) => Some((
+                            (outcome.reward - a).next_down(),
+                            (outcome.reward + u).next_up(),
+                        )),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            if let Some(interval) = interval {
+                certified_q.insert(action.id.clone(), interval);
+            }
+        }
+    }
+    let certified_lower = |action: &qvi::SparseActionValue| {
+        action
+            .lower
+            .or_else(|| certified_q.get(&action.id).map(|c| c.0))
+    };
+    let certified_upper = |action: &qvi::SparseActionValue| {
+        action
+            .upper
+            .or_else(|| certified_q.get(&action.id).map(|c| c.1))
+    };
+    let operator_certified = certified_q.len() == root.actions.len();
+    let unidentified = artifact.has_unknown_value_error()
+        || !operator_certified && (root.error.is_none() || safe_root.error.is_none());
+    let safe_upper = safe_root
+        .error
+        .map(|e| safe_root.value + e)
+        .or(certified_safe_upper);
     let mut eligible = Vec::new();
     for action in &root.actions {
         let risky =
             artifact.adds_risk_offline(posterior.known_mode, split_review(&action.id)?.0)?;
         if !risky
-            || action
-                .lower
+            || certified_lower(action)
                 .zip(safe_upper)
                 .is_some_and(|(lower, upper)| lower > upper)
                 && path_admissible(runtime, &full, action)
@@ -463,12 +530,12 @@ pub(super) fn decision(
             .map(|action| qvi::DecisionCandidateBound {
                 key: action.id.clone(),
                 estimate: Some(action.value),
-                upper: action.upper,
+                upper: certified_upper(action),
                 selectable: selectable.contains(action.id.as_str()),
             })
             .collect(),
         Some(chosen.id.clone()),
-        chosen.lower,
+        certified_lower(chosen),
         vec![
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",

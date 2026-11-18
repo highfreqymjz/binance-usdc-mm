@@ -4122,7 +4122,11 @@ impl Artifact {
                 {
                     missing.push("joint_window_continuation_rate");
                 }
-                missing.push("joint_finite_operator_error");
+                // The coarsest certified cover (§15) bounds every root action
+                // whenever the continuation bound is certified.
+                if continuation_bound::ContinuationBound::derive(self, joint).is_err() {
+                    missing.push("joint_finite_operator_error");
+                }
                 return missing;
             }
             joint_value_qualification_gaps(
