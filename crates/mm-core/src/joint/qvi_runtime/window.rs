@@ -615,24 +615,12 @@ pub(super) fn decision(
                         lower = Some((outcome.reward - a).next_down());
                         upper = Some((outcome.reward + u).next_up());
                     }
-                    // Immediate-disposal coupling (#110 pairwise advantage):
-                    // taking this intervention and then running the fixed
-                    // disposal g at once (cancel, wait for every in-flight
-                    // command, reduceOnly IOC) is one lawful continuation,
-                    // so Q(S, a) >= r + J_g(S') − ε_g. It shares every
-                    // market path with the no-new-risk value and charges
-                    // only the order's own race fills and exit, never the
-                    // absolute Ū span. Usable only with a certified ε_g.
-                    if let Ok(disposal) =
-                        policy.disposal_value(time + outcome.duration, &outcome.state)
-                        && let Some(error) = disposal.error
-                    {
-                        let coupled = ((outcome.reward + disposal.value).next_down() - error)
-                            .next_down();
-                        if coupled.is_finite() {
-                            lower = Some(lower.map_or(coupled, |l: f64| l.max(coupled)));
-                        }
-                    }
+                    // No immediate-disposal lower bound here (roadmap P0-B):
+                    // Q*(S,a) >= r + J_g(S') bounds the optimum, but after
+                    // the gate admits a the executed continuation is this
+                    // solver's policy, not g at once, and g before T is not
+                    // shown to be authorized. Only bounds valid for every
+                    // admissible policy may gate new risk.
                     (lower.is_some() || upper.is_some()).then_some((lower, upper))
                 }
                 _ => None,
@@ -834,7 +822,7 @@ pub(super) fn decision(
                 "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
             },
             format!(
-                "pairwise coupling (§16): a risk-adding intervention's certified lower bound is also max(·, r + J_g(S') − ε_g), the lawful policy that disposes by g at once; the no-new-risk value is exactly 0 at a resolved flat state ({}); a held flow (Keep) has no coupled lower bound until the certified first-arrival operator exists",
+                "pairwise coupling (§16): the no-new-risk value is exactly 0 at a resolved flat state ({}); the immediate-disposal bound r + J_g(S') − ε_g is not used to gate (it bounds Q*, not the executed continuation, and early g is not shown authorized); a held flow (Keep) has no coupled lower bound until the certified first-arrival operator exists",
                 if safe_zero { "applied here" } else { "not applicable here" }
             ),
             format!(

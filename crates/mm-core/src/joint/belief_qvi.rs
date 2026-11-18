@@ -68,6 +68,33 @@ pub enum Nonlinear {
     },
 }
 impl Affine {
+    /// Increment of coordinate `axis` over `dt` under this drift field. A
+    /// drift that is affine in its own axis only, x' = b + c·x (Hawkes memory
+    /// decay, a self-reverting covariate), is integrated exactly:
+    /// Δx = (b + c·x)·expm1(c·dt)/c. Explicit Euler would multiply x by
+    /// 1 + c·dt, which for Hawkes β·dt > 1 turns a memory negative (Tokyo
+    /// 2026-11-18: β ≈ 333/s, dt = 0.01 s). Any other drift keeps the
+    /// first-order step dt·f(x); its discretisation error stays Unknown.
+    pub fn flow_increment(&self, axis: usize, x: &[f64], dt: f64) -> Result<f64> {
+        let rate = self.at(x)?;
+        let own = self.coefficients.get(axis).copied().unwrap_or(0.0);
+        let self_only = self.nonlinear.is_empty()
+            && own != 0.0
+            && self
+                .coefficients
+                .iter()
+                .enumerate()
+                .all(|(a, c)| a == axis || *c == 0.0);
+        let increment = if self_only {
+            rate * ((own * dt).exp_m1() / own)
+        } else {
+            dt * rate
+        };
+        if !increment.is_finite() {
+            return Err("nonfinite drift increment".into());
+        }
+        Ok(increment)
+    }
     pub fn at(&self, x: &[f64]) -> Result<f64> {
         if self.coefficients.len() != x.len() {
             return Err("affine feature dimension mismatch".into());
@@ -3986,7 +4013,7 @@ impl Model {
                 let mut advanced = source.clone();
                 for axis in self.hidden_states - 1..self.dimension {
                     advanced.state.coordinates[axis] +=
-                        dt * f.drift[axis].at(&source.state.coordinates)?;
+                        f.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
                 }
                 let wealth_delta = dt * f.wealth_rate[i].at(&source.state.coordinates)?;
                 advanced.accrued_wealth += wealth_delta;
@@ -6268,7 +6295,7 @@ impl JointKernel<'_> {
                 let mut mean = source.clone();
                 for axis in prefix..n {
                     mean.state.coordinates[axis] +=
-                        dt * f.drift[axis].at(&source.state.coordinates)?;
+                        f.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
                 }
                 let drift_wealth = dt * f.wealth_rate[hidden].at(&source.state.coordinates)?;
                 mean.accrued_wealth += drift_wealth;
@@ -10890,7 +10917,7 @@ impl Model {
                 let mut advanced = source.clone();
                 for axis in self.hidden_states - 1..self.dimension {
                     advanced.state.coordinates[axis] +=
-                        dt * f.drift[axis].at(&source.state.coordinates)?;
+                        f.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
                 }
                 let wealth_delta = dt * f.wealth_rate[i].at(&source.state.coordinates)?;
                 advanced.accrued_wealth += wealth_delta;
