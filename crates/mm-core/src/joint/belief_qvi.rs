@@ -1600,7 +1600,7 @@ impl Model {
         if now == end {
             finish(current)
         } else {
-            Err(qvi::COMPUTE_DEADLINE.into())
+            Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into())
         }
     }
 }
@@ -2950,7 +2950,7 @@ impl Model {
             || p.confirmed_completions.len() > law.maximum_observations
             || p.terminal_claims.len() > law.maximum_observations
         {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         let mut total = 0.0;
         for b in &p.branches {
@@ -2976,7 +2976,7 @@ impl Model {
                 return Err("invalid joint branch probability or wealth".into());
             }
             if b.pending.len() > law.maximum_pending {
-                return Err(qvi::COMPUTE_DEADLINE.into());
+                return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
             if b.order_keys.len() != law.catalog[b.state.mode].sides.len() {
                 return Err("physical order binding and catalog dimensions differ".into());
@@ -3108,7 +3108,7 @@ impl Model {
                     if fill.deliveries.len() > law.maximum_observations
                         || fill.reconciliations.len() > law.maximum_observations
                     {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
+                        return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
                     }
                     let delivered = recorded_fill_quantity(&fill.deliveries)?;
                     let reconciled = recorded_fill_quantity(&fill.reconciliations)?;
@@ -3360,7 +3360,7 @@ impl Model {
         }
         base.transport_priority(b, &e.destination_slots)?;
         if base.pending.len() == law.maximum_pending {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         let mut result = vec![];
         for (phase, weight) in law.delivery.hypotheses[j].initial.iter().enumerate() {
@@ -3899,7 +3899,7 @@ fn compact_joint_branches(branches: &mut Vec<JointBranch>, maximum: usize) -> Re
             merged.insert(key, branch);
         }
         if merged.len() > maximum {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
     }
     *branches = merged.into_values().collect();
@@ -4159,7 +4159,7 @@ impl Model {
             elapsed = next_elapsed;
         }
         if elapsed != duration || posterior.time != end {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         self.validate_joint(law, &posterior)?;
         let expected_wealth = joint_wealth(&posterior);
@@ -5860,7 +5860,7 @@ impl JointKernel<'_> {
         if elapsed == duration {
             Ok(mesh)
         } else {
-            Err(qvi::COMPUTE_DEADLINE.into())
+            Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into())
         }
     }
     fn wait_action_raw_on_mesh(
@@ -5883,7 +5883,7 @@ impl JointKernel<'_> {
             return Err("first-arrival interval exceeds timestamp precision".into());
         }
         if mesh.is_empty() || mesh.len() > self.propagation.maximum_steps {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         let point = self.model.joint_point_model();
         let mut survivor = state.clone();
@@ -5927,7 +5927,7 @@ impl JointKernel<'_> {
             }
             outcomes.extend(self.project_first_arrival(&survivor, &endpoint, flow, emissions)?);
             if outcomes.len() > self.law.maximum_observations {
-                return Err(qvi::COMPUTE_DEADLINE.into());
+                return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
             survival_mass = positive_product(survival_mass, silent_mass)?;
             self.model.validate_joint(self.law, &silent)?;
@@ -5935,7 +5935,7 @@ impl JointKernel<'_> {
             elapsed = next_elapsed;
         }
         if elapsed != dt || survivor.time != end {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         for branch in &mut survivor.branches {
             branch.mass = positive_product(branch.mass, survival_mass)?;
@@ -5943,7 +5943,7 @@ impl JointKernel<'_> {
         let silent = vec![("silent".to_string(), survivor.branches.clone())];
         outcomes.extend(self.project_first_arrival(state, &survivor, flow, silent)?);
         if outcomes.len() > self.law.maximum_observations {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         Ok(outcomes)
     }
@@ -6181,7 +6181,7 @@ impl JointKernel<'_> {
                     .1
                     .push(branch.clone());
                 if groups.len() > self.law.maximum_observations {
-                    return Err(qvi::COMPUTE_DEADLINE.into());
+                    return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
                 }
                 continue;
             }
@@ -6346,7 +6346,7 @@ impl JointKernel<'_> {
                     let entry = groups.entry(key).or_insert_with(|| (observed, Vec::new()));
                     entry.1.push(candidate);
                     if groups.len() > self.law.maximum_observations {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
+                        return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
                     }
                 }
             }
@@ -10859,7 +10859,7 @@ impl Model {
             elapsed = next_elapsed;
         }
         if elapsed != duration || posterior.time != end {
-            return Err(qvi::COMPUTE_DEADLINE.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         self.validate_joint(law, &posterior)?;
         let expected_wealth = joint_wealth(&posterior);
