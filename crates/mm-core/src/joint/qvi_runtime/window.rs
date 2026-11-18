@@ -62,18 +62,11 @@ fn split_review(id: &str) -> Result<(&str, Option<usize>)> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    Full,
-    Restricted,
-}
-
 struct WindowPolicy<'a> {
     artifact: &'a Artifact,
     runtime: &'a JointRuntime,
     contract: &'a JointExitContract,
     window: &'a RootedWindowContract,
-    scope: Scope,
     /// Business window end W (<= T).
     end: f64,
     /// Certified continuation upper bound (§14), when the model admits it.
@@ -126,7 +119,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             self.window.seconds.to_bits(),
             self.window.value_rate_upper.map(f64::to_bits),
             self.window.minimum_review_seconds.to_bits(),
-            self.scope == Scope::Full,
+            "shared-full-restricted-v2",
             self.end.to_bits(),
         ))
     }
@@ -225,17 +218,23 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             }
         }
         actions.extend(reviews);
-        if self.scope == Scope::Full {
-            return Ok(actions);
+        Ok(actions)
+    }
+    /// The no-new-risk policy on the same graph: before T every action that
+    /// adds no risk; at and after T the fixed disposal g.
+    fn restricted_allows(
+        &self,
+        time: f64,
+        state: &JointPosterior,
+        action: &str,
+    ) -> Result<Option<bool>> {
+        if time >= self.business_end() {
+            return Ok(Some(true));
         }
-        let mut kept = Vec::with_capacity(actions.len());
-        for action in actions {
-            let (base, _) = split_review(&action.id)?;
-            if !self.artifact.adds_risk_offline(state.known_mode, base)? {
-                kept.push(action);
-            }
-        }
-        Ok(kept)
+        let (base, _) = split_review(action)?;
+        Ok(Some(
+            !self.artifact.adds_risk_offline(state.known_mode, base)?,
+        ))
     }
 }
 
@@ -319,25 +318,25 @@ pub(super) fn decision(
     };
     let certified = artifact.continuation_bound();
     let bound = certified.ok();
-    let policy = |scope| WindowPolicy {
+    let policy = WindowPolicy {
         artifact,
         runtime,
         contract,
         window,
-        scope,
         end,
         bound,
     };
-    let full = qvi::solve_sparse(&policy(Scope::Full), time, posterior, &options)?;
-    let safe = qvi::solve_sparse(&policy(Scope::Restricted), time, posterior, &options)?;
+    // One graph: every action's value and the no-new-risk policy's value are
+    // accumulated on the same successors and terminal subproblems (#110).
+    let full = qvi::solve_sparse(&policy, time, posterior, &options)?;
     let root = full
         .nodes
         .get(full.root)
         .ok_or("missing rooted window root")?;
-    let safe_root = safe
-        .nodes
-        .get(safe.root)
-        .ok_or("missing rooted safe root")?;
+    let safe_root = root
+        .restricted
+        .clone()
+        .ok_or("rooted window has no no-new-risk policy at the root")?;
     // Certified operator enclosure (MATHEMATICAL_ACCEPTANCE §15, coarsest
     // cover): every exact Q(S, a) lies in [r − Ū_abs(S'), r + Ū(S')] for an
     // intervention with deterministic successor S', and in [−Ū_abs(S), Ū(S)]
@@ -518,10 +517,10 @@ pub(super) fn decision(
     }
     let hash = controller::fingerprint(&(
         &full.model_version,
-        &safe.model_version,
         time.to_bits(),
         &root.actions,
-        &safe_root.actions,
+        safe_root.value.to_bits(),
+        safe_root.error.map(f64::to_bits),
     ))?;
     let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,

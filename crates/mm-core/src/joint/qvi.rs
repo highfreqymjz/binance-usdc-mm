@@ -81,6 +81,16 @@ pub trait SparseInformationModel {
         state: &Self::State,
     ) -> Result<Vec<SparseAction<Self::State>>>;
     /// A zero-time impulse must strictly decrease this durable resource rank.
+    /// Whether `action` belongs to the restricted policy tracked on the same
+    /// graph. None (the default): no restricted value is computed.
+    fn restricted_allows(
+        &self,
+        _time: f64,
+        _state: &Self::State,
+        _action: &str,
+    ) -> Result<Option<bool>> {
+        Ok(None)
+    }
     fn intervention_rank(&self, _state: &Self::State) -> Result<u64> {
         Ok(0)
     }
@@ -137,6 +147,17 @@ pub struct SparseNode<S> {
     pub choice: Option<String>,
     pub actions: Vec<SparseActionValue>,
     pub maximum_expected_reviews: f64,
+    /// Value of the restricted policy (only the actions the model's
+    /// `restricted_allows` admits, followed by the restricted policy) on the
+    /// SAME graph (#110: shared Full/Restricted solve). None when the model
+    /// does not track it or no admitted action exists here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted: Option<SparseRestricted>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseRestricted {
+    pub value: f64,
+    pub error: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SparseSolution<S> {
@@ -1885,6 +1906,9 @@ pub fn validate_sparse<M: SparseInformationModel>(
                 choice: None,
                 actions: vec![],
                 maximum_expected_reviews: 0.0,
+                // The restricted value is a same-graph by-product of the
+                // online window solve, never part of a validated domain.
+                restricted: node.restricted.clone(),
             }
         } else {
             let actions = model.actions(node.time, solution.end - node.time, &node.state)?;
@@ -1997,6 +2021,7 @@ pub fn validate_sparse<M: SparseInformationModel>(
                 choice,
                 actions: values,
                 maximum_expected_reviews: reviews,
+                restricted: node.restricted.clone(),
             }
         };
         if serde_json::to_vec(node).map_err(|e| e.to_string())?
@@ -2146,8 +2171,14 @@ struct SparseFrame<S> {
     remaining: std::vec::IntoIter<SparseAction<S>>,
     current: Option<SparseEvaluation<S>>,
     values: Vec<SparseActionValue>,
+    /// Restricted value of each evaluated action, parallel to `values`.
+    restricted_values: Vec<Option<SparseRestricted>>,
+    tracks_restricted: bool,
 }
 struct SparseEvaluation<S> {
+    /// Restricted accumulator when the action is admitted; None otherwise,
+    /// or once a successor has no restricted value.
+    restricted: Option<SparseRestricted>,
     action: SparseAction<S>,
     probability: f64,
     probability_lower: f64,
@@ -2192,14 +2223,19 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let terminal = self.model.terminal(time, state)?;
             finite(terminal.value)?;
             sparse_interval(terminal.value, terminal.error)?;
+            let error = sparse_error(terminal.error)?;
             self.nodes[index] = Some(SparseNode {
                 time,
                 state: state.clone(),
                 value: terminal.value,
-                error: sparse_error(terminal.error)?,
+                error,
                 choice: None,
                 actions: Vec::new(),
                 maximum_expected_reviews: 0.0,
+                restricted: Some(SparseRestricted {
+                    value: terminal.value,
+                    error,
+                }),
             });
             return Ok((index, None));
         }
@@ -2230,6 +2266,8 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 depth,
                 rank,
                 values: Vec::with_capacity(actions.len()),
+                restricted_values: Vec::with_capacity(actions.len()),
+                tracks_restricted: false,
                 remaining: actions.into_iter(),
                 current: None,
             }),
@@ -2266,7 +2304,15 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 if !probability.is_finite() || (probability - 1.0).abs() > 1e-12 {
                     return Err("sparse observable outcomes do not conserve probability".into());
                 }
+                let admitted = self
+                    .model
+                    .restricted_allows(frame.time, &frame.state, &action.id)?;
+                frame.tracks_restricted |= admitted.is_some();
                 frame.current = Some(SparseEvaluation {
+                    restricted: (admitted == Some(true)).then(|| SparseRestricted {
+                        value: 0.0,
+                        error: action.local_error,
+                    }),
                     error: sparse_error(action.local_error)?,
                     action,
                     probability,
@@ -2283,6 +2329,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 let value = finite(evaluated.value)?;
                 let reviews = finite(evaluated.reviews)?;
                 let (lower, upper) = sparse_interval(value, evaluated.error)?;
+                frame.restricted_values.push(evaluated.restricted);
                 frame.values.push(SparseActionValue {
                     id: evaluated.action.id,
                     value,
@@ -2331,6 +2378,22 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 child.value,
                 child.error,
             )?;
+            // The restricted policy follows the same successor with its own
+            // (restricted) continuation value.
+            current.restricted = match (current.restricted.take(), child.restricted.as_ref()) {
+                (Some(mut own), Some(next)) => {
+                    sparse_accumulate(
+                        &mut own.value,
+                        &mut own.error,
+                        mass,
+                        outcome.reward,
+                        next.value,
+                        next.error,
+                    )?;
+                    Some(own)
+                }
+                _ => None,
+            };
             sparse_accumulate_reviews(
                 &mut current.reviews,
                 outcome.probability,
@@ -2380,6 +2443,20 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             return Err(COMPUTE_DEADLINE.into());
         }
         self.depths[frame.index] = remaining_depth;
+        let restricted = if frame.tracks_restricted {
+            let admitted: Vec<&SparseRestricted> = frame.restricted_values.iter().flatten().collect();
+            admitted
+                .iter()
+                .max_by(|a, b| a.value.total_cmp(&b.value))
+                .map(|best| SparseRestricted {
+                    value: best.value,
+                    error: admitted
+                        .iter()
+                        .try_fold(0.0_f64, |bound, r| r.error.map(|e| bound.max(e))),
+                })
+        } else {
+            None
+        };
         self.nodes[frame.index] = Some(SparseNode {
             time: frame.time,
             state: frame.state,
@@ -2388,6 +2465,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             choice,
             actions: frame.values,
             maximum_expected_reviews,
+            restricted,
         });
         Ok(())
     }
