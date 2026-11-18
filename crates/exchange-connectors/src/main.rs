@@ -123,6 +123,20 @@ enum Mode {
         #[arg(long)]
         core_wal: Option<PathBuf>,
     },
+    /// Offline: anytime-valid prequential comparison of two model lineages
+    /// (learning logs with `prediction_scored` records) on the same real
+    /// observations, held out from --split-ns (Ville's inequality at --alpha).
+    #[cfg(feature = "offline-tools")]
+    ComparePrequential {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long)]
+        split_ns: u64,
+        #[arg(long, default_value_t = 0.01)]
+        alpha: f64,
+    },
     /// Offline and read-only: derive real own-order lifecycle evidence from
     /// the causal Core WAL. Never repairs the WAL, authenticates or sends.
     #[cfg(feature = "offline-tools")]
@@ -460,6 +474,7 @@ fn offline_command(command: &Mode) -> bool {
             | Mode::CalibrateRelease { .. }
             | Mode::ReleasePlan { .. }
             | Mode::ExportActionEvidence { .. }
+            | Mode::ComparePrequential { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
@@ -684,6 +699,22 @@ fn run_cli(cli: Cli) -> Result<()> {
                 },
             )?;
             write_json(&mut std::io::stdout().lock(), &capacity)
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::ComparePrequential {
+            model,
+            baseline,
+            split_ns,
+            alpha,
+        } => {
+            let comparison = exchange_connectors::prequential::compare(
+                model,
+                baseline,
+                *split_ns,
+                *alpha,
+                cli.maximum_bytes as u64,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &comparison)
         }
         #[cfg(feature = "offline-tools")]
         Mode::ExportActionEvidence {
