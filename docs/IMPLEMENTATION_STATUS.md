@@ -11,7 +11,13 @@
   2. 总误差证书：联合等待算子 `local_error` 仍为 None，`finite_operator_errors_complete` 为 false；连续到达积分、算子分裂、后验压缩、截断与终端误差未形成证书。
   3. 完整合法动作域：已有命令全排序、ACK 依赖 DAG、换侧 Cancel→Post、已识别 Reduce 和复核计划 δ=D/2^k；仍受已校准价量与模板支持限制，未来多波、一般跨订单依赖、多档多量完整覆盖未证。
   4. 候选外绝对 Q 上界：scope gap 为 Unknown，只能讨论已评估候选。
-  5. 同核随机路径风险：确定性包络与逐仓无跳跃段保证金律已接；成交时保证金转移、全仓、一般随机首次越界、强平、ADL、极端跳跃、未通知成交风险未闭合。
+  5. 同核随机路径风险：
+     - 已完成：确定性包络；逐仓无跳跃段保证金律（#159）；成交后由账户推送重新观测保证金（#164）；r 由 Engine 的 continuous_resources 强制连续（#169/#170）。
+     - 全仓不在合同内：`binance_account.rs` 在账户层强制要求 `marginType=ISOLATED` 且 `isAutoAddMargin=false`，全仓账户直接拒绝，所以不需要全仓律。
+     - 强平：逐仓且关闭自动追加保证金时，交易所强平最多吞掉该仓位的逐仓权益；强平只在保证金缓冲 ≤0 时触发，此时权益 ≤ 维持保证金。所以相对 mark 计价财富的强平损失 ∈ [0, MM(|q|·m)]。rooted window 的新增风险门控已要求所有可达分支 PathRiskStatus::Clear（不可能越界），所以被放行的动作路径上不存在强平。
+     - ADL 仍为 Unknown（`joint_adl_and_exit_branches`）：Binance 只公开了"保险基金不能接管时按排名自动减仓"，没有公开 ADL 的结算价格规则，不能定界其财富影响。
+     - 未闭合：一般随机首次越界（非确定性段）、极端跳跃、未通知成交的风险。
+  1c. 价值增长率 U：已认证（#166–#168，MATHEMATICAL_ACCEPTANCE §14）。东京真实发布上，`joint_window_continuation_rate` 已不在 Unknown 列表中。
   6. 完整 T 后处置 G_g：CancelPending/UNKNOWN、部分成交、失联、退出失败、延迟费用/Funding、强平/ADL 结局未完整建模。
   7. 真实动作预测与普通新增风险资格：缺真实自身订单的时间外验证、动作支持与置信范围。
   8. 后验与价值的完整迁移认证：任意缺失历史、表示/支持域变化下的活动订单、后验、风险资源与同 T/g 价值迁移未完成。
