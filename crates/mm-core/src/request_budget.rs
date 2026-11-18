@@ -471,6 +471,54 @@ impl RequestBudget {
         }
         Ok(())
     }
+    /// Read-only: how many more risk-increasing reservations of `costs`
+    /// the actual multi-window ledger (every possible server window, every
+    /// token bucket, the protection reserve, the throttle) admits at `time`.
+    /// Never refills beyond what the ledger proves; 0 when not ready.
+    pub fn admissible_count(&self, costs: &Costs, time: TimeRange) -> Result<u64> {
+        if !self.ready || costs.is_empty() {
+            return Ok(0);
+        }
+        let mut next = self.clone();
+        next.advance(time)?;
+        if time.lower_ms < next.blocked_until_ms {
+            return Ok(0);
+        }
+        let mut count = u64::MAX;
+        for (key, cost) in costs {
+            if *cost == 0 {
+                continue;
+            }
+            let reserve = next.protected.get(key).copied().unwrap_or(0);
+            if let Some(rule) = next.token_buckets.get(key) {
+                let state = next
+                    .token_states
+                    .get(key)
+                    .ok_or("token bucket baseline missing")?;
+                let tokens = state.credit_units / u128::from(rule.refill_period_ms.max(1));
+                let tokens = u64::try_from(tokens)
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(reserve);
+                count = count.min(tokens / cost);
+            }
+            for start in next.windows(key, time)? {
+                let used = next
+                    .usage
+                    .get(key)
+                    .and_then(|w| w.get(&start))
+                    .map(Usage::upper_bound)
+                    .transpose()?
+                    .unwrap_or(0);
+                let capacity = next
+                    .limits
+                    .get(key)
+                    .ok_or("cost dimension without a limit")?
+                    .capacity;
+                count = count.min(capacity.saturating_sub(used).saturating_sub(reserve) / cost);
+            }
+        }
+        Ok(if count == u64::MAX { 0 } else { count })
+    }
     pub fn reserve(
         &mut self,
         id: &str,
