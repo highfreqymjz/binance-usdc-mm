@@ -1287,6 +1287,11 @@ pub struct Report {
     /// Incomplete final records dropped on resume (core WAL, evidence WAL).
     pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
+    pub decision_shadow_no_send: bool,
+    pub compute_deadlines: u64,
+    /// Maximum receive-to-apply lag sampled on admitted ingress.
+    pub maximum_ingress_lag_ns: u64,
+    pub peak_rss_bytes: Option<u64>,
     pub records: u64,
     pub failures: u64,
     /// Public records dropped unjournaled: queued backlog of overloaded
@@ -2326,6 +2331,7 @@ pub(crate) fn run_stoppable(
     }
     drop(tx);
     let mut records = 0u64;
+    let mut maximum_ingress_lag_ns = 0u64;
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
@@ -2867,8 +2873,10 @@ pub(crate) fn run_stoppable(
                                     .map_err(|_| "service clock overflow")?,
                             )
                             .ok_or("service clock overflow")?;
-                        latency.record(Stage::IngressLag, now.saturating_sub(record.receive_ns));
-                        crate::stage_marks::begin_if_idle(now.saturating_sub(record.receive_ns));
+                        let ingress_lag = now.saturating_sub(record.receive_ns);
+                        maximum_ingress_lag_ns = maximum_ingress_lag_ns.max(ingress_lag);
+                        latency.record(Stage::IngressLag, ingress_lag);
+                        crate::stage_marks::begin_if_idle(ingress_lag);
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
                         if !record.kind.starts_with("private")
@@ -3413,6 +3421,10 @@ pub(crate) fn run_stoppable(
         Ok(Report {
             repaired_tails,
             clean_shutdown,
+            decision_shadow_no_send: decision_shadow,
+            compute_deadlines: session.compute_deadlines(),
+            maximum_ingress_lag_ns,
+            peak_rss_bytes: crate::runlog::peak_rss_bytes(),
             records,
             failures,
             shed_records: dropped,
