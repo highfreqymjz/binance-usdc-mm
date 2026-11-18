@@ -3300,8 +3300,11 @@ pub(crate) fn run_stoppable(
                 let _ = write_status(&status_path, engine.state());
             }
             {
+                // The failure latches; report it once, not every loop turn.
+                let already_failed = learning_failure.is_some();
                 if let Err(reason) =
                     flush_learning(&mut engine, &mut learning, &mut learning_failure, false)
+                    && !already_failed
                 {
                     if let Some(driver) = &mut driver {
                         driver.invalidate_pending();
