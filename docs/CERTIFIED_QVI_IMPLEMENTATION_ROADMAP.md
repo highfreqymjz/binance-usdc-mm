@@ -2,7 +2,7 @@
 
 > **权威实施合同 · 源码审查基线** `4c17feb700bee5e7f8ee118b7adc583940c34e3a`（2026-11-18 UTC）。开工必须先 fetch 最新 `main`；此 SHA 是本轮审计基线，不是对未来合并的保证。目标的经济/数学/权限定义仍以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；本文件给出从当前代码到 §16 的可执行顺序。与其他实施/历史快照冲突时，当前步骤及最新真实源码优先，由 #107 最终裁定，不通过文字修改经济授权。
 >
-> **当前结论：NOT READY FOR ORDINARY REAL MAKER.** 已合并 PR #180（共享 Full/Restricted 图）、#184（anytime 叶子）、#182（资本归一化的候选手数）、#187/#188（请求状态及真实单类命令准入）、#189（空仓安全零值和立即处置候选下界），以及 `4c17feb` 的 request-axis schema 修复；**没有**已证连续首达算子误差、Residual 上下界、真实完整 action scope、所有未来风险和统计经济资格，亦未测最新完整 Shadow 的 P99.9。
+> **当前结论：NOT READY FOR ORDINARY REAL MAKER.** 已合并 PR #180（共享 Full/Restricted 图）、#184（anytime 叶子）、#182（资本归一化的候选手数）、#187/#188（请求状态及真实单类命令准入）、#189（空仓安全零值和立即处置候选下界），以及 `e0db931` 的 request-axis schema 修复；**没有**已证连续首达算子误差、Residual 上下界、真实完整 action scope、所有未来风险和统计经济资格，亦未测最新完整 Shadow 的 P99.9。
 
 ## 0. 不改变的边界
 
@@ -22,7 +22,7 @@
 | `joint/wealth.rs` 单一自融资奖励编译器 | 可尝试解析消去**可预测、平方可积**库存下零期望连续 Mark 鞅项；不消除成交、条件跳跃、资金费、保证金首次越界 |
 | `hawkes::Memory::integrated_rate_enabled` 解析固定特征的指数强度 | Queue-Reactive baseline、隐藏状态、扩散以及真实观察路径仍必须用一致的 killed operator 处理 |
 | #182 `QuoteSizing::resolve_sizing` 从资本生成合法候选 `q_min·2^k` | 缺全整数区间价量联合搜索和不同资本下统计/风险支持 |
-| #187/#188/#189 + `4c17feb` request-axis/schema/per-kind 根准入 | 未来无 refill 不能充当真实安全策略的上界；每类命令时钟/请求成本须一致；保持真实多窗口 RequestBudget 权威 |
+| #187/#188/#189 + `e0db931` request-axis/schema/per-kind 根准入 | 未来无 refill 不能充当真实安全策略的上界；每类命令时钟/请求成本须一致；保持真实多窗口 RequestBudget 权威 |
 | `risk_actions_qualified()` 目前拒绝所有含普通新增风险的 Release | 必须由实质 common-domain future-economics verifier 替换，**不得硬编码 true** |
 | 东京 BTCUSDC 真实 Shadow 和 #191 定位后验分支超过 maximum_branches=64 | 10s/60s 图曾 >20万状态；#191 只增加定位信息，没有最新整条链路 P99.9 / Peak RSS，也不能丢失正质量 pending 事件 |
 
