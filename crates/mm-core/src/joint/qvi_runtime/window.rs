@@ -226,8 +226,11 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             let mut kept = Vec::with_capacity(actions.len());
             for action in actions {
                 let (base, _) = split_review(&action.id)?;
-                let needed = order_commands(self.artifact, state.known_mode, base) as f64;
-                if needed == 0.0 || needed <= remaining {
+                let (risk, total) = order_commands(self.artifact, state.known_mode, base);
+                // Commands that only lower risk are never refused here: they
+                // still consume units, so later risk is checked against what
+                // they leave.
+                if risk == 0 || total as f64 <= remaining {
                     kept.push(action);
                 }
             }
@@ -292,15 +295,17 @@ fn request_axis(artifact: &Artifact) -> Option<usize> {
         .position(|f| matches!(f, Feature::RemainingRequests))
         .map(|i| i + artifact.model.hidden_states - 1)
 }
-/// New or amended orders an action's executable template sends.
-fn order_commands(artifact: &Artifact, mode: usize, id: &str) -> usize {
-    artifact.execution.as_ref().map_or(0, |execution| {
+/// (new or amended orders, all commands) an action's executable template
+/// sends.
+fn order_commands(artifact: &Artifact, mode: usize, id: &str) -> (usize, usize) {
+    artifact.execution.as_ref().map_or((0, 0), |execution| {
         execution
             .templates
             .iter()
             .find(|t| t.mode == mode && t.action_id == id)
-            .map_or(0, |t| {
-                t.commands
+            .map_or((0, 0), |t| {
+                let risk = t
+                    .commands
                     .iter()
                     .filter(|c| {
                         matches!(
@@ -309,9 +314,85 @@ fn order_commands(artifact: &Artifact, mode: usize, id: &str) -> usize {
                                 | super::super::parametric::TemplateAction::Amend { .. }
                         )
                     })
-                    .count()
+                    .count();
+                (risk, t.commands.len())
             })
     })
+}
+/// Whether the no-new-risk value is exactly zero (§16): the posterior is
+/// resolved (every branch flat: no inventory, order, command, claim or
+/// unresolved notification), the release has the §14 structure (only own
+/// fills and reductions move wealth), and every mode reachable from it by a
+/// non-risk-adding action or any event is flat, with zero terminal, event,
+/// rate and intervention wealth. Then every no-new-risk policy, including g
+/// after T, keeps incremental wealth at 0, so V_safe(S) = 0 exactly.
+fn no_new_risk_value_is_zero(
+    artifact: &Artifact,
+    runtime: &JointRuntime,
+    policy: &WindowPolicy<'_>,
+    posterior: &JointPosterior,
+) -> Result<bool> {
+    use super::super::parametric::SideState;
+    if policy.bound.is_none() || !policy.exit().resolved(posterior)? {
+        return Ok(false);
+    }
+    let zero = |a: &super::super::belief_qvi::Affine| {
+        a.intercept == 0.0 && a.nonlinear.is_empty() && a.coefficients.iter().all(|v| *v == 0.0)
+    };
+    let mut queue: Vec<usize> = std::iter::once(posterior.known_mode)
+        .chain(posterior.branches.iter().map(|b| b.state.mode))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(m) = queue.pop() {
+        if !seen.insert(m) {
+            continue;
+        }
+        let catalog = runtime.law.catalog.get(m).ok_or(qvi::OUTSIDE_SUPPORT)?;
+        if catalog.inventory_lots != 0
+            || !catalog.commands.is_empty()
+            || !catalog.sides.iter().all(|(_, s)| matches!(s, SideState::Empty))
+        {
+            return Ok(false);
+        }
+        let mode = artifact.model.modes.get(m).ok_or(qvi::OUTSIDE_SUPPORT)?;
+        if !mode.terminal.iter().all(zero)
+            || mode
+                .resolved_boundary
+                .as_ref()
+                .is_some_and(|b| !b.iter().all(zero))
+        {
+            return Ok(false);
+        }
+        for flow in &mode.flows {
+            if artifact.adds_risk_offline(m, &flow.id)? {
+                continue;
+            }
+            if !flow.wealth_rate.iter().all(zero) || !flow.hidden_wealth.iter().flatten().all(zero)
+            {
+                return Ok(false);
+            }
+            let observations = flow
+                .observations
+                .iter()
+                .chain(flow.scheduled.iter().flat_map(|s| s.observations.iter()));
+            for observation in observations {
+                if !observation.wealth.iter().flatten().all(zero) {
+                    return Ok(false);
+                }
+                queue.push(observation.reset.mode);
+            }
+        }
+        for intervention in &mode.interventions {
+            if artifact.adds_risk_offline(m, &intervention.id)? {
+                continue;
+            }
+            if !zero(&intervention.wealth) {
+                return Ok(false);
+            }
+            queue.push(intervention.reset.mode);
+        }
+    }
+    Ok(true)
 }
 /// Exact Core admission of a root action's template at decision time: every
 /// command with its own kind's cost vector and purpose, in template order,
@@ -446,19 +527,30 @@ pub(super) fn decision(
         lower_ms: now_ms,
         upper_ms: now_ms,
     };
-    // The request axis is one scalar consumed by every new or amended order,
-    // so it carries min(H_place, H_amend): any mix of n <= that many posts
-    // and amends fits every ledger dimension (n · max(c_place, c_amend) per
-    // dimension), a conservative count when the two kinds' costs differ
-    // (#187). The root actions themselves are checked exactly below.
-    let mut headroom = u64::MAX;
-    for kind in ["place", "amend"] {
-        let count = match state.requests.command_costs.get(kind) {
-            Some(costs) => state.requests.budget.admissible_count(costs, now)?,
-            None => 0,
-        };
-        headroom = headroom.min(count);
+    // The request axis is one scalar consumed by every command. Its unit is
+    // the per-dimension maximum c̄ of the place/amend/cancel/reduce cost
+    // vectors, and its start the ledger's admissible count of c̄ with the
+    // risk-increasing reserve: any mix of n <= that many commands costs at
+    // most n · c̄ per dimension, so it fits (#187). Conservative when kinds
+    // differ, and no refill inside the window is assumed. The root actions
+    // themselves are checked exactly below.
+    let mut unit = crate::request_budget::Costs::new();
+    for kind in ["place", "amend", "cancel", "reduce"] {
+        if let Some(costs) = state.requests.command_costs.get(kind) {
+            for (dimension, cost) in costs {
+                let entry = unit.entry(dimension.clone()).or_insert(0);
+                *entry = (*entry).max(*cost);
+            }
+        }
     }
+    let headroom = if state.requests.command_costs.contains_key("place")
+        && state.requests.command_costs.contains_key("amend")
+        && state.requests.command_costs.contains_key("cancel")
+    {
+        state.requests.budget.admissible_count(&unit, now)?
+    } else {
+        0
+    };
     // The root carries the ledger's actual headroom on the request axis.
     let mut rooted = posterior.clone();
     if let Some(axis) = request_axis(artifact) {
@@ -488,59 +580,99 @@ pub(super) fn decision(
     // not attempted: at this model's price diffusion widths a recursive cell
     // cover to the window end exceeds every compute budget.
     let horizon = contract.dispose_until - time;
-    let mut certified_q: std::collections::BTreeMap<String, (f64, f64)> =
+    let mut certified_q: std::collections::BTreeMap<String, (Option<f64>, Option<f64>)> =
         std::collections::BTreeMap::new();
     let mut certified_safe_upper = None;
-    if let Some(bound) = bound
-        && let (Some(state_upper), Some(state_abs)) = (
+    let state_bounds = match bound {
+        Some(bound) => match (
             bound.upper(posterior, horizon)?,
             bound.absolute(posterior, horizon)?,
-        )
-    {
+        ) {
+            (Some(u), Some(a)) => Some((u, a)),
+            _ => None,
+        },
+        None => None,
+    };
+    if let Some((state_upper, _)) = state_bounds {
         certified_safe_upper = Some(state_upper);
-        let kernel = artifact.joint_kernel(runtime);
-        for action in &root.actions {
-            let (base, _) = split_review(&action.id)?;
-            let interval = if mode_is_flow(artifact, posterior.known_mode, base)? {
-                Some((-state_abs, state_upper))
-            } else {
-                let step = kernel.selected_action(time, horizon, posterior, base)?;
-                match step.outcomes.as_slice() {
-                    [outcome] => match (
-                        bound.upper(&outcome.state, horizon)?,
-                        bound.absolute(&outcome.state, horizon)?,
-                    ) {
-                        (Some(u), Some(a)) => Some((
-                            (outcome.reward - a).next_down(),
-                            (outcome.reward + u).next_up(),
-                        )),
-                        _ => None,
-                    },
-                    _ => None,
+    }
+    let kernel = artifact.joint_kernel(runtime);
+    for action in &root.actions {
+        let (base, _) = split_review(&action.id)?;
+        let interval = if mode_is_flow(artifact, posterior.known_mode, base)? {
+            state_bounds.map(|(upper, absolute)| (Some(-absolute), Some(upper)))
+        } else {
+            let step = kernel.selected_action(time, horizon, posterior, base)?;
+            match step.outcomes.as_slice() {
+                [outcome] => {
+                    let (mut lower, mut upper) = (None, None);
+                    if let Some(bound) = bound
+                        && let (Some(u), Some(a)) = (
+                            bound.upper(&outcome.state, horizon)?,
+                            bound.absolute(&outcome.state, horizon)?,
+                        )
+                    {
+                        lower = Some((outcome.reward - a).next_down());
+                        upper = Some((outcome.reward + u).next_up());
+                    }
+                    // Immediate-disposal coupling (#110 pairwise advantage):
+                    // taking this intervention and then running the fixed
+                    // disposal g at once (cancel, wait for every in-flight
+                    // command, reduceOnly IOC) is one lawful continuation,
+                    // so Q(S, a) >= r + J_g(S') − ε_g. It shares every
+                    // market path with the no-new-risk value and charges
+                    // only the order's own race fills and exit, never the
+                    // absolute Ū span. Usable only with a certified ε_g.
+                    if let Ok(disposal) =
+                        policy.disposal_value(time + outcome.duration, &outcome.state)
+                        && let Some(error) = disposal.error
+                    {
+                        let coupled = ((outcome.reward + disposal.value).next_down() - error)
+                            .next_down();
+                        if coupled.is_finite() {
+                            lower = Some(lower.map_or(coupled, |l: f64| l.max(coupled)));
+                        }
+                    }
+                    (lower.is_some() || upper.is_some()).then_some((lower, upper))
                 }
-            };
-            if let Some(interval) = interval {
-                certified_q.insert(action.id.clone(), interval);
+                _ => None,
             }
+        };
+        if let Some(interval) = interval {
+            certified_q.insert(action.id.clone(), interval);
         }
     }
     let certified_lower = |action: &qvi::SparseActionValue| {
-        action
-            .lower
-            .or_else(|| certified_q.get(&action.id).map(|c| c.0))
+        let operator = certified_q.get(&action.id).and_then(|c| c.0);
+        match (action.lower, operator) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     };
     let certified_upper = |action: &qvi::SparseActionValue| {
-        action
-            .upper
-            .or_else(|| certified_q.get(&action.id).map(|c| c.1))
+        let operator = certified_q.get(&action.id).and_then(|c| c.1);
+        match (action.upper, operator) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     };
-    let operator_certified = certified_q.len() == root.actions.len();
+    let operator_certified = root
+        .actions
+        .iter()
+        .all(|a| certified_q.get(&a.id).is_some_and(|c| c.0.is_some() && c.1.is_some()));
     let unidentified = artifact.has_unknown_value_error()
         || !operator_certified && (root.error.is_none() || safe_root.error.is_none());
-    let safe_upper = safe_root
-        .error
-        .map(|e| safe_root.value + e)
-        .or(certified_safe_upper);
+    // Exact no-new-risk value at a resolved flat state (MATHEMATICAL_ACCEPTANCE
+    // §16): no admissible no-new-risk policy can move wealth, so V_safe = 0.
+    let safe_zero = no_new_risk_value_is_zero(artifact, runtime, &policy, posterior)?;
+    let safe_upper = [
+        safe_root.error.map(|e| safe_root.value + e),
+        certified_safe_upper,
+        safe_zero.then_some(0.0),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by(f64::total_cmp);
     let mut eligible = Vec::new();
     for action in &root.actions {
         let risky =
@@ -702,7 +834,11 @@ pub(super) fn decision(
                 "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
             },
             format!(
-                "request headroom: each root action's commands are admitted exactly by the actual ledger at decision time (per-kind place/amend/cancel/reduce cost vectors and purposes); the window's request axis starts at min(H_place, H_amend) = {headroom} and each new/amended order consumes one, a conservative count; window refill and cancel/reduce consumption are not modelled, so later sends remain subject to the Core's admission"
+                "pairwise coupling (§16): a risk-adding intervention's certified lower bound is also max(·, r + J_g(S') − ε_g), the lawful policy that disposes by g at once; the no-new-risk value is exactly 0 at a resolved flat state ({}); a held flow (Keep) has no coupled lower bound until the certified first-arrival operator exists",
+                if safe_zero { "applied here" } else { "not applicable here" }
+            ),
+            format!(
+                "request headroom: each root action's commands are admitted exactly by the actual ledger at decision time (per-kind place/amend/cancel/reduce cost vectors and purposes); the window's request axis starts at {headroom} units of the per-dimension maximum place/amend/cancel/reduce cost vector and every command consumes one, a conservative count; refill inside the window is not credited, so later sends remain subject to the Core's admission"
             ),
             format!(
             "review plan chosen by the Bellman maximum among D/2^k >= {} s (D the maximum review); other lawful review times remain outside the evaluated scope",

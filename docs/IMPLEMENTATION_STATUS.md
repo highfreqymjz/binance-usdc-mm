@@ -14,7 +14,7 @@
     - 静默时间越过在途帧的竞态（#179）；
     - `consumed` 列表无界增长导致几分钟后停机（#181）；
     - 决策超出算力预算改为只影响这一次决策，记为 ComputeDeadline（#181）。
-  - 共享 Full/Restricted 稀疏图（#180）；资本归一化的数量域取代固定数量表（#182）。
+  - 共享 Full/Restricted 稀疏图（#180）；资本归一化的候选数量 q_min·2^k 取代固定数量表（#182）；它只是优先候选生成器，[q_min, q_max] 内其余整数手数未评估，不声称数量最优。
 - **东京实测（BTCUSDC，2 vCPU/1.9 GB）**：
   - 正式流水线 release-plan → calibrate → build → verify 可在目标机上完成：build 约 9 s/166 MB，verify 约 22 s/990 MB；verify 与 Shadow 同时运行会 OOM。
   - Shadow 能接入全部公开源并推进联合后验。
@@ -24,6 +24,7 @@
   1b. 价值增长率 U 的证明进度：已实现并认证 `hawkes::Memory::expected_events_upper`，即任意协变量与控制下 [W, W+τ] 的期望事件数 ≤ (I−B)⁻¹(cap·τ + Σ A·h/β)（簇表示 + 稳定性见证 w 的 Neumann 级数界，全程向上舍入）。未闭合的另一半：每个成交事件的财富 W_ij = v·lots·side·(m − p) 依赖订单价与 mark 的距离，模型中该距离（OU 边际 + 盘口/mark 差）没有确定上界且与强度相关，所以需要 Hawkes 二阶矩或经证明的支持域约束（例如在线强制的 |mark − touch| 上界及其在模型路径上的保持）。在此之前 `value_rate_upper` 保持 None。
   2. 总误差证书：联合等待算子 `local_error` 仍为 None，`finite_operator_errors_complete` 为 false；连续到达积分、算子分裂、后验压缩、截断与终端误差未形成证书。
   3. 完整合法动作域：已有命令全排序、ACK 依赖 DAG、换侧 Cancel→Post、已识别 Reduce 和复核计划 δ=D/2^k；仍受已校准价量与模板支持限制，未来多波、一般跨订单依赖、多档多量完整覆盖未证。
+  - 成对动作差（#110 A，MATHEMATICAL_ACCEPTANCE §16）：已解决的空仓状态下 V_safe = 0 精确成立；风险干预的下界再取 r + J_g(S′) − ε_g（立即处置耦合）。Keep vs Cancel 的耦合下界和成交后被动平仓仍为 Unknown，依赖认证首达算子。请求额度轴改为每条命令消耗一个“各类命令成本向量的逐维最大值”单位，撤单和减仓也计入（#187）。
   4. 候选外绝对 Q 上界：全合法域 scope gap 为 Unknown；`template_scope_upper` 只覆盖执行模板内的动作（#172），不得当作全域 scope gap。
   5. 同核随机路径风险：
      - 已完成：确定性包络；逐仓无跳跃段保证金律（#159）；成交后由账户推送重新观测保证金（#164）；r 由 Engine 的 continuous_resources 强制连续（#169/#170）。
