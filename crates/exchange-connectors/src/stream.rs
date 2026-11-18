@@ -213,6 +213,11 @@ pub struct Options {
     pub stop: Arc<AtomicBool>,
     /// Liveness bounds used by `run`.
     pub tuning: Tuning,
+    /// Receive stamp of a frame read but not yet handed to the service
+    /// (0: none in flight). The service never claims no-message silence at
+    /// or after an in-flight stamp, so a frame stamped before a silence
+    /// claim cannot arrive after it.
+    pub inflight: Option<Arc<AtomicU64>>,
 }
 /// Liveness and read-loop bounds of one stream worker.
 #[derive(Clone, Copy, Debug)]
@@ -905,12 +910,19 @@ pub fn run_with_clock(
                             backlog = true;
                             break;
                         }
+                        // The previous frame (if any) was already handed off.
+                        if let Some(inflight) = &options.inflight {
+                            inflight.store(0, Ordering::SeqCst);
+                        }
                         let message = match feed.read() {
                             Ok(message) => message,
                             Err(e) if network::pending(&e) => break,
                             Err(_) => return Err("websocket read failed".into()),
                         };
                         let receive_ns = clock()?;
+                        if let Some(inflight) = &options.inflight {
+                            inflight.store(receive_ns.max(1), Ordering::SeqCst);
+                        }
                         read += 1;
                         link.last_message = time.now();
                         match message {
