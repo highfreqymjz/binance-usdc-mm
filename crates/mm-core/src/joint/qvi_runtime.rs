@@ -2913,9 +2913,9 @@ impl Artifact {
     }
 
     /// Read-only same-K/T/g certification from the current reconciled
-    /// account and installed rooted-window state. This is independent of
-    /// Proposal/WAL replay: no recorded policy bound or readiness bit changes.
-    /// Neither an unavailable result nor a verifier error authorizes risk.
+    /// account and installed rooted-window state. Rooted decisions may use
+    /// the result for a matching command-free held flow. Neither an
+    /// unavailable result nor a verifier error authorizes risk.
     pub fn certify_rooted_online_bounds(
         &self,
         state: &EngineState,
