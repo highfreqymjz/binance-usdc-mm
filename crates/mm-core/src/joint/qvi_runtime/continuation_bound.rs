@@ -20,6 +20,7 @@
 //!    price) plus a bounded template offset.
 use super::*;
 use crate::joint::belief_qvi::{Affine, Nonlinear};
+use crate::joint::qvi::cell_enclosure::Interval;
 
 /// The certified constants of the proof, extracted from the model.
 #[derive(Debug, Clone)]
@@ -566,9 +567,12 @@ impl ContinuationBound {
         if !tau.is_finite() || tau < 0.0 {
             return Err("invalid continuation bound horizon".into());
         }
-        let mut total = 0.0f64;
-        let mut mass = 0.0f64;
+        let mut total = Interval::point(0.0);
+        let mut mass = Interval::point(0.0);
         for branch in &state.branches {
+            if !branch.mass.is_finite() || branch.mass < 0.0 {
+                return Err("invalid posterior mass in continuation bound".into());
+            }
             let bound = if absolute {
                 self.branch_abs(&branch.state.coordinates, tau)?
             } else {
@@ -577,12 +581,16 @@ impl ContinuationBound {
             let Some(value) = bound else {
                 return Ok(None);
             };
-            total = (total + (branch.mass * value).next_up()).next_up();
-            mass += branch.mass;
+            let weight = Interval::point(branch.mass);
+            total = total.add(weight.mul(Interval::point(value))?)?;
+            mass = mass.add(weight)?;
         }
-        if !(mass > 0.0) {
+        if mass.upper <= 0.0 {
             return Err("empty posterior".into());
         }
-        Ok(Some((total / mass).next_up()))
+        if mass.lower <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(total.div_positive(mass)?.upper))
     }
 }
