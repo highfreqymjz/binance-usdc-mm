@@ -68,6 +68,31 @@ pub enum Fact {
         countdown_ms: u64,
     },
 }
+/// Configured bounds used by both the write driver and root admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountingTimePolicy {
+    pub uncertainty_ms: u64,
+    pub admission_ms: u64,
+    pub timeout_ms: u64,
+}
+impl AccountingTimePolicy {
+    pub fn range(self, wall_ms: u64) -> crate::Result<crate::request_budget::TimeRange> {
+        if self.uncertainty_ms == 0 || self.timeout_ms == 0 || self.admission_ms < self.timeout_ms {
+            return Err("invalid request accounting time policy".into());
+        }
+        Ok(crate::request_budget::TimeRange {
+            lower_ms: wall_ms
+                .checked_sub(self.uncertainty_ms)
+                .ok_or("server interval underflow")?,
+            upper_ms: wall_ms
+                .checked_add(self.uncertainty_ms)
+                .and_then(|time| time.checked_add(self.admission_ms))
+                .and_then(|time| time.checked_add(self.timeout_ms))
+                .ok_or("server interval overflow")?,
+        })
+    }
+}
+
 /// Verified official response metadata. Unknown validity stays unknown; this
 /// record alone never grants model qualification or account authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,10 +105,84 @@ pub struct AuthorityObservation {
     pub wall_time_ns: Option<u64>,
     pub valid_until_ns: Option<u64>,
     pub clock_offset_ms: Option<(i64, i64)>,
+    /// Present on clock proofs issued by the write driver's clock monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting_time_policy: Option<AccountingTimePolicy>,
     /// Actual exchangeInfo limits, keyed by their response-header dimension.
     /// Required current schema field; an empty map conveys no rate authority.
     pub rate_limits: BTreeMap<String, crate::request_budget::Limit>,
 }
+impl AuthorityObservation {
+    /// Conservative hull from current admission to the last dispatch under
+    /// this proof. Core callers must also reject a latched endpoint fault.
+    pub fn request_accounting_range(
+        &self,
+        now_ns: u64,
+    ) -> Option<crate::request_budget::TimeRange> {
+        if self.endpoint != "/fapi/v1/time" {
+            return None;
+        }
+        let valid_until = self.valid_until_ns?;
+        let elapsed = now_ns.checked_sub(self.receive_ns)?;
+        if now_ns >= valid_until {
+            return None;
+        }
+        let policy = self.accounting_time_policy?;
+        let (lower, upper) = self.clock_offset_ms?;
+        let uncertainty = i64::try_from(policy.uncertainty_ms).ok()?;
+        if lower < -uncertainty || upper > uncertainty || lower > upper {
+            return None;
+        }
+        let wall = self.wall_time_ns?;
+        // The anchor is millisecond-quantized. Cover its rounding and the
+        // monotonic-to-wall conversion rounding before applying driver bounds.
+        let current_wall_ms = wall.checked_add(elapsed)? / 1_000_000;
+        let last_wall_ms = wall.checked_add(valid_until.checked_sub(self.receive_ns)?)? / 1_000_000;
+        let earliest = policy.range(current_wall_ms.checked_sub(2)?).ok()?;
+        let latest = policy.range(last_wall_ms.checked_add(2)?).ok()?;
+        Some(crate::request_budget::TimeRange {
+            lower_ms: earliest.lower_ms,
+            upper_ms: latest.upper_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod request_accounting_tests {
+    use super::*;
+    use crate::request_budget::TimeRange;
+
+    #[test]
+    fn clock_proof_covers_send_and_rejects_missing_or_stale_authority() {
+        let mut proof = AuthorityObservation {
+            endpoint: "/fapi/v1/time".into(),
+            evidence_hash: String::new(),
+            contract_sha256: String::new(),
+            receive_ns: 100_000_000,
+            wall_time_ns: Some(9_900_000_000),
+            valid_until_ns: Some(200_000_000),
+            clock_offset_ms: Some((-2, 3)),
+            accounting_time_policy: Some(AccountingTimePolicy {
+                uncertainty_ms: 5,
+                admission_ms: 70,
+                timeout_ms: 30,
+            }),
+            rate_limits: BTreeMap::new(),
+        };
+        assert_eq!(
+            proof.request_accounting_range(190_000_000),
+            Some(TimeRange {
+                lower_ms: 9_983,
+                upper_ms: 10_107
+            }),
+        );
+        assert_eq!(proof.request_accounting_range(99_999_999), None);
+        assert_eq!(proof.request_accounting_range(200_000_000), None);
+        proof.accounting_time_policy = None;
+        assert_eq!(proof.request_accounting_range(190_000_000), None);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicGap {

@@ -1324,6 +1324,7 @@ impl Session {
             wall_time_ns,
             valid_until_ns,
             clock_offset_ms,
+            accounting_time_policy: None,
             rate_limits,
         };
         self.canonical(

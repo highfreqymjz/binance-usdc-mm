@@ -289,6 +289,7 @@ fn delayed_authority_preserves_receipt_and_ttl_without_reversing_core_clock() {
         wall_time_ns: Some(100),
         valid_until_ns: Some(150),
         clock_offset_ms: Some((0, 1)),
+        accounting_time_policy: None,
         rate_limits: Default::default(),
     };
     state

@@ -510,6 +510,7 @@ fn reconciled(s: &mut State, position_equity: Option<i128>) {
             wall_time_ns: Some(0),
             valid_until_ns: Some(10),
             clock_offset_ms: Some((0, 0)),
+            accounting_time_policy: None,
             rate_limits: BTreeMap::new(),
         },
     );
