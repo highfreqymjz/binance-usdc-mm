@@ -2366,6 +2366,8 @@ pub struct PendingCommandCompletion {
 pub struct PendingNotification {
     pub event: usize,
     pub phase: usize,
+    /// Diagnostic physical occurrence time. Delivery uses the current phase,
+    /// with age represented by that phase rather than this historical stamp.
     pub occurred_at: f64,
     pub public_range: Option<(u64, u64)>,
     pub public_received: bool,
@@ -3918,15 +3920,39 @@ fn compact_joint_branches(branches: &mut Vec<JointBranch>, maximum: usize) -> Re
         branch.pending.retain(pending_notification_unresolved);
         let mass = branch.mass;
         branch.mass = 1.0;
+        // The phase-type delivery kernel is memoryless conditional on phase.
+        // Keep a valid representative timestamp in the stored branch, but
+        // exclude historical timestamps from this equivalence test.
+        let occurred_at: Vec<_> = branch
+            .pending
+            .iter_mut()
+            .map(|pending| std::mem::replace(&mut pending.occurred_at, 0.0))
+            .collect();
         let key = serde_json::to_vec(&branch).map_err(|e| e.to_string())?;
         if let Some(existing) = merged.get_mut(&key) {
             existing.mass += mass;
+            if !existing.mass.is_finite() {
+                return Err("joint branch mass overflow".into());
+            }
+            for (pending, timestamp) in existing.pending.iter_mut().zip(occurred_at) {
+                pending.occurred_at = pending.occurred_at.min(timestamp);
+            }
         } else {
             branch.mass = mass;
+            for (pending, timestamp) in branch.pending.iter_mut().zip(occurred_at) {
+                pending.occurred_at = timestamp;
+            }
             merged.insert(key, branch);
         }
         if merged.len() > maximum {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
+            return Err(format!(
+                "{}: belief_qvi:{}: distinct posterior branches {} exceed limit {}",
+                qvi::COMPUTE_DEADLINE,
+                line!(),
+                merged.len(),
+                maximum,
+            )
+            .into());
         }
     }
     *branches = merged.into_values().collect();
@@ -5257,6 +5283,73 @@ pub struct FiniteJointGeneratorRow {
     pub operating_rate: f64,
     pub rates: Vec<FiniteJointRate>,
 }
+/// Versioned point evaluation of the existing observable joint generator.
+pub trait JointGeneratorOnPotential {
+    fn generator_on_potential(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        potential: &dyn Fn(&JointPosterior) -> Result<Option<JointPotentialAtState>>,
+    ) -> Result<Option<JointGeneratorEvaluation>>;
+}
+
+pub struct JointPotentialAtState {
+    pub value: qvi::cell_enclosure::Interval,
+    pub time_derivative: qvi::cell_enclosure::Interval,
+}
+
+pub struct JointGeneratorEvaluation {
+    pub kernel_version: String,
+    pub reward_rate: qvi::cell_enclosure::Interval,
+    pub potential_rate: qvi::cell_enclosure::Interval,
+    pub residual_rate: qvi::cell_enclosure::Interval,
+}
+
+impl JointGeneratorOnPotential for JointKernel<'_> {
+    fn generator_on_potential(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        potential: &dyn Fn(&JointPosterior) -> Result<Option<JointPotentialAtState>>,
+    ) -> Result<Option<JointGeneratorEvaluation>> {
+        use qvi::cell_enclosure::Interval;
+
+        // Path and budget resources can evolve even when market coordinates
+        // have zero drift. This row certifies only the fixed-resource domain.
+        if self.law.path_risk.is_some()
+            || !self.model.risk_budgets.is_empty()
+            || !self.observation.clock_axes.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(row) = self.finite_generator_row(state, flow)? else {
+            return Ok(None);
+        };
+        let Some(source) = potential(state)? else {
+            return Ok(None);
+        };
+        source.value.validate()?;
+        source.time_derivative.validate()?;
+        let mut reward_rate = Interval::point(row.operating_rate);
+        reward_rate.validate()?;
+        let mut potential_rate = source.time_derivative;
+        for transition in row.rates {
+            let Some(next) = potential(&transition.state)? else {
+                return Ok(None);
+            };
+            let rate = Interval::point(transition.rate);
+            reward_rate = reward_rate.add(rate.mul(Interval::point(transition.reward))?)?;
+            potential_rate = potential_rate.add(rate.mul(next.value.sub(source.value)?)?)?;
+        }
+        Ok(Some(JointGeneratorEvaluation {
+            kernel_version: qvi::SparseInformationModel::version(self)?,
+            reward_rate,
+            potential_rate,
+            residual_rate: potential_rate.add(reward_rate)?,
+        }))
+    }
+}
+
 impl JointKernel<'_> {
     /// Extract a genuine fixed-coordinate CTMC row, never rates inferred
     /// from Euler probabilities. Hidden executions, pending deliveries,
@@ -5277,6 +5370,7 @@ impl JointKernel<'_> {
             || state.known_mode != branch.state.mode
             || state.known_coordinates != branch.state.coordinates
             || state.known_order_keys != branch.order_keys
+            || state.known_commands != branch.commands
         {
             return Ok(None);
         }
@@ -5406,8 +5500,8 @@ impl JointKernel<'_> {
     }
 
     /// Replay deduplication records do not affect the value transition law.
-    /// Pending notification identifiers, quantities and ages remain sufficient
-    /// state: removing them could merge economically distinct information.
+    /// Retain the full representative pending records for compatibility with
+    /// persisted value keys, including their diagnostic timestamps.
     pub fn value_state_key(&self, state: &JointPosterior) -> Result<String> {
         let mut value = state.clone();
         value.consumed.clear();
@@ -7185,7 +7279,6 @@ mod joint_notification_invariants {
                             filled_lots: i,
                             pending: OrderPending::Resting,
                             reduce_only: false,
-                            gap_ticks: 0,
                         }
                     },
                 )],
@@ -7294,14 +7387,12 @@ mod joint_notification_invariants {
             filled_lots: 0,
             pending: OrderPending::Resting,
             reduce_only: false,
-            gap_ticks: 0,
         };
         let cancel = SideState::Order {
             total_lots: 2,
             filled_lots: 0,
             pending: OrderPending::Cancel(CommandStatus::Prepared),
             reduce_only: false,
-            gap_ticks: 0,
         };
         let command = |index| CatalogCommand {
             action: CatalogCommandAction::Cancel {
@@ -7537,7 +7628,6 @@ mod joint_notification_invariants {
                 new_total_lots: 1,
             },
             reduce_only: false,
-            gap_ticks: 0,
         };
         law.catalog[0].commands = vec![descriptor.clone()];
         law.catalog[1].sides[0].1 = SideState::Empty;
@@ -8811,7 +8901,6 @@ mod joint_notification_invariants {
             filled_lots: 0,
             pending,
             reduce_only: true,
-            gap_ticks: 0,
         };
         law.catalog[1].inventory_lots = -1;
         law.catalog[1].sides[0].1 = SideState::Order {
@@ -8819,7 +8908,6 @@ mod joint_notification_invariants {
             filled_lots: 1,
             pending,
             reduce_only: true,
-            gap_ticks: 0,
         };
         law.catalog[2].inventory_lots = -2 + filled;
         let mut orphan = law.catalog[2].clone();
@@ -9804,6 +9892,51 @@ mod joint_notification_invariants {
         }));
     }
     #[test]
+    fn compaction_quotients_only_diagnostic_pending_timestamps() {
+        let (_, _, prior, _) = fixture();
+        let mut early = prior.branches[0].clone();
+        early.mass = 0.25;
+        early.pending.push(PendingNotification {
+            event: 0,
+            phase: 0,
+            occurred_at: 0.125,
+            public_range: None,
+            public_received: false,
+            public_lost: false,
+            completion: None,
+            fills: vec![],
+        });
+        let mut late = early.clone();
+        late.mass = 0.75;
+        late.pending[0].occurred_at = 0.25;
+        let mut compact = vec![late.clone(), early.clone()];
+        compact_joint_branches(&mut compact, 1).unwrap();
+        assert_eq!(compact[0].mass, 1.0);
+        assert_eq!(compact[0].pending[0].occurred_at, 0.125);
+
+        for distinct in [
+            {
+                let mut changed = late.clone();
+                changed.pending[0].phase = 1;
+                changed
+            },
+            {
+                let mut changed = late.clone();
+                changed.state.coordinates[0] += 1.0;
+                changed
+            },
+            {
+                let mut changed = late;
+                changed.accrued_wealth += 1.0;
+                changed
+            },
+        ] {
+            let error = compact_joint_branches(&mut vec![early.clone(), distinct], 1).unwrap_err();
+            assert!(qvi::compute_deadline(&error));
+        }
+    }
+
+    #[test]
     fn finite_generator_extracts_actual_rates_and_rejects_hidden_motion() {
         let (mut model, mut law, prior, propagation) = fixture();
         let map = JointObservationMap {
@@ -9874,6 +10007,34 @@ mod joint_notification_invariants {
             prior.known_coordinates
         );
         assert!(row.rates[0].state.known_order_keys[0].is_none());
+        use qvi::cell_enclosure::Interval;
+        let evaluation = kernel
+            .generator_on_potential(&prior, "wait", &|state| {
+                Ok(Some(JointPotentialAtState {
+                    value: Interval::point(if state.known_mode == 2 { 11.0 } else { 4.0 }),
+                    time_derivative: Interval::point(1.0),
+                }))
+            })
+            .unwrap()
+            .unwrap();
+        for (interval, expected) in [
+            (evaluation.reward_rate, 17.0),
+            (evaluation.potential_rate, 15.0),
+            (evaluation.residual_rate, 32.0),
+        ] {
+            assert!(interval.lower <= expected && expected <= interval.upper);
+        }
+        assert!(
+            kernel
+                .generator_on_potential(&prior, "wait", &|state| {
+                    Ok((state.known_mode == 0).then_some(JointPotentialAtState {
+                        value: Interval::point(0.0),
+                        time_derivative: Interval::point(0.0),
+                    }))
+                })
+                .unwrap()
+                .is_none()
+        );
         let action = kernel.wait_action(&prior, "wait", 0.01).unwrap();
         let expected: f64 = action
             .outcomes
