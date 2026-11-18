@@ -4921,6 +4921,29 @@ pub struct DecisionErrorReport {
 }
 
 impl DecisionErrorReport {
+    /// Root of the branch-and-bound over the lawful action set A(S) (#110 B):
+    /// with one group G = A(S) and a certified U(G) >= sup_a Q(S, a) (an
+    /// upper bound on the value of every admissible policy from S), the
+    /// out-of-candidate gap is at most max(U(G) − L_best, 0). It is a real,
+    /// possibly loose, bound; it never claims the chosen action is optimal.
+    pub(crate) fn bound_scope(&mut self, lawful_upper: f64) -> Result<()> {
+        if !lawful_upper.is_finite() {
+            return Err("nonfinite lawful-action upper bound".into());
+        }
+        let Some(lower) = self.chosen_executable_lower else {
+            return Ok(());
+        };
+        let gap = cell_enclosure::Interval::point(lawful_upper)
+            .sub(cell_enclosure::Interval::point(lower))?
+            .upper
+            .max(0.0)
+            .next_up();
+        if !gap.is_finite() {
+            return Err("scope gap bound overflow".into());
+        }
+        self.scope_gap = Some(gap);
+        Ok(())
+    }
     pub(crate) fn from_bounds(
         continuation: DecisionContinuation,
         candidates: Vec<DecisionCandidateBound>,
