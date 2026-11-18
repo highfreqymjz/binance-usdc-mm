@@ -4418,7 +4418,7 @@ impl Model {
         for branch in &prior.branches {
             // One notification out of the unnotified Poisson measure.
             let mut arrived = branch.clone();
-            if let Some(mean) = arrived.unnotified_arrive(label) {
+            if let Some(mean) = arrived.unnotified_arrive(label)? {
                 let weights: Vec<_> = law
                     .delivery
                     .hypotheses
@@ -5823,7 +5823,7 @@ impl JointKernel<'_> {
             let probabilities = branch.theta.probabilities()?;
             for label in branch.unnotified.iter().map(|u| u.label.as_str()) {
                 let mut arrived = branch.clone();
-                let Some(mean) = arrived.unnotified_arrive(label) else {
+                let Some(mean) = arrived.unnotified_arrive(label)? else {
                     continue;
                 };
                 let weights: Vec<_> = self

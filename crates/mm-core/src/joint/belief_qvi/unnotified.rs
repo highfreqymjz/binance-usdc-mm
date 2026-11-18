@@ -17,10 +17,18 @@
 //!   notification of k:    likelihood ν m_k;  x += C_k / m_k;  m_k, C_k unchanged
 //! These are the exact conditional updates of an M/M/∞ in-flight count with
 //! Poisson arrivals (thinning under silence; a size-biased Poisson minus the
-//! departed item is the same Poisson). What is projected: arrivals inside a
-//! branch are taken as Poisson at the branch's mean rates, so the feedback
-//! of an in-flight event on later rates enters through the mean only, and
-//! the coordinate covariance created by the random count is not carried.
+//! departed item is the same Poisson).
+//!
+//! What is exact and what is projected. The Hawkes intensity is linear in
+//! the memory (`hawkes::Memory::rates`: baseline(features) + Σ A·h), so the
+//! unconditional mean memory and mean rates are exact in the memory. The
+//! projection is in the conditioning: the true in-flight counts are
+//! clustered, not independent Poisson, so the exact arrival update is
+//! Cov(x, N_k)/E[N_k] and exceeds C_k/m_k, and the exact silence update is
+//! correspondingly larger. This filter therefore under-reacts to bursts; the
+//! size of that error is Unknown. The coordinate covariance created by the
+//! random count is not carried, and a seed starts with an empty measure
+//! (a transient of about one delivery time).
 //! Events with fills, completions, order or mode changes, wealth, guards on
 //! a changed order state, or a phase-type delay stay discrete pending items.
 use super::*;
@@ -129,20 +137,38 @@ impl JointBranch {
     /// One notification of `label` arrived: the departed event is one more
     /// than the Poisson count, so the coordinates gain one mean contribution.
     /// Returns the in-flight mean (the likelihood factor besides ν).
-    pub(super) fn unnotified_arrive(&mut self, label: &str) -> Option<f64> {
-        let index = self
+    ///
+    /// The measure was accumulated at one hypothesis' rates, so the branch
+    /// must be a point on theta: with several hypotheses of positive mass
+    /// one shared mean would be the wrong conditional mean for each of them.
+    pub(super) fn unnotified_arrive(&mut self, label: &str) -> Result<Option<f64>> {
+        let Ok(index) = self
             .unnotified
             .binary_search_by(|u| u.label.as_str().cmp(label))
-            .ok()?;
+        else {
+            return Ok(None);
+        };
         let entry = &self.unnotified[index];
         if !(entry.mean > 0.0) {
-            return None;
+            return Ok(None);
+        }
+        if self
+            .theta
+            .probabilities()?
+            .iter()
+            .filter(|p| **p > 0.0)
+            .count()
+            != 1
+        {
+            return Err(
+                "unnotified public measure on a branch with several theta hypotheses".into(),
+            );
         }
         let mean = entry.mean;
         for (axis, contribution) in entry.contribution.clone() {
             self.state.coordinates[axis] += contribution / mean;
         }
-        Some(mean)
+        Ok(Some(mean))
     }
     pub(super) fn unnotified_total(&self) -> f64 {
         self.unnotified.iter().map(|u| u.mean).sum()
