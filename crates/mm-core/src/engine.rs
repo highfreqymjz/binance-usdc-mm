@@ -5956,12 +5956,20 @@ impl Engine {
                                 && frame
                                     .facts
                                     .iter()
-                                    .any(|fact| matches!(fact, crate::input::Fact::OfficialMark(_)))
+                                    .any(|fact| match fact {
+                                        crate::input::Fact::OfficialMark(mark) => {
+                                            crate::learning::duplicate_mark_changes_labels(
+                                                &reconstructed,
+                                                mark,
+                                            )
+                                        }
+                                        _ => false,
+                                    })
                         }
                         _ => false,
                     };
                     if old_derivation_affected {
-                        return Err("learning archive predates the current markout derivation; rebuild it from canonical WAL".into());
+                        return Err("learning archive lacks evidence of the markout derivation version; verify or replace the archive using a versioned storage contract".into());
                     }
                 }
                 let records = crate::learning::records(before, event, after, &mut reconstructed);

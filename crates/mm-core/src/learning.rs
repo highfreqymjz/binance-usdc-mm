@@ -31,6 +31,22 @@ pub struct PendingMarkout {
     pub remaining: Vec<u64>,
 }
 
+/// Whether replaying a duplicate mark under the former derivation would
+/// have emitted or invalidated a pending horizon.
+pub(crate) fn duplicate_mark_changes_labels(
+    pending: &[PendingMarkout],
+    mark: &crate::facts::OfficialMark,
+) -> bool {
+    pending.iter().any(|entry| {
+        entry.remaining.iter().any(|horizon| {
+            horizon
+                .checked_mul(1_000_000_000)
+                .and_then(|delay| entry.filled_ns.checked_add(delay))
+                .is_none_or(|due| mark.receive_ns >= due)
+        })
+    })
+}
+
 /// The records of one committed event (`before` → `after`).
 pub fn records(
     before: &State,
