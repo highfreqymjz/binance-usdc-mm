@@ -15,6 +15,8 @@ mod evolution;
     reason = "owner-local operator pending the frozen consumer contract"
 )]
 mod first_arrival;
+mod gaussian;
+pub use gaussian::BranchCovariance;
 mod path_risk;
 mod posterior;
 use posterior::{JointBranchMeasure, compact_joint_branches};
@@ -2421,6 +2423,11 @@ pub struct JointBranch {
     pub order_priority: Vec<Option<u64>>,
     pub next_priority: u64,
     pub accrued_wealth: f64,
+    /// Conditional covariance of the linear-Gaussian coordinates, whose
+    /// conditional mean is in `state.coordinates` (`gaussian`). None: every
+    /// coordinate is a point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covariance: Option<BranchCovariance>,
 }
 fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     let probabilities = theta.probabilities()?;
@@ -2980,6 +2987,7 @@ impl Model {
                 order_priority: execution.order_priority,
                 next_priority: execution.next_priority,
                 accrued_wealth: 0.0,
+                covariance: None,
             }],
             consumed: vec![],
             confirmed_fills: vec![],
@@ -3046,6 +3054,12 @@ impl Model {
             }
             if !b.mass.is_finite() || b.mass <= 0.0 || !b.accrued_wealth.is_finite() {
                 return Err("invalid joint branch probability or wealth".into());
+            }
+            if let Some(covariance) = &b.covariance {
+                covariance.validate(self.hidden_states - 1, self.dimension)?;
+                if law.path_risk.is_some() {
+                    return Err("Gaussian joint branch under a path-risk contract".into());
+                }
             }
             if b.pending.len() > law.maximum_pending {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
@@ -3378,6 +3392,7 @@ impl Model {
             .ok_or("joint physical mark missing")?;
         let mut base = self.joint_point(b, j, mass)?;
         base.state = mark.reset.apply(&base.state)?;
+        base.transform_covariance(&mark.reset)?;
         let mut p = vec![0.0; self.hidden_states];
         p[j] = 1.0;
         base.set_theta(ThetaMeasure::new(p)?)?;
@@ -3995,7 +4010,16 @@ impl Model {
         dt: f64,
         end: f64,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches);
+        let mut measure = JointBranchMeasure::with_moment_axes(
+            law.maximum_branches,
+            match prior.branches.first() {
+                Some(branch) if law.path_risk.is_none() => gaussian::moment_axes(
+                    self.joint_flow(&branch.state, flow)?,
+                    self.hidden_states - 1,
+                ),
+                _ => Vec::new(),
+            },
+        );
         self.accumulate_joint_silence(law, prior, flow, dt, end, &mut measure)?;
         let mut result = prior.with_branches(measure.into_branches());
         result.time = end;
@@ -4471,6 +4495,7 @@ impl Model {
                         }
                         let mut next = self.joint_point(branch, j, mass)?;
                         next.state = mark.reset.apply(&next.state)?;
+                        next.transform_covariance(&mark.reset)?;
                         transport_other_orders(
                             law,
                             branch.state.mode,
@@ -4974,6 +4999,7 @@ impl Model {
             let wealth_delta = action.wealth.at(&branch.state.coordinates)?;
             branch.accrued_wealth += wealth_delta;
             branch.state = destination;
+            branch.transform_covariance(&action.reset)?;
             branch.transport_priority(&source, &binding.destination_slots)?;
             branch.initialize_intervention_commands(
                 law,
@@ -5472,6 +5498,7 @@ impl JointKernel<'_> {
             let mut next = state.clone();
             let physical = &mut next.branches[0];
             physical.state = mark.reset.apply(&branch.state)?;
+            physical.transform_covariance(&mark.reset)?;
             transport_other_orders(self.law, branch.state.mode, flow, &mark.label, physical)?;
             next.known_mode = physical.state.mode;
             next.known_coordinates = physical.state.coordinates.clone();
@@ -5749,6 +5776,7 @@ impl JointKernel<'_> {
                         }
                         let mut next = self.model.joint_point(branch, j, mass)?;
                         next.state = mark.reset.apply(&next.state)?;
+                        next.transform_covariance(&mark.reset)?;
                         transport_other_orders(
                             self.law,
                             branch.state.mode,
@@ -6148,7 +6176,7 @@ impl JointKernel<'_> {
                 .observation
                 .axes_for_source(self.model, &destination, &observation)?;
             for (coordinates, mut posterior) in
-                self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?
+                self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?.0
             {
                 // Receipt time belongs to the observable sigma-field. Keep
                 // different first-arrival times distinct in alpha extraction.
@@ -6238,13 +6266,17 @@ impl JointKernel<'_> {
         }
         self.observation
             .advance_known_clocks(self.model, &mut endpoint, flow, dt)?;
-        let mut groups = self.diffusion_raw_for_axes(&endpoint, flow, dt, &axes, observed)?;
+        let (mut groups, density_scale) =
+            self.diffusion_raw_for_axes(&endpoint, flow, dt, &axes, observed)?;
         let (_, mut next) = groups.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
         if !groups.is_empty() {
             return Err("received coordinates select more than one observation group".into());
         }
         let mass = normalize_joint(&mut next)?;
-        if mass > 1.0 + 1e-10 {
+        // A point match is a probability; a Gaussian receipt is a density
+        // (scale 0 means every received coordinate was a point).
+        let density = density_scale.filter(|scale| *scale != 0.0);
+        if density.is_none() && mass > 1.0 + 1e-10 {
             return Err("finite joint observation probability exceeds one".into());
         }
         for (axis, value) in observed {
@@ -6255,7 +6287,10 @@ impl JointKernel<'_> {
         Ok(JointTransition {
             expected_wealth: joint_wealth(&next),
             posterior: next,
-            log_likelihood: mass.min(1.0).ln(),
+            log_likelihood: match density {
+                Some(scale) => mass.ln() + scale,
+                None => mass.min(1.0).ln(),
+            },
             error: None,
         })
     }
@@ -6268,7 +6303,7 @@ impl JointKernel<'_> {
         axes: &[usize],
     ) -> Result<Vec<(f64, JointPosterior)>> {
         let mut result = Vec::new();
-        for (_, mut posterior) in self.diffusion_raw_for_axes(state, flow, dt, axes, &[])? {
+        for (_, mut posterior) in self.diffusion_raw_for_axes(state, flow, dt, axes, &[])?.0 {
             let probability = normalize_joint(&mut posterior)?;
             self.model.validate_joint(self.law, &posterior)?;
             result.push((probability, posterior));
@@ -6286,7 +6321,7 @@ impl JointKernel<'_> {
         dt: f64,
         axes: &[usize],
         receipt: &[(usize, f64)],
-    ) -> Result<Vec<(Vec<u64>, JointPosterior)>> {
+    ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<f64>)> {
         if !dt.is_finite() || dt < 0.0 {
             return Err("invalid finite joint diffusion interval".into());
         }
@@ -6296,13 +6331,13 @@ impl JointKernel<'_> {
         let prefix = self.model.hidden_states - 1;
         let n = self.model.dimension;
         let mut groups = std::collections::BTreeMap::<Vec<u64>, JointBranchMeasure>::new();
-        let mut accept = |branch: JointBranch| -> Result<()> {
-            if receipt
-                .iter()
-                .any(|(axis, value)| branch.state.coordinates[*axis] != *value)
-            {
-                return Ok(());
+        let moment_axes = match state.branches.first() {
+            Some(branch) if self.law.path_risk.is_none() => {
+                gaussian::moment_axes(self.model.joint_flow(&branch.state, flow)?, prefix)
             }
+            _ => Vec::new(),
+        };
+        let mut place = |branch: JointBranch| -> Result<()> {
             let key = axes
                 .iter()
                 .map(|axis| {
@@ -6316,19 +6351,56 @@ impl JointKernel<'_> {
                 .collect();
             groups
                 .entry(key)
-                .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches))
+                .or_insert_with(|| {
+                    JointBranchMeasure::with_moment_axes(
+                        self.law.maximum_branches,
+                        moment_axes.clone(),
+                    )
+                })
                 .insert(branch)?;
             if groups.len() > self.law.maximum_observations {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
             Ok(())
         };
+        // Branches conditioned on a real receipt, with the predictive
+        // log-density of their Gaussian coordinates (0 for a point match).
+        let mut scored: Vec<(JointBranch, f64)> = Vec::new();
+        let mut accept = |mut branch: JointBranch,
+                          scored: &mut Vec<(JointBranch, f64)>|
+         -> Result<()> {
+            let mark = match self.mark_wealth {
+                Some(mark) => Some((
+                    mark.mark_axis,
+                    self.law
+                        .catalog
+                        .get(branch.state.mode)
+                        .ok_or("physical mark wealth inventory absent")?
+                        .inventory_lots as f64
+                        * mark.tick_lot_value,
+                )),
+                None => None,
+            };
+            if !receipt.is_empty() {
+                if let Some(log_density) = branch.condition_received(receipt, mark)? {
+                    scored.push((branch, log_density));
+                }
+                return Ok(());
+            }
+            if branch.covariance.is_some() && !axes.is_empty() {
+                for outcome in branch.observation_outcomes(axes, mark)? {
+                    place(outcome)?;
+                }
+                return Ok(());
+            }
+            place(branch)
+        };
         for branch in &state.branches {
             if dt == 0.0 {
                 // Endpoint disintegration is the identity physical operator:
                 // do not split a conditional theta group, evaluate unneeded
                 // evolution coefficients, or alter wealth at zero duration.
-                accept(branch.clone())?;
+                accept(branch.clone(), &mut scored)?;
                 continue;
             }
             for (hidden, probability) in branch.theta.probabilities()?.into_iter().enumerate() {
@@ -6418,6 +6490,19 @@ impl JointKernel<'_> {
                 }
                 let drift_wealth = dt * f.wealth_rate[hidden].at(&source.state.coordinates)?;
                 mean.accrued_wealth += drift_wealth;
+                // Linear-Gaussian coordinates advance by their exact moment
+                // equations and stay one branch (`gaussian`); a path-risk
+                // contract needs the per-atom enclosure of the cubature.
+                if self.law.path_risk.is_none()
+                    && source.path_risk.is_none()
+                    && let Some((moved, covariance)) = gaussian::step(f, &source, prefix, n, dt)?
+                {
+                    for (axis, value) in moved {
+                        mean.state.coordinates[axis] = value;
+                    }
+                    mean.covariance = covariance;
+                    factors.clear();
+                }
                 let count = factors.len() as f64;
                 let directions = factors.iter().flat_map(|factor| {
                     [-1.0, 1.0]
@@ -6485,8 +6570,26 @@ impl JointKernel<'_> {
                     if !candidate.accrued_wealth.is_finite() {
                         return Err("nonfinite joint continuous wealth".into());
                     }
-                    accept(candidate)?;
+                    accept(candidate, &mut scored)?;
                 }
+            }
+        }
+        // Receipt weights are mass × predictive density; the common factor
+        // exp(scale) is returned so the masses stay representable.
+        let mut density_scale = None;
+        if !receipt.is_empty() {
+            let scale = scored
+                .iter()
+                .map(|(_, log_density)| *log_density)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if scale.is_finite() {
+                for (mut branch, log_density) in scored {
+                    branch.mass *= (log_density - scale).exp();
+                    if branch.mass > 0.0 {
+                        place(branch)?;
+                    }
+                }
+                density_scale = Some(scale);
             }
         }
         let mut result = Vec::with_capacity(groups.len());
@@ -6498,7 +6601,7 @@ impl JointKernel<'_> {
             self.refresh_known_quote_edges(state, &mut posterior)?;
             result.push((key, posterior));
         }
-        Ok(result)
+        Ok((result, density_scale))
     }
 }
 impl qvi::SparseInformationModel for JointKernel<'_> {
@@ -11291,7 +11394,16 @@ impl Model {
         dt: f64,
         end: f64,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches);
+        let mut measure = JointBranchMeasure::with_moment_axes(
+            law.maximum_branches,
+            match prior.branches.first() {
+                Some(branch) if law.path_risk.is_none() => gaussian::moment_axes(
+                    self.joint_flow(&branch.state, flow)?,
+                    self.hidden_states - 1,
+                ),
+                _ => Vec::new(),
+            },
+        );
         self.accumulate_joint_silence(law, prior, flow, dt, end, &mut measure)?;
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;

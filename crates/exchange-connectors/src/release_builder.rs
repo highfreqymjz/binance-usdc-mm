@@ -3827,6 +3827,7 @@ pub fn joint_seed_from_state(
         order_priority: vec![None; slots],
         next_priority: 0,
         accrued_wealth: 0.0,
+        covariance: None,
     };
     let seed = JointPosterior {
         known_mode: 0,

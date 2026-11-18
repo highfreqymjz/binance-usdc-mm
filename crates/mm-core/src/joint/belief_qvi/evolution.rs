@@ -116,7 +116,7 @@ impl JointKernel<'_> {
         endpoint.time = end;
         self.observation
             .advance_known_clocks(self.model, &mut endpoint, flow, duration)?;
-        let mut raw = self.diffusion_raw_for_axes(&endpoint, flow, duration, &[], &[])?;
+        let (mut raw, _) = self.diffusion_raw_for_axes(&endpoint, flow, duration, &[], &[])?;
         if raw.len() != 1 {
             return Err("joint latent continuous step lacks a single observation group".into());
         }

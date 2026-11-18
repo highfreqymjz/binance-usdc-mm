@@ -764,6 +764,7 @@ impl Model {
                 .find(|b| b.mode == source.state.mode && b.command == index && b.status == status)
                 .ok_or("local command transition outside released support")?;
             branch.state = binding.reset.apply(&source.state)?;
+            branch.transform_covariance(&binding.reset)?;
             branch.transport_commands(&source, &binding.destination_commands)?;
             branch.transport_priority(&source, &binding.destination_slots)?;
             branch.order_keys = binding
@@ -881,6 +882,7 @@ impl JointBranch {
         let reset =
             transport.price_reset(law, source.state.mode, mode, source.state.coordinates.len())?;
         self.state = reset.apply(&source.state)?;
+        self.transform_covariance(&reset)?;
         self.transport_commands(&source, &transport.destination_commands)?;
         self.transport_priority(&source, &transport.destination_slots)?;
         self.order_keys = transport
@@ -1219,6 +1221,7 @@ impl JointBranch {
             &new_prices,
         )?;
         self.state = reset.apply(&source.state)?;
+        self.transform_covariance(&reset)?;
         self.transport_priority(&source, &transport.destination_slots)?;
         self.order_keys = transport
             .destination_slots
