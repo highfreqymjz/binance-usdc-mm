@@ -1,11 +1,13 @@
-# 联合公共事件与私有通知：实现合同与边界
+# 联合公共事件与私有通知：2026-11-16 源码语义快照（非当前完成状态）
 
-> **2026-11-18 衔接说明**：联合公共/私有通知与已存在 `JointKernel` 必须仍是 QVI 生成元/残差认证的**唯一物理来源**，不能在 #110 新造独立 Fill/Mark/Delivery 模型。新增认证首达需区分真实 no-message Bayesian likelihood、事件时刻/交付、随机 QR baseline、连续 price factor、请求/风险以及同源财富。仅对候选函数 H 的有证 weak expectation，不自动保证未知真实 V 的全分布误差。见 [完整交付路线 §3](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。此文件后续历史实现日期不等于最新完成证据。
+> **当前注意事项（截至 4c17feb 源码审查）**：联合公共/私有通知与已存在 `JointKernel` 必须仍是 QVI 生成元/残差认证的**唯一物理来源**，不能在 #110 新造独立 Fill/Mark/Delivery 模型。新增认证首达需区分真实 no-message Bayesian likelihood、事件时刻/交付、随机 QR baseline、连续 price factor、请求/风险以及同源财富。仅对候选函数 H 的有证 weak expectation，不自动保证未知真实 V 的全分布误差。见 [完整交付路线 §3](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。此文件后续历史实现日期不等于最新完成证据。
 
 
-更新于 2026-11-16。唯一规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，实现状态与运行证据分别见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)、[MATHEMATICAL_ACCEPTANCE.md](MATHEMATICAL_ACCEPTANCE.md)。本文记录实现提交 `53f24463dedef6b3818e8eb177c54a4949211080`；源码存在不等于生产统计资格或真实账户授权。
+**本文余下记录冻结于 2026-11-16；不能当作最新 main 的实现状态或证明。** 最新能力/缺口见 [当前实施状态](IMPLEMENTATION_STATUS.md)，未来任务和 Owner 见 [路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。
 
-## 1. 当前实现
+记录于 2026-11-16。唯一规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，实现状态与运行证据分别见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)、[MATHEMATICAL_ACCEPTANCE.md](MATHEMATICAL_ACCEPTANCE.md)。本文记录实现提交 `53f24463dedef6b3818e8eb177c54a4949211080`；源码存在不等于生产统计资格或真实账户授权。
+
+## 1. 当时源码中实现的部分
 
 Session 不再持有 Frozen/Held/JointPending 经济等待队列。真实观察通过 Session::joint_frame 形成 JointFrame，与原始 Frame 一同提交 Event::EvidenceApplied；Core 在同一事务中应用 canonical 事实和联合后验。公开事件收到后立即进入模型，不等待私有成交来决定此前事件是否 no-fill。
 

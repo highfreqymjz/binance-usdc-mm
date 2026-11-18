@@ -1,11 +1,11 @@
 # Binance 生产部署：目标架构与当前安装器的差距
 
-> **2026-11-18 最新实施门禁（审查基线 `e0db931`）**：参见 [Certified QVI 完整交付路线](../docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 和 [运行手册 §0](../docs/OPERATIONS.md)。当前任何此前 Linux/目标机 PASS 仅属于其记录 SHA：没有最新完整硬无发送 Shadow 的 P99.9/Peak RSS，更没有允许普通新增风险的实质经济/路径统计资格。现有安装器源码存在 != 真实账户已授权。不要在 Real 活跃时运行离线 `verify-release` 抢内存；先核独立保护职责再决定服务清理/切换。
+> **2026-11-18 最新实施门禁（审查基线 `4c17feb`）**：参见 [Certified QVI 完整交付路线](../docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 和 [运行手册 §0](../docs/OPERATIONS.md)。当前任何此前 Linux/目标机 PASS 仅属于其记录 SHA；#191 作者报告在东京新 Shadow 上看到后验 `maximum_branches=64` 容量拒绝，尚无最新 P99.9/Peak RSS 验收。旧版目标机状态不得直接写成当前在线事实：没有最新完整硬无发送 Shadow 的 P99.9/Peak RSS，更没有允许普通新增风险的实质经济/路径统计资格。现有安装器源码存在 != 真实账户已授权。不要在 Real 活跃时运行离线 `verify-release` 抢内存；先核独立保护职责再决定服务清理/切换。
 
 
 本页按照[最终设计 §12–19](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标；多 Agent 文件 Owner 和集成次序见 [AGENT_IMPLEMENTATION_PLAN.md](../docs/AGENT_IMPLEMENTATION_PLAN.md)。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
 
-> **2026-11-16 源码修复：** Real 启动器已要求 `private=true`；Shadow/Watchdog 默认使用 `/opt/mm/current/bin/`。Watchdog 不再创建空 WAL 或发送无效 `--resume` 参数，默认持续监视租约；停止只通知自身及 `emergency/core.stop`。不可变安装与回滚执行相同的完整文件/平台校验，且所有 mm 单元停止后才切换。这些是源码与本地定向核验；目标 Linux、账户保护和全链路时延仍为 NotVerified。
+> **2026-11-16 历史源码修复（非当前版本验收）：** Real 启动器已要求 `private=true`；Shadow/Watchdog 默认使用 `/opt/mm/current/bin/`。Watchdog 不再创建空 WAL 或发送无效 `--resume` 参数，默认持续监视租约；停止只通知自身及 `emergency/core.stop`。不可变安装与回滚执行相同的完整文件/平台校验，且所有 mm 单元停止后才切换。这些是源码与本地定向核验；目标 Linux、账户保护和全链路时延仍为 NotVerified。
 
 ## 最终部署合同
 

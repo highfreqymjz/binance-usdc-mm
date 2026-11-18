@@ -1,6 +1,6 @@
 # 运行手册：当前入口、发布与验收
 
-## 0. 当前运行验收门禁（2026-11-18 UTC；main e0db931 审查快照）
+## 0. 当前运行验收门禁（2026-11-18 UTC；main 4c17feb 审查快照）
 
 执行前先读 [Certified QVI 完整实施路线](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 以及 [实施状态最新段](IMPLEMENTATION_STATUS.md)；旧日期的机器数据不等于新 SHA 的运行证据。当前普通新增风险资格仍 Blocked，**操作员不得据本页直接启用 Real 普通 Maker**。
 
@@ -11,9 +11,9 @@
 - 所有普通 Real 必须先具备数值/统计/同策略路径风险/完整 g/真实账户许可和独立用户授权；普通新风险诊断 gate 不得修改为硬编码放行。未执行/无目标机时明确 `NotVerified`；不启动 CI/模拟 PnL/未获准真实发送。
 
 
-更新于 2026-11-16。唯一规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，当前能力及缺口见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)，数学边界见 [MATHEMATICAL_ACCEPTANCE.md](MATHEMATICAL_ACCEPTANCE.md)。运行模式只有 Shadow Run 与 Real Run；Recorder、Query、Stop、Warmup、离线发布和 Watchdog 是辅助职责。
+原运行命令部分记录于 2026-11-16；本页上方 §0 是 2026-11-18 的审查门禁。唯一规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，当前能力及缺口见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)，数学边界见 [MATHEMATICAL_ACCEPTANCE.md](MATHEMATICAL_ACCEPTANCE.md)。运行模式只有 Shadow Run 与 Real Run；Recorder、Query、Stop、Warmup、离线发布和 Watchdog 是辅助职责。
 
-**当前状态：普通新增风险模型尚未取得完整准入，最新目标机部署未验证。** 用户确认的新目标 `ubuntu@13.114.88.41` 已可只读访问；当前旧发布无 ModelRelease 且出现行情入站过载。完整身份和实际性能样本见 [目标机审计](evidence/2026-11-16-target-audit.md)。本轮没有远端构建、安装或服务切换。以下命令是操作合同，不表示本轮已执行。历史 2026-11-15 无模型 Shadow 不覆盖当前实现。
+**当前状态：普通新增风险模型尚未取得完整准入，最新目标机部署未验证。** 2026-11-16 的目标机快照曾无 ModelRelease 并报告入站过载，见 [历史目标机审计](evidence/2026-11-16-target-audit.md)；**不能**据此推断 2026-11-18 的服务器仍在运行同一版本。PR #191 作者报告在东京运行新的 Shadow、定位到 `maximum_branches=64` 容量超限，但没有最新整链路 P99.9/RSS 的闭合报告。以下命令是操作合同，不表示本轮已执行。历史 2026-11-15 无模型 Shadow 不覆盖当前实现。
 
 ## 1. 只读入口与 Shadow
 
@@ -100,7 +100,7 @@ JointExitContract 在同 K 下选择固定可观察 g。dispose_until=Tg 是有�
 - ReplaceObservedModel 从保留因果历史以新模型亲自重滤，再验证当前状态及原 T/g 后原子替换。待发普通风险命令必须先按原决策完成或撤回；现有订单/UNKNOWN、已用资源及观察身份必须迁移相容。无法相容则拒绝，保护职责继续。
 - 不能改 checkpoint/release 的版本号、删 WAL、清 prior 或等待固定 warmup 来获得资格。旧 schema 原始证据保留；完整历史重过滤或严格有界迁移有依据后才处理升级。
 
-当前工作树常量为 State schema 27 / Release schema 11 / Joint law schema 4 / builder v13（2026-11-17 main），同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
+源码审查基线 4c17feb 中，`engine.rs::STATE_VERSION=27`、Joint law schema 检查为 4、builder 标识为 v13；其余 Release/Action Evidence schema 必须在部署前从同一版本的源码及不可变 Release 核对，不能仅依靠历史 Markdown 数字，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
 
 模型故障、源缺口、未知历史、OutOfDomain、ComputeDeadline、AuthorizationDenied、EconomicWait 和 ProtectiveActionRequired 分别记录；不能把零新单统称无机会。更换文件、配置或重连不会自动清除 ModelFault。
 

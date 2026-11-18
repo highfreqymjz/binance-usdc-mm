@@ -1,6 +1,6 @@
 # 完整系统交付路线：Certified QVI / Joint Hawkes / True Shadow → Authorized Real
 
-> **权威实施合同 · 源码审查基线** `e0db93128c9477b96f3830523d25838d086201a1`（2026-11-18 UTC）。开工必须先 fetch 最新 `main`；此 SHA 是本轮审计基线，不是对未来合并的保证。目标的经济/数学/权限定义仍以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；本文件给出从当前代码到 §16 的可执行顺序。与其他实施/历史快照冲突时，当前步骤及最新真实源码优先，由 #107 最终裁定，不通过文字修改经济授权。
+> **权威实施合同 · 源码审查基线** `4c17feb700bee5e7f8ee118b7adc583940c34e3a`（2026-11-18 UTC）。开工必须先 fetch 最新 `main`；此 SHA 是本轮审计基线，不是对未来合并的保证。目标的经济/数学/权限定义仍以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；本文件给出从当前代码到 §16 的可执行顺序。与其他实施/历史快照冲突时，当前步骤及最新真实源码优先，由 #107 最终裁定，不通过文字修改经济授权。
 >
 > **当前结论：NOT READY FOR ORDINARY REAL MAKER.** 已合并 PR #180（共享 Full/Restricted 图）、#184（anytime 叶子）、#182（资本归一化的候选手数）、#187/#188（请求状态及真实单类命令准入）、#189（空仓安全零值和立即处置候选下界），以及 `e0db931` 的 request-axis schema 修复；**没有**已证连续首达算子误差、Residual 上下界、真实完整 action scope、所有未来风险和统计经济资格，亦未测最新完整 Shadow 的 P99.9。
 
@@ -24,7 +24,7 @@
 | #182 `QuoteSizing::resolve_sizing` 从资本生成合法候选 `q_min·2^k` | 缺全整数区间价量联合搜索和不同资本下统计/风险支持 |
 | #187/#188/#189 + `e0db931` request-axis/schema/per-kind 根准入 | 未来无 refill 不能充当真实安全策略的上界；每类命令时钟/请求成本须一致；保持真实多窗口 RequestBudget 权威 |
 | `risk_actions_qualified()` 目前拒绝所有含普通新增风险的 Release | 必须由实质 common-domain future-economics verifier 替换，**不得硬编码 true** |
-| 东京早期 BTCUSDC 真实 Shadow 数据与部分修复 | 10s/60s 图曾 >20万状态；没有最新整条链路 P99.9 / Peak RSS |
+| 东京 BTCUSDC 真实 Shadow 和 #191 定位后验分支超过 maximum_branches=64 | 10s/60s 图曾 >20万状态；#191 只增加定位信息，没有最新整条链路 P99.9 / Peak RSS，也不能丢失正质量 pending 事件 |
 
 ## 2. 四个硬 P0：先解决数学和安全一致性，再追求速度
 
@@ -101,6 +101,8 @@
 以整数 atoms 和 `rules::quantity_domain`、`actions::authoritative_domain` 为权威；按动作类型 × bid/ask × tick 区间 × 合法 lot 区间 × 槽位 × ACK 依赖 DAG × review δ 区间构造覆盖的分组。候选优先从 #182 的 `q_min·2^k`、已有模板出发，但其他合法手数/价格/多层必须保留在未搜索分组中。利用真正保守的共享 Sweep 尾分布、资本/风险资源和合法松弛构造 `U(G)≥sup_{a∈G}Q(S,a)`，只有 `U(G)≤L_best` 才能剪枝。全合法域与已校准统计支持域分别输出；无法证明覆盖就明确 `scope_gap=Unknown`，不得默默裁掉大账户订单。
 
 ### 3.6 缓存、热路径和语义迁移（#109/#110/#91）
+
+**新增容量阻断（#191）：** 东京真实 Shadow 已出现联合过滤分支超过 `maximum_branches=64`，涉及 pending 物理事件和扩散 atoms。#96 负责严格同核的后验表示/尾界与保留因果信息，#110 验证对值/路径证书的误差传播，#109/#111 记录源事件、分支数、ComputeDeadline 与实际 CPU/RSS；直接增限额、丢正质量分支、硬编码压缩都不等于解决问题。
 
 每次公共/私有/计时事实实时推进 Core；300 Hz 仅指快速动作/证书求值能力，不降采样丢弃观察；根候选验证依赖 ModelRelease、T/g、账户、后验、版本、队列、请求/风险、在途真实状态的确切身份或有证状态 Tube。旧证书过时则重新求值、逾时不新增风险；保护动作不等待完整 QVI。只使用现有两个 crates、Rust 内存预分配、共享只读 Artifact 和必要增量更新；不要第二策略或以缓存冒充时间齐次经济终点。
 

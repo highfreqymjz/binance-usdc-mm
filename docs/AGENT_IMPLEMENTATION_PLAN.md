@@ -1,6 +1,6 @@
 # 多 Agent 执行与文件所有权计划（当前合同）
 
-> 2026-11-18 UTC 基线 `e0db931`。**先看[最终设计](FINAL_SYSTEM_DESIGN.md)，再严格执行[完整路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)**。本文件是当前协作和 PR 顺序的唯一工作安排；旧 PR #145 等冲突叙述均属历史，不再是当前主线待合并事项。任何任务以开工时实际 main 为准。总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。
+> 2026-11-18 UTC 基线 `4c17feb`。**先看[最终设计](FINAL_SYSTEM_DESIGN.md)，再严格执行[完整路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)**。本文件是当前协作和 PR 顺序的唯一工作安排；旧 PR #145 等冲突叙述均属历史，不再是当前主线待合并事项。任何任务以开工时实际 main 为准。总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。
 
 ## 一、不可变生产边界
 
@@ -46,6 +46,7 @@
 #96/#111 Own Fill/Partial/删失/Markout/费用/退出的行动条件前瞻资格；#58 一般连续首次越界/ADL/失败 g；#54/#55/#108 成交时序、真实执行许可、全部订单/请求保护。`risk_actions_qualified()` 只有在真正模型内/统计/账户证书获得后按支持域修订，不能简单更改一个 bool。
 
 **Wave 5 — 最新 Linux 真实 Shadow**：
+#191 已定位真实后验分支超过 maximum_branches=64（pending 物理事件 × 扩散 atoms）；Owner #96/#109/#110 须先解决可证表示/截断尾与执行预算，不得直接增上限或丢掉未知事件后报成功。
 #109/#111/#112 在冻结最新源码、Release/参数/数据身份下构建并运行完整 no-send Shadow；记录 Receive→Proposal P99.9、Peak RSS、CPU、backlog、计算截止、Hawkes/belief 更新和每阶段次数，区分 300Hz 内部求值与受限真实 orders/s。之前 2vCPU/1.9GB 曾爆出 >20万状态且 verify 与 Shadow 并发 OOM；旧基准不算新完成记录。能跑出真实数值后才进一步优化内存或缓存。
 
 **Wave 6 — 独立授权 Real**：

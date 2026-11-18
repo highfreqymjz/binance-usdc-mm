@@ -1,6 +1,6 @@
 # Binance USDC 永续做市系统：统一内核设计规范
 
-更新于 2026-11-16（补齐联合信念连续生成元、数值误差前提、不可变共享模型、持久发送与 fencing、受控发布及多 Agent 实施合同；双 crate / Shadow+Real）。本文规定目标行为与验收条件；当前代码实现状态另见[实施状态](IMPLEMENTATION_STATUS.md)。
+权威目标设计；现行实施审查基线 main `4c17feb`（2026-11-18，#191 已合并）。本规范规定预期行为与闭合条件；历史源码合并、实际进度和目标机实测**只见** [实施状态](IMPLEMENTATION_STATUS.md)，不得把这里的设计目标当作已完成代码。本文规定目标行为与验收条件；当前代码实现状态另见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 本文是活动项目唯一的架构、数学、风险、经济计量和交付规范，整体替代此前内容，不再采用“后续补充章节覆盖旧章节”的规则。具体的并行 Agent 文件所有权、交接与验收包见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)，它只解释执行安排，不得更改本文件的规范。实现进度及复核范围见[实施状态](IMPLEMENTATION_STATUS.md)。
 
@@ -768,7 +768,7 @@ Connector 对每个输入保存原始证据引用、连接/序列 epoch、socket
 | **#91** | 仅两 crate、清理 `mm-sim`/旧 Replay/Paper/CI/冗余，保留并归并真正的模型持续学习/完整发布/真实 WAL 恢复 |
 | **#108** | 真实 Binance 动态规则/实际 Maker 费率/账户与全部可得多档盘口/成交/时间/低频来源，附源和有效性 |
 | **#55** | 单一 Raw→Canonical 完整市场与自身订单事件→同一联合观察/后验入口，不压缩所需盘口深度 |
-| **#96** | QR-Marked Hawkes + 必要局部隐藏 Queue/Execution + 联合 `b(Z,\Theta)`；同一模型下持续真实过滤无需逐笔发布；模型语义/资格变化才执行前瞻证据、后验迁移与相容净财富 continue value 的原子发布；当前草稿 PR 不能顶替完整动作资格 |
+| **#96** | QR-Marked Hawkes + 必要局部隐藏 Queue/Execution + 联合 `b(Z,\Theta)`；同一模型下持续真实过滤无需逐笔发布；模型语义/资格变化才执行前瞻证据、后验迁移与相容净财富 continue value 的原子发布；任何历史草稿/局部合并 PR 都不能顶替完整动作资格 |
 | **#110** | 固定绝对授权 T、到期清算 g、被动 Maker 做市域 `\Pi_MM` 和唯一净财富 Bellman/QVI；联合多档/多量、动态存活/撤改、跨期风险/学习预算，分别给候选内部误差与外部 scope gap，解决目录模式爆炸而非降级一手 |
 | **#109** | 唯一真实实时 no-send Shadow 主进程、完整市场学习与候选/`ModelUnavailable`，不造自有真实成交 |
 | **#54** | 真实 Binance 执行/WAL/部分成交/UNKNOWN/Funding/账户闭环、deadman/独立 watchdog/CancelAll/真实撤险与恢复 |
@@ -833,7 +833,7 @@ Real:
 |---|---|
 | `mm-sim`、策略 Historical Replay、Synthetic Venue、Paper Fill/PnL、独立 Oracle/Fault Harness、CI | 删除；真实 WAL 恢复、必要安全不变量与 Mathematica 理论研究保留 |
 | Recorder/Decision Shadow 双服务、重复 Book/FSM/账务/模型控制器 | 合并为一个 Shadow 和 Real 共用的唯一 Core，删除兼容空壳 |
-| 旧离线 `calibrate-release` / `build-release`、独立 `account-economics` | 将真实统计估计、长期自身订单样本/删失/成熟标签、受控参数后验与 continue value 同步发布、真实净财富报告迁移到两个现有 crate 的非热/运维职责 |
+| **现有生产需要**的 `release-plan` / `calibrate-release` / `build-release` / `verify-release` / `exchange-offline` | **保留**这些两个现有 crate 内的离线模型/资格/不可变发布工具，不得误删或迁出成第三个 crate；仅清理确证无调用、无迁移责任的历史 `account-economics` 或重复流程；继续支持真实成熟 Own Order 证据与同版本 continue value |
 | 固定八维 `market.features()` 作为所有模型唯一条件输入 | 取消强制性；完整真实 L2 多档及历史进入共同观察基础，特定模型压缩须有资格 |
 | `hidden_states>=2`、强制 `HawkesMark/Nonlinear::Queue` 验收 | 换成真实 joint kernel、前瞻预测校准、动作覆盖、参数/数值/风险误差和 ModelRelease+继续价值一致性准入；空模型仍不合格 |
 | 每侧一槽、1 lot、4096 模式上限作为最终功能限制 | 更改状态/求解表示，合法真实多 lot/多层/部分成交及共享资金和风险不可丢失 |
@@ -848,7 +848,7 @@ Real:
 
 仅保留 mm-core、exchange-connectors 两 crate，正常单交易进程及独立保护 Watchdog。mm-core 是唯一订单/风险/账务/后验/物理联合核/财富 Bellman 与实际 State/WAL owner；Connector 负责 Binance Raw→Canonical、账户真实 API/协议、网络与发送、无交易资格的离线数据提取、运行部署与可观测性。不得长期把经济 Fill/隐藏状态/终端财富各自在 session.rs、release_builder.rs、parametric.rs 维护不等价实现：先冻结单一 JointKernel/Observation/Action/Wealth 数据语义和版本，再按该接口逐步迁移纯数学 Builder 生成逻辑至 Core。
 
-优先修复包含完整 Artifact/Value 的 State::clone 热路径复制问题，保持不可变共享身份与原事务/WAL 序列化语义。之后只按所有权而不是行数拆 engine.rs（state/transition/transaction/admission）、daemon.rs（startup/event_loop/shutdown）、session.rs（protocol ingress/association），以及 QVI 的数值算子/证书子模块；使用原 public API/re-export，单 PR 仅处理一类行为兼容边界。不得在拆文件时同时修改数学、账务、发送或持久格式；不新增第二 Scheduler、第二 WAL、第二统计模型、模拟器或 CI。
+已有 `Arc<Artifact>` 等共享不可变模型所有权、#177/#178 的模型身份/ContinuationBound 缓存及 #180 共享图应保留；不得再次以 State::clone 复制大 Artifact 的旧描述为由重复重构。只有在当前源码和真实热路径证据证明仍有深复制/失效错误时，由 #91 提出保留 WAL 序列化语义的定向修复。之后只按所有权而不是行数拆 engine.rs（state/transition/transaction/admission）、daemon.rs（startup/event_loop/shutdown）、session.rs（protocol ingress/association），以及 QVI 的数值算子/证书子模块；使用原 public API/re-export，单 PR 仅处理一类行为兼容边界。不得在拆文件时同时修改数学、账务、发送或持久格式；不新增第二 Scheduler、第二 WAL、第二统计模型、模拟器或 CI。
 
 文件与并行 Agent 的唯一写入 owner、各 Issue 的依赖、可并行任务、Release 证据、锁定接口和交接标准详见 [AGENT_IMPLEMENTATION_PLAN.md](AGENT_IMPLEMENTATION_PLAN.md)。此文档属于组织手册，不替代本规范。#107 仅在所有现有 Issue 的新验收标准、最新合并代码/模型身份、目标 Linux 运行/保护证据与必要实际账户授权都闭合后才能完成。
 
@@ -931,7 +931,7 @@ P(\Delta t)=e^{-\nu\Delta t}\sum_{n=0}^\infty(\nu\Delta t)^n R^n/n!,\quad \nu\ge
 热路径仅应用真实消息和定时无消息传播、更新联合 b/r、调用已安装的同一 Value、最终准入和保护。统计拟合/QVI 大规模计算在隔离的目标 ABI 兼容 Linux 构建环境执行。目标机验证每个阶段的真实 P50/P95/P99/P99.9、最大暂存/队列水位、QVI Catalog 模式、峰值内存、WAL fsync、租约锁持有与最坏私有消息延迟。未知瓶颈不先换 DPDK、io_uring、自己写 TLS、无锁框架、Kubernetes/GPU/多微服务。发布完成是证据齐全和 §16 条件全部满足，不是性能估计或草稿 PR 合并。
 
 
-## 20. 2026-11-18 实施解释与可验证交付门禁（审查基线 e0db931）
+## 20. 2026-11-18 实施解释与可验证交付门禁（当前审查基线 4c17feb）
 
 > 本节是 §3–§19 的**实现义务解释**，不是第二个经济目标或临时放宽风险委托。详细顺序、Owner、反例与证据结构见 [CERTIFIED_QVI_IMPLEMENTATION_ROADMAP](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。新的局部数学下界不替代 §16 生产验收；历史证据以其原 SHA 为准。后续实现以最新 main 核对。
 
@@ -967,3 +967,8 @@ P(\Delta t)=e^{-\nu\Delta t}\sum_{n=0}^\infty(\nu\Delta t)^n R^n/n!,\quad \nu\ge
 ### 20.6 必须实现的关闭条件
 
 先做四个 P0：**BudgetLeaf/窗口尾未来路径风险证书；#189 即刻 g 权限/同策略风险；真实服务器请求时间与未来安全上界方向；#189 每候选 g 处置重复求解的证据和复用**。再完成同 K 有证 weak first-arrival、GeneratorOnPotential、候选策略下界/安全上界、整数价量分组覆盖；同时关闭真实 Own Fill 条件统计、随机首次越界/ADL/T 后退出、账户权限与保护链。最后以最新冻结 SHA 的**真实 hard no-send Linux Shadow**测 P99.9/RSS/backlog，按授权范围才可进入 Real。达到 300 Hz 轻量评估不证明每秒能发 300 单，更不证明盈利。所有未证项保持 Unknown；不得删除 `risk_actions_qualified` 的诊断 gate 或直接硬编码允许新增风险。
+
+
+### 20.7 当前验证的新增阻断（PR #191，2026-11-18）
+
+最新东京 Shadow 报告中，联合过滤后验在 `belief_qvi` 达到已发布 `maximum_branches=64` 的容量限制；部分原因是尚未收到公开交付的 pending 物理事件与扩散 atoms 组合膨胀。#191 只增加 ComputeDeadline 的拒绝来源及防止 learning-store 已锁存错误反复刷日志；**它没有证明模型容量足够、没有给出对省略后验质量的误差界、没有完成新 SHA 的 Receive→Proposal P99.9/RSS 验收**。#96/#110 必须在同一个真实联合核和完整观测因果下研究有证的后验表示/压缩/尾部误差，#109/#111 记录当前真实统计；不能直接增大 `maximum_branches` 或丢弃正质量 pending 隐藏分支就宣称问题关闭。历史东京性能/状态仍仅存放在原 SHA 的 evidence 中。
