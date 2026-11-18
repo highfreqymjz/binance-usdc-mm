@@ -1718,6 +1718,25 @@ struct Batches {
     max: u64,
 }
 
+/// Process-wide resident-memory high-water mark normalized to bytes.
+pub(crate) fn peak_rss_bytes() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // getrusage initializes the complete record on successful return.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let peak = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
+        #[cfg(target_os = "linux")]
+        return peak.checked_mul(1024);
+        #[cfg(target_os = "macos")]
+        return Some(peak);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 /// Caller-side stage timing. Allocation-free on record; one record per
 /// non-empty stage per window.
 pub struct Latency {
