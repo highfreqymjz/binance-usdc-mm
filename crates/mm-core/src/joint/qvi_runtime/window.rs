@@ -25,7 +25,7 @@ const REVIEW_TAG: &str = "@review:";
 pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v2";
 pub(super) const UNBOUND_ONLINE_CONTINUATION: &str = "OnlineContinuationUnbound: the live controller reoptimizes from fresh facts; no executable-policy certificate covers that continuation, and the recorded graph policy is not enforced";
 
-const FLAT_CERTIFICATE_VERSION: &str = "flat-rooted-online-certificate-v1";
+const FLAT_CERTIFICATE_VERSION: &str = "flat-rooted-online-certificate-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnlineBoundsUnavailable {
@@ -38,7 +38,8 @@ pub enum OnlineBoundsUnavailable {
 /// Incremental model money through the same absolute T and resolved g. The
 /// safe upper covers economic no-new-risk policies in the reconciled flat
 /// invariant, including protection independently of request refill. The lower
-/// concerns this installed rooted controller, not the graph's recorded policy.
+/// remains unknown without a certificate for the installed controller and its
+/// fallback behavior through T/g.
 /// Both are conditional on the same release, single writer/account and no
 /// external account activity or separately authorized risk-adding experiment.
 /// They do not certify path-risk budgets, statistical support or send authority.
@@ -57,9 +58,8 @@ pub struct FlatOnlineBounds {
     pub held_flow: Option<String>,
     pub reachable_modes: usize,
     pub safe_policy_upper: f64,
-    /// None if a held/selected flow is not closed across the observable and
-    /// physical modes. In that case the safe upper still follows from zero
-    /// wealth on all admissible trajectories, without a policy existence claim.
+    /// None until the actual online continuation and its fallback behavior
+    /// have an executable-policy certificate through the fixed T and g.
     pub online_policy_lower: Option<f64>,
 }
 
@@ -116,17 +116,13 @@ pub(super) fn certify_online_bounds(
         Ok(flat) => flat,
         Err(reason) => return Ok(Err(Model(reason))),
     };
-    // Rooted decisions admit only non-risk-adding actions; on this closure
-    // those are exactly command-free waits. The held flow can persist across
-    // an observation until a new decision commits. We cover every such flow,
-    // so the scheduler need not enforce a graph successor or review time.
-    // If it has to fall back, wait/query/cancel sweeps cannot trade from
-    // this flat account and a lawful reduce cannot open inventory. At T, g
-    // is already resolved, with no disposal command or tail to charge.
+    // Closure of the modeled flows does not establish which actions the live
+    // controller and its fallbacks will actually execute after fresh facts,
+    // authority expiry, or a failed reoptimization. In particular it does not
+    // bind a policy through T/g or establish the costs of those fallbacks.
+    // Keep the lower unknown until those execution semantics are certified.
     let held_flow = state.continuous_flow.clone();
-    let online_policy_lower = held_flow.as_deref()
-        .is_some_and(|flow| flat.covers_held_flow(flow))
-        .then_some(0.0);
+    let online_policy_lower = None;
     Ok(Ok(FlatOnlineBounds {
         policy_version: FLAT_CERTIFICATE_VERSION,
         artifact_sha256: artifact.identity()?.0,
@@ -883,7 +879,7 @@ pub(super) fn decision(
         vec![
             format!("{UNBOUND_ONLINE_CONTINUATION}; {graph_screen_passes} risk candidate(s) passed the recorded-graph path and root-request screens only"),
             if chosen_lower.is_some() {
-                format!("finite reoptimization envelope: {finite_status}; flat held-flow lower certified, path-risk clearance and real safe-action coverage remain unknown")
+                format!("finite reoptimization envelope: {finite_status}; online policy lower certified, path-risk clearance and real safe-action coverage remain unknown")
             } else {
                 format!("finite reoptimization envelope: {finite_status}; no live executable-policy lower, path-risk clearance or real safe-action coverage")
             },
