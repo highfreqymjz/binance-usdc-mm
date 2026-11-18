@@ -1031,8 +1031,8 @@ impl ReadinessCertificate {
         .join("; ")
     }
 }
-/// Durable proposal recomputation contract, including online-bound reporting.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 1;
+/// Durable proposal recomputation contract, including path-wealth semantics.
+pub const PROPOSAL_REPLAY_VERSION: u32 = 2;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
