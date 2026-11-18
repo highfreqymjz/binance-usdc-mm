@@ -290,7 +290,6 @@ fn times(f: &Affine, factor: &Affine) -> Affine {
 pub struct Compiled {
     pub program_hash: String,
     pub artifact: qvi_runtime::Artifact,
-    pub refinement: Option<RefinementReport>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefinementReport {
@@ -522,144 +521,6 @@ pub fn estimate_errors(
         maximum_review_seconds,
         estimation,
     )
-}
-/// The release error budgets of `artifact`: that of its value
-/// ([`estimate_errors`]) and, when it carries one, that of its no-new-risk
-/// restricted value, estimated the same way on the restricted problem
-/// (refined mesh, halved step, widened axes, split online substeps; the
-/// declared terms are the release's). What `Program::compile_release`
-/// attaches.
-#[cfg(any(feature = "offline-model-tools", test))]
-pub fn estimate_release_errors(
-    artifact: &mut qvi_runtime::Artifact,
-    options: &qvi::Options,
-    estimation: &ErrorEstimation,
-) -> Result<()> {
-    let review = artifact.maximum_review_seconds;
-    let budget = estimate_errors(
-        &artifact.model,
-        artifact.dense_value()?,
-        options,
-        review,
-        estimation,
-    )?;
-    artifact.dense_value_mut()?.error = budget;
-    estimate_related_errors(artifact, options, estimation, None)
-}
-#[cfg(any(feature = "offline-model-tools", test))]
-fn estimate_related_errors(
-    artifact: &mut qvi_runtime::Artifact,
-    options: &qvi::Options,
-    estimation: &ErrorEstimation,
-    rebuild: Option<&ModelRebuild<'_>>,
-) -> Result<()> {
-    let review = artifact.maximum_review_seconds;
-    let rebuilt = |domain: &qvi::Domain| -> Result<Model> {
-        match rebuild {
-            Some(build) => build(domain),
-            None => Ok(artifact.model.clone()),
-        }
-    };
-    if let Some(restricted) = &artifact.restricted_value {
-        let admits =
-            |state: &qvi::State, id: &str| Ok(!artifact.adds_risk_offline(state.mode, id)?);
-        let model = qvi::Restricted {
-            model: &artifact.model,
-            admits: &admits,
-        };
-        let risk_axes = artifact.model.risk_budgets.iter().map(|b| b.axis).collect();
-        let error = estimate_model_errors(
-            &model,
-            &risk_axes,
-            restricted,
-            options,
-            review,
-            estimation,
-            &|domain, numerical| {
-                let rebuilt = rebuilt(domain)?;
-                qvi::solve(
-                    &qvi::Restricted {
-                        model: &rebuilt,
-                        admits: &admits,
-                    },
-                    domain,
-                    numerical,
-                    None,
-                )
-            },
-        )
-        .map_err(|e| format!("restricted value: {e}"))?;
-        artifact
-            .restricted_value
-            .as_mut()
-            .ok_or("restricted value vanished")?
-            .error = error;
-    }
-    // The gated value Û depends on the gate bound B_V + B_W, so it is
-    // solved once both budgets are final (`qvi::Gated`); with either
-    // unknown there is none and the gate admits no new risk.
-    let gated = artifact.solve_gated(options)?;
-    artifact.gated_value = gated;
-    // The ranking table's rate bounds now include Û (review of #130).
-    if artifact.far_horizon.is_some() {
-        let far_horizon = Some(qvi_runtime::FarHorizon::from_values(
-            artifact.dense_value()?,
-            artifact.restricted_value.as_ref(),
-            artifact.gated_value.as_ref().map(|u| &u.value),
-        )?);
-        artifact.far_horizon = far_horizon;
-    }
-    // Û's own budget B_U, by the same estimates on the gated problem
-    // (refined mesh, halved step, widened axes, split online substeps; the
-    // declared terms are the release's). It bounds |Û − U|, not the value
-    // of the policy greedy for Û: that also loses the one-step residual of
-    // every review, which the online decision certifies per review (see
-    // `qvi::Gated`); while B_U is unknown the gate admits no new risk.
-    if let (Some(gated), Some(restricted)) = (&artifact.gated_value, &artifact.restricted_value) {
-        let risk = |state: &qvi::State, id: &str| artifact.adds_risk_offline(state.mode, id);
-        let model = qvi::Gated::new(
-            &artifact.model,
-            artifact.dense_value()?,
-            restricted,
-            gated.admission_bound,
-            review,
-            &artifact.baseline_action,
-            &risk,
-        )?;
-        let risk_axes = artifact.model.risk_budgets.iter().map(|b| b.axis).collect();
-        let error = estimate_model_errors(
-            &model,
-            &risk_axes,
-            &gated.value,
-            options,
-            review,
-            estimation,
-            &|domain, numerical| {
-                let rebuilt = match rebuild {
-                    Some(build) => build(domain)?,
-                    None => artifact.model.clone(),
-                };
-                let gated_model = qvi::Gated::new(
-                    &rebuilt,
-                    artifact.dense_value()?,
-                    restricted,
-                    gated.admission_bound,
-                    review,
-                    &artifact.baseline_action,
-                    &risk,
-                )?;
-                qvi::solve(&gated_model, domain, numerical, None)
-            },
-        )
-        .map_err(|e| format!("gated value: {e}"))?;
-        artifact
-            .gated_value
-            .as_mut()
-            .ok_or("gated value vanished")?
-            .value
-            .error = error;
-    }
-    Ok(())
 }
 /// Rebuild the physical model on numerical domains whose boundary may
 /// define coefficients (for example a tapered quote edge).
@@ -1811,94 +1672,6 @@ impl Program {
         compiled.artifact.validate()?;
         Ok(compiled)
     }
-    /// Dense numerical sensitivity diagnostics, explicitly outside production
-    /// release construction. These results cannot authorize ordinary risk.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn compile_dense_diagnostic(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
-        if self.joint.is_some() {
-            return Err("joint value cannot use dense diagnostic compilation".into());
-        }
-        let mut compiled = self.compile()?;
-        let simple = |e: &Estimate| -> Estimate {
-            match e {
-                // Computed by every value's own error estimate.
-                Estimate::Computed {
-                    computed: ComputedTerm::MultiEventStep,
-                } => e.clone(),
-                Estimate::Perturbation { .. } => Estimate::Unknown {
-                    unknown: "computed below".into(),
-                },
-                other => other.clone(),
-            }
-        };
-        let declared = ErrorEstimation {
-            maximum_nodes: estimation.maximum_nodes,
-            action_restriction: simple(&estimation.action_restriction),
-            belief_compression: simple(&estimation.belief_compression),
-            statistical: simple(&estimation.statistical),
-            structural: simple(&estimation.structural),
-            event_tail: simple(&estimation.event_tail),
-        };
-        let mut budget = estimate_errors_with(
-            &compiled.artifact.model,
-            &|domain| self.model_on(domain),
-            compiled.artifact.dense_value()?,
-            &self.numerical,
-            self.maximum_review_seconds,
-            &declared,
-        )?;
-        let named = [
-            ("action_restriction", &estimation.action_restriction),
-            ("belief_compression", &estimation.belief_compression),
-            ("statistical", &estimation.statistical),
-            ("structural", &estimation.structural),
-            ("event_tail", &estimation.event_tail),
-        ];
-        for (name, estimate) in named {
-            let term = match estimate {
-                Estimate::Computed {
-                    computed: ComputedTerm::MultiEventStep,
-                } if name == "event_tail" => continue,
-                Estimate::Perturbation { perturbation } if name == "statistical" => {
-                    Some(self.parameter_perturbation(&compiled, perturbation)?)
-                }
-                Estimate::Computed { .. } | Estimate::Perturbation { .. } => {
-                    return Err(format!("{name} error cannot be computed that way"));
-                }
-                _ => continue,
-            };
-            match name {
-                "statistical" => budget.statistical = term,
-                _ => budget.event_tail = term,
-            }
-        }
-        // A tapered axis stops at its mesh ends by construction: its exit
-        // probability is zero only because of the taper, so the truncation
-        // term is not an evidence-backed certificate (review of #132, item
-        // 2). Unknown for V̂, Ŵ and Û alike.
-        let tapered = !self.edge_taper.is_empty();
-        if tapered {
-            budget.state_truncation = None;
-        }
-        budget.validate()?;
-        compiled.artifact.dense_value_mut()?.error = budget;
-        estimate_related_errors(
-            &mut compiled.artifact,
-            &self.numerical,
-            &declared,
-            Some(&|domain| self.model_on(domain)),
-        )?;
-        if tapered {
-            if let Some(w) = &mut compiled.artifact.restricted_value {
-                w.error.state_truncation = None;
-            }
-            if let Some(u) = &mut compiled.artifact.gated_value {
-                u.value.error.state_truncation = None;
-            }
-        }
-        compiled.artifact.validate()?;
-        Ok(compiled)
-    }
     /// Largest value change and its scale (largest |value|) over the
     /// released window, against `other`.
     #[cfg(feature = "offline-model-tools")]
@@ -1925,105 +1698,6 @@ impl Program {
     #[cfg(feature = "offline-model-tools")]
     fn positive(amount: f64, scale: f64) -> f64 {
         amount.max(64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE))
-    }
-    /// `statistical`: re-solves at the fitted parameters moved by `z`
-    /// standard errors (see [`Perturbation`]).
-    #[cfg(feature = "offline-model-tools")]
-    fn parameter_perturbation(
-        &self,
-        compiled: &Compiled,
-        perturbation: &Perturbation,
-    ) -> Result<qvi::ErrorTerm> {
-        let hex = perturbation.evidence_sha256.len() == 64
-            && perturbation
-                .evidence_sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit());
-        if !hex
-            || !(perturbation.z.is_finite() && perturbation.z > 0.0)
-            || !(perturbation.fill_rate_relative_se.is_finite()
-                && perturbation.fill_rate_relative_se >= 0.0)
-            || perturbation
-                .drift_mean_se_ticks
-                .iter()
-                .any(|(a, se)| *a >= self.dimension || !(se.is_finite() && *se >= 0.0))
-            || perturbation.description.trim().is_empty()
-            || self.edge_wealth.is_empty()
-        {
-            return Err("invalid statistical perturbation".into());
-        }
-        let constant = |c: f64| Affine {
-            intercept: c,
-            coefficients: vec![0.0; self.dimension],
-            nonlinear: vec![],
-        };
-        let mut total = 0.0;
-        let mut scale: f64 = 0.0;
-        let mut parts = Vec::new();
-        // Group 1: fill intensities.
-        let mut group = 0.0_f64;
-        for sign in [1.0, -1.0] {
-            let factor =
-                (1.0 + sign * perturbation.z * perturbation.fill_rate_relative_se).max(0.0);
-            let mut moved = self.clone();
-            // Every slice, so the base window's times are all covered.
-            for attachment in &mut moved.edge_wealth {
-                for path in &mut attachment.paths {
-                    path.weight = times(&path.weight, &constant(factor));
-                }
-            }
-            let other = moved.value_only()?;
-            let (c, _, s) =
-                Self::window_change(compiled.artifact.dense_value()?, &other, "statistical")?;
-            group = group.max(c);
-            scale = scale.max(s);
-        }
-        total += group;
-        parts.push(format!(
-            "fill intensity ±{}·{}: {group:e}",
-            perturbation.z, perturbation.fill_rate_relative_se
-        ));
-        // Group 2 and on: the mean of each listed mean-reverting axis.
-        for (axis, se) in &perturbation.drift_mean_se_ticks {
-            let mut group = 0.0_f64;
-            for sign in [1.0, -1.0] {
-                let delta = sign * perturbation.z * se;
-                let mut moved = self.clone();
-                // Every slice, so the base window's times are all covered.
-                for mode in &mut moved.modes {
-                    for flow in &mut mode.flows {
-                        let drift = &mut flow.drift[*axis];
-                        let slope = drift.coefficients[*axis];
-                        if slope < 0.0 {
-                            drift.intercept -= slope * delta;
-                        }
-                    }
-                }
-                let other = moved.value_only()?;
-                let (c, _, s) =
-                    Self::window_change(compiled.artifact.dense_value()?, &other, "statistical")?;
-                group = group.max(c);
-                scale = scale.max(s);
-            }
-            total += group;
-            parts.push(format!(
-                "mean of axis {axis} ±{}·{se}: {group:e}",
-                perturbation.z
-            ));
-        }
-        Ok(qvi::ErrorTerm {
-            money: Self::positive(total, scale),
-            source: qvi::ErrorSource::Declared {
-                evidence_sha256: perturbation.evidence_sha256.clone(),
-                description: format!(
-                    "dense diagnostic sensitivity: re-solved at the fitted parameters moved by \
-                     z standard errors, largest value change on the released window per group \
-                     summed ({}); {}; re-checked by rebuilding",
-                    parts.join("; "),
-                    perturbation.description
-                ),
-            },
-        })
     }
     /// The value of `model` (this program's) on its domain and options:
     /// adaptive refinement when declared, the fixed authorization horizon's released
@@ -2195,13 +1869,10 @@ impl Program {
         if self.refinement.is_some() && !self.edge_taper.is_empty() {
             return Err("adaptive refinement moves the domain an edge taper is tied to".into());
         }
-        let (value, refinement) = if self.joint.is_some() {
-            (qvi_runtime::ValueRepresentation::Joint, None)
-        } else {
-            let (value, refinement) = self.solved(&model)?;
-            (qvi_runtime::ValueRepresentation::Dense(value), refinement)
-        };
-        let mut artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
+        if self.joint.is_none() {
+            return Err("a release program needs the joint runtime".into());
+        }
+        let artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
             time_origin_ns: self.time_origin_ns,
             joint: self.joint.clone(),
             execution: self.execution.clone(),
@@ -2212,10 +1883,6 @@ impl Program {
                 .transpose()?,
             model,
             action_evidence_summaries: self.action_evidence_summaries.clone(),
-            value,
-            restricted_value: None,
-            gated_value: None,
-            far_horizon: None,
             binding: self.binding.clone(),
             baseline_action: self.baseline_action.clone(),
             adverse_selection_sha256: self
@@ -2226,18 +1893,6 @@ impl Program {
             maximum_review_seconds: self.maximum_review_seconds,
             action_support: self.action_support.clone(),
         });
-        if self.joint.is_none() {
-            if artifact.can_add_risk()? {
-                let restricted = artifact.solve_restricted(&self.numerical)?;
-                artifact.restricted_value = Some(restricted);
-            }
-            let far_horizon = qvi_runtime::FarHorizon::from_values(
-                artifact.dense_value()?,
-                artifact.restricted_value.as_ref(),
-                None,
-            )?;
-            artifact.far_horizon = Some(far_horizon);
-        }
         match (&artifact.joint, &self.joint_seed) {
             (Some(runtime), Some(seed)) => {
                 artifact.model.validate_live_joint(&runtime.law, seed)?;
@@ -2260,7 +1915,6 @@ impl Program {
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,
             artifact,
-            refinement,
         })
     }
 }

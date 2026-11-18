@@ -4082,13 +4082,6 @@ impl State {
                             .into(),
                     );
                 }
-                if artifact.joint.is_none() {
-                    artifact.model.probabilities(&refiltered.information)?;
-                    artifact
-                        .dense_value()?
-                        .domain
-                        .weights(&refiltered.information)?;
-                }
                 let received = refiltered.received.as_ref();
                 let sources = &refiltered.filtered_sources;
                 if refiltered.model_time != artifact.model_time(*now_ns)?
@@ -4117,13 +4110,6 @@ impl State {
                 }
                 self.check_delivered_in_clock(received, *now_ns, artifact.time_origin_ns)?;
                 artifact.check_received(self, &refiltered.information, received)?;
-                if artifact.joint.is_none() {
-                    artifact.dense_value()?.value(
-                        refiltered.model_time,
-                        &refiltered.information,
-                        &artifact.value_model_version()?,
-                    )?;
-                }
                 if !artifact
                     .model
                     .modes
@@ -4207,15 +4193,6 @@ impl State {
                     || *now_ns >= artifact.expires_ns
                 {
                     return Err("observed prior model identity or expiry mismatch".into());
-                }
-                if artifact.joint.is_none() {
-                    artifact.model.probabilities(initial)?;
-                    artifact.dense_value()?.domain.weights(initial)?;
-                    artifact.dense_value()?.value(
-                        received.time,
-                        initial,
-                        &artifact.value_model_version()?,
-                    )?;
                 }
                 artifact.check_received(self, initial, received)?;
                 let active_flow = flow_id.clone();
@@ -4343,15 +4320,6 @@ impl State {
                 {
                     return Err("statistical reactivation clock/resource mismatch".into());
                 }
-                if artifact.joint.is_none() {
-                    artifact.model.probabilities(information)?;
-                    artifact.dense_value()?.domain.weights(information)?;
-                    artifact.dense_value()?.value(
-                        *model_time,
-                        information,
-                        &artifact.value_model_version()?,
-                    )?;
-                }
                 if !artifact
                     .model
                     .modes
@@ -4425,120 +4393,12 @@ impl State {
                 self.model_unavailable = None;
                 self.last_continuous = None;
             }
-            Event::ContinuousEvidence {
-                flow_id,
-                label,
-                received,
-                options,
-                now_ns,
-                ..
-            } => {
-                self.check_model_available()?;
-                let now = *now_ns;
-                self.clock(now)?;
-                self.check_delivered(received, now)?;
-                let artifact = self.continuous.as_ref().ok_or("continuous model missing")?;
-                if artifact.joint.is_some() {
-                    return Err(
-                        "joint model requires the canonical joint observation contract".into(),
-                    );
-                }
-                let initial = self
-                    .continuous_state
-                    .as_ref()
-                    .ok_or("continuous filter not initialized")?;
-                let start = self
-                    .continuous_time
-                    .ok_or("continuous filter clock missing")?;
-                if self.continuous_flow.as_deref() != Some(flow_id.as_str()) {
-                    return Err("observation is conditioned on a different active flow".into());
-                }
-                // A scheduled batch law counts labelled batches: its clock is
-                // the last batch receipt, not the last evidence or decision,
-                // and side evidence (no label) carries no batch step.
-                let scheduled = artifact
-                    .model
-                    .modes
-                    .get(initial.mode)
-                    .and_then(|m| m.flows.iter().find(|f| &f.id == flow_id))
-                    .is_some_and(|f| f.scheduled.is_some());
-                if !crate::joint::belief_qvi::evidence_step(
-                    start,
-                    received.time,
-                    label.as_deref(),
-                    scheduled,
-                )? {
-                    return Err("zero-length evidence interval without an event".into());
-                }
-                let (next, log_likelihood) = match (scheduled, label.as_deref()) {
-                    (true, None) => (initial.clone(), 0.0),
-                    (true, Some(label)) => {
-                        let batch_start = self
-                            .continuous_batch_time
-                            .ok_or("scheduled batch clock missing")?;
-                        artifact.propagation_model().receive(
-                            initial,
-                            flow_id,
-                            batch_start,
-                            received.time,
-                            Some(label),
-                            options,
-                        )?
-                    }
-                    (false, label) => artifact.propagation_model().receive(
-                        initial,
-                        flow_id,
-                        start,
-                        received.time,
-                        label,
-                        options,
-                    )?,
-                };
-                if !log_likelihood.is_finite() {
-                    return Err("nonfinite evidence log-likelihood".into());
-                }
-                let (batches, previous_cumulative) = self
-                    .continuous_likelihood
-                    .as_ref()
-                    .map_or((0, 0.0), |r| (r.batches, r.cumulative));
-                let cumulative = previous_cumulative + log_likelihood;
-                if !cumulative.is_finite() {
-                    return Err("nonfinite cumulative evidence log-likelihood".into());
-                }
-                let batches = batches.checked_add(1).ok_or("evidence counter overflow")?;
-                let batch_time = if label.is_some() {
-                    Some(received.time)
-                } else {
-                    self.continuous_batch_time
-                };
-                // Observation contract before support: the released value axes
-                // bound the received state, not the model's own prediction.
-                let next = artifact.condition(self, &next, received)?;
-                artifact.dense_value()?.domain.weights(&next)?;
-                artifact.check_received(self, &next, received)?;
-                self.continuous_resources = artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .map(|b| next.coordinates[b.axis])
-                    .collect();
-                self.continuous_state = Some(next);
-                self.continuous_time = Some(received.time);
-                self.continuous_flow = Some(flow_id.clone());
-                self.continuous_sources = Some(FilteredSources {
-                    core_sequence: self.sequence,
-                    source_sequences: self.source_sequences.clone(),
-                    public_sources: self.public_sources.clone(),
-                });
-                self.continuous_batch_time = batch_time;
-                self.continuous_likelihood = Some(LikelihoodRecord {
-                    time: received.time,
-                    flow_id: flow_id.clone(),
-                    label: label.clone(),
-                    log_likelihood,
-                    batches,
-                    cumulative,
-                });
+            // The only model is joint: its evidence arrives as JointEvidence or
+            // inside EvidenceApplied, never as a bare continuous observation.
+            Event::ContinuousEvidence { .. } => {
+                return Err(
+                    "joint model requires the canonical joint observation contract".into(),
+                );
             }
             Event::ContinuousDecision {
                 proposal,

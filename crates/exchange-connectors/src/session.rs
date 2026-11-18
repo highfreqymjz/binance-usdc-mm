@@ -2236,7 +2236,6 @@ impl Session {
                     return Err("nonfinite recovered evidence likelihood".into());
                 }
                 let next = artifact.condition(&conditioned, &next, &received)?;
-                artifact.dense_value()?.domain.weights(&next)?;
                 artifact.check_received(&conditioned, &next, &received)?;
                 information = next;
                 model_time = received.time;
@@ -2308,7 +2307,6 @@ impl Session {
             model_time = received.time;
         }
         information = artifact.condition(&conditioned, &information, &received)?;
-        artifact.dense_value()?.domain.weights(&information)?;
         artifact.check_received(&conditioned, &information, &received)?;
         risk_resources = artifact
             .model

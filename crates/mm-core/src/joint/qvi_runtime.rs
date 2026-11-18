@@ -565,16 +565,6 @@ fn required_joint<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<JointRuntime>, D::Error> {
     Option::<JointRuntime>::deserialize(deserializer)
 }
-/// A release has exactly one value representation. Joint continuations live
-/// in JointRuntime and never require an unrelated dense diagnostic table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum ValueRepresentation {
-    /// Mathematical diagnostics only; this representation does not contain
-    /// the causal joint posterior and can never authorize ordinary new risk.
-    Dense(qvi::ValueFunction),
-    Joint,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactData {
@@ -593,24 +583,6 @@ pub struct ArtifactData {
     /// Diagnostic references to real own-order evidence. These summaries
     /// cannot authorize risk or replace a verified future economic contract.
     pub action_evidence_summaries: Vec<ActionEvidenceSummary>,
-    pub value: ValueRepresentation,
-    /// The no-new-risk value Ŵ: the same problem solved with only the
-    /// actions that add no risk (`Artifact::adds_risk_offline`), with its
-    /// own error budget. The decision gate admits a risk-increasing action
-    /// only when its value beats Ŵ by more than both budgets. `None` when
-    /// no action of the model can add risk (Ŵ would equal the value).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restricted_value: Option<qvi::ValueFunction>,
-    /// The gated value Û (`qvi::Gated`): the problem with every no-new-risk
-    /// action and, at each (t, s), only the risk-increasing actions the
-    /// gate admits there, solved with the gate bound `admission_bound`
-    /// (B_V + B_W of the released budgets). The online decision ranks every
-    /// candidate with Û, so it never counts on an action the gate refuses
-    /// later. Its own error budget B_U is estimated like the other two
-    /// (`compile::estimate_release_errors`). `None`, a bound other than the
-    /// release's, or an unknown B_U admits no new risk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gated_value: Option<GatedValue>,
     pub binding: Binding,
     /// Released baseline action every candidate is paired against: a flow
     /// present in every mode, with no commands (it leaves orders as they
@@ -623,12 +595,6 @@ pub struct ArtifactData {
     pub adverse_selection_sha256: Option<String>,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
-    /// Certified long-run rate bounds of the released V̂ and Ŵ, for
-    /// decisions before the value window starts under the same fixed T
-    /// (`FarHorizon`). Derived from the released slices (`qvi::rate_bounds`)
-    /// and checked by `validate`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub far_horizon: Option<FarHorizon>,
     /// The action domain the release's evidence supports (final design
     /// §5.3): absent, no new-risk action is in the certified domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1912,73 +1878,30 @@ impl Artifact {
             .checked_add(offset as u64)
             .ok_or_else(|| "absolute model deadline overflow".into())
     }
-    pub fn dense_value(&self) -> Result<&qvi::ValueFunction> {
-        match &self.value {
-            ValueRepresentation::Dense(value) => Ok(value),
-            ValueRepresentation::Joint => {
-                Err("joint release has no dense value representation".into())
-            }
-        }
-    }
-    pub fn dense_value_mut(&mut self) -> Result<&mut qvi::ValueFunction> {
-        match &mut self.value {
-            ValueRepresentation::Dense(value) => Ok(value),
-            ValueRepresentation::Joint => {
-                Err("joint release has no dense value representation".into())
-            }
-        }
-    }
-    /// The immutable dynamics identity, independent of dense/sparse policy scope.
+    /// The immutable dynamics identity (part of the cached artifact identity).
     pub fn value_model_version(&self) -> Result<String> {
-        match &self.value {
-            ValueRepresentation::Dense(value) => Ok(value.model_version.clone()),
-            // The model version is part of the cached artifact identity.
-            ValueRepresentation::Joint => Ok(self.identity()?.1),
-        }
+        Ok(self.identity()?.1)
     }
+    /// The sender checks this static value identity on a risk intent. It
+    /// binds the online policy semantics; a per-root diagnostic hash is
+    /// deliberately not a send-compatible value hash.
     pub fn value_hash(&self) -> Result<String> {
-        match &self.value {
-            ValueRepresentation::Dense(value) => controller::fingerprint(value),
-            ValueRepresentation::Joint => {
-                let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
-                // The sender checks this static value identity on a risk
-                // intent. It binds the online policy semantics; a per-root
-                // diagnostic hash is deliberately not a send-compatible
-                // value hash.
-                controller::fingerprint(&(
-                    window::ONLINE_POLICY_VERSION,
-                    "value-contract",
-                    self.joint_contract_hash(runtime)?,
-                ))
-            }
-        }
+        let runtime = self.joint.as_ref().ok_or("joint runtime missing")?;
+        controller::fingerprint(&(
+            window::ONLINE_POLICY_VERSION,
+            "value-contract",
+            self.joint_contract_hash(runtime)?,
+        ))
     }
     pub fn value_terminal_time(&self) -> Result<f64> {
-        match &self.value {
-            ValueRepresentation::Dense(value) => value
-                .slices
-                .first()
-                .map(|slice| slice.time)
-                .ok_or_else(|| "missing terminal value slice".into()),
-            ValueRepresentation::Joint => self
-                .joint
-                .as_ref()
-                .map(|joint| joint.options.end)
-                .ok_or_else(|| "joint runtime missing".into()),
-        }
+        self.joint
+            .as_ref()
+            .map(|joint| joint.options.end)
+            .ok_or_else(|| "joint runtime missing".into())
     }
     pub fn value_start(&self) -> Result<f64> {
-        match &self.value {
-            ValueRepresentation::Dense(value) => value
-                .slices
-                .last()
-                .map(|slice| slice.time)
-                .ok_or_else(|| "missing value slices".into()),
-            ValueRepresentation::Joint => {
-                let joint = self.joint.as_ref().ok_or("joint runtime missing")?;
-                Ok(joint.rooted_window.seed.time)
-            }
-        }
+        let joint = self.joint.as_ref().ok_or("joint runtime missing")?;
+        Ok(joint.rooted_window.seed.time)
     }
     fn joint_observation_map(&self, runtime: &JointRuntime) -> JointObservationMap {
         let offset = self.model.hidden_states.saturating_sub(1);
@@ -3028,20 +2951,9 @@ impl Artifact {
         let information = self.information_state(state, delivered)?;
         // Artifact identity excludes ephemeral identity and propagation
         // memoization; model semantics remain immutable.
-        let (artifact_hash, version) = self.identity()?;
-        let model = Versioned {
-            model: &self.model,
-            version: &version,
-        };
-        let increases_risk = |id: &str| -> Result<bool> {
-            Ok(Self::adds_risk(&self.plan_for(
-                information.mode,
-                id,
-                &information,
-                state,
-            )?))
-        };
-        let (decision, joint_solution_hash) = if let Some(joint) = &self.joint {
+        let (artifact_hash, _) = self.identity()?;
+        let joint = self.joint.as_ref().ok_or("joint runtime missing")?;
+        let (decision, joint_solution_hash) = {
             let posterior = state
                 .continuous_joint
                 .as_ref()
@@ -3054,58 +2966,7 @@ impl Artifact {
                 delivered.time,
                 now_ns,
             )?;
-            (decision, Some(hash))
-        } else {
-            // Before a fixed-T window: decide at its start with the certified
-            // long-run rate penalty on every gate margin (`FarHorizon`).
-            let window_start = self
-                .dense_value()?
-                .slices
-                .last()
-                .ok_or("empty QVI value")?
-                .time;
-            let (value_time, far_penalty, ranking_margin) = match &self.far_horizon {
-                // Before the window: no new risk (an infinite gate penalty),
-                // and rankings only where identified (see `FarHorizon`).
-                far if delivered.time < window_start => {
-                    let m = window_start - delivered.time;
-                    let homogeneous = self.model.time_homogeneous();
-                    (
-                        window_start,
-                        f64::INFINITY,
-                        match far {
-                            Some(far) if homogeneous => [far.value, far.restricted, far.gated]
-                                .map(|bounds| m * FarHorizon::ranking_rate(bounds)),
-                            _ => [f64::INFINITY; 3],
-                        },
-                    )
-                }
-                _ => (delivered.time, 0.0, [0.0; 3]),
-            };
-            let mut decision = self.dense_value()?.decide(
-                &model,
-                value_time,
-                &information,
-                self.maximum_review_seconds,
-                &self.gate(
-                    &increases_risk,
-                    self.residual_remaining(state.residual_ledger.as_ref()),
-                    far_penalty,
-                    ranking_margin,
-                ),
-            )?;
-            if value_time != delivered.time {
-                // Back onto the kernel clock: the review is the same span after
-                // the decision.
-                decision.next_review = delivered.time + (decision.next_review - value_time);
-                decision.time = delivered.time;
-                if decision.next_review <= delivered.time {
-                    return Err(
-                        "fixed-T pre-window review does not advance the kernel clock".into(),
-                    );
-                }
-            }
-            (decision, None)
+            (decision, hash)
         };
         // Rebuild the selected plan and apply the same final admission checks
         // for every decision.
@@ -3150,8 +3011,8 @@ impl Artifact {
             now_ns,
             observation_only,
         )?;
-        if let Some(hash) = joint_solution_hash {
-            readiness.value_hash = hash;
+        {
+            readiness.value_hash = joint_solution_hash;
             readiness.posterior_hash = controller::fingerprint(
                 state
                     .continuous_joint
@@ -3239,86 +3100,6 @@ impl Artifact {
             None => self.model.plan(mode, id),
         }
     }
-    /// The release's decision gate (what `propose` decides with): the
-    /// baseline action, the value budget total and the restricted value
-    /// with its budget total.
-    pub fn gate<'a>(
-        &'a self,
-        increases_risk: &'a dyn Fn(&str) -> Result<bool>,
-        residual_remaining: Option<f64>,
-        far_penalty: f64,
-        ranking_margin: [f64; 3],
-    ) -> qvi::Gate<'a> {
-        let value_bound = self
-            .dense_value()
-            .ok()
-            .and_then(|value| value.error.total());
-        let restricted = self
-            .restricted_value
-            .as_ref()
-            .and_then(|w| w.error.total().map(|b| (w, b)));
-        qvi::Gate {
-            baseline: &self.baseline_action,
-            value_bound,
-            restricted,
-            // Û only when solved for this bound and with its own budget B_U
-            // known: B_U bounds the gated policy against the no-new-risk
-            // value (`qvi::Gated`); unknown, no new risk is admitted.
-            gated: self.gated_bound().and_then(|bound| {
-                self.gated_value
-                    .as_ref()
-                    .filter(|u| u.admission_bound == bound && u.value.error.total().is_some())
-                    .map(|u| &u.value)
-            }),
-            increases_risk,
-            residual_remaining,
-            far_penalty,
-            ranking_margin,
-        }
-    }
-    /// What is left of the session residual budget D = B_V + B_W for this
-    /// artifact's authorization, after the residuals the kernel's ledger
-    /// has charged (`State::residual_ledger`). A ledger of another
-    /// authorization (another expiry T) does not apply; a model switch
-    /// under the same T keeps the charges. None when D is unknown.
-    pub fn residual_remaining(&self, ledger: Option<&ResidualLedger>) -> Option<f64> {
-        let budget = self.gated_bound()?;
-        let consumed = ledger
-            .filter(|ledger| ledger.expires_ns == self.expires_ns)
-            .map_or(0.0, |ledger| ledger.consumed);
-        Some(budget - consumed)
-    }
-    /// B_V + B_W, the gate bound, when both budgets are known.
-    fn gated_bound(&self) -> Option<f64> {
-        let w = self.restricted_value.as_ref()?.error.total()?;
-        let paired = self.dense_value().ok()?.error.total()? + w;
-        paired.is_finite().then_some(paired)
-    }
-    /// The gated value Û (`qvi::Gated`) for the current budgets, solved on
-    /// the released mesh with `options` (its own error budget B_U unknown
-    /// until estimated, and the gate admits no new risk until it is). `None`
-    /// when either budget is unknown or there is no restricted value: the
-    /// gate then admits no new risk.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn solve_gated(&self, options: &qvi::Options) -> Result<Option<GatedValue>> {
-        let (Some(bound), Some(restricted)) = (self.gated_bound(), &self.restricted_value) else {
-            return Ok(None);
-        };
-        let risk = |state: &qvi::State, id: &str| self.adds_risk_offline(state.mode, id);
-        let model = qvi::Gated::new(
-            &self.model,
-            self.dense_value()?,
-            restricted,
-            bound,
-            self.maximum_review_seconds,
-            &self.baseline_action,
-            &risk,
-        )?;
-        Ok(Some(GatedValue {
-            admission_bound: bound,
-            value: qvi::solve(&model, &self.dense_value()?.domain, options, None)?,
-        }))
-    }
     /// Whether action `id` of `mode` adds risk, decided from the release
     /// alone (no engine state): the commands of its execution template when
     /// one exists (what `plan_for` instantiates: a template Post or Amend
@@ -3357,26 +3138,6 @@ impl Artifact {
             }
         }
         Ok(false)
-    }
-    /// The released value's problem restricted to the actions that add no
-    /// risk, solved on the released mesh with `options`: the gate's
-    /// no-new-risk value Ŵ (its error budget unknown until estimated).
-    /// Shares the released model's exact time grid via `fixed_times`, so
-    /// `restricted_value` passes the "same mesh" validation.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn solve_restricted(&self, options: &qvi::Options) -> Result<qvi::ValueFunction> {
-        let admits = |state: &qvi::State, id: &str| Ok(!self.adds_risk_offline(state.mode, id)?);
-        // Use the released model's exact absolute slice times, as-is.
-        let fixed_times: Vec<f64> = self.dense_value()?.slices.iter().map(|s| s.time).collect();
-        qvi::solve(
-            &qvi::Restricted {
-                model: &self.model,
-                admits: &admits,
-            },
-            &self.dense_value()?.domain,
-            options,
-            Some(&fixed_times),
-        )
     }
     fn adds_risk(plan: &Plan) -> bool {
         plan.commands.iter().any(|c| {
@@ -3432,11 +3193,7 @@ impl Artifact {
             filtered.source_sequences == state.source_sequences
                 && filtered.public_sources == state.public_sources
         });
-        let belief = if matches!(&self.value, ValueRepresentation::Dense(_)) {
-            ReadinessConclusion::Unknown {
-                reason: "dense value is a mathematical diagnostic without the complete joint observable posterior".into(),
-            }
-        } else if state.model_fault.is_some() || state.model_unavailable.is_some() {
+        let belief = if state.model_fault.is_some() || state.model_unavailable.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "model is faulted or unavailable".into(),
             }
@@ -3452,54 +3209,14 @@ impl Artifact {
         } else {
             ReadinessConclusion::Ready
         };
-        let terminal_time = if let Some(joint) = &self.joint {
-            joint.options.end
-        } else {
-            self.dense_value()?
-                .slices
-                .first()
-                .ok_or("missing terminal value slice")?
-                .time
-        };
+        let terminal_time = self.value_terminal_time()?;
         let terminal_matches_expiry = terminal_time == self.model_time(self.expires_ns)?;
         let unknown_value_errors = self.decision_value_errors(&decision.error_report);
-        let excluded = if self.joint.is_some() {
-            0
-        } else {
-            self.dense_value()?.off_mesh_exclusions.saturating_add(
-                self.gated_value
-                    .as_ref()
-                    .map_or(0, |gated| gated.value.off_mesh_exclusions),
-            )
-        };
-        let now = self.model_time(now_ns)?;
-        let before_window = self.joint.is_none()
-            && self
-                .dense_value()?
-                .slices
-                .last()
-                .is_some_and(|slice| now < slice.time);
-        let value = if risk_increasing && matches!(&self.value, ValueRepresentation::Dense(_)) {
-            ReadinessConclusion::Blocked {
-                reason: "ordinary new risk requires the joint production value representation; dense values are mathematical diagnostics only".into(),
-            }
-        } else if risk_increasing && before_window {
-            ReadinessConclusion::Blocked {
-                reason: "new risk before the value window is unsupported: no per-action Q \
-                         certificate for t < start (#130)"
-                    .into(),
-            }
-        } else if risk_increasing && !terminal_matches_expiry {
+        let value = if risk_increasing && !terminal_matches_expiry {
             ReadinessConclusion::Unknown {
                 reason: "released terminal T and authorization expiry are not identical".into(),
             }
-        } else if risk_increasing && excluded > 0 {
-            ReadinessConclusion::Unknown {
-                reason: format!(
-                    "action-domain gap: {excluded} interventions were left out of the value off the mesh, with no value bound"
-                ),
-            }
-        } else if (self.joint.is_some() || risk_increasing) && !unknown_value_errors.is_empty() {
+        } else if !unknown_value_errors.is_empty() {
             ReadinessConclusion::Unknown {
                 reason: format!(
                     "value qualification is unknown: {}",
@@ -3638,10 +3355,7 @@ impl Artifact {
                 missing
             }
         } else {
-            match self.dense_value() {
-                Ok(value) => value.error.unknown_terms(),
-                Err(_) => vec!["value_representation"],
-            }
+            vec!["value_representation"]
         }
     }
     fn decision_value_errors(&self, report: &qvi::DecisionErrorReport) -> Vec<&'static str> {
@@ -3668,17 +3382,8 @@ impl Artifact {
     }
     pub fn validate(&self) -> Result<()> {
         self.model_time(self.expires_ns)?;
-        match (&self.value, &self.joint) {
-            (ValueRepresentation::Dense(_), None) => {}
-            (ValueRepresentation::Joint, Some(_))
-                if self.restricted_value.is_none()
-                    && self.gated_value.is_none()
-                    && self.far_horizon.is_none() => {}
-            _ => {
-                return Err(
-                    "value representation and joint/dense continuation contract mismatch".into(),
-                );
-            }
+        if self.joint.is_none() {
+            return Err("a release needs the joint runtime and its rooted window".into());
         }
         self.model.validate()?;
         if !self.maximum_review_seconds.is_finite() || self.maximum_review_seconds <= 0.0 {
@@ -3820,58 +3525,6 @@ impl Artifact {
         {
             return Err("invalid artifact money-contract identity".into());
         }
-        if matches!(&self.value, ValueRepresentation::Dense(_)) {
-            // D7：离线 artifact 可标记未知（None），但已给出的项必须有效且带来源。
-            self.dense_value()?.error.validate()?;
-            let nodes = self.dense_value()?.domain.size()?;
-            if self.dense_value()?.slices.is_empty() {
-                return Err("continuous value artifact has no time slices".into());
-            }
-            if let Some(restricted) = &self.restricted_value {
-                restricted.error.validate()?;
-                if restricted.model_version != self.dense_value()?.model_version
-                    || restricted.domain.axes != self.dense_value()?.domain.axes
-                    || restricted.domain.modes != self.dense_value()?.domain.modes
-                    || restricted.domain.simplex_prefix != self.dense_value()?.domain.simplex_prefix
-                    || restricted.slices.is_empty()
-                    || restricted.slices.windows(2).any(|s| s[0].time <= s[1].time)
-                    || restricted.slices[0].time != self.dense_value()?.slices[0].time
-                    || restricted.slices.iter().any(|s| {
-                        !s.time.is_finite()
-                            || s.value.len() != nodes
-                            || s.supported.len() != nodes
-                            || (!s.policy.is_empty() && s.value.len() != s.policy.len())
-                            || s.value.iter().any(|v| !v.is_finite())
-                    })
-                {
-                    return Err("restricted value is not of the released model and mesh".into());
-                }
-            }
-            if let Some(gated) = &self.gated_value {
-                let u = &gated.value;
-                u.error.validate()?;
-                if self.restricted_value.is_none()
-                    || !gated.admission_bound.is_finite()
-                    || gated.admission_bound < 0.0
-                    || u.model_version != self.dense_value()?.model_version
-                    || u.domain.axes != self.dense_value()?.domain.axes
-                    || u.domain.modes != self.dense_value()?.domain.modes
-                    || u.domain.simplex_prefix != self.dense_value()?.domain.simplex_prefix
-                    || u.slices.is_empty()
-                    || u.slices.windows(2).any(|s| s[0].time <= s[1].time)
-                    || u.slices[0].time != self.dense_value()?.slices[0].time
-                    || u.slices.iter().any(|s| {
-                        !s.time.is_finite()
-                            || s.value.len() != nodes
-                            || s.supported.len() != nodes
-                            || (!s.policy.is_empty() && s.value.len() != s.policy.len())
-                            || s.value.iter().any(|v| !v.is_finite())
-                    })
-                {
-                    return Err("gated value is not of the released model and mesh".into());
-                }
-            }
-        }
         for mode in &self.model.modes {
             if !mode
                 .flows
@@ -3892,40 +3545,8 @@ impl Artifact {
         {
             return Err("stale continuous model/value/binding".into());
         }
-        if matches!(&self.value, ValueRepresentation::Dense(_)) {
-            let nodes = self.dense_value()?.domain.size()?;
-            if self.dense_value()?.domain.modes != self.model.modes.len()
-                || self.dense_value()?.domain.axes.len() != self.model.dimension
-                || self.dense_value()?.domain.simplex_prefix != self.model.hidden_states - 1
-                || self.dense_value()?.slices.is_empty()
-                || self
-                    .dense_value()?
-                    .slices
-                    .windows(2)
-                    .any(|s| s[0].time <= s[1].time)
-                || self.dense_value()?.slices.iter().any(|s| {
-                    !s.time.is_finite()
-                        || s.value.len() != nodes
-                        || s.supported.len() != nodes
-                        || (!s.policy.is_empty() && s.policy.len() != nodes)
-                        || s.value.iter().any(|v| !v.is_finite())
-                })
-            {
-                return Err("invalid continuous value artifact support".into());
-            }
-        }
         if self.binding.observation.len() != self.binding.features.len() {
             return Err("feature observation contract dimension mismatch".into());
-        }
-        if let Some(far) = &self.far_horizon
-            && *far
-                != FarHorizon::from_values(
-                    self.dense_value()?,
-                    self.restricted_value.as_ref(),
-                    self.gated_value.as_ref().map(|u| &u.value),
-                )?
-        {
-            return Err("far-horizon rate bounds are not those of the released values".into());
         }
         for (feature, rule) in self.binding.features.iter().zip(&self.binding.observation) {
             let unobserved = matches!(

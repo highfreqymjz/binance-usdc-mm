@@ -385,21 +385,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .transpose()?,
         continuous_time: state.continuous_time,
         risk_resources: state.continuous_resources.clone(),
-        supported_value_nodes: state.continuous.as_ref().and_then(|artifact| {
-            match &artifact.value {
-                crate::joint::qvi_runtime::ValueRepresentation::Dense(value) => {
-                    value.slices.last().map(|slice| {
-                        slice
-                            .supported
-                            .iter()
-                            .filter(|supported| **supported)
-                            .count()
-                    })
-                }
-                // Solved online from the live posterior: no stored node set.
-                crate::joint::qvi_runtime::ValueRepresentation::Joint => None,
-            }
-        }),
+        // Values are solved online from the live posterior: no stored node set.
+        supported_value_nodes: None,
         last_action_readiness: state
             .last_action_assessment
             .as_ref()
