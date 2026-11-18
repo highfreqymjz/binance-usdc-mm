@@ -220,6 +220,37 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         actions.extend(reviews);
         Ok(actions)
     }
+    /// Certified enclosure of an unexpanded state (anytime search, #110):
+    /// every admissible policy from it earns in [−Ū_abs, Ū] to the disposal
+    /// end (MATHEMATICAL_ACCEPTANCE §14–15); value the midpoint, error the
+    /// half width. None without a certified continuation bound.
+    fn budget_leaf(
+        &self,
+        time: f64,
+        state: &JointPosterior,
+    ) -> Result<Option<qvi::SparseTerminal>> {
+        let Some(bound) = self.bound else {
+            return Ok(None);
+        };
+        let horizon = self.contract.dispose_until - time;
+        match (
+            bound.upper(state, horizon)?,
+            bound.absolute(state, horizon)?,
+        ) {
+            (Some(upper), Some(absolute)) => {
+                let lower = -absolute;
+                let value = 0.5 * (lower + upper);
+                let error = (0.5 * (upper - lower)).next_up();
+                Ok(
+                    (value.is_finite() && error.is_finite()).then_some(qvi::SparseTerminal {
+                        value,
+                        error: Some(error),
+                    }),
+                )
+            }
+            _ => Ok(None),
+        }
+    }
     /// The no-new-risk policy on the same graph: before T every action that
     /// adds no risk; at and after T the fixed disposal g.
     fn restricted_allows(

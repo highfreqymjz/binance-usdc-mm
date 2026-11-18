@@ -81,6 +81,13 @@ pub trait SparseInformationModel {
         state: &Self::State,
     ) -> Result<Vec<SparseAction<Self::State>>>;
     /// A zero-time impulse must strictly decrease this durable resource rank.
+    /// A certified value enclosure for a state the solver will not expand
+    /// (node or depth budget exhausted): every admissible policy's value
+    /// from (time, state) lies in [value − error, value + error]. None: the
+    /// budget is a hard ComputeDeadline, as before.
+    fn budget_leaf(&self, _time: f64, _state: &Self::State) -> Result<Option<SparseTerminal>> {
+        Ok(None)
+    }
     /// Whether `action` belongs to the restricted policy tracked on the same
     /// graph. None (the default): no restricted value is computed.
     fn restricted_allows(
@@ -2195,11 +2202,47 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         state: &M::State,
         depth: usize,
     ) -> Result<(usize, Option<SparseFrame<M::State>>)> {
-        if depth > self.options.maximum_depth {
-            return Err(COMPUTE_DEADLINE.into());
-        }
         self.model.validate_state(time, state)?;
         let key = self.model.state_key(time, state)?;
+        // Anytime: a state past the node or depth budget becomes a leaf with
+        // the model's certified enclosure instead of failing the decision.
+        // At depth == maximum_depth the leaf keeps its parent within the
+        // causal depth bound checked when the parent finishes.
+        let over =
+            depth > self.options.maximum_depth || self.nodes.len() >= self.options.maximum_states;
+        let leaf = if (over || depth == self.options.maximum_depth)
+            && time < self.options.end
+            && !self.memo.contains_key(&key)
+        {
+            self.model.budget_leaf(time, state)?
+        } else {
+            None
+        };
+        if over && leaf.is_none() && !self.memo.contains_key(&key) {
+            return Err(COMPUTE_DEADLINE.into());
+        }
+        if let Some(leaf) = leaf {
+            finite(leaf.value)?;
+            sparse_interval(leaf.value, leaf.error)?;
+            let error = sparse_error(leaf.error)?;
+            let index = self.nodes.len();
+            self.memo.insert(key, index);
+            self.depths.push(0);
+            self.nodes.push(Some(SparseNode {
+                time,
+                state: state.clone(),
+                value: leaf.value,
+                error,
+                choice: None,
+                actions: Vec::new(),
+                maximum_expected_reviews: 0.0,
+                restricted: Some(SparseRestricted {
+                    value: leaf.value,
+                    error,
+                }),
+            }));
+            return Ok((index, None));
+        }
         if let Some(index) = self.memo.get(&key) {
             if self.nodes[*index].is_none() {
                 return Err("sparse Bellman causal cycle".into());
@@ -2211,9 +2254,6 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 return Err(COMPUTE_DEADLINE.into());
             }
             return Ok((*index, None));
-        }
-        if self.nodes.len() >= self.options.maximum_states {
-            return Err(COMPUTE_DEADLINE.into());
         }
         let index = self.nodes.len();
         self.memo.insert(key, index);
