@@ -2254,6 +2254,28 @@ pub struct JointLaw {
     pub local_execution: Vec<JointLocalExecutionBinding>,
     pub order_price_fields: Vec<Vec<Affine>>,
     pub command_price_fields: Vec<Vec<Option<Affine>>>,
+    /// Derived, never serialized: see `JointLawCache`.
+    #[serde(skip)]
+    pub cache: JointLawCache,
+}
+/// Per-instance memo of facts that depend only on the immutable law (and
+/// the immutable model it is released with). A clone starts empty.
+#[derive(Debug, Default)]
+pub struct JointLawCache {
+    /// Address of the model this law instance was fully validated against.
+    validated: std::sync::OnceLock<usize>,
+    /// Physical event indices by source mode, in law order.
+    mode_events: std::sync::OnceLock<Vec<Vec<usize>>>,
+    /// The model's point-event part (`Model::joint_point_model`) and the
+    /// address of the model it was derived from.
+    point_model: std::sync::OnceLock<(usize, Box<Model>)>,
+    /// Whether `catalog` equals the execution catalog's own modes at `lot`.
+    catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
+}
+impl Clone for JointLawCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2501,7 +2523,67 @@ pub struct JointTransition {
     pub error: Option<f64>,
 }
 impl JointLaw {
+    /// Physical events whose source mode is `mode`, with their law index.
+    pub fn events_of(&self, mode: usize) -> impl Iterator<Item = (usize, &PhysicalEventBinding)> {
+        let index = self.cache.mode_events.get_or_init(|| {
+            let mut index: Vec<Vec<usize>> = Vec::new();
+            for (event, binding) in self.events.iter().enumerate() {
+                if binding.mode >= index.len() {
+                    index.resize(binding.mode + 1, Vec::new());
+                }
+                index[binding.mode].push(event);
+            }
+            index
+        });
+        index
+            .get(mode)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .map(|event| (*event, &self.events[*event]))
+    }
+    /// Whether this law's materialized `catalog` equals `execution`'s modes
+    /// at `lot`, computed once per (law instance, catalog instance, lot).
+    pub fn catalog_is(&self, execution: &super::parametric::Catalog, lot: i64) -> bool {
+        let identity = execution as *const super::parametric::Catalog as usize;
+        let (owner, checked_lot, equal) = self.cache.catalog_checked.get_or_init(|| {
+            (
+                identity,
+                lot,
+                execution
+                    .modes(lot)
+                    .is_ok_and(|modes| modes == self.catalog),
+            )
+        });
+        *owner == identity && *checked_lot == lot && *equal
+    }
+    /// `model.joint_point_model()`, built once per law instance: it clones
+    /// every mode of the model and ran on every received frame.
+    pub(super) fn point_model<'a>(&'a self, model: &'a Model) -> std::borrow::Cow<'a, Model> {
+        let identity = model as *const Model as usize;
+        let (owner, point) = self
+            .cache
+            .point_model
+            .get_or_init(|| (identity, Box::new(model.joint_point_model())));
+        if *owner == identity {
+            std::borrow::Cow::Borrowed(point.as_ref())
+        } else {
+            std::borrow::Cow::Owned(model.joint_point_model())
+        }
+    }
+    /// The full structural validation, once per (law instance, model
+    /// instance): both are immutable inside a released artifact, and this
+    /// ran on every received frame (about 0.8 ms each on the Tokyo release).
     pub fn validate(&self, model: &Model) -> Result<()> {
+        let identity = model as *const Model as usize;
+        if self.cache.validated.get() == Some(&identity) {
+            return Ok(());
+        }
+        self.validate_uncached(model)?;
+        let _ = self.cache.validated.set(identity);
+        Ok(())
+    }
+    fn validate_uncached(&self, model: &Model) -> Result<()> {
         if let Some(contract) = &self.path_risk {
             contract.validate()?;
         }
@@ -3558,9 +3640,10 @@ impl Model {
             }
             // A pure public market event is absorbed by the branch's
             // unnotified measure: its occurrence is not an exit.
-            if let Some(event) = law.events.iter().position(|e| {
-                e.mode == b.state.mode && e.flow == flow && e.label == mark.label
-            }) && self.pure_public(law, b, event, i)?.is_some()
+            if let Some((event, _)) = law
+                .events_of(b.state.mode)
+                .find(|(_, e)| e.flow == flow && e.label == mark.label)
+                && self.pure_public(law, b, event, i)?.is_some()
             {
                 continue;
             }
@@ -4027,16 +4110,27 @@ impl Model {
         dt: f64,
         end: f64,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::with_moment_axes(
-            law.maximum_branches,
-            match prior.branches.first() {
-                Some(branch) if law.path_risk.is_none() => gaussian::moment_axes(
-                    self.joint_flow(&branch.state, flow)?,
-                    self.hidden_states - 1,
-                ),
-                _ => Vec::new(),
-            },
-        );
+        let moment_axes = match prior.branches.first() {
+            Some(branch) if law.path_risk.is_none() => gaussian::moment_axes(
+                self.joint_flow(&branch.state, flow)?,
+                self.hidden_states - 1,
+            ),
+            _ => Vec::new(),
+        };
+        self.joint_silent_step_with(law, prior, flow, dt, end, moment_axes)
+    }
+    /// `moment_axes` come from the full model's flow: the point model this
+    /// step runs on has no drift or diffusion to derive them from.
+    pub(super) fn joint_silent_step_with(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        end: f64,
+        moment_axes: Vec<usize>,
+    ) -> Result<JointPosterior> {
+        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes);
         self.accumulate_joint_silence(law, prior, flow, dt, end, true, &mut measure)?;
         let mut result = prior.with_branches(measure.into_branches());
         result.time = end;
@@ -4100,10 +4194,8 @@ impl Model {
                     // branch (`unnotified`), then the in-flight notifications
                     // depart at the public delivery rate.
                     for (event, binding) in law
-                        .events
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| e.mode == source.state.mode && e.flow == flow)
+                        .events_of(source.state.mode)
+                        .filter(|(_, e)| e.flow == flow)
                     {
                         if !self.joint_mark_enabled(law, &source, flow, &binding.label)? {
                             continue;
@@ -4155,10 +4247,8 @@ impl Model {
                     }
                 }
                 for (event, binding) in law
-                    .events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.mode == source.state.mode && e.flow == flow)
+                    .events_of(source.state.mode)
+                    .filter(|(_, e)| e.flow == flow)
                 {
                     if !self.joint_mark_enabled(law, &source, flow, &binding.label)? {
                         continue;
@@ -6143,7 +6233,7 @@ impl JointKernel<'_> {
         if mesh.is_empty() || mesh.len() > self.propagation.maximum_steps {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
-        let point = self.model.joint_point_model();
+        let point = self.law.point_model(self.model);
         let mut survivor = state.clone();
         let mut survival_mass = 1.0;
         let mut elapsed = 0.0;
@@ -6167,7 +6257,14 @@ impl JointKernel<'_> {
                 return Err("frozen first-arrival mesh violates clock or positivity".into());
             }
             let mut silent =
-                point.joint_silent_step_at(self.law, &endpoint, flow, step, endpoint.time)?;
+                point.joint_silent_step_with(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    step,
+                    endpoint.time,
+                    self.moment_axes(&endpoint, flow)?,
+                )?;
             let mut emissions = self.predicted_emissions(&endpoint, flow)?;
             let emitted_mass: f64 = emissions
                 .iter()
@@ -6698,6 +6795,18 @@ impl JointKernel<'_> {
             result.push((key, posterior));
         }
         Ok((result, density_scale))
+    }
+}
+impl JointKernel<'_> {
+    /// Coordinates a moment-preserving merge may average under `flow`.
+    pub(super) fn moment_axes(&self, state: &JointPosterior, flow: &str) -> Result<Vec<usize>> {
+        Ok(match state.branches.first() {
+            Some(branch) if self.law.path_risk.is_none() => gaussian::moment_axes(
+                self.model.joint_flow(&branch.state, flow)?,
+                self.model.hidden_states - 1,
+            ),
+            _ => Vec::new(),
+        })
     }
 }
 impl qvi::SparseInformationModel for JointKernel<'_> {
@@ -7505,6 +7614,7 @@ mod joint_notification_invariants {
             local_execution: vec![],
             order_price_fields: vec![vec![scalar(100.0)]; 3],
             command_price_fields: vec![vec![]; 3],
+            cache: Default::default(),
             lot_atoms: 1,
             catalog,
             other_events: vec![],
@@ -11490,16 +11600,27 @@ impl Model {
         dt: f64,
         end: f64,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::with_moment_axes(
-            law.maximum_branches,
-            match prior.branches.first() {
-                Some(branch) if law.path_risk.is_none() => gaussian::moment_axes(
-                    self.joint_flow(&branch.state, flow)?,
-                    self.hidden_states - 1,
-                ),
-                _ => Vec::new(),
-            },
-        );
+        let moment_axes = match prior.branches.first() {
+            Some(branch) if law.path_risk.is_none() => gaussian::moment_axes(
+                self.joint_flow(&branch.state, flow)?,
+                self.hidden_states - 1,
+            ),
+            _ => Vec::new(),
+        };
+        self.joint_unobserved_step_with(law, prior, flow, dt, end, moment_axes)
+    }
+    /// `moment_axes` come from the full model's flow: the point model this
+    /// step runs on has no drift or diffusion to derive them from.
+    pub(super) fn joint_unobserved_step_with(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        end: f64,
+        moment_axes: Vec<usize>,
+    ) -> Result<JointPosterior> {
+        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes);
         self.accumulate_joint_silence(law, prior, flow, dt, end, false, &mut measure)?;
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;

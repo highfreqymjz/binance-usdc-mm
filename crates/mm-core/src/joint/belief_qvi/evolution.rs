@@ -161,7 +161,7 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint hybrid propagation interval or capacity".into());
         }
-        let point = self.model.joint_point_model();
+        let point = self.law.point_model(self.model);
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
         let mut log_likelihood = 0.0;
@@ -185,9 +185,23 @@ impl JointKernel<'_> {
                 );
             }
             let mut next = if unobserved {
-                point.joint_unobserved_step_at(self.law, &endpoint, flow, dt, next_time)?
+                point.joint_unobserved_step_with(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    dt,
+                    next_time,
+                    self.moment_axes(&endpoint, flow)?,
+                )?
             } else {
-                point.joint_silent_step_at(self.law, &endpoint, flow, dt, next_time)?
+                point.joint_silent_step_with(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    dt,
+                    next_time,
+                    self.moment_axes(&endpoint, flow)?,
+                )?
             };
             let mass = normalize_joint(&mut next)?;
             if unobserved {

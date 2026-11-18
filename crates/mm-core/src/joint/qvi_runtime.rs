@@ -3189,10 +3189,21 @@ impl Artifact {
                 observed,
                 |posterior| {
                     self.apply_local_execution(state, posterior)?;
-                    self.execution
+                    let execution = self
+                        .execution
                         .as_ref()
-                        .ok_or("joint observation lacks execution catalog")?
-                        .bind_joint_execution(state, &self.binding.features, posterior)?;
+                        .ok_or("joint observation lacks execution catalog")?;
+                    let released = execution.catalog.as_ref().is_some_and(|catalog| {
+                        runtime
+                            .law
+                            .catalog_is(catalog, state.config.contract.units().lot)
+                    });
+                    execution.bind_joint_execution_with(
+                        state,
+                        &self.binding.features,
+                        posterior,
+                        released.then_some(runtime.law.catalog.as_slice()),
+                    )?;
                     self.reanchor_account_margin(runtime, state, posterior)?;
                     let source = match observation {
                         JointObservation::Public { label, .. } => Some(format!("public:{label}")),
@@ -4974,6 +4985,7 @@ pub(crate) mod runtime_invariants {
             command_activations: vec![],
             order_price_fields: vec![vec![]],
             command_price_fields: vec![vec![]],
+            cache: Default::default(),
             path_risk: None,
             lot_atoms: 1,
             catalog: vec![super::super::parametric::CatalogMode {

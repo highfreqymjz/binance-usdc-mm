@@ -697,10 +697,9 @@ impl Model {
         flow: &str,
         label: &str,
     ) -> Result<bool> {
-        if let Some(event) = law
-            .events
-            .iter()
-            .find(|e| e.mode == branch.state.mode && e.flow == flow && e.label == label)
+        if let Some((_, event)) = law
+            .events_of(branch.state.mode)
+            .find(|(_, e)| e.flow == flow && e.label == label)
         {
             return Ok(branch.effect_matches(&event.effect_guard)?
                 && branch.priority_matches(law, &event.priority_guard)?

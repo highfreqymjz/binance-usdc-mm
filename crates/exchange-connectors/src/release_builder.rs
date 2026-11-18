@@ -3339,6 +3339,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 local_execution,
                 order_price_fields,
                 command_price_fields,
+                cache: Default::default(),
             },
             propagation: joint.propagation.clone(),
             price_atoms_per_tick: units.tick,

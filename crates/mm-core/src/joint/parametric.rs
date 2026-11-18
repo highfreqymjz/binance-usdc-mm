@@ -3838,6 +3838,15 @@ impl Execution {
         state: &State,
         features: &[Feature],
     ) -> Result<Vec<Option<super::belief_qvi::JointOrderBinding>>> {
+        self.joint_order_bindings_with(state, features, None)
+    }
+    /// `released_modes` as in `bind_joint_execution_with`.
+    pub fn joint_order_bindings_with(
+        &self,
+        state: &State,
+        features: &[Feature],
+        released_modes: Option<&[CatalogMode]>,
+    ) -> Result<Vec<Option<super::belief_qvi::JointOrderBinding>>> {
         let catalog = self
             .catalog
             .as_ref()
@@ -3845,7 +3854,14 @@ impl Execution {
         let (mode, _) = self
             .catalog_mode(state, features)?
             .ok_or("joint canonical catalog mode missing")?;
-        let modes = catalog.modes(state.config.contract.units().lot)?;
+        let computed;
+        let modes: &[CatalogMode] = match released_modes {
+            Some(modes) => modes,
+            None => {
+                computed = catalog.modes(state.config.contract.units().lot)?;
+                &computed
+            }
+        };
         let mut result = vec![None; modes[mode].sides.len()];
         for side in [-1i8, 1] {
             let orders: Vec<_> = state
@@ -3970,6 +3986,19 @@ impl Execution {
         features: &[Feature],
         posterior: &mut super::belief_qvi::JointPosterior,
     ) -> Result<()> {
+        self.bind_joint_execution_with(state, features, posterior, None)
+    }
+    /// `released_modes`: the catalog modes already materialized in the
+    /// released joint law, when the caller has verified they equal
+    /// `catalog.modes(lot)` (`JointLaw::catalog_is`). Rebuilding them cost
+    /// about 0.9 ms on every received frame.
+    pub fn bind_joint_execution_with(
+        &self,
+        state: &State,
+        features: &[Feature],
+        posterior: &mut super::belief_qvi::JointPosterior,
+        released_modes: Option<&[CatalogMode]>,
+    ) -> Result<()> {
         use super::belief_qvi::{JointCommandIdentity, JointOrderIdentity};
         let actual_commands = self.joint_command_bindings(state)?;
         if posterior.known_commands.len() != actual_commands.len() {
@@ -4065,7 +4094,7 @@ impl Execution {
             remap_order(&mut claim.order);
         }
         posterior.known_commands = actual_commands;
-        let canonical = self.joint_order_bindings(state, features)?;
+        let canonical = self.joint_order_bindings_with(state, features, released_modes)?;
         for claim in &posterior.terminal_claims {
             let super::belief_qvi::JointOrderIdentity::Canonical(key) = &claim.order.key else {
                 return Err(
@@ -4113,7 +4142,14 @@ impl Execution {
             .catalog
             .as_ref()
             .ok_or("joint order binding requires catalog")?;
-        let modes = catalog.modes(state.config.contract.units().lot)?;
+        let computed;
+        let modes: &[CatalogMode] = match released_modes {
+            Some(modes) => modes,
+            None => {
+                computed = catalog.modes(state.config.contract.units().lot)?;
+                &computed
+            }
+        };
         for branch in &mut posterior.branches {
             let mode = modes
                 .get(branch.state.mode)
