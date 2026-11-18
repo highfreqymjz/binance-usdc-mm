@@ -108,6 +108,11 @@ impl JointKernel<'_> {
             observation,
             time_origin_ns,
             known_mode,
+            if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
+                observed
+            } else {
+                &[]
+            },
             |end, duration, unobserved| {
                 // The shared receipt handler checks evidence identity and
                 // returns duplicates before this fresh-receipt check.
@@ -156,7 +161,7 @@ impl JointKernel<'_> {
                         let before = p.with_branches(vec![]);
                         self.refresh_known_quote_edges(&before, p)?;
                     }
-                    // Conditional on the mark, the entire payload is a point
+                    // Conditional on the selected mark variants, the payload is a point
                     // mass of one. Don't select, merge or reweight the atoms,
                     // and don't charge a second likelihood for the payload.
                     return Ok(transition);

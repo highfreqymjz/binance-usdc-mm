@@ -145,8 +145,8 @@ impl JointKernel<'_> {
     /// book features or local receipt ages. Source identity and receipt time do
     /// not certify simultaneous, exact measurement of a diffusion endpoint.
     /// In a potentially diffusive model, a fresh coordinate payload is only
-    /// supported here if it is redundant given the observed point reset.
-    /// Coordinate-free receipts and the finite non-diffusive contract are unchanged.
+    /// supported here when the marked model emits an atomic payload.
+    /// Coordinate-free receipts keep the ordinary receipt path.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn condition_canonical_received_with_projection<F>(
         &self,
@@ -178,7 +178,12 @@ impl JointKernel<'_> {
                             _ => true,
                         })
             });
-        if has_potential_diffusion {
+        if has_potential_diffusion
+            || (!observed.is_empty()
+                && self
+                    .validate_canonical_point_reset(flow, observation, observed)
+                    .is_ok())
+        {
             self.condition_received_with_coordinate_law(
                 prior,
                 flow,
@@ -202,9 +207,9 @@ impl JointKernel<'_> {
         }
     }
 
-    /// Given this mark, every possible pre-receipt state must yield the same
-    /// observed vector. Check the released reset rows, not the evolved atoms:
-    /// agreement of cubature endpoints alone cannot establish redundancy.
+    /// Each latent mark variant must emit a fixed vector; variants need not
+    /// agree. Their intensities supply the discrete payload likelihood. Inspect
+    /// reset rows: agreement of cubature nodes cannot establish atomicity.
     pub(super) fn validate_canonical_point_reset(
         &self,
         flow: &str,
@@ -214,6 +219,15 @@ impl JointKernel<'_> {
         let JointObservation::Other { label, .. } = observation else {
             return Err(unsupported());
         };
+        self.validate_atomic_mark_rows(flow, label, observed)
+    }
+
+    pub(super) fn validate_atomic_mark_rows(
+        &self,
+        flow: &str,
+        label: &str,
+        observed: &[(usize, f64)],
+    ) -> Result<()> {
         if observed_joint_label(label) != label || observed.is_empty() {
             return Err(unsupported());
         }
@@ -251,9 +265,11 @@ impl JointKernel<'_> {
                             .events
                             .iter()
                             .any(|e| e.mode == mode && e.flow == flow && e.label == mark.label)
-                        || observed
-                            .iter()
-                            .any(|&(axis, value)| !reset_axis_is(&mark.reset, axis, 0.0, value))
+                        || observed.iter().any(|&(axis, _)| {
+                            mark.reset.shift.get(axis).is_none_or(|&atom| {
+                                !atom.is_finite() || !reset_axis_is(&mark.reset, axis, 0.0, atom)
+                            })
+                        })
                     {
                         return Err(unsupported());
                     }
@@ -337,6 +353,7 @@ impl JointKernel<'_> {
             observation,
             time_origin_ns,
             known_mode,
+            &[],
             |end, dt, _| {
                 if dt <= 0.0
                     || observed.is_empty()

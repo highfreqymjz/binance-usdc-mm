@@ -1,12 +1,12 @@
 # 数学验收：条件命题、历史核验与证明义务
 
-> **阅读规则：** §1–§15 包含 2026-11-16/17 带来源的数学与数值核验快照，其中的“当时已实现/最新编译”仅对其记录 SHA 有效。§16 命题 Z/C 是严格依赖前提的局部结果，命题 C 的当前生产适用性仍是 Unknown；§17 列的是**开放证明义务**。当前代码/运行状态请以 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md) 和 [路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准，不能拿历史编译日志充当最新实现的 Pass。
+> **阅读规则：** §1–§15 包含 2026-11-16/17 带来源的数学与数值核验快照，其中的“当时已实现/最新编译”仅对其记录 SHA 有效。§16 命题 Z/C 是严格依赖前提的局部结果，命题 C 的当前生产适用性仍是 Unknown；本页记录证据，不给研发设置前置审批。当前代码/运行状态请以 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md) 和 [路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准，不能拿历史编译日志充当最新实现的 Pass。
 
 本轮复核的对象是线上实际执行的 π：策略/回退身份、Lπ、完整 U_safe、同策略风险到固定 T/g 必须对齐。以下点证书或条件定理不能单独关闭一轮。
 
 ## 1. 身份、边界与结论
 
-- 唯一规范：FINAL_SYSTEM_DESIGN.md §3–7、§14.3、§16、§19；所有权：AGENT_IMPLEMENTATION_PLAN.md §2、§5。
+- 唯一规范：FINAL_SYSTEM_DESIGN.md §3–7、§14.3、§16、§19；文件所有权见[交接表](AGENT_IMPLEMENTATION_PLAN.md)。
 - 审查起点 HEAD：**5ca3482**（merge: integrate PR145 mathematical and causal observation fixes）。新增实现已提交为 `53f24463dedef6b3818e8eb177c54a4949211080`，基线 SHA 不能单独代表下述全部实现。
 - 本记录由源码 owner 整合；Cargo 由总控串行执行。§11 只收录已回报的实际检查，并明确早期检查不覆盖最新改动。未运行 CI、策略回放、虚拟成交、数值 Oracle 或真实交易。
 - ProvenUnderAssumptions：仅下面列明前提下的数学推导；NumericallyChecked：须有实际数值执行记录；StatisticallySupported：须有真实冻结预测及成熟观察；其余 Unknown。源码审阅不自动升级证据等级。
@@ -200,16 +200,6 @@ approved_exit_policy_identity 绑定绝对 T/Tg、tail 开关、固定规则、�
 
 g 的一般 pending/Unknown、丢失通知、退出失败/延期、API 中断、强平/ADL 和资金费结局仍需支持和上下界。当前 finite tail 不覆盖的状态不能删除。真实账户能否在期限内实现 g 与数值有限链认证分别验收。
 
-## 10. 当前不能通过普通新增风险的根因
-
-1. joint_survive.error 和一般连续/隐态/pending 的局部算子与 terminal 误差仍为 None；§9 常系数有限子域已有独立生成元证明，不能外推为全域。稀疏 V/Ŵ/Û 如实传播 Unknown；同候选安全比较需要 action lower 与 Ŵ 的误差。有限 residual 不能制造这些输入。
-2. 当前 JointContinuation 精确索引有限的 (t, posterior)；连续过滤只条件化有限 cubature 原子。任意真实接收时刻、价格及由历史产生的 b/r 不保证落在该图，没有连续 evaluator、观察密度、合法集边界或覆盖证明。
-3. joint_continuous_domain、joint_statistical_scope、joint_path_risk 对应实际缺失实现。risk_actions_qualified 对存在普通新风险动作的合同返回不合格；ModelRelease::admit 不接受这些 Unknown。删除标签/改 true 仍不能解决 1–2 或 4–5。
-4. ActionEvidenceSummary 只保存真实诊断证据。留出 likelihood/Brier、样本数量、预测 hash、50–50 基准和历史损失不证明统一 action-conditioned 未来净财富/风险保证。需要冻结按时间顺序的真实证据、因果动作覆盖、依赖/漂移假设、置信合同与支持外差。
-5. 实际 mark 财富、本机 max-loss/margin/exposure 锁存和 fill-cost budget 不等于同 K 的 path peak/holding/exposure/首次穿越/强平状态。中途 crossing 不能由首尾安全推出。
-6. 当前 tail 仅覆盖 §9 的有限子域；一般真实 g、未来账户/费率/失联 reserve 的价值下界和损失上界仍 Unknown。
-7. 激活须覆盖最新 committed posterior/time/account/r/所有未决订单，并在未来合法 action/successor 下闭合。共享不可变 Artifact/serde-skipped cache 减少重复复制，不证明最新 Linux P99.9 或峰值资源达标。
-
 ## 11. 实际检查记录
 
 | 检查 | 已取得结果与范围 |
@@ -228,56 +218,13 @@ g 的一般 pending/Unknown、丢失通知、退出失败/延期、API 中断、
 
 准确命令、最终实现提交、schema/fixture 和未执行项见 [本轮检查记录](evidence/2026-11-16-implementation-checks.md)。
 
-## 12. 清理状态与不得误删的能力
-
-当前 qvi_runtime 的 Clock/decision_time 旧滚动语义、engine 的绝对浮点时间投影/逆查兼容函数、训练中的浮点精度推断旧入口已删除。Program/Artifact 使用必填固定 time_origin_ns，数值时刻与严格可逆整数观察区分，整数 T 不从浮点反推；market 的 next_event/MarkLaw 随机采样仿真链也已从所查文件删除。Dense 保留为明确数学诊断，不能生产准入。旧 schema、ActionQualification 伪证据、Session held/frozen 经济等待路径不保留永久兼容壳。
-
-保留真实账务、保护、UNKNOWN 请求核账、长期学习、checkpoint/WAL 恢复及因果重过滤。control/mpc/controller 在仓库承担合法整组动作编译，不能因名字删除；WalVerify/full_replay 和 training_export 的真实 evidence WAL 读取不是策略回测。任何后续清理须先核对当前引用和实际职责。
-
-## 13. 关闭条件
-
-本文件不关闭 #56/#107。关闭需最终 code/model/value/risk/source 身份、连续与一般退出的可检查证明、必要 Rust/协议/账务实际结果、真实前瞻分量/完整动作支持、授权 Linux 全链路及保护恢复实测、独立资金委托与经济证据。缺失项保持 Unknown/NotVerified，不修改常量、缩小手数或放松错误门制造完成。
-
 ## 同核 alpha family 实现记录（2026-11-16 本地日期）
 
 生产继续价值现以同一未归一化观察矩阵计算当前信念下的共同策略，删除精确种子质量查表依赖。固定 chart 内任意质量、非凸合法域和零支持面通过动态 guard 处理；T 后继续合同规定的 g。实际代码、反例与检查见 [alpha family 记录](evidence/2026-11-16-alpha-family-checks.md)。这没有给出任意连续 t/X/r 的近似误差，也没有把局部系数误差自动升级为跨 guard 的全局证书；新求值器上下界保持 Unknown。
 
-## 14. U：rooted window 末端继续价值上界（#107 第 2 项，2026-11-17）
+## 14. 窗口继续价值：历史推导
 
-**2026-11-18 审计更正：生产认证为 Unknown。** 下述 U1–U4 论证依赖已有挂单与在途命令的初始价格、后续价格写入、Hawkes 记忆演化及库存转移的完整约束。现有 `derive` 没有核验这些条件，故不能把下述历史实现状态用于生产证书。已有槽价可能远离窗口起始盘口，任意 memory 写入和无财富库存增长也可能使所用事件数界失效。实际 artifact 能否触发这些反例尚未验证。生产续行界的入口拒绝认证，直至同核逐路径证明和数值包围完成。有限残差证明仍按自身支持域执行。
-
-目标：在窗口末端 W<T，对任意可容许续行策略给出 V(W,S) 的认证上界 V(W,S) ≤ Ū(S, D−W)，D=dispose_until。下界仍为 J_g(W,S)。所有奖励都是相对 W 的增量财富，处置结束时为零仓，所以 V(W,S) = E[(W,D] 内增量财富]。
-
-**结构前提**（必须在生成模型上逐项机器核验，任何一项不成立即保持 Unknown）：
-
-1. 布朗系统 Z=(m, b, a)，即 MarkPrice、BestBid、BestAsk 三轴。其漂移、方差和因子只依赖 Z 本身，且是常数或仿射：mark 漂移为 0；盘口边际 e_b=m−b、e_a=a−m 是 OU 过程（κ, θ, σ_e）。
-2. 除自身成交的 displacement 之外，没有任何事件重置 Z 轴；交易事件只重置 Hawkes 记忆、槽价、命令价和风险预算轴。
-3. 交易强度 λ 只依赖 Hawkes 记忆和深度不平衡，与 Z 无关，并且 baseline ≤ cap。
-4. 自身成交的价格就是槽价或命令价，而槽价在下单时由盘口加一个有界偏移设定，偏移 |o| ≤ O。Maker 费为 0，taker 费 ≥ 0。
-
-**引理 U1（计数一阶矩，已实现：`hawkes::Memory::expected_events_upper`）**：E[N(τ)] ≤ (I−B)⁻¹(cap·τ + c(h))。见 §3。
-
-**引理 U2（独立的支配计数）**：取常数 cap 和点态支配核，用同一个泊松随机测度做 thinning，得到 N ≤ N_dom 的逐路径耦合。N_dom 的驱动只有独立的泊松测度，所以与 Z 独立。
-
-**引理 U3（Z 的路径上确界）**：OU 的随机卷积 Y_s = ∫e^{−κ(s−u)}σ dW_u = σW_s − κ∫e^{−κ(s−u)}σW_u du，因此 |Y_s| ≤ 2σ·sup_{u≤s}|W_u|。由 Doob L² 不等式，E sup_{u≤τ}|W_u| ≤ 2√τ。所以：
-- E[sup_{s≤τ} e(s)⁺] ≤ max(e(W), θ)⁺ + 4σ_e√τ；
-- E[sup|M_s − M_W|] ≤ 2σ_m√τ（mark 无漂移）。
-
-**命题 U（成立条件：前提 1–4，加下列开放子引理 U4）**：每个自身成交手的增量财富 ≤ v·(sup e⁺ + O + 2·sup|ΔM|)。每个交易事件的自身成交不超过 L = levels × 最大手数；IOC 减仓手数 ≤ |q_W| + 被动成交手数，而 IOC 越价不增加收益。持仓的 mark 盯市对可预测有界库存是鞅，期望为 0。由 U2 的独立性，
-
-Ū(S, τ) = v·L·(1+1)·E[N_dom(τ)]·(E[sup e⁺] + O + 2E sup|ΔM|) + v·|q_W|·(E[sup e⁺] + 2E sup|ΔM|)。
-
-**开放子引理 U4**：自身成交时 mark 有 displacement 跳跃（相对幅度 δ），它会改变其后其他挂单的收益，因此要对 Σ 跳跃 ≤ δ·N·L·sup m 定界。sup m 本身含跳跃，逐路径只有 (1+δ)^{N·L} 型的界，需要 Hawkes 计数的指数矩 E[e^{δLN}]。次临界多类型分支过程的指数矩在 δ 足够小时有限，但需要不动点证明及数值包络；可行的代替路线是二阶矩 E[N²]（多类型 Galton–Watson 总后代：q=(I−Bᵀ)⁻¹(v∘v)，v=(I−Bᵀ)⁻¹1）配合 δ·sup m 的线性化余项界。U4 未证明前 `value_rate_upper`/continuation upper 保持 Unknown，门控不放行新增风险。
-
-**U4 的闭合（2026-11-17）**：占优过程里，类型 j 父事件的子代是均值 ≤ B_ej 的泊松计数（标记 g<1 是对泊松计数的 thinning）。总后代的母函数 G 满足 G=lim Fⁿ(1)，F_j(x)=z·exp(Σ_e B_ej(x_e−1))；F 单调，所以任何满足 F(y)≤y 的超解 y≥1（向上舍入核验）都给出 G≤y。根事件（baseline 移民和当前记忆的直接子代）是独立泊松计数 Λ_j，所以 E[z^N] ≤ exp(Σ_j Λ_j(y_j−1))（`Memory::count_power_upper`；找不到超解时返回 None，不填数）。
-
-跳跃项 J ≤ Y·(z₁^K−1)，其中 z₁=1+δ，K=(1+ℓ)N+Q 是全部移动财富的事件数（减仓事件严格减小 |库存|，所以减仓次数 ≤ 初始库存 + 被动成交手数），并用 K·z₁^K ≤ z₁^{2K}/(e·ln z₁) 消去交叉项。每个事件的财富按其仿射系数定界：W = c_p·p + c_m·m + c₀ ≤ |c_p|·(sup|e| + O + 2·sup|ΔM| + J) + |c_p+c_m|·(m₀ + sup|ΔM| + J) + c₀⁺。后验的上界取 Σ 质量 × 分支上界，因为完全信息下的价值不低于部分信息下的价值。
-
-实现：`qvi_runtime/continuation_bound.rs`。`ContinuationBound::derive` 在真实模型上逐模式、逐流、逐事件机器核验前提 1–4（价格轴只受价格驱动，盘口边际为 OU，书轴不被重置，mark 只在移动财富的事件上乘性跳跃，强度与价格无关，非市场的财富事件严格减仓，财富只落在订单/命令价轴，模板价格以最优价为基准），任何一项不成立都返回原因并保持 Unknown。rooted window 末端区间为 [J_g−ε, max(Ū, J_g+ε)]。
-
-核验记录：东京 BTCUSDC 真实数据生成的诊断发布（artifact cf19605966f3…），verify-release 的 unknown_error_terms 中已不含 joint_window_continuation_rate。
-
-状态：U1–U4 ProvenUnderAssumptions；前提 1–4 由代码在每个发布上机器核验。浮点 exp/powf/sqrt 只做一次 next_up 外推（libm 误差 ≤1 ulp 的前提）。
+[U1–U4 的原始推导和当时的实测说明](https://github.com/highfreqymjz/binance-usdc-mm/blob/006c9ec/docs/MATHEMATICAL_ACCEPTANCE.md)仅作研究溯源，不代表当前运行时启用了该上界。
 
 ## 15. 区间 Bellman：不依赖价值连续性的有限算子误差证书（#110 A，2026-11-17）
 
@@ -352,40 +299,6 @@ rooted window 的根节点动作用这些区间作为认证的 Q 包络，`joint
 
 状态分级：**命题 Z** 是条件性代数/闭包论证（源码有条件检查，仍需 #56 对真实 Release 作用域独立复核）；**命题 C** 的一般数学推论是 `ProvenUnderAssumptions`，但 **t<T 立即 g 的可实施性、随机后继完整覆盖与同一继续策略风险**在当前实现尚未认证，因此 **当前生产适用状态为 Unknown**，不得以 PR #189 合并写成新增风险经济资格。
 
-
-## 17. Residual–Advantage QVI 证明义务与反例（记录基线 f81fff3d）
-
-> 这是 §14–16 的**开放证明任务列表**，不是新定理已经证明。按[交付合同](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)由 A 实现同 K 接口，并提交 #56 独立复核。
-
-### 反例 A：截断价值叶子 ≠ 未来风险为 Clear
-`qvi::SparseBuilder` 的预算耗尽分支构造 value enclosure、无继续 choice；该基线的 `window::path_admissible` 遍历已有 successor/choice。必须证明任何风险动作所依据的路径风险证书包含**每一个**未展开 BudgetLeaf、W<T 数值窗口尾部及固定 T/g 的退出；或者在无法证明时返回 Unknown。可构造当前节点保证金正、未来连续 Mark 路径可能穿越 0、节点在首达前预算截断的反例。任何用“没后继”推出“安全”的断言为 False。
-
-### 历史条件命题的反例 B：立即处置下界的授权/状态一致性
-#189 命题 C 给 `Q(S,a)≥r+J_g(S')−ε_g`。#56 需核查即刻 g 在 t<T 的权限与延迟、请求容量、失联/部分成交/未通知成交、随机后继的完整条件；证明它作为 π_a 可实施，并对相同 π_a 给出风险证书（不同的贪婪后续策略不可借用）。不成立时下界 None，不以 #189 合并视为 Proven。命题 Z 仅经完全无风险可达模式的 flat/zero-wealth 闭包证明 `V_safe=0`。
-
-### Proof A：自融资 Mark 鞅化简
-从 `LinearWealth::transition_affine` 出发，列出 `dW=q_{-}dm+Σsigned_fill(m'−p)−fees+funding+cash` 的全部记账项；在 Mark 连续部分鞅、库存可预测且平方可积、合法停时的子域证明 `E∫q_{-}σdB=0`。价格/Fill 的条件跳跃、Brownian 首次越界、terminal g 和真实 funding 均仍留在原 K。给出非鞅漂移/跳跃或风险停时违反假设的反例。
-
-### Proof B：同源信息生成元与双向策略误差
-从 `JointKernel` 的可见/不可见事件、H^(θ) 记忆、交付、无消息过滤、Mark/Book 联合因子和费用/资源生成一份**同一可观察信息状态**的 `G^a`；不引入独立真实物理核。对已知函数 H 计算带向外舍入的 `∂tH+G^aH+r^a`；对合法 π 证明适用域内 Dynkin 公式、冲量剩余、终端差、非 Zeno、可积和域外尾贡献共同给出价值上/下界。安全超解必须对**所有**真实可用 no-new-risk 动作（含未来请求恢复）成立，候选下解只针对完整可实施的 π_a；只在 `L_{π_a}>U_safe` 时输出模型内严格优势。真实统计仍有独立误差/资格，不自动由确定参数数学界替代。
-
-### Proof B2：弱首达/强 Hawkes
-指数 H^(θ) 可解析衰减；仅固定相关基线的 `integrated_rate_enabled` 可直接作为条件累计危险率。随机 QR baseline、mark/Book 相关性、隐藏事件/交付与本地观察需建立 killed semigroup 或针对 H 的有证 weak first-arrival operator，给首达概率、财富、后验、guard、数值分裂及 tail 的分别误差。`local_error=None`、守恒概率和 mesh halving 不构成完整连续时间证书。Hawkes 仅在有适用次临界支配时推有限期事件数期望；禁止引入未证固定路径 λ_max。
-
-### Proof C：动作域与群组剪枝
-Proof C 用于全合法动作域的最优性误差。对一个可实施候选，`L_{π_a}>U_safe` 的严格符号只使用同根、同 T/g、同委托的两个端点；`U_safe` 必须覆盖合法安全策略的全集。根报告可以同时给出 `safe_policy_advantage` 和 Unknown 的候选/全域差距。稀疏图为实际记录的续行动作单独传播误差。未选择动作的误差不进入这条策略；截断叶没有已记录的续行。模板域或无 refill 图的最优值不充当 `U_safe`。
-
-整组可执行 Post/Keep/Cancel/Amend/Replace/授权 Reduce 与双侧整数 ticks/lots、层数、ACK DAG、时钟 δ 必须被合法动作组并集覆盖，且其单组上界 `U(G)≥sup_{a∈G}Q(S,a)` 来自相同 K 和正确可行域的外松弛。#182 的 `q_min·2^k` 只作优先候选；#188 的 `template_scope_upper` 不得覆盖模板外；未证上界的组必须保留并声明 `scope_gap=Unknown`。
-
-### P0 C：请求与尾部上下界方向
-若未来 `RequestBudget` 允许恢复容量，禁止以“永远不 refill”的较小安全可行集合求得的 `V_safe` 冒充原问题上界。根部必须匹配实际有来源的服务器时间范围；严格概率模型下随机首次越界风险不得因价值图截断而消失。无完整 RiskMandate 不授权概率型尾损阈值。
-
-**证据登记规范：** 每条证明绑定 K/Release/Posterior/State/T/g/风险及请求身份、数学假设、生成元算子差/适用域、向外界算法、反例和源码 SHA；标签分开 `ProvenUnderAssumptions`、`NumericallyChecked`、`StatisticallySupported`、`Unknown`；不运行就不填写 PASS。
-
-
-### 第一容量阻断的开放证明（#193）
-
-PR #193 报告东京 m12 联合过滤在约 5 秒超过 `maximum_branches=1024`，不能通过删除未通知真实事件、失真后验或随意归并状态来保留过去的数值证书。#96 提出保持全部可观察历史似然与同 K 财富/执行一致的低维表示、严格可重算的压缩误差或保守尾质量界；#110 证明其对候选策略下界/安全超解的误差如何传播；#56 负责独立核对。直到有可复核数学证书及同源性能证据，本问题记为 Unknown，不因为 #191 能更详细打印错误而宣称完成。
 
 ## 18. 后验等价合并与生成元点证书（#56 审查材料）
 

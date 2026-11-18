@@ -2,6 +2,8 @@
 
 先读[经济与权限规范](docs/FINAL_SYSTEM_DESIGN.md)、[四轮交付及唯一关闭表](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)、[A/B 文件边界](docs/AGENT_IMPLEMENTATION_PLAN.md)和[证据状态](docs/IMPLEMENTATION_STATUS.md)。#107 统一协调。
 
+**开发无需等待证明。** 可以先实现模型、编写反例、运行确定性检查和硬无发送 Shadow，再补齐证据。下面的验收要求用于判断结果能支持什么结论，不是开始或继续写代码的前置条件；诊断结果不自动获得 Real 权限。
+
 ## 生产和数学红线
 
 - **只有两个 Rust crates**：`mm-core` 唯一持有真实 Canonical/Joint Kernel、QR-Marked Hawkes、Joint Bayesian b(Z,Θ)、净财富 Bellman/QVI、风险/账务、WAL 和订单 FSM；`exchange-connectors` 只负责真实 Binance 观察与协议/账户/请求预算/传输/服务。只有真实无发送 Shadow 与**另外取得明确用户及交易所许可的** Real 两种交易模式；Recorder、离线构建、Watchdog、Query 不是独立经济策略。
