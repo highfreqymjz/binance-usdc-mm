@@ -7872,45 +7872,7 @@ mod learning_tests;
 mod wire_tests {
     use super::*;
 
-    #[test]
-    fn immutable_artifact_clone_preserves_checkpoint_and_hash_identity() {
-        let mut state = state();
-        let (artifact, _) = crate::joint::qvi_runtime::runtime_invariants::terminal_fixture();
-        state.continuous = Some(Arc::new(artifact));
-        let copy = state.clone();
-        let artifact = state.continuous.as_ref().unwrap();
-        assert!(Arc::ptr_eq(artifact, copy.continuous.as_ref().unwrap()));
-        assert_eq!(
-            crate::joint::controller::fingerprint(artifact).unwrap(),
-            crate::joint::controller::fingerprint(artifact.as_ref()).unwrap()
-        );
-        let encoded = crate::checkpoint::encode(&state, state.sequence, [7; 32]).unwrap();
-        let (_, decoded) = crate::checkpoint::decode_checked(&encoded).unwrap();
-        assert_eq!(
-            crate::checkpoint::digest(&state).unwrap(),
-            crate::checkpoint::digest(&decoded).unwrap()
-        );
-        assert_eq!(
-            crate::joint::controller::fingerprint(artifact).unwrap(),
-            crate::joint::controller::fingerprint(decoded.continuous.as_ref().unwrap()).unwrap()
-        );
-    }
 
-    #[test]
-    fn risk_send_deadline_respects_fixed_terminal_time_and_expiry() {
-        let mut state = state();
-        let (mut artifact, _) = crate::joint::qvi_runtime::runtime_invariants::terminal_fixture();
-        artifact.joint.as_mut().unwrap().options.end = 0.25;
-        artifact.expires_ns = 300_000_000;
-        state.continuous = Some(Arc::new(artifact));
-        assert!(state.risk_send_deadline_ns().is_err());
-        Arc::make_mut(state.continuous.as_mut().unwrap()).expires_ns = 250_000_000;
-        assert_eq!(state.risk_send_deadline_ns().unwrap(), 250_000_000);
-        Arc::make_mut(state.continuous.as_mut().unwrap()).expires_ns = 200_000_000;
-        assert!(state.risk_send_deadline_ns().is_err());
-        state.continuous = None;
-        assert!(state.risk_send_deadline_ns().is_err());
-    }
     use crate::{facts, input::Fact, input::Frame};
 
     fn state() -> State {

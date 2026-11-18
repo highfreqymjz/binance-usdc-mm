@@ -287,7 +287,6 @@ impl<'a> FiniteResidualDomain<'a> {
             kernel: artifact.joint_kernel(runtime),
             artifact,
             contract: artifact.validate_joint_exit_contract(runtime)?,
-            tails: None,
         };
         policy.kernel.validate_state(root.time, root)?;
         if !policy.resolved(root)? && policy.contract.tail.is_none() {

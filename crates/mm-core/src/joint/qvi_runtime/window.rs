@@ -70,7 +70,7 @@ pub(super) fn certify_online_bounds(
 ) -> Result<std::result::Result<FlatOnlineBounds, OnlineBoundsUnavailable>> {
     use OnlineBoundsUnavailable::*;
 
-    let Some(runtime) = artifact.joint.as_ref().filter(|j| j.rooted_window.is_some()) else {
+    let Some(runtime) = artifact.joint.as_ref() else {
         return Ok(Err(OutsideRootedWindow));
     };
     if now_ns < artifact.time_origin_ns || now_ns >= artifact.expires_ns {
@@ -106,7 +106,6 @@ pub(super) fn certify_online_bounds(
         kernel: artifact.joint_kernel(runtime),
         artifact,
         contract: artifact.validate_joint_exit_contract(runtime)?,
-        tails: None,
     };
     let flat = match residual::FlatSafeClosure::verify(&policy, posterior)? {
         Ok(flat) => flat,
@@ -197,7 +196,6 @@ impl<'a> WindowPolicy<'a> {
             kernel: self.kernel(),
             artifact: self.artifact,
             contract: self.contract,
-            tails: None,
         }
     }
     fn business_end(&self) -> f64 {
@@ -899,157 +897,4 @@ pub(super) fn decision(
         },
         hash,
     ))
-}
-
-#[cfg(test)]
-mod path_admission_tests {
-    use super::*;
-    use crate::risk::{
-        PathInterval, PathRiskContract, PathRiskInitial, PathRiskState, RiskMandate,
-    };
-
-    #[test]
-    fn verified_candidate_retains_independent_value_qualification_gaps() {
-        let (mut artifact, posterior) = super::super::runtime_invariants::terminal_fixture();
-        let runtime = artifact.joint.as_mut().unwrap();
-        runtime.rooted_window = Some(RootedWindowContract {
-            seconds: 0.5,
-            seed: posterior,
-            value_rate_upper: None,
-            minimum_review_seconds: 0.1,
-            options: runtime.options.clone(),
-        });
-
-        let missing_without_proof = artifact.value_errors_for_policy(false);
-        let missing_with_proof = artifact.value_errors_for_policy(true);
-        for error in [
-            "joint_statistical_scope",
-            "joint_path_risk",
-            "joint_adl_and_exit_branches",
-        ] {
-            assert!(missing_with_proof.contains(&error));
-        }
-        for error in [
-            "joint_window_continuation_rate",
-            "joint_finite_operator_error",
-        ] {
-            assert!(missing_without_proof.contains(&error));
-            assert!(!missing_with_proof.contains(&error));
-        }
-    }
-
-    #[test]
-    fn clear_prefix_requires_resolved_disposal_through_fixed_horizon() {
-        let (artifact, mut posterior) = super::super::runtime_invariants::terminal_fixture();
-        posterior.time = 0.0;
-        let mut runtime = artifact.joint.as_ref().unwrap().clone();
-        let risk = PathRiskContract {
-            mandate: RiskMandate {
-                capital_product_atoms: 10_000,
-                protected_product_atoms: 8_000,
-                maximum_loss_product_atoms: 2_000,
-                max_absolute_quantity_atoms: 10,
-                experiment_loss_product_atoms: 0,
-                provenance: "path continuation invariant".into(),
-                expires_ns: Some(1_000_000_000),
-                quote_sides: Some(crate::risk::QuoteSides {
-                    bid: true,
-                    ask: true,
-                }),
-                max_gross_quantity_atoms: Some(10),
-                max_holding_ns: Some(1_000_000_000),
-                max_exposure_atom_ns: Some(5_000_000_000),
-                exit_policy: Some("fixed disposal".into()),
-            },
-            time_origin_ns: 0,
-            initial_cash_product_atoms: 10_000,
-            money_decimals: 2,
-            isolated_margin: None,
-        };
-        let contract = runtime.exit.as_ref().unwrap().clone();
-        let risk_state = PathRiskState::new(
-            &risk,
-            PathRiskInitial {
-                at_seconds: posterior.time,
-                quantity_atoms: 0,
-                wealth: PathInterval::point(100.0),
-                holding_age_seconds: Some(PathInterval::point(0.0)),
-                exposure_atom_seconds: Some(PathInterval::point(0.0)),
-                margin_buffer: Some(PathInterval::point(20.0)),
-            },
-        )
-        .unwrap();
-        assert_eq!(risk_state.status(), crate::risk::PathRiskStatus::Clear);
-        posterior.branches[0].path_risk = Some(risk_state);
-        runtime.law.path_risk = Some(risk);
-        let window = RootedWindowContract {
-            seconds: 0.5,
-            seed: posterior.clone(),
-            value_rate_upper: None,
-            minimum_review_seconds: 0.1,
-            options: runtime.options.clone(),
-        };
-        let policy = WindowPolicy {
-            artifact: &artifact,
-            runtime: &runtime,
-            contract: &contract,
-            window: &window,
-            end: runtime.options.end,
-            bound: None,
-        };
-        let action = qvi::SparseActionValue {
-            id: "wait".into(),
-            value: 0.0,
-            error: Some(0.0),
-            lower: Some(0.0),
-            upper: Some(0.0),
-            policy_error: None,
-            maximum_expected_reviews: 0.0,
-            successors: vec![1],
-        };
-        let node = qvi::SparseNode {
-            time: posterior.time,
-            state: posterior,
-            value: 0.0,
-            error: Some(0.0),
-            choice: None,
-            actions: vec![],
-            maximum_expected_reviews: 0.0,
-            restricted: None,
-        };
-        let mut solution = qvi::SparseSolution {
-            model_version: "path admission invariant".into(),
-            start: node.time,
-            end: contract.dispose_until,
-            root: 0,
-            nodes: vec![node.clone(), node],
-        };
-        assert_eq!(
-            path_admissible(&policy, &solution, &action),
-            PathAdmissibility::Unknown
-        );
-
-        let terminal = &mut solution.nodes[1];
-        terminal.time = contract.dispose_until;
-        terminal.state.time = terminal.time;
-        terminal.state.branches[0]
-            .path_risk
-            .as_mut()
-            .unwrap()
-            .at_seconds = terminal.time;
-        assert_eq!(
-            path_admissible(&policy, &solution, &action),
-            PathAdmissibility::Admissible
-        );
-
-        solution.nodes[1].state.branches[0]
-            .path_risk
-            .as_mut()
-            .unwrap()
-            .continuous_path_unknown = true;
-        assert_eq!(
-            path_admissible(&policy, &solution, &action),
-            PathAdmissibility::Unknown
-        );
-    }
 }

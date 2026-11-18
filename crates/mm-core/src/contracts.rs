@@ -850,16 +850,7 @@ impl ModelRelease {
                 ))? {
                     return Err("joint kernel and numerical contract differ from program".into());
                 }
-                let initial = match (&actual.rooted_window, &actual.continuation) {
-                    (Some(window), None) => &window.seed,
-                    (None, Some(continuation)) => &continuation.initial,
-                    _ => {
-                        return Err(
-                            "joint release needs exactly one of a rooted window or a seed continuation"
-                                .into(),
-                        );
-                    }
-                };
+                let initial = &actual.rooted_window.seed;
                 if initial.time != seed.time || fingerprint(initial)? != fingerprint(seed)? {
                     return Err("joint release changes its causal posterior seed".into());
                 }
