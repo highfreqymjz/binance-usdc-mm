@@ -2347,6 +2347,14 @@ impl Execution {
                     .then_some(offset + index)
                 })
                 .collect();
+            // The request headroom resource (#187): a command impulse
+            // consumes exactly one unit per command of its exact bundle.
+            let request_axis = program
+                .binding
+                .features
+                .iter()
+                .position(|f| matches!(f, Feature::RemainingRequests))
+                .map(|index| offset + index);
             if joint.law.catalog.len() != program.modes.len() {
                 return Err("schema 4 catalog/model mode count mismatch".into());
             }
@@ -2375,6 +2383,7 @@ impl Execution {
                     }
                     for axis in 0..program.dimension {
                         if !price_axes.contains(&axis)
+                            && Some(axis) != request_axis
                             && (action.reset.scale[axis] != 1.0
                                 || action.reset.shift[axis] != 0.0
                                 || action
@@ -2402,6 +2411,20 @@ impl Execution {
                         .iter()
                         .find(|template| template.mode == index && template.action_id == action.id)
                         .ok_or("schema 4 command impulse lacks exact template")?;
+                    if let Some(axis) = request_axis
+                        && (action.reset.scale[axis] != 1.0
+                            || action.reset.shift[axis] != -(template.commands.len() as f64)
+                            || action
+                                .reset
+                                .couplings
+                                .get(axis)
+                                .is_some_and(|row| row.iter().any(|v| *v != 0.0)))
+                    {
+                        return Err(
+                            "schema 4 command impulse must consume one request unit per command"
+                                .into(),
+                        );
+                    }
                     if commands.checked_add(template.commands.len())
                         != Some(destination.commands.len())
                     {

@@ -3262,6 +3262,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 vec![law.minimum_mark_ticks, law.maximum_mark_ticks],
                 price_domain(1),
                 price_domain(-1),
+                // Request headroom (#187): set from the actual ledger at each
+                // decision and consumed one unit per command. The joint value
+                // representation never meshes it; this is its support only.
+                vec![0.0, u32::MAX as f64],
             ])
             .collect(),
         modes: modes.len(),
