@@ -739,6 +739,13 @@ pub struct Artifact {
     /// The certified continuation bound or the reason it is unavailable,
     /// derived once per artifact: deriving walks every mode and event and
     /// must never run on each event or status snapshot.
+    /// Version of the artifact's own fixed exit policy g on its default kernel.
+    #[serde(skip)]
+    exit_version_cache: std::sync::OnceLock<String>,
+    /// Version of the default joint kernel (`joint_kernel(self.joint)`): a
+    /// fingerprint of the whole model and law, computed once.
+    #[serde(skip)]
+    kernel_version_cache: std::sync::OnceLock<String>,
     #[serde(skip)]
     continuation_bound_cache:
         std::sync::OnceLock<std::result::Result<continuation_bound::ContinuationBound, String>>,
@@ -751,6 +758,8 @@ impl Artifact {
             propagation_cache: std::sync::OnceLock::new(),
             qualified_cache: std::sync::OnceLock::new(),
             joint_index_cache: std::sync::OnceLock::new(),
+            kernel_version_cache: std::sync::OnceLock::new(),
+            exit_version_cache: std::sync::OnceLock::new(),
             continuation_bound_cache: std::sync::OnceLock::new(),
         }
     }
@@ -760,6 +769,20 @@ impl Artifact {
         self.qualified_cache.take();
         self.joint_index_cache.take();
         self.continuation_bound_cache.take();
+        self.kernel_version_cache.take();
+        self.exit_version_cache.take();
+    }
+    /// Version of `joint_kernel(runtime)`, cached when `runtime` is this
+    /// artifact's own joint runtime (the only kernel the hot path uses).
+    pub(crate) fn joint_kernel_version(&self, runtime: &JointRuntime) -> Result<String> {
+        if self.joint.as_ref().is_some_and(|own| std::ptr::eq(own, runtime)) {
+            if let Some(version) = self.kernel_version_cache.get() {
+                return Ok(version.clone());
+            }
+            let version = qvi::SparseInformationModel::version(&self.joint_kernel(runtime))?;
+            return Ok(self.kernel_version_cache.get_or_init(|| version).clone());
+        }
+        qvi::SparseInformationModel::version(&self.joint_kernel(runtime))
     }
     /// The certified window-end continuation bound (MATHEMATICAL_ACCEPTANCE
     /// §14), derived once and cached with the artifact.
@@ -1740,13 +1763,32 @@ impl JointExitPolicy<'_> {
 impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
-        controller::fingerprint(&(
-            "joint-fixed-exit-v1",
-            self.artifact.time_origin_ns,
-            self.kernel.version()?,
-            self.contract,
-            &self.artifact.execution,
-        ))
+        let compute = || {
+            controller::fingerprint(&(
+                "joint-fixed-exit-v1",
+                self.artifact.time_origin_ns,
+                self.kernel.version()?,
+                self.contract,
+                &self.artifact.execution,
+            ))
+        };
+        // The artifact's own exit policy on its own default kernel is fixed:
+        // fingerprint the whole model, law and templates once, not per solve.
+        let default = self.artifact.joint.as_ref().is_some_and(|joint| {
+            std::ptr::eq(self.kernel.law, &joint.law)
+                && std::ptr::eq(self.kernel.propagation, &joint.propagation)
+                && std::ptr::eq(self.kernel.model, &self.artifact.model)
+                && self.kernel.maximum_review_seconds == self.artifact.maximum_review_seconds
+                && joint.exit.as_ref().is_some_and(|exit| std::ptr::eq(exit, self.contract))
+        });
+        if !default {
+            return compute();
+        }
+        if let Some(version) = self.artifact.exit_version_cache.get() {
+            return Ok(version.clone());
+        }
+        let version = compute()?;
+        Ok(self.artifact.exit_version_cache.get_or_init(|| version).clone())
     }
     fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
         self.kernel.state_key(time, state)
@@ -2356,7 +2398,8 @@ impl Artifact {
     pub fn value_model_version(&self) -> Result<String> {
         match &self.value {
             ValueRepresentation::Dense(value) => Ok(value.model_version.clone()),
-            ValueRepresentation::Joint => self.model.version(),
+            // The model version is part of the cached artifact identity.
+            ValueRepresentation::Joint => Ok(self.identity()?.1),
         }
     }
     pub fn value_hash(&self) -> Result<String> {
