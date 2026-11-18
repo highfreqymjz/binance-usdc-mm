@@ -794,13 +794,7 @@ impl Artifact {
     fn continuation_bound(
         &self,
     ) -> std::result::Result<&continuation_bound::ContinuationBound, &str> {
-        self.continuation_bound_cache
-            .get_or_init(|| match self.joint.as_ref() {
-                Some(joint) => continuation_bound::ContinuationBound::derive(self, joint),
-                None => Err("no joint runtime".into()),
-            })
-            .as_ref()
-            .map_err(String::as_str)
+        Err("continuation bound is unverified: price provenance, Hawkes memory and inventory transitions are not enclosed")
     }
 }
 impl std::ops::Deref for Artifact {
