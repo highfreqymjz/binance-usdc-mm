@@ -519,6 +519,25 @@ impl RequestBudget {
         }
         Ok(if count == u64::MAX { 0 } else { count })
     }
+    /// Read-only: whether the actual ledger admits, at `time`, every command
+    /// of one decision in order, each with its own kind's cost vector and
+    /// purpose (risk-increasing commands keep the protection reserve, safety
+    /// commands may use it). The same `reserve` the Core's send path runs,
+    /// on a clone; any refusal is "not admissible".
+    pub fn admits_sequence(&self, commands: &[(&Costs, Purpose)], time: TimeRange) -> bool {
+        let mut next = self.clone();
+        let version = next.version;
+        commands.iter().enumerate().all(|(index, (costs, purpose))| {
+            next.reserve(
+                &format!("\u{0}admission-probe/{index}"),
+                version,
+                (*costs).clone(),
+                time,
+                *purpose,
+            )
+            .is_ok()
+        })
+    }
     pub fn reserve(
         &mut self,
         id: &str,

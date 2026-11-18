@@ -24,7 +24,7 @@
   1b. 价值增长率 U 的证明进度：已实现并认证 `hawkes::Memory::expected_events_upper`，即任意协变量与控制下 [W, W+τ] 的期望事件数 ≤ (I−B)⁻¹(cap·τ + Σ A·h/β)（簇表示 + 稳定性见证 w 的 Neumann 级数界，全程向上舍入）。未闭合的另一半：每个成交事件的财富 W_ij = v·lots·side·(m − p) 依赖订单价与 mark 的距离，模型中该距离（OU 边际 + 盘口/mark 差）没有确定上界且与强度相关，所以需要 Hawkes 二阶矩或经证明的支持域约束（例如在线强制的 |mark − touch| 上界及其在模型路径上的保持）。在此之前 `value_rate_upper` 保持 None。
   2. 总误差证书：联合等待算子 `local_error` 仍为 None，`finite_operator_errors_complete` 为 false；连续到达积分、算子分裂、后验压缩、截断与终端误差未形成证书。
   3. 完整合法动作域：已有命令全排序、ACK 依赖 DAG、换侧 Cancel→Post、已识别 Reduce 和复核计划 δ=D/2^k；仍受已校准价量与模板支持限制，未来多波、一般跨订单依赖、多档多量完整覆盖未证。
-  4. 候选外绝对 Q 上界：scope gap 为 Unknown，只能讨论已评估候选。
+  4. 候选外绝对 Q 上界：全合法域 scope gap 为 Unknown；`template_scope_upper` 只覆盖执行模板内的动作（#172），不得当作全域 scope gap。
   5. 同核随机路径风险：
      - 已完成：确定性包络；逐仓无跳跃段保证金律（#159）；成交后由账户推送重新观测保证金（#164）；r 由 Engine 的 continuous_resources 强制连续（#169/#170）。
      - 全仓不在合同内：`binance_account.rs` 在账户层强制要求 `marginType=ISOLATED` 且 `isAutoAddMargin=false`，全仓账户直接拒绝，所以不需要全仓律。

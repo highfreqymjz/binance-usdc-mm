@@ -5033,33 +5033,45 @@ pub struct DecisionErrorReport {
     pub candidate_gap_unknown: Option<String>,
     /// No full lawful-action coverage verifier exists; current construction
     /// always leaves this unknown, including for a single supplied candidate.
+    /// Prices, quantities and levels outside the release's execution
+    /// templates are outside every bound reported here (#172).
     #[serde(deserialize_with = "required_report_option")]
     pub scope_gap: Option<f64>,
+    /// max(Ū_template − L_best, 0): an upper bound on what any policy whose
+    /// commands stay inside the release's execution templates (their price
+    /// offsets and lot coefficients, the inputs of Ū) could gain over the
+    /// chosen action's certified lower bound. It says nothing about lawful
+    /// actions outside those templates; `scope_gap` stays unknown for them.
+    #[serde(deserialize_with = "required_report_option")]
+    pub template_scope_upper: Option<f64>,
     pub omissions: Vec<String>,
 }
 
 impl DecisionErrorReport {
-    /// Root of the branch-and-bound over the lawful action set A(S) (#110 B):
-    /// with one group G = A(S) and a certified U(G) >= sup_a Q(S, a) (an
-    /// upper bound on the value of every admissible policy from S), the
-    /// out-of-candidate gap is at most max(U(G) − L_best, 0). It is a real,
-    /// possibly loose, bound; it never claims the chosen action is optimal.
-    pub(crate) fn bound_scope(&mut self, lawful_upper: f64) -> Result<()> {
-        if !lawful_upper.is_finite() {
-            return Err("nonfinite lawful-action upper bound".into());
+    /// Root of the branch-and-bound over the TEMPLATE action set A_T(S)
+    /// (#110 B, #172): with one group G = A_T(S) and a certified
+    /// U(G) >= sup_{a in A_T} Q(S, a) (Ū is derived from the templates'
+    /// price offsets and lot coefficients, so it bounds only policies whose
+    /// commands stay inside them), the out-of-candidate gap within the
+    /// template scope is at most max(U(G) − L_best, 0). The full lawful
+    /// scope gap stays unknown; this never claims the chosen action is
+    /// optimal.
+    pub(crate) fn bound_template_scope(&mut self, template_upper: f64) -> Result<()> {
+        if !template_upper.is_finite() {
+            return Err("nonfinite template-scope upper bound".into());
         }
         let Some(lower) = self.chosen_executable_lower else {
             return Ok(());
         };
-        let gap = cell_enclosure::Interval::point(lawful_upper)
+        let gap = cell_enclosure::Interval::point(template_upper)
             .sub(cell_enclosure::Interval::point(lower))?
             .upper
             .max(0.0)
             .next_up();
         if !gap.is_finite() {
-            return Err("scope gap bound overflow".into());
+            return Err("template scope bound overflow".into());
         }
-        self.scope_gap = Some(gap);
+        self.template_scope_upper = Some(gap);
         Ok(())
     }
     pub(crate) fn from_bounds(
@@ -5142,6 +5154,7 @@ impl DecisionErrorReport {
             candidate_gap,
             candidate_gap_unknown,
             scope_gap: None,
+            template_scope_upper: None,
             omissions,
         })
     }
@@ -6962,6 +6975,7 @@ mod tests {
         for required in [
             "candidate_gap",
             "scope_gap",
+            "template_scope_upper",
             "chosen_executable_lower",
             "candidate_gap_unknown",
         ] {
