@@ -736,6 +736,12 @@ pub struct Artifact {
     qualified_cache: std::sync::OnceLock<bool>,
     #[serde(skip)]
     joint_index_cache: std::sync::OnceLock<JointContinuationIndex>,
+    /// The certified continuation bound or the reason it is unavailable,
+    /// derived once per artifact: deriving walks every mode and event and
+    /// must never run on each event or status snapshot.
+    #[serde(skip)]
+    continuation_bound_cache:
+        std::sync::OnceLock<std::result::Result<continuation_bound::ContinuationBound, String>>,
 }
 impl Artifact {
     pub fn new(data: ArtifactData) -> Self {
@@ -745,6 +751,7 @@ impl Artifact {
             propagation_cache: std::sync::OnceLock::new(),
             qualified_cache: std::sync::OnceLock::new(),
             joint_index_cache: std::sync::OnceLock::new(),
+            continuation_bound_cache: std::sync::OnceLock::new(),
         }
     }
     fn invalidate(&mut self) {
@@ -752,6 +759,20 @@ impl Artifact {
         self.propagation_cache.take();
         self.qualified_cache.take();
         self.joint_index_cache.take();
+        self.continuation_bound_cache.take();
+    }
+    /// The certified window-end continuation bound (MATHEMATICAL_ACCEPTANCE
+    /// §14), derived once and cached with the artifact.
+    fn continuation_bound(
+        &self,
+    ) -> std::result::Result<&continuation_bound::ContinuationBound, &str> {
+        self.continuation_bound_cache
+            .get_or_init(|| match self.joint.as_ref() {
+                Some(joint) => continuation_bound::ContinuationBound::derive(self, joint),
+                None => Err("no joint runtime".into()),
+            })
+            .as_ref()
+            .map_err(String::as_str)
     }
 }
 impl std::ops::Deref for Artifact {
@@ -4117,14 +4138,12 @@ impl Artifact {
                     missing.push("joint_path_risk");
                 }
                 missing.push("joint_adl_and_exit_branches");
-                if window.value_rate_upper.is_none()
-                    && continuation_bound::ContinuationBound::derive(self, joint).is_err()
-                {
+                if window.value_rate_upper.is_none() && self.continuation_bound().is_err() {
                     missing.push("joint_window_continuation_rate");
                 }
                 // The coarsest certified cover (§15) bounds every root action
                 // whenever the continuation bound is certified.
-                if continuation_bound::ContinuationBound::derive(self, joint).is_err() {
+                if self.continuation_bound().is_err() {
                     missing.push("joint_finite_operator_error");
                 }
                 return missing;

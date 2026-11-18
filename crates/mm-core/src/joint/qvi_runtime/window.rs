@@ -317,8 +317,8 @@ pub(super) fn decision(
         },
         ..window.options.clone()
     };
-    let certified = super::continuation_bound::ContinuationBound::derive(artifact, runtime);
-    let bound = certified.as_ref().ok();
+    let certified = artifact.continuation_bound();
+    let bound = certified.ok();
     let policy = |scope| WindowPolicy {
         artifact,
         runtime,
