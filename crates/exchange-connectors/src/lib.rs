@@ -11,6 +11,7 @@ pub mod auth;
 pub mod execution;
 pub mod fees;
 pub mod instrument;
+#[cfg(feature = "offline-tools")]
 pub mod learning_report;
 pub mod learning_store;
 pub mod market;

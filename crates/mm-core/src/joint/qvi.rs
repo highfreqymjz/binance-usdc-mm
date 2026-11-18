@@ -155,6 +155,9 @@ pub struct SparseActionValue {
     pub maximum_expected_reviews: f64,
     pub successors: Vec<usize>,
 }
+// Not consumed by any production decision path yet: the online gate still
+// refuses new risk (`OnlineContinuationUnbound`). Built for its checks only.
+#[cfg(test)]
 impl SparseActionValue {
     pub(crate) fn executable_policy_lower(&self) -> Option<f64> {
         let error = sparse_error(self.policy_error).ok()??;
@@ -5074,6 +5077,7 @@ pub struct SafePolicyAdvantage {
     pub all_safe_policies_upper: f64,
 }
 
+#[cfg(test)]
 impl SafePolicyAdvantage {
     /// Both inputs must already be certified endpoints for the same root,
     /// horizon, disposal and mandate. Comparing endpoints avoids any
@@ -5128,28 +5132,6 @@ pub struct DecisionErrorReport {
 }
 
 impl DecisionErrorReport {
-    /// Root of the branch-and-bound over the TEMPLATE action set A_T(S)
-    /// (#110 B, #172): with one group G = A_T(S) and a certified
-    /// U(G) >= sup_{a in A_T} Q(S, a) (Ū is derived from the templates'
-    /// price offsets and lot coefficients, so it bounds only policies whose
-    /// commands stay inside them), the out-of-candidate gap within the
-    /// template scope is at most max(U(G) − L_best, 0). The full lawful
-    /// scope gap stays unknown; this never claims the chosen action is
-    /// optimal.
-    pub(crate) fn bound_template_scope(&mut self, template_upper: f64) -> Result<()> {
-        if !template_upper.is_finite() {
-            return Err("nonfinite template-scope upper bound".into());
-        }
-        let Some(lower) = self.chosen_executable_lower else {
-            return Ok(());
-        };
-        self.template_scope_upper = cell_enclosure::Interval::point(template_upper)
-            .sub(cell_enclosure::Interval::point(lower))
-            .ok()
-            .map(|gap| gap.upper.max(0.0))
-            .filter(|gap| gap.is_finite());
-        Ok(())
-    }
     pub(crate) fn from_bounds(
         continuation: DecisionContinuation,
         candidates: Vec<DecisionCandidateBound>,
@@ -7130,8 +7112,6 @@ mod tests {
         assert!(report.safe_policy_advantage.is_some());
         assert!(report.candidate_gap.is_none());
         assert!(report.scope_gap.is_none());
-        report.bound_template_scope(4.0).unwrap();
-        assert!(report.template_scope_upper.unwrap() >= 2.5);
         assert!(report.scope_gap.is_none());
 
         let wire = serde_json::to_value(&report).unwrap();

@@ -15,9 +15,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 mod alpha;
 mod continuation_bound;
-#[cfg(feature = "offline-model-tools")]
 pub mod residual;
 mod window;
+pub use window::{FlatOnlineBounds, OnlineBoundsUnavailable};
 use super::belief_qvi::JointAlphaChart;
 
 fn is_first_rank(rank: &usize) -> bool {
@@ -1083,11 +1083,10 @@ impl Proposal {
         }
     }
 }
-/// Physical path resources of the actual account (final design §6.5): the
-/// trading wealth at the official mark, the reconciled position and, under
-/// the venue's isolated margin law, the position's own margin buffer
-/// (isolatedWallet + unrealized − maintenance). Holding age and exposure
-/// before this state are unknown, never zero.
+/// Physical path resources of the actual reconciled account (design §6.5).
+/// A snapshot supplies a position and an enclosure of trading wealth. Its
+/// one-sided isolated equity is not a two-sided margin observation. Holding
+/// age and exposure before this state are unknown, never zero.
 pub fn account_path_risk(
     contract: &crate::risk::PathRiskContract,
     state: &EngineState,
@@ -1100,45 +1099,37 @@ pub fn account_path_risk(
     if health.reconciled_position != state.ledger.position {
         return Err("path risk: account position not reconciled with the ledger".into());
     }
-    let wealth = state
+    if contract.isolated_margin.is_some() && health.position_equity.is_none() {
+        return Err("isolated margin law on a cross-margined account".into());
+    }
+    if contract.money_decimals != state.config.contract.money_decimals {
+        return Err("path risk: account and model money units differ".into());
+    }
+    // The ledger floors at most once after exact residual cash accounting.
+    // Unlike AccountHealth::position_equity, its upper rounding allowance is
+    // part of the source contract: one money atom encloses the exact wealth.
+    let wealth_floor = state
         .ledger
-        .trading_wealth(health.mark_price, state.config.contract.money_decimals)?;
-    let margin_buffer = match &contract.isolated_margin {
-        None => None,
-        Some(law) => {
-            let own = health
-                .position_equity
-                .ok_or("isolated margin law on a cross-margined account")?;
-            let notional = state.config.contract.notional(
-                health.mark_price,
-                state
-                    .ledger
-                    .position
-                    .checked_abs()
-                    .ok_or("position overflow")?,
-            )?;
-            let maintenance = crate::risk::maintenance(notional, &law.brackets)?;
-            Some(
-                contract.money_interval(
-                    own.checked_sub(maintenance)
-                        .ok_or("margin buffer overflow")?,
-                )?,
-            )
-        }
+        .trading_wealth(health.mark_price, contract.money_decimals)?;
+    let wealth = crate::risk::PathInterval {
+        lower: contract.money_interval(wealth_floor)?.lower,
+        upper: contract
+            .money_interval(wealth_floor.checked_add(1).ok_or("wealth upper overflow")?)?
+            .upper,
     };
     crate::risk::PathRiskState::new(
         contract,
         crate::risk::PathRiskInitial {
             at_seconds,
             quantity_atoms: state.ledger.position,
-            wealth: contract.money_interval(wealth)?,
+            wealth,
             // Flat: the current holding age is exactly zero. Otherwise it
             // started before this state and is unknown. Cumulative exposure
             // before this state is never known from one snapshot.
             holding_age_seconds: (state.ledger.position == 0)
                 .then_some(crate::risk::PathInterval::point(0.0)),
             exposure_atom_seconds: None,
-            margin_buffer,
+            margin_buffer: None,
         },
     )
 }
@@ -2014,6 +2005,25 @@ impl FiniteJointProof {
         Ok(Some(normalized))
     }
     fn build(policy: &JointExitPolicy<'_>, seed: &JointPosterior) -> Result<Option<Self>> {
+        Self::build_scoped(policy, seed, false)
+    }
+
+    /// The residual comparison switches rows on observation, and stops g at
+    /// the first resolved state. Do not lend this larger scope to the legacy
+    /// held-flow local-error proof, which assumes common flows and absorption
+    /// in the uncontrolled rows as well.
+    fn build_for_residual(
+        policy: &JointExitPolicy<'_>,
+        seed: &JointPosterior,
+    ) -> Result<Option<Self>> {
+        Self::build_scoped(policy, seed, true)
+    }
+
+    fn build_scoped(
+        policy: &JointExitPolicy<'_>,
+        seed: &JointPosterior,
+        stopped_residual: bool,
+    ) -> Result<Option<Self>> {
         let kernel = &policy.kernel;
         if policy
             .artifact
@@ -2055,10 +2065,19 @@ impl FiniteJointProof {
                 .map(|f| f.id.clone())
                 .collect();
             flows.sort();
-            if flow_set.as_ref().is_some_and(|set| *set != flows) {
-                return Ok(None);
+            if stopped_residual {
+                if flows.is_empty() {
+                    return Ok(None);
+                }
+                if flows.len() > runtime.options.maximum_actions {
+                    return Err(format!("{}: finite residual rows", qvi::COMPUTE_DEADLINE).into());
+                }
+            } else {
+                if flow_set.as_ref().is_some_and(|set| *set != flows) {
+                    return Ok(None);
+                }
+                flow_set.get_or_insert(flows.clone());
             }
-            flow_set.get_or_insert(flows.clone());
             let mut source_rows = std::collections::BTreeMap::new();
             for flow in flows {
                 let Some(row) = kernel.finite_generator_row(&source, &flow)? else {
@@ -2104,49 +2123,61 @@ impl FiniteJointProof {
             return Err("nonfinite finite-generator rate bound".into());
         }
         let mut resolved = Vec::new();
-        let mut selected: Option<String> = None;
-        for state in &states {
+        let mut exit_flows = Vec::new();
+        let mut selected = None;
+        for (state, row) in states.iter().zip(&rows) {
             let flat = policy.resolved(state)?;
             resolved.push(flat);
-            // This bounded subdomain stops at an actually absorbing resolved
-            // mode. A continuing market/cash law there needs a different
-            // stopped-generator comparison and is not silently discarded.
-            if flat
-                && rows[resolved.len() - 1]
-                    .values()
-                    .any(|r| r.operating_rate != 0.0 || !r.rates.is_empty())
-            {
-                return Ok(None);
-            }
-            if !flat {
-                let id = &policy
-                    .contract
-                    .rules
-                    .iter()
-                    .find(|r| r.mode == state.known_mode)
-                    .ok_or("finite generator lacks fixed disposal rule")?
-                    .action_id;
-                if selected.as_ref().is_some_and(|old| old != id) {
+            if flat {
+                // The operating process may continue in a resolved mode. In
+                // the residual scope only g stops there, and earns zero from
+                // that stopping time onward. Keep the old local-error domain.
+                if !stopped_residual
+                    && row
+                        .values()
+                        .any(|r| r.operating_rate != 0.0 || !r.rates.is_empty())
+                {
                     return Ok(None);
                 }
-                selected.get_or_insert(id.clone());
+                exit_flows.push(None);
+                continue;
             }
+            let Some(rule) = policy
+                .contract
+                .rules
+                .iter()
+                .find(|r| r.mode == state.known_mode)
+            else {
+                if stopped_residual {
+                    return Ok(None);
+                }
+                return Err("finite generator lacks fixed disposal rule".into());
+            };
+            let id = rule.action_id.as_str();
+            if stopped_residual {
+                if policy.contract.tail.is_none() || !row.contains_key(id) {
+                    return Ok(None);
+                }
+            } else {
+                if selected.is_some_and(|old| old != id) {
+                    return Ok(None);
+                }
+                selected.get_or_insert(id);
+            }
+            exit_flows.push(Some(id));
         }
         let absorption_time = if resolved.iter().all(|x| *x) {
             0.0
         } else {
-            if maximum_rate == 0.0 {
+            if maximum_rate == 0.0 || (stopped_residual && !resolved.iter().any(|x| *x)) {
                 return Ok(None);
             }
-            let id = selected
-                .as_ref()
-                .ok_or("finite generator lacks disposal flow")?;
             let mut transitions: Vec<Vec<(usize, f64)>> = Vec::new();
-            for (i, state) in states.iter().enumerate() {
-                if resolved[i] {
+            for (i, flow) in exit_flows.into_iter().enumerate() {
+                let Some(id) = flow else {
                     transitions.push(vec![]);
                     continue;
-                }
+                };
                 let row = rows[i].get(id).ok_or("finite disposal flow absent")?;
                 let mut probabilities = std::collections::BTreeMap::<usize, Enclosure>::new();
                 let mut sum = Enclosure::point(0.0);
@@ -2174,7 +2205,6 @@ impl FiniteJointProof {
                     hi: silence.hi.max(0.0),
                 })?;
                 transitions.push(probabilities.into_iter().map(|(j, p)| (j, p.hi)).collect());
-                let _ = state;
             }
             let iterations = policy
                 .contract
@@ -2233,12 +2263,21 @@ impl FiniteJointProof {
             exit_magnitude,
         }))
     }
-    fn state_index(&self, kernel: &JointKernel<'_>, state: &JointPosterior) -> Result<usize> {
-        let normalized =
-            Self::canonical(kernel, state)?.ok_or("finite generator state left proved domain")?;
-        self.index
+    fn lookup_state(
+        &self,
+        kernel: &JointKernel<'_>,
+        state: &JointPosterior,
+    ) -> Result<Option<usize>> {
+        let Some(normalized) = Self::canonical(kernel, state)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .index
             .get(&kernel.state_key(0.0, &normalized)?)
-            .copied()
+            .copied())
+    }
+    fn state_index(&self, kernel: &JointKernel<'_>, state: &JointPosterior) -> Result<usize> {
+        self.lookup_state(kernel, state)?
             .ok_or(qvi::OUTSIDE_SUPPORT.into())
     }
     /// exp(x)-1-x, upper bounded by a positive Taylor sum and geometric tail.
@@ -2459,9 +2498,15 @@ impl Artifact {
             ValueRepresentation::Dense(value) => controller::fingerprint(value),
             ValueRepresentation::Joint => {
                 if let Some(runtime) = self.joint.as_ref().filter(|j| j.rooted_window.is_some()) {
-                    // Values are solved per decision from the live posterior:
-                    // the value identity is the contract that determines them.
-                    return self.joint_contract_hash(runtime);
+                    // The sender checks this static value identity on a risk
+                    // intent. Invalidate any legacy identity that did not bind
+                    // the online policy semantics; a per-root diagnostic hash
+                    // is also deliberately not a send-compatible value hash.
+                    return controller::fingerprint(&(
+                        window::ONLINE_POLICY_VERSION,
+                        "value-contract",
+                        self.joint_contract_hash(runtime)?,
+                    ));
                 }
                 let continuation = self
                     .joint
@@ -2777,6 +2822,108 @@ impl Artifact {
                 && at_ns < summary.valid_until_ns
         })
     }
+    /// Bind the flat economic invariant to authoritative Core facts. A
+    /// zero reported position alone is not enough (conditional orders,
+    /// unnotified fills, terminal claims and unresolved intents can trade).
+    /// Does not assert permission, future feed health or a completed stop.
+    fn flat_safe_authority(&self, state: &EngineState, now_ns: u64) -> Result<Option<String>> {
+        let (Some(health), Some(recovery), Some(algo_ns), Some(adapter)) = (
+            state.health.as_ref(),
+            state.recovery.as_ref(),
+            state.venue_sweep.algo_checked_ns,
+            state.adapter_binding.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let mandate = &state.config.mandate;
+        // A zero from before the last full reconciliation has no retained
+        // linkage to this grant. Require a contemporaneous observation or
+        // the causal watermark of the later account refresh that bound it.
+        let algo_with_grant = (recovery.completed_ns..=health.observed_ns).contains(&algo_ns)
+            && (health.observed_ns == recovery.completed_ns
+                || state.source_receive_ns.get("recovery/account_refresh")
+                    == Some(&health.observed_ns));
+        let units = state.config.contract.units();
+        if health.observed_ns > now_ns
+            || now_ns >= health.valid_until_ns
+            || now_ns >= health.private_valid_until_ns
+            || now_ns >= health.transport_valid_until_ns
+            || state.config.contract.identity.venue != "binance"
+            || state.config.contract.identity.settlement_currency != "USDC"
+            || recovery.completed_ns > health.observed_ns
+            || !algo_with_grant
+            || !state.source_sequences.contains_key("private/transport")
+            || state.venue_sweep.open_algo_orders != Some(0)
+            || !recovery.issues.is_empty()
+            || !state.position_confirmed
+            || health.reconciled_position != 0
+            || state.ledger.position != 0
+            || state.ledger.missing_fees() != 0
+            || !state.authority_faults.is_empty()
+            || !state.halted.is_empty()
+            || !state.terminal_reports.is_empty()
+            || state.orders.values().any(|o| {
+                !o.order.terminal || o.order.pending != crate::orders::Pending::None
+            })
+            || state.commands.values().any(|intent| {
+                !matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected
+                    | CommandStatus::Abandoned)
+            })
+            || state.requests.budget.reservations.values().any(|reservation| {
+                use crate::request_budget::{AttemptState, Purpose};
+                reservation.purpose == Purpose::IncreaseRisk
+                    && !matches!(reservation.state, AttemptState::Resolved | AttemptState::Abandoned)
+            })
+            || !self.model.identity.same_market_rules(&state.config.contract.identity)
+            || self.joint.as_ref().is_none_or(|runtime| {
+                runtime.law.lot_atoms != units.lot || runtime.price_atoms_per_tick != units.tick
+            })
+            || mandate.complete().is_err()
+            || mandate.expires_ns != Some(self.expires_ns)
+            || self.contract_hash.as_deref()
+                != Some(controller::fingerprint(&state.config.contract)?.as_str())
+        {
+            return Ok(None);
+        }
+        let exit = self.approved_exit_policy_identity()?;
+        if mandate.exit_policy.as_deref() != Some(exit.as_str()) {
+            return Ok(None);
+        }
+        // Account/recovery evidence, approved T/g and real request identity
+        // travel with the root record. No model headroom or refill assumption:
+        // permitting every protection read/sweep cannot grow flat exposure.
+        Ok(Some(controller::fingerprint(&(
+            "reconciled-flat-no-new-risk-v1",
+            state.sequence,
+            now_ns,
+            self.expires_ns,
+            &exit,
+            &state.config.contract.identity,
+            mandate,
+            adapter,
+            health,
+            recovery,
+            &state.venue_sweep,
+            state.ledger.cash_product_atoms,
+            state.ledger.fee_residual(),
+            &state.source_sequences,
+            &state.authority_sources,
+            &state.requests,
+        ))?))
+    }
+
+    /// Read-only same-K/T/g certification from the current reconciled
+    /// account and installed rooted-window state. This is independent of
+    /// Proposal/WAL replay: no recorded policy bound or readiness bit changes.
+    /// Neither an unavailable result nor a verifier error authorizes risk.
+    pub fn certify_rooted_online_bounds(
+        &self,
+        state: &EngineState,
+        now_ns: u64,
+    ) -> Result<std::result::Result<FlatOnlineBounds, OnlineBoundsUnavailable>> {
+        window::certify_online_bounds(self, state, now_ns)
+    }
+
     /// The old hash/50-50/past-loss qualification has been removed. Until a
     /// substantive common-domain future-economics verifier exists, a release
     /// containing any ordinary new-risk action cannot be execution-qualified.
@@ -3065,30 +3212,27 @@ impl Artifact {
         }
         Err("local command transport failed to converge".into())
     }
-    /// One joint evidence update, including continuous evolution, point
-    /// survival/receipt and the source-specific endpoint projection. There is
-    /// no separate whole-interval diffusion after the event likelihood.
-    /// Re-observe the exchange margin buffer from an account fact received
-    /// in this very receipt (final design §6.5): on every branch whose
-    /// physical position is the reconciled account position and that has no
-    /// unresolved command or unnotified fill, the buffer becomes the venue's
-    /// isolatedWallet + unrealized − maintenance, carried from the account's
-    /// mark to the branch's mark by the same isolated margin law. Later
-    /// segments are then certified again; latched hits and unknown history
-    /// are never cleared by a later observation.
-    fn reanchor_account_margin(
+    /// A fresh reconciled snapshot can change the account anchor, but
+    /// AccountHealth supplies only a conservative equity lower bound.
+    /// Subtracting upward-rounded maintenance does not make it an upper
+    /// bound: a nonpositive result cannot latch a definite margin hit.
+    /// Invalidate the endpoint on the branches this snapshot would re-anchor;
+    /// keep prior hits, history latches and previously observed path extrema.
+    fn invalidate_unbounded_account_margin(
         &self,
         runtime: &JointRuntime,
         state: &EngineState,
         posterior: &mut JointPosterior,
     ) -> Result<()> {
-        use crate::risk::{PathInterval, integer_interval, mul_interval};
-        let Some(contract) = runtime.law.path_risk.as_ref() else {
+        if runtime
+            .law
+            .path_risk
+            .as_ref()
+            .and_then(|c| c.isolated_margin.as_ref())
+            .is_none()
+        {
             return Ok(());
-        };
-        let Some(law) = contract.isolated_margin.as_ref() else {
-            return Ok(());
-        };
+        }
         let Some(health) = state.health.as_ref() else {
             return Ok(());
         };
@@ -3098,27 +3242,9 @@ impl Artifact {
         {
             return Ok(());
         }
-        let own = health
-            .position_equity
-            .ok_or("isolated margin law on a cross-margined account")?;
-        let mark = runtime
-            .mark_wealth
-            .as_ref()
-            .ok_or("margin re-observation requires the joint mark wealth map")?;
-        let notional = state.config.contract.notional(
-            health.mark_price,
-            state
-                .ledger
-                .position
-                .checked_abs()
-                .ok_or("position overflow")?,
-        )?;
-        let observed = contract.money_interval(
-            own.checked_sub(crate::risk::maintenance(notional, &law.brackets)?)
-                .ok_or("margin buffer overflow")?,
-        )?;
-        let account_mark =
-            PathInterval::point(health.mark_price as f64 / law.price_atoms_per_tick as f64);
+        if health.position_equity.is_none() {
+            return Err("isolated margin law on a cross-margined account".into());
+        }
         for branch in &mut posterior.branches {
             if !branch.pending.is_empty() || !branch.commands.is_empty() {
                 continue;
@@ -3132,40 +3258,18 @@ impl Artifact {
             let quantity = lots
                 .checked_mul(runtime.law.lot_atoms)
                 .ok_or("joint quantity overflow")?;
-            if quantity != state.ledger.position {
-                continue;
+            if quantity == health.reconciled_position
+                && let Some(risk) = branch.path_risk.as_mut()
+                && risk.quantity_atoms == quantity
+            {
+                risk.margin_buffer = None;
+                risk.boundary_unknown = true;
             }
-            let branch_mark = PathInterval::point(
-                *branch
-                    .state
-                    .coordinates
-                    .get(mark.mark_axis)
-                    .ok_or("joint mark axis outside the state")?,
-            );
-            let Some(risk) = branch.path_risk.as_mut() else {
-                continue;
-            };
-            if risk.quantity_atoms != quantity {
-                continue;
-            }
-            let equity = mul_interval(
-                mul_interval(
-                    integer_interval(i128::from(lots)),
-                    PathInterval::point(mark.tick_lot_value),
-                )?,
-                crate::risk::sub_interval(branch_mark, account_mark)?,
-            )?;
-            risk.margin_buffer = Some(law.segment_margin(
-                contract,
-                quantity,
-                observed,
-                account_mark,
-                branch_mark,
-                equity,
-            )?);
         }
         Ok(())
     }
+    /// One joint evidence update: continuous evolution, point survival or
+    /// receipt, and the source-specific endpoint projection.
     pub(crate) fn condition_joint_observation(
         &self,
         state: &EngineState,
@@ -3180,7 +3284,7 @@ impl Artifact {
             .as_ref()
             .ok_or("joint runtime contract missing")?;
         self.joint_kernel(runtime)
-            .condition_received_with_projection(
+            .condition_canonical_received_with_projection(
                 prior,
                 flow,
                 observation,
@@ -3204,7 +3308,7 @@ impl Artifact {
                         posterior,
                         released.then_some(runtime.law.catalog.as_slice()),
                     )?;
-                    self.reanchor_account_margin(runtime, state, posterior)?;
+                    self.invalidate_unbounded_account_margin(runtime, state, posterior)?;
                     let source = match observation {
                         JointObservation::Public { label, .. } => Some(format!("public:{label}")),
                         JointObservation::Other { label, .. } => Some(format!("other:{}", label.split_once("=>").map_or(label.as_str(), |(base, _)| base))),
@@ -4166,8 +4270,19 @@ impl Artifact {
                     template.mode == information.mode && template.action_id == selected
                 })
         });
-        let diagnostic = risk_increasing && !self.risk_actions_qualified()?;
-        let action = if diagnostic {
+        let action = if risk_increasing
+            && self
+                .joint
+                .as_ref()
+                .is_some_and(|joint| joint.rooted_window.is_some())
+        {
+            // Independent of the window's candidate ranking and the release's
+            // statistical qualification: the plan reconstructed for commit
+            // cannot add risk under an unbound online continuation.
+            ReadinessConclusion::Blocked {
+                reason: window::UNBOUND_ONLINE_CONTINUATION.into(),
+            }
+        } else if risk_increasing && !self.risk_actions_qualified()? {
             ReadinessConclusion::Blocked {
                 reason: "diagnostic release: its continuation value counts risk actions without real own-order qualification, so it admits no new risk".into(),
             }

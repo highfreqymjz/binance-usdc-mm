@@ -327,6 +327,33 @@ pub(super) fn moment_axes(f: &FlowSpec, prefix: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Whether `step` carries this flow's diffusion as an exact conditional
+/// Gaussian (never as cubature atoms): every diffusing axis has a drift
+/// affine in the diffusing axes only, factor variances do not depend on
+/// them, and an axis variance depends on no other diffusing axis.
+pub(super) fn flow_is_linear_gaussian(f: &FlowSpec, dimension: usize) -> bool {
+    let axes: Vec<usize> = (0..dimension)
+        .filter(|axis| {
+            let variance = &f.variance[*axis];
+            variance.intercept != 0.0
+                || !variance.nonlinear.is_empty()
+                || variance.coefficients.iter().any(|c| *c != 0.0)
+                || f.factors
+                    .iter()
+                    .any(|factor| factor.loadings.get(*axis).is_some_and(|l| *l != 0.0))
+        })
+        .collect();
+    let outside: Vec<usize> = (0..dimension).filter(|a| !axes.contains(a)).collect();
+    axes.iter().all(|a| {
+        let drift = &f.drift[*a];
+        drift.nonlinear.is_empty() && !depends(drift, &outside)
+    }) && f.factors.iter().all(|factor| !depends(&factor.variance, &axes))
+        && f.variance.iter().enumerate().all(|(axis, field)| {
+            let others: Vec<usize> = axes.iter().copied().filter(|a| *a != axis).collect();
+            !depends(field, &others)
+        })
+}
+
 /// One step of the linear moment equations for `source` under flow `f`, or
 /// None when the flow has no diffusion here and the branch has no covariance.
 /// Err when a Gaussian branch meets a flow outside the linear-Gaussian class.

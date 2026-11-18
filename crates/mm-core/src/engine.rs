@@ -272,8 +272,7 @@ pub enum Event {
         /// The new model's own filter of the recorded causal history,
         /// computed and checked by the kernel when the record was written
         /// (`Engine::replace_model_refiltered`); replay installs it as is.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        refiltered: Option<Box<Refiltered>>,
+        refiltered: Box<Refiltered>,
     },
 
     /// Causal local queue/execution prior. Its evidence identity is persisted;
@@ -613,29 +612,24 @@ pub enum BeliefMigration {
 #[serde(deny_unknown_fields)]
 pub struct Refiltered {
     pub information: crate::joint::qvi::State,
+    #[serde(deserialize_with = "required_option")]
     pub joint: Option<crate::joint::belief_qvi::JointPosterior>,
     pub model_time: f64,
     pub flow: String,
     pub base_sequence: u64,
     pub last_sequence: u64,
     pub evidence_records: u64,
-    #[serde(default)]
-    pub received: Option<Box<Delivered>>,
-    #[serde(default)]
-    pub filtered_sources: Option<FilteredSources>,
-    #[serde(default)]
+    pub received: Box<Delivered>,
+    pub filtered_sources: FilteredSources,
+    #[serde(deserialize_with = "required_option")]
     pub batch_time: Option<f64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "required_option")]
     pub likelihood: Option<LikelihoodRecord>,
 }
 /// A migration consumes the complete committed WAL prefix, whose record
 /// counter is deliberately independent of nested canonical State sequences.
 fn check_refilter_boundary(event: &Event, next_wal_sequence: u64) -> Result<()> {
-    if let Event::ReplaceObservedModel {
-        refiltered: Some(refiltered),
-        ..
-    } = event
-    {
+    if let Event::ReplaceObservedModel { refiltered, .. } = event {
         if refiltered.base_sequence == 0
             || refiltered.base_sequence > refiltered.last_sequence
             || refiltered.last_sequence.checked_add(1) != Some(next_wal_sequence)
@@ -3989,7 +3983,7 @@ impl State {
                 migration: BeliefMigration::HistoricalRefilter,
                 expected_sequence,
                 now_ns,
-                refiltered: Some(refiltered),
+                refiltered,
                 ..
             } => {
                 if *expected_sequence != self.sequence {
@@ -4095,14 +4089,8 @@ impl State {
                         .domain
                         .weights(&refiltered.information)?;
                 }
-                let received = refiltered
-                    .received
-                    .as_ref()
-                    .ok_or("refilter lacks current observation")?;
-                let sources = refiltered
-                    .filtered_sources
-                    .as_ref()
-                    .ok_or("refilter lacks causal watermarks")?;
+                let received = refiltered.received.as_ref();
+                let sources = &refiltered.filtered_sources;
                 if refiltered.model_time != artifact.model_time(*now_ns)?
                     || refiltered
                         .batch_time
@@ -4192,26 +4180,6 @@ impl State {
                 self.last_continuous = None;
                 self.retained_continuous = None;
                 self.model_unavailable = None;
-            }
-            Event::ReplaceObservedModel {
-                expected_sequence, ..
-            } => {
-                if *expected_sequence != self.sequence {
-                    return Err("stale model replacement evidence".into());
-                }
-                // The new posterior must be the new model's own filter of the
-                // recorded causal history (final design §7.6, §9.9), not a
-                // state handed in with a hash. A projection needs a proven
-                // migration error bound for future observations, wealth and
-                // path risk; none exists. A historical refilter must be
-                // computed by replace_model_refiltered against retained
-                // history; a caller supplied projection or missing result
-                // does not establish that evidence. A refused replacement leaves the account, orders,
-                // WAL and resources as they were.
-                return Err(
-                    "model replacement requires a kernel computed causal historical refilter"
-                        .into(),
-                );
             }
             Event::ObservedPrior {
                 initial,
@@ -6550,7 +6518,7 @@ impl Engine {
                 }
                 Event::ReplaceObservedModel {
                     migration: BeliefMigration::HistoricalRefilter,
-                    refiltered: Some(previous),
+                    refiltered: previous,
                     now_ns: replacement_ns, ..
                 } => {
                     if previous.base_sequence != base_sequence {
@@ -6558,7 +6526,7 @@ impl Engine {
                     }
                     // Reconstruct silence under the candidate, without importing
                     // the previous model's posterior, weights or Hawkes memory.
-                    let received = previous.received.as_ref().ok_or("replacement lineage lacks observation")?;
+                    let received = previous.received.as_ref();
                     if previous.model_time != artifact.model_time(*replacement_ns)? || received.received_ns != *replacement_ns {
                         return Err("replacement lineage has inconsistent clock".into());
                     }
@@ -6581,7 +6549,7 @@ impl Engine {
                             }, *replacement_ns)?;
                         } else {
                             context.apply_inner(&Event::ContinuousEvidence {
-                                flow_id: flow, label: None, received: (**received).clone(),
+                                flow_id: flow, label: None, received: received.clone(),
                                 options: support.propagation(), now_ns: *replacement_ns, log_likelihood: None,
                             })?;
                         }
@@ -6591,9 +6559,7 @@ impl Engine {
                     last_sequence = sequence;
                     Ok(())
                 }
-                Event::ContractChanged { .. }
-                | Event::InstallContinuous { .. }
-                | Event::ReplaceObservedModel { .. } => {
+                Event::ContractChanged { .. } | Event::InstallContinuous { .. } => {
                     Err("the history crosses an incompatible contract or unverified model lineage".into())
                 }
                 Event::Receipt(_) | Event::OrderClosed { .. }
@@ -6711,12 +6677,12 @@ impl Engine {
             base_sequence,
             last_sequence,
             evidence_records,
-            received: Some(Box::new(current_received)),
-            filtered_sources: Some(FilteredSources {
+            received: Box::new(current_received),
+            filtered_sources: FilteredSources {
                 core_sequence: self.state.sequence,
                 source_sequences: self.state.source_sequences.clone(),
                 public_sources: self.state.public_sources.clone(),
-            }),
+            },
             batch_time: filter.continuous_batch_time,
             likelihood: filter.continuous_likelihood.clone(),
         };
@@ -6736,7 +6702,7 @@ impl Engine {
             evidence_hash,
             expected_sequence: self.state.sequence,
             now_ns,
-            refiltered: Some(Box::new(refiltered)),
+            refiltered: Box::new(refiltered),
         })
     }
     /// Visit records strictly after an exact committed State boundary. State

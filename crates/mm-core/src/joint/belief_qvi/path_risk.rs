@@ -55,22 +55,16 @@ impl JointBranch {
         Ok(())
     }
     pub(super) fn physical_path_jump(&mut self, law: &JointLaw, wealth_delta: f64) -> Result<()> {
-        let quantity = quantity(law, self.state.mode)?;
+        let mode = self.state.mode;
         if let Some((contract, state)) = contract_state(law, self)? {
-            // Even a zero-cash reset may change physical coordinates. Until
-            // the actual reset transports the interval support, do not restart
-            // a later path proof from its approximate point destination.
-            state.invalidate_physical_coordinates();
-            if state.quantity_atoms == quantity && wealth_delta == 0.0 {
-                // A send/ACK or another pure receipt reset has no physical
-                // cash/inventory jump to book or to invalidate a second time.
-                return Ok(());
-            }
-            // The joint marked wealth law does not prove an exchange margin
-            // balance. Missing margin remains explicit after this jump.
+            // This is the fallback for a reset without a physical enclosure,
+            // not proof of a receipt-only transition. Even at unchanged
+            // quantity and zero numerical wealth delta, the reset could move
+            // the mark or change margin. Drop both anchors and latch Unknown
+            // in the same transactional resource update.
             state.apply_physical_jump(
                 contract,
-                quantity,
+                quantity(law, mode)?,
                 PathInterval::point(wealth_delta),
                 None,
             )?;
@@ -92,12 +86,16 @@ impl JointBranch {
         let Some(initial) = source.path_risk.as_ref() else {
             return self.physical_path_jump(law, numerical_wealth);
         };
+        if initial.quantity_atoms != quantity(law, source.state.mode)? {
+            return Err("physical reset source inventory disagrees with path resources".into());
+        }
         let prefix = self.theta.probabilities()?.len() - 1;
         let dimension = source.state.coordinates.len();
-        if initial.physical_coordinate_tube_unknown
-            || self.path_risk.as_ref().is_none_or(|risk| {
-                risk.at_seconds != initial.at_seconds || risk.wealth != initial.wealth
-            })
+        if prefix > dimension || self.state.coordinates.len() != dimension {
+            return Err("physical reset tube dimension mismatch".into());
+        }
+        if !initial.has_physical_coordinate_support()
+            || self.path_risk.as_ref() != Some(initial)
             || initial.physical_coordinate_tube.is_some()
                 && initial
                     .physical_coordinate_reference
@@ -118,7 +116,7 @@ impl JointBranch {
                 .map(PathInterval::point)
                 .collect()
         });
-        if coordinates.len() != dimension || self.state.coordinates.len() != dimension {
+        if coordinates.len() != dimension {
             return Err("physical reset tube dimension mismatch".into());
         }
         for axis in 0..prefix {

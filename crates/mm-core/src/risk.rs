@@ -290,27 +290,32 @@ impl IsolatedMarginLaw {
             return Err("isolated margin mark outside positive prices".into());
         }
         let quantity = i128::from(quantity_atoms).abs();
-        let atoms = |ticks: f64, up: bool| -> Result<i128> {
-            let raw = ticks * self.price_atoms_per_tick as f64;
-            let raw = if up {
-                raw.next_up().ceil()
-            } else {
-                raw.next_down().floor()
-            };
-            if !raw.is_finite() || raw < 0.0 || raw > i64::MAX as f64 {
-                return Err("isolated margin price outside exact range".into());
-            }
-            Ok(raw as i128)
-        };
+        // Enclose the integer scale itself before multiplication. One ULP
+        // around a product with a rounded scale need not cover both errors.
+        let price = mul_interval(
+            mark,
+            integer_interval(i128::from(self.price_atoms_per_tick)),
+        )?;
+        let low_atoms = price.lower.floor().max(0.0);
+        let high_atoms = price.upper.ceil();
+        // i64::MAX rounds up to 2^63 in binary64; that endpoint is out of range.
+        if high_atoms >= i64::MAX as f64 {
+            return Err("isolated margin price outside exact range".into());
+        }
         let notional = |price: i128| -> Result<i128> {
             price
                 .checked_mul(quantity)
                 .and_then(|n| n.checked_mul(self.notional_multiplier))
                 .ok_or_else(|| "isolated margin notional overflow".into())
         };
-        let low = notional(atoms(mark.lower, false)?)?;
-        let high = notional(atoms(mark.upper, true)?)?;
+        let low = notional(low_atoms as i128)?;
+        let high = notional(high_atoms as i128)?;
         let mut candidates = vec![low, high];
+        if low == 0 && high > 0 {
+            // Zero notional is special-cased by maintenance(). Also check
+            // the first positive point before using bracket monotonicity.
+            candidates.push(1);
+        }
         for bracket in &self.brackets {
             if bracket.cap <= low || bracket.floor > high {
                 continue;
@@ -326,9 +331,9 @@ impl IsolatedMarginLaw {
         range.ok_or_else(|| "empty isolated maintenance range".into())
     }
     /// Margin buffer over a no-jump segment: the observed start buffer plus
-    /// the equity change on the segment (`equity_delta`, the same mark-PnL
-    /// and cash enclosure K books), minus the maintenance change from the
-    /// start marks to `marks`.
+    /// the change in *isolated position equity*, minus the maintenance change
+    /// from the start marks to `marks`. A joint trading-wealth delta is not
+    /// an equity delta unless its isolated-wallet treatment is established.
     pub(crate) fn segment_margin(
         &self,
         contract: &PathRiskContract,
@@ -427,6 +432,10 @@ pub enum PathRiskStatus {
 pub struct PathRiskState {
     pub contract_sha256: String,
     pub at_seconds: f64,
+    /// Cursor for contiguous, verified physical time since the path origin.
+    /// Advancing the model clock or restoring a legacy snapshot is not proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    covered_through_seconds: Option<f64>,
     pub quantity_atoms: i64,
     pub wealth: PathInterval,
     pub holding_age_seconds: Option<PathInterval>,
@@ -574,6 +583,7 @@ impl PathRiskState {
         let mut state = Self {
             contract_sha256: contract.fingerprint()?,
             at_seconds: initial.at_seconds,
+            covered_through_seconds: (initial.at_seconds == 0.0).then_some(0.0),
             quantity_atoms: initial.quantity_atoms,
             wealth: initial.wealth,
             holding_age_seconds: initial.holding_age_seconds,
@@ -599,6 +609,9 @@ impl PathRiskState {
         if self.contract_sha256 != contract.fingerprint()?
             || !self.at_seconds.is_finite()
             || self.at_seconds < 0.0
+            || self
+                .covered_through_seconds
+                .is_some_and(|end| !end.is_finite() || end < 0.0 || end > self.at_seconds)
             || !self.peak_wealth_lower.is_finite()
             || self.peak_wealth_lower < self.wealth.lower
             || self.minimum_margin_upper.is_some_and(|m| !m.is_finite())
@@ -653,17 +666,31 @@ impl PathRiskState {
         }
         Ok(())
     }
+    fn has_covered_clock(&self) -> bool {
+        self.at_seconds.is_finite() && self.covered_through_seconds == Some(self.at_seconds)
+    }
+    pub(crate) fn has_physical_coordinate_support(&self) -> bool {
+        // A point seed is only available at the origin. At positive times a
+        // numerical coordinate alone cannot stand in for a propagated tube.
+        !self.physical_coordinate_tube_unknown
+            && (self.at_seconds == 0.0 || self.physical_coordinate_tube.is_some())
+    }
+    fn resources_clear(&self) -> bool {
+        self.first_hits.is_empty()
+            && !self.continuous_path_unknown
+            && !self.boundary_unknown
+            && !self.history_unknown
+            && self.has_physical_coordinate_support()
+            && self.holding_age_seconds.is_some()
+            && self.exposure_atom_seconds.is_some()
+            && self.margin_buffer.is_some_and(|margin| margin.lower > 0.0)
+    }
+    /// `Clear` covers the branch prefix only. Terminal policy and support
+    /// completeness are separate obligations of the same-kernel traversal.
     pub fn status(&self) -> PathRiskStatus {
         if !self.first_hits.is_empty() {
             PathRiskStatus::Hit
-        } else if self.continuous_path_unknown
-            || self.boundary_unknown
-            || self.history_unknown
-            || self.physical_coordinate_tube_unknown
-            || self.holding_age_seconds.is_none()
-            || self.exposure_atom_seconds.is_none()
-            || self.margin_buffer.is_none()
-        {
+        } else if !self.has_covered_clock() || !self.resources_clear() {
             PathRiskStatus::Unknown
         } else {
             PathRiskStatus::Clear
@@ -831,6 +858,7 @@ impl PathRiskState {
         }
         let start = self.at_seconds;
         let mut next = self.clone();
+        next.continuous_path_unknown |= !self.has_covered_clock();
         next.advance_resource_clock(enclosure.end_seconds())?;
         next.wealth = enclosure.endpoint_wealth();
         next.physical_coordinate_tube = Some(enclosure.endpoint_coordinates().to_vec());
@@ -838,10 +866,15 @@ impl PathRiskState {
         next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
         next.margin_buffer = enclosure.endpoint_margin();
         if let Some(path) = enclosure.whole_path_margin() {
-            // The whole tube, not only the endpoint: a definite crossing
-            // latches at the segment start; a possible one stays Unknown.
+            // A definite hit on this segment does not rule out an earlier
+            // hit on an uncovered prefix.
             if path.upper <= 0.0 {
-                next.latch(PathRiskBoundary::Margin, start);
+                let earliest = if self.status() == PathRiskStatus::Clear {
+                    start
+                } else {
+                    0.0
+                };
+                next.latch(PathRiskBoundary::Margin, earliest);
             } else if path.lower <= 0.0 {
                 next.boundary_unknown = true;
             }
@@ -850,7 +883,9 @@ impl PathRiskState {
                     .map_or(path.upper, |old| old.min(path.upper)),
             );
         }
-        if next.at_seconds > start && next.margin_buffer.is_none() {
+        if next.at_seconds > start
+            && (enclosure.whole_path_margin().is_none() || next.margin_buffer.is_none())
+        {
             // A physical wealth tube cannot substitute for an account margin
             // path law. An initial observation does not certify a positive interval.
             next.continuous_path_unknown = true;
@@ -874,6 +909,9 @@ impl PathRiskState {
         if path_wealth.lower < floor.upper || path_wealth.lower < loss_floor.upper {
             next.boundary_unknown = true;
         }
+        if self.status() == PathRiskStatus::Clear && next.resources_clear() {
+            next.covered_through_seconds = Some(next.at_seconds);
+        }
         next.validate(contract)?;
         *self = next;
         Ok(())
@@ -895,10 +933,18 @@ impl PathRiskState {
         next.advance_resource_clock(end_seconds)?;
         next.wealth = add_interval(next.wealth, wealth_delta)?;
         next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
+        next.continuous_path_unknown |= !self.has_covered_clock();
         if end_seconds > start {
             next.continuous_path_unknown = true;
             next.invalidate_physical_coordinates();
             next.margin_buffer = None;
+        } else if wealth_delta != PathInterval::point(0.0) {
+            // Nontrivial instantaneous wealth changes must use the physical
+            // jump path. Do not carry pre-change margin or coordinates into
+            // a subsequent proof from this endpoint-only update.
+            next.boundary_unknown = true;
+            next.margin_buffer = None;
+            next.invalidate_physical_coordinates();
         }
         next.check_boundaries(contract, start)?;
         next.validate(contract)?;
@@ -927,6 +973,7 @@ impl PathRiskState {
             margin.validate()?;
         }
         let mut next = self.clone();
+        next.continuous_path_unknown |= !self.has_covered_clock();
         if new_quantity_atoms == 0 || next.quantity_atoms == 0 {
             next.holding_age_seconds = Some(PathInterval::point(0.0));
         }
