@@ -2004,6 +2004,12 @@ pub(crate) fn run_stoppable(
     }
     let mut watch = crate::runlog::Watch::default();
     let mut connections = crate::runlog::Connections::default();
+    // Fills are the ledger's cumulative trades: start from those already
+    // booked, so a window never reports historical trades as new.
+    let mut last_counts = crate::runlog::Rates {
+        fills: engine.state().ledger.trade_count() as u64,
+        ..Default::default()
+    };
     let mut latency = crate::runlog::Latency::new(
         config
             .runlog
@@ -3053,6 +3059,30 @@ pub(crate) fn run_stoppable(
             // The batch is durable before the model, the driver, the control
             // socket or the next turn can act on it.
             latency.record_batch(drained);
+            {
+                // Separated operational rates (#111), as deltas of the
+                // cumulative counters since the last turn.
+                let (decisions, proposals) = session.decisions();
+                let now_counts = crate::runlog::Rates {
+                    events: drained as u64,
+                    decisions,
+                    proposals,
+                    compute_deadlines: session.compute_deadlines(),
+                    sends: engine.taken_commands(),
+                    fills: engine.state().ledger.trade_count() as u64,
+                };
+                latency.record_rates(crate::runlog::Rates {
+                    events: now_counts.events,
+                    decisions: now_counts.decisions.saturating_sub(last_counts.decisions),
+                    proposals: now_counts.proposals.saturating_sub(last_counts.proposals),
+                    compute_deadlines: now_counts
+                        .compute_deadlines
+                        .saturating_sub(last_counts.compute_deadlines),
+                    sends: now_counts.sends.saturating_sub(last_counts.sends),
+                    fills: now_counts.fills.saturating_sub(last_counts.fills),
+                });
+                last_counts = now_counts;
+            }
             let committing = Instant::now();
             commit(&journal, &mut engine)?;
             latency.record_since(Stage::WalCommit, committing);
