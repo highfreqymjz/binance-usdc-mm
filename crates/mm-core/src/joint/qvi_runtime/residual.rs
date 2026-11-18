@@ -15,7 +15,6 @@
 use super::{Artifact, Feature, FiniteJointProof, JointExitPolicy, JointPosterior};
 use crate::Result;
 use crate::joint::belief_qvi::{JointGeneratorOnPotential, JointPotentialAtState};
-use crate::joint::controller::fingerprint;
 use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,43 +23,7 @@ pub enum Unavailable {
     OutsideOperatingWindow,
     UnsupportedDomain,
     MissingDisposalTail,
-    MissingPotential,
     IncompleteSafePolicyScope,
-}
-
-/// Signed contributions, in incremental model money except for the rate
-/// (money/second) and elapsed/absorption times (seconds). Rounding is included
-/// in the intervals, not a separately added zero error. The proof uses no
-/// posterior projection, weak operator discretization, or omitted-domain
-/// truncation; statistical and real path-risk errors are not bounded here.
-#[derive(Debug, Clone, Copy)]
-pub struct Ledger {
-    pub root_potential: f64,
-    pub operating_seconds: Interval,
-    pub operating_residual_rate: Interval,
-    pub operating_residual: Interval,
-    pub terminal_boundary: Interval,
-    pub disposal_expected_seconds_upper: f64,
-    pub disposal_residual_rate: Interval,
-    pub disposal_tail: Interval,
-}
-
-/// V_safe <= upper for the complete command-free flow scope of this finite
-/// model at this root. Neither the report nor its identities establish real
-/// action coverage, statistical support, path safety, or send permission.
-#[derive(Debug, Clone)]
-pub struct SafePolicyUpperBound {
-    pub artifact_sha256: String,
-    pub kernel_version: String,
-    pub exit_version: String,
-    pub root_sha256: String,
-    pub potential_sha256: String,
-    pub start_ns: u64,
-    pub terminal_ns: u64,
-    pub reachable_states: usize,
-    pub state_flow_rows: usize,
-    pub ledger: Ledger,
-    pub upper: f64,
 }
 
 fn hull(acc: &mut Option<Interval>, next: Interval) {
@@ -102,6 +65,10 @@ type Verification<T> = Result<std::result::Result<T, Unavailable>>;
 /// coordinate motion need no rate/first-arrival approximation when none can
 /// change exposure, produce a claim or move wealth.
 pub(super) struct FlatSafeClosure {
+    #[expect(
+        dead_code,
+        reason = "#110: the online held-flow closure has no consumer wired yet"
+    )]
     online_flows: Option<BTreeSet<String>>,
     modes: usize,
 }
@@ -210,12 +177,17 @@ impl FlatSafeClosure {
         }))
     }
 
-    pub(super) fn covers_held_flow(&self, id: &str) -> bool {
-        self.online_flows.as_ref().is_some_and(|flows| flows.contains(id))
-    }
 
     pub(super) fn reachable_modes(&self) -> usize {
         self.modes
+    }
+
+    #[expect(
+        dead_code,
+        reason = "#110: the online held-flow closure has no consumer wired yet"
+    )]
+    pub(super) fn covers_held_flow(&self, id: &str) -> bool {
+        self.online_flows.as_ref().is_some_and(|flows| flows.contains(id))
     }
 }
 
@@ -223,12 +195,13 @@ struct FiniteResidualDomain<'a> {
     policy: JointExitPolicy<'a>,
     graph: FiniteJointProof,
     kernel_version: String,
+    start_time: f64,
+    terminal_time: f64,
     seconds: Interval,
 }
 
 struct DisposalLedger {
     boundary: Interval,
-    residual_rate: Interval,
     tail: Interval,
 }
 
@@ -303,32 +276,10 @@ impl<'a> FiniteResidualDomain<'a> {
             kernel_version: policy.kernel.version()?,
             policy,
             graph,
+            start_time: root.time,
+            terminal_time: runtime.options.end,
             seconds,
         }))
-    }
-
-    fn verify_potentials(
-        &self,
-        at_start: &BTreeMap<usize, f64>,
-        at_terminal: &BTreeMap<usize, f64>,
-    ) -> Verification<()> {
-        let maps = [at_start, at_terminal];
-        if maps
-            .iter()
-            .flat_map(|map| map.values())
-            .any(|v| !v.is_finite())
-        {
-            return Err("invalid residual potential".into());
-        }
-        if self
-            .graph
-            .states
-            .iter()
-            .any(|state| maps.iter().any(|map| !map.contains_key(&state.known_mode)))
-        {
-            return Ok(Err(Unavailable::MissingPotential));
-        }
-        Ok(Ok(()))
     }
 
     fn disposal_ledger(&self, at_terminal: &BTreeMap<usize, f64>) -> Verification<DisposalLedger> {
@@ -382,7 +333,6 @@ impl<'a> FiniteResidualDomain<'a> {
         })?;
         Ok(Ok(DisposalLedger {
             boundary,
-            residual_rate,
             tail,
         }))
     }
@@ -430,37 +380,6 @@ impl<'a> FiniteResidualDomain<'a> {
             }
         }
         Ok(Ok((rate_hull.ok_or("empty residual closure")?, row_count)))
-    }
-
-    fn operating_ledger(
-        &self,
-        root: &JointPosterior,
-        at_start: &BTreeMap<usize, f64>,
-        at_terminal: &BTreeMap<usize, f64>,
-        disposal: DisposalLedger,
-    ) -> Verification<(Ledger, Interval, usize)> {
-        let (operating_residual_rate, row_count) =
-            match self.operating_rates(at_start, at_terminal)? {
-                Ok(rates) => rates,
-                Err(reason) => return Ok(Err(reason)),
-            };
-        let operating_residual = operating_residual_rate.mul(self.seconds)?;
-        let root_potential = at_start[&root.known_mode];
-        let value = Interval::point(root_potential)
-            .add(operating_residual)?
-            .add(disposal.boundary)?
-            .add(disposal.tail)?;
-        let ledger = Ledger {
-            root_potential,
-            operating_seconds: self.seconds,
-            operating_residual_rate,
-            operating_residual,
-            terminal_boundary: disposal.boundary,
-            disposal_expected_seconds_upper: self.graph.absorption_time,
-            disposal_residual_rate: disposal.residual_rate,
-            disposal_tail: disposal.tail,
-        };
-        Ok(Ok((ledger, value, row_count)))
     }
 }
 
@@ -537,7 +456,10 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         terminal: f64,
         state: &JointPosterior,
     ) -> Result<Option<Interval>> {
-        if time != state.time
+        if !time.is_finite()
+            || terminal != self.domain.terminal_time
+            || time < self.domain.start_time
+            || time != state.time
             || self
                 .domain
                 .graph
@@ -557,53 +479,5 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         Ok(Some(
             self.operating_rate.mul(remaining)?.add(self.disposal)?,
         ))
-    }
-}
-
-impl Artifact {
-    /// Upper bound over every predictable switching policy of the closed
-    /// command-free model, an outer bound even if reviews or other admissibility
-    /// restrictions remove some of those switches. No early invocation of g.
-    /// Both potentials are arbitrary finite candidate values by observed mode.
-    /// The upper endpoint sums H(root), (T-t) times the all-row residual
-    /// enclosure, the resolved boundary discrepancy, and the fixed-g tail.
-    /// Unsupported scopes return `Unavailable`; malformed inputs, arithmetic
-    /// failures and exhausted proof budgets return errors, never a partial bound.
-    pub fn bound_finite_safe_policies(
-        &self,
-        start_ns: u64,
-        root: &JointPosterior,
-        at_start: &BTreeMap<usize, f64>,
-        at_terminal: &BTreeMap<usize, f64>,
-    ) -> Result<std::result::Result<SafePolicyUpperBound, Unavailable>> {
-        let domain = match FiniteResidualDomain::build(self, start_ns, root)? {
-            Ok(domain) => domain,
-            Err(reason) => return Ok(Err(reason)),
-        };
-        if let Err(reason) = domain.verify_potentials(at_start, at_terminal)? {
-            return Ok(Err(reason));
-        }
-        let disposal = match domain.disposal_ledger(at_terminal)? {
-            Ok(disposal) => disposal,
-            Err(reason) => return Ok(Err(reason)),
-        };
-        let (ledger, value, state_flow_rows) =
-            match domain.operating_ledger(root, at_start, at_terminal, disposal)? {
-                Ok(bound) => bound,
-                Err(reason) => return Ok(Err(reason)),
-            };
-        Ok(Ok(SafePolicyUpperBound {
-            artifact_sha256: self.identity()?.0,
-            exit_version: domain.policy.version()?,
-            kernel_version: domain.kernel_version,
-            root_sha256: fingerprint(root)?,
-            potential_sha256: fingerprint(&(at_start, at_terminal))?,
-            start_ns,
-            terminal_ns: self.expires_ns,
-            reachable_states: domain.graph.states.len(),
-            state_flow_rows,
-            ledger,
-            upper: value.upper,
-        }))
     }
 }

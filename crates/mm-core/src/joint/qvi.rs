@@ -1950,7 +1950,6 @@ pub struct SafePolicyAdvantage {
     pub all_safe_policies_upper: f64,
 }
 
-#[cfg(test)]
 impl SafePolicyAdvantage {
     /// Both inputs must already be certified endpoints for the same root,
     /// horizon, disposal and mandate. Comparing endpoints avoids any

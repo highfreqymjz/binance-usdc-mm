@@ -657,10 +657,7 @@ impl Artifact {
     fn continuation_bound(
         &self,
     ) -> std::result::Result<&continuation_bound::ContinuationBound, &str> {
-        self.continuation_bound_cache
-            .get_or_init(|| continuation_bound::ContinuationBound::derive(self, &self.joint))
-            .as_ref()
-            .map_err(String::as_str)
+        Err("continuation bound is unverified: price provenance, Hawkes memory and inventory transitions are not enclosed")
     }
 }
 impl std::ops::Deref for Artifact {
@@ -856,8 +853,25 @@ impl ReadinessCertificate {
         .join("; ")
     }
 }
+/// Durable proposal recomputation contract, including path-wealth semantics.
+pub const PROPOSAL_REPLAY_VERSION: u32 = 2;
+
+fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let version = u32::deserialize(deserializer)?;
+    if version != PROPOSAL_REPLAY_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported proposal replay version {version}; expected {PROPOSAL_REPLAY_VERSION}"
+        )));
+    }
+    Ok(version)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
+    #[serde(deserialize_with = "deserialize_proposal_replay_version")]
+    pub replay_version: u32,
     pub identity: Identity,
     pub artifact_hash: String,
     pub engine_sequence: u64,
@@ -1198,17 +1212,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
             bound.upper(state, horizon)?,
             bound.absolute(state, horizon)?,
         ) {
-            (Some(upper), Some(absolute)) => {
-                let lower = -absolute;
-                let value = 0.5 * (lower + upper);
-                let error = (0.5 * (upper - lower)).next_up();
-                Ok(
-                    (value.is_finite() && error.is_finite()).then_some(qvi::SparseTerminal {
-                        value,
-                        error: Some(error),
-                    }),
-                )
-            }
+            (Some(upper), Some(absolute)) => Ok(window::enclosed_leaf(-absolute, upper)),
             _ => Ok(None),
         }
     }
@@ -2125,9 +2129,9 @@ impl Artifact {
     }
 
     /// Read-only same-K/T/g certification from the current reconciled
-    /// account and installed rooted-window state. This is independent of
-    /// Proposal/WAL replay: no recorded policy bound or readiness bit changes.
-    /// Neither an unavailable result nor a verifier error authorizes risk.
+    /// account and installed rooted-window state. Rooted decisions may use
+    /// the result for a matching command-free held flow. Neither an
+    /// unavailable result nor a verifier error authorizes risk.
     pub fn certify_rooted_online_bounds(
         &self,
         state: &EngineState,
@@ -2827,6 +2831,7 @@ impl Artifact {
             ));
         }
         Ok(Proposal {
+            replay_version: PROPOSAL_REPLAY_VERSION,
             identity: self.model.identity.clone(),
             artifact_hash,
             engine_sequence: state.sequence,

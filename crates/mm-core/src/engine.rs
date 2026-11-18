@@ -19,9 +19,9 @@ use std::{
 
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
-/// Current serialized State schema identity. Checkpoints with any other
-/// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 27;
+/// Current serialized State and replay-semantics identity. Older checkpoints
+/// fail closed because path-wealth and proposal semantics changed.
+pub const STATE_VERSION: u32 = 29;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -4333,6 +4333,9 @@ impl State {
                 proposal,
                 delivered,
             } => {
+                if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION {
+                    return Err("unsupported continuous proposal replay version".into());
+                }
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale continuous proposal".into());
                 }
@@ -4419,6 +4422,9 @@ impl State {
                 proposal,
                 delivered,
             } => {
+                if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION {
+                    return Err("unsupported continuous proposal replay version".into());
+                }
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale readiness assessment".into());
                 }
@@ -5444,6 +5450,15 @@ fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
 }
 /// Inverse of `wire`, given the state the event was applied to.
 fn unwire(state: Option<&State>, payload: &serde_json::Value) -> Result<Event> {
+    for event in ["ContinuousDecision", "ContinuousAssessment"] {
+        if let Some(body) = payload.get(event)
+            && body.get("proposal").is_some_and(|proposal| proposal.get("replay_version").is_none())
+        {
+            return Err(format!(
+                "{event} uses unversioned proposal replay semantics; recovery is refused"
+            ));
+        }
+    }
     if frame_ref(payload).is_some() {
         let mut payload = payload.clone();
         let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;

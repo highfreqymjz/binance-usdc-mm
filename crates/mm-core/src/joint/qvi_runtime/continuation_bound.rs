@@ -20,6 +20,7 @@
 //!    price) plus a bounded template offset.
 use super::*;
 use crate::joint::belief_qvi::{Affine, Nonlinear};
+use crate::joint::qvi::cell_enclosure::Interval;
 
 /// The certified constants of the proof, extracted from the model.
 #[derive(Debug, Clone)]
@@ -53,15 +54,27 @@ pub(super) struct ContinuationBound {
     displacement: f64,
 }
 
+#[expect(
+    dead_code,
+    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
+)]
 fn constant_field(field: &Affine) -> Option<f64> {
     (field.nonlinear.is_empty() && field.coefficients.iter().all(|v| *v == 0.0))
         .then_some(field.intercept)
 }
+#[expect(
+    dead_code,
+    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
+)]
 fn depends_on(field: &Affine, axes: &[usize]) -> bool {
     axes.iter()
         .any(|a| field.coefficients.get(*a).is_some_and(|v| *v != 0.0))
         || field.nonlinear.iter().any(|t| nonlinear_depends(t, axes))
 }
+#[expect(
+    dead_code,
+    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
+)]
 fn nonlinear_depends(term: &Nonlinear, axes: &[usize]) -> bool {
     match term {
         Nonlinear::Product { left, right } => depends_on(left, axes) || depends_on(right, axes),
@@ -84,6 +97,10 @@ fn nonlinear_depends(term: &Nonlinear, axes: &[usize]) -> bool {
         Nonlinear::Queue { .. } => true,
     }
 }
+#[expect(
+    dead_code,
+    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
+)]
 /// The single Hawkes term of an event rate, or None when the rate has none.
 fn hawkes_term(
     field: &Affine,
@@ -114,11 +131,19 @@ fn hawkes_term(
         _ => Ok(None),
     }
 }
+#[expect(
+    dead_code,
+    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
+)]
 fn zero(field: &Affine) -> bool {
     constant_field(field) == Some(0.0)
 }
 
 impl ContinuationBound {
+    #[expect(
+        dead_code,
+        reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
+    )]
     /// Verify the preconditions on the actual release and extract the
     /// constants. Err(reason) means the bound is not available (Unknown).
     pub(super) fn derive(artifact: &Artifact, runtime: &JointRuntime) -> Result<Self> {
@@ -566,9 +591,12 @@ impl ContinuationBound {
         if !tau.is_finite() || tau < 0.0 {
             return Err("invalid continuation bound horizon".into());
         }
-        let mut total = 0.0f64;
-        let mut mass = 0.0f64;
+        let mut total = Interval::point(0.0);
+        let mut mass = Interval::point(0.0);
         for branch in &state.branches {
+            if !branch.mass.is_finite() || branch.mass < 0.0 {
+                return Err("invalid posterior mass in continuation bound".into());
+            }
             let bound = if absolute {
                 self.branch_abs(&branch.state.coordinates, tau)?
             } else {
@@ -577,12 +605,16 @@ impl ContinuationBound {
             let Some(value) = bound else {
                 return Ok(None);
             };
-            total = (total + (branch.mass * value).next_up()).next_up();
-            mass += branch.mass;
+            let weight = Interval::point(branch.mass);
+            total = total.add(weight.mul(Interval::point(value))?)?;
+            mass = mass.add(weight)?;
         }
-        if !(mass > 0.0) {
+        if mass.upper <= 0.0 {
             return Err("empty posterior".into());
         }
-        Ok(Some((total / mass).next_up()))
+        if mass.lower <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(total.div_positive(mass)?.upper))
     }
 }
