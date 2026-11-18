@@ -117,7 +117,11 @@ pub struct JointGeneration {
 /// q_min the venue's legal minimum lots at the mark and q_max the least of
 /// the venue maximum, the mandate's inventory bound and the lots C_base can
 /// margin at the contract's initial-margin rate. The QVI chooses among
-/// them; ρ = notional / C_base is reported, never imposed.
+/// them; ρ = notional / C_base is reported, never imposed. These sizes are
+/// a priority candidate generator (#182), not the full integer quantity
+/// domain: lots in [q_min, q_max] outside it (3, 5, 17, ...) are not
+/// evaluated, so quantity optimality is not claimed and their omitted-action
+/// value stays outside every reported bound.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteSizing {
@@ -3140,17 +3144,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         let mut impulses = Vec::new();
         for action in &graph.actions[mi] {
             let mut reset = action.transition.reset(g, action.destination);
-            // Each new or amended order consumes one unit of request headroom.
-            let orders = action
-                .commands
-                .iter()
-                .filter(|c| {
-                    matches!(
-                        c.action,
-                        TemplateAction::Post { .. } | TemplateAction::Amend { .. }
-                    )
-                })
-                .count();
+            // Every command (post, amend, cancel, reduce) consumes one unit of
+            // request headroom; the Core sets the unit so that any mix of
+            // that many commands fits every ledger dimension (#187).
+            let orders = action.commands.len();
             let request = g.request_axis();
             reset.scale[request] = 1.0;
             reset.shift[request] = -(orders as f64);
