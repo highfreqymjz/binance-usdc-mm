@@ -313,6 +313,41 @@ fn order_commands(artifact: &Artifact, mode: usize, id: &str) -> usize {
             })
     })
 }
+/// Exact Core admission of a root action's template at decision time: every
+/// command with its own kind's cost vector and purpose, in template order,
+/// on a clone of the actual ledger (#187). Missing cost kinds refuse.
+fn root_requests_admitted(
+    artifact: &Artifact,
+    requests: &crate::request_budget::ManagedRequests,
+    mode: usize,
+    id: &str,
+    time: crate::request_budget::TimeRange,
+) -> bool {
+    use super::super::parametric::TemplateAction;
+    use crate::request_budget::Purpose;
+    let Some(template) = artifact.execution.as_ref().and_then(|execution| {
+        execution
+            .templates
+            .iter()
+            .find(|t| t.mode == mode && t.action_id == id)
+    }) else {
+        return true;
+    };
+    let mut commands = Vec::with_capacity(template.commands.len());
+    for command in &template.commands {
+        let (kind, purpose) = match command.action {
+            TemplateAction::Post { .. } => ("place", Purpose::IncreaseRisk),
+            TemplateAction::Amend { .. } => ("amend", Purpose::IncreaseRisk),
+            TemplateAction::Cancel { .. } => ("cancel", Purpose::Safety),
+            TemplateAction::Reduce { .. } => ("reduce", Purpose::Safety),
+        };
+        let Some(costs) = requests.command_costs.get(kind) else {
+            return false;
+        };
+        commands.push((costs, purpose));
+    }
+    requests.budget.admits_sequence(&commands, time)
+}
 fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
     Ok(artifact
         .model
@@ -407,21 +442,23 @@ pub(super) fn decision(
     // reserve and throttle): a risk-adding root action needing more new or
     // amended orders than it admits is not executable now.
     let now_ms = state.clock_ns / 1_000_000;
-    let headroom = state
-        .requests
-        .command_costs
-        .get("place")
-        .map(|costs| {
-            state.requests.budget.admissible_count(
-                costs,
-                crate::request_budget::TimeRange {
-                    lower_ms: now_ms,
-                    upper_ms: now_ms,
-                },
-            )
-        })
-        .transpose()?
-        .unwrap_or(0);
+    let now = crate::request_budget::TimeRange {
+        lower_ms: now_ms,
+        upper_ms: now_ms,
+    };
+    // The request axis is one scalar consumed by every new or amended order,
+    // so it carries min(H_place, H_amend): any mix of n <= that many posts
+    // and amends fits every ledger dimension (n · max(c_place, c_amend) per
+    // dimension), a conservative count when the two kinds' costs differ
+    // (#187). The root actions themselves are checked exactly below.
+    let mut headroom = u64::MAX;
+    for kind in ["place", "amend"] {
+        let count = match state.requests.command_costs.get(kind) {
+            Some(costs) => state.requests.budget.admissible_count(costs, now)?,
+            None => 0,
+        };
+        headroom = headroom.min(count);
+    }
     // The root carries the ledger's actual headroom on the request axis.
     let mut rooted = posterior.clone();
     if let Some(axis) = request_axis(artifact) {
@@ -513,9 +550,13 @@ pub(super) fn decision(
                 .zip(safe_upper)
                 .is_some_and(|(lower, upper)| lower > upper)
                 && path_admissible(runtime, &full, action)
-                && order_commands(artifact, posterior.known_mode, split_review(&action.id)?.0)
-                    as u64
-                    <= headroom
+                && root_requests_admitted(
+                    artifact,
+                    &state.requests,
+                    posterior.known_mode,
+                    split_review(&action.id)?.0,
+                    now,
+                )
         {
             eligible.push(action);
         }
@@ -656,12 +697,12 @@ pub(super) fn decision(
                 (Err(reason), None) => format!("window-end continuation is the disposal lower bound only; upper unknown: {reason}"),
             },
             if bound.is_some() {
-                "out-of-candidate actions: every lawful action's Q is bounded by the certified Ū(S, D − t) (branch-and-bound root, one group); scope_gap = max(Ū − L_best, 0)".into()
+                "out-of-candidate actions inside the execution templates: their Q is bounded by the certified Ū(S, D − t), derived from the templates' price offsets and lot coefficients (branch-and-bound root, one group); template_scope_upper = max(Ū − L_best, 0). Lawful prices, quantities and levels outside the templates have no bound: scope_gap stays unknown".into()
             } else {
                 "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
             },
             format!(
-                "request headroom: {headroom} more new/amended orders admitted by the actual ledger at decision time; the window's future request consumption is not modelled, so later sends remain subject to the Core's admission"
+                "request headroom: each root action's commands are admitted exactly by the actual ledger at decision time (per-kind place/amend/cancel/reduce cost vectors and purposes); the window's request axis starts at min(H_place, H_amend) = {headroom} and each new/amended order consumes one, a conservative count; window refill and cancel/reduce consumption are not modelled, so later sends remain subject to the Core's admission"
             ),
             format!(
             "review plan chosen by the Bellman maximum among D/2^k >= {} s (D the maximum review); other lawful review times remain outside the evaluated scope",
@@ -669,12 +710,13 @@ pub(super) fn decision(
         ),
         ],
     )?;
-    // Branch-and-bound root over all lawful actions: Ū bounds every
-    // admissible policy from the live posterior to the disposal end.
+    // Branch-and-bound root over the template action set: Ū bounds every
+    // policy whose commands stay inside the execution templates, from the
+    // live posterior to the disposal end. Not the full lawful set (#172).
     if let Some(bound) = bound
         && let Some(upper) = bound.upper(posterior, contract.dispose_until - time)?
     {
-        error_report.bound_scope(upper)?;
+        error_report.bound_template_scope(upper)?;
     }
     Ok((
         qvi::Decision {
