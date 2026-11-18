@@ -1,14 +1,51 @@
 //! Read-only diagnostics of durable own-order learning evidence. Reuses the
 //! Core ledger for fill/fee identity and self financing. This is the wealth
-//! of the recorded fills, not a reconstruction of the full account, funding,
-//! capital transfers or terminal liquidation. Shadow candidates are not fills.
-use crate::Result;
+//! of the source-scoped fills, not a reconstruction of the full account,
+//! funding, capital transfers or terminal liquidation. WAL replay does not
+//! authenticate its inputs against the exchange.
+use crate::{
+    Result,
+    action_evidence::{
+        PrivateFillSource, evidence_frame, live_frame_binding, official_mark_frame,
+        private_fill_source, same_mark,
+    },
+};
+use mm_core::{engine::Event, input::Fact, joint::control::Action};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 const MAXIMUM_REPORT_IDENTITIES: usize = 262_144;
+
+#[derive(Clone, Copy)]
+struct PrivateEvidence {
+    source: PrivateFillSource,
+    clock_epoch: u64,
+    unmodified_post: bool,
+}
+
+struct OrderAttempt {
+    receive_clock_epoch: u64,
+    attempted_ns: u64,
+    unmodified_post: bool,
+}
+
+struct ValuationMark {
+    record_cut: u64,
+    clock_epoch: u64,
+    receive_ns: u64,
+    price: i64,
+}
+
+#[derive(Default)]
+struct ReplaySources {
+    // Record ordinal, not merely Core sequence: one event can emit several
+    // records. The archive is rehashed after aggregation before any output.
+    private: BTreeMap<u64, PrivateEvidence>,
+    marks: BTreeMap<u64, u64>, // markout record ordinal -> clock epoch
+    valuation: Option<ValuationMark>,
+}
 
 /// Recompute the retained evidence through the original Core transition path
 /// before reporting it. All Core WAL segments from Initialize are required;
@@ -19,8 +56,8 @@ pub fn report(
     core_wal: &Path,
     maximum_record_bytes: usize,
 ) -> Result<Value> {
-    let verified = verify_core_history(contract, dir, core_wal, maximum_record_bytes)?;
-    let mut report = summarize_archive(contract, dir)?;
+    let (verified, sources) = verify_core_history(contract, dir, core_wal, maximum_record_bytes)?;
+    let mut report = summarize(contract, dir, Some(&sources))?;
     if report["archive_sha256"] != verified["archive_sha256"] {
         return Err("learning archive changed between Core recomputation and reporting".into());
     }
@@ -33,7 +70,7 @@ fn verify_core_history(
     dir: &Path,
     core_wal: &Path,
     maximum_record_bytes: usize,
-) -> Result<Value> {
+) -> Result<(Value, ReplaySources)> {
     use mm_core::engine::Engine;
     if maximum_record_bytes == 0 {
         return Err("learning verification needs a positive Core record capacity".into());
@@ -54,6 +91,9 @@ fn verify_core_history(
     let mut checked = 0u64;
     let mut scored = 0u64;
     let mut predictions = 0u64;
+    let mut sources = ReplaySources::default();
+    let mut attempts = BTreeMap::<u64, OrderAttempt>::new();
+    let mut clock_epoch = 0u64;
     let state = Engine::inspect_history_through(
         core_wal,
         maximum_record_bytes,
@@ -61,6 +101,78 @@ fn verify_core_history(
         mm_core::journal::parse_hex(&watermark.chain_hash)
             .ok_or("invalid learning Core chain hash")?,
         |wal_sequence, before, event, after| {
+            if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+                clock_epoch = wal_sequence;
+                sources.valuation = None;
+            }
+            if let Event::Attempt {
+                command_id, now_ns, ..
+            } = event
+                && before.adapter_binding.is_some()
+                && let Some(intent) = after.commands.get(command_id)
+                && intent.attempted_ns == Some(*now_ns)
+            {
+                let (order, unmodified_post) = match &intent.command.action {
+                    Action::Post { key, .. } => (Some(key.id), true),
+                    Action::Reduce { .. } => (Some(*command_id), false),
+                    Action::Amend { key, .. } | Action::Cancel { key } => {
+                        if let Some(attempt) = attempts.get_mut(&key.id) {
+                            attempt.unmodified_post = false;
+                        }
+                        (None, false)
+                    }
+                };
+                if let Some(order) = order {
+                    attempts.entry(order).or_insert(OrderAttempt {
+                        receive_clock_epoch: clock_epoch,
+                        attempted_ns: *now_ns,
+                        unmodified_post,
+                    });
+                    if attempts.len() > MAXIMUM_REPORT_IDENTITIES {
+                        return Err("learning report attempted-order capacity exceeded".into());
+                    }
+                }
+            }
+            let frame = evidence_frame(event).filter(|frame| {
+                before.source_sequences.get(&frame.source)
+                    != after.source_sequences.get(&frame.source)
+            });
+            let mut private = None;
+            let mut official_mark = None;
+            if let Some(frame) = frame {
+                if let Some(source) = private_fill_source(&frame.source)
+                    && live_frame_binding(before, frame)?
+                {
+                    private = Some((frame, source));
+                }
+                if frame
+                    .facts
+                    .iter()
+                    .any(|fact| matches!(fact, Fact::OfficialMark(_)))
+                {
+                    sources.valuation = None;
+                    if official_mark_frame(frame)
+                        && frame.facts.iter().any(|fact| matches!(fact,
+                            Fact::PublicObservation(obs) if obs.environment.as_deref() == Some("live")
+                                && obs.validate(frame).is_ok()))
+                        && live_frame_binding(before, frame)?
+                        && let Some(mark) = after.official_mark.as_ref()
+                        && mark.receive_ns == frame.receive_ns
+                        && frame.facts.iter().any(|fact| matches!(fact,
+                            Fact::OfficialMark(candidate) if same_mark(candidate, mark)))
+                    {
+                        official_mark = Some(mark);
+                        sources.valuation = Some(ValuationMark {
+                            record_cut: checked,
+                            clock_epoch,
+                            receive_ns: mark.receive_ns,
+                            price: mark.price_atoms,
+                        });
+                    }
+                }
+            } else if matches!(event, Event::OfficialMark(_)) {
+                sources.valuation = None;
+            }
             // inspect_history applies the original State::apply_inner, including
             // apply_joint_evidence -> condition_joint_observation. The scores and
             // posterior below therefore come from executing the installed law
@@ -81,6 +193,41 @@ fn verify_core_history(
                     ));
                 }
                 checked += 1;
+                match kind {
+                    "fill" | "fill_fee" => {
+                        if let Some((frame, source)) = private
+                            && let Some(order) = actual["order_id"].as_u64()
+                            && let Some(attempt) = attempts.get(&order)
+                            && (attempt.receive_clock_epoch != clock_epoch
+                                || attempt.attempted_ns <= frame.receive_ns)
+                            && actual["receive_ns"].as_u64() == Some(frame.receive_ns)
+                            && let Some(confirmed) = actual["trade"]["id"].as_u64()
+                                .and_then(|id| after.ledger.recorded_trade(id))
+                            && frame.facts.iter().any(|fact| matches!(fact,
+                                Fact::Fill { order_id, trade } if *order_id == order && trade == confirmed))
+                        {
+                            sources.private.insert(checked, PrivateEvidence {
+                                source,
+                                clock_epoch,
+                                unmodified_post: attempt.unmodified_post,
+                            });
+                        }
+                    }
+                    "markout" => {
+                        if let Some(mark) = official_mark
+                            && actual["mark_receive_ns"].as_u64() == Some(mark.receive_ns)
+                            && actual["mark_price_atoms"].as_i64() == Some(mark.price_atoms)
+                        {
+                            sources.marks.insert(checked, clock_epoch);
+                        }
+                    }
+                    _ => {}
+                }
+                if sources.private.len() > 2 * MAXIMUM_REPORT_IDENTITIES
+                    || sources.marks.len() > 4 * MAXIMUM_REPORT_IDENTITIES
+                {
+                    return Err("learning report provenance capacity exceeded".into());
+                }
                 predictions += u64::from(kind.starts_with("prediction_"));
                 scored += u64::from(kind == "prediction_scored");
                 expected = archive.next_record()?;
@@ -109,24 +256,36 @@ fn verify_core_history(
             "learning report contract disagrees with canonical Core identity or money units".into(),
         );
     }
-    Ok(json!({
-        "archive_sha256":archive_sha256,
-        "core_wal":core_wal,
-        "through":watermark,
-        "canonical_history_verified":true,
-        "recomputed_records":checked,
-        "recomputed_prediction_records":predictions,
-        "recomputed_scored_observations":scored,
-        "joint_prediction_recomputation_verified":scored > 0,
-        "model_qualification":"Unknown",
-        "economic_qualification":"Unknown",
-        "scope":"Exact retained Core event application and derived learning-record equality, including the installed joint likelihood and posterior. No new statistical, numerical, action-support or economic certificate is inferred."
-    }))
+    Ok((
+        json!({
+            "archive_sha256":archive_sha256,
+            "core_wal":core_wal,
+            "through":watermark,
+            "canonical_history_verified":true,
+            "recomputed_records":checked,
+            "recomputed_prediction_records":predictions,
+            "recomputed_scored_observations":scored,
+            "joint_prediction_recomputation_verified":scored > 0,
+            "model_qualification":"Unknown",
+            "economic_qualification":"Unknown",
+            "scope":"Exact retained Core event application and derived learning-record equality, including the installed joint likelihood and posterior. No new statistical, numerical, action-support or economic certificate is inferred."
+        }),
+        sources,
+    ))
 }
 
-// Internal aggregation phase; the public entry point always requires the
-// canonical recomputation above before exposing a report.
+// The existing aggregation fixtures are deliberately archive-only. The
+// public report always supplies replay provenance (even if it is empty).
+#[cfg(test)]
 fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Result<Value> {
+    summarize(contract, dir, None)
+}
+
+fn summarize(
+    contract: &mm_core::contracts::Contract,
+    dir: &Path,
+    sources: Option<&ReplaySources>,
+) -> Result<Value> {
     let mut archive = crate::learning_store::RecordReader::open(dir)?;
     let files = archive.file_count();
     let money = 10_f64.powi(i32::from(contract.money_decimals));
@@ -135,15 +294,20 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
     let mut order_decision: BTreeMap<u64, u64> = BTreeMap::new();
     let mut ambiguous_orders = BTreeSet::new();
     let mut trade_decision: BTreeMap<u64, Option<u64>> = BTreeMap::new();
-    let mut trades: BTreeMap<u64, (u64, u64)> = BTreeMap::new(); // id -> order, first receive
+    // Trade -> order and optional notification clock (epoch, receive_ns).
+    let mut trades: BTreeMap<u64, (u64, Option<(u64, u64)>)> = BTreeMap::new();
     let mut labels: BTreeMap<(u64, u64), Value> = BTreeMap::new();
     let mut markouts: BTreeMap<u64, (f64, u64, u64)> = BTreeMap::new();
     let mut fill_markouts: BTreeMap<(u64, u64), (f64, u64)> = BTreeMap::new();
     let mut decision_fills: BTreeMap<u64, u64> = BTreeMap::new();
     let (mut records, mut unavailable, mut gaps) = (0u64, 0u64, 0u64);
+    let (mut notification_fills, mut reconciliation_fills) = (0u64, 0u64);
+    let (mut excluded_fills, mut excluded_fees, mut excluded_markouts) = (0u64, 0u64, 0u64);
     let mut v_all = 0i128;
     let mut last_mark: Option<(u64, i64)> = None;
-    let mut last_fill_ns = 0;
+    // This is evidence arrival for valuation only, even for history rows;
+    // markout horizons use the separate notification time in `trades`.
+    let mut last_fill_arrival: Option<(u64, u64, u64)> = None; // record, epoch, receive_ns
     let mut predictions = PredictionReport::default();
     while let Some(r) = archive.next_record()? {
         records += 1;
@@ -162,27 +326,40 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
                 decisions.insert(seq, d);
             }
             Some("command") => {
-                let order = r["command"]["action"]
-                    .as_object()
-                    .and_then(|a| a.values().next())
-                    .and_then(|v| v["key"]["id"].as_u64());
+                let action = &r["command"]["action"];
+                let post = action["Post"]["key"]["id"].as_u64();
                 // A decision prepares its commands in the same committed
-                // transition. Manual protection must not inherit the last
-                // unrelated economic decision.
-                if let (Some(order), Some(seq)) = (order, seq)
+                // transition. A later amend/cancel cannot become the origin.
+                if let Some(seq) = seq
                     && decisions.contains_key(&seq)
                 {
-                    if order_decision
-                        .insert(order, seq)
-                        .is_some_and(|old| old != seq)
+                    if let Some(order) = post {
+                        if order_decision
+                            .insert(order, seq)
+                            .is_some_and(|old| old != seq)
+                        {
+                            ambiguous_orders.insert(order);
+                        }
+                    } else if let Some(order) = action["Amend"]["key"]["id"]
+                        .as_u64()
+                        .or_else(|| action["Cancel"]["key"]["id"].as_u64())
+                        && order_decision.contains_key(&order)
                     {
-                        // A later amendment does not identify which of
-                        // two policies caused the same order's Fill.
                         ambiguous_orders.insert(order);
                     }
                 }
             }
             Some("fill") | Some("fill_fee") => {
+                let fee_update = r["kind"] == "fill_fee";
+                let private = sources.and_then(|sources| sources.private.get(&records));
+                if sources.is_some() && private.is_none() {
+                    if fee_update {
+                        excluded_fees += 1;
+                    } else {
+                        excluded_fills += 1;
+                    }
+                    continue;
+                }
                 let trade: mm_core::ledger::Trade = serde_json::from_value(r["trade"].clone())
                     .map_err(|e| format!("invalid learning fill: {e}"))?;
                 let order = r["order_id"]
@@ -192,7 +369,13 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
                     .as_u64()
                     .ok_or("learning fill receive time missing")?;
                 let old = trades.get(&trade.id);
-                if old.is_none() && r["kind"] == "fill_fee" {
+                if old.is_none() && fee_update {
+                    if sources.is_some() {
+                        // A supported fee update cannot upgrade the source of
+                        // the original execution or add it to this ledger.
+                        excluded_fees += 1;
+                        continue;
+                    }
                     return Err("learning fee update lacks original fill evidence".into());
                 }
                 if old.is_some_and(|(o, _)| *o != order) {
@@ -200,14 +383,30 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
                 }
                 let delta = ledger.trade(trade.clone())?;
                 if delta != 0 {
-                    trades.insert(trade.id, (order, received));
-                    last_fill_ns = last_fill_ns.max(received);
+                    let notification_time = match private {
+                        Some(evidence) if evidence.source == PrivateFillSource::Reconciliation => {
+                            reconciliation_fills += 1;
+                            None
+                        }
+                        Some(evidence) => {
+                            notification_fills += 1;
+                            Some((evidence.clock_epoch, received))
+                        }
+                        None => Some((0, received)), // archive-only fixture
+                    };
+                    trades.insert(trade.id, (order, notification_time));
+                    let epoch = private.map_or(0, |evidence| evidence.clock_epoch);
+                    let latest_receive = last_fill_arrival
+                        .filter(|(_, old_epoch, _)| *old_epoch == epoch)
+                        .map_or(received, |(_, _, previous)| previous.max(received));
+                    last_fill_arrival = Some((records, epoch, latest_receive));
                     v_all = v_all
                         .checked_add(contract.notional(trade.price, trade.quantity)?)
                         .ok_or("learning volume overflow")?;
-                    let decision = (!ambiguous_orders.contains(&order))
-                        .then(|| order_decision.get(&order).copied())
-                        .flatten();
+                    let decision = (!ambiguous_orders.contains(&order)
+                        && private.is_none_or(|evidence| evidence.unmodified_post))
+                    .then(|| order_decision.get(&order).copied())
+                    .flatten();
                     trade_decision.insert(trade.id, decision);
                     if let Some(d) = decision {
                         *decision_fills.entry(d).or_insert(0) += 1;
@@ -218,6 +417,18 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
                 let id = r["trade_id"]
                     .as_u64()
                     .ok_or("learning label trade missing")?;
+                let observed = r["kind"] == "markout";
+                if let Some(sources) = sources
+                    && (trades
+                        .get(&id)
+                        .and_then(|(_, time)| *time)
+                        .is_none_or(|(epoch, _)| {
+                            observed && sources.marks.get(&records) != Some(&epoch)
+                        }))
+                {
+                    excluded_markouts += 1;
+                    continue;
+                }
                 let h = r["horizon_s"]
                     .as_u64()
                     .ok_or("learning label horizon missing")?;
@@ -234,7 +445,7 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
                 if labels.len() > 4 * MAXIMUM_REPORT_IDENTITIES {
                     return Err("learning report label capacity exceeded".into());
                 }
-                let &(order, filled_ns) = trades
+                let &(order, notification_time) = trades
                     .get(&id)
                     .ok_or("learning markout lacks fill evidence")?;
                 if r["order_id"].as_u64() != Some(order) {
@@ -244,6 +455,8 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
                     unavailable += 1;
                     continue;
                 }
+                let (_, filled_ns) =
+                    notification_time.ok_or("learning markout lacks notification time")?;
                 let trade = ledger
                     .recorded_trade(id)
                     .ok_or("learning markout lacks ledger trade")?;
@@ -319,8 +532,22 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
             .checked_add(t.fee_residual)
             .ok_or("learning fee residual overflow")?;
     }
-    let mark = last_mark.filter(|(received, _)| *received >= last_fill_ns);
-    let net = if ledger.missing_fees() != 0 || gaps != 0 {
+    let mark = match sources {
+        Some(sources) => sources
+            .valuation
+            .as_ref()
+            .filter(|mark| {
+                last_fill_arrival.is_some_and(|(record, epoch, receive)| {
+                    mark.record_cut >= record
+                        && (mark.clock_epoch != epoch || mark.receive_ns >= receive)
+                })
+            })
+            .map(|mark| (mark.receive_ns, mark.price)),
+        None => last_mark
+            .filter(|(received, _)| last_fill_arrival.is_none_or(|(_, _, last)| *received >= last)),
+    };
+    let evidence_incomplete = sources.is_some() && (trades.is_empty() || excluded_fills != 0);
+    let net = if evidence_incomplete || ledger.missing_fees() != 0 || gaps != 0 {
         None
     } else if ledger.position == 0 {
         Some(ledger.cash_product_atoms as f64 / money - ledger.fee_residual() as f64 / 1e18)
@@ -340,21 +567,28 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
                 .filter(|((decision,_),_)| decision == seq)
                 .map(|((_,h),(sum,n))| (h.to_string(),json!({"mean":sum / *n as f64,"n":n})))
                 .collect::<serde_json::Map<String,Value>>(),
-            "outcome_status":if n == 0 {"NoObservedFill; exposure/censoring not established by this report"} else {"ObservedFill"},
+            "outcome_status":if n == 0 {"NoSourceScopedFill; exposure/censoring unknown"} else {"SourceScopedFill; external authenticity unknown"},
             "censored":Value::Null})
     }).collect();
     Ok(json!({
         "files":files,"records":records,"archive_sha256":archive.sha256(),
+        "own_fill_qualification":"Unknown",
+        "own_fill_evidence":{
+            "scope":"Local replay of live-bound private evidence and a prior durable order attempt; no exchange authentication",
+            "notification_fills":notification_fills,"reconciliation_fills":reconciliation_fills,
+            "excluded_fill_records":excluded_fills,"excluded_fee_updates":excluded_fees,
+            "excluded_markout_records":excluded_markouts
+        },
         "kpi":{"fills":trades.len(),"maker_share":Value::Null,
             "maker_share_status":"NotVerified: learning records lack the venue maker flag",
-            "v_all":volume,"fees":if ledger.missing_fees()==0 {Some(fee_atoms as f64/money+fee_residual as f64/1e18)} else {None},
+            "v_all":volume,"fees":if !evidence_incomplete && ledger.missing_fees()==0 {Some(fee_atoms as f64/money+fee_residual as f64/1e18)} else {None},
             "unknown_fee_fills":ledger.missing_fees(),"net_trading_wealth":net,
             "e_all_bp":if volume>0.0 {net.map(|n| 1e4*n/volume)} else {None},
             "open_position_atoms":ledger.position.to_string(),
-            "net_is_marked_at_last_official_mark":ledger.position != 0 && mark.is_some(),
+            "net_is_marked_at_last_official_mark":ledger.position != 0 && net.is_some() && mark.is_some(),
             "valuation_receive_ns":mark.map(|(time,_)|time)},
         "markout_bp_by_horizon_s":markouts.iter().map(|(h,(sum,n,delay))| (h.to_string(),json!({"mean":sum / *n as f64,"n":n,"maximum_observation_delay_ns":delay}))).collect::<serde_json::Map<String,Value>>(),
-        "markout_sampling":"first observed mark at/after horizon; delay reported, not exact-horizon interpolation",
+        "markout_sampling":"first observed live public mark at/after the notification-receive horizon on the same clock epoch; no exchange execution-time or reconciliation-time markout",
         "unavailable_markouts":unavailable,"learning_gaps":gaps,
         "fills_without_unique_decision_attribution":trade_decision.values().filter(|d|d.is_none()).count(),
         "prospective_joint_predictions":predictions.finish()?,
@@ -362,7 +596,7 @@ fn summarize_archive(contract: &mm_core::contracts::Contract, dir: &Path) -> Res
         "economic_qualification":"Unknown: diagnostic marks do not reconstruct terminal liquidatable wealth or future loss bounds",
         "horizons_are_correlated":true,
         "decisions":scored,
-        "caveat":"Diagnostic fill-derived wealth only; funding, capital flows, initial inventory and liquidation are not reconstructed. Decision values and markouts have different units and are not a calibrated prediction score. Missing fees, evidence gaps or a required current mark produce null. No observed fill does not establish right censoring.",
+        "caveat":"KPIs describe only the source-scoped subset, not authenticated exchange activity or the full account. Funding, capital flows, initial inventory and liquidation are not reconstructed. Missing or excluded fill evidence, missing fees or a required current mark can withhold wealth. Decision values and markouts are not a calibrated prediction score; no observed fill does not establish right censoring.",
     }))
 }
 /// A bounded audit of the chronological records. It never fits a new law or

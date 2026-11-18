@@ -42,6 +42,8 @@ pub struct Comparison {
     pub holdout_running_maximum: f64,
     pub crosses_nominal_threshold: bool,
     pub prospective_contract_verified: bool,
+    /// Local log comparison does not authenticate live account or venue data.
+    pub own_fill_qualification: &'static str,
     /// Never asserted by this log-only diagnostic.
     pub rejects_baseline: bool,
     pub by_kind: BTreeMap<String, KindSummary>,
@@ -88,6 +90,14 @@ fn append_score(record: &Value, out: &mut Vec<Scored>, seen: &mut BTreeSet<Strin
     )
     .map_err(|e| format!("invalid scored canonical frame: {e}"))?;
     let identity = mm_core::joint::controller::fingerprint(&(&observation, &frame))?;
+    if let (Some(id), Some(frame)) = (observation.observation.identity(), frame.as_ref()) {
+        if id.source != format!("{}/{}", frame.run_id, frame.source)
+            || id.epoch != frame.epoch || id.sequence != frame.sequence
+            || id.receive_ns != frame.receive_ns || id.evidence_sha256 != frame.evidence_hash
+        {
+            return Err("scored observation and canonical frame identity differ".into());
+        }
+    }
     if record["observation_sha256"] != identity || !seen.insert(identity.clone()) {
         return Err("scored observation identity mismatch or duplicate".into());
     }
@@ -214,12 +224,13 @@ pub fn compare(
         holdout_running_maximum: running_maximum,
         crosses_nominal_threshold: holdout > 0 && running_maximum >= threshold,
         prospective_contract_verified: false,
+        own_fill_qualification: "Unknown: log comparison does not verify live own-order evidence",
         rejects_baseline: false,
         by_kind,
         caveats: vec![
             "Diagnostic only: raw scores do not verify Core WAL provenance, a prospective split, frozen model choices, or complete common likelihood coverage.".into(),
             "A nominal threshold crossing is not a baseline rejection; unscored observations and gaps are outside the comparison.".into(),
-            "public-market scores qualify no own-order component; own-order components need real own orders".into(),
+            "Public, private and reconciliation labels describe input payloads, not authenticated live own-order executions. Public scores and demo or simulated data cannot qualify own Fill.".into(),
             "no future loss bound or economic permission follows".into(),
         ],
     })

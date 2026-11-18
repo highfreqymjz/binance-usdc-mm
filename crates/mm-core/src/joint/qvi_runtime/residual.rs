@@ -1,15 +1,16 @@
-//! Offline residual verification for two fixed held flows of one closed,
-//! fully observed constant finite JointKernel. Not a trading qualification or
-//! an upper bound on all legal no-new-risk policies.
+//! Offline residual bounds on a closed, fully observed constant finite
+//! JointKernel, with fixed absolute T and disposal policy g.
 //!
-//! On this domain bounded rates give non-explosion and bounded finite-horizon
-//! expected absolute rewards. There are no interventions. For affine-in-time
-//! H, Dynkin's identity gives J-H(root) = E[∫(∂tH+GH+r)ds + g-H(T)].
-//! Each row is constant, so its residual is affine and the endpoint hull is
-//! uniform over the entire time interval, not a sampled time-grid estimate.
-//! For g, apply the same identity to the stationary H(T) up to absorption.
-//! The finite-generator bound on E[τ] justifies stopping by integrability of
-//! rewards and bounded H; terminal boundary and disposal drift are distinct.
+//! For predictable flow selection, bounded marked jump rates give non-explosion
+//! and integrability. Compensating the marked rewards and applying Dynkin's
+//! identity gives J-H(root) = E[∫(∂tH+G^aH+r^a)ds + g-H(T)]. For affine H and
+//! constant generator rows, the endpoint hull bounds each row at every time.
+//! Taking that hull over all rows therefore covers even randomized, history-
+//! dependent switching, not just the best policy holding one flow throughout.
+//! A review/switch has no reward or reset on this domain; impulses are excluded.
+//! For g, apply the same identity to the stationary H(T) up to absorption. The
+//! uniform E[τ] bound and bounded residuals justify passing to that stopping
+//! time. The resolved boundary discrepancy and disposal drift are separate.
 
 use super::{Artifact, Feature, FiniteJointProof, JointExitPolicy, JointPosterior};
 use crate::Result;
@@ -18,29 +19,13 @@ use crate::joint::controller::fingerprint;
 use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
 use std::collections::BTreeMap;
 
-/// A fixed model flow and its candidate H at the start (by observed mode).
-/// The potential is interpolated to the shared terminal potential; none of
-/// the supplied numbers are trusted as bounds on the economic value.
-#[derive(Debug, Clone)]
-pub struct HeldFlowPotential {
-    pub flow: String,
-    pub at_start: BTreeMap<usize, f64>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
     OutsideOperatingWindow,
     UnsupportedDomain,
     MissingDisposalTail,
     MissingPotential,
-    FlowNotClosed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ordering {
-    LeftStrictlyBetter,
-    RightStrictlyBetter,
-    Unresolved,
+    IncompleteSafePolicyScope,
 }
 
 /// Signed contributions, in incremental model money except for the rate
@@ -60,16 +45,12 @@ pub struct Ledger {
     pub disposal_tail: Interval,
 }
 
+/// V_safe <= upper for the complete command-free flow scope of this finite
+/// model at this root. Neither the report nor its identities establish real
+/// action coverage, statistical support, path safety, or send permission.
 #[derive(Debug, Clone)]
-pub struct HeldFlowBound {
-    pub flow: String,
-    pub ledger: Ledger,
-    pub value: Interval,
-}
-
-#[derive(Debug, Clone)]
-pub struct Comparison {
-    /// Diagnostic identities, not evidence of statistical or execution support.
+pub struct SafePolicyUpperBound {
+    pub artifact_sha256: String,
     pub kernel_version: String,
     pub exit_version: String,
     pub root_sha256: String,
@@ -77,10 +58,9 @@ pub struct Comparison {
     pub start_ns: u64,
     pub terminal_ns: u64,
     pub reachable_states: usize,
-    pub left: HeldFlowBound,
-    pub right: HeldFlowBound,
-    pub left_minus_right: Interval,
-    pub ordering: Ordering,
+    pub state_flow_rows: usize,
+    pub ledger: Ledger,
+    pub upper: f64,
 }
 
 fn hull(acc: &mut Option<Interval>, next: Interval) {
@@ -114,46 +94,38 @@ fn residual_rate(
     Ok(Some(evaluation.residual_rate))
 }
 
-impl Artifact {
-    /// Rebuild the exact finite closure from K, checking both fixed flows on
-    /// every reachable row. Results are conditional on this model, not a claim
-    /// of support for Binance orders, all safe policies, or any omitted action.
-    /// An unsupported scope is distinct from an inconclusive comparison of two
-    /// valid intervals; malformed inputs or exhausted proof budgets are errors.
-    pub fn compare_finite_held_flows(
-        &self,
-        start_ns: u64,
-        root: &JointPosterior,
-        left: &HeldFlowPotential,
-        right: &HeldFlowPotential,
-        at_terminal: &BTreeMap<usize, f64>,
-    ) -> Result<std::result::Result<Comparison, Unavailable>> {
-        if start_ns >= self.expires_ns {
+type Verification<T> = Result<std::result::Result<T, Unavailable>>;
+
+struct FiniteResidualDomain<'a> {
+    policy: JointExitPolicy<'a>,
+    graph: FiniteJointProof,
+    kernel_version: String,
+    seconds: Interval,
+}
+
+struct DisposalLedger {
+    boundary: Interval,
+    residual_rate: Interval,
+    tail: Interval,
+}
+
+impl<'a> FiniteResidualDomain<'a> {
+    fn build(artifact: &'a Artifact, start_ns: u64, root: &JointPosterior) -> Verification<Self> {
+        if start_ns >= artifact.expires_ns {
             return Ok(Err(Unavailable::OutsideOperatingWindow));
         }
-        let Some(runtime) = &self.joint else {
+        let Some(runtime) = &artifact.joint else {
             return Ok(Err(Unavailable::UnsupportedDomain));
         };
-        if root.time != self.model_time(start_ns)?
-            || self.model_time(self.expires_ns)? != runtime.options.end
+        if root.time != artifact.model_time(start_ns)?
+            || artifact.model_time(artifact.expires_ns)? != runtime.options.end
         {
-            return Err("residual comparison clock or fixed T mismatch".into());
-        }
-        if left.flow.is_empty()
-            || right.flow.is_empty()
-            || left
-                .at_start
-                .values()
-                .chain(right.at_start.values())
-                .chain(at_terminal.values())
-                .any(|v| !v.is_finite())
-        {
-            return Err("invalid residual potential or flow".into());
+            return Err("residual clock or fixed T mismatch".into());
         }
         if runtime.mark_wealth.is_some()
             || runtime.law.path_risk.is_some()
-            || !self.model.risk_budgets.is_empty()
-            || self.binding.features.iter().any(|feature| {
+            || !artifact.model.risk_budgets.is_empty()
+            || artifact.binding.features.iter().any(|feature| {
                 matches!(
                     feature,
                     Feature::Time
@@ -167,291 +139,235 @@ impl Artifact {
         {
             return Ok(Err(Unavailable::UnsupportedDomain));
         }
+        // No caller-supplied subset is allowed. If the release can express a
+        // command or impulse, it is not this scope, even if it seems dominated
+        // or is absent from a candidate list. In-flight exogenous events are
+        // covered only if the same K can extract every reachable row.
+        if artifact.model.modes.iter().any(|mode| {
+            !mode.interventions.is_empty()
+                || mode.flows.iter().any(|flow| !flow.plan.commands.is_empty())
+        }) || artifact
+            .execution
+            .as_ref()
+            .is_some_and(|e| !e.templates.is_empty())
+            || !runtime.law.interventions.is_empty()
+            || !runtime.law.local_execution.is_empty()
+        {
+            return Ok(Err(Unavailable::IncompleteSafePolicyScope));
+        }
         if runtime.exit.is_none() {
             return Ok(Err(Unavailable::MissingDisposalTail));
         }
         let policy = JointExitPolicy {
-            kernel: self.joint_kernel(runtime),
-            artifact: self,
-            contract: self.validate_joint_exit_contract(runtime)?,
+            kernel: artifact.joint_kernel(runtime),
+            artifact,
+            contract: artifact.validate_joint_exit_contract(runtime)?,
             tails: None,
         };
         policy.kernel.validate_state(root.time, root)?;
         if !policy.resolved(root)? && policy.contract.tail.is_none() {
             return Ok(Err(Unavailable::MissingDisposalTail));
         }
-        let Some(domain) = FiniteJointProof::build(&policy, root)? else {
+        let Some(graph) = FiniteJointProof::build(&policy, root)? else {
             return Ok(Err(Unavailable::UnsupportedDomain));
         };
-        if domain
-            .rows
-            .iter()
-            .any(|row| !row.contains_key(&left.flow) || !row.contains_key(&right.flow))
-        {
-            return Ok(Err(Unavailable::FlowNotClosed));
-        }
-        for state in &domain.states {
-            let mode = state.known_mode;
-            if !left.at_start.contains_key(&mode)
-                || !right.at_start.contains_key(&mode)
-                || !at_terminal.contains_key(&mode)
-            {
-                return Ok(Err(Unavailable::MissingPotential));
-            }
-            policy.check_action(state, &left.flow)?;
-            policy.check_action(state, &right.flow)?;
-        }
 
         // Both timestamps were checked against the fixed model origin (offset
         // at most 2^52 ns), so the integer conversion is exact. Enclose the
         // division, not the difference of two rounded model-time floats.
-        let seconds = Interval::point((self.expires_ns - start_ns) as f64)
+        let seconds = Interval::point((artifact.expires_ns - start_ns) as f64)
             .div_positive(Interval::point(1_000_000_000.0))?;
-        let kernel_version = policy.kernel.version()?;
+        Ok(Ok(Self {
+            kernel_version: policy.kernel.version()?,
+            policy,
+            graph,
+            seconds,
+        }))
+    }
+
+    fn verify_potentials(
+        &self,
+        at_start: &BTreeMap<usize, f64>,
+        at_terminal: &BTreeMap<usize, f64>,
+    ) -> Verification<()> {
+        let maps = [at_start, at_terminal];
+        if maps
+            .iter()
+            .flat_map(|map| map.values())
+            .any(|v| !v.is_finite())
+        {
+            return Err("invalid residual potential".into());
+        }
+        if self
+            .graph
+            .states
+            .iter()
+            .any(|state| maps.iter().any(|map| !map.contains_key(&state.known_mode)))
+        {
+            return Ok(Err(Unavailable::MissingPotential));
+        }
+        Ok(Ok(()))
+    }
+
+    fn disposal_ledger(&self, at_terminal: &BTreeMap<usize, f64>) -> Verification<DisposalLedger> {
         let mut boundary = None;
         let mut tail_rate = None;
-        for state in &domain.states {
-            if policy.resolved(state)? {
+        for state in &self.graph.states {
+            if self.policy.resolved(state)? {
+                // g stops with zero further incremental wealth once resolved.
                 hull(
                     &mut boundary,
                     Interval::point(-value_at(at_terminal, state).lower),
                 );
                 continue;
             }
-            if policy.contract.tail.is_none() {
+            if self.policy.contract.tail.is_none() {
                 return Ok(Err(Unavailable::MissingDisposalTail));
             }
-            let rule = policy
+            let rule = self
+                .policy
                 .contract
                 .rules
                 .iter()
                 .find(|r| r.mode == state.known_mode)
                 .ok_or("fixed residual disposal rule missing")?;
-            policy.check_action(state, &rule.action_id)?;
-            let Some(rate) =
-                residual_rate(&policy, &kernel_version, state, &rule.action_id, &|next| {
-                    domain.state_index(&policy.kernel, next)?;
+            self.policy.check_action(state, &rule.action_id)?;
+            let Some(rate) = residual_rate(
+                &self.policy,
+                &self.kernel_version,
+                state,
+                &rule.action_id,
+                &|next| {
+                    self.graph.state_index(&self.policy.kernel, next)?;
                     Ok(Some(JointPotentialAtState {
                         value: value_at(at_terminal, next),
                         time_derivative: Interval::point(0.0),
                     }))
-                })?
+                },
+            )?
             else {
                 return Ok(Err(Unavailable::UnsupportedDomain));
             };
             hull(&mut tail_rate, rate);
         }
-        let terminal_boundary = boundary.ok_or("finite residual closure has no resolved state")?;
-        let disposal_residual_rate = tail_rate.unwrap_or(Interval::point(0.0));
-        let disposal_tail = disposal_residual_rate.mul(Interval {
+        let boundary = boundary.ok_or("finite residual closure has no resolved state")?;
+        let residual_rate = tail_rate.unwrap_or(Interval::point(0.0));
+        // If the residual is negative, the upper bound on E[τ] cannot be
+        // multiplied into its upper endpoint as if it were a lower bound.
+        let tail = residual_rate.mul(Interval {
             lower: 0.0,
-            upper: domain.absorption_time,
+            upper: self.graph.absorption_time,
         })?;
+        Ok(Ok(DisposalLedger {
+            boundary,
+            residual_rate,
+            tail,
+        }))
+    }
 
-        let bound = |held: &HeldFlowPotential| -> Result<Option<HeldFlowBound>> {
-            let mut operating_rate = None;
-            for state in &domain.states {
-                for endpoint in [&held.at_start, at_terminal] {
+    fn operating_ledger(
+        &self,
+        root: &JointPosterior,
+        at_start: &BTreeMap<usize, f64>,
+        at_terminal: &BTreeMap<usize, f64>,
+        disposal: DisposalLedger,
+    ) -> Verification<(Ledger, Interval, usize)> {
+        let mut rate_hull = None;
+        let mut row_count = 0_usize;
+        for (state, row) in self.graph.states.iter().zip(&self.graph.rows) {
+            if row.is_empty()
+                || row.len() != self.policy.kernel.model.modes[state.known_mode].flows.len()
+            {
+                return Ok(Err(Unavailable::IncompleteSafePolicyScope));
+            }
+            for flow in row.keys() {
+                self.policy.check_action(state, flow)?;
+                for endpoint in [at_start, at_terminal] {
                     let Some(rate) =
-                        residual_rate(&policy, &kernel_version, state, &held.flow, &|next| {
-                            domain.state_index(&policy.kernel, next)?;
-                            let derivative = value_at(at_terminal, next)
-                                .sub(value_at(&held.at_start, next))?
-                                .div_positive(seconds)?;
+                        residual_rate(&self.policy, &self.kernel_version, state, flow, &|next| {
+                            self.graph.state_index(&self.policy.kernel, next)?;
                             Ok(Some(JointPotentialAtState {
                                 value: value_at(endpoint, next),
-                                time_derivative: derivative,
+                                time_derivative: value_at(at_terminal, next)
+                                    .sub(value_at(at_start, next))?
+                                    .div_positive(self.seconds)?,
                             }))
                         })?
                     else {
-                        return Ok(None);
+                        return Ok(Err(Unavailable::UnsupportedDomain));
                     };
-                    hull(&mut operating_rate, rate);
+                    hull(&mut rate_hull, rate);
                 }
+                row_count = row_count
+                    .checked_add(1)
+                    .ok_or("residual row count overflow")?;
             }
-            let operating_residual_rate = operating_rate.ok_or("empty residual closure")?;
-            let operating_residual = operating_residual_rate.mul(seconds)?;
-            let root_potential = held.at_start[&root.known_mode];
-            let value = Interval::point(root_potential)
-                .add(operating_residual)?
-                .add(terminal_boundary)?
-                .add(disposal_tail)?;
-            Ok(Some(HeldFlowBound {
-                flow: held.flow.clone(),
-                value,
-                ledger: Ledger {
-                    root_potential,
-                    operating_seconds: seconds,
-                    operating_residual_rate,
-                    operating_residual,
-                    terminal_boundary,
-                    disposal_expected_seconds_upper: domain.absorption_time,
-                    disposal_residual_rate,
-                    disposal_tail,
-                },
-            }))
+        }
+        let operating_residual_rate = rate_hull.ok_or("empty residual closure")?;
+        let operating_residual = operating_residual_rate.mul(self.seconds)?;
+        let root_potential = at_start[&root.known_mode];
+        let value = Interval::point(root_potential)
+            .add(operating_residual)?
+            .add(disposal.boundary)?
+            .add(disposal.tail)?;
+        let ledger = Ledger {
+            root_potential,
+            operating_seconds: self.seconds,
+            operating_residual_rate,
+            operating_residual,
+            terminal_boundary: disposal.boundary,
+            disposal_expected_seconds_upper: self.graph.absorption_time,
+            disposal_residual_rate: disposal.residual_rate,
+            disposal_tail: disposal.tail,
         };
-        let potential_sha256 = fingerprint(&(
-            left.flow.as_str(),
-            &left.at_start,
-            right.flow.as_str(),
-            &right.at_start,
-            at_terminal,
-        ))?;
-        let (Some(left), Some(right)) = (bound(left)?, bound(right)?) else {
-            return Ok(Err(Unavailable::UnsupportedDomain));
-        };
-        let left_minus_right = left.value.sub(right.value)?;
-        let ordering = if left_minus_right.lower > 0.0 {
-            Ordering::LeftStrictlyBetter
-        } else if left_minus_right.upper < 0.0 {
-            Ordering::RightStrictlyBetter
-        } else {
-            Ordering::Unresolved
-        };
-        Ok(Ok(Comparison {
-            kernel_version,
-            exit_version: policy.version()?,
-            root_sha256: fingerprint(root)?,
-            potential_sha256,
-            start_ns,
-            terminal_ns: self.expires_ns,
-            reachable_states: domain.states.len(),
-            left,
-            right,
-            left_minus_right,
-            ordering,
-        }))
+        Ok(Ok((ledger, value, row_count)))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::joint::qvi_runtime::runtime_invariants::recurrent_cancel_fixture;
-
-    fn potential(flow: &str, pending: f64) -> HeldFlowPotential {
-        HeldFlowPotential {
-            flow: flow.into(),
-            at_start: BTreeMap::from([(0, 0.0), (1, pending)]),
-        }
-    }
-
-    fn fixture() -> (Artifact, JointPosterior) {
-        let (mut artifact, mut root) = recurrent_cancel_fixture();
-        root.time = 0.0;
-        for (mode, spec) in artifact.model.modes.iter_mut().enumerate() {
-            let mut alternative = spec.flows[0].clone();
-            alternative.id = "costlier".into();
-            if mode == 1 {
-                alternative.wealth_rate[0].intercept = -4.0;
-            } else {
-                // The flat row is absorbing; do not copy an unbound mark.
-                alternative.observations.clear();
-            }
-            spec.flows.push(alternative);
-        }
-        let runtime = artifact.joint.as_mut().unwrap();
-        let mut transition = runtime.law.other_events[0].clone();
-        transition.flow = "costlier".into();
-        runtime.law.other_events.push(transition);
-        (artifact, root)
-    }
-
-    fn covers(interval: Interval, x: f64) -> bool {
-        interval.lower <= x && x <= interval.upper
-    }
-
-    #[test]
-    fn encloses_known_values_and_strictly_orders_fixed_flows() {
-        let (artifact, root) = fixture();
-        let left = potential("wait", -2.0);
-        let right = potential("costlier", -3.0);
-        let terminal = left.at_start.clone();
-        let report = artifact
-            .compare_finite_held_flows(0, &root, &left, &right, &terminal)
-            .unwrap()
-            .unwrap();
-        // Exit time Exp(1); the first flow costs 2 per second until exit.
-        // The right flow incurs an extra 2 before T only. For T=1 its
-        // value lies strictly between -4 and -3 (2 < e < 3).
-        assert_eq!(report.reachable_states, 2);
-        assert_eq!(report.terminal_ns, 1_000_000_000);
-        assert!(covers(report.left.value, -2.0));
-        assert!(report.right.value.lower <= -4.0);
-        assert!(report.right.value.upper >= -3.0);
-        assert!(report.left_minus_right.lower > 0.99);
-        assert_eq!(report.ordering, Ordering::LeftStrictlyBetter);
-        assert_eq!(report.left.ledger.terminal_boundary, Interval::point(0.0));
-        assert!(report.left.ledger.disposal_expected_seconds_upper >= 1.0);
-        let reversed = artifact
-            .compare_finite_held_flows(0, &root, &right, &left, &terminal)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reversed.ordering, Ordering::RightStrictlyBetter);
-    }
-
-    #[test]
-    fn includes_nonzero_tail_and_does_not_certify_overlapping_intervals() {
-        let (artifact, root) = fixture();
-        let left = potential("wait", 0.0);
-        let right = potential("costlier", 0.0);
-        let report = artifact
-            .compare_finite_held_flows(0, &root, &left, &right, &left.at_start)
-            .unwrap()
-            .unwrap();
-        assert!(covers(report.left.ledger.disposal_tail, -2.0));
-        assert!(covers(report.left.ledger.disposal_tail, 0.0));
-        assert!(covers(report.left.value, -2.0));
-        assert!(covers(report.left_minus_right, 0.0));
-        assert_eq!(report.ordering, Ordering::Unresolved);
-    }
-
-    #[test]
-    fn refuses_missing_evidence_and_rejects_clock_mismatch() {
-        let (mut artifact, mut root) = fixture();
-        let left = potential("wait", -2.0);
-        let right = potential("costlier", -3.0);
-        let check = |artifact: &Artifact, root: &JointPosterior| {
-            artifact.compare_finite_held_flows(0, root, &left, &right, &left.at_start)
+impl Artifact {
+    /// Upper bound over every predictable switching policy of the closed
+    /// command-free model, an outer bound even if reviews or other admissibility
+    /// restrictions remove some of those switches. No early invocation of g.
+    /// Both potentials are arbitrary finite candidate values by observed mode.
+    /// The upper endpoint sums H(root), (T-t) times the all-row residual
+    /// enclosure, the resolved boundary discrepancy, and the fixed-g tail.
+    /// Unsupported scopes return `Unavailable`; malformed inputs, arithmetic
+    /// failures and exhausted proof budgets return errors, never a partial bound.
+    pub fn bound_finite_safe_policies(
+        &self,
+        start_ns: u64,
+        root: &JointPosterior,
+        at_start: &BTreeMap<usize, f64>,
+        at_terminal: &BTreeMap<usize, f64>,
+    ) -> Result<std::result::Result<SafePolicyUpperBound, Unavailable>> {
+        let domain = match FiniteResidualDomain::build(self, start_ns, root)? {
+            Ok(domain) => domain,
+            Err(reason) => return Ok(Err(reason)),
         };
-        assert!(matches!(
-            artifact
-                .compare_finite_held_flows(0, &root, &left, &right, &BTreeMap::from([(1, -2.0)]))
-                .unwrap(),
-            Err(Unavailable::MissingPotential)
-        ));
-        assert!(matches!(
-            artifact
-                .compare_finite_held_flows(
-                    0,
-                    &root,
-                    &left,
-                    &potential("unknown", 0.0),
-                    &left.at_start
-                )
-                .unwrap(),
-            Err(Unavailable::FlowNotClosed)
-        ));
-        assert!(matches!(
-            artifact
-                .compare_finite_held_flows(1_000_000_000, &root, &left, &right, &left.at_start)
-                .unwrap(),
-            Err(Unavailable::OutsideOperatingWindow)
-        ));
-        root.time = 0.1;
-        assert!(check(&artifact, &root).unwrap_err().contains("clock"));
-        root.time = 0.0;
-        artifact.model.modes[1].flows[0].drift[0].intercept = 0.1;
-        assert!(matches!(
-            check(&artifact, &root).unwrap(),
-            Err(Unavailable::UnsupportedDomain)
-        ));
-        artifact.model.modes[1].flows[0].drift[0].intercept = 0.0;
-        artifact.joint.as_mut().unwrap().exit.as_mut().unwrap().tail = None;
-        assert!(matches!(
-            check(&artifact, &root).unwrap(),
-            Err(Unavailable::MissingDisposalTail)
-        ));
+        if let Err(reason) = domain.verify_potentials(at_start, at_terminal)? {
+            return Ok(Err(reason));
+        }
+        let disposal = match domain.disposal_ledger(at_terminal)? {
+            Ok(disposal) => disposal,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let (ledger, value, state_flow_rows) =
+            match domain.operating_ledger(root, at_start, at_terminal, disposal)? {
+                Ok(bound) => bound,
+                Err(reason) => return Ok(Err(reason)),
+            };
+        Ok(Ok(SafePolicyUpperBound {
+            artifact_sha256: self.identity()?.0,
+            exit_version: domain.policy.version()?,
+            kernel_version: domain.kernel_version,
+            root_sha256: fingerprint(root)?,
+            potential_sha256: fingerprint(&(at_start, at_terminal))?,
+            start_ns,
+            terminal_ns: self.expires_ns,
+            reachable_states: domain.graph.states.len(),
+            state_flow_rows,
+            ledger,
+            upper: value.upper,
+        }))
     }
 }

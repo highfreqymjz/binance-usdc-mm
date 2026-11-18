@@ -3,10 +3,27 @@
 //! This is a finite cubature approximation, not a continuous transition
 //! density. In particular, its atomic endpoint law cannot justify a density
 //! likelihood for arbitrary real market samples. The unproved spatial,
-//! splitting, boundary and compression errors remain Unknown (`error: None`).
+//! splitting, boundary, tail and upstream roundoff errors remain Unknown
+//! (`error: None`). A capacity failure propagates as an error, not as a
+//! renormalized subset of the available finite support.
 //! It nevertheless evolves continuous coordinates *between* point steps, so
 //! later physical/notification rates see the evolved prices, ages and memory.
 use super::*;
+use crate::joint::qvi::cell_enclosure::Interval;
+
+/// Encloses the exact sum of the *stored binary64* atom masses, before
+/// normalization. Does not enclose their products, reductions in the branch
+/// accumulator, or the mass of paths outside the finite approximation.
+fn represented_mass(branches: &[JointBranch]) -> Result<Interval> {
+    let mut total = Interval::point(0.0);
+    for branch in branches {
+        if !branch.mass.is_finite() || branch.mass < 0.0 {
+            return Err("invalid unnormalized hybrid atom mass".into());
+        }
+        total = total.add(Interval::point(branch.mass))?;
+    }
+    Ok(total)
+}
 
 impl JointKernel<'_> {
     /// Consume one actual source packet using the full hybrid generator.
@@ -164,7 +181,8 @@ impl JointKernel<'_> {
         let point = self.model.joint_point_model();
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
-        let mut log_likelihood = 0.0;
+        let mut log_likelihood: f64 = 0.0;
+        let mut likelihood_correction: f64 = 0.0;
         // Same released clock as first-arrival control, independent of support.
         for dt in self.propagation_mesh(prior.time, end, duration)? {
             let next_elapsed = if dt >= duration - elapsed {
@@ -189,16 +207,32 @@ impl JointKernel<'_> {
             } else {
                 point.joint_silent_step_at(self.law, &endpoint, flow, dt, next_time)?
             };
-            let mass = normalize_joint(&mut next)?;
+            // Check conservation on the represented row, not just on its
+            // nearest-rounded sum, which can hide a tolerance violation.
+            // The tolerance is a numerical guard, not discarded tail mass.
+            let mass_interval = represented_mass(&next.branches)?;
             if unobserved {
-                if (mass - 1.0).abs() > 1e-10 {
-                    return Err("unobserved hybrid generator lost probability mass".into());
+                if mass_interval.lower < 1.0 - 1e-10 || mass_interval.upper > 1.0 + 1e-10 {
+                    return Err(
+                        "unobserved hybrid mass not enclosed within conservation tolerance".into(),
+                    );
                 }
-            } else {
-                if mass > 1.0 + 1e-10 {
-                    return Err("joint hybrid survival mass exceeds one".into());
-                }
-                log_likelihood += mass.min(1.0).ln();
+            } else if mass_interval.upper > 1.0 + 1e-10 {
+                return Err("joint hybrid survival mass not enclosed within tolerance".into());
+            }
+            let mass = normalize_joint(&mut next)?;
+            if !unobserved {
+                // Compensate the accumulation across propagation steps. The
+                // individual mass, logarithm and the correction are still
+                // rounded, so this is not a certified likelihood error bound.
+                let term = mass.min(1.0).ln();
+                let next_sum = log_likelihood + term;
+                likelihood_correction += if log_likelihood.abs() >= term.abs() {
+                    (log_likelihood - next_sum) + term
+                } else {
+                    (term - next_sum) + log_likelihood
+                };
+                log_likelihood = next_sum;
             }
             self.model.validate_joint(self.law, &next)?;
             posterior = next;
@@ -210,7 +244,7 @@ impl JointKernel<'_> {
         Ok(JointTransition {
             expected_wealth: joint_wealth(&posterior),
             posterior,
-            log_likelihood,
+            log_likelihood: log_likelihood + likelihood_correction,
             error: None,
         })
     }

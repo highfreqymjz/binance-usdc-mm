@@ -2459,9 +2459,15 @@ impl Artifact {
             ValueRepresentation::Dense(value) => controller::fingerprint(value),
             ValueRepresentation::Joint => {
                 if let Some(runtime) = self.joint.as_ref().filter(|j| j.rooted_window.is_some()) {
-                    // Values are solved per decision from the live posterior:
-                    // the value identity is the contract that determines them.
-                    return self.joint_contract_hash(runtime);
+                    // The sender checks this static value identity on a risk
+                    // intent. Invalidate any legacy identity that did not bind
+                    // the online policy semantics; a per-root diagnostic hash
+                    // is also deliberately not a send-compatible value hash.
+                    return controller::fingerprint(&(
+                        window::ONLINE_POLICY_VERSION,
+                        "value-contract",
+                        self.joint_contract_hash(runtime)?,
+                    ));
                 }
                 let continuation = self
                     .joint
@@ -3180,7 +3186,7 @@ impl Artifact {
             .as_ref()
             .ok_or("joint runtime contract missing")?;
         self.joint_kernel(runtime)
-            .condition_received_with_projection(
+            .condition_canonical_received_with_projection(
                 prior,
                 flow,
                 observation,
@@ -4155,8 +4161,19 @@ impl Artifact {
                     template.mode == information.mode && template.action_id == selected
                 })
         });
-        let diagnostic = risk_increasing && !self.risk_actions_qualified()?;
-        let action = if diagnostic {
+        let action = if risk_increasing
+            && self
+                .joint
+                .as_ref()
+                .is_some_and(|joint| joint.rooted_window.is_some())
+        {
+            // Independent of the window's candidate ranking and the release's
+            // statistical qualification: the plan reconstructed for commit
+            // cannot add risk under an unbound online continuation.
+            ReadinessConclusion::Blocked {
+                reason: window::UNBOUND_ONLINE_CONTINUATION.into(),
+            }
+        } else if risk_increasing && !self.risk_actions_qualified()? {
             ReadinessConclusion::Blocked {
                 reason: "diagnostic release: its continuation value counts risk actions without real own-order qualification, so it admits no new risk".into(),
             }

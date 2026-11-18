@@ -61,6 +61,9 @@ impl JointBranch {
             // the actual reset transports the interval support, do not restart
             // a later path proof from its approximate point destination.
             state.invalidate_physical_coordinates();
+            // An unproved reset is a permanent gap in the branch's risk
+            // history, even if coordinates or margin are later observed.
+            state.boundary_unknown = true;
             if state.quantity_atoms == quantity && wealth_delta == 0.0 {
                 // A send/ACK or another pure receipt reset has no physical
                 // cash/inventory jump to book or to invalidate a second time.
@@ -94,10 +97,11 @@ impl JointBranch {
         };
         let prefix = self.theta.probabilities()?.len() - 1;
         let dimension = source.state.coordinates.len();
+        if prefix > dimension || self.state.coordinates.len() != dimension {
+            return Err("physical reset tube dimension mismatch".into());
+        }
         if initial.physical_coordinate_tube_unknown
-            || self.path_risk.as_ref().is_none_or(|risk| {
-                risk.at_seconds != initial.at_seconds || risk.wealth != initial.wealth
-            })
+            || self.path_risk.as_ref() != Some(initial)
             || initial.physical_coordinate_tube.is_some()
                 && initial
                     .physical_coordinate_reference
@@ -118,7 +122,7 @@ impl JointBranch {
                 .map(PathInterval::point)
                 .collect()
         });
-        if coordinates.len() != dimension || self.state.coordinates.len() != dimension {
+        if coordinates.len() != dimension {
             return Err("physical reset tube dimension mismatch".into());
         }
         for axis in 0..prefix {

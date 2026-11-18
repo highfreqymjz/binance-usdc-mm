@@ -1,6 +1,6 @@
 # 当前实施状态与验收证据（单一有效状态页）
 
-> **源码审查基线：main `f81fff3d09d77b8107f4c178036aeff36a4f47fc`（2026-11-18 UTC，PR #193 已合并）**。本页只回答**已经在代码中、尚未完成、已量测/未量测**三个问题，不重述历史实现日志，也不授予交易权限。下一次更新必须读取更新后的 main SHA。经济/数学和权限目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；实施顺序和每一条 DoD 以 [CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准；12 个开放 Issue 由 [Agent 计划](AGENT_IMPLEMENTATION_PLAN.md) 统一管理。
+> **源码审查基线：main `14eb34b1a7a0802e1080a8dd263e90af3060ba5f`（2026-11-18，本轮改动基线）**。本页只回答**已经在代码中、尚未完成、已量测/未量测**三个问题，不重述历史实现日志，也不授予交易权限。下一次更新必须读取更新后的 main SHA。经济/数学和权限目标以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；实施顺序和每一条 DoD 以 [CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准；12 个开放 Issue 由 [Agent 计划](AGENT_IMPLEMENTATION_PLAN.md) 统一管理。
 
 ## 1. 本次统一结论
 
@@ -20,7 +20,7 @@
 | 真实流诊断 | #177/#178 改缓存指纹热路径；#179 修 WS 在途帧无消息竞态；#181 修 consumed 无界增长和计算截止；#185 分离事件/决策/Proposal/Send/Fill 速率 | 旧东京有因果崩溃/状态爆炸，不能迁移旧性能结论 |
 | 最新报告 #193 | 自仿射 Hawkes 衰减用精确积分；移除早期处置门控。PR 报告东京 m12 约 5 秒超过 1,024 分支 | 再组合的有限稀疏后验本地实现可复核；真实混合扩散容量、连续误差和完整运行指标尚待验收 |
 
-**本轮本地验证。** 工作区离线 `cargo check --workspace --all-features --offline` 通过。公共行情定向测试覆盖连接切换、重复及迟到成交、训练排除和录制缺口。沙箱外工作区测试除一项 QVI 测试外通过，该轮构建早于 QVI 修复；修复后 QVI 定向套件 39 项通过。最终源码尚未重新完成整套测试，本轮没有目标机执行或部署。旧 checkpoint fixture 相关测试按清理要求删除，当前版本仍需补齐对应回归覆盖。有限常系数首达算子尚未接入生产等待动作，固定策略残差界不构成全部安全策略上界。后验截断尾部与浮点累积误差、真实混合扩散容量、完整未来路径风险以及真实 Own Fill 均未完成认证。
+**本轮本地验证。** 本轮按要求未运行或新增测试，未执行目标机部署或 Shadow。最终源码进行离线工作区编译检查。旧 checkpoint fixture 相关测试已删除，当前格式的迁移与恢复仍未验证。有限首达算子仅在无跳跃静态子域认证生产等待动作，有限无命令流切换策略上界不覆盖全部合法安全策略。连续条件律仅覆盖受限的单轴模型，当前 Binance 随机坐标收包缺少精确测量合同并保守拒绝。后验截断尾部、浮点累积误差、完整未来路径风险、在线重优化续行策略和真实 Own Fill 均未完成认证。
 
 ### 仍然 OPEN 的必需功能
 

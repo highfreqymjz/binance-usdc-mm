@@ -112,7 +112,7 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 }
 
 pub(super) struct JointBranchMeasure {
-    contexts: BTreeMap<Vec<u8>, BTreeMap<PhysicalKey, JointBranch>>,
+    contexts: BTreeMap<Vec<u8>, BTreeMap<PhysicalKey, (JointBranch, f64)>>,
     context_key: Vec<u8>,
     physical_key: PhysicalKey,
     len: usize,
@@ -181,7 +181,7 @@ impl JointBranchMeasure {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Some(existing) = self
+        if let Some((existing, correction)) = self
             .contexts
             .get_mut(&self.context_key)
             .and_then(|group| group.get_mut(&self.physical_key))
@@ -196,7 +196,19 @@ impl JointBranchMeasure {
             if !mass.is_finite() {
                 return Err("joint branch mass overflow".into());
             }
+            // Compensate low-order terms lost while combining equivalent histories.
+            // This is not an enclosure of the full propagation error.
+            let lost = if existing.mass >= branch.mass {
+                (existing.mass - mass) + branch.mass
+            } else {
+                (branch.mass - mass) + existing.mass
+            };
+            let next_correction = *correction + lost;
+            if !next_correction.is_finite() || !(mass + next_correction).is_finite() {
+                return Err("joint branch mass overflow".into());
+            }
             existing.mass = mass;
+            *correction = next_correction;
             // Do not synthesize/round a new theta vector. Either representative
             // has the same ratios and exact guard signs. Choose deterministically.
             if branch
@@ -233,7 +245,7 @@ impl JointBranchMeasure {
         } else {
             self.contexts.entry(self.context_key.clone()).or_default()
         };
-        group.insert(self.physical_key.clone(), branch);
+        group.insert(self.physical_key.clone(), (branch, 0.0));
         self.len += 1;
         Ok(())
     }
@@ -241,7 +253,10 @@ impl JointBranchMeasure {
     pub(super) fn into_branches(self) -> Vec<JointBranch> {
         let mut branches = Vec::with_capacity(self.len);
         for group in self.contexts.into_values() {
-            branches.extend(group.into_values());
+            branches.extend(group.into_values().map(|(mut branch, correction)| {
+                branch.mass += correction;
+                branch
+            }));
         }
         branches
     }

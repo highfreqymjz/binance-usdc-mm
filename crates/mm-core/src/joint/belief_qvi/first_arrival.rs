@@ -1,7 +1,15 @@
-//! Owner-local weak first-arrival operator. Not a `SparseAction::local_error`:
-//! this encloses the continuous stopped law, not the error of the mesh action.
+//! Weak first-arrival enclosures for the finite same-K domain. These are
+//! not mesh-action error bounds without a separate continuation argument.
 use super::{JointKernel, JointPosterior};
-use crate::{Result, joint::qvi::cell_enclosure::Interval};
+use crate::{
+    Result,
+    joint::{
+        parametric::SideState,
+        qvi::{SparseOutcome, cell_enclosure::Interval},
+    },
+};
+
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stationary-timer-v1";
 
 pub(super) struct StationaryFirstArrival {
     pub(super) survival: Interval,
@@ -72,6 +80,91 @@ impl JointKernel<'_> {
             weak_increment: reward.add(potential_increment)?,
         }))
     }
+
+    /// Certify the existing production row only when its entire stopped law
+    /// agrees with the analytic law. Positive-rate rows have continuously
+    /// distributed receipt times; exact mark mass or cash alone cannot bound
+    /// the continuation at the mesh's representative time for every policy.
+    pub(super) fn stationary_wait_local_error(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        duration: f64,
+        outcomes: &[SparseOutcome<JointPosterior>],
+    ) -> Result<Option<f64>> {
+        let [outcome] = outcomes else {
+            return Ok(None);
+        };
+        // Stay within resolved flat timer-only flows; do not assume an
+        // outstanding order/command/claim can legally wait until the timer.
+        let Some(mode) = self.law.catalog.get(state.known_mode) else {
+            return Ok(None);
+        };
+        if self.model.hidden_states != 1
+            || state.branches.len() != 1
+            || mode.inventory_lots != 0
+            || !mode.commands.is_empty()
+            || !mode
+                .sides
+                .iter()
+                .all(|(_, side)| matches!(side, SideState::Empty))
+            || !state.known_commands.is_empty()
+            || state.known_order_keys.iter().any(Option::is_some)
+            || !state.terminal_claims.is_empty()
+            || outcome.probability != 1.0
+            || outcome.duration != duration
+            || duration <= 0.0
+        {
+            return Ok(None);
+        }
+        let Some(end) = exact_sum(state.time, duration) else {
+            return Ok(None);
+        };
+        if outcome.state.time != end
+            || !self
+                .model
+                .joint_flow(&state.branches[0].state, flow)?
+                .plan
+                .commands
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(stopped) = self
+            .stationary_first_arrival(state, flow, duration, &|_| Ok(Some(Interval::point(0.0))))?
+        else {
+            return Ok(None);
+        };
+        // With h > 0 and nonnegative rates, S(h) = 1 proves zero hazard.
+        // The finite row already excludes silent motion. At the timer the
+        // sole posterior is the source with its clock and accrued cash updated.
+        if stopped.survival != Interval::point(1.0)
+            || stopped.expected_elapsed_seconds != Interval::point(duration)
+            || stopped.reward != Interval::point(outcome.reward)
+        {
+            return Ok(None);
+        }
+        let Some(wealth) = exact_sum(state.branches[0].accrued_wealth, outcome.reward) else {
+            return Ok(None);
+        };
+        let mut exact = state.clone();
+        exact.time = end;
+        exact.branches[0].accrued_wealth = wealth;
+        // Require the full successor, not just its known coordinates, to
+        // match. This proves zero error for arbitrary continuations at the
+        // same model timer (not terminal g, external guards or qualification).
+        let encode = |state: &JointPosterior| serde_json::to_vec(state).map_err(|e| e.to_string());
+        Ok((encode(&exact)? == encode(&outcome.state)?).then_some(0.0))
+    }
+}
+
+/// TwoSum: a rounded binary64 sum plus its exact rounding residual. Reject
+/// overflow/nonfinite intermediate results as well as any nonzero residual.
+fn exact_sum(a: f64, b: f64) -> Option<f64> {
+    let sum = a + b;
+    let b_virtual = sum - a;
+    let residual = (a - (sum - b_virtual)) + (b - b_virtual);
+    (sum.is_finite() && residual == 0.0).then_some(sum)
 }
 
 /// Uses only outward-rounded basic operations, not a platform `exp` or log.

@@ -8,6 +8,7 @@ use super::{
 };
 mod alpha;
 mod commands;
+mod continuous_receipt;
 pub mod enclosure;
 mod evolution;
 #[allow(
@@ -5908,10 +5909,15 @@ impl JointKernel<'_> {
         if !total.is_finite() || (total - 1.0).abs() > 1e-9 {
             return Err("joint observable transition does not conserve probability".into());
         }
+        // The mesh remains the production transition. An unsupported or
+        // failed proof cannot certify it or disable an existing safe wait.
+        let local_error = self
+            .stationary_wait_local_error(state, flow, dt, &outcomes)
+            .unwrap_or(None);
         Ok(qvi::SparseAction {
             id: flow.into(),
             outcomes,
-            local_error: None,
+            local_error,
         })
     }
     /// First local arrival of the same killed hybrid law used by filtering.
@@ -6509,6 +6515,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
     fn version(&self) -> Result<String> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
+            first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,
             self.propagation,

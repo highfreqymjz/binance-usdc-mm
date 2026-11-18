@@ -10,6 +10,9 @@
 //! the same disposal policy g up to `dispose_until`. At a window end W < T
 //! the continuation uses the same T/g wealth envelope where available.
 //! Its value bound cannot certify the omitted path risk or authorize early g.
+//! The live controller commits only the root decision and reoptimizes on new
+//! facts. No recorded graph continuation is followed or certified for that
+//! controller; graph evidence therefore cannot admit ordinary new risk.
 //!
 //! The review plan δ is part of the action (final design §8.1, a = (u, δ)):
 //! every wait flow is offered with δ = D / 2^k for k = 0, 1, ... while
@@ -19,6 +22,8 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-unbound-online-v1";
+pub(super) const UNBOUND_ONLINE_CONTINUATION: &str = "OnlineContinuationUnbound: the live controller reoptimizes from fresh facts; no certificate covers that continuation or enforces the recorded graph policy";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -411,8 +416,8 @@ fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
         .any(|flow| flow.id == id))
 }
 
-/// Three-valued path-risk admission for a risk-adding root action
-/// (final design §6.5, roadmap P0-A).
+/// Three-valued path-risk screen for the recorded graph policy only
+/// (final design §6.5, roadmap P0-A). This is not live action admission.
 ///
 /// Every node the solved policy reaches after it, with every branch of
 /// positive mass, must carry path resources with no boundary hit and no
@@ -421,8 +426,9 @@ fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
 /// is not admitted. Absence of successors/choice is never treated as Clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathAdmissibility {
-    /// Every positive-mass branch carries a Clear path-risk certificate to
-    /// the fixed T/g under the same kernel.
+    /// Every visited positive-mass branch in the recorded graph is Clear,
+    /// and its leaves resolve at the disposal horizon. Does not certify
+    /// the graph's support or its equivalence to the online policy.
     Admissible,
     /// No path-risk contract, or some reachable branch has unknown path risk
     /// or no path-risk record: the action must not add risk.
@@ -587,102 +593,72 @@ pub(super) fn decision(
         .get(full.root)
         .ok_or("missing rooted window root")?;
     let safe_root = root.restricted.as_ref();
-    // Certified operator enclosure (MATHEMATICAL_ACCEPTANCE §15, coarsest
-    // cover): every exact Q(S, a) lies in [r − Ū_abs(S'), r + Ū(S')] for an
-    // intervention with deterministic successor S', and in [−Ū_abs(S), Ū(S)]
-    // for a wait; the no-new-risk value is at most Ū(S). Cell refinement is
-    // not attempted: at this model's price diffusion widths a recursive cell
-    // cover to the window end exceeds every compute budget.
+    // Template-scope Q uppers are still useful diagnostics. They are not
+    // lowers for the live controller (MATHEMATICAL_ACCEPTANCE §15).
     let horizon = contract.dispose_until - time;
-    let mut certified_q: std::collections::BTreeMap<String, (Option<f64>, Option<f64>)> =
-        std::collections::BTreeMap::new();
-    let state_bounds = match bound {
-        Some(bound) => (
-            bound.upper(posterior, horizon)?,
-            bound.absolute(posterior, horizon)?,
-        ),
-        None => (None, None),
+    let mut certified_q = std::collections::BTreeMap::new();
+    let state_upper = match bound {
+        Some(bound) => bound.upper(posterior, horizon)?,
+        None => None,
     };
     if let Some(bound) = bound {
         let kernel = artifact.joint_kernel(runtime);
         for action in &root.actions {
             let (base, _) = split_review(&action.id)?;
-            let interval = if mode_is_flow(artifact, posterior.known_mode, base)? {
-                (state_bounds.1.map(|absolute| -absolute), state_bounds.0)
+            let upper = if mode_is_flow(artifact, posterior.known_mode, base)? {
+                state_upper
             } else {
                 let step = kernel.selected_action(time, horizon, posterior, base)?;
                 match step.outcomes.as_slice() {
-                    [outcome] => (
-                        bound
-                            .absolute(&outcome.state, horizon)?
-                            .map(|absolute| (outcome.reward - absolute).next_down()),
-                        bound
-                            .upper(&outcome.state, horizon)?
-                            .map(|upper| (outcome.reward + upper).next_up()),
-                    ),
-                    _ => (None, None),
+                    [outcome] => bound
+                        .upper(&outcome.state, horizon)?
+                        .map(|upper| (outcome.reward + upper).next_up()),
+                    _ => None,
                 }
             };
-            certified_q.insert(action.id.clone(), interval);
+            certified_q.insert(action.id.clone(), upper);
         }
     }
-    // Use the recorded policy's own error or a lower bound on every
-    // admissible template continuation. The optimum's lower is separate.
-    let certified_lower = |action: &qvi::SparseActionValue| {
-        let operator = certified_q.get(&action.id).and_then(|c| c.0);
-        match (action.executable_policy_lower(), operator) {
-            (Some(policy), Some(operator)) => Some(policy.max(operator)),
-            (policy, operator) => policy.or(operator),
-        }
-    };
     let certified_upper =
-        |action: &qvi::SparseActionValue| certified_q.get(&action.id).and_then(|c| c.1);
+        |action: &qvi::SparseActionValue| certified_q.get(&action.id).copied().flatten();
 
-    // Only the proved flat closure currently covers the whole safe class.
-    // The restricted graph and template envelope cannot supply this bound.
+    // Keep the full and restricted graph estimates for diagnostics, but
+    // choose only roots that do not add risk. Even a positive model-local
+    // lower with a clear graph and a lawful root does not bind later live
+    // actions, reviews, request refreshes, or protection fallbacks.
     let safe_zero = no_new_risk_value_is_zero(artifact, runtime, &policy, posterior)?;
-    let safe_upper = safe_zero.then_some(0.0);
-    let safe_advantage =
-        |action| qvi::SafePolicyAdvantage::certify(certified_lower(action), safe_upper);
+    let mut graph_screen_passes = 0usize;
     let mut eligible = Vec::new();
     for action in &root.actions {
         let (base, _) = split_review(&action.id)?;
         if !artifact.adds_risk_offline(posterior.known_mode, base)? {
-            eligible.push((action, None));
-        } else if let Some(proof) = safe_advantage(action)
+            eligible.push(action);
+        } else if qvi::SafePolicyAdvantage::certify(
+            action.executable_policy_lower(),
+            safe_zero.then_some(0.0),
+        )
+        .is_some()
             && path_admissible(&policy, &full, action) == PathAdmissibility::Admissible
             && now.is_some_and(|now| {
                 root_requests_admitted(artifact, &state.requests, posterior.known_mode, base, now)
             })
         {
-            eligible.push((action, Some(proof)));
+            graph_screen_passes += 1;
         }
     }
-    let selectable: std::collections::BTreeSet<_> = eligible
-        .iter()
-        .map(|(action, _)| action.id.as_str())
-        .collect();
-    // Any certified policy dominates the safe class. Among certified
-    // candidates prefer the largest proved floor. Neither ranking uses a
-    // bound on unrelated risk-adding candidates.
-    let (chosen, selected_advantage) = eligible
+    let selectable: std::collections::BTreeSet<_> =
+        eligible.iter().map(|action| action.id.as_str()).collect();
+    let chosen = eligible
         .into_iter()
-        .max_by(|(a, a_proof), (b, b_proof)| {
-            a_proof
-                .is_some()
-                .cmp(&b_proof.is_some())
-                .then_with(|| match (a_proof, b_proof) {
-                    (Some(a), Some(b)) => a
-                        .executable_policy_lower
-                        .total_cmp(&b.executable_policy_lower),
-                    _ => a.value.total_cmp(&b.value),
-                })
+        .max_by(|a, b| {
+            a.value
+                .total_cmp(&b.value)
                 .then_with(|| {
                     (a.id == artifact.baseline_action).cmp(&(b.id == artifact.baseline_action))
                 })
                 .then_with(|| b.id.cmp(&a.id))
         })
-        .ok_or("no legal joint action in the rooted window")?;
+        .ok_or("no no-new-risk action in the rooted window; protective handling required")?;
     let mode = artifact
         .model
         .modes
@@ -701,19 +677,9 @@ pub(super) fn decision(
         return Err("joint chosen action absent from known execution mode".into());
     };
     let plan = artifact.plan_for(information.mode, chosen_base, information, state)?;
-    if Artifact::adds_risk(&plan)
-        != artifact.adds_risk_offline(posterior.known_mode, chosen_base)?
-    {
-        return Err("joint action risk differs from its executable command".into());
+    if Artifact::adds_risk(&plan) {
+        return Err(UNBOUND_ONLINE_CONTINUATION.into());
     }
-    let unidentified = !artifact
-        .value_errors_for_policy(selected_advantage.is_some())
-        .is_empty()
-        || if Artifact::adds_risk(&plan) {
-            selected_advantage.is_none()
-        } else {
-            safe_upper.is_none() || (certified_lower(chosen).is_none() && chosen.error.is_none())
-        };
     let mut flow_values = Vec::new();
     for action in &root.actions {
         if is_flow(&action.id)? {
@@ -729,84 +695,59 @@ pub(super) fn decision(
         .or_else(|| safe_root.map(|safe| safe.value));
     let rounded_advantage = safe_estimate.map(|safe| chosen.value - safe);
     let advantage = rounded_advantage.filter(|_| chosen.id != artifact.baseline_action);
-    // The no-refill graph supplies a diagnostic value estimate. The
-    // complete safe class currently has an enclosure only in the flat closure.
-    let safe_lower = safe_zero.then_some(0.0);
-    let epsilon_a = match (
-        certified_lower(chosen),
-        certified_upper(chosen),
-        safe_lower,
-        safe_upper,
-        rounded_advantage,
-    ) {
-        (Some(lower), Some(upper), Some(safe_lower), Some(safe_upper), Some(estimate)) => {
-            use qvi::cell_enclosure::Interval;
-            Interval { lower, upper }
-                .sub(Interval {
-                    lower: safe_lower,
-                    upper: safe_upper,
-                })
-                .and_then(|difference| Interval::point(estimate).sub(difference))
-                .ok()
-                .map(|distance| distance.lower.abs().max(distance.upper.abs()))
-        }
-        _ => None,
-    };
-    if advantage.is_some_and(|v| !v.is_finite()) || epsilon_a.is_some_and(|v| !v.is_finite()) {
-        return Err("rooted window paired action bound overflow".into());
+    if advantage.is_some_and(|v| !v.is_finite()) {
+        return Err("rooted window diagnostic advantage overflow".into());
     }
-    // The chosen review plan δ; after an intervention, the review plan the
-    // window policy takes at the post-intervention state.
+    // For a wait, commit only the root review, clipped exactly as in
+    // WindowPolicy::actions. After an intervention execution conditions on
+    // the release baseline, not the first hypothetical successor's choice.
     let kernel = artifact.joint_kernel(runtime);
-    let plans = review_plans(kernel.maximum_review_seconds, window.minimum_review_seconds)?;
-    let review_of = |k: Option<usize>| -> Result<f64> {
-        let remaining = business_end - time;
-        match k {
-            None => kernel.review_duration(posterior, remaining),
-            Some(k) => plans
-                .get(k - 1)
-                .map(|review| review.min(remaining))
-                .ok_or_else(|| "review action index outside the release review plans".into()),
-        }
-    };
-    let review = if chosen_review.is_some() || matches!(choice, qvi::Choice::Wait(_)) {
-        review_of(chosen_review)?
-    } else {
-        let mut action = chosen;
-        let mut planned = None;
-        for _ in 0..full.nodes.len() {
-            let Some(successor) = action.successors.first().and_then(|i| full.nodes.get(*i)) else {
-                break;
+    let remaining = end - time;
+    let (held_flow, review) = match &choice {
+        qvi::Choice::Wait(flow) => {
+            let review = match chosen_review {
+                None => kernel.review_duration(&rooted, remaining)?,
+                Some(k) => {
+                    *review_plans(kernel.maximum_review_seconds, window.minimum_review_seconds)?
+                        .get(k - 1)
+                        .filter(|review| **review < remaining)
+                        .ok_or("review action index outside the modeled root review plans")?
+                }
             };
-            let Some(best) = successor
-                .choice
-                .as_ref()
-                .and_then(|choice| successor.actions.iter().find(|action| &action.id == choice))
-            else {
-                break;
-            };
-            if is_flow(&best.id)? {
-                planned = Some(split_review(&best.id)?.1);
-                break;
-            }
-            action = best;
+            (flow.as_str(), review)
         }
-        review_of(planned.flatten())?
+        qvi::Choice::Intervene(_) => (
+            artifact.baseline_action.as_str(),
+            kernel.review_duration(&rooted, remaining)?,
+        ),
+        _ => return Err("rooted window cannot choose a terminal action before T".into()),
     };
     let next_review = time + review;
     if !next_review.is_finite() || next_review <= time {
         return Err("joint review does not advance physical time".into());
     }
+    // Root decision identity for proposal replay only. The proposal already
+    // binds the artifact, posterior, facts and authority; this adds the
+    // chosen review and actual held flow, without claiming rollout coverage.
     let hash = controller::fingerprint(&(
+        (ONLINE_POLICY_VERSION, "root-proposal"),
         &full.model_version,
+        &options,
+        state.sequence,
+        now_ns,
         time.to_bits(),
+        now,
+        headroom,
         &root.actions,
         &chosen.id,
-        selected_advantage,
+        &choice,
+        &plan,
+        held_flow,
+        next_review.to_bits(),
         safe_root.map(|safe| safe.value.to_bits()),
         safe_root.and_then(|safe| safe.error.map(f64::to_bits)),
     ))?;
-    let mut error_report = qvi::DecisionErrorReport::from_bounds(
+    let error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,
         root.actions
             .iter()
@@ -818,8 +759,9 @@ pub(super) fn decision(
             })
             .collect(),
         Some(chosen.id.clone()),
-        certified_lower(chosen),
+        None,
         vec![
+            format!("{UNBOUND_ONLINE_CONTINUATION}; {graph_screen_passes} risk candidate(s) passed the model-local numerical, graph-path and root-request screens only"),
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
@@ -829,7 +771,7 @@ pub(super) fn decision(
                 Err(reason) => format!("window-end continuation value and path risk are Unknown: {reason}"),
             },
             if bound.is_some() {
-                "out-of-candidate actions inside the execution templates: their Q is bounded by the certified Ū(S, D − t), derived from the templates' price offsets and lot coefficients (branch-and-bound root, one group); template_scope_upper = max(Ū − L_best, 0). Lawful prices, quantities and levels outside the templates have no bound: scope_gap stays unknown".into()
+                "template-scope Q uppers are model diagnostics; neither a template advantage gap nor a full lawful-action scope gap is known without a bound on the continuation actually run".into()
             } else {
                 "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
             },
@@ -838,21 +780,14 @@ pub(super) fn decision(
                 if safe_zero { "applied here" } else { "not applicable here" }
             ),
             format!(
-                "request headroom: each root action's commands are admitted exactly by the actual ledger at decision time (per-kind place/amend/cancel/reduce cost vectors and purposes); the window's request axis starts at {headroom} units of the per-dimension maximum place/amend/cancel/reduce cost vector and every command consumes one, a conservative count; refill inside the window is not credited, so later sends remain subject to the Core's admission"
+                "request headroom: the graph starts with {headroom} conservative command units and credits no refill; model-local risk screens consult the current ledger, while all actual plans remain subject to Core admission"
             ),
             format!(
-            "review plan chosen by the Bellman maximum among D/2^k >= {} s (D the maximum review); other lawful review times remain outside the evaluated scope",
+            "root wait review uses its selected plan (D/2^k >= {} s for shorter reviews); after an intervention the held flow is the release baseline until the live scheduler calls for a new decision, not a recorded successor action",
             window.minimum_review_seconds
         ),
         ],
     )?;
-    error_report.safe_policy_advantage = selected_advantage;
-    // Branch-and-bound root over the template action set: Ū bounds every
-    // policy whose commands stay inside the execution templates, from the
-    // live posterior to the disposal end. Not the full lawful set (#172).
-    if let Some(upper) = state_bounds.0 {
-        error_report.bound_template_scope(upper)?;
-    }
     Ok((
         qvi::Decision {
             time,
@@ -862,10 +797,10 @@ pub(super) fn decision(
             continuation_value,
             next_review,
             advantage,
-            epsilon_a,
+            epsilon_a: None,
             error_report,
             residual: None,
-            unidentified,
+            unidentified: true,
         },
         hash,
     ))
