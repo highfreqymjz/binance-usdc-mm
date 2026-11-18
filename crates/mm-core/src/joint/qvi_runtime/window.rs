@@ -93,6 +93,10 @@ pub(super) fn certify_online_bounds(
         || information.mode != posterior.known_mode
         || information.coordinates != posterior.known_coordinates
         || state.check_model_available().is_err()
+        || state.continuous_sources.as_ref().is_none_or(|filtered| {
+            filtered.source_sequences != state.source_sequences
+                || filtered.public_sources != state.public_sources
+        })
         || installed.identity()?.0 != artifact.identity()?.0
         || artifact.binding.mode_signatures.get(information.mode)
             != Some(&artifact.execution_signature(state)?)
@@ -725,9 +729,7 @@ pub(super) fn decision(
     let certified_upper =
         |action: &qvi::SparseActionValue| certified_q.get(&action.id).copied().flatten();
 
-    // The flat online certificate is read-only, outside the durable
-    // Proposal construction. Replay recomputes historical proposals byte for
-    // byte, and the flat safe upper is not an unrestricted candidate Q upper.
+    // The flat safe upper is not an unrestricted candidate Q upper.
     // Keep the full and restricted graph estimates for diagnostics, but
     // choose only roots that do not add risk. Even a positive model-local
     // lower with a clear graph and a lawful root does not bind later live
@@ -844,7 +846,28 @@ pub(super) fn decision(
         safe_root.map(|safe| safe.value.to_bits()),
         safe_root.and_then(|safe| safe.error.map(f64::to_bits)),
     ))?;
-    let error_report = qvi::DecisionErrorReport::from_bounds(
+    // A bound for the already-held flow applies to this candidate only when
+    // committing it leaves that flow and the physical account unchanged. The
+    // graph may replace the request coordinate, so also require an identical
+    // posterior rather than transferring a bound to a different root.
+    let online_bounds = artifact
+        .certify_rooted_online_bounds(state, now_ns)
+        .ok()
+        .and_then(std::result::Result::ok)
+        .filter(|certificate| {
+            matches!(&choice, qvi::Choice::Wait(flow) if Some(flow.as_str()) == certificate.held_flow.as_deref())
+                && plan.commands.is_empty()
+                && certificate.engine_sequence == state.sequence
+                && certificate.checked_ns == now_ns
+                && certificate.terminal_ns == artifact.expires_ns
+                && controller::fingerprint(&rooted).ok().as_deref()
+                    == Some(certificate.posterior_sha256.as_str())
+        });
+    let chosen_lower = online_bounds
+        .as_ref()
+        .and_then(|certificate| certificate.online_policy_lower)
+        .filter(|lower| certified_upper(chosen).is_none_or(|upper| *lower <= upper));
+    let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,
         root.actions
             .iter()
@@ -856,10 +879,14 @@ pub(super) fn decision(
             })
             .collect(),
         Some(chosen.id.clone()),
-        None,
+        chosen_lower,
         vec![
             format!("{UNBOUND_ONLINE_CONTINUATION}; {graph_screen_passes} risk candidate(s) passed the recorded-graph path and root-request screens only"),
-            format!("finite reoptimization envelope: {finite_status}; no live executable-policy lower, path-risk clearance or real safe-action coverage"),
+            if chosen_lower.is_some() {
+                format!("finite reoptimization envelope: {finite_status}; flat held-flow lower certified, path-risk clearance and real safe-action coverage remain unknown")
+            } else {
+                format!("finite reoptimization envelope: {finite_status}; no live executable-policy lower, path-risk clearance or real safe-action coverage")
+            },
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
@@ -883,6 +910,12 @@ pub(super) fn decision(
         ),
         ],
     )?;
+    if let Some(certificate) = online_bounds.as_ref() {
+        error_report.safe_policy_advantage = qvi::SafePolicyAdvantage::certify(
+            chosen_lower,
+            Some(certificate.safe_policy_upper),
+        );
+    }
     Ok((
         qvi::Decision {
             time,
