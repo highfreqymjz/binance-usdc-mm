@@ -1506,7 +1506,7 @@ impl JointExitPolicy<'_> {
                 .checked_add(action.outcomes.len())
                 .ok_or(qvi::COMPUTE_DEADLINE)?;
             if outcome_count > options.maximum_outcomes || action.outcomes.is_empty() {
-                return Err(qvi::COMPUTE_DEADLINE.into());
+                return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
             let (mut sum, mut lower_sum, mut upper_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
             for outcome in &action.outcomes {
@@ -1545,7 +1545,7 @@ impl JointExitPolicy<'_> {
                     *target
                 } else {
                     if states.len() >= options.maximum_states {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
+                        return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
                     }
                     let target = states.len();
                     index.insert(key, target);
@@ -1629,7 +1629,7 @@ impl JointExitPolicy<'_> {
                 }
             }
         }
-        Err(qvi::COMPUTE_DEADLINE.into())
+        Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into())
     }
     fn tail_residual(&self, graph: &TailGraph, values: &[f64], resolvent: f64) -> Result<f64> {
         if values.len() != graph.states.len() || values.iter().any(|v| !v.is_finite()) {
@@ -1712,7 +1712,7 @@ impl JointExitPolicy<'_> {
                 });
             }
         }
-        Err(qvi::COMPUTE_DEADLINE.into())
+        Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into())
     }
     fn certified_tail_error(&self, solution: &JointExitTailSolution) -> Result<Option<f64>> {
         let state = solution
@@ -1844,7 +1844,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
                         .try_fold(solution.states.len(), |n, s| n.checked_add(s.states.len()))
                         .ok_or(qvi::COMPUTE_DEADLINE)?;
                     if total > self.tail_contract()?.maximum_states {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
+                        return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
                     }
                     let terminal = qvi::SparseTerminal {
                         value: solution.values[0],
@@ -2049,7 +2049,7 @@ impl FiniteJointProof {
                     let key = kernel.state_key(0.0, &next)?;
                     if !index.contains_key(&key) {
                         if states.len() >= runtime.options.maximum_states {
-                            return Err(qvi::COMPUTE_DEADLINE.into());
+                            return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
                         }
                         index.insert(key, states.len());
                         states.push(next);
@@ -2058,7 +2058,7 @@ impl FiniteJointProof {
                     jump_sum = upper_add(jump_sum, upper_mul(edge.rate, edge.reward.abs()));
                     count = count.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
                     if count > runtime.options.maximum_outcomes {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
+                        return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
                     }
                 }
                 maximum_rate = maximum_rate.max(rate_sum);
@@ -2182,7 +2182,7 @@ impl FiniteJointProof {
                 }
             }
             let Some(bound) = result else {
-                return Err(qvi::COMPUTE_DEADLINE.into());
+                return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             };
             bound
         };

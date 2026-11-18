@@ -29,8 +29,12 @@ pub fn outside_value_support(error: &str) -> bool {
 /// Exhausting computation resources does not falsify a model or remove an
 /// otherwise legal action. Callers classify this separately from model faults.
 pub const COMPUTE_DEADLINE: &str = "sparse Bellman compute capacity/deadline exceeded";
+/// A capacity/deadline refusal. Sites may append ": <where>" so an operator
+/// can tell which capacity was exhausted; the semantics are the same.
 pub fn compute_deadline(error: &str) -> bool {
-    error == COMPUTE_DEADLINE
+    error
+        .strip_prefix(COMPUTE_DEADLINE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))
 }
 pub type SparseIndex = std::collections::BTreeMap<(u64, Vec<u8>), usize>;
 pub fn sparse_key<S: Serialize>(time: f64, state: &S) -> Result<(u64, Vec<u8>)> {
