@@ -25,6 +25,12 @@ fn represented_mass(branches: &[JointBranch]) -> Result<Interval> {
     Ok(total)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReceivedCoordinateLaw {
+    FiniteEndpoint,
+    PointReset,
+}
+
 impl JointKernel<'_> {
     /// Consume one canonical source packet. On a fresh packet with coordinate
     /// evidence, a stochastic cubature hit cannot stand in for a measurement
@@ -68,6 +74,33 @@ impl JointKernel<'_> {
     where
         F: FnOnce(&mut JointPosterior) -> Result<()>,
     {
+        self.condition_received_with_coordinate_law(
+            prior,
+            flow,
+            observation,
+            time_origin_ns,
+            known_mode,
+            observed,
+            ReceivedCoordinateLaw::FiniteEndpoint,
+            project,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn condition_received_with_coordinate_law<F>(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        observation: &JointObservation,
+        time_origin_ns: u64,
+        known_mode: usize,
+        observed: &[(usize, f64)],
+        coordinate_law: ReceivedCoordinateLaw,
+        project: F,
+    ) -> Result<JointTransition>
+    where
+        F: FnOnce(&mut JointPosterior) -> Result<()>,
+    {
         self.model.condition_joint_with_evolution(
             self.law,
             prior,
@@ -75,7 +108,14 @@ impl JointKernel<'_> {
             observation,
             time_origin_ns,
             known_mode,
-            |end, duration, unobserved| self.evolve_hybrid(prior, flow, end, duration, unobserved),
+            |end, duration, unobserved| {
+                // The shared receipt handler checks evidence identity and
+                // returns duplicates before this fresh-receipt check.
+                if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
+                    self.validate_canonical_point_reset(flow, observation, observed)?;
+                }
+                self.evolve_hybrid(prior, flow, end, duration, unobserved)
+            },
             |mut transition| {
                 project(&mut transition.posterior)?;
                 let source_label = match observation {
@@ -100,6 +140,26 @@ impl JointKernel<'_> {
                     return Err(
                         "projected local command facts differ from canonical known mode".into(),
                     );
+                }
+                if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
+                    let p = &mut transition.posterior;
+                    if observed.iter().any(|&(axis, value)| {
+                        p.known_coordinates.get(axis) != Some(&value)
+                            || p.branches
+                                .iter()
+                                .any(|b| b.state.coordinates.get(axis) != Some(&value))
+                    }) {
+                        return Err(qvi::OUTSIDE_SUPPORT.into());
+                    }
+                    if !self.observation.quote_edges.is_empty() {
+                        // Quote projection only reads the prior known fields.
+                        let before = p.with_branches(vec![]);
+                        self.refresh_known_quote_edges(&before, p)?;
+                    }
+                    // Conditional on the mark, the entire payload is a point
+                    // mass of one. Don't select, merge or reweight the atoms,
+                    // and don't charge a second likelihood for the payload.
+                    return Ok(transition);
                 }
                 // Evolution has already included every continuous increment and its
                 // self-financing wealth. A zero-duration projection only selects the

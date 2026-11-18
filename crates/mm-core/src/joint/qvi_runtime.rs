@@ -15,9 +15,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 mod alpha;
 mod continuation_bound;
-#[cfg(feature = "offline-model-tools")]
 pub mod residual;
 mod window;
+pub use window::{FlatOnlineBounds, OnlineBoundsUnavailable};
 use super::belief_qvi::JointAlphaChart;
 
 fn is_first_rank(rank: &usize) -> bool {
@@ -2822,6 +2822,108 @@ impl Artifact {
                 && at_ns < summary.valid_until_ns
         })
     }
+    /// Bind the flat economic invariant to authoritative Core facts. A
+    /// zero reported position alone is not enough (conditional orders,
+    /// unnotified fills, terminal claims and unresolved intents can trade).
+    /// Does not assert permission, future feed health or a completed stop.
+    fn flat_safe_authority(&self, state: &EngineState, now_ns: u64) -> Result<Option<String>> {
+        let (Some(health), Some(recovery), Some(algo_ns), Some(adapter)) = (
+            state.health.as_ref(),
+            state.recovery.as_ref(),
+            state.venue_sweep.algo_checked_ns,
+            state.adapter_binding.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let mandate = &state.config.mandate;
+        // A zero from before the last full reconciliation has no retained
+        // linkage to this grant. Require a contemporaneous observation or
+        // the causal watermark of the later account refresh that bound it.
+        let algo_with_grant = (recovery.completed_ns..=health.observed_ns).contains(&algo_ns)
+            && (health.observed_ns == recovery.completed_ns
+                || state.source_receive_ns.get("recovery/account_refresh")
+                    == Some(&health.observed_ns));
+        let units = state.config.contract.units();
+        if health.observed_ns > now_ns
+            || now_ns >= health.valid_until_ns
+            || now_ns >= health.private_valid_until_ns
+            || now_ns >= health.transport_valid_until_ns
+            || state.config.contract.identity.venue != "binance"
+            || state.config.contract.identity.settlement_currency != "USDC"
+            || recovery.completed_ns > health.observed_ns
+            || !algo_with_grant
+            || !state.source_sequences.contains_key("private/transport")
+            || state.venue_sweep.open_algo_orders != Some(0)
+            || !recovery.issues.is_empty()
+            || !state.position_confirmed
+            || health.reconciled_position != 0
+            || state.ledger.position != 0
+            || state.ledger.missing_fees() != 0
+            || !state.authority_faults.is_empty()
+            || !state.halted.is_empty()
+            || !state.terminal_reports.is_empty()
+            || state.orders.values().any(|o| {
+                !o.order.terminal || o.order.pending != crate::orders::Pending::None
+            })
+            || state.commands.values().any(|intent| {
+                !matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected
+                    | CommandStatus::Abandoned)
+            })
+            || state.requests.budget.reservations.values().any(|reservation| {
+                use crate::request_budget::{AttemptState, Purpose};
+                reservation.purpose == Purpose::IncreaseRisk
+                    && !matches!(reservation.state, AttemptState::Resolved | AttemptState::Abandoned)
+            })
+            || !self.model.identity.same_market_rules(&state.config.contract.identity)
+            || self.joint.as_ref().is_none_or(|runtime| {
+                runtime.law.lot_atoms != units.lot || runtime.price_atoms_per_tick != units.tick
+            })
+            || mandate.complete().is_err()
+            || mandate.expires_ns != Some(self.expires_ns)
+            || self.contract_hash.as_deref()
+                != Some(controller::fingerprint(&state.config.contract)?.as_str())
+        {
+            return Ok(None);
+        }
+        let exit = self.approved_exit_policy_identity()?;
+        if mandate.exit_policy.as_deref() != Some(exit.as_str()) {
+            return Ok(None);
+        }
+        // Account/recovery evidence, approved T/g and real request identity
+        // travel with the root record. No model headroom or refill assumption:
+        // permitting every protection read/sweep cannot grow flat exposure.
+        Ok(Some(controller::fingerprint(&(
+            "reconciled-flat-no-new-risk-v1",
+            state.sequence,
+            now_ns,
+            self.expires_ns,
+            &exit,
+            &state.config.contract.identity,
+            mandate,
+            adapter,
+            health,
+            recovery,
+            &state.venue_sweep,
+            state.ledger.cash_product_atoms,
+            state.ledger.fee_residual(),
+            &state.source_sequences,
+            &state.authority_sources,
+            &state.requests,
+        ))?))
+    }
+
+    /// Read-only same-K/T/g certification from the current reconciled
+    /// account and installed rooted-window state. This is independent of
+    /// Proposal/WAL replay: no recorded policy bound or readiness bit changes.
+    /// Neither an unavailable result nor a verifier error authorizes risk.
+    pub fn certify_rooted_online_bounds(
+        &self,
+        state: &EngineState,
+        now_ns: u64,
+    ) -> Result<std::result::Result<FlatOnlineBounds, OnlineBoundsUnavailable>> {
+        window::certify_online_bounds(self, state, now_ns)
+    }
+
     /// The old hash/50-50/past-loss qualification has been removed. Until a
     /// substantive common-domain future-economics verifier exists, a release
     /// containing any ordinary new-risk action cannot be execution-qualified.

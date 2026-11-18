@@ -91,6 +91,8 @@ fn verify_core_history(
     let mut checked = 0u64;
     let mut scored = 0u64;
     let mut predictions = 0u64;
+    let mut selected_frozen = 0u64;
+    let mut selected_unavailable = 0u64;
     let mut sources = ReplaySources::default();
     let mut attempts = BTreeMap::<u64, OrderAttempt>::new();
     let mut clock_epoch = 0u64;
@@ -152,9 +154,6 @@ fn verify_core_history(
                 {
                     sources.valuation = None;
                     if official_mark_frame(frame)
-                        && frame.facts.iter().any(|fact| matches!(fact,
-                            Fact::PublicObservation(obs) if obs.environment.as_deref() == Some("live")
-                                && obs.validate(frame).is_ok()))
                         && live_frame_binding(before, frame)?
                         && let Some(mark) = after.official_mark.as_ref()
                         && mark.receive_ns == frame.receive_ns
@@ -209,7 +208,10 @@ fn verify_core_history(
                             sources.private.insert(checked, PrivateEvidence {
                                 source,
                                 clock_epoch,
-                                unmodified_post: attempt.unmodified_post,
+                                // Keep the booked fill in the source-scoped KPI,
+                                // not in an earlier clock epoch's decision label.
+                                unmodified_post: attempt.unmodified_post
+                                    && attempt.receive_clock_epoch == clock_epoch,
                             });
                         }
                     }
@@ -230,6 +232,8 @@ fn verify_core_history(
                 }
                 predictions += u64::from(kind.starts_with("prediction_"));
                 scored += u64::from(kind == "prediction_scored");
+                selected_frozen += u64::from(kind == "selected_action_prediction_frozen");
+                selected_unavailable += u64::from(kind == "selected_action_prediction_unavailable");
                 expected = archive.next_record()?;
             }
             if wal_sequence == watermark.sequence && expected.is_some() {
@@ -265,6 +269,8 @@ fn verify_core_history(
             "recomputed_records":checked,
             "recomputed_prediction_records":predictions,
             "recomputed_scored_observations":scored,
+            "recomputed_selected_action_predictions_frozen":selected_frozen,
+            "recomputed_selected_action_predictions_unavailable":selected_unavailable,
             "joint_prediction_recomputation_verified":scored > 0,
             "model_qualification":"Unknown",
             "economic_qualification":"Unknown",

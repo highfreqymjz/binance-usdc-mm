@@ -55,7 +55,9 @@ pub(crate) fn live_frame_binding(state: &State, frame: &Frame) -> Result<bool> {
 pub(crate) fn official_mark_frame(frame: &Frame) -> bool {
     frame.source == PublicStream::Mark.source()
         && frame.facts.iter().any(|fact| {
-            matches!(fact, Fact::PublicObservation(observation) if observation.validate(frame).is_ok())
+            matches!(fact, Fact::PublicObservation(observation)
+                if observation.environment.as_deref() == Some("live")
+                    && observation.validate(frame).is_ok())
         })
 }
 
@@ -220,6 +222,9 @@ struct Episode {
     partial_fill: bool,
     cancel_pending: bool,
     unknown_interval: bool,
+    // High-water receive time of evidence reflected in this endpoint. Core
+    // apply order does not impose receive-time order across independent feeds.
+    execution_cut_ns: u64,
 
     initial_wealth_atoms: Option<i128>,
 }
@@ -282,11 +287,22 @@ fn command_order(action: &Action) -> Option<u64> {
     }
 }
 
-fn observe_pending(episode: &mut Episode, state: &State) {
+fn observe_orders(episode: &mut Episode, before: &State, after: &State, evidence_ns: u64) {
     for id in &episode.order_ids {
-        let Some(order) = state.orders.get(id) else {
-            continue;
+        let previous = before.orders.get(id);
+        let current = after.orders.get(id);
+        let endpoint = |order: &mm_core::engine::ManagedOrder| {
+            (
+                order.order.total,
+                order.order.filled,
+                order.order.terminal,
+                order.order.pending,
+            )
         };
+        if previous.map(endpoint) != current.map(endpoint) {
+            episode.execution_cut_ns = episode.execution_cut_ns.max(evidence_ns);
+        }
+        let Some(order) = current else { continue };
         match order.order.pending {
             Pending::Cancel | Pending::Amend { .. } => episode.cancel_pending = true,
             Pending::UnknownPlace | Pending::UnknownCancel | Pending::UnknownAmend { .. } => {
@@ -324,6 +340,8 @@ pub fn export(
     let mut refused = BTreeMap::new();
     let mut official_mark = None;
     let mut live_binding = false;
+    let mut private_ws_epoch = None;
+    let mut ledger_cut_ns = 0;
     let final_state = Engine::inspect_history_through(
         wal,
         maximum_record_bytes,
@@ -455,7 +473,10 @@ pub fn export(
                             partial_fill: false,
                             cancel_pending: false,
                             unknown_interval: !post_only,
-                            initial_wealth_atoms: if before.ledger.missing_fees() == 0 {
+                            execution_cut_ns: proposal.now_ns,
+                            initial_wealth_atoms: if ledger_cut_ns <= proposal.now_ns
+                                && before.ledger.missing_fees() == 0
+                            {
                                 Some(before.ledger.trading_wealth(
                                     mark.price_atoms,
                                     before.config.contract.money_decimals,
@@ -479,6 +500,7 @@ pub fn export(
                         {
                             episode.prepare_ns =
                                 Some(episode.prepare_ns.map_or(*now_ns, |v| v.min(*now_ns)));
+                            episode.execution_cut_ns = episode.execution_cut_ns.max(*now_ns);
                         }
                     }
                 }
@@ -490,6 +512,7 @@ pub fn export(
                         .and_then(|id| episodes.get_mut(id))
                     {
                         episode.attempts.entry(*command_id).or_insert(*now_ns);
+                        episode.execution_cut_ns = episode.execution_cut_ns.max(*now_ns);
                     }
                     if let Some(order_id) = after.commands.get(command_id)
                         .and_then(|intent| command_order(&intent.command.action))
@@ -502,6 +525,7 @@ pub fn export(
                                 // An intervening cancel/amend (including safety
                                 // commands) changes the original exposure.
                                 episode.unknown_interval = true;
+                                episode.execution_cut_ns = episode.execution_cut_ns.max(*now_ns);
                             }
                         }
                     }
@@ -519,30 +543,56 @@ pub fn export(
                         .and_then(|id| episodes.get_mut(id))
                     {
                         episode.unknown_interval = true;
+                        episode.execution_cut_ns = episode.execution_cut_ns.max(after.clock_ns);
                     }
                 }
                 Event::Restart | Event::ClockDiscontinuity { .. } => {
                     official_mark = None;
                     live_binding = false;
-                    for episode in episodes.values_mut() {
-                        episode.unknown_interval = true;
+                    private_ws_epoch = None;
+                    ledger_cut_ns = 0;
+                    // A later mark cannot mature an earlier receive-clock
+                    // horizon. Keep the original observations in the WAL.
+                    if !episodes.is_empty() {
+                        *refused.entry("maturity_crosses_clock_discontinuity".into()).or_default()
+                            += episodes.len() as u64;
+                        episodes.clear();
+                        command_episode.clear();
+                        order_episodes.clear();
                     }
                 }
                 _ => {}
             }
-            let frame = evidence_frame(event);
-            let source = match frame {
-                Some(frame) if live_frame_binding(before, frame)? => private_fill_source(&frame.source),
-                _ => None,
+            let frame = evidence_frame(event).filter(|frame| {
+                before.source_sequences.get(&frame.source)
+                    != after.source_sequences.get(&frame.source)
+            });
+            let evidence_ns = frame.map_or(after.clock_ns, |frame| frame.receive_ns);
+            let frame_is_live = match frame {
+                Some(frame) => live_frame_binding(before, frame)?,
+                None => false,
             };
+            let source = frame
+                .filter(|_| frame_is_live)
+                .and_then(|frame| private_fill_source(&frame.source));
             let transport_gap = frame.is_some_and(|frame| {
-                frame.source == "private/transport" || frame.source == "private/listenKeyExpired"
-                    || (source == Some(PrivateFillSource::Notification) && before.source_epochs
-                        .get(&frame.source).is_some_and(|epoch| *epoch != frame.epoch))
+                // All event types on this socket share an epoch. Readiness
+                // and heartbeats are not themselves discontinuities, and a
+                // REST reconciliation source has its own provenance.
+                let ws = source == Some(PrivateFillSource::Notification)
+                    || frame.source.strip_prefix("private/").is_some_and(|name| {
+                        name == "transport" || crate::private::BINANCE_RECORDED_EVENTS.contains(&name)
+                    });
+                frame_is_live && ws && {
+                    let changed = private_ws_epoch.replace(frame.epoch)
+                        .is_some_and(|epoch| epoch != frame.epoch);
+                    changed || frame.source == "private/listenKeyExpired"
+                }
             });
             let private_gap = matches!(event, Event::Trip { reason } | Event::TripReduce { reason }
                 if matches!(reason.as_str(), "private_connection_lost" | "private_stream_gap"
-                    | "private_sequence_unanchored" | "private_evidence_invalid"));
+                    | "private_sequence_unanchored" | "private_snapshot_missing"
+                    | "private_evidence_invalid"));
             if transport_gap || private_gap {
                 for episode in episodes.values_mut() {
                     episode.unknown_interval = true;
@@ -555,14 +605,30 @@ pub fn export(
             let mut fills = Vec::new();
             let mut receipts = Vec::new();
             let mut marks = Vec::new();
+            let mut cash_changed = false;
             if let Some(frame) = frame {
-                let frame_is_live = live_frame_binding(before, frame)?;
                 if !frame_is_live && frame.facts.iter().any(|fact| matches!(fact, Fact::Fill { .. } | Fact::Receipt(_) | Fact::OrderTerminal { .. })) {
                     for episode in episodes.values_mut() { episode.unknown_interval = true; }
                 }
                 for fact in &frame.facts {
+                    if source == Some(PrivateFillSource::Reconciliation)
+                        && let Fact::OrderTerminal { order, .. } = fact
+                        && let Some(ids) = order_episodes.get(&order.id)
+                    {
+                        for id in ids {
+                            if let Some(episode) = episodes.get_mut(id) {
+                                // A terminal snapshot settles current state,
+                                // not the at-risk path or notification coverage.
+                                episode.unknown_interval = true;
+                                episode.execution_cut_ns = episode.execution_cut_ns.max(evidence_ns);
+                            }
+                        }
+                    }
                     match fact {
                         Fact::Fill { order_id, trade } => fills.push((*order_id, trade.id)),
+                        Fact::Cash { id, .. } => {
+                            cash_changed |= before.ledger.recorded_cash(id) != after.ledger.recorded_cash(id);
+                        }
                         Fact::Receipt(receipt) | Fact::OrderTerminal { receipt: Some(receipt), .. }
                             if frame_is_live && source.is_some() && receipt.evidence == frame.evidence_hash => {
                             // Query availability is not a private notification time.
@@ -585,6 +651,9 @@ pub fn export(
             } else {
                 match event {
                     Event::Fill { order_id, trade } => fills.push((*order_id, trade.id)),
+                    Event::Cash { id, .. } => {
+                        cash_changed = before.ledger.recorded_cash(id) != after.ledger.recorded_cash(id);
+                    }
                     Event::Receipt(receipt) if command_episode.get(&receipt.command_id)
                         .and_then(|id| episodes.get(id))
                         .and_then(|episode| episode.transport_hashes.get(&receipt.command_id))
@@ -592,12 +661,24 @@ pub fn export(
                     _ => {}
                 }
             }
+            if cash_changed {
+                ledger_cut_ns = ledger_cut_ns.max(evidence_ns);
+            }
             for (receipt, receive_ns) in receipts {
                 if let Some(episode) = command_episode
                     .get(&receipt.command_id)
                     .and_then(|id| episodes.get_mut(id))
                 {
-                    if episode.attempts.contains_key(&receipt.command_id) {
+                    if let Some(attempted_ns) = episode.attempts.get(&receipt.command_id) {
+                        if frame.is_some_and(|frame| frame.receive_ns < *attempted_ns) {
+                            episode.unknown_interval = true;
+                            count(&mut refused, "receipt_predates_causal_attempt");
+                            continue;
+                        }
+                        if source == Some(PrivateFillSource::Reconciliation) {
+                            episode.unknown_interval = true;
+                            episode.execution_cut_ns = episode.execution_cut_ns.max(evidence_ns);
+                        }
                         let candidates = episode.receipt_candidates.entry(receipt.command_id).or_default();
                         if let Some(candidate) = candidates.iter_mut().find(|candidate| &candidate.0 == receipt) {
                             candidate.1 = candidate.1.or(receive_ns);
@@ -618,6 +699,7 @@ pub fn export(
                 for (command_id, outcome, receive_ns) in matched {
                     episode.receipt_candidates.remove(&command_id);
                     episode.resolved.insert(command_id);
+                    episode.execution_cut_ns = episode.execution_cut_ns.max(evidence_ns);
                     episode.outcomes.insert(command_id, outcome.into());
                     episode.accepted |= outcome == ReceiptOutcome::Accepted;
                     episode.rejected |= outcome == ReceiptOutcome::Rejected;
@@ -637,12 +719,14 @@ pub fn export(
                 if before.ledger.recorded_trade(trade_id) == Some(trade) {
                     continue;
                 }
+                ledger_cut_ns = ledger_cut_ns.max(evidence_ns);
                 let Some(ids) = order_episodes.get(&order_id) else {
                     continue;
                 };
                 let first = before.ledger.recorded_trade(trade_id).is_none();
                 for id in ids {
                     if let Some(episode) = episodes.get_mut(id) {
+                        episode.execution_cut_ns = episode.execution_cut_ns.max(evidence_ns);
                         episode.unknown_interval |= source.is_none()
                             || (first && source == Some(PrivateFillSource::Reconciliation));
                     }
@@ -681,8 +765,10 @@ pub fn export(
                     });
                 }
             }
-            for episode in episodes.values_mut() {
-                observe_pending(episode, after);
+            if !before.orders.ptr_eq(&after.orders) {
+                for episode in episodes.values_mut() {
+                    observe_orders(episode, before, after, evidence_ns);
+                }
             }
 
             for mark in marks {
@@ -709,6 +795,13 @@ pub fn export(
                                 order_episodes.remove(order);
                             }
                         }
+                    }
+                    if episode.execution_cut_ns > mark.receive_ns {
+                        // The chosen mark has already arrived by the time of
+                        // some included evidence. Do not silently shift the
+                        // endpoint later to obtain a complete-looking label.
+                        count(&mut refused, "maturity_mark_precedes_execution_evidence");
+                        continue;
                     }
                     let commands_resolved = episode
                         .command_ids
@@ -824,7 +917,10 @@ pub fn export(
                         missing_fee_fills,
                         mature_ns: mark.receive_ns,
                         mature_mark_atoms: mark.price_atoms,
-                        net_wealth_atoms: if !episode.unknown_interval && after.ledger.missing_fees() == 0 {
+                        net_wealth_atoms: if identified
+                            && ledger_cut_ns <= mark.receive_ns
+                            && after.ledger.missing_fees() == 0
+                        {
                             episode
                                 .initial_wealth_atoms
                                 .map(|initial| {
@@ -868,7 +964,8 @@ pub fn export(
         caveats: vec![
             "Live adapter binding and Core replay verify local consistency only; authenticated live-account origin and raw venue coverage require external verification. Public marks are valuation inputs, not executions.".into(),
             "Only private-sourced booked executions following the original durable Post attempt contribute Fill facts. Query results are reconciliation, not live notification or no-fill evidence; amended/cancelled exposure is not identified.".into(),
-            "active orders at maturity retain an administrative endpoint category, not a certified at-risk survival likelihood; UNKNOWN intervals remain explicit and each component uses its own completeness requirements".into(),
+            "Maturity requires a committed live public mark in the decision's clock epoch that does not precede any included execution evidence. These local cut checks do not prove a cross-source delivery watermark or a complete survival path; active-at-maturity remains an administrative category.".into(),
+            "Account marked wealth is withheld if execution evidence is incomplete or the booked ledger includes an arrival after the chosen mark. This is not action-attributed or terminal liquidatable wealth.".into(),
             "the selected-action numerical next-observation distribution is reconstructed from its committed decision snapshot before outcomes; full maturity/censoring likelihood, continuous observation matching, terminal-g and future-loss bounds remain Unknown".into(),
         ],
     })
@@ -1366,6 +1463,30 @@ pub fn score(
             || actual_fee_residual != observation.fee_residual
             || missing_fee != observation.missing_fee_fills
             || observation.attempted_commands > observation.command_ids.len() as u64
+            || observation.prepare_ns.is_some_and(|ns| {
+                ns < observation.decision_ns || ns > observation.mature_ns
+            })
+            || (observation.attempted_commands == 0) != observation.first_attempt_ns.is_none()
+            || observation.first_attempt_ns.is_some_and(|ns| {
+                ns < observation.decision_ns
+                    || ns > observation.mature_ns
+                    || observation.prepare_ns.is_some_and(|prepare| ns < prepare)
+            })
+            || observation.last_receipt_ns.is_some_and(|ns| {
+                observation.first_attempt_ns.is_none_or(|attempt| ns < attempt)
+                    || ns > observation.mature_ns
+            })
+            || observation.notification_latency_ns.is_some_and(|latency| {
+                !observation.commands_resolved
+                    || observation.attempted_commands != observation.command_ids.len() as u64
+                    || observation.last_receipt_ns.zip(observation.first_attempt_ns)
+                        .and_then(|(end, start)| end.checked_sub(start)) != Some(latency)
+            })
+            || observation.net_wealth_atoms.is_some()
+                && (!observation.commands_resolved
+                    || observation.unknown_interval
+                    || observation.missing_fee_fills != 0
+                    || observation.attempted_commands != observation.command_ids.len() as u64)
             || [
                 &observation.support_sha256,
                 &observation.decision_state_sha256,

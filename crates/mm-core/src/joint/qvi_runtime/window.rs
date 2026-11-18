@@ -25,6 +25,122 @@ const REVIEW_TAG: &str = "@review:";
 pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v2";
 pub(super) const UNBOUND_ONLINE_CONTINUATION: &str = "OnlineContinuationUnbound: the live controller reoptimizes from fresh facts; no executable-policy certificate covers that continuation, and the recorded graph policy is not enforced";
 
+const FLAT_CERTIFICATE_VERSION: &str = "flat-rooted-online-certificate-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlineBoundsUnavailable {
+    OutsideRootedWindow,
+    UnboundRoot,
+    MissingFlatAuthority,
+    Model(residual::Unavailable),
+}
+
+/// Incremental model money through the same absolute T and resolved g. The
+/// safe upper covers economic no-new-risk policies in the reconciled flat
+/// invariant, including protection independently of request refill. The lower
+/// concerns this installed rooted controller, not the graph's recorded policy.
+/// Both are conditional on the same release, single writer/account and no
+/// external account activity or separately authorized risk-adding experiment.
+/// They do not certify path-risk budgets, statistical support or send authority.
+#[derive(Debug, Clone)]
+pub struct FlatOnlineBounds {
+    pub policy_version: &'static str,
+    pub artifact_sha256: String,
+    pub value_sha256: String,
+    pub kernel_version: String,
+    pub exit_version: String,
+    pub posterior_sha256: String,
+    pub authority_sha256: String,
+    pub engine_sequence: u64,
+    pub checked_ns: u64,
+    pub terminal_ns: u64,
+    pub held_flow: Option<String>,
+    pub reachable_modes: usize,
+    pub safe_policy_upper: f64,
+    /// None if a held/selected flow is not closed across the observable and
+    /// physical modes. In that case the safe upper still follows from zero
+    /// wealth on all admissible trajectories, without a policy existence claim.
+    pub online_policy_lower: Option<f64>,
+}
+
+pub(super) fn certify_online_bounds(
+    artifact: &Artifact,
+    state: &EngineState,
+    now_ns: u64,
+) -> Result<std::result::Result<FlatOnlineBounds, OnlineBoundsUnavailable>> {
+    use OnlineBoundsUnavailable::*;
+
+    let Some(runtime) = artifact.joint.as_ref().filter(|j| j.rooted_window.is_some()) else {
+        return Ok(Err(OutsideRootedWindow));
+    };
+    if now_ns < artifact.time_origin_ns || now_ns >= artifact.expires_ns {
+        return Ok(Err(OutsideRootedWindow));
+    }
+    let time = artifact.model_time(now_ns)?;
+    if artifact.model_time(artifact.expires_ns)? != runtime.options.end {
+        return Err("flat online certificate requires the artifact's fixed T".into());
+    }
+    let (Some(installed), Some(posterior), Some(information)) = (
+        state.continuous.as_ref(),
+        state.continuous_joint.as_ref(),
+        state.continuous_state.as_ref(),
+    ) else {
+        return Ok(Err(UnboundRoot));
+    };
+    if state.clock_ns != now_ns
+        || state.continuous_time != Some(time)
+        || posterior.time != time
+        || information.mode != posterior.known_mode
+        || information.coordinates != posterior.known_coordinates
+        || state.check_model_available().is_err()
+        || installed.identity()?.0 != artifact.identity()?.0
+        || artifact.binding.mode_signatures.get(information.mode)
+            != Some(&artifact.execution_signature(state)?)
+    {
+        return Ok(Err(UnboundRoot));
+    }
+    let Some(authority_sha256) = artifact.flat_safe_authority(state, now_ns)? else {
+        return Ok(Err(MissingFlatAuthority));
+    };
+    let policy = JointExitPolicy {
+        kernel: artifact.joint_kernel(runtime),
+        artifact,
+        contract: artifact.validate_joint_exit_contract(runtime)?,
+        tails: None,
+    };
+    let flat = match residual::FlatSafeClosure::verify(&policy, posterior)? {
+        Ok(flat) => flat,
+        Err(reason) => return Ok(Err(Model(reason))),
+    };
+    // Rooted decisions admit only non-risk-adding actions; on this closure
+    // those are exactly command-free waits. The held flow can persist across
+    // an observation until a new decision commits. We cover every such flow,
+    // so the scheduler need not enforce a graph successor or review time.
+    // If it has to fall back, wait/query/cancel sweeps cannot trade from
+    // this flat account and a lawful reduce cannot open inventory. At T, g
+    // is already resolved, with no disposal command or tail to charge.
+    let held_flow = state.continuous_flow.clone();
+    let online_policy_lower = held_flow.as_deref()
+        .is_some_and(|flow| flat.covers_held_flow(flow))
+        .then_some(0.0);
+    Ok(Ok(FlatOnlineBounds {
+        policy_version: FLAT_CERTIFICATE_VERSION,
+        artifact_sha256: artifact.identity()?.0,
+        value_sha256: artifact.value_hash()?,
+        kernel_version: artifact.joint_kernel_version(runtime)?,
+        exit_version: policy.version()?,
+        posterior_sha256: controller::fingerprint(posterior)?,
+        authority_sha256,
+        engine_sequence: state.sequence,
+        checked_ns: now_ns,
+        terminal_ns: artifact.expires_ns,
+        held_flow,
+        reachable_modes: flat.reachable_modes(),
+        safe_policy_upper: 0.0,
+        online_policy_lower,
+    }))
+}
+
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
     if !maximum.is_finite() || !minimum.is_finite() || minimum <= 0.0 || minimum > maximum {
@@ -609,6 +725,9 @@ pub(super) fn decision(
     let certified_upper =
         |action: &qvi::SparseActionValue| certified_q.get(&action.id).copied().flatten();
 
+    // The flat online certificate is read-only, outside the durable
+    // Proposal construction. Replay recomputes historical proposals byte for
+    // byte, and the flat safe upper is not an unrestricted candidate Q upper.
     // Keep the full and restricted graph estimates for diagnostics, but
     // choose only roots that do not add risk. Even a positive model-local
     // lower with a clear graph and a lawful root does not bind later live

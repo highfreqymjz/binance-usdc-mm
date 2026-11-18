@@ -89,6 +89,8 @@ impl CoreBatch {
                             | "prediction_scored"
                             | "prediction_unscored"
                             | "prediction_invalidated"
+                            | "selected_action_prediction_frozen"
+                            | "selected_action_prediction_unavailable"
                     )
                 )
             })
@@ -99,7 +101,10 @@ impl CoreBatch {
         for record in &self.records {
             if record["kind"]
                 .as_str()
-                .is_some_and(|kind| kind.starts_with("prediction_"))
+                .is_some_and(|kind| {
+                    kind.starts_with("prediction_")
+                        || kind.starts_with("selected_action_prediction_")
+                })
             {
                 let seq = record["seq"]
                     .as_u64()
@@ -428,6 +433,11 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
             index.apply(&record)?;
             hash.update(&line);
             offset += n as u64;
+        }
+        if offset == 0 {
+            // rotate() can create a segment before its first batch is written.
+            // An empty file advances neither the cursor nor Core coverage.
+            continue;
         }
         index.cursor = Some(Cursor {
             file: path

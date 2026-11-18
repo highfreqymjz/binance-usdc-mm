@@ -1,5 +1,5 @@
-//! Exact endpoint disintegration on a restricted part of JointKernel.
-//! No likelihood is inferred from a control cubature node or its distance to a receipt.
+//! Measurement support for canonical receipts and restricted exact endpoints.
+//! No continuous likelihood is inferred from a control cubature node.
 use super::*;
 
 fn constant_field(field: &Affine, dimension: usize) -> Option<f64> {
@@ -15,6 +15,16 @@ const MAX_RECEIPT_AXES: usize = 16;
 
 fn unsupported() -> String {
     qvi::OUTSIDE_SUPPORT.into()
+}
+
+fn reset_axis_is(reset: &Reset, axis: usize, scale: f64, shift: f64) -> bool {
+    reset.scale.get(axis) == Some(&scale)
+        && reset.shift.get(axis) == Some(&shift)
+        && (reset.couplings.is_empty()
+            || reset
+                .couplings
+                .get(axis)
+                .is_some_and(|row| row.iter().all(|c| *c == 0.0)))
 }
 
 /// Log density of the endpoint of independent self-affine drifts driven by
@@ -134,8 +144,9 @@ impl JointKernel<'_> {
     /// Canonical coordinates contain rounded mark/reference atoms, reconstructed
     /// book features or local receipt ages. Source identity and receipt time do
     /// not certify simultaneous, exact measurement of a diffusion endpoint.
-    /// Preserve coordinate-free updates, duplicates and finite endpoint matching
-    /// for non-diffusive models, not continuous likelihoods from cubature hits.
+    /// In a potentially diffusive model, a fresh coordinate payload is only
+    /// supported here if it is redundant given the observed point reset.
+    /// Coordinate-free receipts and the finite non-diffusive contract are unchanged.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn condition_canonical_received_with_projection<F>(
         &self,
@@ -150,12 +161,7 @@ impl JointKernel<'_> {
     where
         F: FnOnce(&mut JointPosterior) -> Result<()>,
     {
-        if !observed.is_empty()
-            && !observation.identity().is_some_and(|id| {
-                prior.consumed.iter().any(|old| {
-                    old.source == id.source && old.epoch == id.epoch && old.sequence == id.sequence
-                })
-            })
+        let has_potential_diffusion = !observed.is_empty()
             && self.model.modes.iter().flat_map(|m| &m.flows).any(|f| {
                 let dim = self.model.dimension;
                 f.variance
@@ -171,19 +177,103 @@ impl JointKernel<'_> {
                             }
                             _ => true,
                         })
+            });
+        if has_potential_diffusion {
+            self.condition_received_with_coordinate_law(
+                prior,
+                flow,
+                observation,
+                time_origin_ns,
+                known_mode,
+                observed,
+                super::evolution::ReceivedCoordinateLaw::PointReset,
+                project,
+            )
+        } else {
+            self.condition_received_with_projection(
+                prior,
+                flow,
+                observation,
+                time_origin_ns,
+                known_mode,
+                observed,
+                project,
+            )
+        }
+    }
+
+    /// Given this mark, every possible pre-receipt state must yield the same
+    /// observed vector. Check the released reset rows, not the evolved atoms:
+    /// agreement of cubature endpoints alone cannot establish redundancy.
+    pub(super) fn validate_canonical_point_reset(
+        &self,
+        flow: &str,
+        observation: &JointObservation,
+        observed: &[(usize, f64)],
+    ) -> Result<()> {
+        let JointObservation::Other { label, .. } = observation else {
+            return Err(unsupported());
+        };
+        if observed_joint_label(label) != label || observed.is_empty() {
+            return Err(unsupported());
+        }
+        self.observation.allowed_axes(self.model)?;
+        let source_label = format!("other:{label}");
+        let source = self
+            .observation
+            .source_axes
+            .iter()
+            .find(|s| s.label == source_label)
+            .ok_or_else(unsupported)?;
+        let mut seen = std::collections::BTreeSet::new();
+        if observed.len() != source.axes.len()
+            || observed.iter().any(|(axis, value)| {
+                !value.is_finite()
+                    || !seen.insert(*axis)
+                    || !source.axes.contains(axis)
+                    || !self.observation.direct_axes.contains(axis)
+                    || self.model.truncated_axes.contains(axis)
             })
         {
-            return Err(qvi::OUTSIDE_SUPPORT.into());
+            return Err(unsupported());
         }
-        self.condition_received_with_projection(
-            prior,
-            flow,
-            observation,
-            time_origin_ns,
-            known_mode,
-            observed,
-            project,
-        )
+        let mut has_mark = false;
+        for (mode, spec) in self.model.modes.iter().enumerate() {
+            for f in spec.flows.iter().filter(|f| f.id == flow) {
+                for mark in f
+                    .observations
+                    .iter()
+                    .filter(|m| observed_joint_label(&m.label) == label)
+                {
+                    if f.scheduled.is_some()
+                        || self
+                            .law
+                            .events
+                            .iter()
+                            .any(|e| e.mode == mode && e.flow == flow && e.label == mark.label)
+                        || observed
+                            .iter()
+                            .any(|&(axis, value)| !reset_axis_is(&mark.reset, axis, 0.0, value))
+                    {
+                        return Err(unsupported());
+                    }
+                    has_mark = true;
+                }
+            }
+        }
+        // The production projection can apply authoritative local command
+        // phase resets after the receipt. Require all such rows to preserve
+        // the proved value, independently of the latent state.
+        if !has_mark
+            || self.law.local_execution.iter().any(|binding| {
+                observed
+                    .iter()
+                    .any(|&(axis, _)| !reset_axis_is(&binding.reset, axis, 1.0, 0.0))
+            })
+        {
+            return Err(unsupported());
+        }
+        Ok(())
     }
 
     /// Condition on one authoritative exact coordinate and its `Other` mark.
@@ -385,15 +475,9 @@ impl JointKernel<'_> {
                         .iter()
                         .any(|e| e.mode == mode && e.flow == flow && e.label == mark.label);
                     if observed_joint_label(&mark.label) == label
-                        && observed.iter().any(|&(axis, _)| {
-                            mark.reset.scale[axis] != 1.0
-                                || mark.reset.shift[axis] != 0.0
-                                || mark
-                                    .reset
-                                    .couplings
-                                    .get(axis)
-                                    .is_some_and(|row| row.iter().any(|c| *c != 0.0))
-                        })
+                        && observed
+                            .iter()
+                            .any(|&(axis, _)| !reset_axis_is(&mark.reset, axis, 1.0, 0.0))
                     {
                         return Err(unsupported());
                     }
