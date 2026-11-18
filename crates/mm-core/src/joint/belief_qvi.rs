@@ -21,6 +21,8 @@ mod path_risk;
 mod posterior;
 use posterior::{JointBranchMeasure, compact_joint_branches};
 mod theta;
+mod unnotified;
+pub use unnotified::UnnotifiedPublic;
 pub use alpha::JointAlphaChart;
 pub use theta::ThetaMeasure;
 use theta::positive_product;
@@ -2428,6 +2430,10 @@ pub struct JointBranch {
     /// coordinate is a point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covariance: Option<BranchCovariance>,
+    /// Poisson measure of pure public market events whose notification is
+    /// still in flight (`unnotified`), sorted by public label.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unnotified: Vec<UnnotifiedPublic>,
 }
 fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     let probabilities = theta.probabilities()?;
@@ -2988,6 +2994,7 @@ impl Model {
                 next_priority: execution.next_priority,
                 accrued_wealth: 0.0,
                 covariance: None,
+                unnotified: vec![],
             }],
             consumed: vec![],
             confirmed_fills: vec![],
@@ -3055,6 +3062,7 @@ impl Model {
             if !b.mass.is_finite() || b.mass <= 0.0 || !b.accrued_wealth.is_finite() {
                 return Err("invalid joint branch probability or wealth".into());
             }
+            b.validate_unnotified(self.hidden_states - 1, self.dimension)?;
             if let Some(covariance) = &b.covariance {
                 covariance.validate(self.hidden_states - 1, self.dimension)?;
                 if law.path_risk.is_some() {
@@ -3548,10 +3556,19 @@ impl Model {
             if !self.joint_mark_enabled(law, b, flow, &mark.label)? {
                 continue;
             }
+            // A pure public market event is absorbed by the branch's
+            // unnotified measure: its occurrence is not an exit.
+            if let Some(event) = law.events.iter().position(|e| {
+                e.mode == b.state.mode && e.flow == flow && e.label == mark.label
+            }) && self.pure_public(law, b, event, i)?.is_some()
+            {
+                continue;
+            }
             for rate in &mark.kernel[i] {
                 hazard += nonnegative_joint(rate.at(&b.state.coordinates)?)?;
             }
         }
+        hazard += self.unnotified_rate(law, b, i);
         for activation in law
             .command_activations
             .iter()
@@ -4020,7 +4037,7 @@ impl Model {
                 _ => Vec::new(),
             },
         );
-        self.accumulate_joint_silence(law, prior, flow, dt, end, &mut measure)?;
+        self.accumulate_joint_silence(law, prior, flow, dt, end, true, &mut measure)?;
         let mut result = prior.with_branches(measure.into_branches());
         result.time = end;
         Ok(result)
@@ -4033,6 +4050,7 @@ impl Model {
         flow: &str,
         dt: f64,
         end: f64,
+        observed_silence: bool,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
         for branch in &prior.branches {
@@ -4058,7 +4076,11 @@ impl Model {
                     continue;
                 }
                 let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
-                let hazard = self.joint_hazard(law, &source, flow, i)?;
+                let mut hazard = self.joint_hazard(law, &source, flow, i)?;
+                if !observed_silence {
+                    // Unseen deliveries of the unnotified measure are not exits.
+                    hazard -= self.unnotified_rate(law, &source, i);
+                }
                 let remaining = 1.0 - dt * hazard;
                 if !remaining.is_finite() || remaining < 0.0 {
                     return Err("joint propagation step exceeds positive generator bound".into());
@@ -4074,6 +4096,44 @@ impl Model {
                 if remaining > 0.0 {
                     let mut stay = advanced.clone();
                     stay.mass = positive_product(stay.mass, remaining)?;
+                    // Pure public market events occur inside the staying
+                    // branch (`unnotified`), then the in-flight notifications
+                    // depart at the public delivery rate.
+                    for (event, binding) in law
+                        .events
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.mode == source.state.mode && e.flow == flow)
+                    {
+                        if !self.joint_mark_enabled(law, &source, flow, &binding.label)? {
+                            continue;
+                        }
+                        let Some(pure) = self.pure_public(law, &source, event, i)? else {
+                            continue;
+                        };
+                        let mark = f
+                            .observations
+                            .iter()
+                            .find(|m| m.label == binding.label)
+                            .ok_or("physical mark missing")?;
+                        let rate =
+                            nonnegative_joint(mark.kernel[i][i].at(&source.state.coordinates)?)?;
+                        if rate > 0.0 {
+                            stay.unnotified_occur(&pure, dt * rate);
+                        }
+                    }
+                    let departed = dt
+                        * law.delivery.hypotheses[i]
+                            .public_rates
+                            .first()
+                            .copied()
+                            .unwrap_or(0.0);
+                    if !(0.0..=1.0).contains(&departed) {
+                        return Err(
+                            "joint propagation step exceeds positive generator bound".into()
+                        );
+                    }
+                    stay.unnotified_depart(departed, observed_silence);
                     measure.insert(stay)?;
                 }
                 for j in 0..self.hidden_states {
@@ -4101,6 +4161,9 @@ impl Model {
                     .filter(|(_, e)| e.mode == source.state.mode && e.flow == flow)
                 {
                     if !self.joint_mark_enabled(law, &source, flow, &binding.label)? {
+                        continue;
+                    }
+                    if self.pure_public(law, &source, event, i)?.is_some() {
                         continue;
                     }
                     let mark = f
@@ -4263,6 +4326,19 @@ impl Model {
     ) -> Result<Vec<JointBranch>> {
         let mut branches = Vec::new();
         for branch in &prior.branches {
+            // One notification out of the unnotified Poisson measure.
+            let mut arrived = branch.clone();
+            if let Some(mean) = arrived.unnotified_arrive(label) {
+                let weights: Vec<_> = law
+                    .delivery
+                    .hypotheses
+                    .iter()
+                    .map(|p| p.public_rates.first().copied().unwrap_or(0.0) * mean)
+                    .collect();
+                if let Some(next) = self.joint_reweight(&arrived, &weights)? {
+                    branches.push(next);
+                }
+            }
             for (k, pending) in branch.pending.iter().enumerate() {
                 if pending.public_received
                     || pending.public_lost
@@ -5655,6 +5731,25 @@ impl JointKernel<'_> {
             std::collections::BTreeMap::new();
         for branch in &state.branches {
             let probabilities = branch.theta.probabilities()?;
+            for label in branch.unnotified.iter().map(|u| u.label.as_str()) {
+                let mut arrived = branch.clone();
+                let Some(mean) = arrived.unnotified_arrive(label) else {
+                    continue;
+                };
+                let weights: Vec<_> = self
+                    .law
+                    .delivery
+                    .hypotheses
+                    .iter()
+                    .map(|p| p.public_rates.first().copied().unwrap_or(0.0) * mean)
+                    .collect();
+                if let Some(next) = self.model.joint_reweight(&arrived, &weights)? {
+                    groups
+                        .entry(format!("public:{label}"))
+                        .or_default()
+                        .push(next);
+                }
+            }
             for (k, pending) in branch.pending.iter().enumerate() {
                 if !pending.public_received && !pending.public_lost {
                     let weights: Vec<_> = self
@@ -6490,6 +6585,7 @@ impl JointKernel<'_> {
                 }
                 let drift_wealth = dt * f.wealth_rate[hidden].at(&source.state.coordinates)?;
                 mean.accrued_wealth += drift_wealth;
+                mean.unnotified_decay(f, dt);
                 // Linear-Gaussian coordinates advance by their exact moment
                 // equations and stay one branch (`gaussian`); a path-risk
                 // contract needs the per-atom enclosure of the cubature.
@@ -11404,7 +11500,7 @@ impl Model {
                 _ => Vec::new(),
             },
         );
-        self.accumulate_joint_silence(law, prior, flow, dt, end, &mut measure)?;
+        self.accumulate_joint_silence(law, prior, flow, dt, end, false, &mut measure)?;
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
             for (i, probability) in branch.theta.probabilities()?.iter().enumerate() {
