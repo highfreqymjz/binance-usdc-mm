@@ -481,7 +481,7 @@ impl RequestBudget {
         }
         let mut next = self.clone();
         next.advance(time)?;
-        if time.lower_ms < next.blocked_until_ms {
+        if time.lower_ms < next.blocked_until_ms || next.check_protected_headroom(time).is_err() {
             return Ok(0);
         }
         let mut count = u64::MAX;
@@ -502,13 +502,10 @@ impl RequestBudget {
                 count = count.min(tokens / cost);
             }
             for start in next.windows(key, time)? {
-                let used = next
-                    .usage
-                    .get(key)
-                    .and_then(|w| w.get(&start))
-                    .map(Usage::upper_bound)
-                    .transpose()?
-                    .unwrap_or(0);
+                let Some(usage) = next.usage.get(key).and_then(|w| w.get(&start)) else {
+                    return Ok(0);
+                };
+                let used = usage.upper_bound()?;
                 let capacity = next
                     .limits
                     .get(key)
@@ -1055,6 +1052,50 @@ mod observe_tests {
     fn used(name: &str, n: u64) -> BTreeMap<String, u64> {
         BTreeMap::from([(name.to_owned(), n)])
     }
+    #[test]
+    fn root_headroom_requires_a_baseline_in_every_possible_server_window() {
+        let mut budget = budget();
+        let current = TimeRange {
+            lower_ms: 9_900,
+            upper_ms: 9_900,
+        };
+        budget
+            .reconcile(
+                current,
+                &[
+                    CounterSnapshot {
+                        dimension: "x-mbx-order-count-10s".into(),
+                        window_start_ms: 0,
+                        used: 2,
+                    },
+                    CounterSnapshot {
+                        dimension: "x-mbx-used-weight-1m".into(),
+                        window_start_ms: 0,
+                        used: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        let policy = crate::input::AccountingTimePolicy {
+            uncertainty_ms: 2,
+            admission_ms: 70,
+            timeout_ms: 30,
+        };
+        let crossing = policy.range(9_990).unwrap();
+        assert_eq!(
+            crossing,
+            TimeRange {
+                lower_ms: 9_988,
+                upper_ms: 10_092
+            }
+        );
+        let costs = used("x-mbx-order-count-10s", 1);
+        assert_eq!(budget.admissible_count(&costs, current).unwrap(), 298);
+        assert_eq!(budget.admissible_count(&costs, crossing).unwrap(), 0);
+        assert!(!budget.admits_sequence(&[(&costs, Purpose::IncreaseRisk)], crossing));
+        assert!(budget.admits_sequence(&[(&costs, Purpose::Safety)], current));
+    }
+
     #[test]
     fn a_reported_counter_raises_every_window_the_response_may_fall_in() {
         let mut b = budget();

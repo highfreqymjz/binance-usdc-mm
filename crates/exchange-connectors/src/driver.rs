@@ -1077,18 +1077,13 @@ impl Driver {
             }
             return Ok(crate::session::Step::Progress);
         }
-        let lower = timestamp
-            .checked_sub(self.config.server_uncertainty_ms)
-            .ok_or("server interval underflow")?;
-        let upper = timestamp
-            .checked_add(self.config.server_uncertainty_ms)
-            .and_then(|t| t.checked_add(self.config.maximum_admission_ms))
-            .and_then(|t| t.checked_add(u64::try_from(self.client.timeout().as_millis()).ok()?))
-            .ok_or("server interval overflow")?;
-        let time = TimeRange {
-            lower_ms: lower,
-            upper_ms: upper,
+        let accounting_policy = mm_core::input::AccountingTimePolicy {
+            uncertainty_ms: self.config.server_uncertainty_ms,
+            admission_ms: self.config.maximum_admission_ms,
+            timeout_ms: u64::try_from(self.client.timeout().as_millis())
+                .map_err(|_| "write timeout overflow")?,
         };
+        let time = accounting_policy.range(timestamp)?;
         if self.bootstrap_proof.is_none() {
             let proof = crate::bootstrap::prepare(engine, &self.config.bootstrap, time)?;
             crate::bootstrap::commit(engine, &proof)?;
@@ -1519,19 +1514,43 @@ impl Driver {
         )?;
         match work {
             mm_core::engine::Work::Submit { command_id } => {
-                if (!allow_new_risk || !watchdog_ready || !protection_ready)
-                    && engine.state().commands.get(&command_id).is_some_and(|i| {
-                        matches!(
-                            i.command.action,
-                            mm_core::joint::control::Action::Post { .. }
-                                | mm_core::joint::control::Action::Amend { .. }
-                        )
-                    })
-                {
-                    return Ok(crate::session::Step::NeedsEvidence(
-                        mm_core::engine::Work::WaitUntil { at_ns: now },
-                    ));
-                }
+                let increases_risk = engine.state().commands.get(&command_id).is_some_and(|i| {
+                    matches!(
+                        i.command.action,
+                        mm_core::joint::control::Action::Post { .. }
+                            | mm_core::joint::control::Action::Amend { .. }
+                    )
+                });
+                let (timestamp, time) = if increases_risk {
+                    let send_clock_ns = self.clock.now_ns()?;
+                    let timestamp = u64::try_from(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_err(|_| "invalid server clock")?
+                            .as_millis(),
+                    )
+                    .map_err(|_| "server time overflow")?;
+                    let time = accounting_policy.range(timestamp)?;
+                    let state = engine.state();
+                    let endpoint = "/fapi/v1/time";
+                    let clock_covers_send = !state.authority_faults.contains_key(endpoint)
+                        && state
+                            .authority_sources
+                            .get(endpoint)
+                            .and_then(|proof| proof.request_accounting_range(send_clock_ns))
+                            .is_some_and(|range| {
+                                range.lower_ms <= time.lower_ms && time.upper_ms <= range.upper_ms
+                            });
+                    if !allow_new_risk || !watchdog_ready || !protection_ready || !clock_covers_send
+                    {
+                        return Ok(crate::session::Step::NeedsEvidence(
+                            mm_core::engine::Work::WaitUntil { at_ns: now },
+                        ));
+                    }
+                    (timestamp, time)
+                } else {
+                    (timestamp, time)
+                };
                 let options = DispatchOptions {
                     accounting_time: time,
                     maximum_admission_ns: self
