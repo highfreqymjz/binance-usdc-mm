@@ -19,9 +19,10 @@ use std::{
 
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
-/// Current serialized State schema identity. Checkpoints with any other
-/// version fail closed; no historical-state migrations or fallback decoding.
-pub const STATE_VERSION: u32 = 27;
+/// Current serialized State and replay-semantics identity. Version 28 rejects
+/// checkpoints produced before proposal replay semantics were versioned.
+/// Other versions fail closed; no historical-state migration is implied.
+pub const STATE_VERSION: u32 = 28;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -5669,6 +5670,15 @@ fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
 }
 /// Inverse of `wire`, given the state the event was applied to.
 fn unwire(state: Option<&State>, payload: &serde_json::Value) -> Result<Event> {
+    for event in ["ContinuousDecision", "ContinuousAssessment"] {
+        if let Some(body) = payload.get(event)
+            && body.get("proposal").is_some_and(|proposal| proposal.get("replay_version").is_none())
+        {
+            return Err(format!(
+                "{event} uses unversioned proposal replay semantics; recovery is refused"
+            ));
+        }
+    }
     if frame_ref(payload).is_some() {
         let mut payload = payload.clone();
         let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;

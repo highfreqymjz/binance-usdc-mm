@@ -1037,8 +1037,25 @@ impl ReadinessCertificate {
         .join("; ")
     }
 }
+/// Durable proposal recomputation contract, including online-bound reporting.
+pub const PROPOSAL_REPLAY_VERSION: u32 = 1;
+
+fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let version = u32::deserialize(deserializer)?;
+    if version != PROPOSAL_REPLAY_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported proposal replay version {version}; expected {PROPOSAL_REPLAY_VERSION}"
+        )));
+    }
+    Ok(version)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
+    #[serde(deserialize_with = "deserialize_proposal_replay_version")]
+    pub replay_version: u32,
     pub identity: Identity,
     pub artifact_hash: String,
     pub engine_sequence: u64,
@@ -3779,6 +3796,7 @@ impl Artifact {
             ));
         }
         Ok(Proposal {
+            replay_version: PROPOSAL_REPLAY_VERSION,
             identity: self.model.identity.clone(),
             artifact_hash,
             engine_sequence: state.sequence,
