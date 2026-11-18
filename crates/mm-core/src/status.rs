@@ -628,6 +628,7 @@ mod safety_invariants {
             authorized: ReadinessConclusion::Ready,
         };
         state.last_action_assessment = Some(Proposal {
+            replay_version: crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION,
             identity: artifact.model.identity.clone(),
             artifact_hash,
             engine_sequence: state.sequence,
