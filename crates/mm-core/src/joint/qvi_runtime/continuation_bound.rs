@@ -97,13 +97,11 @@ fn hawkes_term(
         (
             0.0,
             true,
-            [
-                Nonlinear::HawkesMark {
-                    parameters,
-                    memory_axes,
-                    ..
-                },
-            ],
+            [Nonlinear::HawkesMark {
+                parameters,
+                memory_axes,
+                ..
+            }],
         ) => Ok(Some((parameters, memory_axes))),
         _ if field
             .nonlinear
@@ -149,6 +147,8 @@ impl ContinuationBound {
         let mut memory_axes: Option<Vec<Vec<usize>>> = None;
         let mut mark_drift: Option<f64> = None;
         let mut mark_variance: Option<f64> = None;
+        let mut price_factors: Option<Vec<(f64, f64, f64, f64)>> = None;
+        let mut edge_drifts: [Option<(f64, f64)>; 2] = [None, None];
         let mut edges: [Option<(f64, f64)>; 2] = [None, None];
         let (mut price_coefficient, mut mark_coefficient, mut constant) = (0.0f64, 0.0f64, 0.0f64);
         let mut constant_abs = 0.0f64;
@@ -165,7 +165,7 @@ impl ContinuationBound {
             .law
             .catalog
             .iter()
-            .map(|m| m.inventory_lots.unsigned_abs() as f64)
+            .map(|m| (m.inventory_lots.unsigned_abs() as f64).next_up())
             .fold(0.0, f64::max);
         for (mi, mode) in model.modes.iter().enumerate() {
             let q_source = runtime
@@ -230,7 +230,8 @@ impl ContinuationBound {
                         return Err("continuation bound: a variance depends on prices".into());
                     }
                 }
-                let mut variances = [0.0f64; 3]; // mark, m − b, a − m
+                let mut variances = [Interval::point(0.0); 3]; // mark, m − b, a − m
+                let mut current_price_factors = Vec::new();
                 for factor in &flow.factors {
                     let loads_z = z.iter().any(|a| factor.loadings[*a] != 0.0);
                     if !loads_z {
@@ -257,11 +258,22 @@ impl ContinuationBound {
                         factor.loadings[bid_axis],
                         factor.loadings[ask_axis],
                     );
-                    variances[0] += var * lm * lm;
-                    variances[1] += var * (lm - lb) * (lm - lb);
-                    variances[2] += var * (la - lm) * (la - lm);
+                    current_price_factors.push((var, lm, lb, la));
+                    let mark = Interval::point(lm);
+                    let bid_edge = mark.sub(Interval::point(lb))?;
+                    let ask_edge = Interval::point(la).sub(mark)?;
+                    for (total, loading) in variances.iter_mut().zip([mark, bid_edge, ask_edge]) {
+                        *total = total.add(Interval::point(var).mul(loading.mul(loading)?)?)?;
+                    }
                 }
-                mark_variance = Some(same(mark_variance, variances[0], "mark variance")?);
+                if price_factors
+                    .as_ref()
+                    .is_some_and(|factors| *factors != current_price_factors)
+                {
+                    return Err("continuation bound: price factors differ between modes".into());
+                }
+                price_factors = Some(current_price_factors);
+                mark_variance = Some(same(mark_variance, variances[0].upper, "mark variance")?);
                 for (index, (axis, sign)) in
                     [(bid_axis, -1.0), (ask_axis, 1.0)].into_iter().enumerate()
                 {
@@ -280,9 +292,19 @@ impl ContinuationBound {
                             "continuation bound: a book edge is not OU toward the mark".into()
                         );
                     }
+                    let drift_identity = (field.intercept, kappa);
+                    if edge_drifts[index].is_some_and(|drift| drift != drift_identity) {
+                        return Err(
+                            "continuation bound: book edge drift differs between modes".into()
+                        );
+                    }
+                    edge_drifts[index] = Some(drift_identity);
                     // edge = sign·(price − mark): d edge = sign(c − μ) − κ edge.
-                    let theta = (sign * (field.intercept - mu) / kappa).abs();
-                    let entry = (theta.next_up(), variances[1 + index].sqrt().next_up());
+                    let theta = Interval::point(sign)
+                        .mul(Interval::point(field.intercept).sub(Interval::point(mu))?)?
+                        .div_positive(Interval::point(kappa))?;
+                    let theta_abs = theta.lower.abs().max(theta.upper.abs());
+                    let entry = (theta_abs, variances[1 + index].upper.sqrt().next_up());
                     if edges[index].is_some_and(|e| e != entry) {
                         return Err(
                             "continuation bound: book edge law differs between modes".into()
@@ -457,7 +479,7 @@ impl ContinuationBound {
                         "continuation bound: a template price is not best-price relative".into(),
                     );
                 }
-                offset = offset.max(price.offset_ticks.unsigned_abs() as f64);
+                offset = offset.max((price.offset_ticks.unsigned_abs() as f64).next_up());
             }
         }
         let parameters = parameters.ok_or("continuation bound: no Hawkes market law")?;
@@ -502,9 +524,11 @@ impl ContinuationBound {
         if !(m0 > 0.0) {
             return Err("continuation bound needs a positive mark".into());
         }
+        let bid_edge = Interval::point(m0).sub(Interval::point(coordinates[self.bid_axis]))?;
+        let ask_edge = Interval::point(coordinates[self.ask_axis]).sub(Interval::point(m0))?;
         let edge_now = [
-            (m0 - coordinates[self.bid_axis]).abs(),
-            (coordinates[self.ask_axis] - m0).abs(),
+            bid_edge.lower.abs().max(bid_edge.upper.abs()),
+            ask_edge.lower.abs().max(ask_edge.upper.abs()),
         ];
         // U3: E sup|edge| <= max(|e0|, |θ|) + 4σ√τ per side; E sup|ΔM| <= |μ|τ + 2σ_m√τ.
         let mut edge_sup = 0.0f64;
