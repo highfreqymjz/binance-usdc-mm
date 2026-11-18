@@ -30,16 +30,6 @@ pub fn sigmoid(x: f64) -> f64 {
         y / (1.0 + y)
     }
 }
-pub fn log_add(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let m = a.max(b);
-    m + ((a - m).exp() + (b - m).exp()).ln()
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FitOptions {

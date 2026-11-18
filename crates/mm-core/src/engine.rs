@@ -407,22 +407,6 @@ pub enum Event {
         execution_signature: String,
         now_ns: u64,
     },
-    ContinuousEvidence {
-        flow_id: String,
-        label: Option<String>,
-        received: Delivered,
-        options: crate::joint::belief_qvi::Propagation,
-        /// Required integer availability clock; `received.time` must denote
-        /// this same instant. Float-derived timestamps are not source evidence.
-        now_ns: u64,
-        /// Audit only, never an input: the log-likelihood of this batch as
-        /// the kernel computed it when it applied the event, written into
-        /// the journal record (`Engine::apply` fills it in). Replay
-        /// recomputes it into `State::continuous_likelihood` and ignores
-        /// this value. Callers pass None.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        log_likelihood: Option<f64>,
-    },
     ContinuousDecision {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
         delivered: Delivered,
@@ -1119,7 +1103,6 @@ impl State {
             return Err("joint evidence availability clock mismatch".into());
         }
         let artifact = self.continuous.clone().ok_or("joint artifact missing")?;
-        artifact.joint.as_ref().ok_or("joint law missing")?;
         if input.maximum_market_age_ns == 0 {
             return Err("joint evidence lacks bounded market freshness".into());
         }
@@ -1238,7 +1221,7 @@ impl State {
             .continuous
             .clone()
             .ok_or("joint action lacks artifact")?;
-        let runtime = artifact.joint.as_ref().ok_or("joint action lacks law")?;
+        let runtime = &artifact.joint;
         let signature = artifact.execution_signature(self)?;
         let known_mode = artifact
             .binding
@@ -1984,20 +1967,13 @@ impl State {
             if hash != &crate::joint::controller::fingerprint(&self.config.contract)? {
                 return Err("model money-contract identity does not match current contract".into());
             }
-        } else if artifact.joint.is_some() {
+        } else {
             return Err("joint model lacks authoritative money-contract identity".into());
         }
-        if artifact
-            .joint
-            .as_ref()
-            .is_some_and(|joint| joint.price_atoms_per_tick != self.config.contract.units().tick)
-        {
+        if artifact.joint.price_atoms_per_tick != self.config.contract.units().tick {
             return Err("joint observation price units do not match current contract".into());
         }
-        if let Some(wealth) = artifact
-            .joint
-            .as_ref()
-            .and_then(|joint| joint.mark_wealth.as_ref())
+        if let Some(wealth) = artifact.joint.mark_wealth.as_ref()
         {
             let units = self.config.contract.units();
             let expected = self.config.contract.notional(units.tick, units.lot)? as f64
@@ -2006,10 +1982,7 @@ impl State {
                 return Err("joint mark wealth units do not match current contract".into());
             }
         }
-        if let Some(risk) = artifact
-            .joint
-            .as_ref()
-            .and_then(|joint| joint.law.path_risk.as_ref())
+        if let Some(risk) = artifact.joint.law.path_risk.as_ref()
         {
             risk.validate()?;
             if risk.time_origin_ns != artifact.time_origin_ns
@@ -2035,8 +2008,7 @@ impl State {
                 }
             }
         }
-        if artifact.joint.is_some()
-            && let Some(approved) = &self.config.mandate.exit_policy
+        if let Some(approved) = &self.config.mandate.exit_policy
             && approved != &artifact.approved_exit_policy_identity()?
         {
             return Err(
@@ -2999,7 +2971,7 @@ impl State {
                 (self.continuous.clone(), self.continuous_joint.as_ref())
         {
             let update = (|| -> Result<Option<(crate::joint::belief_qvi::JointPosterior, crate::joint::qvi::State)>> {
-                let law = &artifact.joint.as_ref().ok_or("joint lifecycle law missing")?.law;
+                let law = &&artifact.joint.law;
                 let mode = law.catalog.get(prior.known_mode).ok_or("joint lifecycle mode missing")?;
                 let changed = mode.commands.len() != prior.known_commands.len()
                     || mode.commands.iter().zip(&prior.known_commands).any(|(catalog, known)| {
@@ -3041,12 +3013,10 @@ impl State {
             || matches!(
                 event,
                 Event::ObservedPrior { .. }
-                    | Event::ContinuousEvidence { .. }
                     | Event::JointEvidence { .. }
                     | Event::ReactivateContinuous { .. }
                     | Event::ReplaceObservedModel { .. }
             )
-            || matches!(event, Event::EvidenceFrame(frame) if frame.continuous.is_some())
             || matches!(event, Event::EvidenceApplied { joint: Some(_), .. });
         if filtered
             && self.model_fault.is_none()
@@ -3517,7 +3487,6 @@ impl State {
                 }
                 if *applied_ns < self.clock_ns
                     || frame.receive_ns > *applied_ns
-                    || frame.continuous.is_some()
                     || frame.delivered.is_some()
                 {
                     return Err("invalid evidence apply clock or embedded model update".into());
@@ -3749,30 +3718,6 @@ impl State {
                                 .into(),
                         now_ns: frame.receive_ns,
                     })?;
-                }
-                if let Some(observation) = &frame.continuous {
-                    let update = self.apply_inner(&Event::ContinuousEvidence {
-                        flow_id: observation.flow_id.clone(),
-                        label: observation.label.clone(),
-                        received: frame
-                            .delivered
-                            .as_ref()
-                            .ok_or("missing delivered observation")?
-                            .clone(),
-                        options: observation.options.clone(),
-                        now_ns: frame.receive_ns,
-                        log_likelihood: None,
-                    });
-                    if let Err(reason) = update {
-                        // Real fills/cash/book facts cannot be rolled back because
-                        // a statistical model does not support the new observation.
-                        self.model_fault = Some(reason);
-                        self.halted.insert("model_observation_unsupported".into());
-                        if let Some(health) = &mut self.health {
-                            health.strategy_valid_until_ns = frame.receive_ns;
-                        }
-                        self.safety.health = None;
-                    }
                 }
                 self.source_receive_ns
                     .insert(frame.source.clone(), frame.receive_ns);
@@ -4037,15 +3982,9 @@ impl State {
                         .same_market_rules(&current.model.identity)
                     || artifact.value_terminal_time()? != current.value_terminal_time()?
                     || crate::joint::controller::fingerprint(
-                        &artifact
-                            .joint
-                            .as_ref()
-                            .and_then(|runtime| runtime.exit.as_ref()),
+                        &artifact.joint.exit.as_ref(),
                     )? != crate::joint::controller::fingerprint(
-                        &current
-                            .joint
-                            .as_ref()
-                            .and_then(|runtime| runtime.exit.as_ref()),
+                        &current.joint.exit.as_ref(),
                     )?
                     || artifact.model.modes.len() != current.model.modes.len()
                     || crate::joint::controller::fingerprint(
@@ -4075,19 +4014,12 @@ impl State {
                                     | CommandStatus::Unknown
                             )
                         }))
-                        && (artifact.joint.is_none() || refiltered.joint.is_none()))
+                        && refiltered.joint.is_none())
                 {
                     return Err(
                         "model replacement requires the installed lineage, unchanged T/g and risk contract, and reconstructed joint execution state"
                             .into(),
                     );
-                }
-                if artifact.joint.is_none() {
-                    artifact.model.probabilities(&refiltered.information)?;
-                    artifact
-                        .dense_value()?
-                        .domain
-                        .weights(&refiltered.information)?;
                 }
                 let received = refiltered.received.as_ref();
                 let sources = &refiltered.filtered_sources;
@@ -4117,13 +4049,6 @@ impl State {
                 }
                 self.check_delivered_in_clock(received, *now_ns, artifact.time_origin_ns)?;
                 artifact.check_received(self, &refiltered.information, received)?;
-                if artifact.joint.is_none() {
-                    artifact.dense_value()?.value(
-                        refiltered.model_time,
-                        &refiltered.information,
-                        &artifact.value_model_version()?,
-                    )?;
-                }
                 if !artifact
                     .model
                     .modes
@@ -4148,8 +4073,9 @@ impl State {
                 }
                 // Atomic: the new model and its refiltered posterior; orders,
                 // account, WAL, residual ledger and resources are untouched.
-                match (&artifact.joint, &refiltered.joint) {
-                    (Some(runtime), Some(posterior)) => {
+                match &refiltered.joint {
+                    Some(posterior) => {
+                        let runtime = &artifact.joint;
                         artifact
                             .model
                             .validate_live_joint(&runtime.law, posterior)?;
@@ -4165,8 +4091,7 @@ impl State {
                             );
                         }
                     }
-                    (None, None) => {}
-                    _ => return Err("model replacement drops or invents joint state".into()),
+                    None => return Err("model replacement drops the joint state".into()),
                 }
                 self.continuous = Some(Arc::from(artifact.clone()));
                 self.continuous_joint = refiltered.joint.clone();
@@ -4208,15 +4133,6 @@ impl State {
                 {
                     return Err("observed prior model identity or expiry mismatch".into());
                 }
-                if artifact.joint.is_none() {
-                    artifact.model.probabilities(initial)?;
-                    artifact.dense_value()?.domain.weights(initial)?;
-                    artifact.dense_value()?.value(
-                        received.time,
-                        initial,
-                        &artifact.value_model_version()?,
-                    )?;
-                }
                 artifact.check_received(self, initial, received)?;
                 let active_flow = flow_id.clone();
                 if !artifact
@@ -4238,11 +4154,8 @@ impl State {
                     }
                 }
                 self.continuous_state = Some((**initial).clone());
-                self.continuous_joint = if artifact.joint.is_some() {
-                    Some(artifact.joint_initialize(self, initial, received.time)?)
-                } else {
-                    None
-                };
+                self.continuous_joint =
+                    Some(artifact.joint_initialize(self, initial, received.time)?);
                 self.continuous_time = Some(received.time);
                 self.continuous_flow = Some(active_flow);
                 self.continuous_sources = Some(FilteredSources {
@@ -4343,15 +4256,6 @@ impl State {
                 {
                     return Err("statistical reactivation clock/resource mismatch".into());
                 }
-                if artifact.joint.is_none() {
-                    artifact.model.probabilities(information)?;
-                    artifact.dense_value()?.domain.weights(information)?;
-                    artifact.dense_value()?.value(
-                        *model_time,
-                        information,
-                        &artifact.value_model_version()?,
-                    )?;
-                }
                 if !artifact
                     .model
                     .modes
@@ -4393,8 +4297,9 @@ impl State {
                 {
                     return Err("statistical reactivation precedes execution reconciliation".into());
                 }
-                match (&artifact.joint, joint) {
-                    (Some(runtime), Some(posterior)) => {
+                match joint {
+                    Some(posterior) => {
+                        let runtime = &artifact.joint;
                         artifact
                             .model
                             .validate_live_joint(&runtime.law, posterior)?;
@@ -4409,8 +4314,7 @@ impl State {
                             );
                         }
                     }
-                    (None, None) => {}
-                    _ => return Err("reactivation loses or invents joint posterior".into()),
+                    None => return Err("reactivation loses the joint posterior".into()),
                 }
                 self.continuous_joint = joint.as_deref().cloned();
                 self.continuous_state = Some((**information).clone());
@@ -4424,121 +4328,6 @@ impl State {
                 self.retained_continuous = None;
                 self.model_unavailable = None;
                 self.last_continuous = None;
-            }
-            Event::ContinuousEvidence {
-                flow_id,
-                label,
-                received,
-                options,
-                now_ns,
-                ..
-            } => {
-                self.check_model_available()?;
-                let now = *now_ns;
-                self.clock(now)?;
-                self.check_delivered(received, now)?;
-                let artifact = self.continuous.as_ref().ok_or("continuous model missing")?;
-                if artifact.joint.is_some() {
-                    return Err(
-                        "joint model requires the canonical joint observation contract".into(),
-                    );
-                }
-                let initial = self
-                    .continuous_state
-                    .as_ref()
-                    .ok_or("continuous filter not initialized")?;
-                let start = self
-                    .continuous_time
-                    .ok_or("continuous filter clock missing")?;
-                if self.continuous_flow.as_deref() != Some(flow_id.as_str()) {
-                    return Err("observation is conditioned on a different active flow".into());
-                }
-                // A scheduled batch law counts labelled batches: its clock is
-                // the last batch receipt, not the last evidence or decision,
-                // and side evidence (no label) carries no batch step.
-                let scheduled = artifact
-                    .model
-                    .modes
-                    .get(initial.mode)
-                    .and_then(|m| m.flows.iter().find(|f| &f.id == flow_id))
-                    .is_some_and(|f| f.scheduled.is_some());
-                if !crate::joint::belief_qvi::evidence_step(
-                    start,
-                    received.time,
-                    label.as_deref(),
-                    scheduled,
-                )? {
-                    return Err("zero-length evidence interval without an event".into());
-                }
-                let (next, log_likelihood) = match (scheduled, label.as_deref()) {
-                    (true, None) => (initial.clone(), 0.0),
-                    (true, Some(label)) => {
-                        let batch_start = self
-                            .continuous_batch_time
-                            .ok_or("scheduled batch clock missing")?;
-                        artifact.propagation_model().receive(
-                            initial,
-                            flow_id,
-                            batch_start,
-                            received.time,
-                            Some(label),
-                            options,
-                        )?
-                    }
-                    (false, label) => artifact.propagation_model().receive(
-                        initial,
-                        flow_id,
-                        start,
-                        received.time,
-                        label,
-                        options,
-                    )?,
-                };
-                if !log_likelihood.is_finite() {
-                    return Err("nonfinite evidence log-likelihood".into());
-                }
-                let (batches, previous_cumulative) = self
-                    .continuous_likelihood
-                    .as_ref()
-                    .map_or((0, 0.0), |r| (r.batches, r.cumulative));
-                let cumulative = previous_cumulative + log_likelihood;
-                if !cumulative.is_finite() {
-                    return Err("nonfinite cumulative evidence log-likelihood".into());
-                }
-                let batches = batches.checked_add(1).ok_or("evidence counter overflow")?;
-                let batch_time = if label.is_some() {
-                    Some(received.time)
-                } else {
-                    self.continuous_batch_time
-                };
-                // Observation contract before support: the released value axes
-                // bound the received state, not the model's own prediction.
-                let next = artifact.condition(self, &next, received)?;
-                artifact.dense_value()?.domain.weights(&next)?;
-                artifact.check_received(self, &next, received)?;
-                self.continuous_resources = artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .map(|b| next.coordinates[b.axis])
-                    .collect();
-                self.continuous_state = Some(next);
-                self.continuous_time = Some(received.time);
-                self.continuous_flow = Some(flow_id.clone());
-                self.continuous_sources = Some(FilteredSources {
-                    core_sequence: self.sequence,
-                    source_sequences: self.source_sequences.clone(),
-                    public_sources: self.public_sources.clone(),
-                });
-                self.continuous_batch_time = batch_time;
-                self.continuous_likelihood = Some(LikelihoodRecord {
-                    time: received.time,
-                    flow_id: flow_id.clone(),
-                    label: label.clone(),
-                    log_likelihood,
-                    batches,
-                    cumulative,
-                });
             }
             Event::ContinuousDecision {
                 proposal,
@@ -4610,20 +4399,6 @@ impl State {
                     let mut posterior = posterior.clone();
                     artifact.model.set_known_projection(&mut posterior, &next)?;
                     self.continuous_joint = Some(posterior);
-                } else if let crate::joint::qvi::Choice::Intervene(id) = &proposal.decision.choice {
-                    use crate::joint::qvi::InformationModel;
-                    let intervention = artifact
-                        .model
-                        .interventions(delivered.time, &next)?
-                        .into_iter()
-                        .find(|a| &a.id == id)
-                        .ok_or("missing selected intervention")?;
-                    if intervention.outcomes.len() != 1 || intervention.outcomes[0].0 != 1.0 {
-                        return Err(
-                            "command submission cannot observe a latent random outcome".into()
-                        );
-                    }
-                    next = intervention.outcomes[0].1.clone();
                 }
                 self.continuous_resources = artifact
                     .model
@@ -6035,7 +5810,7 @@ impl Engine {
                 let records = if let (Some(before), Some(event), Some(after)) =
                     (before.as_ref(), event.as_ref(), replay.state.as_ref())
                 {
-                    crate::learning::records(before, event, after, &mut pending)
+                    crate::learning::records_at(before, event, after, &mut pending, row.sequence)
                 } else {
                     Vec::new()
                 };
@@ -6613,7 +6388,10 @@ impl Engine {
                     }
                     if time < received.time {
                         let flow = context.continuous_flow.clone().ok_or("refilter lost its flow")?;
-                        if context.continuous_joint.is_some() {
+                        if context.continuous_joint.is_none() {
+                            return Err("refilter lost its joint posterior".into());
+                        }
+                        {
                             let coverage_complete = context.system_health.as_ref().is_some_and(|h| {
                                 h.book.is_healthy(*replacement_ns) && h.trade.is_healthy(*replacement_ns)
                                     && (context.orders.values().all(|o| o.order.terminal)
@@ -6624,11 +6402,6 @@ impl Engine {
                                     receive_ns: *replacement_ns, coverage_complete,
                                 }, flow_id: flow, support: support.clone(), maximum_market_age_ns,
                             }, *replacement_ns)?;
-                        } else {
-                            context.apply_inner(&Event::ContinuousEvidence {
-                                flow_id: flow, label: None, received: received.clone(),
-                                options: support.propagation(), now_ns: *replacement_ns, log_likelihood: None,
-                            })?;
                         }
                         evidence_records += 1;
                     }
@@ -6647,7 +6420,7 @@ impl Engine {
                 Event::Prepare { .. } | Event::SafeExit { .. } => {
                     Err("refilter history contains a safety action without a joint intervention contract".into())
                 }
-                Event::ContinuousEvidence { .. } | Event::JointEvidence { .. } => {
+                Event::JointEvidence { .. } => {
                     context.apply_inner(event)?;
                     *filter = context;
                     last_sequence = sequence;
@@ -6729,14 +6502,7 @@ impl Engine {
                     now_ns,
                 )?;
             } else {
-                context.apply_inner(&Event::ContinuousEvidence {
-                    flow_id,
-                    label: None,
-                    received: current_received.clone(),
-                    options: support.propagation(),
-                    now_ns,
-                    log_likelihood: None,
-                })?;
+                return Err("refilter lost its joint posterior".into());
             }
             filter = context;
         }
@@ -6967,8 +6733,7 @@ impl Engine {
                 | Event::Ticker(_)
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
-                | Event::HealthSystem { .. }
-                | Event::ContinuousEvidence { .. } => true,
+                | Event::HealthSystem { .. } => true,
                 // Account-query bookkeeping (recovery reads): reads cannot
                 // change venue state, a restarted budget is not ready until
                 // its windows roll over (`RequestBudget::after_restart`), and
@@ -7037,8 +6802,7 @@ impl Engine {
             | Event::HistoricalPublicTrade(_)
             | Event::Ticker(_)
             | Event::BookSnapshot(_)
-            | Event::BookDelta(_)
-            | Event::ContinuousEvidence { .. } => Class::Routine,
+            | Event::BookDelta(_) => Class::Routine,
             _ => Class::Safety,
         }
     }
@@ -7059,29 +6823,6 @@ impl Engine {
         check_refilter_boundary(&event, self.journal.head().0)?;
         let mut next = self.state.clone();
         next.apply_inner(&event)?;
-        // The journal record of an evidence event carries the
-        // log-likelihood the kernel just computed (audit, not an input).
-        let event = match event {
-            Event::ContinuousEvidence {
-                flow_id,
-                label,
-                received,
-                options,
-                now_ns,
-                ..
-            } => Event::ContinuousEvidence {
-                flow_id,
-                label,
-                received,
-                options,
-                now_ns,
-                log_likelihood: next
-                    .continuous_likelihood
-                    .as_ref()
-                    .map(|r| r.log_likelihood),
-            },
-            event => event,
-        };
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), &event)?;
         let sequence = if self.deferrable(&event) {
@@ -7092,7 +6833,8 @@ impl Engine {
         // Keep the committed account fact even if the evidence outbox is
         // exhausted. A separate durable halt makes any omitted learning
         // records explicit and stops new risk while protection can continue.
-        let records = crate::learning::records(&self.state, &event, &next, &mut self.markouts);
+        let records =
+            crate::learning::records_at(&self.state, &event, &next, &mut self.markouts, sequence);
         let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
         let evidence_gap =
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
@@ -7125,22 +6867,6 @@ impl Engine {
         })?;
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(self.state.commands[&command_id].command.clone())
-    }
-    #[cfg(feature = "offline-model-tools")]
-    pub fn compile_continuous(
-        &mut self,
-        program: &crate::joint::compile::Program,
-        risk_resources: Vec<f64>,
-    ) -> Result<crate::joint::compile::Compiled> {
-        if !program
-            .identity
-            .same_market_rules(&self.state.config.contract.identity)
-        {
-            return Err("compiler program account/product identity mismatch".into());
-        }
-        let compiled = program.compile()?;
-        self.install_continuous(compiled.artifact.clone(), risk_resources)?;
-        Ok(compiled)
     }
     pub fn install_continuous(
         &mut self,
@@ -7949,45 +7675,7 @@ mod learning_tests;
 mod wire_tests {
     use super::*;
 
-    #[test]
-    fn immutable_artifact_clone_preserves_checkpoint_and_hash_identity() {
-        let mut state = state();
-        let (artifact, _) = crate::joint::qvi_runtime::runtime_invariants::terminal_fixture();
-        state.continuous = Some(Arc::new(artifact));
-        let copy = state.clone();
-        let artifact = state.continuous.as_ref().unwrap();
-        assert!(Arc::ptr_eq(artifact, copy.continuous.as_ref().unwrap()));
-        assert_eq!(
-            crate::joint::controller::fingerprint(artifact).unwrap(),
-            crate::joint::controller::fingerprint(artifact.as_ref()).unwrap()
-        );
-        let encoded = crate::checkpoint::encode(&state, state.sequence, [7; 32]).unwrap();
-        let (_, decoded) = crate::checkpoint::decode_checked(&encoded).unwrap();
-        assert_eq!(
-            crate::checkpoint::digest(&state).unwrap(),
-            crate::checkpoint::digest(&decoded).unwrap()
-        );
-        assert_eq!(
-            crate::joint::controller::fingerprint(artifact).unwrap(),
-            crate::joint::controller::fingerprint(decoded.continuous.as_ref().unwrap()).unwrap()
-        );
-    }
 
-    #[test]
-    fn risk_send_deadline_respects_fixed_terminal_time_and_expiry() {
-        let mut state = state();
-        let (mut artifact, _) = crate::joint::qvi_runtime::runtime_invariants::terminal_fixture();
-        artifact.joint.as_mut().unwrap().options.end = 0.25;
-        artifact.expires_ns = 300_000_000;
-        state.continuous = Some(Arc::new(artifact));
-        assert!(state.risk_send_deadline_ns().is_err());
-        Arc::make_mut(state.continuous.as_mut().unwrap()).expires_ns = 250_000_000;
-        assert_eq!(state.risk_send_deadline_ns().unwrap(), 250_000_000);
-        Arc::make_mut(state.continuous.as_mut().unwrap()).expires_ns = 200_000_000;
-        assert!(state.risk_send_deadline_ns().is_err());
-        state.continuous = None;
-        assert!(state.risk_send_deadline_ns().is_err());
-    }
     use crate::{facts, input::Fact, input::Frame};
 
     fn state() -> State {
@@ -8109,7 +7797,6 @@ mod wire_tests {
                 Fact::BookInvalid("gap".into()),
             ],
             delivered: None,
-            continuous: None,
         }
     }
     fn applied(frame: Frame) -> Event {

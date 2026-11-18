@@ -65,6 +65,10 @@ type Verification<T> = Result<std::result::Result<T, Unavailable>>;
 /// coordinate motion need no rate/first-arrival approximation when none can
 /// change exposure, produce a claim or move wealth.
 pub(super) struct FlatSafeClosure {
+    #[expect(
+        dead_code,
+        reason = "#110: the online held-flow closure has no consumer wired yet"
+    )]
     online_flows: Option<BTreeSet<String>>,
     modes: usize,
 }
@@ -78,7 +82,7 @@ impl FlatSafeClosure {
 
         let artifact = policy.artifact;
         let kernel = &policy.kernel;
-        let runtime = artifact.joint.as_ref().ok_or("joint runtime missing")?;
+        let runtime = &artifact.joint;
         if kernel.law.path_risk.is_some()
             || !kernel.model.risk_budgets.is_empty()
             || !policy.resolved(rooted)?
@@ -173,12 +177,17 @@ impl FlatSafeClosure {
         }))
     }
 
-    pub(super) fn covers_held_flow(&self, id: &str) -> bool {
-        self.online_flows.as_ref().is_some_and(|flows| flows.contains(id))
-    }
 
     pub(super) fn reachable_modes(&self) -> usize {
         self.modes
+    }
+
+    #[expect(
+        dead_code,
+        reason = "#110: the online held-flow closure has no consumer wired yet"
+    )]
+    pub(super) fn covers_held_flow(&self, id: &str) -> bool {
+        self.online_flows.as_ref().is_some_and(|flows| flows.contains(id))
     }
 }
 
@@ -201,9 +210,7 @@ impl<'a> FiniteResidualDomain<'a> {
         if start_ns >= artifact.expires_ns {
             return Ok(Err(Unavailable::OutsideOperatingWindow));
         }
-        let Some(runtime) = &artifact.joint else {
-            return Ok(Err(Unavailable::UnsupportedDomain));
-        };
+        let runtime = &artifact.joint;
         if root.time != artifact.model_time(start_ns)?
             || artifact.model_time(artifact.expires_ns)? != runtime.options.end
         {
@@ -251,7 +258,6 @@ impl<'a> FiniteResidualDomain<'a> {
             kernel: artifact.joint_kernel(runtime),
             artifact,
             contract: artifact.validate_joint_exit_contract(runtime)?,
-            tails: None,
         };
         policy.kernel.validate_state(root.time, root)?;
         if !policy.resolved(root)? && policy.contract.tail.is_none() {

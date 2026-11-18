@@ -106,9 +106,11 @@ impl CoreBatch {
                         || kind.starts_with("selected_action_prediction_")
                 })
             {
-                let seq = record["seq"]
+                // The canonical WAL sequence of the record's event, not the
+                // Core state sequence in `seq` (several steps per WAL record).
+                let seq = record["wal_seq"]
                     .as_u64()
-                    .ok_or("prediction record lacks Core sequence")?;
+                    .ok_or("prediction record lacks its canonical WAL sequence")?;
                 if seq == 0
                     || seq > self.through.sequence
                     || seq < previous
@@ -452,6 +454,7 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
     index.validate()?;
     Ok(index)
 }
+#[cfg(any(feature = "offline-tools", test))]
 /// Validate complete batch lineage while exposing its semantic records to
 /// read-only reports. A repeated identical batch contributes no second copy.
 #[derive(Default)]
@@ -459,6 +462,7 @@ pub(crate) struct BatchReader {
     watermark: Option<CoreWatermark>,
     last_sha256: Option<String>,
 }
+#[cfg(any(feature = "offline-tools", test))]
 impl BatchReader {
     pub(crate) fn records(&mut self, record: serde_json::Value) -> Result<Vec<serde_json::Value>> {
         let batch: CoreBatch = serde_json::from_value(record).map_err(|e| e.to_string())?;
@@ -476,6 +480,7 @@ impl BatchReader {
         Ok(batch.records)
     }
 }
+#[cfg(any(feature = "offline-tools", test))]
 /// Bounded, read-only traversal of the retained learning archive. Each file is
 /// read only through its observed length; batch identity/lineage is checked
 /// before any semantic record is exposed. No pending index is trusted as data.
@@ -488,6 +493,7 @@ pub(crate) struct RecordReader {
     hash: Sha256,
     total_bytes: u64,
 }
+#[cfg(any(feature = "offline-tools", test))]
 impl RecordReader {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
         let paths = files(directory)?;
@@ -789,7 +795,7 @@ mod tests {
     fn prediction_records_must_be_inside_their_committed_core_interval() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().into(), 1).unwrap();
-        let record = json!({"kind":"prediction_unscored","seq":2,"reason":"no_prior"});
+        let record = json!({"kind":"prediction_unscored","seq":2,"wal_seq":2,"reason":"no_prior"});
         assert!(
             store
                 .append_through(&[record], None, &watermark(1))

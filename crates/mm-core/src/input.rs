@@ -4,7 +4,7 @@ use crate::{
     Result,
     engine::{AccountHealth, Receipt},
     facts,
-    joint::{belief_qvi::Propagation, control::Delivered, controller::Identity},
+    joint::{control::Delivered, controller::Identity},
     ledger::Trade,
     request_budget,
 };
@@ -504,12 +504,6 @@ impl PublicCursor {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContinuousObservation {
-    pub flow_id: String,
-    pub label: Option<String>,
-    pub options: Propagation,
-}
 /// The same released joint law consumes this frame after its real facts have
 /// applied, within the same Core transaction and durable WAL record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,7 +532,6 @@ pub struct Frame {
     pub evidence_hash: String,
     pub facts: Vec<Fact>,
     pub delivered: Option<Delivered>,
-    pub continuous: Option<ContinuousObservation>,
 }
 impl Frame {
     pub fn validate(&self, maximum_facts: usize) -> Result<()> {
@@ -550,7 +543,6 @@ impl Frame {
             || self.evidence_hash.len() != 64
             || !self.evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
             || self.facts.len() > maximum_facts
-            || self.continuous.is_some() && self.delivered.is_none()
         {
             return Err("invalid normalized evidence frame".into());
         }

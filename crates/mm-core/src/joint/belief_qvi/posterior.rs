@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 // Atom iteration and the representative of proportional theta measures affect
 // numerical replay and persisted value artifacts, even with no wire change.
-pub(super) const KEY_VERSION: &str = "joint-posterior-key-v1";
+pub(super) const KEY_VERSION: &str = "joint-posterior-key-v2-gaussian";
 
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalKey {
@@ -13,6 +13,10 @@ struct PhysicalKey {
     coordinates: Vec<u64>,
     theta: Vec<(u64, i32)>,
     wealth: u64,
+    /// Axes and exact bits of the conditional covariance; empty for a point.
+    covariance: Vec<u64>,
+    /// Exact unnotified public measure: label, mean bits, contributions.
+    unnotified: Vec<(String, u64, Vec<(usize, u64)>)>,
 }
 
 /// Borrow the ordered execution/risk context, excluding only diagnostics.
@@ -117,16 +121,157 @@ pub(super) struct JointBranchMeasure {
     physical_key: PhysicalKey,
     len: usize,
     maximum: usize,
+    /// Coordinates a moment-preserving merge may average (`gaussian`).
+    /// Empty: distinct branches are never merged.
+    moment_axes: Vec<usize>,
 }
 impl JointBranchMeasure {
     pub(super) fn new(maximum: usize) -> Self {
+        Self::with_moment_axes(maximum, Vec::new())
+    }
+    pub(super) fn with_moment_axes(maximum: usize, moment_axes: Vec<usize>) -> Self {
         Self {
             contexts: BTreeMap::new(),
             context_key: Vec::new(),
             physical_key: PhysicalKey::default(),
             len: 0,
             maximum,
+            moment_axes,
         }
+    }
+
+    /// At capacity: replace the branches that share one discrete context
+    /// (pending notifications, orders, commands, mode, theta ray, path-risk
+    /// absence and every non-moment coordinate) by one branch with their
+    /// total mass, mass-weighted mean and wealth, and the covariance
+    /// Σ wᵢ (Pᵢ + (xᵢ − m)(xᵢ − m)ᵀ). No mass and no pending event is
+    /// dropped; the first two moments of the group are exact. The shape of
+    /// the mixture inside a context is projected on those moments, and the
+    /// correlation of wealth with the averaged coordinates is not kept.
+    fn collapse(&mut self) -> Result<bool> {
+        let before = self.len;
+        let axes = std::mem::take(&mut self.moment_axes);
+        let mut parts: BTreeMap<(Vec<u8>, usize, Vec<(u64, i32)>, Vec<u64>), Vec<JointBranch>> =
+            BTreeMap::new();
+        let mut single = Vec::new();
+        for (context, group) in std::mem::take(&mut self.contexts) {
+            for (key, (mut branch, correction)) in group {
+                // Fold the compensated low-order mass in, as `into_branches`.
+                branch.mass += correction;
+                if branch.path_risk.is_some() {
+                    single.push(branch);
+                    continue;
+                }
+                let fixed = key
+                    .coordinates
+                    .iter()
+                    .enumerate()
+                    .filter(|(axis, _)| !axes.contains(axis))
+                    .map(|(_, bits)| *bits)
+                    .collect();
+                parts
+                    .entry((context.clone(), key.mode, key.theta, fixed))
+                    .or_default()
+                    .push(branch);
+            }
+        }
+        let mut rebuilt = Self::new(usize::MAX);
+        for branch in single {
+            rebuilt.insert(branch)?;
+        }
+        for (_, mut members) in parts {
+            if members.len() == 1 {
+                rebuilt.insert(members.pop().ok_or("empty posterior part")?)?;
+                continue;
+            }
+            let total: f64 = members.iter().map(|b| b.mass).sum();
+            if !total.is_finite() || total <= 0.0 {
+                return Err("invalid posterior part mass".into());
+            }
+            let mut union: Vec<usize> = members
+                .iter()
+                .flat_map(|b| b.covariance.iter().flat_map(|c| c.axes.iter().copied()))
+                .collect();
+            for axis in &axes {
+                let first = members[0].state.coordinates[*axis];
+                if members.iter().any(|b| b.state.coordinates[*axis] != first) {
+                    union.push(*axis);
+                }
+            }
+            union.sort_unstable();
+            union.dedup();
+            let k = union.len();
+            let mut mean = vec![0.0; k];
+            let mut wealth = 0.0;
+            for b in &members {
+                let w = b.mass / total;
+                for (i, axis) in union.iter().enumerate() {
+                    mean[i] += w * b.state.coordinates[*axis];
+                }
+                wealth += w * b.accrued_wealth;
+            }
+            let mut values = vec![0.0; k * k];
+            for b in &members {
+                let w = b.mass / total;
+                let own = b.covariance.as_ref().map(|c| c.on(&union));
+                for i in 0..k {
+                    let di = b.state.coordinates[union[i]] - mean[i];
+                    for j in 0..k {
+                        let dj = b.state.coordinates[union[j]] - mean[j];
+                        values[i * k + j] +=
+                            w * (own.as_ref().map_or(0.0, |p| p[i * k + j]) + di * dj);
+                    }
+                }
+            }
+            let heaviest = members
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.mass.total_cmp(&b.1.mass))
+                .map(|(i, _)| i)
+                .ok_or("empty posterior part")?;
+            let mut merged = members.swap_remove(heaviest);
+            let heaviest_weight = merged.mass / total;
+            for other in &members {
+                for (old, new) in merged.pending.iter_mut().zip(&other.pending) {
+                    if new.occurred_at.total_cmp(&old.occurred_at).is_lt() {
+                        old.occurred_at = new.occurred_at;
+                    }
+                }
+            }
+            merged.mass = total;
+            merged.accrued_wealth = wealth;
+            for (i, axis) in union.iter().enumerate() {
+                merged.state.coordinates[*axis] = mean[i];
+            }
+            merged.covariance = BranchCovariance::finish(union, values)?;
+            // A mixture of Poisson measures is projected on its mean measure.
+            let mut labels: BTreeMap<String, (f64, BTreeMap<usize, f64>)> = BTreeMap::new();
+            for (b, w) in std::iter::once((&merged, heaviest_weight))
+                .chain(members.iter().map(|b| (b, b.mass / total)))
+            {
+                for u in &b.unnotified {
+                    let entry = labels.entry(u.label.clone()).or_default();
+                    entry.0 += w * u.mean;
+                    for (axis, c) in &u.contribution {
+                        *entry.1.entry(*axis).or_default() += w * c;
+                    }
+                }
+            }
+            merged.unnotified = labels
+                .into_iter()
+                .filter(|(_, (mean, _))| *mean > 0.0)
+                .map(|(label, (mean, contribution))| UnnotifiedPublic {
+                    label,
+                    mean,
+                    contribution: contribution.into_iter().collect(),
+                })
+                .collect();
+            rebuilt.insert(merged)?;
+        }
+        self.contexts = rebuilt.contexts;
+        self.len = rebuilt.len;
+        self.moment_axes = axes;
+        Ok(self.len < before)
     }
 
     pub(super) fn insert(&mut self, mut branch: JointBranch) -> Result<()> {
@@ -155,6 +300,8 @@ impl JointBranchMeasure {
             order_priority,
             next_priority,
             accrued_wealth,
+            covariance,
+            unnotified,
         } = &branch;
         if !accrued_wealth.is_finite() || coordinates.iter().any(|x| !x.is_finite()) {
             return Err("nonfinite physical coordinate or wealth in posterior key".into());
@@ -166,6 +313,26 @@ impl JointBranchMeasure {
             .extend(coordinates.iter().map(|x| x.to_bits()));
         theta_ray(&theta.masses, &mut self.physical_key.theta)?;
         self.physical_key.wealth = accrued_wealth.to_bits();
+        self.physical_key.unnotified.clear();
+        self.physical_key.unnotified.extend(unnotified.iter().map(|u| {
+            (
+                u.label.clone(),
+                u.mean.to_bits(),
+                u.contribution
+                    .iter()
+                    .map(|(axis, c)| (*axis, c.to_bits()))
+                    .collect(),
+            )
+        }));
+        self.physical_key.covariance.clear();
+        if let Some(covariance) = covariance {
+            self.physical_key
+                .covariance
+                .extend(covariance.axes.iter().map(|axis| *axis as u64));
+            self.physical_key
+                .covariance
+                .extend(covariance.values.iter().map(|v| v.to_bits()));
+        }
         self.context_key.clear();
         serde_json::to_writer(
             &mut self.context_key,
@@ -231,6 +398,9 @@ impl JointBranchMeasure {
             return Ok(());
         }
         if self.len == self.maximum {
+            if !self.moment_axes.is_empty() && self.collapse()? {
+                return self.insert(branch);
+            }
             return Err(format!(
                 "{}: belief_qvi:{}: distinct posterior branches {} exceed limit {}",
                 qvi::COMPUTE_DEADLINE,
@@ -307,6 +477,8 @@ mod tests {
             order_priority: vec![],
             next_priority: 0,
             accrued_wealth: -7.0,
+            covariance: None,
+            unnotified: vec![],
         }
     }
 

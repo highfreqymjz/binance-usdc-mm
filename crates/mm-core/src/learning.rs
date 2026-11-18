@@ -48,6 +48,29 @@ pub(crate) fn duplicate_mark_changes_labels(
 }
 
 /// The records of one committed event (`before` → `after`).
+/// `records` with the canonical WAL sequence of the committed event on each
+/// prediction record. `seq` is the Core state sequence, which advances
+/// several times inside one WAL record (nested facts), so only `wal_seq` can
+/// be compared with a durable WAL watermark.
+pub fn records_at(
+    before: &State,
+    event: &Event,
+    after: &State,
+    pending: &mut Vec<PendingMarkout>,
+    wal_sequence: u64,
+) -> Vec<Value> {
+    let mut out = records(before, event, after, pending);
+    for record in &mut out {
+        if record["kind"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("prediction_"))
+            && let Some(object) = record.as_object_mut()
+        {
+            object.insert("wal_seq".into(), json!(wal_sequence));
+        }
+    }
+    out
+}
 pub fn records(
     before: &State,
     event: &Event,
@@ -284,9 +307,7 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
     ) else {
         return Ok(None);
     };
-    let Some(runtime) = &artifact.joint else {
-        return Ok(None);
-    };
+    let runtime = &artifact.joint;
     let (artifact_sha256, model_version) = artifact.identity()?;
     let frozen = FrozenPredictor {
         schema: 1,
@@ -456,10 +477,8 @@ pub fn expand_selected_action(
         .continuous
         .as_ref()
         .ok_or("selected-action artifact absent")?;
-    let runtime = artifact
-        .joint
-        .as_ref()
-        .ok_or("selected-action joint runtime absent")?;
+    let runtime = &artifact
+        .joint;
     let mut kernel = artifact.joint_kernel(runtime);
     let prior = &frozen.predictor.posterior;
     let duration = frozen.review_time - prior.time;
@@ -517,9 +536,11 @@ fn prediction_records(before: &State, event: &Event, after: &State, out: &mut Ve
             (None, Some(_)) => true,
             _ => false,
         };
-        if (artifact_changed || (prior.is_none() && next.is_some()))
-            && let Some(artifact) = &after.continuous
-        {
+        // The whole artifact is recorded once, when it is installed or
+        // replaced. A predictor that becomes available again on the same
+        // artifact names it by `artifact_sha256`; re-serializing megabytes
+        // of model on every reactivation stalled the ingest loop.
+        if artifact_changed && let Some(artifact) = &after.continuous {
             let (identity, version) = artifact.identity()?;
             out.push(json!({"kind":"prediction_model", "schema":1,
                 "seq":after.sequence, "artifact_sha256":identity,

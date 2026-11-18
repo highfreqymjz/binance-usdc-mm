@@ -2,7 +2,7 @@
 //! External cancellations are integrated over all feasible queue-segment splits.
 use super::{
     Budget,
-    hawkes::{EventKind, Mark, MarkContext, Memory, Parameters},
+    hawkes::{EventKind, Mark, MarkContext, Parameters},
     numeric::normalize_log,
 };
 use crate::Result;
@@ -13,17 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// track explicit out-of-support mass account for it; everyone else fails
 /// closed on it.
 pub const UNKNOWN_DEPTH: &str = "service reaches unknown depth: expand support";
-/// Errors meaning a transition left the modelled depth support: a take
-/// beyond the known levels (`UNKNOWN_DEPTH`) or one that empties a side, so
-/// the next best price is unknown.
-pub fn leaves_depth_support(error: &str) -> bool {
-    matches!(
-        error,
-        UNKNOWN_DEPTH
-            | "unknown best bid after coverage exhaustion"
-            | "unknown best ask after coverage exhaustion"
-    )
-}
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,
@@ -351,29 +340,6 @@ impl Market {
         self.best()?;
         Ok(())
     }
-    /// Active liquidation excludes own liquidity and returns signed gross cash
-    /// in tick*lot units. Missing depth is an error, never zero-cost liquidation.
-    pub fn close_cash(&self, inventory: i64) -> Result<f64> {
-        let mut left = inventory.checked_abs().ok_or("inventory overflow")?;
-        let mut cash = 0.0;
-        let levels: Vec<(&i64, &Level)> = if inventory >= 0 {
-            self.bids.iter().rev().collect()
-        } else {
-            self.asks.iter().collect()
-        };
-        for (p, l) in levels {
-            let n = left.min(l.external()?);
-            cash += *p as f64 * n as f64;
-            left -= n;
-            if left == 0 {
-                break;
-            }
-        }
-        if left > 0 {
-            return Err("exit exceeds external depth coverage".into());
-        }
-        Ok(if inventory >= 0 { cash } else { -cash })
-    }
     pub fn event_branches(
         &self,
         kind: EventKind,
@@ -634,16 +600,6 @@ pub fn mark_log_probability(
         Some(bounds) => law.bounded_log_probability(mark, &bounds),
         None => Ok(law.log_probability(mark)),
     }
-}
-pub fn conditioned_rates(p: &Parameters, memory: &Memory, market: &Market) -> Result<Vec<f64>> {
-    let enabled = market.mark_context(p)?.enabled(p)?;
-    let mut rates = memory.rates(p, &market.features()?)?;
-    for (r, on) in rates.iter_mut().zip(enabled) {
-        if !on {
-            *r = 0.0;
-        }
-    }
-    Ok(rates)
 }
 #[cfg(test)]
 pub(crate) mod tests {

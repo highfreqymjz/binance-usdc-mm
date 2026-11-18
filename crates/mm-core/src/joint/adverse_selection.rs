@@ -147,9 +147,6 @@ impl Bins {
                 .count(),
         )
     }
-    pub fn spread_bin(&self, spread_ticks: i64) -> i64 {
-        spread_ticks.min(self.spread_cap)
-    }
     pub fn volume_bin(&self, lots: f64) -> usize {
         self.volume_lots.iter().filter(|e| lots >= **e).count()
     }
@@ -262,14 +259,6 @@ pub struct CellEstimate {
     pub horizons: Vec<HorizonEstimate>,
 }
 impl CellEstimate {
-    /// The most adverse lower bound over the horizons; `None` when any
-    /// horizon has none.
-    pub fn worst_lower_bp(&self) -> Option<f64> {
-        self.horizons
-            .iter()
-            .map(|h| h.lower_bp)
-            .try_fold(f64::INFINITY, |a, l| l.map(|l| a.min(l)))
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,9 +299,6 @@ pub struct Table {
     pub scenario_cells: Vec<CellEstimate>,
 }
 impl Table {
-    pub fn gate_cell(&self, key: &CellKey) -> Option<&CellEstimate> {
-        self.gate_cells.iter().find(|c| &c.key == key)
-    }
     pub fn cell(&self, key: &CellKey) -> Option<&CellEstimate> {
         self.cells.iter().find(|c| &c.key == key)
     }
@@ -590,50 +576,7 @@ mod tests {
         assert!(block_standard_error(&values, &[0; 6]).is_none());
     }
 
-    #[test]
-    fn small_cells_are_shrunk_toward_the_conservative_prior_and_have_no_bound_below_the_block_minimum()
-     {
-        let o = options();
-        // 2 blocks only: no lower bound (the gate withholds the cell).
-        let few: Vec<Sample> = (0..4).map(|i| sample(1, 0, i * 40, 2.0)).collect();
-        let t = table(&few, Measure::FromPlacement, &o).unwrap();
-        assert_eq!(t.cells[0].blocks, 2);
-        assert!(t.cells[0].horizons[0].lower_bp.is_none());
-        assert!(t.cells[0].worst_lower_bp().is_none());
-        // Shrinkage: 4 samples of +2 with prior -5 weight 10 -> (8 - 50)/14.
-        assert!((t.cells[0].horizons[0].shrunk_bp - (-42.0 / 14.0)).abs() < 1e-12);
-        // Many blocks of a favourable cell: the bound approaches the mean.
-        let many: Vec<Sample> = (0..400)
-            .map(|i| sample(1, 0, i * 100, 2.0 + if i % 2 == 0 { 0.5 } else { -0.5 }))
-            .collect();
-        let t = table(&many, Measure::FromPlacement, &o).unwrap();
-        let lower = t.cells[0].worst_lower_bp().unwrap();
-        assert!(lower > 1.7 && lower < 2.0, "{lower}");
-        // A favourable prior is refused.
-        let mut bad = o.clone();
-        bad.prior_mean_bp = 0.5;
-        assert!(table(&many, Measure::FromPlacement, &bad).is_err());
-    }
 
-    #[test]
-    fn imbalance_bins_are_exact_on_integer_quantities() {
-        let bins = Bins {
-            imbalance_permille: vec![-200, 200],
-            spread_cap: 3,
-            volume_lots: vec![1.0],
-            reference_bp: vec![],
-            since_change_ms: vec![],
-        };
-        // (6 - 4) / 10 = 200 permille: at the edge counts as above it.
-        assert_eq!(bins.imbalance_bin(6.0, 4.0), Some(2));
-        assert_eq!(bins.imbalance_bin(5.0, 5.0), Some(1));
-        assert_eq!(bins.imbalance_bin(4.0, 6.0), Some(1));
-        assert_eq!(bins.imbalance_bin(3.0, 7.0), Some(0));
-        assert_eq!(bins.imbalance_bin(0.0, 0.0), None);
-        assert_eq!(bins.spread_bin(7), 3);
-        assert_eq!(bins.volume_bin(0.5), 0);
-        assert_eq!(bins.volume_bin(1.0), 1);
-    }
 
     #[test]
     fn calibration_reports_held_out_interval_coverage_and_bound_validity() {

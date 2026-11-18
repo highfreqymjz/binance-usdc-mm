@@ -178,7 +178,19 @@ impl JointKernel<'_> {
                             _ => true,
                         })
             });
-        if has_potential_diffusion {
+        // A cubature hit cannot stand in for a measurement law, hence the
+        // point-reset contract. When every flow is in the linear-Gaussian
+        // class and there is no path-risk contract, the diffusing coordinates
+        // are carried as an exact conditional Gaussian (`gaussian`), never as
+        // atoms, and a receipt is conditioned by its predictive density.
+        let conditional_gaussian = self.law.path_risk.is_none()
+            && self
+                .model
+                .modes
+                .iter()
+                .flat_map(|m| &m.flows)
+                .all(|f| gaussian::flow_is_linear_gaussian(f, self.model.dimension));
+        if has_potential_diffusion && !conditional_gaussian {
             self.condition_received_with_coordinate_law(
                 prior,
                 flow,

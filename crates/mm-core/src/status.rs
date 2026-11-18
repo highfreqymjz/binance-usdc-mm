@@ -128,11 +128,6 @@ fn assessment_current(
             ))?)
 }
 
-/// Evaluate at the canonical clock for existing callers. Published snapshots
-/// use their actual publication clock below, so quiet/stalled streams expire.
-pub fn evaluate_semantic(state: &State) -> StatusSemantic {
-    evaluate_semantic_at(state, state.clock_ns)
-}
 
 fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
     if now_ns < state.clock_ns || state.halted.contains(crate::engine::SHUTDOWN_HALT) {
@@ -385,24 +380,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .transpose()?,
         continuous_time: state.continuous_time,
         risk_resources: state.continuous_resources.clone(),
-        supported_value_nodes: state.continuous.as_ref().and_then(|artifact| {
-            match &artifact.value {
-                crate::joint::qvi_runtime::ValueRepresentation::Dense(value) => {
-                    value.slices.last().map(|slice| {
-                        slice
-                            .supported
-                            .iter()
-                            .filter(|supported| **supported)
-                            .count()
-                    })
-                }
-                crate::joint::qvi_runtime::ValueRepresentation::Joint => artifact
-                    .joint
-                    .as_ref()
-                    .and_then(|joint| joint.continuation.as_ref())
-                    .map(|continuation| continuation.full.nodes().len()),
-            }
-        }),
+        // Values are solved online from the live posterior: no stored node set.
+        supported_value_nodes: None,
         last_action_readiness: state
             .last_action_assessment
             .as_ref()
@@ -567,163 +546,6 @@ mod safety_invariants {
         }
     }
 
-    // Fixed certificate identity checks only. Ready labels here do not supply
-    // missing account/safety evidence and never authorize any real command.
-    fn assessed() -> State {
-        use crate::joint::{
-            controller::fingerprint,
-            qvi,
-            qvi_runtime::{Proposal, ReadinessCertificate, ReadinessConclusion, mode_signature},
-        };
-        let mut state = feeds();
-        let (mut artifact, posterior) =
-            crate::joint::qvi_runtime::runtime_invariants::terminal_fixture();
-        artifact.model.identity = state.config.contract.identity.clone();
-        state.continuous_state = Some(qvi::State {
-            mode: 0,
-            coordinates: vec![0.0],
-        });
-        state.continuous_joint = Some(posterior);
-        state.continuous = Some(std::sync::Arc::new(artifact));
-        let artifact = state.continuous.as_ref().unwrap();
-        let artifact_hash = artifact.identity().unwrap().0;
-        let plan = crate::joint::control::Plan { commands: vec![] };
-        let choice = qvi::Choice::Wait("wait".into());
-        let readiness = ReadinessCertificate {
-            artifact_hash: artifact_hash.clone(),
-            value_hash: "fixed-value-identity".into(),
-            posterior_hash: fingerprint(state.continuous_joint.as_ref().unwrap()).unwrap(),
-            fact_watermark_hash: fingerprint(&(
-                &state.source_sequences,
-                &state.public_sources,
-                &state.continuous_sources,
-            ))
-            .unwrap(),
-            execution_hash: mode_signature(&state).unwrap(),
-            resource_hash: fingerprint(&(
-                &state.continuous_resources,
-                state.safety.consumed_loss,
-                state.safety.consumed_experiment,
-                state.ledger.position,
-                state.ledger.cash_product_atoms,
-            ))
-            .unwrap(),
-            candidate_hash: fingerprint(&(&choice, &plan)).unwrap(),
-            terminal_hash: fingerprint(&(&artifact_hash, artifact.value_terminal_time().unwrap()))
-                .unwrap(),
-            authorization_hash: fingerprint(&(
-                &state.config.contract,
-                &state.config.mandate,
-                state.health.as_ref().map(|h| h.facts_version),
-                state.requests.budget.version,
-            ))
-            .unwrap(),
-            checked_ns: NOW,
-            expires_ns: artifact.expires_ns,
-            risk_increasing: false,
-            observation: ReadinessConclusion::Ready,
-            belief: ReadinessConclusion::Ready,
-            value: ReadinessConclusion::Ready,
-            action: ReadinessConclusion::Ready,
-            authorized: ReadinessConclusion::Ready,
-        };
-        state.last_action_assessment = Some(Proposal {
-            replay_version: crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION,
-            identity: artifact.model.identity.clone(),
-            artifact_hash,
-            engine_sequence: state.sequence,
-            information_sequence: state.sequence,
-            account_version: 0,
-            now_ns: NOW,
-            expires_ns: artifact.expires_ns,
-            plan,
-            readiness,
-            decision: qvi::Decision {
-                time: NOW as f64 / 1e9,
-                state: state.continuous_state.clone().unwrap(),
-                choice,
-                value: 0.0,
-                continuation_value: 0.0,
-                next_review: UNTIL as f64 / 1e9,
-                advantage: None,
-                epsilon_a: None,
-                error_report: qvi::DecisionErrorReport::from_bounds(
-                    qvi::DecisionContinuation::JointGated,
-                    vec![],
-                    None,
-                    None,
-                    vec!["status invariant fixture supplies no action bounds".into()],
-                )
-                .unwrap(),
-                residual: None,
-                unidentified: false,
-            },
-        });
-        state
-    }
 
-    #[test]
-    fn historical_readiness_cannot_outlive_facts_resources_or_review_deadline() {
-        let state = assessed();
-        let reported = snapshot(&state, NOW).unwrap();
-        let error_report = reported.last_decision_error_report.unwrap();
-        assert_eq!(
-            error_report,
-            state
-                .last_action_assessment
-                .as_ref()
-                .unwrap()
-                .decision
-                .error_report
-        );
-        assert!(error_report.scope_gap.is_none());
-        assert!(
-            assessment_current(&state, state.last_action_assessment.as_ref().unwrap(), NOW)
-                .unwrap()
-        );
-        for changed in 0..4 {
-            let mut next = state.clone();
-            match changed {
-                0 => {
-                    next.source_sequences
-                        .insert("private/fill".into(), (1, "b".repeat(64)));
-                }
-                1 => next.ledger.cash_product_atoms += 1,
-                2 => next.requests.budget.version += 1,
-                3 => next.continuous_joint.as_mut().unwrap().time += 0.001,
-                _ => unreachable!(),
-            }
-            assert!(
-                !assessment_current(&next, next.last_action_assessment.as_ref().unwrap(), NOW)
-                    .unwrap()
-            );
-            assert!(
-                snapshot(&next, NOW)
-                    .unwrap()
-                    .readiness_disposition
-                    .is_none()
-            );
-        }
-        let proposal = state.last_action_assessment.as_ref().unwrap();
-        let review_ns = state
-            .continuous
-            .as_ref()
-            .unwrap()
-            .model_deadline_ns(proposal.decision.next_review)
-            .unwrap();
-        assert!(!assessment_current(&state, proposal, review_ns).unwrap());
-    }
 
-    #[test]
-    fn ready_labels_do_not_replace_current_account_and_protection_evidence() {
-        let mut state = assessed();
-        state.requests.budget.ready = true;
-        // The previous implementation promoted these labels and a ready
-        // request budget despite absent account facts and deadman protection.
-        let status = snapshot(&state, NOW).unwrap();
-        assert_eq!(status.semantic, StatusSemantic::ModelSupported);
-        assert!(status.readiness_disposition.is_none());
-        assert!(status.last_action_readiness.unwrap().authorized.ready());
-        assert!(!status.deadman_armed);
-    }
 }

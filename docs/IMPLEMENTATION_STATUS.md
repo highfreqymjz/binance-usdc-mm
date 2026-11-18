@@ -24,3 +24,19 @@
 新的实际结果应由 Owner 建立**另一个带提交 SHA 和运行时刻的证据记录**并更新本页，不改写既有事件证据。
 
 [此前逐项源码/Schema 复核及其各自基线（历史快照，不是当前排期或 PASS）](https://github.com/highfreqymjz/binance-usdc-mm/blob/4bbe65c0482af955cb0f8eb6b52c514d6b29a696/docs/IMPLEMENTATION_STATUS.md)。
+
+## #91 代码路径收敛（2026-11-18/19，分支 `cleanup/91-single-online-joint-path`）
+
+按 #mm-status 的清理审计执行，不保留兼容路径：
+
+| 项 | 结果 | 证据状态 |
+|---|---|---|
+| 默认构建 | 默认、no-default、offline-tools、`exchange-offline`、`--workspace --tests` 五种配置 `cargo check` 无错误、无警告 | 本机 cargo check；未运行测试 |
+| 唯一在线 Joint 路径 | `JointRuntime.rooted_window` 必填；Alpha continuation（求解器、文件、安装缓存、尾部求解）删除 | 同上 |
+| Dense | `ValueRepresentation`、dense 值/受限值/门控值/far-horizon、网格求解器、发布误差估计删除；`ArtifactData.joint` 必填；非联合证据路径（`ContinuousEvidence`、`Frame.continuous`、`InformationModel`）删除 | 同上 |
+| 研究代码 | 未被消费的 stationary first-arrival 只在测试构建；被拒绝的 continuation bound 推导和未接线的 held-flow closure 用带理由的 `#[expect(dead_code)]` 保留，一旦接线构建即报错提醒 | 同上 |
+| 旧市场模型与重复统计出口 | 全仓库无非测试引用的旧项已删（清单见该提交说明）；安全/恢复/待接线数学项保留 | 引用关系由脚本核对 |
+| 热路径 | 每帧重复的模型律校验、点模型克隆、事件全表扫描、目录重建改为每实例一次 | 东京 WAL 本地重放：每帧约 4.5 ms 降到约 0.65 ms（之后又去掉一次目录重建，未单独重测） |
+| 后验表示（#96） | 条件高斯坐标、保矩合并、未通知公开事件的泊松测度（MATHEMATICAL_ACCEPTANCE §19） | ProvenUnderAssumptions，待 #56；近似项为 Unknown |
+
+相对 main 净减约 1.2 万行。旧 release JSON 与旧 Core WAL 不再兼容，需重新生成。

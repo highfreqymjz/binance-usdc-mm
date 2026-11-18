@@ -387,45 +387,6 @@ impl SupportDomain {
             {
                 return Err("release support mark range outside the contract price rules".into());
             }
-            let offset = artifact.model.hidden_states - 1;
-            let tick = units.tick as f64;
-            for (i, feature) in artifact.binding.features.iter().enumerate() {
-                let range = match feature {
-                    crate::joint::qvi_runtime::Feature::Reference => Some((
-                        self.minimum_reference as f64 / tick,
-                        self.maximum_reference as f64 / tick,
-                    )),
-                    crate::joint::qvi_runtime::Feature::MarkPrice => Some((
-                        self.minimum_official_mark as f64 / tick,
-                        self.maximum_official_mark as f64 / tick,
-                    )),
-                    crate::joint::qvi_runtime::Feature::Inventory => Some((
-                        -(self.maximum_inventory_lots as f64),
-                        self.maximum_inventory_lots as f64,
-                    )),
-                    _ => None,
-                };
-                if let Some((low, high)) = range {
-                    // Joint support is the exact installed sparse domain;
-                    // the coarse fact envelope does not assert interpolation.
-                    if artifact.joint.is_some() {
-                        continue;
-                    }
-                    let axis = artifact
-                        .dense_value()?
-                        .domain
-                        .axes
-                        .get(offset + i)
-                        .ok_or("feature axis outside value domain")?;
-                    if low < axis[0] || high > axis[axis.len() - 1] {
-                        return Err(format!(
-                            "release support for {feature:?} exceeds the value domain [{}, {}]",
-                            axis[0],
-                            axis[axis.len() - 1]
-                        ));
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -831,8 +792,9 @@ impl ModelRelease {
         {
             return Err("release artifact is not the compilation of its program".into());
         }
-        match (&program.joint, &artifact.joint, &program.joint_seed) {
-            (Some(expected), Some(actual), Some(seed)) => {
+        match (&program.joint, &program.joint_seed) {
+            (Some(expected), Some(seed)) => {
+                let actual = &artifact.joint;
                 if fingerprint(&(
                     &expected.law,
                     &expected.propagation,
@@ -850,16 +812,7 @@ impl ModelRelease {
                 ))? {
                     return Err("joint kernel and numerical contract differ from program".into());
                 }
-                let initial = match (&actual.rooted_window, &actual.continuation) {
-                    (Some(window), None) => &window.seed,
-                    (None, Some(continuation)) => &continuation.initial,
-                    _ => {
-                        return Err(
-                            "joint release needs exactly one of a rooted window or a seed continuation"
-                                .into(),
-                        );
-                    }
-                };
+                let initial = &actual.rooted_window.seed;
                 if initial.time != seed.time || fingerprint(initial)? != fingerprint(seed)? {
                     return Err("joint release changes its causal posterior seed".into());
                 }
@@ -900,12 +853,6 @@ impl ModelRelease {
     /// still decides each proposal.
     pub fn admit(&self) -> Result<()> {
         self.validate()?;
-        if !matches!(
-            self.artifact.value,
-            crate::joint::qvi_runtime::ValueRepresentation::Joint
-        ) {
-            return Err("release admission: production requires the complete joint posterior value representation; dense values are mathematical diagnostics".into());
-        }
         let model = &self.artifact.model;
         if self.program.calibration_version.trim().is_empty()
             || model.calibration_version.trim().is_empty()
@@ -986,13 +933,7 @@ impl ModelRelease {
     }
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
-        if self.artifact.joint.is_none()
-            || self.program.joint_seed.is_none()
-            || !matches!(
-                self.artifact.value,
-                crate::joint::qvi_runtime::ValueRepresentation::Joint
-            )
-        {
+        if self.program.joint_seed.is_none() {
             return Err(
                 "production release requires a joint kernel, causal seed and joint continuation"
                     .into(),
@@ -1057,7 +998,7 @@ impl ModelRelease {
                 .iter()
                 .find(|f| f.id == self.initial_flow)
                 .ok_or("release initial flow missing in a mode")?;
-            let joint = self.artifact.joint.as_ref();
+            let joint = Some(&self.artifact.joint);
             for label in self.batch_labels.values().flatten() {
                 let base = |l: &str| l.split_once("=>").map_or(l, |(b, _)| b).to_owned();
                 // A joint mark is split by destination as `label=>dest`, and

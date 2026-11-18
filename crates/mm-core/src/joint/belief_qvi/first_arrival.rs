@@ -11,6 +11,9 @@ use crate::{
 
 pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-deterministic-clock-timer-v2";
 
+// No production consumer yet (frozen consumer contract pending): the
+// stationary first-arrival operator is built for its own checks only.
+#[cfg(test)]
 pub(super) struct StationaryFirstArrival {
     pub(super) survival: Interval,
     pub(super) expected_elapsed_seconds: Interval,
@@ -26,6 +29,7 @@ struct DeterministicTimer {
 }
 
 impl JointKernel<'_> {
+    #[cfg(test)]
     /// For a constant flow until the first observable jump or `duration`,
     /// enclose E[accrued reward + H(S_stop) - H(S_start)]. H must be invariant
     /// to the posterior timestamp, accrued wealth and receipt/audit metadata
@@ -339,6 +343,7 @@ fn exact_sum(a: f64, b: f64) -> Option<f64> {
     (sum.is_finite() && residual == 0.0).then_some(sum)
 }
 
+#[cfg(test)]
 /// Uses only outward-rounded basic operations, not a platform `exp` or log.
 fn stopped_clock(mut hazard: Interval, duration: f64) -> Result<(Interval, Interval)> {
     // The hazard is a sum of nonnegative rates. Remove only artificial
@@ -388,6 +393,7 @@ fn stopped_clock(mut hazard: Interval, duration: f64) -> Result<(Interval, Inter
     Ok((survival, elapsed))
 }
 
+#[cfg(test)]
 /// At 0 <= z <= 1/2 the terms of both series decrease to zero. The 11th
 /// partial sum is a lower bound and the 12th is an upper bound, pointwise;
 /// interval evaluation of these two sums also covers uncertainty in z.
@@ -414,6 +420,7 @@ fn alternating(z: Interval, denominator_offset: u32) -> Result<Interval> {
     })
 }
 
+#[cfg(test)]
 fn intersect_probability(x: Interval) -> Result<Interval> {
     let x = Interval {
         lower: x.lower.max(0.0),
