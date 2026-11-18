@@ -1,6 +1,6 @@
 # Binance USDC 永续做市系统（QR-Hawkes × Joint Bayesian × Certified QVI）
 
-> **目标是完整可执行的自适应 Maker，不是已经赚钱或具备 Real 资格的系统。** 本页对应 2026-11-18 UTC 源码审查基线 `e0db931`；执行前始终重新核对最新 `main`。当前状态：**真实 Shadow 能处理部分联合行情/后验，但完整数学资格、真实自身订单统计、路径风险、退出 g 和最新 Linux P99.9 尚未闭合；普通新增风险 Real 被明确阻止**。
+> **目标是完整可执行的自适应 Maker，不是已经赚钱或具备 Real 资格的系统。** 本页对应 2026-11-18 UTC 源码审查基线 `4c17feb`；执行前始终重新核对最新 `main`。当前状态：**真实 Shadow 能处理部分联合行情/后验，但完整数学资格、真实自身订单统计、路径风险、退出 g 和最新 Linux P99.9 尚未闭合；#191 定位到后验分支容量溢出，普通新增风险 Real 被明确阻止**。
 
 **开发入口（Agent 必须按此顺序读）：** [最终设计](docs/FINAL_SYSTEM_DESIGN.md)（经济/数学/授权唯一规范）→ **[完整交付路线与每个 DoD](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)**（最新版可执行步骤）→ [并行 Agent 文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [实施状态与历史证据](docs/IMPLEMENTATION_STATUS.md) → [数学证明/Unknown](docs/MATHEMATICAL_ACCEPTANCE.md) → [运行手册](docs/OPERATIONS.md) / [部署说明](deploy/README.md) / [协作规则](AGENTS.md)。唯一总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。
 
@@ -39,8 +39,8 @@ mm-core: 单写者 Canonical / 精确 atoms / WAL / 真实 FSM
 | #175 / #166–168 认证的宽 Q/终端包络 | 真实正优势所需的策略下界和安全上界 |
 | #188 把 `template_scope_upper` 和全合法 `scope_gap` 分开 | 任意合法价量/层数/DAG/δ 的全面覆盖与上界 |
 | #189 flat state 时 `V_safe=0`、立即执行 g 的条件性下界 | 真正的 Keep/Cancel 共同随机驱动耦合、残差验证；即刻 g 的提前权限和同策略风险 |
-| #182 比例化候选；#187/#189 / `e0db931` 请求单位/schema | 全整数数量最优、未来额度恢复、安全命令及真实服务器时间的不确定区间 |
-| 单写者、真实订单/资金事实、WAL/Fencing/Watchdog、过滤/退出部分实现 | latest SHA Tokyo Shadow P99.9/RSS；真实 Own Fill 经济支持、首次越界、ADL 和 g 的全部失败分支 |
+| #182 比例化候选；#187/#189 / `4c17feb` 请求单位/schema | 全整数数量最优、未来额度恢复、安全命令及真实服务器时间的不确定区间 |
+| 单写者、真实订单/资金事实、WAL/Fencing/Watchdog、过滤/退出部分实现；#191 改善 ComputeDeadline 定位 | latest SHA Tokyo Shadow P99.9/RSS；真实 Own Fill 经济支持、首次越界、ADL 和 g 的全部失败分支 |
 
 **当前特别危险的四个 P0（详见[路线图 §2](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)）：** (1) `BudgetLeaf` 不能凭没有后续节点证明未来风险 Clear；(2) `r+J_g(S')−ε_g` 只能在 t<T 立即处置确实合法且绑定同一后续策略及风险证书时使用；(3) QVI 根请求时间不能把真实服务器不确定性假定为零、保守不 refill 不能冒充安全最优值上界；(4) #189 对每个候选重新 `solve_sparse` 处置可能令延迟回退。
 

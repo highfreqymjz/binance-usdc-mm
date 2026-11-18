@@ -33,7 +33,7 @@
 
 feat/joint-bayesian-state-recovery、integrate/remote-updates、integration/shadow-sim-cleanup-20261114、p0/hot-path-error-budget-fixes 含旧设计/旧接口提交，不能直接重合并。相关现代能力以当前 main 与本次最新 PR 为准；这些历史分支没有删除或改写。
 
-## 第二轮持续集成
+## 第二轮历史分支整合（非自动 CI）
 
 继续整合 PR #142（学习 KPI/markout 恢复）、#143（敞口时间预算/保证金越界锁存/退出失败分支）、#144（生成式 Release 使用真实动作资格），以及 a27517d（盘口不平衡排除自身订单）。集成代码基点 56a17ef。
 

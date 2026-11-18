@@ -1,34 +1,26 @@
-# 项目协作规则：最终设计是唯一目标
+# Agent 协作规则：一个经济目标、一份当前合同
 
-> **当前必须首先阅读**：[Certified QVI 完整交付路线](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 与 [最新多 Agent 独占 Owner/批次](docs/AGENT_IMPLEMENTATION_PLAN.md)；审查基线 `e0db931`，开工重新 fetch 最新 `main`。旧 #145 合并冲突描述不再是当前工作清单。#180/#184/#182/#187/#188/#189 是局部实现，绝非已完成连续残差/全域动作/风险/性能/Real。全部新 PR 必须标记 `ProvenUnderAssumptions/NumericallyChecked/StatisticallySupported/Unknown/NotVerified`，不得把没跑的检查写成 PASS。
+> **执行入口（先后顺序）：** [最终设计](docs/FINAL_SYSTEM_DESIGN.md) §1–§20（经济/数学/权限）→ [Certified QVI 交付路线](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)（当前依赖和 DoD）→ [独占文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [单一当前实施状态](docs/IMPLEMENTATION_STATUS.md)。总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。代码核对审查基线 `4c17feb`（2026-11-18，#191 已合并）；**任何 Agent 开工必须重新读取最新 main，旧 SHA 不能冒充最新事实。**
 
+## 生产和数学红线
 
-**必须首先阅读 [FINAL_SYSTEM_DESIGN.md](docs/FINAL_SYSTEM_DESIGN.md)**，再阅读 [多 Agent 实施计划](docs/AGENT_IMPLEMENTATION_PLAN.md) 的独占文件 owner、并行批次与交接契约。目标、数学、授权、安全、经济和部署以此为唯一规范；[IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) 只描述代码现状和缺口，[OPERATIONS.md](docs/OPERATIONS.md) 只记录实际运行步骤。旧 issue/PR、测试夹具或过渡源代码不能覆盖最终规范。
+- **只有两个 Rust crates**：`mm-core` 唯一持有真实 Canonical/Joint Kernel、QR-Marked Hawkes、Joint Bayesian b(Z,Θ)、净财富 Bellman/QVI、风险/账务、WAL 和订单 FSM；`exchange-connectors` 只负责真实 Binance 观察与协议/账户/请求预算/传输/服务。只有真实无发送 Shadow 与**另外取得明确用户及交易所许可的** Real 两种交易模式；Recorder、离线构建、Watchdog、Query 不是独立经济策略。
+- **一个固定绝对经济终点 T 和真实处置 g**，完全考虑在途订单、未通知成交、费用/Funding、延迟/失联/退出失败与授权资源。普通新增风险仅在实际账户合法且 Maker=0、Post-only 的合同下申请资格；主动成交限另外授权的减险/处置。收益目标为**可清算期望净财富**，成交量仅 KPI；不能保证盈利。
+- **保留 Hawkes+Bayesian+QVI，不新建第二策略。** Residual、Coupled Advantage、GeneratorOnPotential、Policy Bounds、结构化合法价量分组只是同一个 QVI 的候选计算/认证，不得换成 RL、固定价差/TTL/手数/现金百分比或单独库存投票器。
+- 单写者、精确整数 atoms、所有订单/请求/资源合并可达界、真实 WAL durable-before-send、Fencing/UNKNOWN、独立 watchdog/deadman/核账和撤险不可削弱。撤单请求 ≠ 撤单确认；无挂单 ≠ 无仓位；Shadow 成功 ≠ Real 已获资金授权。
+- 统计学习使用真实公共/私有因果数据；公共预测合格 ≠ 真实 Own Fill / markout / 退出的行动条件资格。缺历史/规则/误差/权限在新增风险上 **Unknown / NotVerified → 拒绝**，但合法安全撤险和核账必须继续。
+- 不引入 CI/GitHub Actions、第三交易 crate、策略 Backtest、Paper、虚拟撮合/Fill/PnL、第二 WAL/订单簿/经济策略。允许必要的手工 Rust 编译、真实协议/账务/WAL 定向检查、Mathematica 核心理论研究和真实 Linux hard no-send Shadow；未执行者一律写 NotVerified。
 
-## 唯一完整产品边界（不允许阶段性降级）
+## 当前必须优先解决，不得按旧 PR 描述重做
 
-- 目标 Rust workspace **恰好两个 crate**：`mm-core` 负责唯一 canonical 状态、QR-Hawkes、Joint Bayesian、QVI、联合报价、风险、账务、WAL/FSM/恢复；`exchange-connectors` 负责 Binance 实际 WS/REST/私有数据、账户/规则/手续费、传输、部署和独立保护。整个 `mm-sim` 及其回放、模拟、Oracle 和假盈利工具必须退出。
-- 只有 **Shadow Run**（真实 Binance 数据、无下单权限、模型不合格则 `ModelUnavailable`）和 **Real Run**（相同 Core，真实账户/订单执行，资金及退出委托单独批准）。Recorder、Query、Stop、Warmup、Watchdog 不是额外策略模式。
-- 唯一**固定绝对授权终点 T、清算合同 g** 下的 Bayes-adaptive event-time semi-Markov Bellman/QVI，在 Post-only 被动做市边界与资本、方向敞口/持仓时间、路径尾损及学习授权下最大化**期望可清算净财富**；对整组订单价格/数量/层数、管理/复核/库存一次联合决策。正常新增风险仅合法被动 Maker，主动成交仅为已授权减险/处置。成交量仅作真实 KPI。保留 QR-Marked Hawkes 作为市场模型并以真实统计检验资格；隐状态数量和特定 HawkesMark/Queue 字段不作硬性准入，空模型依然不合格。禁止固定 spread/TTL、独立库存/成交量控制器、假自有 Fill fallback。
-- **凡 Binance 可权威提供的动态事实必须直接从真实官方 API 或私有流获取**：真实 Maker/Taker、资金费、合约/订单规则、限额、资金、持仓、订单和公开行情。必须带来源、有效期与失效动作；API 不提供的队列位置、未来成交和实际生效时间需真实证据模型估计并标未知，不能硬编码。
-- Real 必需 dead-man、fenced watchdog、主动撤销全部适用订单类型、真实订单/仓位核账、WAL durable-before-send、UNKNOWN 和必要 reduceOnly 退出。进程退出或 Cancel 请求发出不等于真实零残单；未核对必须写 `Unclean`。
-- 同一 b(Z,Θ) 联合信念使用完整可得多档市场和真实自身订单未成交/部分成交/取消竞态、费用/成熟价格；**固定模型合同 M 下正常 Bayes 后验变化直接移动 V^M(t,X,b,r)，不逐笔重发 QVI**。观测/执行/漂移律、后验表示/认证域、绝对 T/g 或风险合同实质变化时才重新认证相容价值与旧单后验迁移、原子发布。没有自身真实订单时 Shadow 不许假造学习样本；真实学习实验只可按用户另行明确批准的资金/损失/退出预算进行。
-- 正常完整 Debug 默认滚动 60 秒（可配置 30–60 秒）；真实订单/费用/风险 WAL、长期自身订单学习证据与 Incident Bundle **分别保留**。分段记录 receive、book、belief、QVI、proposal、durable、send、ACK、实际订单状态与尾延迟。
-- **不新增 CI、GitHub Actions、Dependabot、测试框架、模拟交易所、虚拟 Fill/账户、策略 Backtest、独立 Replay/数值 Oracle/Fault Harness。** Mathematica 只处理尚未证明的核心数学命题；不能删除真实资金所必需的 Core 安全不变量或 WAL 恢复。
+- 已有 #180 Full/Restricted 共享稀疏图、#184 anytime **价值界**、#182 动态资本 `q_min·2^k` **候选**、#188 模板域/完整动作域分离、#189 完全 flat 安全零值及**有条件的即刻 g 候选下界**；#191 改进计算截止错误位置并暴露真实 posterior 分支容量问题。**这些不是完整连续首达/Residual/合法全域/未来路径风险/真实 Maker 正优势证明。**
+- 四项 P0：BudgetLeaf/窗口尾必须覆盖到 T/g 的真实路径风险；#189 即刻 g 在 t<T 的权限与同一 π_a 风险；服务器请求记账时间范围和未来额度对 `U_safe` 的上界方向；#189 每候选可能重复解 g 的有证状态缓存/计算截止。#191 分支超过 `maximum_branches` 时必须保留真实未通知事件和概率，不能加常数或删分支伪造计算成功。
+- `risk_actions_qualified()` 当前仍拒绝普通新增风险；实现真正的同核经济/统计/数值/风险资格后才能按支持域改资格逻辑，**禁止改成 true**。
 
-## 实施与验收规则
+## 唯一 Agent 工作规则
 
-1. 从最新 `main` 出发，先核对真实调用图、现有 PR、目标设计 §17、[Agent 文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md)和真实运行证据。两位 Agent 不得同时写一个文件，#145 重叠文件必须串行集成。所有工作都从[唯一总控 Issue #107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 的子任务开展，避免重复 roadmap。
-2. 所有子 Issue 属于**同一个完整交付**，不按 P0–P5 或第一版/第二版开发可上线降级产品；可以按代码 owner 并行工作、短生命周期 PR 逐步集成与最小必要不变量验证，但不存在分期可投产产品；最终代码、统计学习、QVI、真实执行、保护、部署和经济证据同时按 §16 验收。Issue 必须写清绝对经济期限 T、模型合同/后验状态区别、被动做市边界、分量/动作支持及候选内外误差，以及设计条款、修改和删除的确切路径、输入输出和所有权、前置依赖、失效语义与完成判据。修改共享 Core/Connector 接口须审查双方调用；先迁移真实必需能力，再删除旧包，不保留永久兼容壳。
-3. 一个任务一个短生命周期 PR；不得合并过时分支、覆盖其他贡献者工作、以 CI 通过或新增测试数量替代交付。**不运行 CI**；允许 §14.3 的少量真实协议 fixture、固定输入 Core/账务/WAL/恢复不变量的定向核验，结合目标 Linux 按改动风险手动检查真实 Shadow、保护和恢复，保存命令、环境、代码/模型 SHA、结果及未验证项。
-4. 数学公式的适用条件、实际参数的统计识别、生产 Rust 实现的安全正确性和真实账户的经济表现必须分别记录。源码存在≠已完成，Shadow≠实盘 Fill，ACK≠交易所订单终态，停止进程≠零挂单或零仓位。
-5. **真实交易绝不由 Issue、合并、Shadow 成功或自动脚本授权。** 账户、交易对、动作、资本/敞口、最大可接受损失和退出政策必须由用户额外明确批准；禁止规避地区和交易所访问限制。
-6. 目标变更先修改最终设计，再同步 Issue、实现状态、操作说明和代码。只有对应源码/真实证据齐全才可关闭任务；未知记录 `NotVerified` 而非填零。
-
-
-## 并行 Agent 交付与验收（2026-11-16）
-
-- Owner 依 AGENT_IMPLEMENTATION_PLAN.md 第 2 节；交叉修改由总控 #107 先冻结唯一 API 签名和合并顺序，必要时串行。PR 只改自身文件，不能在同一提交中同时搬文件、重做数学和变更 WAL schema。
-- 数学/架构新增核心：每 θ 的 Hawkes H^(θ) 与静默后验生成元、QR-Hawkes 全支持域次临界/有界 baseline、随机事件 Bellman 残差、信念可行域非凸性、唯一固定 T/g 的财富与退出、有效域内不可变共享 Artifact、WAL durable-before-send、现有 Fencing Term 和 Release 实际激活资格。
-- binance_account::binance_mode 已核查 isAutoAddMargin=false 与 auto_recovery 查询；该项补运行中变化/保证金币种验收而非重写。#145 已关闭，采用的局部改动已随 #146 合并；不可用历史 PR 状态或标题充当数学完成证书。
-- 每个 PR/Issue 交付代码 SHA、唯一 owner、设计章节、关键不变量/反例、真实执行过的人工定向核验、最新模型/后验/价值/风险/账户身份及剩余 Unknown。不得运行 CI、策略模拟器或未经批准真实交易。
+1. 每个文件同一时间只有 [Owner 表](docs/AGENT_IMPLEMENTATION_PLAN.md)指定的一个 Agent 写。跨模块 API 先由 #107 冻结输入、输出、单位、版本、错误与失效语义，再由 Owner 各自在自己文件实现；任何 Agent 不得擅自改另一个 Owner 文件。
+2. 由 #107 负责总控、Issue 合同、PR/合并顺序、README/设计/状态/数学文档一致性。#56 负责独立证明、反例与审计，不能替代码 Owner 擅自重构。数学原语 #96/#58 与验证求解 #110 可以通过冻结接口并行；重大共享 schema 改变串行合并。
+3. 一次 PR 清楚写出：base/latest main SHA、文件 Owner、实际代码差异、同 K/Value/Posterior/T/g/RiskMandate/Request 身份、模型支持域、定理假设和反例、已跑检查与原始证据、仍为 Unknown/NotVerified 的内容、对发送/WAL/保护/时延的影响及相应路线图 DoD。**不要声称编译/数学/东京 Shadow 已验证，除非本 PR 在相应 SHA/环境实际完成。**
+4. 不以 PR 合并、测试数量、性能估计或仿真 PnL 关闭生产 Issue；全部 §16 硬门还须真实来源证据与另外授权。历史 PR 与 docs/evidence 仅是带 SHA 的历史材料，不能产生当前待办或 PASS。修复任何错误优先写反例、证明义务和同源修复路径，不掩盖为 Unknown=false。
+5. 清理冗余前先证明无人调用/无需迁移，保留生产与研究必要数据及事故证据。已有共享 Artifact/cache、#180 共享图、#181 watermark 均不得重复实现；优化需有最新真实热点和严格版本化 state key。
