@@ -1,150 +1,36 @@
-# 完整系统交付路线：Certified QVI / Joint Hawkes / True Shadow → Authorized Real
+# 交付合同：真实状态到固定终点的 QVI 决策链
 
-> **权威实施合同 · 源码审查基线** `f81fff3d09d77b8107f4c178036aeff36a4f47fc`（2026-11-18 UTC）。开工必须先 fetch 最新 `main`；此 SHA 是本轮审计基线，不是对未来合并的保证。目标的经济/数学/权限定义仍以 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md) 为准；本文件给出从当前代码到 §16 的可执行顺序。与其他实施/历史快照冲突时，当前步骤及最新真实源码优先，由 #107 最终裁定，不通过文字修改经济授权。
->
-> **当前结论：NOT READY FOR ORDINARY REAL MAKER.** 已合并 PR #180（共享 Full/Restricted 图）、#184（anytime 叶子）、#182（资本归一化的候选手数）、#187/#188（请求状态及真实单类命令准入）、#189（条件性空仓安全零值；其早期处置下界在 #193 后移除），以及 `e0db931` 的 request-axis schema 修复；**没有**已证连续首达算子误差、Residual 上下界、真实完整 action scope、所有未来风险和统计经济资格，亦未测最新完整 Shadow 的 P99.9。
+每轮只回答一个问题：**这项能力在同一个冻结的生产 ModelRelease 上成立吗？** 先登记支持域、拒绝域、真实输入、期望输出和反例，再实现。不得事后缩小支持域来解释失败。以下是验收要求，不是当前实现或资金授权。经济及权限边界见[最终设计 §16、§20](FINAL_SYSTEM_DESIGN.md)。
 
-## 0. 不改变的边界
+## 1. 四轮交付（同一轮可并行取证，不自动滚动开 PR）
 
-- 生产仅 `mm-core` + `exchange-connectors`、Shadow/Real 两种模式，单写者持久账务/精确整数 atoms、发送前 durable intent、fencing/UNKNOWN/Watchdog、现有真实 RequestBudget 与账户准入；不新增 CI、Paper/Replay 交易平台、合成盈利、第三个 crate、DPDK/GPU/microservices。
-- **保留 QR-Marked Hawkes + 参数索引记忆 H^(θ) + Joint Bayesian b(Z,Θ) + 单一动作条件物理/观察/财富核 K + 唯一净财富 Bellman/QVI + 固定绝对 T 及真实处置 g。** 不替换为 RL/固定价差/固定 TTL/二次库存策略。离线拟合和发布与在线增量过滤分离。
-- 价格、手数、层数、持有/撤改、请求与风控资源由同一 QVI 比较；`q_min·2^k` 是优先候选，并非完整整数手数的穷举或最优证明；`template_scope_upper` 不是全合法动作的 `scope_gap`。
-- 用户授权、合法地区/账户和真实手续费（普通新增风险 Maker=0 条件）是外部硬边界；资金/服务器位置不得用来绕过交易所准入。无法证明正价值或不满足风险/统计资格 => 禁止新增风险；已存在风险仍须独立保护、查询、撤单、合法 reduceOnly。
-- **300 Hz 是轻量候选/证书求值吞吐研究目标，不是每秒 300 条交易所订单；** 实际发送服从所有当前交易所/账户请求窗口、保护预留、排队损失与正边际经济价值。P99.9 Receive→Proposal ≤5ms / Authorized Send ≤10ms 均是待测目标，不是已通过事实。
-
-## 1. 现有实现——不要重做
-
-| 已有能力（核对源码时保留） | 当前局限与下一步 |
-|---|---|
-| `qvi::solve_sparse` / #180 共用 Full、Restricted 图；#184 有认证 BudgetLeaf | 叶子仅有价值包络；缺未来路径风险资格，包络太宽 |
-| `ContinuationBound`、#175 根包络、#172/#188 模板作用域 | 不能据此认证全合法动作、连续 Operator 或普通 Maker 正优势 |
-| #189 `no_new_risk_value_is_zero` + `r+J_g(S')−ε_g` | 只对声明假设成立；不是共同随机驱动的 Keep/Cancel 耦合，也未取得一般策略值残差 |
-| `joint/wealth.rs` 单一自融资奖励编译器 | 可尝试解析消去**可预测、平方可积**库存下零期望连续 Mark 鞅项；不消除成交、条件跳跃、资金费、保证金首次越界 |
-| `hawkes::Memory::integrated_rate_enabled` 解析固定特征的指数强度 | Queue-Reactive baseline、隐藏状态、扩散以及真实观察路径仍必须用一致的 killed operator 处理 |
-| #182 `QuoteSizing::resolve_sizing` 从资本生成合法候选 `q_min·2^k` | 缺全整数区间价量联合搜索和不同资本下统计/风险支持 |
-| #187/#188/#189 + `e0db931` request-axis/schema/per-kind 根准入 | 未来无 refill 不能充当真实安全策略的上界；每类命令时钟/请求成本须一致；保持真实多窗口 RequestBudget 权威 |
-| `risk_actions_qualified()` 目前拒绝所有含普通新增风险的 Release | 必须由实质 common-domain future-economics verifier 替换，**不得硬编码 true** |
-| #193 东京 BTCUSDC m12 报告约 5 秒超过 1,024 个后验分支 | #191 的 64 是较早记录；持续运行和整条链路 P99.9 / Peak RSS 仍待验证 |
-
-## 2. 第一阻断与并行安全工作
-
-#96 先处理 Bayesian 后验容量，#56 核验联合观测、财富、路径风险的保持与误差，#110 通过冻结接口消费。合并等价历史时在线累加联合质量；对已收到的坐标只保存其匹配观测组。彼此不同的后验支持需要更一般的条件化表示或有证尾界，超预算时维持 ComputeDeadline。本地有限算子回归不替代 #193 的真实持续运行证据。
-
-### P0-A（#110 + #58）：anytime 叶子与未来路径风险
-
-本地 `window.rs::path_admissible()` 检查同一候选的续行，只有固定处置终点已经结清且风险 Clear 才接受。一般连续风险证书仍需覆盖未展开后缀。
-
-**修改合同：** 非真正终止的 BudgetLeaf 或任何未展开的未来分支在没有覆盖至固定 T 和 T 后 g 的同核路径风险证书时，返回 `PathRiskUnknown`；不能因没有 successors/choice 就认为后续 Clear。停止计算时保持保守保护，不放行新增风险。风险证书必须验证首达、强平/ADL/失联、未通知成交和授权的概率/损失预算。**任何概率路径风险预算都必须来自明确 RiskMandate**，不能借开发任务静默将最坏情况硬约束改为概率阈值。
-
-**反例/DoD：** 构造保持当前分支 Clear、预算在未来首次越界前截断的真实 K 子域，资格必须 Unknown；真实完全终止且已认证风险清楚的叶子可 Clear。另检查 W<T 的截断继续风险。不得把增密网格或“数值求解成功”作为连续穿越的证明。
-
-### 历史修复与可选研究：#189 早期 g
-
-#193 已移除生产新增风险路径中的早期处置下界和逐候选子求解。本地 W<T 尾部也已移除提前运行 g 的求解。日后如研究早期处置下界，必须证明授权、所有随机后继和同一续行策略的路径风险，详见数学验收 §16。
-
-### P0-C（#54 + #108 + #110）：请求账本与时间域一致
-
-本地根部准入从官方时钟证据取得保守记账区间，实际发送重新预留。未来窗口恢复及其对完整安全策略上界的影响仍需证成。
-
-**修改合同：** 从已校验的 authority/driver 时间来源提供**有来源、有效期和保守不确定性**的 server-accounting time range；根部候选和 `RequestBudget::admits_sequence` 使用不会窄于实际发送门的口径，发送前仍重新预留、复核最新事实。未来请求资源可用性按命令类型成本向量和窗口状态认证；无补充额度模型通常只是可行策略集的**内逼近**，不能直接作为真实 `V_safe` 上界（它可能低估未来合法安全动作）。保持 Safety 请求独立保护通道，不能因模拟资源单位为零而拒绝必要撤险。
-
-**DoD：** 时间接近窗口边界、place/amend/cancel/reduce 费用不同、429/418 冷却、请求时延、窗口 rollover 和保护预留的真实账本前缀都得到保守一致结论；不声称这一检查已在远端跑过。
-
-### 后续性能工作：固定 T/g 终端复用
-
-在后验稳定后，评估处置子图和终端缓存。共享键须保留完整的核、时钟、请求、订单、后验及终端身份；复用以值、误差和作用域一致为验收条件。
-
-## 3. 核心新算法——保持 QVI，只换它的数值候选与严格认证（#96/#110/#56）
-
-### 3.1 经济定义与双证书
-
-共同固定的控制问题不变：
-
-`V(S)=sup_{a∈A_adm(S)}Q(S,a)`，`S=(t,X,b,r)`，`T,g` 固定，模型 K 与真实账务同源。
-
-**两个不同的量：**
-- 对每条可实施候选续行策略 π_a，求 `L_{π_a}(S)≤J_{π_a}(S)≤Q(S,a)`。
-- 对全部合法的 no-new-risk 策略类，求 `V_safe(S)≤U_safe(S)`。
-- 当 `L_{π_a}>U_safe` 时，仅证明该动作在此 Release/状态/预算域比全部安全策略有更高的**模型内**条件净财富；尚不代表全合法域最优，更不代表真实世界必然盈利。
-- 首条正价值证书先完成 Proof A/B 及候选自身的安全、统计、请求和执行资格。Proof C、`candidate_gap`、`scope_gap` 和 `template_scope_upper` 均不作为这条经济比较的前置条件。
-- 真正的全合法域 `scope_gap` 要另外证明 `sup_{a∉C}Q(S,a)−Q(S,chosen)` 的上界；不能把 `template_scope_upper`、候选内部差距或者“全部合法命令”的有限模板目录冒充它。
-
-**首选验证法：** 生成元残差 + 可实施策略下界 + 安全超解；Keep/Cancel 成对耦合作为有严格边际分布的排序或差值验证辅助。#189 的早期 g 已由 #193 移出生产路径。候选策略下界必须绑定真正可执行的同一续行。
-
-### 3.2 解析财富分离（#58/#96，Proof A）
-
-仍使用 `joint/wealth.rs::LinearWealth` 一次计奖：`dW=q_{-}dm+Σ signed_fill(m−p)−fees+funding+settled_cash`，精确账务 atoms 保持不变。只在连续 Mark 为适用鞅、q 可预测有界/可积、停时合法的子域，解析使用 `E∫q_{-}σdB=0`。价格条件 Fill、Mark displacement、资金费、强平、路径保证金及 T 后 g 不可从原 K 删去。把变换与现有奖励编译器的逐项恒等式、条件和反例写入 [MATHEMATICAL_ACCEPTANCE](MATHEMATICAL_ACCEPTANCE.md)。
-
-### 3.3 同核可观察信息生成元（#96，Proof B 的输入）
-
-#96 提供只读、版本化的 `JointGeneratorOnPotential` 接口（名称可由 owner 冻结），针对候选函数 H 返回带适用状态域与向外舍入的 `∂tH+G^aH+r^a` 区间；包含：Hawkes H^(θ) 指数衰减/mark 激发、Queue-Reactive baseline、无消息 Bayesian 生存、公共连续因子、隐藏/可见成交与交付、在途命令、请求/风险时钟、终端 g。避免离线写第二物理模型。对固定真实特征的指数核可用解析危险率；随机 Book/Mark 与有条件观测的部分必须使用一致 killed semigroup/弱期望算子，不能直接将冻结特征积分当全联合真值。
-
-对首达 `wait_action_raw_on_mesh`，区分严格得到的 `weak-operator error on H`、总概率误差、财富/后验压缩与守卫变化；简单的正性/总质量=1 不等于连续算子认证；`local_error=None` 不能变为零。
-
-### 3.4 生成元残差双界（#110 + #56，Proof B）
-
-为有限授权的可实施 π_a 和所有安全动作集合建立验证用函数 `H_lower, H_upper`。在满足同核生成元域、冲量、终端 T/g、可积和非 Zeno/可选停止条件下，用 Dynkin/超鞅不等式界住：
-`J_π−H = E[terminal discrepancy + ∫ residual dt + Σ impulse residual]`。
-- **上界**：对全部安全动作及其合法可达边界的生成元/冲量检查，且含请求恢复的合法安全动作（或使用经证明的外逼近）。
-- **下界**：仅需某条真实可实施 π_a，所有观察分支上的动作、延迟/失败/成本、请求和风险均与证书一致。
-- 非紧凑状态价格扩散和 Hawkes 事件尾使用有证 Lyapunov 权函数/停时域外贡献；可利用现有 `expected_events_upper`、`count_power_upper`，**不能**凭 `ρ(B)<1` 假设路径上有限固定 λ_max。
-- 对候选函数或 action pair 的共享噪声可在同一严格边际 K 下耦合；候选差值和安全最优上界必须分别有证。**小量检验**：首先只针对一个真实 flat→Post、已存在订单 Keep→Cancel 状态给出数值明确的误差来源及下/上界，证明比 `[−Ū_abs,Ū]` 实际更紧，再推广。
-- **Fail closed**：没有域上界、缺退出尾、未知统计，输出 `Unknown`，不可只因为 residual point estimate 很小就标 `Certified`。
-
-### 3.5 首条正价值证书之后的全域优化（#110，Proof C）
-
-以整数 atoms 和 `rules::quantity_domain`、`actions::authoritative_domain` 为权威；按动作类型 × bid/ask × tick 区间 × 合法 lot 区间 × 槽位 × ACK 依赖 DAG × review δ 区间构造覆盖的分组。候选优先从 #182 的 `q_min·2^k`、已有模板出发，但其他合法手数/价格/多层必须保留在未搜索分组中。利用真正保守的共享 Sweep 尾分布、资本/风险资源和合法松弛构造 `U(G)≥sup_{a∈G}Q(S,a)`，只有 `U(G)≤L_best` 才能剪枝。全合法域与已校准统计支持域分别输出；无法证明覆盖就明确 `scope_gap=Unknown`，不得默默裁掉大账户订单。
-
-### 3.6 缓存、热路径和语义迁移（#109/#110/#91）
-
-**第一容量阻断（#193）：** 东京 m12 报告约 5 秒超过 1,024。相同充分状态的稀疏累加和实际观测的早期筛选已在本地实现；真正不同的扩散和执行状态仍需要严格条件分布或误差界。#109/#111 应按同一 Release 记录源事件、支持数、CPU/RSS 和 ComputeDeadline。
-
-每次公共/私有/计时事实实时推进 Core；300 Hz 仅指快速动作/证书求值能力，不降采样丢弃观察；根候选验证依赖 ModelRelease、T/g、账户、后验、版本、队列、请求/风险、在途真实状态的确切身份或有证状态 Tube。旧证书过时则重新求值、逾时不新增风险；保护动作不等待完整 QVI。只使用现有两个 crates、Rust 内存预分配、共享只读 Artifact 和必要增量更新；不要第二策略或以缓存冒充时间齐次经济终点。
-
-## 4. 真实统计、路径风险和 g：与数值认证并列的 P0（#96/#58/#108）
-
-- **Own Fill / No Fill / Partial / Cancel race / Markout**：冻结决策时模型/参数/后验/动作/观测覆盖身份，保留主动撤单条件删失；L2 不当作全市场 L3；公开市场 Hawkes 预测优秀不能授予真实自身成交未来经济资格。校准/置信集和真实动作支持域必须报告，有独立合法批准的学习订单也必须限资金/期限/损失/退出，不伪称普通正收益单。
-- **Path first-passage**：#58 从真实逐仓余额/维持保证金/费用与隐藏未通知 Fill/官方 Mark 模型推导中途越界概率或其他**按 RiskMandate 明示**的风险度量；随机 Mark 扩散一般不能要求所有路径绝不越界，同时若委托确实要求零概率越界，应诚实停新单。现有 `PathRiskStatus::Clear` 只在已证明支持的全时域含义下能放行。
-- **终端 g**：在固定 T 后取消全部已知与未知在途、ACK/部分成交/REST 核对、减仓、资金费、失联/失败/ADL/清算分支和处置超时，进行真实可清算价值估计；不能假设 g 一定在 dispose_until 前顺利关闭。真实故障分支无法证明时保留 Unknown。
-- **交易条件**：Binance 实际账户 ISOLATED、AutoAddMargin=false、Maker=0、产品在目标地区和账户的许可、实时官方 minNotional/lot/tick/费率/档位/多窗口 ORDER_COUNT 必须再次验证。没有账户许可绝不部署 Real；东京 VPS 不是权限证明。
-
-## 5. 统一开发顺序与可并行任务
-
-| 波次 | 唯一 Owner | 文件所有权/确切交付 | 前置与关闭证据 |
+|轮次|A：唯一 Core|B：真实输入、执行与运行|过关问题|
 |---|---|---|---|
-| 0：合同冻结 | #107 + #56 | 修改权威文档和 Issue，锁定 K→Generator/Residual/PathCertificate/API、单位、时间、版本和字段，回收旧冲突描述 | 最新 main、独占文件 Owner；不误说已验证 |
-| 1a：后验表示 | #96 + #56 | 受限稀疏传播、条件表示或尾界与误差传播 | 同核因果、概率、财富、路径风险及持续运行证据 |
-| 1b：安全 P0 | #110 `joint/qvi_runtime/window.rs`；#58 `risk.rs`；#54/#108 request 事实 | BudgetLeaf/WindowTail 全风险资格；服务器请求不确定时间与未来额度恢复 | 路径截断、服务器时间跨窗与额度恢复反例；可与其他 owner 隔离并行 |
-| 2：数学原语 | #96 `joint/belief_qvi.rs`、`hawkes.rs`、`release_builder.rs`；#58 财富/风险；#56 独立证明 | 同源 observable generator/weak first-arrival operator、财富解析分离、残差证明的前提及高斯/Hawkes 尾界 | 同 K 与原联合核身份，局部误差逐项为 Known/Unknown |
-| 3：首个严格正优势 | #110 `qvi.rs`、`qvi_runtime.rs`、`window.rs` | 候选可实施策略下界与全部安全策略上界，单独记录 `safe_policy_advantage` | 同一真实 BTCUSDC 状态、T/g 与策略的具体误差和候选自身资格 |
-| 4：资格与安全 | #96 统计+自身订单；#58 g/路径；#55 因果；#54 执行；#108 真实账户 | 完整成熟数据、未来动作经济不确定性、尾损/退出、UNKNOWN/全部订单保护 | 实质性 `risk_actions_qualified()` 逐动作共同支持证据；没有证据仍 Blocked |
-| 首条证书后全域优化 | #110 `actions.rs`、`qvi.rs` | Proof C、全价量动作组、`scope_gap`、有证 anytime 搜索 | 合法动作覆盖和遗漏域上界 |
-| 5：性能 | #109 Reactor；#111 指标；#91 代码收敛；#112 Linux | 完整版本真实无发送 Shadow、分阶段 P99.9、Peak RSS、Backlog、缺模型原因及资源曲线 | 冻结 commit+Release+机器+配置+原始运行报告；未运行 => NotVerified |
-| 6：授权真实 | #107 协调 #112/#54/#108/#111 | 合法账户及独立授权范围下的 Post-only→ACK/Fill→账务→Cancel/exit/UNKNOWN 安全闭环 | 所有 G0-G5 门通过；不以 50 美元或 PR 合并作为绕过理由 |
+|1 冻结支持域|列出实际启用的 K、观察、隐藏执行、财富、T/g、数值误差与拒绝原因|把真实 Binance Raw 对到 Canonical；记录来源、时间区间、覆盖与账户权限|给定真实状态，能否复核它为何在域内或域外？|
+|2 从观察到终点|由同一 K 给出严格首达、后验质量、后继财富及 W 到 T/g 的误差区间|提供真实因果输入、模型构建记录、缺口与性能热点|对域内状态能否算到终端，而非仅得到窗口叶子的数值？|
+|3 实际策略认证|绑定可执行反馈策略、上下界、同策略未来风险及候选动作身份|对到账户/请求事实、WAL 恢复、UNKNOWN、保护与成熟 Own Fill 证据|线上实际会执行的策略是否正是被认证的策略？|
+|4 冻结版本验收|在同一 Release 重核前述身份、支持域与反例|不可变 Linux 完整 hard no-send Shadow，留存原始计数、资源和延迟|下表是否逐项有同版本证据，未授权发送是否仍不可达？|
 
-**并行 Owner 硬约束：** #96 独占 `belief_qvi/hawkes/parametric/release_builder`，#110 独占 `qvi*/window/actions`，#58 独占 `risk/wealth/ledger`，#54 独占 `execution/driver/WAL/fencing`，#55 独占 `session/stream/private input`，#109 独占 `daemon/main`，#111 独占 `runlog/stage_marks/learning_report`，#108 独占 `binance_account/auto_recovery/instrument`，#112 独占 `deploy/`，#91 独占 Cargo/旧代码清理且不得抢已占源码。#56 独立审计不直接占用其他 Owner 文件；#107 独占 README、docs 权威文本、AGENTS、Issue 调度、合并。文件交接必须走已冻结接口或 #107 串行集成。
+## 2. 价值、动作和风险必须属于同一条路径
 
-## 6. 最小严格验收矩阵（Issue 关闭必须填写）
+- 保留 QR-Marked Hawkes、Joint Bayesian 和唯一 QVI。累计危险率覆盖整个观察间隔；次临界不等于路径强度有固定上限。有限隐藏执行状态须严格条件化并保存联合质量；扩散首达须有适用的误差证明，不把求积点当连续密度，不删未通知成交。聚合观察须匹配来源、量化和时间。现金、成交、Funding、退出各计一次。
+- 对实际反馈策略 π，证明 `Lπ ≤ Jπ`。记录可恢复的策略身份、观察后继、预算耗尽、权限过期、保护回退和退出；线上在取得新证书前遵循已证续行，或证明下界和风险覆盖所有许可的再优化分支。离线图的最优分支不能替实际控制器作证。
+- `U_safe ≥ sup J_safe` 必须覆盖同状态下**全部合法不新增风险策略**，包括连续等待、冲量、请求补充、后续现金事件与真实 g；终端条件、域外尾部和数值残差均须入账。W<T 或算力耗尽不是终止。严格 `Lπ > U_safe` 仅证明候选的模型内优势，不证明全动作域最优；模板外差距另报。
+- 价值与首次越界/损失风险绑定相同 K、信息集、策略、T/g、授权和请求窗口，覆盖未通知成交、失联和退出失败。缺少证明不得放行；已有风险的合法保护、撤险与核账继续。
 
-| 维度 | 证据 | 错误声明必须拒绝 |
-|---|---|---|
-| 数学 | 对同一真实 K、绝对 T/g 的 P0 证明和反例；Generator/弱首达残差/终端/尾部数值界及动作域 | “概率质量守恒=连续误差零”；“抽样差很小=严格误差”；“图截断=未来安全” |
-| 经济 | `L_{π_a}`、`U_safe`、比较、政策身份、来源、各项误差及 `scope_gap` 单独报告 | “#189 是完整 pairwise coupling”；“平仓立即 g 必合法”；“模板上界=全域上界” |
-| 统计 | 动作条件前瞻原始样本、删失/费用/Markout/退出、模型置信集及支持域 | “仅公单 Hawkes 似然好=Own Fill 合格” |
-| 路径 | 首次越界、在途/隐成交、逐仓保证金、强平/ADL/退出失败与实际 Mandate 预算 | “某节点 Clear=之后全部 Clear”；“零仓位=无残单” |
-| 协议 | 真正多窗口账本、per-kind command、服务器时间区间、保护 reserve、WAL-before-send | “一个 RemainingRequests 就精确代表全部恢复与安全命令” |
-| 性能 | 实际最新 Linux 无发送 Shadow，分开 market events/s、decision eval/s、proposal/s、send/s、Fill/s；P99.9、CPU、RSS、backlog、deadline | “300Hz=300 orders/s”；“历史 Recorder latency=完整 Value latency” |
-| 身份与部署 | HEAD/Artifact/Model/K/Value/T/g/账号/风险/账户时间/配置/日志 SHA；Shadow 明确无发送；Real 必须单独许可 | “代码有这一函数/PR 合并=通过 §16” |
+## 3. 唯一关闭表
 
-证据状态必须用 `ProvenUnderAssumptions / NumericallyChecked / StatisticallySupported / LinuxMeasured / Unknown / NotVerified` 分开记录。同一 SHA 真实构建和审批之后才能关闭全部生产交付；单一数学子定理合并不代表整条 issue 完成。
+|验收项|同冻结版本的最小证据|
+|---|---|
+|统一 Core|两个 crate；一套账务、订单、联合模型和 QVI；没有第二策略或虚拟执行路径|
+|真实输入与恢复|公共及获授权私有事实可因果处理；真实 WAL/Checkpoint 恢复、不兼容拒绝及订单/账务不变量|
+|联合核|声明域内首达、后验、财富和终端误差区间；域外反例有明确拒绝|
+|经济资格|同状态可实施 Lπ 与完整 U_safe，给出区间、比较结果及策略身份|
+|动作与风险|实际价量、撤改、请求及可达风险证书；候选内误差与全域差距区分|
+|真实统计|行动条件下真实自身订单的前瞻成熟证据，计入删失；公共 L2 或无发送数据不能识别自己的排队、成交与 markout|
+|Linux Shadow|冻结 SHA/二进制/配置/模型/主机/观测时段；硬无发送；事件、Proposal、ComputeDeadline 计数及 P99.9、Peak RSS、backlog 原始记录。无足量 Proposal 不报延迟达标|
+|Real 准备|另核账户资格、当前费率、请求与保护预算、明确用户授权；无自身记录时，识别订单亦须另获资金与损失上限授权|
 
-## 7. 生产命令和运行纪律
+**结果词汇**：`EconomicWait` 是有证据的经济等待，不等于证明不出来；界重叠本身不能证明等待最优。域外拒绝是正确保护，域内缺证是未完成，缺运行证据是 NotVerified；不得通过改名或强开资格消除 Unknown。工程验收不承诺真实盈利。各项分别记录，不把 Shadow、Real 准备和真实盈利合并成一个 PASS。
 
-仍使用 [OPERATIONS](OPERATIONS.md)、[deploy/README](../deploy/README.md) 的正式命令和配置生成器；不得在本路线图臆造子命令或对真实账户发请求。唯一允许的默认验收环境是**源自 Binance 真实行情的完整 hard no-send Shadow**。离线模型拟合、数学分析、手工 `cargo check`、`git diff --check` 只有实跑才计为证据；**不启动 CI、模拟 PnL、Paper、任何未经授权订单**。保护责任活跃时不能因为清理或部署停掉独立 watchdog。
-
-## 8. 与 Issue 的准确关系
-
-- #107 **唯一总体依赖与关闭裁定**；#110 **QVI/认证优势与动作域**；#96 **真实联合核/首达/参数化数量/真实自身订单统计**；#56 **独立数学命题与反例**；#58 **财富、自融资、随机路径风险、g**。
-- #54 **真实发送、安全与请求成本/实际时间**；#108 **官方账户/时间/限额事实**；#55 **因果公共/私有观察**；#109 **单一 Shadow/Reactor/无发送**；#111 **真实学习与分段延迟/RSS**；#112 **Linux 发布/部署/保护验收**；#91 **代码收敛，等验证后的删除**。
-
-**任何 Agent 开发 PR 必须在描述里写**：`base/main SHA`、Owner/独占文件、所依赖的 API、证明命题及单位、真实数据来源与假设、已执行的检查（未执行则 NotVerified）、新的 Unknown、是否触及热路径/风险/持久化、对应本路线图哪一项 DoD。合并后由 #107 更新进度，防止历史 Issue 文字把“已实现局部方法”冒充“完成”。
+[原 Proof A/B/C、数值算子和性能技术分解（历史快照，不是当前排期或 PASS）](https://github.com/highfreqymjz/binance-usdc-mm/blob/4bbe65c0482af955cb0f8eb6b52c514d6b29a696/docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。

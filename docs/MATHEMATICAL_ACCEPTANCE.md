@@ -2,6 +2,8 @@
 
 > **阅读规则：** §1–§15 包含 2026-11-16/17 带来源的数学与数值核验快照，其中的“当时已实现/最新编译”仅对其记录 SHA 有效。§16 命题 Z/C 是严格依赖前提的局部结果，命题 C 的当前生产适用性仍是 Unknown；§17 列的是**开放证明义务**。当前代码/运行状态请以 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md) 和 [路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准，不能拿历史编译日志充当最新实现的 Pass。
 
+本轮复核的对象是线上实际执行的 π：策略/回退身份、Lπ、完整 U_safe、同策略风险到固定 T/g 必须对齐。以下点证书或条件定理不能单独关闭一轮。
+
 ## 1. 身份、边界与结论
 
 - 唯一规范：FINAL_SYSTEM_DESIGN.md §3–7、§14.3、§16、§19；所有权：AGENT_IMPLEMENTATION_PLAN.md §2、§5。
@@ -353,7 +355,7 @@ rooted window 的根节点动作用这些区间作为认证的 Q 包络，`joint
 
 ## 17. 当前新增证明义务：Certified Residual–Advantage QVI（2026-11-18；当前审查基线 f81fff3d）
 
-> 这是 §14–16 的**开放证明任务列表**，不是新定理已经证明。执行依赖 [路线图 §2–§3](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)，Owner #56 独立复核，#96/#110/#58 分别实现实际同 K 的接口。
+> 这是 §14–16 的**开放证明任务列表**，不是新定理已经证明。按[交付合同](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)由 A 实现同 K 接口，并提交 #56 独立复核。
 
 ### P0 反例 A：截断价值叶子 ≠ 未来风险为 Clear
 `qvi::SparseBuilder` 的预算耗尽分支构造 value enclosure、无继续 choice；`window::path_admissible` 当前遍历已有 successor/choice。必须证明任何风险动作所依据的路径风险证书包含**每一个**未展开 BudgetLeaf、W<T 数值窗口尾部及固定 T/g 的退出；或者在无法证明时返回 Unknown。可构造当前节点保证金正、未来连续 Mark 路径可能穿越 0、节点在首达前预算截断的反例。任何用“没后继”推出“安全”的断言为 False。

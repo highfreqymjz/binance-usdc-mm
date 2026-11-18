@@ -1,19 +1,14 @@
 # 运行手册：当前入口、发布与验收
 
-## 0. 当前运行验收门禁（2026-11-18 UTC；main 4c17feb 审查快照）
+## 0. 运行验收与禁止发送边界
 
-执行前先读 [Certified QVI 完整实施路线](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 以及 [实施状态最新段](IMPLEMENTATION_STATUS.md)；旧日期的机器数据不等于新 SHA 的运行证据。当前普通新增风险资格仍 Blocked，**操作员不得据本页直接启用 Real 普通 Maker**。
+同一冻结版本记录 Proposal 样本、ComputeDeadline、P99.9、Peak RSS 与 backlog。区分域内缺证、域外拒绝和有证经济等待。无发送 Shadow 不授予 Real 权限，也不能替代真实自身成交统计。见[验收合同](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。
 
 - 冻结源码 SHA、目标 Linux ELF/manifest、Release/Model/K/Value/T/g、Raw→Canonical source、真实账户规则/fee/request 间隔及硬无发送 Shadow 配置；在独立目录部署，绝不直接拿旧 State/WAL schema 当已迁移。
 - Shadow 必须真正使用完整市场/联合后验/QVI/错误资格路径，保留 Shadow 无发送硬约束；没有 Release 的只读 Recorder 数据不能填完整 Receive→Proposal。
 - 每次运行记录真实 Binance 源覆盖/有效期、Hawkes/过滤数、QVI 决策数/秒、Proposal 数、真实 Send/Fill 数（在 Shadow 应为零）、ComputeDeadline、根部 g 处置求解次数、P99.9/RSS/backlog、Unknown 分类和保护状态。目标 300Hz 是轻量决策研究目标；不得用 300 次发送代替该指标。
 - 当启用/改变服务器时间或请求额度相关代码，至少核实 source-clock uncertainty 与 driver/RequestBudget 使用一致的保守窗口，所有 Safety 预算/权限和实时重核仍有效；未知只使增加风险失败，不使保护性核账/撤单被禁止。
 - 所有普通 Real 必须先具备数值/统计/同策略路径风险/完整 g/真实账户许可和独立用户授权；普通新风险诊断 gate 不得修改为硬编码放行。未执行/无目标机时明确 `NotVerified`；不启动 CI/模拟 PnL/未获准真实发送。
-
-
-原运行命令部分记录于 2026-11-16；本页上方 §0 是 2026-11-18 的审查门禁。唯一规范为 [FINAL_SYSTEM_DESIGN.md](FINAL_SYSTEM_DESIGN.md)，当前能力及缺口见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)，数学边界见 [MATHEMATICAL_ACCEPTANCE.md](MATHEMATICAL_ACCEPTANCE.md)。运行模式只有 Shadow Run 与 Real Run；Recorder、Query、Stop、Warmup、离线发布和 Watchdog 是辅助职责。
-
-**当前状态：普通新增风险模型尚未取得完整准入，最新目标机部署未验证。** 2026-11-16 的目标机快照曾无 ModelRelease 并报告入站过载，见 [历史目标机审计](evidence/2026-11-16-target-audit.md)；**不能**据此推断 2026-11-18 的服务器仍在运行同一版本。PR #191 作者报告在东京运行新的 Shadow、定位到 `maximum_branches=64` 容量超限，但没有最新整链路 P99.9/RSS 的闭合报告。以下命令是操作合同，不表示本轮已执行。历史 2026-11-15 无模型 Shadow 不覆盖当前实现。
 
 ## 1. 只读入口与 Shadow
 
