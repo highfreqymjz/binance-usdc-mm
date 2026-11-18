@@ -93,6 +93,29 @@ pub struct TappedBatch {
 }
 /// Halt of a Binance MARGIN_CALL. Not cleared by reconciliation.
 pub const MARGIN_CALL_HALT: &str = "margin_call";
+/// The venue closed (part of) the position by auto-deleveraging this
+/// account as the profitable counterparty of a bankrupt position: settled
+/// at that position's bankruptcy price, possibly outside the normal market
+/// range (#58). Never an own decision; the position and cash changed
+/// outside the kernel.
+pub const ADL_EXECUTION_HALT: &str = "adl_execution";
+/// The venue liquidated (part of) this account's position.
+pub const LIQUIDATION_EXECUTION_HALT: &str = "liquidation_execution";
+/// The venue settled the position at delivery or delisting.
+pub const SETTLEMENT_EXECUTION_HALT: &str = "settlement_execution";
+/// The forced close a venue client id names (Binance documents the
+/// `adl_autoclose`, `autoclose-` and `settlement_autoclose-` prefixes).
+pub fn forced_close_halt(client_id: &str) -> Option<&'static str> {
+    if client_id.starts_with("adl_autoclose") {
+        Some(ADL_EXECUTION_HALT)
+    } else if client_id.starts_with("settlement_autoclose-") {
+        Some(SETTLEMENT_EXECUTION_HALT)
+    } else if client_id.starts_with("autoclose-") {
+        Some(LIQUIDATION_EXECUTION_HALT)
+    } else {
+        None
+    }
+}
 /// Halt of a Binance ACCOUNT_CONFIG_UPDATE: account modes unproven.
 pub const ACCOUNT_MODE_HALT: &str = "account_mode_unproven";
 /// Halt of a Binance ALGO_UPDATE, STRATEGY_UPDATE, GRID_UPDATE or
@@ -1664,6 +1687,34 @@ impl Session {
             _ => None,
         };
         if let Some(reason) = halt {
+            engine.apply(Event::Trip {
+                reason: reason.into(),
+            })?;
+        }
+        // A venue forced close (ADL, liquidation, settlement) is a fact of its
+        // own: it halts new risk with its cause, not only an account refresh.
+        let mut forced: Vec<&'static str> = evidence
+            .fills
+            .iter()
+            .filter_map(|f| f.client_id.as_deref())
+            .chain(
+                evidence
+                    .orders
+                    .iter()
+                    .filter_map(|o| o.client_id.as_deref()),
+            )
+            .filter_map(forced_close_halt)
+            .chain(
+                evidence
+                    .removed
+                    .iter()
+                    .filter(|r| r.reason.as_deref() == Some("liquidation"))
+                    .map(|_| LIQUIDATION_EXECUTION_HALT),
+            )
+            .collect();
+        forced.sort_unstable();
+        forced.dedup();
+        for reason in forced {
             engine.apply(Event::Trip {
                 reason: reason.into(),
             })?;

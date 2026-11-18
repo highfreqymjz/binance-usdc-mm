@@ -595,6 +595,20 @@ impl Recovery {
                         .as_deref()
                         .is_some_and(|c| binding.order_id(c).is_ok())
                 });
+                // A forced close found in history (ADL, liquidation,
+                // settlement) halts new risk with its own cause (#58).
+                let mut forced: Vec<&'static str> = external
+                    .iter()
+                    .filter_map(|o| o.client_id.as_deref())
+                    .filter_map(crate::session::forced_close_halt)
+                    .collect();
+                forced.sort_unstable();
+                forced.dedup();
+                for reason in forced {
+                    engine.apply(mm_core::engine::Event::Trip {
+                        reason: reason.into(),
+                    })?;
+                }
                 let mut fills = binance_history_facts::fills(binding, &self.fill_rows, &clients)?;
                 attribute_known_trades(binding, engine.state(), &mut fills)?;
                 let extra = binance_history_facts::cash(binding, &self.cash_rows)?;
