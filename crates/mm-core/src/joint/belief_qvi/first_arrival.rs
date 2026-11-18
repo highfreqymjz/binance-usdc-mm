@@ -54,7 +54,7 @@ impl JointKernel<'_> {
         if self.law.path_risk.is_some() || !self.model.risk_budgets.is_empty() {
             return Ok(None);
         }
-        let row = if self.observation.clock_axes.is_empty() && self.mark_wealth.is_none() {
+        let row = if self.observation.clock_axes.is_empty() {
             self.finite_generator_row(state, flow)?
         } else {
             None
@@ -78,6 +78,17 @@ impl JointKernel<'_> {
                 weak_increment: timer.reward.add(potential_increment)?,
             }));
         };
+        // The finite row has zero drift and diffusion on every coordinate
+        // and identity coordinate resets at every positive-rate mark. Thus
+        // continuous mark wealth is zero up to the first arrival, regardless
+        // of inventory. Validate its configured axis and price support.
+        if let Some(mark) = self.mark_wealth {
+            mark.validate(self.model)?;
+            let price = state.branches[0].state.coordinates[mark.mark_axis];
+            if !price.is_finite() || price <= 0.0 {
+                return Ok(None);
+            }
+        }
         let Some(source) = potential(state)? else {
             return Ok(None);
         };
@@ -111,6 +122,15 @@ impl JointKernel<'_> {
     /// agrees with the analytic law. Positive-rate rows have continuously
     /// distributed receipt times; exact mark mass or cash alone cannot bound
     /// the continuation at the mesh's representative time for every policy.
+    ///
+    /// A positive-rate certificate needs a continuation enclosure supplied by
+    /// the owner of the fixed terminal and disposal contract. It must cover
+    /// optimized and fixed-policy values at every reachable continuous stop
+    /// time and every mesh successor, with matching kernel, posterior, flow,
+    /// authorization and terminal identities. The operator error must also
+    /// enclose reward, probability, projection and numerical discrepancies.
+    /// The runtime continuation bound is not available through this kernel
+    /// interface, and a bound at only the source or mesh times is insufficient.
     pub(super) fn stationary_wait_local_error(
         &self,
         state: &JointPosterior,
