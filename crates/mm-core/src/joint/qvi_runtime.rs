@@ -515,10 +515,9 @@ pub struct RootedWindowContract {
     /// The actual causal posterior the release was built from; activation
     /// refilters recorded history from it, it is never a fresh prior.
     pub seed: JointPosterior,
-    /// Certified upper bound U on the rate (money per second) at which any
-    /// admissible continuation can add expected net wealth under M; the
-    /// window-end continuation is [J_g, J_g + U (T - W)]. None: unknown,
-    /// and every window value carries an unknown error.
+    /// Legacy release metadata in money per second. Retained for wire
+    /// compatibility; a rate cannot certify early disposal or replace a
+    /// continuation bound through the fixed T and g.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_rate_upper: Option<f64>,
     /// Shortest review plan δ the controller may choose (seconds, at least
@@ -3514,8 +3513,14 @@ impl Artifact {
                 .continuous_joint
                 .as_ref()
                 .ok_or("joint posterior is not initialized from causal evidence")?;
-            let (decision, hash) =
-                self.joint_decision(state, &information, posterior, joint, delivered.time)?;
+            let (decision, hash) = self.joint_decision(
+                state,
+                &information,
+                posterior,
+                joint,
+                delivered.time,
+                now_ns,
+            )?;
             (decision, Some(hash))
         } else {
             // Before a fixed-T window: decide at its start with the certified
@@ -3658,6 +3663,7 @@ impl Artifact {
         posterior: &JointPosterior,
         runtime: &JointRuntime,
         time: f64,
+        now_ns: u64,
     ) -> Result<(qvi::Decision, String)> {
         if runtime.options.end != self.model_time(self.expires_ns)?
             || time >= runtime.options.end
@@ -3666,7 +3672,16 @@ impl Artifact {
             return Err("joint Bellman state violates fixed absolute T".into());
         }
         if let Some(window) = &runtime.rooted_window {
-            return window::decision(self, state, information, posterior, runtime, window, time);
+            return window::decision(
+                self,
+                state,
+                information,
+                posterior,
+                runtime,
+                window,
+                time,
+                now_ns,
+            );
         }
         let continuation = runtime.continuation.as_ref().ok_or(qvi::OUTSIDE_SUPPORT)?;
         let index = self
@@ -4999,6 +5014,7 @@ pub(crate) mod runtime_invariants {
                     mark_wealth: None,
                     exit: Some(exit),
                     continuation: None,
+                    rooted_window: None,
                 }),
                 execution: None,
                 contract_hash: None,
@@ -5054,7 +5070,6 @@ pub(crate) mod runtime_invariants {
                 filled_lots: 0,
                 pending: OrderPending::Cancel(CommandStatus::Attempted),
                 reduce_only: false,
-                gap_ticks: 0,
             },
         )];
         mode.commands = vec![CatalogCommand {
