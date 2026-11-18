@@ -218,6 +218,21 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             }
         }
         actions.extend(reviews);
+        // Request headroom coordinate (a Core resource set from the actual
+        // ledger at the root, consumed by each new/amended order): a
+        // risk-adding intervention needing more than remains is not lawful.
+        if let Some(axis) = request_axis(self.artifact) {
+            let remaining = state.known_coordinates.get(axis).copied().unwrap_or(0.0);
+            let mut kept = Vec::with_capacity(actions.len());
+            for action in actions {
+                let (base, _) = split_review(&action.id)?;
+                let needed = order_commands(self.artifact, state.known_mode, base) as f64;
+                if needed == 0.0 || needed <= remaining {
+                    kept.push(action);
+                }
+            }
+            return Ok(kept);
+        }
         Ok(actions)
     }
     /// Certified enclosure of an unexpanded state (anytime search, #110):
@@ -269,6 +284,35 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     }
 }
 
+fn request_axis(artifact: &Artifact) -> Option<usize> {
+    artifact
+        .binding
+        .features
+        .iter()
+        .position(|f| matches!(f, Feature::RemainingRequests))
+        .map(|i| i + artifact.model.hidden_states - 1)
+}
+/// New or amended orders an action's executable template sends.
+fn order_commands(artifact: &Artifact, mode: usize, id: &str) -> usize {
+    artifact.execution.as_ref().map_or(0, |execution| {
+        execution
+            .templates
+            .iter()
+            .find(|t| t.mode == mode && t.action_id == id)
+            .map_or(0, |t| {
+                t.commands
+                    .iter()
+                    .filter(|c| {
+                        matches!(
+                            c.action,
+                            super::super::parametric::TemplateAction::Post { .. }
+                                | super::super::parametric::TemplateAction::Amend { .. }
+                        )
+                    })
+                    .count()
+            })
+    })
+}
 fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
     Ok(artifact
         .model
@@ -359,7 +403,39 @@ pub(super) fn decision(
     };
     // One graph: every action's value and the no-new-risk policy's value are
     // accumulated on the same successors and terminal subproblems (#110).
-    let full = qvi::solve_sparse(&policy, time, posterior, &options)?;
+    // Actual request headroom (the real multi-window ledger, protection
+    // reserve and throttle): a risk-adding root action needing more new or
+    // amended orders than it admits is not executable now.
+    let now_ms = state.clock_ns / 1_000_000;
+    let headroom = state
+        .requests
+        .command_costs
+        .get("place")
+        .map(|costs| {
+            state.requests.budget.admissible_count(
+                costs,
+                crate::request_budget::TimeRange {
+                    lower_ms: now_ms,
+                    upper_ms: now_ms,
+                },
+            )
+        })
+        .transpose()?
+        .unwrap_or(0);
+    // The root carries the ledger's actual headroom on the request axis.
+    let mut rooted = posterior.clone();
+    if let Some(axis) = request_axis(artifact) {
+        let value = headroom as f64;
+        if let Some(c) = rooted.known_coordinates.get_mut(axis) {
+            *c = value;
+        }
+        for branch in &mut rooted.branches {
+            if let Some(c) = branch.state.coordinates.get_mut(axis) {
+                *c = value;
+            }
+        }
+    }
+    let full = qvi::solve_sparse(&policy, time, &rooted, &options)?;
     let root = full
         .nodes
         .get(full.root)
@@ -428,45 +504,6 @@ pub(super) fn decision(
         .error
         .map(|e| safe_root.value + e)
         .or(certified_safe_upper);
-    // Actual request headroom (the real multi-window ledger, protection
-    // reserve and throttle): a risk-adding root action needing more new or
-    // amended orders than it admits is not executable now.
-    let now_ms = state.clock_ns / 1_000_000;
-    let headroom = state
-        .requests
-        .command_costs
-        .get("place")
-        .map(|costs| {
-            state.requests.budget.admissible_count(
-                costs,
-                crate::request_budget::TimeRange {
-                    lower_ms: now_ms,
-                    upper_ms: now_ms,
-                },
-            )
-        })
-        .transpose()?
-        .unwrap_or(0);
-    let order_commands = |id: &str| -> usize {
-        artifact.execution.as_ref().map_or(0, |execution| {
-            execution
-                .templates
-                .iter()
-                .find(|t| t.mode == posterior.known_mode && t.action_id == id)
-                .map_or(0, |t| {
-                    t.commands
-                        .iter()
-                        .filter(|c| {
-                            matches!(
-                                c.action,
-                                super::super::parametric::TemplateAction::Post { .. }
-                                    | super::super::parametric::TemplateAction::Amend { .. }
-                            )
-                        })
-                        .count()
-                })
-        })
-    };
     let mut eligible = Vec::new();
     for action in &root.actions {
         let risky =
@@ -476,7 +513,9 @@ pub(super) fn decision(
                 .zip(safe_upper)
                 .is_some_and(|(lower, upper)| lower > upper)
                 && path_admissible(runtime, &full, action)
-                && order_commands(split_review(&action.id)?.0) as u64 <= headroom
+                && order_commands(artifact, posterior.known_mode, split_review(&action.id)?.0)
+                    as u64
+                    <= headroom
         {
             eligible.push(action);
         }

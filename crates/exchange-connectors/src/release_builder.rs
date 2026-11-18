@@ -1005,7 +1005,7 @@ impl Generator {
         self.hidden() - 1
     }
     fn dimension(&self) -> usize {
-        self.offset() + 2 * self.levels + self.maximum_commands + 7
+        self.offset() + 2 * self.levels + self.maximum_commands + 8
     }
     fn price_axis(&self, side: i8, rank: usize) -> usize {
         self.offset() + if side > 0 { rank } else { self.levels + rank }
@@ -1027,6 +1027,13 @@ impl Generator {
     }
     fn mark_axis(&self) -> usize {
         self.buy_memory() + 4
+    }
+    /// Remaining new/amended-order headroom of the actual request ledger: a
+    /// Core resource, set to the ledger's admissible count at every
+    /// decision; each new or amended order consumes one; no refill is
+    /// assumed inside the window (conservative).
+    fn request_axis(&self) -> usize {
+        self.buy_memory() + 7
     }
     fn best_price_axis(&self, side: i8) -> usize {
         self.buy_memory() + if side > 0 { 5 } else { 6 }
@@ -1071,6 +1078,8 @@ impl Generator {
             FeatureObservation::Conditioned,
             FeatureObservation::Conditioned,
             FeatureObservation::Conditioned,
+            // A Core resource, not a market measurement.
+            FeatureObservation::Predicted { tolerance: 0.0 },
         ]);
         rules
     }
@@ -3130,7 +3139,21 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         }
         let mut impulses = Vec::new();
         for action in &graph.actions[mi] {
-            let reset = action.transition.reset(g, action.destination);
+            let mut reset = action.transition.reset(g, action.destination);
+            // Each new or amended order consumes one unit of request headroom.
+            let orders = action
+                .commands
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.action,
+                        TemplateAction::Post { .. } | TemplateAction::Amend { .. }
+                    )
+                })
+                .count();
+            let request = g.request_axis();
+            reset.scale[request] = 1.0;
+            reset.shift[request] = -(orders as f64);
             let new_slots = action
                 .transition
                 .slots
@@ -3662,6 +3685,7 @@ fn bound_features(levels: usize, maximum_commands: usize, imbalance_levels: usiz
         Feature::MarkPrice,
         Feature::BestBid,
         Feature::BestAsk,
+        Feature::RemainingRequests,
     ]);
     features
 }
@@ -3750,6 +3774,8 @@ pub fn joint_seed_from_state(
                     .get(*index)
                     .ok_or("recorded delegated resource index absent")?
             }
+            // Set to the ledger's actual headroom at every decision.
+            (None, Feature::RemainingRequests) => 0.0,
             (None, Feature::RiskBudget { .. }) if state.ledger.trade_count() == 0 => {
                 request.loss_budget
             }
