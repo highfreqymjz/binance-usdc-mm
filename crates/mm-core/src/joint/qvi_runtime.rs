@@ -1796,6 +1796,26 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn validate_state(&self, time: f64, state: &JointPosterior) -> Result<()> {
         self.kernel.validate_state(time, state)
     }
+    /// Certified enclosure of an unexpanded disposal state: g is one
+    /// admissible policy, so its value lies in [−Ū_abs, Ū] to dispose_until.
+    fn budget_leaf(&self, time: f64, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
+        let Ok(bound) = self.artifact.continuation_bound() else {
+            return Ok(None);
+        };
+        let horizon = self.contract.dispose_until - time;
+        match (bound.upper(state, horizon)?, bound.absolute(state, horizon)?) {
+            (Some(upper), Some(absolute)) => {
+                let lower = -absolute;
+                let value = 0.5 * (lower + upper);
+                let error = (0.5 * (upper - lower)).next_up();
+                Ok((value.is_finite() && error.is_finite()).then_some(qvi::SparseTerminal {
+                    value,
+                    error: Some(error),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
     fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
         self.kernel.intervention_rank(state)
     }
