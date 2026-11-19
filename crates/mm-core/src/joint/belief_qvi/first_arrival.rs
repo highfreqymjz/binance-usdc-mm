@@ -11,25 +11,23 @@ use crate::{
 
 pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v4";
 
-/// The constant-row stopped law, evaluated on rates extracted from the same K.
-/// The waiting cost stops at the event (it is not charged for the entire mesh bin).
+/// Expected holding time up to the first jump or the requested review,
+/// whichever occurs first. The residual consumer uses the same row for the
+/// compensated wealth and potential increments over this stopped time.
 impl FiniteJointGeneratorRow {
-    pub(crate) fn stopped_reward(&self, duration: f64) -> Result<(Interval, Interval, Interval)> {
+    pub(crate) fn expected_stopped_duration(&self, duration: f64) -> Result<Interval> {
         if !duration.is_finite() || duration < 0.0 {
             return Err("invalid stopped row duration".into());
         }
         let mut hazard = Interval::point(0.0);
-        let mut rate = Interval::point(self.operating_rate);
         for edge in &self.rates {
             if !edge.rate.is_finite() || edge.rate < 0.0 {
                 return Err("invalid first-arrival rate".into());
             }
-            let lambda = Interval::point(edge.rate);
-            hazard = hazard.add(lambda)?;
-            rate = rate.add(lambda.mul(Interval::point(edge.reward))?)?;
+            hazard = hazard.add(Interval::point(edge.rate))?;
         }
-        let (survival, elapsed) = stopped_clock(hazard, duration)?;
-        Ok((survival, elapsed, elapsed.mul(rate)?))
+        let (_, elapsed) = stopped_clock(hazard, duration)?;
+        Ok(elapsed)
     }
 }
 

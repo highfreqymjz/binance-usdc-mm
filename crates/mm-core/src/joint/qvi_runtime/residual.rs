@@ -3,8 +3,8 @@
 //!
 //! For predictable flow selection, bounded marked jump rates give non-explosion
 //! and integrability. Compensating the marked rewards and applying Dynkin's
-//! identity gives J-H(root) = E[∫(∂tH+G^aH+r^a)ds + g-H(T)]. For affine H and
-//! constant generator rows, the endpoint hull bounds each row at every time.
+//! identity gives J-H(root) = E[∫(G^aH+r^a)ds + g-H(T)] for stationary H.
+//! A constant generator row has a constant residual before its first jump.
 //! Taking that hull over all rows therefore covers even randomized, history-
 //! dependent switching, not just the best policy holding one flow throughout.
 //! A review/switch has no reward or reset on this domain; impulses are excluded.
@@ -13,7 +13,7 @@
 
 use super::{Artifact, Feature, FiniteJointProof, JointExitPolicy, JointPosterior};
 use crate::Result;
-use crate::joint::belief_qvi::{JointGeneratorOnPotential, JointPotentialAtState};
+use crate::joint::belief_qvi::JointPotentialAtState;
 use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
 use std::collections::BTreeMap;
 
@@ -32,36 +32,11 @@ fn hull(acc: &mut Option<Interval>, next: Interval) {
     }));
 }
 
-fn value_at(map: &BTreeMap<usize, f64>, state: &JointPosterior) -> Interval {
-    Interval::point(map[&state.known_mode])
-}
-
-fn residual_rate(
-    policy: &JointExitPolicy<'_>,
-    kernel_version: &str,
-    state: &JointPosterior,
-    flow: &str,
-    potential: &dyn Fn(&JointPosterior) -> Result<Option<JointPotentialAtState>>,
-) -> Result<Option<Interval>> {
-    let Some(evaluation) = policy
-        .kernel
-        .generator_on_potential(state, flow, potential)?
-    else {
-        return Ok(None);
-    };
-    if evaluation.kernel_version != kernel_version {
-        return Err("residual kernel version mismatch".into());
-    }
-    evaluation.residual_rate.validate()?;
-    Ok(Some(evaluation.residual_rate))
-}
-
 type Verification<T> = Result<std::result::Result<T, Unavailable>>;
 
 struct FiniteResidualDomain<'a> {
     policy: JointExitPolicy<'a>,
     graph: FiniteJointProof,
-    kernel_version: String,
     start_time: f64,
     terminal_time: f64,
     seconds: Interval,
@@ -135,7 +110,6 @@ impl<'a> FiniteResidualDomain<'a> {
         let seconds = Interval::point((artifact.expires_ns - start_ns) as f64)
             .div_positive(Interval::point(1_000_000_000.0))?;
         Ok(Ok(Self {
-            kernel_version: policy.kernel.version()?,
             policy,
             graph,
             start_time: root.time,
@@ -143,62 +117,16 @@ impl<'a> FiniteResidualDomain<'a> {
             seconds,
         }))
     }
-
-    fn operating_rates(
-        &self,
-        at_start: &BTreeMap<usize, f64>,
-        at_terminal: &BTreeMap<usize, f64>,
-    ) -> Verification<(Interval, usize)> {
-        let mut rate_hull = None;
-        let mut row_count = 0_usize;
-        for (state, row) in self.graph.states.iter().zip(&self.graph.rows) {
-            if row.is_empty()
-                || row.len() != self.policy.kernel.model.modes[state.known_mode].flows.len()
-            {
-                return Ok(Err(Unavailable::IncompleteSafePolicyScope));
-            }
-            for flow in row.keys() {
-                self.policy.check_action(state, flow)?;
-                // A stationary potential needs only one point evaluation per row.
-                let endpoints = if std::ptr::eq(at_start, at_terminal) {
-                    1
-                } else {
-                    2
-                };
-                for endpoint in [at_start, at_terminal].into_iter().take(endpoints) {
-                    let Some(rate) =
-                        residual_rate(&self.policy, &self.kernel_version, state, flow, &|next| {
-                            self.graph.state_index(&self.policy.kernel, next)?;
-                            Ok(Some(JointPotentialAtState {
-                                value: value_at(endpoint, next),
-                                time_derivative: value_at(at_terminal, next)
-                                    .sub(value_at(at_start, next))?
-                                    .div_positive(self.seconds)?,
-                            }))
-                        })?
-                    else {
-                        return Ok(Err(Unavailable::UnsupportedDomain));
-                    };
-                    hull(&mut rate_hull, rate);
-                }
-                row_count = row_count
-                    .checked_add(1)
-                    .ok_or("residual row count overflow")?;
-            }
-        }
-        Ok(Ok((rate_hull.ok_or("empty residual closure")?, row_count)))
-    }
 }
 
-/// A decision-scoped numeric enclosure for every continuation inside the
-/// proved model, not a commitment to a graph policy. With H=0 the same
-/// bounds apply to the next freshly optimized flow and review, not just to
-/// the greedy choices computed by the current window. No proof is cached
-/// across actual observations or changes of authority.
+/// A decision-scoped value enclosure over all predictable flow switches
+/// in the proved domain, including reoptimization after observations.
 pub(super) struct FiniteReoptimizationEnvelope<'a> {
     domain: FiniteResidualDomain<'a>,
-    operating_rate: Interval,
-    disposal: Interval,
+    potential: Vec<Interval>,
+    row_residuals: Vec<BTreeMap<String, Interval>>,
+    residual_rate: Interval,
+    terminal_residual: Interval,
     root_value: Interval,
 }
 
@@ -227,26 +155,68 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
                 }
             }
         }
-        let zero = domain
+        // Any finite potential gives a valid residual bound. Take the
+        // representative from the fixed g at each physical state to absorb
+        // differences in disposal wealth into the stopped calculation.
+        let potential: Vec<_> = domain
+            .graph
+            .disposal
+            .iter()
+            .map(|g| Interval::point(0.5 * g.lower + 0.5 * g.upper))
+            .collect();
+        let mut terminal_residual = None;
+        for (&g, &h) in domain.graph.disposal.iter().zip(&potential) {
+            hull(&mut terminal_residual, g.sub(h)?);
+        }
+        let terminal_residual = terminal_residual.ok_or("empty fixed disposal closure")?;
+        let mut residual_rate = None;
+        let mut row_residuals = Vec::with_capacity(domain.graph.rows.len());
+        for (index, (state, rows)) in domain
             .graph
             .states
             .iter()
-            .map(|s| (s.known_mode, 0.0))
-            .collect();
-        let (operating_rate, _) = match domain.operating_rates(&zero, &zero)? {
-            Ok(rates) => rates,
-            Err(reason) => return Ok(Err(reason)),
-        };
-        let mut hull_g = None;
-        for &value in &domain.graph.disposal {
-            hull(&mut hull_g, value);
+            .zip(&domain.graph.rows)
+            .enumerate()
+        {
+            if rows.is_empty()
+                || rows.len()
+                    != domain.policy.kernel.model.modes[state.known_mode]
+                        .flows
+                        .len()
+            {
+                return Ok(Err(Unavailable::IncompleteSafePolicyScope));
+            }
+            let at = |index| JointPotentialAtState {
+                value: potential[index],
+                time_derivative: Interval::point(0.0),
+            };
+            let mut residuals = BTreeMap::new();
+            for (flow, row) in rows {
+                domain.policy.check_action(state, flow)?;
+                let Some((reward, generator)) = row.potential_rates(&at(index), &|successor| {
+                    let next = domain.graph.state_index(&domain.policy.kernel, successor)?;
+                    Ok(Some(at(next)))
+                })?
+                else {
+                    return Ok(Err(Unavailable::UnsupportedDomain));
+                };
+                let residual = reward.add(generator)?;
+                hull(&mut residual_rate, residual);
+                residuals.insert(flow.clone(), residual);
+            }
+            row_residuals.push(residuals);
         }
-        let disposal = hull_g.ok_or("empty fixed disposal closure")?;
-        let root_value = operating_rate.mul(domain.seconds)?.add(disposal)?;
+        let residual_rate = residual_rate.ok_or("empty residual closure")?;
+        let root_index = domain.graph.state_index(&domain.policy.kernel, root)?;
+        let root_value = potential[root_index]
+            .add(residual_rate.mul(domain.seconds)?)?
+            .add(terminal_residual)?;
         Ok(Ok(Self {
             domain,
-            operating_rate,
-            disposal,
+            potential,
+            row_residuals,
+            residual_rate,
+            terminal_residual,
             root_value,
         }))
     }
@@ -261,8 +231,9 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
 
     /// Compare the continuous stopped reward and continuation against the actual
     /// normalized sparse row. For each possible first receipt time u, the
-    /// residual proof bounds future operating wealth by (T-t-u) times its
-    /// uniform rate hull. This also covers decisions that depend on u.
+    /// residual proof bounds future reward after subtracting H at that
+    /// successor. The stopped expectation adds the same H once, using the
+    /// actual held row's residual. This covers decisions depending on u.
     pub(super) fn wait_error(
         &self,
         state: &JointPosterior,
@@ -279,7 +250,9 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         let end = state.time + duration;
         let part = end - state.time;
         let roundoff = (state.time - (end - part)) + (duration - part);
-        if !end.is_finite() || end <= state.time || end > domain.terminal_time
+        if !end.is_finite()
+            || end <= state.time
+            || end > domain.terminal_time
             || (end == domain.terminal_time && roundoff > 0.0)
         {
             return Ok(None);
@@ -290,21 +263,31 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         let Some(row) = domain.graph.rows[index].get(&action.id) else {
             return Ok(None);
         };
-        let (_, elapsed, reward) = row.stopped_reward(duration)?;
+        let elapsed = row.expected_stopped_duration(duration)?;
         let remaining = Interval::point(domain.terminal_time).sub(Interval::point(state.time))?;
         let mut residual_seconds = remaining.sub(elapsed)?;
         residual_seconds.lower = residual_seconds.lower.max(0.0);
-        let physical = reward.add(self.operating_rate.mul(residual_seconds)?)?.add(self.disposal)?;
+        let residual = self.row_residuals[index]
+            .get(&action.id)
+            .ok_or("missing certified held-flow residual")?;
+        let physical = self.potential[index]
+            .add(elapsed.mul(*residual)?)?
+            .add(self.residual_rate.mul(residual_seconds)?)?
+            .add(self.terminal_residual)?;
 
         let weights = super::qvi::SparseWeights::new(&action.outcomes)?;
         let mut mesh = Interval::point(0.0);
         for out in &action.outcomes {
-            if out.duration <= 0.0 || out.duration > duration || out.state.time != state.time + out.duration
-                || out.state.time > end || out.state.time <= state.time
+            if out.duration <= 0.0
+                || out.duration > duration
+                || out.state.time != state.time + out.duration
+                || out.state.time > end
+                || out.state.time <= state.time
             {
                 return Ok(None);
             }
-            let Some(future) = self.at_cut(out.state.time, domain.terminal_time, &out.state)? else {
+            let Some(future) = self.at_cut(out.state.time, domain.terminal_time, &out.state)?
+            else {
                 return Ok(None);
             };
             let wealth = Interval::point(out.reward).add(future)?;
@@ -342,7 +325,9 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         }
         let remaining = Interval::point(terminal).sub(Interval::point(time))?;
         Ok(Some(
-            self.operating_rate.mul(remaining)?.add(self.disposal)?,
+            self.potential[at]
+                .add(self.residual_rate.mul(remaining)?)?
+                .add(self.terminal_residual)?,
         ))
     }
 }

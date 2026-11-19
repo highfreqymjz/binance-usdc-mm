@@ -454,6 +454,14 @@ H 以增量财富计，跳跃财富单独记入补偿项一次。有隐藏交付
 
 **证据状态。** 命题 G、M、P 为 ProvenUnderAssumptions，等待 #56 复核；上面列出的各项为 Unknown。东京连续 Shadow 的结果见 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md)，未跑到的写 NotVerified。
 
+### #56 / #110 固定 T/g 的停止残差（基线 `ede15e5`）
+
+在有限全观察闭包中，从每个状态的固定处置区间选取一个确定的驻留势函数值 \(H(s)\)。遍历同核闭包中的全部经营流，计算 \(R_a=r_a+G^aH\) 的区间及其全域包络 \(\mathcal R\)。处置误差使用各终点的 \(g(s)-H(s)\) 包络 \(\mathcal D\)。给定时刻的继续净财富属于 \(H(s)+(T-t)\mathcal R+\mathcal D\)，覆盖适用域内的可预测切换和重新优化。
+
+对持有流 a 至复核或首达的停止时间 \(\tau\)，同一生成元的停时恒等式给出 \(\mathbb E[W_{t+\tau}-W_t+H(S_{t+\tau})]=H(s)+\mathbb E[\tau] R_a\)。真实续值包络在此基础上加 \((T-t-\mathbb E[\tau])\mathcal R+\mathcal D\)。现有窗口求解器把这个区间与同一等待动作的归一化网格区间比较，供默认和提前复核的 `local_error` 消费。闭包只提取一次同核生成元行，停止残差复用已核验的行，点式 GeneratorOnPotential 使用同一残差算术。
+
+支持域要求固定坐标、完全观察、闭合有限跳转、无动态请求及路径风险资源、无经营期冲量，以及可核验的固定处置。域外的联合随机首达、全合法动作覆盖、真实资金路径风险及 Own Fill 仍为 Unknown。State v41、Proposal replay v14、ModelRelease v15 和窗口策略标识 v4。手工 `cargo check --workspace --all-features --offline` 与 `git diff --check` 通过。实际 WAL 恢复未核验。
+
 ### #96 既有公共通知的同核时钟分裂（基线 `b33ba6acd1be`）
 
 每个传播步先在当前参数与物理分支上处理已有公共在途回报，再用同一条件分支计算离散物理行。静默用无到达概率重加权并更新在途测度与坐标，来源缺口仅无条件稀疏化。该分支作为停留、隐藏切换、物理跳跃和其他回报的共同源。控制侧在相同步内为已有公共回报保留到达概率，其他通道从相同的静默条件分支发射。点行的新生回报在步末加入，下一步起进入送达时钟。正性检查读取实际传播的条件源 hazard，删除了先在未条件化端点评估一次 hazard 的扫描。

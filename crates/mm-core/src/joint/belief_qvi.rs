@@ -5316,6 +5316,32 @@ pub struct FiniteJointGeneratorRow {
     pub operating_rate: f64,
     pub rates: Vec<FiniteJointRate>,
 }
+impl FiniteJointGeneratorRow {
+    /// Evaluate a potential on this already extracted row. The caller owns
+    /// the row's kernel identity and state-domain checks.
+    pub(crate) fn potential_rates(
+        &self,
+        source: &JointPotentialAtState,
+        potential: &dyn Fn(&JointPosterior) -> Result<Option<JointPotentialAtState>>,
+    ) -> Result<Option<(qvi::cell_enclosure::Interval, qvi::cell_enclosure::Interval)>> {
+        use qvi::cell_enclosure::Interval;
+
+        source.value.validate()?;
+        source.time_derivative.validate()?;
+        let mut reward = Interval::point(self.operating_rate);
+        reward.validate()?;
+        let mut potential_rate = source.time_derivative;
+        for edge in &self.rates {
+            let Some(next) = potential(&edge.state)? else {
+                return Ok(None);
+            };
+            let rate = Interval::point(edge.rate);
+            reward = reward.add(rate.mul(Interval::point(edge.reward))?)?;
+            potential_rate = potential_rate.add(rate.mul(next.value.sub(source.value)?)?)?;
+        }
+        Ok(Some((reward, potential_rate)))
+    }
+}
 /// Versioned point evaluation of the existing observable joint generator.
 pub trait JointGeneratorOnPotential {
     fn generator_on_potential(
@@ -5345,8 +5371,6 @@ impl JointGeneratorOnPotential for JointKernel<'_> {
         flow: &str,
         potential: &dyn Fn(&JointPosterior) -> Result<Option<JointPotentialAtState>>,
     ) -> Result<Option<JointGeneratorEvaluation>> {
-        use qvi::cell_enclosure::Interval;
-
         // Path and budget resources can evolve even when market coordinates
         // have zero drift. This row certifies only the fixed-resource domain.
         if self.law.path_risk.is_some()
@@ -5361,19 +5385,9 @@ impl JointGeneratorOnPotential for JointKernel<'_> {
         let Some(source) = potential(state)? else {
             return Ok(None);
         };
-        source.value.validate()?;
-        source.time_derivative.validate()?;
-        let mut reward_rate = Interval::point(row.operating_rate);
-        reward_rate.validate()?;
-        let mut potential_rate = source.time_derivative;
-        for transition in row.rates {
-            let Some(next) = potential(&transition.state)? else {
-                return Ok(None);
-            };
-            let rate = Interval::point(transition.rate);
-            reward_rate = reward_rate.add(rate.mul(Interval::point(transition.reward))?)?;
-            potential_rate = potential_rate.add(rate.mul(next.value.sub(source.value)?)?)?;
-        }
+        let Some((reward_rate, potential_rate)) = row.potential_rates(&source, potential)? else {
+            return Ok(None);
+        };
         Ok(Some(JointGeneratorEvaluation {
             kernel_version: qvi::SparseInformationModel::version(self)?,
             reward_rate,
