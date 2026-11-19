@@ -274,7 +274,7 @@ fn exact_sum(a: f64, b: f64) -> Option<f64> {
 }
 
 /// Uses only outward-rounded basic operations, not a platform `exp` or log.
-fn stopped_clock(mut hazard: Interval, duration: f64) -> Result<(Interval, Interval)> {
+pub(super) fn stopped_clock(mut hazard: Interval, duration: f64) -> Result<(Interval, Interval)> {
     // The hazard is a sum of nonnegative rates. Remove only artificial
     // negative endpoints from outward rounding near the subnormal range.
     hazard.lower = hazard.lower.max(0.0);

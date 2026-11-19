@@ -2417,7 +2417,6 @@ impl JointLaw {
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.events {
             if e.public_label.as_ref().is_some_and(|s| s.is_empty())
-                || e.public_label.is_none() && e.completion.is_none()
                 || !seen.insert((e.mode, e.flow.clone(), e.label.clone()))
             {
                 return Err("invalid or duplicate physical observation binding".into());
@@ -3268,8 +3267,10 @@ impl Model {
             unnotified::add_count(&mut base.unnotified, label)?;
             return Ok(vec![base]);
         }
-        if base.pending.len() == law.maximum_pending {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
+        if e.public_label.is_none() && fills.is_empty() && e.completion.is_none() {
+            // This physical transition has no delivery channel. Its reset,
+            // wealth, Hawkes memory and execution transport have already run.
+            return Ok(vec![base]);
         }
         let mut result = vec![];
         for (phase, weight) in law.delivery.hypotheses[j].initial.iter().enumerate() {
@@ -3951,6 +3952,7 @@ impl Model {
                 }
                 let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
                 let public_rate = law.delivery.hypotheses[i].public_rates[0];
+                let bounded = measure.is_bounded();
                 let gap_counts = if observed_silence {
                     if !source.unnotified.is_empty() {
                         let clock = unnotified::PublicClock::new(
@@ -3967,22 +3969,16 @@ impl Model {
                         public_rate,
                         dt,
                         law.maximum_branches,
+                        bounded,
                     )?
                 };
-                let mut emit = |mut next: JointBranch, birth: Option<&str>| -> Result<()> {
-                    if let Some(outcomes) = &gap_counts {
-                        let original_mass = next.mass;
-                        for (counts, probability) in outcomes {
-                            next.unnotified.clone_from(counts);
-                            if let Some(label) = birth {
-                                unnotified::add_count(&mut next.unnotified, label)?;
-                            }
-                            next.mass = positive_product(original_mass, *probability)?;
-                            measure.insert(next.clone())?;
-                        }
-                        Ok(())
-                    } else {
-                        measure.insert(next)
+                let mut emit = |next: JointBranch, birth: Option<&str>| -> Result<()> {
+                    if next.pending.len() > law.maximum_pending {
+                        return measure.escape(qvi::cell_enclosure::Interval::point(next.mass));
+                    }
+                    match &gap_counts {
+                        Some(row) => row.accumulate(next, birth, measure),
+                        None => measure.insert(next),
                     }
                 };
                 let hazard = self.joint_hazard(law, &source, flow, i)?;

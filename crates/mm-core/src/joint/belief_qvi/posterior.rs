@@ -164,6 +164,18 @@ impl JointBranchMeasure {
         self.projection.as_ref().map_or(Interval::point(0.0), |p| p.escaped)
     }
 
+    pub(super) fn is_bounded(&self) -> bool {
+        self.projection.is_some()
+    }
+
+    pub(super) fn escape(&mut self, mass: Interval) -> Result<()> {
+        let projection = self.projection.as_mut().ok_or_else(|| {
+            format!("{}: joint row exceeds retained notification support", qvi::COMPUTE_DEADLINE)
+        })?;
+        projection.escaped = projection.escaped.add(mass)?;
+        Ok(())
+    }
+
     fn make_projection_room(&mut self, incoming: f64) -> Result<bool> {
         let projection = self.projection.as_mut().ok_or("missing support projection")?;
         if incoming > projection.floor {

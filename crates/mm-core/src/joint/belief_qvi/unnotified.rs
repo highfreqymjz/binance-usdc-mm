@@ -2,6 +2,7 @@
 //! physical jumps. The count law is the sparse mixture of the joint atoms,
 //! including their Hawkes coordinates and execution state.
 use super::*;
+use qvi::cell_enclosure::Interval;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +117,167 @@ impl PublicClock {
     }
 }
 
+pub(super) struct GapCounts {
+    outcomes: Vec<(Vec<UnnotifiedPublic>, f64)>,
+    projected: bool,
+}
+
+impl GapCounts {
+    pub(super) fn accumulate(
+        &self,
+        mut destination: JointBranch,
+        birth: Option<&str>,
+        measure: &mut JointBranchMeasure,
+    ) -> Result<()> {
+        let original = destination.mass;
+        let mut retained = Interval::point(0.0);
+        for (counts, probability) in &self.outcomes {
+            destination.unnotified.clone_from(counts);
+            if let Some(label) = birth {
+                add_count(&mut destination.unnotified, label)?;
+            }
+            destination.mass = if self.projected {
+                let lower = lower_product(original, *probability)?;
+                retained = retained.add(Interval::point(lower))?;
+                lower
+            } else {
+                positive_product(original, *probability)?
+            };
+            if destination.mass > 0.0 {
+                measure.insert(destination.clone())?;
+            }
+        }
+        if self.projected {
+            let mut tail = Interval::point(original).sub(retained)?;
+            tail.lower = tail.lower.max(0.0);
+            measure.escape(tail)?;
+        }
+        Ok(())
+    }
+}
+
+fn lower_product(a: f64, b: f64) -> Result<f64> {
+    Ok(Interval::point(a).mul(Interval::point(b))?.lower.max(0.0))
+}
+
+// Contiguous coefficients of a sub-probability generating polynomial. Each
+// coefficient is a lower bound at its actual integer survivor count.
+struct CountWindow {
+    first: u32,
+    mass: Vec<f64>,
+}
+
+impl CountWindow {
+    fn convolve(&self, other: &Self, limit: usize) -> Result<Self> {
+        let width = self
+            .mass
+            .len()
+            .checked_add(other.mass.len() - 1)
+            .ok_or("public count convolution width overflow")?;
+        let mut mass = vec![0.0; width];
+        for (i, &left) in self.mass.iter().enumerate() {
+            for (j, &right) in other.mass.iter().enumerate() {
+                let term = lower_product(left, right)?;
+                mass[i + j] = Interval::point(mass[i + j])
+                    .add(Interval::point(term))?
+                    .lower
+                    .max(0.0);
+            }
+        }
+        // The placement only determines precision. Every omitted coefficient
+        // and all downward rounding are charged by the final row complement.
+        let mut start = 0;
+        let mut end = width;
+        while end - start > limit {
+            if mass[start] < mass[end - 1] {
+                start += 1;
+            } else {
+                end -= 1;
+            }
+        }
+        let first = self
+            .first
+            .checked_add(other.first)
+            .and_then(|x| x.checked_add(u32::try_from(start).ok()?))
+            .ok_or("public survivor count overflow")?;
+        Ok(Self {
+            first,
+            mass: mass[start..end].to_vec(),
+        })
+    }
+
+    fn binomial(mut count: u32, survival: f64, delivery: f64, limit: usize) -> Result<Self> {
+        let mut result = Self {
+            first: 0,
+            mass: vec![1.0],
+        };
+        let mut power = Self {
+            first: 0,
+            mass: vec![delivery, survival],
+        };
+        while count != 0 {
+            if count & 1 != 0 {
+                result = result.convolve(&power, limit)?;
+            }
+            count >>= 1;
+            if count != 0 {
+                power = power.convolve(&power, limit)?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn projected_gap_counts(
+    source: &[UnnotifiedPublic],
+    rate: f64,
+    dt: f64,
+    maximum: usize,
+) -> Result<GapCounts> {
+    let (survival, holding) = first_arrival::stopped_clock(Interval::point(rate), dt)?;
+    let delivery = lower_product(rate, holding.lower.max(0.0))?;
+    let mut outcomes = vec![(Vec::new(), 1.0)];
+    for item in source {
+        // Allocate a contiguous window per label. These are conditional laws
+        // on this very atom/theta; never mix counts across physical paths.
+        let marginal = CountWindow::binomial(
+            item.count,
+            survival.lower.max(0.0),
+            delivery,
+            maximum / outcomes.len(),
+        )?;
+        let mut next = Vec::with_capacity(outcomes.len() * marginal.mass.len());
+        for (prefix, weight) in outcomes {
+            for (index, &probability) in marginal.mass.iter().enumerate() {
+                let mass = lower_product(weight, probability)?;
+                if mass == 0.0 {
+                    continue;
+                }
+                let count = marginal
+                    .first
+                    .checked_add(u32::try_from(index).map_err(|_| "public count overflow")?)
+                    .ok_or("public count overflow")?;
+                let mut counts = prefix.clone();
+                if count != 0 {
+                    counts.push(UnnotifiedPublic {
+                        label: item.label.clone(),
+                        count,
+                    });
+                }
+                next.push((counts, mass));
+            }
+        }
+        outcomes = next;
+        if outcomes.is_empty() {
+            break;
+        }
+    }
+    Ok(GapCounts {
+        outcomes,
+        projected: true,
+    })
+}
+
 /// Transform the source counts by G(1-p+pz) when a source gap hides delivery.
 /// Each result shares the same physical state. Only pre-existing messages are
 /// eligible to depart in the released split step.
@@ -124,9 +286,24 @@ pub(super) fn gap_counts(
     rate: f64,
     dt: f64,
     maximum: usize,
-) -> Result<Option<Vec<(Vec<UnnotifiedPublic>, f64)>>> {
+    bounded: bool,
+) -> Result<Option<GapCounts>> {
     if source.is_empty() || rate == 0.0 || dt == 0.0 {
         return Ok(None);
+    }
+    if maximum == 0 {
+        return Err("zero public gap count capacity".into());
+    }
+    let fits = source
+        .iter()
+        .try_fold(1usize, |width, item| {
+            width
+                .checked_mul(usize::try_from(item.count).ok()?.checked_add(1)?)
+                .filter(|n| *n <= maximum)
+        })
+        .is_some();
+    if bounded && !fits {
+        return projected_gap_counts(source, rate, dt, maximum).map(Some);
     }
     let clock = positive_product(rate, dt)?;
     let survival = (-clock).exp();
@@ -199,5 +376,8 @@ pub(super) fn gap_counts(
         }
         outcomes = next;
     }
-    Ok(Some(outcomes))
+    Ok(Some(GapCounts {
+        outcomes,
+        projected: false,
+    }))
 }
