@@ -156,6 +156,7 @@ impl JointKernel<'_> {
         time_origin_ns: u64,
         known_mode: usize,
         observed: &[(usize, f64)],
+        projection_mode: super::projection::ProjectionMode,
         project: F,
     ) -> Result<JointTransition>
     where
@@ -192,28 +193,22 @@ impl JointKernel<'_> {
                 .all(|f| gaussian::flow_is_linear_gaussian(f, self.model.dimension));
         let atomic = !observed.is_empty()
             && self.validate_canonical_point_reset(flow, observation, observed).is_ok();
-        if atomic || (has_potential_diffusion && !conditional_gaussian) {
-            self.condition_received_with_coordinate_law(
-                prior,
-                flow,
-                observation,
-                time_origin_ns,
-                known_mode,
-                observed,
-                super::evolution::ReceivedCoordinateLaw::PointReset,
-                project,
-            )
+        let coordinate_law = if atomic || (has_potential_diffusion && !conditional_gaussian) {
+            super::evolution::ReceivedCoordinateLaw::PointReset
         } else {
-            self.condition_received_with_projection(
-                prior,
-                flow,
-                observation,
-                time_origin_ns,
-                known_mode,
-                observed,
-                project,
-            )
-        }
+            super::evolution::ReceivedCoordinateLaw::FiniteEndpoint
+        };
+        self.condition_received_with_coordinate_law(
+            prior,
+            flow,
+            observation,
+            time_origin_ns,
+            known_mode,
+            observed,
+            coordinate_law,
+            projection_mode,
+            project,
+        )
     }
 
     /// Each latent mark variant must emit a fixed vector; variants need not
@@ -565,6 +560,7 @@ impl JointKernel<'_> {
             posterior,
             log_likelihood,
             error: None,
+            support_projection: None,
         })
     }
 }

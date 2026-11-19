@@ -1,6 +1,7 @@
 //! Bounded sparse accumulation of the existing joint kernel's target states.
 //! Exact key coalescence with a separate, conditional moment projection at capacity.
 use super::*;
+use qvi::cell_enclosure::Interval;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -121,10 +122,17 @@ pub(super) struct JointBranchMeasure {
     physical_key: PhysicalKey,
     len: usize,
     maximum: usize,
+    projection: Option<ProjectionAccumulator>,
     stage: Option<(&'static str, f64)>,
     /// Coordinates a moment-preserving merge may average (`gaussian`).
     /// Empty: distinct branches are never merged.
     moment_axes: Vec<usize>,
+}
+struct ProjectionAccumulator {
+    escaped: Interval,
+    // Lower bound on the smallest represented weight currently retained.
+    // Exact-key accumulation can only increase weights.
+    floor: f64,
 }
 impl JointBranchMeasure {
     pub(super) fn new(maximum: usize) -> Self {
@@ -137,9 +145,52 @@ impl JointBranchMeasure {
             physical_key: PhysicalKey::default(),
             len: 0,
             maximum,
+            projection: None,
             stage: None,
             moment_axes,
         }
+    }
+
+    pub(super) fn retain_bounded(mut self) -> Self {
+        self.projection = Some(ProjectionAccumulator {
+            escaped: Interval::point(0.0),
+            floor: 0.0,
+        });
+        self.moment_axes.clear();
+        self
+    }
+
+    pub(super) fn escaped(&self) -> Interval {
+        self.projection.as_ref().map_or(Interval::point(0.0), |p| p.escaped)
+    }
+
+    fn make_projection_room(&mut self, incoming: f64) -> Result<bool> {
+        let projection = self.projection.as_mut().ok_or("missing support projection")?;
+        if incoming > projection.floor {
+            let (context, key, weight) = self.contexts.iter()
+                .flat_map(|(context, group)| group.iter().map(move |(key, (atom, correction))| {
+                    (context, key, atom.mass + correction)
+                }))
+                .min_by(|a, b| a.2.total_cmp(&b.2))
+                .ok_or("zero retained atom capacity")?;
+            projection.floor = weight;
+            if incoming > weight {
+                let context = context.clone();
+                let key = key.clone();
+                let group = self.contexts.get_mut(&context).ok_or("missing projection context")?;
+                let (evicted, correction) = group.remove(&key).ok_or("missing evicted atom")?;
+                projection.escaped = projection.escaped.add(
+                    Interval::point(evicted.mass).add(Interval::point(correction))?,
+                )?;
+                if group.is_empty() {
+                    self.contexts.remove(&context);
+                }
+                self.len -= 1;
+                return Ok(true);
+            }
+        }
+        projection.escaped = projection.escaped.add(Interval::point(incoming))?;
+        Ok(false)
     }
 
     pub(super) fn at_stage(mut self, stage: &'static str, time: f64) -> Self {
@@ -432,13 +483,17 @@ impl JointBranchMeasure {
             return Ok(());
         }
         if self.len == self.maximum {
-            let projection_attempted = !self.moment_axes.is_empty();
-            if projection_attempted && self.collapse()? {
-                return self.insert(branch);
+            if self.projection.is_some() {
+                if !self.make_projection_room(branch.mass)? {
+                    return Ok(());
+                }
+            } else {
+                let projection_attempted = !self.moment_axes.is_empty();
+                if projection_attempted && self.collapse()? {
+                    return self.insert(branch);
+                }
+                return Err(self.capacity_error(&branch, projection_attempted));
             }
-            // collapse() only rebuilds with empty moment axes and swaps the
-            // completed index. The scratch keys still identify `branch`.
-            return Err(self.capacity_error(&branch, projection_attempted));
         }
         let group = if let Some(group) = self.contexts.get_mut(&self.context_key) {
             group

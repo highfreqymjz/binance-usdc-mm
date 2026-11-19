@@ -9,6 +9,7 @@
 //! It nevertheless evolves continuous coordinates *between* point steps, so
 //! later physical/notification rates see the evolved prices, ages and memory.
 use super::*;
+use super::projection::ProjectionMode;
 use crate::joint::qvi::cell_enclosure::Interval;
 
 /// Encloses the exact sum of the *stored binary64* atom masses, before
@@ -52,6 +53,7 @@ impl JointKernel<'_> {
             time_origin_ns,
             known_mode,
             observed,
+            ProjectionMode::Strict,
             |_| Ok(()),
         )
     }
@@ -61,6 +63,7 @@ impl JointKernel<'_> {
     /// and before endpoint coordinates/quote edges are selected. It must not
     /// advance time, alter latent weights, or perform another filter update.
     /// Duplicate notifications retain their idempotent path without invoking it.
+    #[cfg(test)]
     pub(crate) fn condition_received_with_projection<F>(
         &self,
         prior: &JointPosterior,
@@ -82,6 +85,7 @@ impl JointKernel<'_> {
             known_mode,
             observed,
             ReceivedCoordinateLaw::FiniteEndpoint,
+            ProjectionMode::Strict,
             project,
         )
     }
@@ -96,6 +100,7 @@ impl JointKernel<'_> {
         known_mode: usize,
         observed: &[(usize, f64)],
         coordinate_law: ReceivedCoordinateLaw,
+        projection_mode: ProjectionMode,
         project: F,
     ) -> Result<JointTransition>
     where
@@ -119,7 +124,7 @@ impl JointKernel<'_> {
                 if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
                     self.validate_canonical_point_reset(flow, observation, observed)?;
                 }
-                self.evolve_hybrid(prior, flow, end, duration, unobserved)
+                self.evolve_hybrid_with_projection(prior, flow, end, duration, unobserved, projection_mode)
             },
             |mut transition| {
                 project(&mut transition.posterior)?;
@@ -177,6 +182,14 @@ impl JointKernel<'_> {
                 )?;
                 conditioned.log_likelihood += transition.log_likelihood;
                 conditioned.error = None;
+                conditioned.support_projection = transition.support_projection.map(|mut projection| {
+                    if !observed.is_empty() {
+                        // Different continuous/deterministic strata may have different
+                        // reference measures. No point density upper is assumed.
+                        projection.upper_odds = None;
+                    }
+                    projection
+                });
                 Ok(conditioned)
             },
         )
@@ -189,11 +202,24 @@ impl JointKernel<'_> {
         end: f64,
         duration: f64,
     ) -> Result<JointPosterior> {
+        self.latent_endpoint(prior, flow, end, duration, None)
+    }
+
+    fn latent_endpoint(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        end: f64,
+        duration: f64,
+        escaped: Option<&mut Interval>,
+    ) -> Result<JointPosterior> {
         let mut endpoint = prior.clone();
         endpoint.time = end;
         self.observation
             .advance_known_clocks(self.model, &mut endpoint, flow, duration)?;
-        let (mut raw, _) = self.diffusion_raw_for_axes(&endpoint, flow, duration, &[], &[])?;
+        let (mut raw, _) = self.diffusion_raw_with_capacity(
+            &endpoint, flow, duration, &[], &[], escaped,
+        )?;
         if raw.len() != 1 {
             return Err("joint latent continuous step lacks a single observation group".into());
         }
@@ -202,6 +228,7 @@ impl JointKernel<'_> {
     /// Evolve without exposing numerical substep coordinates to the strategy.
     /// `unobserved` denotes missing source coverage and reinjects notifications
     /// as lost/unobserved paths. Otherwise observable arrivals kill mass.
+    #[cfg(test)]
     pub(super) fn evolve_hybrid(
         &self,
         prior: &JointPosterior,
@@ -209,6 +236,18 @@ impl JointKernel<'_> {
         end: f64,
         duration: f64,
         unobserved: bool,
+    ) -> Result<JointTransition> {
+        self.evolve_hybrid_with_projection(prior, flow, end, duration, unobserved, ProjectionMode::Strict)
+    }
+
+    fn evolve_hybrid_with_projection(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        end: f64,
+        duration: f64,
+        unobserved: bool,
+        projection_mode: ProjectionMode,
     ) -> Result<JointTransition> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, prior)?;
@@ -226,6 +265,11 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint hybrid propagation interval or capacity".into());
         }
+        let mut support = match projection_mode {
+            ProjectionMode::Strict => None,
+            ProjectionMode::Bounded(Some(support)) => Some(support),
+            ProjectionMode::Bounded(None) => Some(JointSupportProjection::start(prior)?),
+        };
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
@@ -242,32 +286,34 @@ impl JointKernel<'_> {
             } else {
                 prior.time + next_elapsed
             };
-            let endpoint = self.latent_continuous_endpoint(&posterior, flow, next_time, dt)?;
-            let mut next = if unobserved {
-                self.model.joint_unobserved_step_with(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    dt,
-                    next_time,
-                    self.moment_axes(&endpoint, flow)?,
-                    ContinuousLeg::AtEndpoint,
-                )?
+            let mut continuous_escape = Interval::point(0.0);
+            let endpoint = self.latent_endpoint(
+                &posterior, flow, next_time, dt, support.is_some().then_some(&mut continuous_escape),
+            )?;
+            let (mut next, point_escape) = if support.is_some() {
+                self.model.bounded_joint_point_step(self.law, &endpoint, flow, dt, next_time, !unobserved)?
             } else {
-                self.model.joint_silent_step_with(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    dt,
-                    next_time,
-                    self.moment_axes(&endpoint, flow)?,
-                    ContinuousLeg::AtEndpoint,
-                )?
+                let axes = self.moment_axes(&endpoint, flow)?;
+                let next = if unobserved {
+                    self.model.joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, axes, ContinuousLeg::AtEndpoint)?
+                } else {
+                    self.model.joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, axes, ContinuousLeg::AtEndpoint)?
+                };
+                (next, Interval::point(0.0))
             };
-            // Check conservation on the represented row, not just on its
-            // nearest-rounded sum, which can hide a tolerance violation.
-            // The tolerance is a numerical guard, not discarded tail mass.
-            let mass_interval = represented_mass(&next.branches)?;
+            let retained = represented_mass(&next.branches)?;
+            // The missing continuous paths see a stochastic or killed point
+            // row. For silence, all their mass is an upper bound on survival.
+            let continuous_escape = if unobserved {
+                continuous_escape
+            } else {
+                Interval { lower: 0.0, upper: continuous_escape.upper }
+            };
+            let escaped = point_escape.add(continuous_escape)?;
+            let mass_interval = retained.add(escaped)?;
+            if let Some(projection) = &mut support {
+                projection.advance(escaped, retained)?;
+            }
             if unobserved {
                 if mass_interval.lower < 1.0 - 1e-10 || mass_interval.upper > 1.0 + 1e-10 {
                     return Err(
@@ -303,6 +349,7 @@ impl JointKernel<'_> {
             posterior,
             log_likelihood: log_likelihood + likelihood_correction,
             error: None,
+            support_projection: support.filter(|projection| !projection.is_complete()),
         })
     }
 }

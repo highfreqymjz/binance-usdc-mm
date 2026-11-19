@@ -860,7 +860,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 16;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 17;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2176,6 +2176,9 @@ impl Artifact {
                 self.time_origin_ns,
                 known_mode,
                 observed,
+                super::belief_qvi::projection::ProjectionMode::Bounded(
+                    state.continuous_likelihood.as_ref().and_then(|record| record.support_projection),
+                ),
                 |posterior| {
                     self.apply_local_execution(state, posterior)?;
                     let execution = self
@@ -2477,6 +2480,9 @@ impl Artifact {
         enforce_readiness: bool,
     ) -> Result<Proposal> {
         state.check_model_available()?;
+        state.check_joint_support_for_control().map_err(|reason| {
+            format!("{}: {reason}", qvi::COMPUTE_DEADLINE)
+        })?;
         if now_ns >= self.expires_ns
             || delivered.received_ns != now_ns
             || self.model_time(now_ns)? != delivered.time

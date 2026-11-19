@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 43;
+pub const STATE_VERSION: u32 = 44;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -839,6 +839,8 @@ pub struct LikelihoodRecord {
     pub batches: u64,
     /// Sum of `log_likelihood` over them.
     pub cumulative: f64,
+    #[serde(deserialize_with = "required_option")]
+    pub support_projection: Option<crate::joint::belief_qvi::JointSupportProjection>,
 }
 fn joint_evidence_already_consumed(
     prior: &crate::joint::belief_qvi::JointPosterior,
@@ -1202,6 +1204,7 @@ impl State {
             label: label.clone(),
             log_likelihood,
             cumulative,
+            support_projection: transition.support_projection,
             batches: batches
                 .checked_add(1)
                 .ok_or("joint observation counter overflow")?,
@@ -2038,9 +2041,16 @@ impl State {
         }
         Ok(())
     }
+    pub(crate) fn check_joint_support_for_control(&self) -> Result<()> {
+        if self.continuous_likelihood.as_ref().is_some_and(|record| record.support_projection.is_some()) {
+            return Err(crate::joint::belief_qvi::projection::UNQUALIFIED.into());
+        }
+        Ok(())
+    }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
+            self.check_joint_support_for_control()?;
             self.action_support_gate(action)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
@@ -4051,6 +4061,7 @@ impl State {
                             || !record.cumulative.is_finite()
                             || record.batches < refiltered.evidence_records
                             || record.flow_id.is_empty()
+                            || record.support_projection.is_some_and(|p| p.validate().is_err())
                     })
                     || sources.core_sequence != self.sequence
                     || sources.source_sequences != self.source_sequences
@@ -4176,6 +4187,7 @@ impl State {
                 });
                 self.continuous_batch_time = Some(received.time);
                 self.continuous_since_ns = Some(*now_ns);
+                self.continuous_likelihood = None;
                 self.model_fault = None;
                 self.model_unavailable = None;
                 self.halted.remove("model_observation_unsupported");
@@ -4235,6 +4247,14 @@ impl State {
                     .continuous
                     .as_ref()
                     .ok_or("statistical reactivation lacks installed artifact")?;
+                if retained.likelihood.as_ref().is_some_and(|record| record.support_projection.is_some())
+                    && likelihood.as_ref().is_none_or(|record| record.support_projection.is_none())
+                {
+                    return Err("statistical reactivation drops escaped posterior support".into());
+                }
+                if let Some(projection) = likelihood.as_ref().and_then(|record| record.support_projection) {
+                    projection.validate()?;
+                }
                 if retained.observation_interrupted {
                     return Err("statistical reactivation lacks complete history across an observation interruption".into());
                 }

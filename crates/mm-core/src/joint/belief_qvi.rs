@@ -17,6 +17,8 @@ mod path_risk;
 mod posterior;
 use posterior::{JointBranchMeasure, compact_joint_branches};
 mod theta;
+pub(crate) mod projection;
+pub use projection::JointSupportProjection;
 mod unnotified;
 pub use unnotified::UnnotifiedPublic;
 pub use theta::ThetaMeasure;
@@ -2255,6 +2257,9 @@ pub struct JointTransition {
     pub expected_wealth: f64,
     /// Numerical convergence diagnostics are not certified operator bounds.
     pub error: Option<f64>,
+    /// Escaped grid support of this conditioning result.
+    #[serde(deserialize_with = "required_joint_option")]
+    pub support_projection: Option<JointSupportProjection>,
 }
 impl JointLaw {
     /// Physical events whose source mode is `mode`, with their law index.
@@ -3859,6 +3864,32 @@ impl Model {
         Ok(result)
     }
 
+    fn bounded_joint_point_step(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        end: f64,
+        observed_silence: bool,
+    ) -> Result<(JointPosterior, qvi::cell_enclosure::Interval)> {
+        let mut measure = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
+        self.accumulate_joint_point_row(
+            law,
+            prior,
+            flow,
+            dt,
+            end,
+            observed_silence,
+            ContinuousLeg::AtEndpoint,
+            &mut measure,
+        )?;
+        let escaped = measure.escaped();
+        let mut result = prior.with_branches(measure.into_branches());
+        result.time = end;
+        Ok((result, escaped))
+    }
+
     fn advance_point_source(
         &self,
         law: &JointLaw,
@@ -4188,6 +4219,7 @@ impl Model {
             log_likelihood,
             expected_wealth,
             error: None,
+            support_projection: None,
         })
     }
 }
@@ -4591,6 +4623,7 @@ impl Model {
                     log_likelihood: 0.0,
                     expected_wealth: joint_wealth(prior),
                     error: None,
+                    support_projection: None,
                 });
             }
             if prior.consumed.iter().any(|id| {
@@ -4630,6 +4663,7 @@ impl Model {
                 posterior,
                 log_likelihood: 0.0,
                 error: None,
+                support_projection: None,
             });
         }
         let duration_ns = observation
@@ -4644,9 +4678,29 @@ impl Model {
             duration,
             matches!(observation, JointObservation::Reconciliation { .. }),
         )?;
+        let support = &mut transition.support_projection;
         let posterior = &mut transition.posterior;
+        let update_support = |support: &mut Option<JointSupportProjection>,
+                              posterior: &JointPosterior|
+         -> Result<()> {
+            if let Some(projection) = support {
+                if posterior.branches.is_empty() {
+                    return Err(
+                        "joint receipt lacks retained support and escaped likelihood is unresolved"
+                            .into(),
+                    );
+                }
+                let likelihood = projection.observation_upper(self, law, flow, observation)?;
+                projection.condition(likelihood, evolution::represented_mass(&posterior.branches)?)?;
+            }
+            Ok(())
+        };
         match observation {
-            JointObservation::Side { .. } => {}
+            JointObservation::Side { .. } => {
+                if let Some(projection) = support {
+                    projection.upper_odds = None;
+                }
+            }
             JointObservation::NoMessage {
                 coverage_complete, ..
             } => {
@@ -4666,10 +4720,14 @@ impl Model {
                     _ => return Err("invalid public trade range".into()),
                 };
                 posterior.branches = self.joint_public_emission(law, posterior, label, range)?;
+                update_support(support, posterior)?;
                 transition.log_likelihood += normalize_joint(posterior)?.ln();
             }
             JointObservation::Private { legs, .. }
             | JointObservation::Reconciliation { legs, .. } => {
+                if let Some(projection) = support {
+                    projection.upper_odds = None;
+                }
                 let reconciliation = matches!(observation, JointObservation::Reconciliation { .. });
                 let completions = match observation {
                     JointObservation::Private { completions, .. }
@@ -4778,6 +4836,7 @@ impl Model {
             JointObservation::Other { label, .. } => {
                 posterior.branches =
                     self.joint_other_emission(law, posterior, flow, label, reset_payload)?;
+                update_support(support, posterior)?;
                 if !reset_payload.is_empty() && posterior.branches.is_empty() {
                     return Err(qvi::OUTSIDE_SUPPORT.into());
                 }
@@ -6438,6 +6497,7 @@ impl JointKernel<'_> {
                 None => mass.min(1.0).ln(),
             },
             error: None,
+            support_projection: None,
         })
     }
     #[cfg(test)]
@@ -6468,6 +6528,22 @@ impl JointKernel<'_> {
         axes: &[usize],
         receipt: &[(usize, f64)],
     ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<(Vec<usize>, f64)>)> {
+        self.diffusion_raw_with_capacity(state, flow, dt, axes, receipt, None)
+    }
+
+    fn diffusion_raw_with_capacity(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        axes: &[usize],
+        receipt: &[(usize, f64)],
+        mut escaped: Option<&mut qvi::cell_enclosure::Interval>,
+    ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<(Vec<usize>, f64)>)> {
+        let bounded = escaped.is_some();
+        if bounded && (!axes.is_empty() || !receipt.is_empty()) {
+            return Err("bounded latent diffusion cannot select an observation stratum".into());
+        }
         if !dt.is_finite() || dt < 0.0 {
             return Err("invalid finite joint diffusion interval".into());
         }
@@ -6477,7 +6553,11 @@ impl JointKernel<'_> {
         let prefix = self.model.hidden_states - 1;
         let n = self.model.dimension;
         let mut groups = std::collections::BTreeMap::<Vec<u64>, JointBranchMeasure>::new();
-        let moment_axes = self.moment_axes(state, flow)?;
+        let moment_axes = if bounded {
+            Vec::new()
+        } else {
+            self.moment_axes(state, flow)?
+        };
         let mut place = |branch: JointBranch| -> Result<()> {
             let key = axes
                 .iter()
@@ -6493,14 +6573,15 @@ impl JointKernel<'_> {
             groups
                 .entry(key)
                 .or_insert_with(|| {
-                    JointBranchMeasure::with_moment_axes(
+                    let measure = JointBranchMeasure::with_moment_axes(
                         self.law.maximum_branches,
                         moment_axes.clone(),
                     )
                     .at_stage(
                         if receipt.is_empty() { "diffusion" } else { "receipt" },
                         state.time,
-                    )
+                    );
+                    if bounded { measure.retain_bounded() } else { measure }
                 })
                 .insert(branch)?;
             if groups.len() > self.law.maximum_observations {
@@ -6806,6 +6887,9 @@ impl JointKernel<'_> {
         }
         let mut result = Vec::with_capacity(groups.len());
         for (key, measure) in groups {
+            if let Some(total) = escaped.as_deref_mut() {
+                *total = total.add(measure.escaped())?;
+            }
             let mut posterior = state.with_branches(measure.into_branches());
             for (axis, bits) in axes.iter().zip(&key) {
                 posterior.known_coordinates[*axis] = f64::from_bits(*bits);
@@ -6851,6 +6935,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
+            projection::VERSION,
             "joint-source-theta-receipt-law-v10-joint-public-counts",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
@@ -10908,6 +10993,7 @@ impl Model {
             log_likelihood: 0.0,
             expected_wealth,
             error: None,
+            support_projection: None,
         })
     }
     fn joint_unobserved_step_at(

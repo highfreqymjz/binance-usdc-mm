@@ -341,7 +341,10 @@ fn config_sha256(config: &std::sync::Arc<crate::engine::Config>) -> crate::Resul
 /// this identity alone does not prove action-conditional component support.
 pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
     use crate::joint::controller::fingerprint;
-    if state.model_unavailable.is_some() || state.model_fault.is_some() {
+    if state.model_unavailable.is_some()
+        || state.model_fault.is_some()
+        || state.check_joint_support_for_control().is_err()
+    {
         return Ok(None);
     }
     let (Some(artifact), Some(posterior), Some(information), Some(flow)) = (
@@ -662,6 +665,7 @@ fn prediction_records(
                 };
             let score = after.continuous_likelihood.as_ref().filter(|score| {
                 !duplicate
+                    && score.support_projection.is_none()
                     && next.is_some()
                     && batches_before.checked_add(1) == Some(score.batches)
                     && score.flow_id == observation.flow_id
@@ -702,7 +706,11 @@ fn prediction_records(
                     "observation_kind":kind, "predictor_sha256":prior_hash,
                     "batches_before":batches_before,
                     "batches_after":after.continuous_likelihood.as_ref().map(|r|r.batches),
+                    "support_projection": after.continuous_likelihood.as_ref().and_then(|record| record.support_projection),
                     "reason":after.model_unavailable.as_deref().or(after.model_fault.as_deref())
+                        .or_else(|| after.continuous_likelihood.as_ref()
+                            .and_then(|record| record.support_projection)
+                            .map(|_| crate::joint::belief_qvi::projection::UNQUALIFIED))
                         .unwrap_or(if duplicate { "duplicate_or_empty_observation_not_another_sample" } else { "prior_unavailable_or_no_unique_likelihood_increment" })}));
             }
         }
