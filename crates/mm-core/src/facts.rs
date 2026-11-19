@@ -73,63 +73,121 @@ pub struct Delta {
 /// Price -> quantity of one side of a book, ascending by price: the subset
 /// of the `BTreeMap` API the kernel uses, over a persistent map. Serialized
 /// exactly as a `BTreeMap<i64, i64>` (a JSON object in price order).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Levels(imbl::OrdMap<i64, i64>);
+///
+/// `digest` names the content without walking it: the sum, modulo 2^256 by
+/// 64-bit limbs without carry, of SHA-256(price, quantity) over the levels.
+/// It is maintained on every change and is a function of the content alone
+/// (two sides with the same levels have the same digest, whatever their
+/// history); it is derived, never serialized.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Levels {
+    map: imbl::OrdMap<i64, i64>,
+    digest: [u64; 4],
+}
+impl Serialize for Levels {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.map.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Levels {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Ok(imbl::OrdMap::<i64, i64>::deserialize(deserializer)?
+            .into_iter()
+            .collect())
+    }
+}
+fn level_digest(price: i64, quantity: i64) -> [u64; 4] {
+    use sha2::{Digest, Sha256};
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&price.to_le_bytes());
+    bytes[8..].copy_from_slice(&quantity.to_le_bytes());
+    let hash = Sha256::digest(bytes);
+    std::array::from_fn(|limb| {
+        u64::from_le_bytes(hash[limb * 8..limb * 8 + 8].try_into().expect("eight bytes"))
+    })
+}
 impl Levels {
     pub fn new() -> Self {
         Self::default()
     }
+    fn account(&mut self, price: i64, quantity: i64, present: bool) {
+        let level = level_digest(price, quantity);
+        for (sum, limb) in self.digest.iter_mut().zip(level) {
+            *sum = if present {
+                sum.wrapping_add(limb)
+            } else {
+                sum.wrapping_sub(limb)
+            };
+        }
+    }
+    /// Content identity of this side (see the type).
+    pub fn digest(&self) -> String {
+        self.digest.iter().map(|limb| format!("{limb:016x}")).collect()
+    }
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.map.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.map.is_empty()
     }
     pub fn get(&self, price: &i64) -> Option<&i64> {
-        self.0.get(price)
+        self.map.get(price)
     }
     pub fn insert(&mut self, price: i64, quantity: i64) -> Option<i64> {
-        self.0.insert(price, quantity)
+        let old = self.map.insert(price, quantity);
+        if let Some(old) = old {
+            self.account(price, old, false);
+        }
+        self.account(price, quantity, true);
+        old
     }
     pub fn remove(&mut self, price: &i64) -> Option<i64> {
-        self.0.remove(price)
+        let old = self.map.remove(price);
+        if let Some(old) = old {
+            self.account(*price, old, false);
+        }
+        old
     }
     pub fn clear(&mut self) {
-        self.0.clear()
+        self.map.clear();
+        self.digest = [0; 4];
     }
     pub fn first_key_value(&self) -> Option<(&i64, &i64)> {
-        self.0.get_min().map(|(k, v)| (k, v))
+        self.map.get_min().map(|(k, v)| (k, v))
     }
     pub fn last_key_value(&self) -> Option<(&i64, &i64)> {
-        self.0.get_max().map(|(k, v)| (k, v))
+        self.map.get_max().map(|(k, v)| (k, v))
     }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&i64, &i64)> {
-        self.0.iter()
+        self.map.iter()
     }
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &i64> {
-        self.0.keys()
+        self.map.keys()
     }
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &i64> {
-        self.0.values()
+        self.map.values()
     }
 }
 impl<'a> IntoIterator for &'a Levels {
     type Item = (&'a i64, &'a i64);
     type IntoIter = imbl::ordmap::Iter<'a, i64, i64, imbl::shared_ptr::DefaultSharedPtr>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.map.iter()
     }
 }
 impl std::ops::Index<&i64> for Levels {
     type Output = i64;
     fn index(&self, price: &i64) -> &i64 {
-        self.0.get(price).expect("no book level at this price")
+        self.map.get(price).expect("no book level at this price")
     }
 }
 impl FromIterator<(i64, i64)> for Levels {
     fn from_iter<I: IntoIterator<Item = (i64, i64)>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let mut levels = Self::default();
+        for (price, quantity) in iter {
+            levels.insert(price, quantity);
+        }
+        levels
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

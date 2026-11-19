@@ -394,7 +394,20 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
         ))?,
         execution_state_sha256: fingerprint(&(&state.orders, &state.commands, &state.venue_sweep))?,
         observation_state_sha256: fingerprint(&(
-            &state.book,
+            // The book by its header and the content digests of its sides.
+            (
+                &state.book.units,
+                state.book.maximum_levels,
+                state.book.epoch,
+                state.book.sequence,
+                state.book.receive_ns,
+                state.book.bids.len(),
+                state.book.bids.digest(),
+                state.book.asks.len(),
+                state.book.asks.digest(),
+                &state.book.coverage,
+                &state.book.invalid,
+            ),
             &state.official_mark,
             &state.reference_price,
             &state.last_public_trade,
