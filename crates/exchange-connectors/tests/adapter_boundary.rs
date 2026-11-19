@@ -66,7 +66,7 @@ fn production_adapter_uses_one_durable_encoder_and_bound_query_rules() {
     let registry = default_registry();
     let (mut binding, mut state) = binding();
     binding.contract.capabilities.post_only = true;
-    state.config.contract = binding.contract.clone();
+    std::sync::Arc::make_mut(&mut state.config).contract = binding.contract.clone();
     let adapter = registry.get("binance").unwrap();
     let command = Command {
         id: 1,

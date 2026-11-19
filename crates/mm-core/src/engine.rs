@@ -735,7 +735,9 @@ pub struct State {
     pub services: BTreeMap<u64, crate::service::Record>,
     #[serde(deserialize_with = "required_option")]
     pub adapter_binding: Option<String>,
-    pub config: Config,
+    /// Shared: Core copies its state for every transaction and the
+    /// configuration changes only when the contract is replaced.
+    pub config: Arc<Config>,
     pub ledger: Ledger,
     pub book: crate::facts::Book,
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
@@ -1291,7 +1293,7 @@ impl State {
             last_service_id: 0,
             services: BTreeMap::new(),
             adapter_binding: None,
-            config,
+            config: Arc::new(config),
             ledger,
             book,
             orders: imbl::OrdMap::new(),
@@ -3226,7 +3228,7 @@ impl State {
                         .ok_or("missing stale command")?
                         .status = CommandStatus::Abandoned;
                 }
-                self.config.contract = (**contract).clone();
+                Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.health = None;
                 self.safety.health = None;
                 self.continuous = None;
@@ -3409,7 +3411,7 @@ impl State {
                             .public_sources
                             .values()
                             .any(|source| source.identified_gap()),
-                        artifact_sha256: crate::joint::controller::fingerprint(artifact)?,
+                        artifact_sha256: artifact.identity()?.0,
                         model_version: artifact.value_model_version()?,
                         information: information.clone(),
                         joint: self.continuous_joint.clone(),
@@ -3968,7 +3970,7 @@ impl State {
                     .continuous
                     .as_ref()
                     .ok_or("no installed model to replace")?;
-                if crate::joint::controller::fingerprint(current)? != *previous_artifact_hash
+                if current.identity()?.0 != *previous_artifact_hash
                     || artifact.time_origin_ns != current.time_origin_ns
                     || artifact.expires_ns != current.expires_ns
                     || artifact.contract_hash != current.contract_hash
@@ -4230,7 +4232,7 @@ impl State {
                 if self.model_unavailable.is_none()
                     || self.model_fault.is_some()
                     || artifact_sha256 != &retained.artifact_sha256
-                    || artifact_sha256 != &crate::joint::controller::fingerprint(artifact)?
+                    || artifact_sha256 != &artifact.identity()?.0
                     || retained.model_version != artifact.value_model_version()?
                     || retained.adapter_binding != self.adapter_binding
                     || *now_ns >= artifact.expires_ns
@@ -5101,7 +5103,7 @@ impl State {
                         };
                     self.retained_continuous = Some(RetainedContinuous {
                         observation_interrupted: true,
-                        artifact_sha256: crate::joint::controller::fingerprint(artifact)?,
+                        artifact_sha256: artifact.identity()?.0,
                         model_version: artifact.value_model_version()?,
                         information: information.clone(),
                         joint: self.continuous_joint.clone(),
@@ -5215,6 +5217,8 @@ pub struct Engine {
     learning: Vec<serde_json::Value>,
     learning_complete: bool,
     markouts: Vec<crate::learning::PendingMarkout>,
+    /// Predictor of `state`, kept from the last commit (never journaled).
+    predictor: crate::learning::PredictorMemo,
     /// Commands handed to the venue since this process started (each a real
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
@@ -5654,6 +5658,7 @@ impl Engine {
             learning: Vec::new(),
             learning_complete: true,
             markouts: Vec::new(),
+            predictor: Default::default(),
             taken_commands: 0,
         }
     }
@@ -6533,7 +6538,7 @@ impl Engine {
             artifact: Box::new(artifact),
             initial: Box::new(initial),
             received: Box::new(received),
-            previous_artifact_hash: crate::joint::controller::fingerprint(&current)?,
+            previous_artifact_hash: current.identity()?.0,
             previous_posterior_hash: crate::joint::controller::fingerprint(&(
                 &self.state.continuous_state,
                 &self.state.continuous_joint,
@@ -6834,7 +6839,14 @@ impl Engine {
         // exhausted. A separate durable halt makes any omitted learning
         // records explicit and stops new risk while protection can continue.
         let records =
-            crate::learning::records_at(&self.state, &event, &next, &mut self.markouts, sequence);
+            crate::learning::records_remembering(
+                &self.state,
+                &event,
+                &next,
+                &mut self.markouts,
+                sequence,
+                Some(&mut self.predictor),
+            );
         let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
         let evidence_gap =
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");

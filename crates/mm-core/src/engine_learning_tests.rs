@@ -704,7 +704,7 @@ fn framed_execution_charges_exposure_across_receive_and_apply_delay() {
         let mut state = State::new(config()).unwrap();
         state.clock_ns = 100;
         state.ledger.position = before;
-        state.config.mandate.max_exposure_atom_ns = Some(expected);
+        std::sync::Arc::make_mut(&mut state.config).mandate.max_exposure_atom_ns = Some(expected);
         order(&mut state, 7);
         state.orders.get_mut(&7).unwrap().order.side = side;
         let mut execution = trade(11, Some(0));

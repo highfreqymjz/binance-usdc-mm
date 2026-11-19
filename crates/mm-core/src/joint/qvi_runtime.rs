@@ -616,6 +616,10 @@ pub struct Artifact {
     /// fingerprint of the whole model and law, computed once.
     #[serde(skip)]
     kernel_version_cache: std::sync::OnceLock<String>,
+    /// The static value identity: a fingerprint of the kernel, the exit, the
+    /// execution binding and the action evidence, the same for every event.
+    #[serde(skip)]
+    value_hash_cache: std::sync::OnceLock<String>,
     #[serde(skip)]
     continuation_bound_cache:
         std::sync::OnceLock<std::result::Result<continuation_bound::ContinuationBound, String>>,
@@ -629,6 +633,7 @@ impl Artifact {
             qualified_cache: std::sync::OnceLock::new(),
             kernel_version_cache: std::sync::OnceLock::new(),
             exit_version_cache: std::sync::OnceLock::new(),
+            value_hash_cache: std::sync::OnceLock::new(),
             continuation_bound_cache: std::sync::OnceLock::new(),
         }
     }
@@ -639,6 +644,7 @@ impl Artifact {
         self.continuation_bound_cache.take();
         self.kernel_version_cache.take();
         self.exit_version_cache.take();
+        self.value_hash_cache.take();
     }
     /// Version of `joint_kernel(runtime)`, cached when `runtime` is this
     /// artifact's own joint runtime (the only kernel the hot path uses).
@@ -1609,12 +1615,16 @@ impl Artifact {
     /// binds the online policy semantics; a per-root diagnostic hash is
     /// deliberately not a send-compatible value hash.
     pub fn value_hash(&self) -> Result<String> {
+        if let Some(hash) = self.value_hash_cache.get() {
+            return Ok(hash.clone());
+        }
         let runtime = &self.joint;
-        controller::fingerprint(&(
+        let hash = controller::fingerprint(&(
             window::ONLINE_POLICY_VERSION,
             "value-contract",
             self.joint_contract_hash(runtime)?,
-        ))
+        ))?;
+        Ok(self.value_hash_cache.get_or_init(|| hash).clone())
     }
     pub fn value_terminal_time(&self) -> Result<f64> {
         Ok(self.joint.options.end)
@@ -1816,7 +1826,7 @@ impl Artifact {
             "joint-rooted-window-contract-v2",
             self.time_origin_ns,
             self.expires_ns,
-            self.joint_kernel(runtime).version()?,
+            self.joint_kernel_version(runtime)?,
             runtime.options.end,
             &runtime.exit,
             &self.execution,

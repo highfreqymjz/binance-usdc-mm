@@ -2333,6 +2333,7 @@ pub(crate) fn run_stoppable(
     drop(tx);
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
+    let mut learning_flushed: Option<Instant> = None;
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
@@ -2713,9 +2714,18 @@ pub(crate) fn run_stoppable(
             // A due checkpoint ends the batch early, so checkpoints follow
             // the record count however the ingress is batched.
             let mut checkpoint_cut = false;
+            // A batch is also bounded in time: the turn's clock sample, the
+            // driver tick and the deadlines must not wait for a full batch of
+            // slow records, and a long drain would read as a stalled process.
+            let draining = Instant::now();
+            let mut drain_cut = false;
             while drained < config.maximum_batch_records {
                 if engine.checkpoint_due() {
                     checkpoint_cut = true;
+                    break;
+                }
+                if drained > 0 && draining.elapsed() >= MAXIMUM_DRAIN {
+                    drain_cut = true;
                     break;
                 }
                 // Overloads first: they decide what the next record is worth.
@@ -3218,7 +3228,8 @@ pub(crate) fn run_stoppable(
                     Some(engine.state().sequence),
                 );
             }
-            let no_backlog = drained < config.maximum_batch_records && !checkpoint_cut;
+            let no_backlog =
+                drained < config.maximum_batch_records && !checkpoint_cut && !drain_cut;
             if no_backlog
                 && shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
@@ -3232,7 +3243,16 @@ pub(crate) fn run_stoppable(
                     .filter(|stamp| *stamp > 0)
                     .min()
                     .map_or(now, |stamp| now.min(stamp - 1));
-                if ceiling >= engine.state().clock_ns {
+                // A frame handed over after this turn's drain is no longer
+                // in flight but not yet seen: its stamp can precede `now`.
+                // The stamps were read first, so a frame is either still in
+                // flight there or already in the queue here.
+                if buffered.is_none()
+                    && let Ok(record) = rx.try_recv()
+                {
+                    buffered = Some(record);
+                }
+                if buffered.is_none() && ceiling >= engine.state().clock_ns {
                     session.tick_model(&mut engine, ceiling)?;
                 }
             }
@@ -3310,7 +3330,12 @@ pub(crate) fn run_stoppable(
                 status_written = Some(Instant::now());
                 let _ = write_status(&status_path, engine.state());
             }
-            {
+            // Learning evidence is published in groups: one publication is
+            // three fsyncs on this thread (records, index, directory), and
+            // the Core WAL already holds every record durably. A checkpoint
+            // and the stop still publish through the head before they act.
+            if learning_flushed.is_none_or(|t| t.elapsed() >= LEARNING_GROUP_COMMIT) {
+                learning_flushed = Some(Instant::now());
                 // The failure latches; report it once, not every loop turn.
                 let already_failed = learning_failure.is_some();
                 if let Err(reason) =
@@ -3362,7 +3387,7 @@ pub(crate) fn run_stoppable(
                     );
                 }
             }
-            if drained == 0 {
+            if drained == 0 && buffered.is_none() {
                 // A short bounded park avoids an unbounded idle spin while
                 // preserving deadline turns and waking immediately on evidence.
                 match rx.recv_timeout(Duration::from_micros(100)) {
@@ -3489,6 +3514,11 @@ pub(crate) fn run_stoppable(
     }
     report
 }
+/// Longest one turn drains ingress before it serves the clock, the driver and
+/// the deadlines again.
+const MAXIMUM_DRAIN: Duration = Duration::from_millis(50);
+/// Longest time learning records wait in the Core outbox before publication.
+const LEARNING_GROUP_COMMIT: Duration = Duration::from_millis(250);
 /// Publish a complete committed WAL interval or latch an explicit gap.
 /// A failed append can be rebuilt from canonical WAL on the next restart;
 /// this process must not skip over it by publishing a later watermark.

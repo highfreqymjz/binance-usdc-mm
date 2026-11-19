@@ -59,7 +59,24 @@ pub fn records_at(
     pending: &mut Vec<PendingMarkout>,
     wal_sequence: u64,
 ) -> Vec<Value> {
-    let mut out = records(before, event, after, pending);
+    records_remembering(before, event, after, pending, wal_sequence, None)
+}
+/// The predictor of the state one transition left behind. The next
+/// transition starts from that same state, so its prior predictor is this
+/// one: the writer that owns both keeps it instead of deriving it again.
+#[derive(Debug, Default)]
+pub struct PredictorMemo(Option<(Option<FrozenPredictor>, Option<String>)>);
+/// [`records_at`] for the single writer. `memo` must hold the predictor of
+/// exactly `before` (or nothing) and is left holding the one of `after`.
+pub fn records_remembering(
+    before: &State,
+    event: &Event,
+    after: &State,
+    pending: &mut Vec<PendingMarkout>,
+    wal_sequence: u64,
+    memo: Option<&mut PredictorMemo>,
+) -> Vec<Value> {
+    let mut out = records_with(before, event, after, pending, memo);
     for record in &mut out {
         if record["kind"]
             .as_str()
@@ -76,6 +93,15 @@ pub fn records(
     event: &Event,
     after: &State,
     pending: &mut Vec<PendingMarkout>,
+) -> Vec<Value> {
+    records_with(before, event, after, pending, None)
+}
+fn records_with(
+    before: &State,
+    event: &Event,
+    after: &State,
+    pending: &mut Vec<PendingMarkout>,
+    memo: Option<&mut PredictorMemo>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let seq = after.sequence;
@@ -205,7 +231,7 @@ pub fn records(
             })),
         }
     }
-    prediction_records(before, event, after, &mut out);
+    prediction_records(before, event, after, &mut out, memo);
     out
 }
 
@@ -291,6 +317,25 @@ impl FrozenPredictor {
     }
 }
 
+/// Identity of the shared configuration, derived once per instance: it is
+/// the same object for every event until the contract is replaced.
+fn config_sha256(config: &std::sync::Arc<crate::engine::Config>) -> crate::Result<String> {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Option<(std::sync::Arc<crate::engine::Config>, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        if let Some((held, hash)) = known.as_ref()
+            && std::sync::Arc::ptr_eq(held, config)
+        {
+            return Ok(hash.clone());
+        }
+        let hash = crate::joint::controller::fingerprint(&**config)?;
+        *known = Some((config.clone(), hash.clone()));
+        Ok(hash)
+    })
+}
 /// Capture the installed predictor at this canonical state. Offline consumers
 /// must obtain the state from the retained Core history before the outcome;
 /// this identity alone does not prove action-conditional component support.
@@ -309,6 +354,7 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
     };
     let runtime = &artifact.joint;
     let (artifact_sha256, model_version) = artifact.identity()?;
+    let config_sha256 = config_sha256(&state.config)?;
     let frozen = FrozenPredictor {
         schema: 1,
         semantics: PREDICTION_SEMANTICS.into(),
@@ -344,11 +390,24 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
             state.ledger.missing_fees(),
             &state.health,
             state.position_confirmed,
-            &state.config.contract,
+            &config_sha256,
         ))?,
         execution_state_sha256: fingerprint(&(&state.orders, &state.commands, &state.venue_sweep))?,
         observation_state_sha256: fingerprint(&(
-            &state.book,
+            // The book by its header and the content digests of its sides.
+            (
+                &state.book.units,
+                state.book.maximum_levels,
+                state.book.epoch,
+                state.book.sequence,
+                state.book.receive_ns,
+                state.book.bids.len(),
+                state.book.bids.digest(),
+                state.book.asks.len(),
+                state.book.asks.digest(),
+                &state.book.coverage,
+                &state.book.invalid,
+            ),
             &state.official_mark,
             &state.reference_price,
             &state.last_public_trade,
@@ -360,11 +419,17 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
             &state.source_epochs,
             &state.source_sequences,
             &state.source_receive_ns,
-            &state.public_sources,
-            &state.continuous_sources,
+            crate::input::PublicCursor::identities(&state.public_sources),
+            state.continuous_sources.as_ref().map(|filtered| {
+                (
+                    filtered.core_sequence,
+                    &filtered.source_sequences,
+                    crate::input::PublicCursor::identities(&filtered.public_sources),
+                )
+            }),
         ))?,
         authorization_sha256: fingerprint(&(
-            &state.config,
+            &config_sha256,
             &state.safety,
             &state.halted,
             &state.reduce_halts,
@@ -524,13 +589,28 @@ pub fn expand_selected_action(
 /// is the one the installed K actually added to the canonical filter. These
 /// records are called after the event was appended to Core WAL; model, prior,
 /// observation and score can therefore be recovered from that same lineage.
-fn prediction_records(before: &State, event: &Event, after: &State, out: &mut Vec<Value>) {
+fn prediction_records(
+    before: &State,
+    event: &Event,
+    after: &State,
+    out: &mut Vec<Value>,
+    mut memo: Option<&mut PredictorMemo>,
+) {
+    let remembered = memo.as_mut().and_then(|memo| memo.0.take());
+    let mut left = None;
     let result = (|| -> crate::Result<()> {
         use crate::joint::{belief_qvi::JointObservation, controller::fingerprint};
-        let prior = frozen_predictor(before)?;
+        let (prior, prior_hash) = match remembered {
+            Some(known) => known,
+            None => {
+                let prior = frozen_predictor(before)?;
+                let hash = prior.as_ref().map(FrozenPredictor::sha256).transpose()?;
+                (prior, hash)
+            }
+        };
         let next = frozen_predictor(after)?;
-        let prior_hash = prior.as_ref().map(FrozenPredictor::sha256).transpose()?;
         let next_hash = next.as_ref().map(FrozenPredictor::sha256).transpose()?;
+        left = Some((next.clone(), next_hash.clone()));
         let artifact_changed = match (&before.continuous, &after.continuous) {
             (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
             (None, Some(_)) => true,
@@ -643,6 +723,11 @@ fn prediction_records(before: &State, event: &Event, after: &State, out: &mut Ve
     if let Err(reason) = result {
         out.push(json!({"kind":"learning_gap", "seq":after.sequence,
             "reason":format!("prospective_prediction_record_failed: {reason}")}));
+    }
+    // A failed derivation leaves nothing remembered: the next transition
+    // derives its prior itself.
+    if let Some(memo) = memo {
+        memo.0 = left;
     }
 }
 

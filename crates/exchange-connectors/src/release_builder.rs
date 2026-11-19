@@ -1397,6 +1397,7 @@ fn seed_catalog(g: &Generator) -> Result<Catalog> {
         minimum_inventory_lots: -g.maximum_inventory_lots,
         maximum_inventory_lots: g.maximum_inventory_lots,
         structured_modes: joint.seed_catalog.clone(),
+        derived: Default::default(),
     };
     catalog.modes(g.contract.units().lot)?;
     Ok(catalog)
@@ -2651,6 +2652,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
             minimum_inventory_lots: catalog.minimum_inventory_lots,
             maximum_inventory_lots: catalog.maximum_inventory_lots,
             structured_modes: vec![state.clone()],
+            derived: Default::default(),
         };
         let mode = single.modes(lot)?.remove(0);
         if let Some(id) = ids.get(&mode.signature) {

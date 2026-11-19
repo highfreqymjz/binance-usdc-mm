@@ -383,7 +383,7 @@ impl Session {
             .support
             .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
         if let Some(active) = &engine.state().continuous
-            && mm_core::joint::controller::fingerprint(active)? != release.artifact_hash
+            && active.identity()?.0 != release.artifact_hash
         {
             return Err("resume release differs from WAL model".into());
         }
@@ -647,6 +647,31 @@ impl Session {
             };
         }
         let result = (|| -> Result<()> {
+            // On a frame nothing below consumes the delivered market state
+            // unless the frame lands on the posterior's own time: the prior
+            // is formed and silence is claimed by the drained-queue timer.
+            // Building it copies the whole book, so a frame only checks that
+            // it could be built.
+            if signature.is_some() {
+                contracts::deliverable(
+                    engine.state(),
+                    now_ns,
+                    &config.support,
+                    config.maximum_market_age_ns,
+                )?;
+                let origin = engine
+                    .state()
+                    .continuous
+                    .as_ref()
+                    .ok_or("fixed model absent")?
+                    .time_origin_ns;
+                let frame_time = mm_core::joint::belief_qvi::model_time(origin, now_ns)?;
+                if engine.state().continuous_state.is_none()
+                    || engine.state().continuous_time != Some(frame_time)
+                {
+                    return Ok(());
+                }
+            }
             let received = contracts::delivered(
                 engine.state(),
                 engine
@@ -665,6 +690,12 @@ impl Session {
                 .as_ref()
                 .ok_or("fixed model absent")?;
             if engine.state().continuous_state.is_none() {
+                // The prior is formed at the kernel clock, and a frame is
+                // applied later than it was received. Formed on a frame, the
+                // prior would be dated after frames still queued behind it,
+                // and their receipts would precede it. The drained-queue
+                // timer forms it instead (frames returned above): no
+                // received frame is then unapplied.
                 let initial = artifact.condition(engine.state(), &config.initial, &received)?;
                 engine.apply(Event::ObservedPrior {
                     initial: Box::new(initial),
@@ -2028,7 +2059,7 @@ impl Session {
             .continuous
             .clone()
             .ok_or("retained statistics lack installed artifact")?;
-        if mm_core::joint::controller::fingerprint(&artifact)? != retained.artifact_sha256 {
+        if artifact.identity()?.0 != retained.artifact_sha256 {
             return Err("retained statistics belong to another artifact".into());
         }
         let base_state_sequence = filtered.core_sequence;

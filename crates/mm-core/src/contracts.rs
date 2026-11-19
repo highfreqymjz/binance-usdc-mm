@@ -14,7 +14,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub post_only: bool,
     pub cancel: bool,
@@ -22,7 +22,7 @@ pub struct Capabilities {
     pub reduce_only_limit: bool,
     pub reduce_only_market: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Contract {
     pub identity: Identity,
     pub limits: LimitRules,
@@ -1115,6 +1115,37 @@ impl ReleaseBuild {
 
 /// 将已提交 canonical 状态投影为观测向量。仅读取单一 core Book/账户状态，不复制第二本盘口；
 /// mark 与 reference/index 分开；ticker 不替代盘口真相。
+/// The conditions under which `delivered` exists at all, without building
+/// it: usable book, released support, reference and mark present and fresh.
+pub fn deliverable(
+    state: &State,
+    now_ns: u64,
+    support: &SupportDomain,
+    maximum_market_age_ns: u64,
+) -> Result<()> {
+    let book_invalid = match &state.system_health {
+        Some(h) => !h.book.is_usable(state.clock_ns),
+        None => state.book.invalid.is_some(),
+    } || state.book.invalid.is_some();
+    if book_invalid || state.book.coverage.is_none() || now_ns < state.clock_ns {
+        return Err("canonical market state unavailable".into());
+    }
+    support.check(state)?;
+    let reference = state
+        .reference_price
+        .as_ref()
+        .ok_or("independent index/reference evidence missing")?;
+    let mark = state
+        .official_mark
+        .as_ref()
+        .ok_or("official mark evidence missing")?;
+    for received in [state.book.receive_ns, reference.receive_ns, mark.receive_ns] {
+        if received > now_ns || now_ns - received > maximum_market_age_ns {
+            return Err("canonical market evidence outside release freshness".into());
+        }
+    }
+    Ok(())
+}
 pub fn delivered(
     state: &State,
     time_origin_ns: u64,
