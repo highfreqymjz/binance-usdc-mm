@@ -343,24 +343,56 @@ pub fn enclose_deterministic_path(
     };
     let mut tube = start.clone();
     let mut endpoint = start.clone();
+    // Solve the homogeneous, uncoupled physical axes before enclosing the
+    // coupled subsystem. In particular a stiff Hawkes decay need not satisfy
+    // the Picard box condition beta * dt < 1. Both the start tube and the
+    // elapsed time are intervals; the numerical reference is not the start.
+    let mut coupled = Vec::new();
+    for axis in physical_axis_start..dimension {
+        let field = &flow.drift[axis];
+        match field.own_axis_slope(axis) {
+            Some(c) if c <= 0.0 && field.intercept == 0.0 => {
+                if c != 0.0 && duration.upper > 0.0 {
+                    use super::belief_qvi::enclosure::exp_endpoint;
+                    let exponent = mul_interval(PathInterval::point(c), duration)?;
+                    let lo = exp_endpoint(exponent.lower.min(0.0))?;
+                    let hi = if exponent.upper == exponent.lower {
+                        lo
+                    } else {
+                        exp_endpoint(exponent.upper.min(0.0))?
+                    };
+                    let factor = PathInterval {
+                        lower: lo.lower.max(0.0),
+                        upper: hi.upper.min(1.0),
+                    };
+                    endpoint[axis] = mul_interval(start[axis], factor)?;
+                    tube[axis] = PathInterval {
+                        lower: start[axis].lower.min(endpoint[axis].lower),
+                        upper: start[axis].upper.max(endpoint[axis].upper),
+                    };
+                }
+            }
+            _ => coupled.push(axis),
+        }
+    }
     let mut enclosed = false;
     for _ in 0..64 {
         let mut image = start.clone();
-        for axis in physical_axis_start..dimension {
+        for &axis in &coupled {
             let FieldEnclosure::Known(rate) = flow.drift[axis].enclose(&tube)? else {
                 return Ok(None);
             };
             image[axis] = add_interval(start[axis], mul_interval(all_times, rate)?)?;
             endpoint[axis] = add_interval(start[axis], mul_interval(duration, rate)?)?;
         }
-        if (physical_axis_start..dimension).all(|axis| {
+        if coupled.iter().all(|&axis| {
             image[axis].lower >= tube[axis].lower && image[axis].upper <= tube[axis].upper
         }) {
             // A value enclosure does not establish uniqueness. Verify the
             // actual drift expression is locally Lipschitz throughout this
             // tube (including strictly positive conditional denominators).
-            for field in &flow.drift[physical_axis_start..] {
-                if !field.locally_lipschitz_on(&tube)? {
+            for &axis in &coupled {
+                if !flow.drift[axis].locally_lipschitz_on(&tube)? {
                     return Ok(None);
                 }
             }
@@ -370,7 +402,7 @@ pub fn enclose_deterministic_path(
         // Inflation only proposes a candidate. The subsequent interval
         // inclusion is the proof; neither iteration count nor point samples
         // provide a path certificate. Failure to contain returns Unknown.
-        for axis in physical_axis_start..dimension {
+        for &axis in &coupled {
             let lo = tube[axis].lower.min(image[axis].lower);
             let hi = tube[axis].upper.max(image[axis].upper);
             let padding = ((hi - lo) * 0.125)

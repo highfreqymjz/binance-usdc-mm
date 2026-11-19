@@ -76,6 +76,13 @@ pub enum Nonlinear {
     },
 }
 impl Affine {
+    /// Uncoupled affine slope, including zero for a constant field.
+    pub(super) fn own_axis_slope(&self, axis: usize) -> Option<f64> {
+        let slope = *self.coefficients.get(axis)?;
+        (self.nonlinear.is_empty()
+            && self.coefficients.iter().enumerate().all(|(a, c)| a == axis || *c == 0.0))
+            .then_some(slope)
+    }
     /// Increment of coordinate `axis` over `dt` under this drift field. A
     /// drift that is affine in its own axis only, x' = b + c·x (Hawkes memory
     /// decay, a self-reverting covariate), is integrated exactly:
@@ -85,15 +92,7 @@ impl Affine {
     /// first-order step dt·f(x); its discretisation error stays Unknown.
     pub fn flow_increment(&self, axis: usize, x: &[f64], dt: f64) -> Result<f64> {
         let rate = self.at(x)?;
-        let own = self.coefficients.get(axis).copied().unwrap_or(0.0);
-        let self_only = self.nonlinear.is_empty()
-            && own != 0.0
-            && self
-                .coefficients
-                .iter()
-                .enumerate()
-                .all(|(a, c)| a == axis || *c == 0.0);
-        let increment = if self_only {
+        let increment = if let Some(own) = self.own_axis_slope(axis).filter(|c| *c != 0.0) {
             rate * ((own * dt).exp_m1() / own)
         } else {
             dt * rate
@@ -3285,7 +3284,14 @@ impl Model {
         let wealth_delta = mark.wealth[i][j].at(&b.state.coordinates)?;
         base.advance_path(law, time, 0.0)?;
         base.accrued_wealth += wealth_delta;
-        base.physical_path_reset(law, b, &mark.reset, &mark.wealth[i][j], wealth_delta)?;
+        base.physical_path_reset(
+            law,
+            b,
+            &mark.reset,
+            &mark.wealth[i][j],
+            wealth_delta,
+            e.sweep.map(|sweep| (sweep, &mark.kernel[i][j])),
+        )?;
         let fills = e
             .fill_legs
             .iter()
@@ -4597,7 +4603,7 @@ impl Model {
             let wealth = &mark.wealth[i][j];
             let delta = wealth.at(&source.state.coordinates)?;
             next.accrued_wealth += delta;
-            next.physical_path_reset(law, source, &mark.reset, wealth, delta)?;
+            next.physical_path_reset(law, source, &mark.reset, wealth, delta, None)?;
             emit(next)?;
         }
         Ok(())
@@ -5175,6 +5181,7 @@ impl Model {
                 &action.reset,
                 &action.wealth,
                 wealth_delta,
+                None,
             )?;
         }
         let known_action = self.modes[prior.known_mode]
@@ -5732,6 +5739,7 @@ impl JointKernel<'_> {
                 &mark.reset,
                 &mark.wealth[0][0],
                 reward,
+                None,
             )?;
             self.model.validate_joint(self.law, &next)?;
             total_rate += rate;
@@ -7108,7 +7116,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             projection::VERSION,
             "joint-source-theta-receipt-law-v16-bounded-sweep-memory",
-            "physical-risk-reset-source-theta-v1",
+            "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,

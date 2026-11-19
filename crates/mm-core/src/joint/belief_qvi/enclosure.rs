@@ -52,7 +52,7 @@ fn positive_exp(x: f64) -> Result<Interval> {
     Ok(sum)
 }
 
-fn exp_endpoint(x: f64) -> Result<Interval> {
+pub(in crate::joint) fn exp_endpoint(x: f64) -> Result<Interval> {
     if x >= 0.0 {
         positive_exp(x)
     } else if x < -700.0 {

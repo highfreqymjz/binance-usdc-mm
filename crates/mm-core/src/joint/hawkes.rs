@@ -185,6 +185,12 @@ impl Channel {
         compiled_shift: f64,
     ) -> Result<f64> {
         use super::qvi::cell_enclosure::Interval;
+        let residual = self.excitation_interval(lo, hi, beta)?.sub(Interval::point(compiled_shift))?;
+        Ok(residual.lower.abs().max(residual.upper.abs()))
+    }
+    pub(crate) fn excitation_interval(&self, lo: i64, hi: Option<i64>, beta: f64)
+        -> Result<super::qvi::cell_enclosure::Interval> {
+        use super::qvi::cell_enclosure::Interval;
         if lo < 1
             || hi.is_some_and(|v| v < lo)
             || !beta.is_finite()
@@ -195,15 +201,7 @@ impl Channel {
             return Err("invalid excitation enclosure".into());
         }
         let strength = |n: i64| -> Result<Interval> {
-            let q = n as f64;
-            let q = if n <= 1_i64 << 53 {
-                Interval::point(q)
-            } else {
-                Interval {
-                    lower: q.next_down(),
-                    upper: q.next_up(),
-                }
-            };
+            let q = crate::risk::integer_interval(i128::from(n));
             q.div_positive(q.add(Interval::point(self.mark_scale))?)
         };
         let range = Interval {
@@ -213,10 +211,7 @@ impl Channel {
                 None => 1.0,
             },
         };
-        let residual = range
-            .mul(Interval::point(beta))?
-            .sub(Interval::point(compiled_shift))?;
-        Ok(residual.lower.abs().max(residual.upper.abs()))
+        range.mul(Interval::point(beta))
     }
 }
 /// Unit convention (normalised kernel, final design §5.1):
