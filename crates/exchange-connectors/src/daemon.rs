@@ -2333,6 +2333,7 @@ pub(crate) fn run_stoppable(
     drop(tx);
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
+    let mut learning_flushed: Option<Instant> = None;
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
@@ -3310,7 +3311,12 @@ pub(crate) fn run_stoppable(
                 status_written = Some(Instant::now());
                 let _ = write_status(&status_path, engine.state());
             }
-            {
+            // Learning evidence is published in groups: one publication is
+            // three fsyncs on this thread (records, index, directory), and
+            // the Core WAL already holds every record durably. A checkpoint
+            // and the stop still publish through the head before they act.
+            if learning_flushed.is_none_or(|t| t.elapsed() >= LEARNING_GROUP_COMMIT) {
+                learning_flushed = Some(Instant::now());
                 // The failure latches; report it once, not every loop turn.
                 let already_failed = learning_failure.is_some();
                 if let Err(reason) =
@@ -3489,6 +3495,8 @@ pub(crate) fn run_stoppable(
     }
     report
 }
+/// Longest time learning records wait in the Core outbox before publication.
+const LEARNING_GROUP_COMMIT: Duration = Duration::from_millis(250);
 /// Publish a complete committed WAL interval or latch an explicit gap.
 /// A failed append can be rebuilt from canonical WAL on the next restart;
 /// this process must not skip over it by publishing a later watermark.

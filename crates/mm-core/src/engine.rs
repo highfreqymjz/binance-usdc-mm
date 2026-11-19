@@ -3409,7 +3409,7 @@ impl State {
                             .public_sources
                             .values()
                             .any(|source| source.identified_gap()),
-                        artifact_sha256: crate::joint::controller::fingerprint(artifact)?,
+                        artifact_sha256: artifact.identity()?.0,
                         model_version: artifact.value_model_version()?,
                         information: information.clone(),
                         joint: self.continuous_joint.clone(),
@@ -3968,7 +3968,7 @@ impl State {
                     .continuous
                     .as_ref()
                     .ok_or("no installed model to replace")?;
-                if crate::joint::controller::fingerprint(current)? != *previous_artifact_hash
+                if current.identity()?.0 != *previous_artifact_hash
                     || artifact.time_origin_ns != current.time_origin_ns
                     || artifact.expires_ns != current.expires_ns
                     || artifact.contract_hash != current.contract_hash
@@ -4230,7 +4230,7 @@ impl State {
                 if self.model_unavailable.is_none()
                     || self.model_fault.is_some()
                     || artifact_sha256 != &retained.artifact_sha256
-                    || artifact_sha256 != &crate::joint::controller::fingerprint(artifact)?
+                    || artifact_sha256 != &artifact.identity()?.0
                     || retained.model_version != artifact.value_model_version()?
                     || retained.adapter_binding != self.adapter_binding
                     || *now_ns >= artifact.expires_ns
@@ -5101,7 +5101,7 @@ impl State {
                         };
                     self.retained_continuous = Some(RetainedContinuous {
                         observation_interrupted: true,
-                        artifact_sha256: crate::joint::controller::fingerprint(artifact)?,
+                        artifact_sha256: artifact.identity()?.0,
                         model_version: artifact.value_model_version()?,
                         information: information.clone(),
                         joint: self.continuous_joint.clone(),
@@ -6533,7 +6533,7 @@ impl Engine {
             artifact: Box::new(artifact),
             initial: Box::new(initial),
             received: Box::new(received),
-            previous_artifact_hash: crate::joint::controller::fingerprint(&current)?,
+            previous_artifact_hash: current.identity()?.0,
             previous_posterior_hash: crate::joint::controller::fingerprint(&(
                 &self.state.continuous_state,
                 &self.state.continuous_joint,
