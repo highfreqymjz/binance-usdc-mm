@@ -5935,11 +5935,17 @@ impl JointKernel<'_> {
             // - elapsed) can round one ulp short, and at model times of 1e5 s
             // start + that sum already rounds to `end`, which the check below
             // would refuse as a precision failure.
-            let next_elapsed = if dt >= duration - elapsed {
+            // Accumulated steps drift from `duration` by rounding (six steps
+            // of 1 ms sum to one ulp short of 7 ms - 1 ms). A remainder the
+            // timestamps cannot resolve is not a further step: it joins this
+            // one, so `dt` may exceed `maximum_step` by less than one
+            // timestamp ulp.
+            let next_elapsed = if dt >= duration - elapsed || start + (elapsed + dt) >= end {
                 duration
             } else {
-                (elapsed + dt).min(duration)
+                elapsed + dt
             };
+            let dt = next_elapsed - elapsed;
             let now = if elapsed == 0.0 {
                 start
             } else {
