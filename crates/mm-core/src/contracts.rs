@@ -710,9 +710,7 @@ pub struct ModelRecovery {
 ///   units, and action evidence summaries that confer no economic permission.
 /// - 7: atomic private completion/Fill, immutable disposal identity and finite
 ///   absorbing tail contracts; explicit current observation and price units.
-/// - 12: public-only in-flight receipts are branch-conditional integer phase
-///   counts. A previous Poisson mean does not identify any such posterior.
-pub const RELEASE_SCHEMA_VERSION: u32 = 12;
+pub const RELEASE_SCHEMA_VERSION: u32 = 11;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
