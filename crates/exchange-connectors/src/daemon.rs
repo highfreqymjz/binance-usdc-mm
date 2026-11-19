@@ -3233,7 +3233,16 @@ pub(crate) fn run_stoppable(
                     .filter(|stamp| *stamp > 0)
                     .min()
                     .map_or(now, |stamp| now.min(stamp - 1));
-                if ceiling >= engine.state().clock_ns {
+                // A frame handed over after this turn's drain is no longer
+                // in flight but not yet seen: its stamp can precede `now`.
+                // The stamps were read first, so a frame is either still in
+                // flight there or already in the queue here.
+                if buffered.is_none()
+                    && let Ok(record) = rx.try_recv()
+                {
+                    buffered = Some(record);
+                }
+                if buffered.is_none() && ceiling >= engine.state().clock_ns {
                     session.tick_model(&mut engine, ceiling)?;
                 }
             }
@@ -3368,7 +3377,7 @@ pub(crate) fn run_stoppable(
                     );
                 }
             }
-            if drained == 0 {
+            if drained == 0 && buffered.is_none() {
                 // A short bounded park avoids an unbounded idle spin while
                 // preserving deadline turns and waking immediately on evidence.
                 match rx.recv_timeout(Duration::from_micros(100)) {

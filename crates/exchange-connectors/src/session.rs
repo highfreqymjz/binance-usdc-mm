@@ -665,6 +665,14 @@ impl Session {
                 .as_ref()
                 .ok_or("fixed model absent")?;
             if engine.state().continuous_state.is_none() {
+                // The prior is formed at the kernel clock, and a frame is
+                // applied later than it was received. Formed on a frame, the
+                // prior would be dated after frames still queued behind it,
+                // and their receipts would precede it. The drained-queue
+                // timer forms it instead: no received frame is then unapplied.
+                if signature.is_some() {
+                    return Ok(());
+                }
                 let initial = artifact.condition(engine.state(), &config.initial, &received)?;
                 engine.apply(Event::ObservedPrior {
                     initial: Box::new(initial),
