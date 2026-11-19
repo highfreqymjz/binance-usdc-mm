@@ -317,8 +317,10 @@ pub struct PublicCursor {
     /// certified from the retained identity window and needs external history.
     #[serde(default)]
     pub missing_native_sequences: std::collections::BTreeSet<u64>,
-    pub recent: std::collections::BTreeMap<String, String>,
-    pub order: std::collections::VecDeque<String>,
+    /// Persistent collections: Core copies its whole state for every
+    /// transaction, and these two hold the identity window of every source.
+    pub recent: imbl::OrdMap<String, String>,
+    pub order: imbl::Vector<String>,
 }
 pub const PUBLIC_IDENTITY_WINDOW: usize = 256;
 impl PublicCursor {

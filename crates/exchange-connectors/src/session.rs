@@ -45,6 +45,9 @@ pub struct Session {
     /// Kernel time of the last Shadow attempt to reactivate retained
     /// statistics (`observe_model`).
     reactivation_attempt_ns: std::cell::Cell<u64>,
+    artifact_hash: std::cell::RefCell<
+        Option<(std::sync::Arc<mm_core::joint::qvi_runtime::Artifact>, String)>,
+    >,
     /// Decisions that ended in ComputeDeadline (no proposal, no new risk).
     compute_deadlines: std::cell::Cell<u64>,
     /// Decision evaluations attempted, and those that produced a proposal.
@@ -344,6 +347,7 @@ impl Session {
             decision_shadow: false,
             shadow_proposal: RefCell::new(None),
             reactivation_attempt_ns: std::cell::Cell::new(0),
+            artifact_hash: std::cell::RefCell::new(None),
             compute_deadlines: std::cell::Cell::new(0),
             decisions: std::cell::Cell::new(0),
             proposals: std::cell::Cell::new(0),
@@ -1999,6 +2003,23 @@ impl Session {
     /// suffix and reactivate it only when that suffix contains no unresolved
     /// causal gap. This is a deterministic recovery path, not a time-based
     /// rewarm and not a reset to the release prior.
+    /// The installed artifact's hash, computed once per installed artifact:
+    /// reactivation is attempted every second while the posterior is frozen,
+    /// and hashing serializes the whole artifact.
+    fn artifact_hash(
+        &self,
+        artifact: &std::sync::Arc<mm_core::joint::qvi_runtime::Artifact>,
+    ) -> Result<String> {
+        let mut memo = self.artifact_hash.borrow_mut();
+        if let Some((held, hash)) = memo.as_ref()
+            && std::sync::Arc::ptr_eq(held, artifact)
+        {
+            return Ok(hash.clone());
+        }
+        let hash = mm_core::joint::controller::fingerprint(artifact)?;
+        *memo = Some((artifact.clone(), hash.clone()));
+        Ok(hash)
+    }
     fn reactivate_retained(&self, engine: &mut Engine, now_ns: u64) -> Result<bool> {
         if engine.state().model_fault.is_some() {
             return Ok(false);
@@ -2028,7 +2049,7 @@ impl Session {
             .continuous
             .clone()
             .ok_or("retained statistics lack installed artifact")?;
-        if mm_core::joint::controller::fingerprint(&artifact)? != retained.artifact_sha256 {
+        if self.artifact_hash(&artifact)? != retained.artifact_sha256 {
             return Err("retained statistics belong to another artifact".into());
         }
         let base_state_sequence = filtered.core_sequence;
