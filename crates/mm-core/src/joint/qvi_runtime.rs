@@ -13,6 +13,7 @@ use crate::{
     engine::{CommandStatus, State as EngineState},
 };
 use serde::{Deserialize, Serialize};
+use qvi::cell_enclosure::Interval;
 mod continuation_bound;
 pub mod residual;
 mod window;
@@ -854,7 +855,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 5;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 6;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1144,18 +1145,12 @@ impl JointExitPolicy<'_> {
     }
 }
 const EXIT_TAIL_SCOPE: &str = "joint exit tail stationary-single-branch scope unsupported";
-fn upper_add(a: f64, b: f64) -> f64 {
-    (a + b).next_up()
-}
-fn upper_mul(a: f64, b: f64) -> f64 {
-    (a * b).next_up()
-}
 impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         let compute = || {
             controller::fingerprint(&(
-                "joint-fixed-exit-v2",
+                "joint-fixed-exit-v3",
                 self.artifact.time_origin_ns,
                 self.kernel.version()?,
                 self.contract,
@@ -1219,10 +1214,16 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn stopped(&self, _time: f64, state: &JointPosterior) -> Result<bool> {
         self.resolved(state)
     }
-    fn terminal(&self, _time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
+    fn terminal(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
         if !self.resolved(state)? {
-            // A disposal still unresolved at its deadline has no certified
-            // value: nothing may be assumed about the remaining claim.
+            if time == self.contract.dispose_until
+                && self.contract.tail.is_some()
+                && let Some(proof) = FiniteJointProof::build(self, state)?
+            {
+                let interval = proof.disposal[proof.state_index(&self.kernel, state)?];
+                return window::enclosed_leaf(interval.lower, interval.upper)
+                    .ok_or_else(|| EXIT_TAIL_SCOPE.into());
+            }
             return Err(EXIT_TAIL_SCOPE.into());
         }
         // Wealth through liquidation is already in the same-K edge rewards.
@@ -1238,6 +1239,18 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
         remaining: f64,
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
+        self.actions_with_closure(time, remaining, state, None)
+    }
+}
+
+impl JointExitPolicy<'_> {
+    fn actions_with_closure(
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        closure: Option<&FiniteJointProof>,
+    ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
         let rule = self
             .contract
             .rules
@@ -1248,8 +1261,18 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
         let mut action = self
             .kernel
             .selected_action(time, remaining, state, &rule.action_id)?;
-        if let Some(proof) = FiniteJointProof::build(self, state)? {
-            action.local_error = Some(proof.local_error(self, state, &action, remaining)?);
+        if action.local_error.is_none() {
+            let owned;
+            let proof = match closure {
+                Some(shared) => Some(shared),
+                None => {
+                    owned = FiniteJointProof::build(self, state)?;
+                    owned.as_ref()
+                }
+            };
+            if let Some(proof) = proof {
+                action.local_error = proof.disposal_error(self, state, &action)?;
+            }
         }
         Ok(vec![action])
     }
@@ -1262,59 +1285,7 @@ struct FiniteJointProof {
     states: Vec<JointPosterior>,
     index: std::collections::BTreeMap<ExitKey, usize>,
     rows: Vec<std::collections::BTreeMap<String, super::belief_qvi::FiniteJointGeneratorRow>>,
-    maximum_rate: f64,
-    maximum_cash: f64,
-    maximum_jump_rate: f64,
-    absorption_time: f64,
-    exit_magnitude: f64,
-}
-#[derive(Clone, Copy)]
-struct Enclosure {
-    lo: f64,
-    hi: f64,
-}
-impl Enclosure {
-    fn point(x: f64) -> Self {
-        Self { lo: x, hi: x }
-    }
-    fn add(self, other: Self) -> Result<Self> {
-        let result = Self {
-            lo: (self.lo + other.lo).next_down(),
-            hi: (self.hi + other.hi).next_up(),
-        };
-        result.checked()
-    }
-    fn sub(self, other: Self) -> Result<Self> {
-        self.add(Self {
-            lo: -other.hi,
-            hi: -other.lo,
-        })
-    }
-    fn mul(self, other: Self) -> Result<Self> {
-        let p = [
-            self.lo * other.lo,
-            self.lo * other.hi,
-            self.hi * other.lo,
-            self.hi * other.hi,
-        ];
-        if p.iter().any(|x| !x.is_finite()) {
-            return Err("nonfinite finite-generator interval product".into());
-        }
-        Self {
-            lo: p.into_iter().fold(f64::INFINITY, f64::min).next_down(),
-            hi: p.into_iter().fold(f64::NEG_INFINITY, f64::max).next_up(),
-        }
-        .checked()
-    }
-    fn checked(self) -> Result<Self> {
-        if !self.lo.is_finite() || !self.hi.is_finite() || self.lo > self.hi {
-            return Err("nonfinite finite-generator enclosure".into());
-        }
-        Ok(self)
-    }
-    fn abs_upper(self) -> f64 {
-        self.lo.abs().max(self.hi.abs())
-    }
+    disposal: Vec<Interval>,
 }
 impl FiniteJointProof {
     fn canonical(
@@ -1345,25 +1316,6 @@ impl FiniteJointProof {
         Ok(Some(normalized))
     }
     fn build(policy: &JointExitPolicy<'_>, seed: &JointPosterior) -> Result<Option<Self>> {
-        Self::build_scoped(policy, seed, false)
-    }
-
-    /// The residual comparison switches rows on observation, and stops g at
-    /// the first resolved state. Do not lend this larger scope to the legacy
-    /// held-flow local-error proof, which assumes common flows and absorption
-    /// in the uncontrolled rows as well.
-    fn build_for_residual(
-        policy: &JointExitPolicy<'_>,
-        seed: &JointPosterior,
-    ) -> Result<Option<Self>> {
-        Self::build_scoped(policy, seed, true)
-    }
-
-    fn build_scoped(
-        policy: &JointExitPolicy<'_>,
-        seed: &JointPosterior,
-        stopped_residual: bool,
-    ) -> Result<Option<Self>> {
         let kernel = &policy.kernel;
         if policy
             .artifact
@@ -1389,10 +1341,6 @@ impl FiniteJointProof {
         let mut rows = Vec::new();
         let mut position = 0;
         let mut count = 0_usize;
-        let mut maximum_rate = 0.0_f64;
-        let mut maximum_cash = 0.0_f64;
-        let mut maximum_jump_rate = 0.0_f64;
-        let mut flow_set: Option<Vec<String>> = None;
         while position < states.len() {
             let source = states[position].clone();
             let mut flows: Vec<_> = kernel.model.modes[source.known_mode]
@@ -1401,27 +1349,17 @@ impl FiniteJointProof {
                 .map(|f| f.id.clone())
                 .collect();
             flows.sort();
-            if stopped_residual {
-                if flows.is_empty() {
-                    return Ok(None);
-                }
-                if flows.len() > runtime.options.maximum_actions {
-                    return Err(format!("{}: finite residual rows", qvi::COMPUTE_DEADLINE).into());
-                }
-            } else {
-                if flow_set.as_ref().is_some_and(|set| *set != flows) {
-                    return Ok(None);
-                }
-                flow_set.get_or_insert(flows.clone());
+            if flows.is_empty() {
+                return Ok(None);
+            }
+            if flows.len() > runtime.options.maximum_actions {
+                return Err(qvi::COMPUTE_DEADLINE.into());
             }
             let mut source_rows = std::collections::BTreeMap::new();
             for flow in flows {
                 let Some(row) = kernel.finite_generator_row(&source, &flow)? else {
                     return Ok(None);
                 };
-                let mut rate_sum = 0.0;
-                let mut jump_sum = 0.0;
-                maximum_cash = maximum_cash.max(row.operating_rate.abs());
                 for edge in &row.rates {
                     let Some(next) = Self::canonical(kernel, &edge.state)? else {
                         return Ok(None);
@@ -1439,8 +1377,6 @@ impl FiniteJointProof {
                         index.insert(key, states.len());
                         states.push(next);
                     }
-                    rate_sum = upper_add(rate_sum, edge.rate);
-                    jump_sum = upper_add(jump_sum, upper_mul(edge.rate, edge.reward.abs()));
                     count = count.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
                     if count > runtime.options.maximum_outcomes {
                         return Err(
@@ -1448,155 +1384,139 @@ impl FiniteJointProof {
                         );
                     }
                 }
-                maximum_rate = maximum_rate.max(rate_sum);
-                maximum_jump_rate = maximum_jump_rate.max(jump_sum);
                 source_rows.insert(flow, row);
             }
             rows.push(source_rows);
             position += 1;
         }
-        if !maximum_rate.is_finite() || !maximum_jump_rate.is_finite() {
-            return Err("nonfinite finite-generator rate bound".into());
-        }
-        let mut resolved = Vec::new();
-        let mut exit_flows = Vec::new();
-        let mut selected = None;
-        for (state, row) in states.iter().zip(&rows) {
-            let flat = policy.resolved(state)?;
-            resolved.push(flat);
-            if flat {
-                // The operating process may continue in a resolved mode. In
-                // the residual scope only g stops there, and earns zero from
-                // that stopping time onward. Keep the old local-error domain.
-                if !stopped_residual
-                    && row
-                        .values()
-                        .any(|r| r.operating_rate != 0.0 || !r.rates.is_empty())
-                {
-                    return Ok(None);
-                }
-                exit_flows.push(None);
+        // Embedded jump chain of the actual fixed g. Resolved states have
+        // zero continuation even if the operating process has outgoing rows.
+        let zero = Interval::point(0.0);
+        let mut transition = Vec::with_capacity(states.len());
+        let mut reward = Vec::with_capacity(states.len());
+        let mut live = Vec::with_capacity(states.len());
+        let mut tail_edges = 0usize;
+        for (state, rows) in states.iter().zip(&rows) {
+            if policy.resolved(state)? {
+                transition.push(Vec::new());
+                reward.push(zero);
+                live.push(zero);
                 continue;
+            }
+            let Some(tail) = &policy.contract.tail else {
+                return Ok(None);
+            };
+            if states.len() > tail.maximum_states {
+                return Err(qvi::COMPUTE_DEADLINE.into());
             }
             let Some(rule) = policy
                 .contract
                 .rules
                 .iter()
-                .find(|r| r.mode == state.known_mode)
+                .find(|rule| rule.mode == state.known_mode)
             else {
-                if stopped_residual {
-                    return Ok(None);
-                }
-                return Err("finite generator lacks fixed disposal rule".into());
+                return Ok(None);
             };
-            let id = rule.action_id.as_str();
-            if stopped_residual {
-                if policy.contract.tail.is_none() || !row.contains_key(id) {
-                    return Ok(None);
-                }
-            } else {
-                if selected.is_some_and(|old| old != id) {
-                    return Ok(None);
-                }
-                selected.get_or_insert(id);
+            let Some(row) = rows.get(&rule.action_id) else {
+                return Ok(None);
+            };
+            policy.check_action(state, &rule.action_id)?;
+            tail_edges = tail_edges
+                .checked_add(row.rates.len())
+                .ok_or(qvi::COMPUTE_DEADLINE)?;
+            if tail_edges > tail.maximum_outcomes {
+                return Err(qvi::COMPUTE_DEADLINE.into());
             }
-            exit_flows.push(Some(id));
-        }
-        let absorption_time = if resolved.iter().all(|x| *x) {
-            0.0
-        } else {
-            if maximum_rate == 0.0 || (stopped_residual && !resolved.iter().any(|x| *x)) {
+            let hazard = row
+                .rates
+                .iter()
+                .try_fold(zero, |sum, edge| sum.add(Interval::point(edge.rate)))?;
+            if hazard.lower <= 0.0 {
                 return Ok(None);
             }
-            let mut transitions: Vec<Vec<(usize, f64)>> = Vec::new();
-            for (i, flow) in exit_flows.into_iter().enumerate() {
-                let Some(id) = flow else {
-                    transitions.push(vec![]);
-                    continue;
+            let mut cash = Interval::point(row.operating_rate).div_positive(hazard)?;
+            let mut successors = Vec::with_capacity(row.rates.len());
+            for edge in &row.rates {
+                let Some(next) = Self::canonical(kernel, &edge.state)? else {
+                    return Ok(None);
                 };
-                let row = rows[i].get(id).ok_or("finite disposal flow absent")?;
-                let mut probabilities = std::collections::BTreeMap::<usize, Enclosure>::new();
-                let mut sum = Enclosure::point(0.0);
-                for edge in &row.rates {
-                    let next =
-                        Self::canonical(kernel, &edge.state)?.ok_or("finite closure lost")?;
-                    let destination = index[&kernel.state_key(0.0, &next)?];
-                    let ratio = edge.rate / maximum_rate;
-                    let p = Enclosure {
-                        lo: ratio.next_down().max(0.0),
-                        hi: ratio.next_up(),
-                    };
-                    sum = sum.add(p)?;
-                    let current = probabilities
-                        .entry(destination)
-                        .or_insert(Enclosure::point(0.0));
-                    *current = current.add(p)?;
-                }
-                let silence = Enclosure::point(1.0).sub(sum)?;
-                // The denominator is an outward upper rate sum, so the exact
-                // silent probability is nonnegative despite interval slack.
-                let current = probabilities.entry(i).or_insert(Enclosure::point(0.0));
-                *current = current.add(Enclosure {
-                    lo: silence.lo.max(0.0),
-                    hi: silence.hi.max(0.0),
-                })?;
-                transitions.push(probabilities.into_iter().map(|(j, p)| (j, p.hi)).collect());
+                let at = *index
+                    .get(&kernel.state_key(0.0, &next)?)
+                    .ok_or("fixed disposal escaped closure")?;
+                let mut probability = Interval::point(edge.rate).div_positive(hazard)?;
+                probability.lower = probability.lower.max(0.0);
+                probability.upper = probability.upper.min(1.0);
+                cash = cash.add(probability.mul(Interval::point(edge.reward))?)?;
+                successors.push((at, probability));
             }
-            let iterations = policy
-                .contract
-                .tail
-                .as_ref()
-                .map_or(runtime.propagation.maximum_steps, |t| t.maximum_iterations);
-            let mut survival: Vec<f64> = resolved
-                .iter()
-                .map(|flat| if *flat { 0.0 } else { 1.0 })
-                .collect();
-            let mut accumulated = 0.0;
-            let mut result = None;
-            for _ in 0..iterations {
-                accumulated = upper_add(accumulated, survival.iter().copied().fold(0.0, f64::max));
-                survival = transitions
-                    .iter()
-                    .map(|row| {
-                        row.iter().fold(0.0, |sum, (j, p)| {
-                            upper_add(sum, upper_mul(*p, survival[*j]))
-                        })
-                    })
-                    .collect();
-                let q = survival.iter().copied().fold(0.0, f64::max);
-                if !q.is_finite() || !accumulated.is_finite() {
-                    return Err("nonfinite finite-generator absorption bound".into());
-                }
-                if q < 1.0 {
-                    let denominator = (1.0 - q).next_down();
-                    if denominator > 0.0 {
-                        let steps = (accumulated / denominator).next_up();
-                        let seconds = (steps / maximum_rate).next_up();
-                        if seconds.is_finite() {
-                            result = Some(seconds);
-                            break;
-                        }
-                    }
-                }
-            }
-            let Some(bound) = result else {
-                return Err(format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-            };
-            bound
-        };
-        let exit_magnitude = upper_mul(upper_add(maximum_cash, maximum_jump_rate), absorption_time);
-        if !exit_magnitude.is_finite() {
-            return Err("nonfinite finite-generator exit envelope".into());
+            transition.push(successors);
+            reward.push(cash);
+            live.push(Interval::point(1.0));
         }
+        let disposal = if live.iter().all(|p| *p == zero) {
+            vec![zero; states.len()]
+        } else {
+            let tail = policy.contract.tail.as_ref().ok_or(EXIT_TAIL_SCOPE)?;
+            // After n jumps, V = b_n + P^n V. Once ||P^n||∞ < 1, all
+            // live states settle a.s. with finite expected jump count and
+            // (finite domain and positive holding rates) integrable wealth.
+            let advance = |initial: &[Interval], values: &[Interval]| -> Result<Vec<Interval>> {
+                transition
+                    .iter()
+                    .zip(initial)
+                    .map(|(edges, start)| {
+                        edges
+                            .iter()
+                            .try_fold(*start, |acc, (at, p)| acc.add(p.mul(values[*at])?))
+                    })
+                    .collect()
+            };
+            let zeros = vec![zero; states.len()];
+            let mut partial = zeros.clone();
+            let mut bounds: Option<Vec<Interval>> = None;
+            for _ in 0..tail.maximum_iterations {
+                partial = advance(&reward, &partial)?;
+                live = advance(&zeros, &live)?;
+                for survival in &mut live {
+                    survival.lower = survival.lower.max(0.0);
+                    survival.upper = survival.upper.min(1.0);
+                }
+                let q = live.iter().map(|p| p.upper).fold(0.0, f64::max);
+                let gap = Interval::point(1.0).sub(Interval::point(q))?;
+                if gap.lower <= 0.0 {
+                    continue;
+                }
+                let lo = partial.iter().map(|v| v.lower).fold(0.0, f64::min);
+                let hi = partial.iter().map(|v| v.upper).fold(0.0, f64::max);
+                let uniform = Interval {
+                    lower: lo,
+                    upper: hi,
+                }
+                .div_positive(gap)?;
+                let mut values = Vec::with_capacity(states.len());
+                let mut narrow = true;
+                for (i, (sum, survival)) in partial.iter().zip(&live).enumerate() {
+                    let mut v = sum.add(survival.mul(uniform)?)?;
+                    if let Some(previous) = &bounds {
+                        v.lower = v.lower.max(previous[i].lower);
+                        v.upper = v.upper.min(previous[i].upper);
+                    }
+                    v.validate()?;
+                    narrow &= v.upper - v.lower <= tail.absolute_tolerance;
+                    values.push(v);
+                }
+                bounds = Some(values);
+                if narrow {
+                    break;
+                }
+            }
+            bounds.ok_or(qvi::COMPUTE_DEADLINE)?
+        };
         Ok(Some(Self {
             states,
             index,
             rows,
-            maximum_rate,
-            maximum_cash,
-            maximum_jump_rate,
-            absorption_time,
-            exit_magnitude,
+            disposal,
         }))
     }
     fn lookup_state(
@@ -1616,105 +1536,27 @@ impl FiniteJointProof {
         self.lookup_state(kernel, state)?
             .ok_or(qvi::OUTSIDE_SUPPORT.into())
     }
-    /// exp(x)-1-x, upper bounded by a positive Taylor sum and geometric tail.
-    /// x <= 2 since Euler positivity requires Lambda*h <= 1.
-    fn exponential_defect(x: f64) -> Result<f64> {
-        if x == 0.0 {
-            return Ok(0.0);
-        }
-        if !x.is_finite() || x < 0.0 || x > 2.0 {
-            return Err("finite-generator Euler step exceeds positive scope".into());
-        }
-        let mut term = (upper_mul(x, x) / 2.0).next_up();
-        let mut sum = term;
-        for k in 3..=32 {
-            term = (upper_mul(term, x) / (k as f64)).next_up();
-            sum = upper_add(sum, term);
-        }
-        let next = (upper_mul(term, x) / 33.0).next_up();
-        let ratio = (x / 34.0).next_up();
-        let denominator = (1.0 - ratio).next_down();
-        let result = upper_add(sum, (next / denominator).next_up());
-        if !result.is_finite() {
-            return Err("nonfinite exponential remainder".into());
-        }
-        Ok(result)
-    }
-    fn local_error(
+    /// The same fixed g continues at every receipt and timer. By the
+    /// stopping identity its exact one-step value is V_g(source), regardless
+    /// of how many first-arrival time bins the numerical row uses.
+    fn disposal_error(
         &self,
         policy: &JointExitPolicy<'_>,
-        state: &JointPosterior,
+        source: &JointPosterior,
         action: &qvi::SparseAction<JointPosterior>,
-        horizon: f64,
-    ) -> Result<f64> {
+    ) -> Result<Option<f64>> {
         let kernel = &policy.kernel;
-        let source = self.state_index(kernel, state)?;
-        let row = self.rows[source]
-            .get(&action.id)
-            .ok_or("finite generator action absent")?;
-        let dt = action
-            .outcomes
-            .first()
-            .ok_or("empty finite generator action")?
-            .duration;
-        if dt <= 0.0 || action.outcomes.iter().any(|o| o.duration != dt) {
-            return Err("finite generator requires one positive held-flow duration".into());
-        }
-        let rate_h = upper_mul(self.maximum_rate, dt);
-        if rate_h > 1.0 {
-            return Err("finite-generator Euler positivity violated".into());
-        }
-        let magnitude = upper_add(
-            self.exit_magnitude,
-            upper_mul(
-                upper_add(self.maximum_cash, self.maximum_jump_rate),
-                horizon.max(0.0),
-            ),
-        );
-        let transition = upper_mul(magnitude, Self::exponential_defect(upper_mul(2.0, rate_h))?);
-        let integration = upper_mul(
-            upper_mul(self.maximum_rate, upper_mul(dt, dt)),
-            upper_add(upper_mul(3.0, self.maximum_cash), self.maximum_jump_rate),
-        );
-        let mut ideal = vec![Enclosure::point(0.0); self.states.len()];
-        ideal[source] = Enclosure::point(1.0);
-        let mut jump = Enclosure::point(0.0);
-        for edge in &row.rates {
-            let destination = self.state_index(kernel, &edge.state)?;
-            let p = Enclosure::point(edge.rate).mul(Enclosure::point(dt))?;
-            ideal[source] = ideal[source].sub(p)?;
-            ideal[destination] = ideal[destination].add(p)?;
-            jump = jump.add(p.mul(Enclosure::point(edge.reward))?)?;
-        }
-        // The continuous leg precedes the endpoint point event. Charge the
-        // source operating rate on every outcome of this finite split.
-        let reward = jump.add(Enclosure::point(dt).mul(Enclosure::point(row.operating_rate))?)?;
-        let total: f64 = action.outcomes.iter().map(|o| o.probability).sum();
-        if !total.is_finite() || total <= 0.0 {
-            return Err("invalid finite operator mass".into());
-        }
-        let mut actual = vec![Enclosure::point(0.0); self.states.len()];
-        let mut actual_reward = Enclosure::point(0.0);
+        let weights = qvi::SparseWeights::new(&action.outcomes)?;
+        let mut mesh = Interval::point(0.0);
         for outcome in &action.outcomes {
-            let destination = self.state_index(kernel, &outcome.state)?;
-            // Same rounded normalization as solve_sparse/validate_sparse.
-            let mass = Enclosure::point(outcome.probability / total);
-            actual[destination] = actual[destination].add(mass)?;
-            actual_reward = actual_reward.add(mass.mul(Enclosure::point(outcome.reward))?)?;
+            let Some(at) = self.lookup_state(kernel, &outcome.state)? else {
+                return Ok(None);
+            };
+            let wealth = Interval::point(outcome.reward).add(self.disposal[at])?;
+            mesh = mesh.add(weights.mass_bounds(outcome.probability).mul(wealth)?)?;
         }
-        let mut probability_error = 0.0;
-        for (a, b) in actual.iter().zip(ideal) {
-            probability_error = upper_add(probability_error, a.sub(b)?.abs_upper());
-        }
-        let rounding = upper_add(
-            upper_mul(magnitude, probability_error),
-            actual_reward.sub(reward)?.abs_upper(),
-        );
-        let result = upper_add(upper_add(transition, integration), rounding);
-        if !result.is_finite() {
-            return Err("nonfinite finite-generator operator bound".into());
-        }
-        Ok(result)
+        let defect = self.disposal[self.state_index(kernel, source)?].sub(mesh)?;
+        Ok(Some(defect.lower.abs().max(defect.upper.abs())))
     }
 }
 impl Artifact {

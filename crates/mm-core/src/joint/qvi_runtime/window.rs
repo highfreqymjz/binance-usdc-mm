@@ -269,7 +269,14 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
         if time >= self.business_end() {
-            return qvi::SparseInformationModel::actions(&self.exit(), time, remaining, state);
+            let closure = self
+                .bound
+                .as_ref()
+                .and_then(|bounds| bounds.finite)
+                .map(|proof| proof.graph());
+            return self
+                .exit()
+                .actions_with_closure(time, remaining, state, closure);
         }
         let remaining = remaining.min(self.business_end() - time);
         let kernel = self.kernel();

@@ -9,7 +9,7 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v3";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v4";
 
 /// The constant-row stopped law, evaluated on rates extracted from the same K.
 /// The waiting cost stops at the event (it is not charged for the entire mesh bin).

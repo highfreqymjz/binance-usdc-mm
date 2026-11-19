@@ -5330,7 +5330,13 @@ impl JointKernel<'_> {
     ) -> Result<Option<FiniteJointGeneratorRow>> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, state)?;
-        if self.model.hidden_states != 1 || state.branches.len() != 1 {
+        use qvi::cell_enclosure::Interval;
+        if self.model.hidden_states != 1
+            || state.branches.len() != 1
+            || !self.observation.clock_axes.is_empty()
+            || self.law.path_risk.is_some()
+            || !self.model.risk_budgets.is_empty()
+        {
             return Ok(None);
         }
         let branch = &state.branches[0];
@@ -5348,20 +5354,9 @@ impl JointKernel<'_> {
         self.observation.axes(self.model, state)?;
         let f = self.model.joint_flow(&branch.state, flow)?;
         if f.scheduled.is_some()
-            || f.drift
-                .iter()
-                .chain(&f.variance)
-                .chain(&f.wealth_rate)
-                .chain(f.hidden_rates.iter().flatten())
-                .chain(f.hidden_wealth.iter().flatten())
-                .chain(
-                    f.observations
-                        .iter()
-                        .flat_map(|m| m.kernel.iter().flatten().chain(m.wealth.iter().flatten())),
-                )
-                .any(|field| {
-                    !field.nonlinear.is_empty() || field.coefficients.iter().any(|c| *c != 0.0)
-                })
+            || f.drift.iter().chain(&f.variance).any(|field| {
+                !field.nonlinear.is_empty() || field.coefficients.iter().any(|c| *c != 0.0)
+            })
             || f.factors.iter().any(|factor| {
                 !factor.variance.nonlinear.is_empty()
                     || factor.variance.coefficients.iter().any(|c| *c != 0.0)
@@ -5381,6 +5376,27 @@ impl JointKernel<'_> {
                 return Ok(None);
             }
         }
+        // Between arrivals the physical coordinates are stationary. Rates and
+        // cash may depend on the queue or price. A singleton enclosure at the
+        // actual state must agree with K's evaluation on that same state.
+        let point: Vec<_> = branch
+            .state
+            .coordinates
+            .iter()
+            .copied()
+            .map(Interval::point)
+            .collect();
+        let exact_field = |field: &Affine| -> Result<Option<f64>> {
+            let value = field.at(&branch.state.coordinates)?;
+            Ok(
+                matches!(field.enclose(&point)?, enclosure::FieldEnclosure::Known(i)
+                if i == Interval::point(value))
+                .then_some(value),
+            )
+        };
+        let Some(operating_rate) = exact_field(&f.wealth_rate[0])? else {
+            return Ok(None);
+        };
         // hidden_states=1 eliminates all off-diagonal hidden transitions.
         // No pending record means phase and delivery hazards are absent.
         let mut labels = std::collections::BTreeSet::new();
@@ -5400,7 +5416,10 @@ impl JointKernel<'_> {
             {
                 continue;
             }
-            let rate = nonnegative_joint(mark.kernel[0][0].at(&branch.state.coordinates)?)?;
+            let Some(rate) = exact_field(&mark.kernel[0][0])? else {
+                return Ok(None);
+            };
+            let rate = nonnegative_joint(rate)?;
             let physical =
                 self.law.events.iter().any(|e| {
                     e.mode == branch.state.mode && e.flow == flow && e.label == mark.label
@@ -5418,30 +5437,48 @@ impl JointKernel<'_> {
             if rate == 0.0 {
                 continue;
             }
-            // Only the identity coordinate reset is certified. A coincident
-            // floating result does not establish an exact reset contract.
-            if mark.reset.scale.iter().any(|v| *v != 1.0)
-                || mark.reset.shift.iter().any(|v| *v != 0.0)
-                || mark.reset.couplings.iter().flatten().any(|v| *v != 0.0)
-            {
-                return Ok(None);
-            }
+            // Verify the true affine image, including cross-axis terms. A
+            // rounded point coinciding with a closure node is insufficient.
+            let image = mark.reset.enclose(&point)?;
             let mut next = state.clone();
             let physical = &mut next.branches[0];
             physical.state = mark.reset.apply(&branch.state)?;
-            physical.transform_covariance(&mark.reset)?;
-            transport_other_orders(self.law, branch.state.mode, flow, &mark.label, physical)?;
-            next.known_mode = physical.state.mode;
-            next.known_coordinates = physical.state.coordinates.clone();
-            next.known_order_keys = physical.order_keys.clone();
-            next.known_commands = physical.commands.clone();
-            self.refresh_known_quote_edges(state, &mut next)?;
-            if next.known_coordinates != next.branches[0].state.coordinates
-                || next.known_coordinates != state.known_coordinates
+            if image
+                .coordinates
+                .iter()
+                .zip(&physical.state.coordinates)
+                .any(|(bounds, x)| *bounds != Interval::point(*x))
             {
                 return Ok(None);
             }
-            let reward = mark.wealth[0][0].at(&branch.state.coordinates)?;
+            physical.transform_covariance(&mark.reset)?;
+            transport_other_orders(self.law, branch.state.mode, flow, &mark.label, physical)?;
+            // Derive the observable projection through the same receipt rule
+            // used in prediction. Never copy hidden state to the controller.
+            match update_known_other(
+                self.model,
+                self.law,
+                &mut next,
+                flow,
+                observed_joint_label(&mark.label),
+                &[],
+            ) {
+                Ok(()) => {}
+                Err(reason) if reason == AMBIGUOUS_OTHER_PROJECTION => return Ok(None),
+                Err(reason) => return Err(reason),
+            }
+            self.refresh_known_quote_edges(state, &mut next)?;
+            let physical = &next.branches[0];
+            if next.known_coordinates != physical.state.coordinates
+                || next.known_mode != physical.state.mode
+                || next.known_order_keys != physical.order_keys
+                || next.known_commands != physical.commands
+            {
+                return Ok(None);
+            }
+            let Some(reward) = exact_field(&mark.wealth[0][0])? else {
+                return Ok(None);
+            };
             next.branches[0].accrued_wealth += reward;
             next.branches[0].physical_path_reset(
                 self.law,
@@ -5466,7 +5503,7 @@ impl JointKernel<'_> {
             return Ok(None);
         }
         Ok(Some(FiniteJointGeneratorRow {
-            operating_rate: f.wealth_rate[0].at(&branch.state.coordinates)?,
+            operating_rate,
             rates,
         }))
     }

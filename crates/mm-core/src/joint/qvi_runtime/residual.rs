@@ -8,9 +8,8 @@
 //! Taking that hull over all rows therefore covers even randomized, history-
 //! dependent switching, not just the best policy holding one flow throughout.
 //! A review/switch has no reward or reset on this domain; impulses are excluded.
-//! For g, apply the same identity to the stationary H(T) up to absorption. The
-//! uniform E[τ] bound and bounded residuals justify passing to that stopping
-//! time. The resolved boundary discrepancy and disposal drift are separate.
+//! At T use the signed wealth interval of the fixed disposal jump chain
+//! through absorption, conditional on the actual reachable state.
 
 use super::{Artifact, Feature, FiniteJointProof, JointExitPolicy, JointPosterior};
 use crate::Result;
@@ -200,11 +199,6 @@ struct FiniteResidualDomain<'a> {
     seconds: Interval,
 }
 
-struct DisposalLedger {
-    boundary: Interval,
-    tail: Interval,
-}
-
 impl<'a> FiniteResidualDomain<'a> {
     fn build(artifact: &'a Artifact, start_ns: u64, root: &JointPosterior) -> Verification<Self> {
         if start_ns >= artifact.expires_ns {
@@ -263,7 +257,7 @@ impl<'a> FiniteResidualDomain<'a> {
         if !policy.resolved(root)? && policy.contract.tail.is_none() {
             return Ok(Err(Unavailable::MissingDisposalTail));
         }
-        let Some(graph) = FiniteJointProof::build_for_residual(&policy, root)? else {
+        let Some(graph) = FiniteJointProof::build(&policy, root)? else {
             return Ok(Err(Unavailable::UnsupportedDomain));
         };
 
@@ -279,61 +273,6 @@ impl<'a> FiniteResidualDomain<'a> {
             start_time: root.time,
             terminal_time: runtime.options.end,
             seconds,
-        }))
-    }
-
-    fn disposal_ledger(&self, at_terminal: &BTreeMap<usize, f64>) -> Verification<DisposalLedger> {
-        let mut boundary = None;
-        let mut tail_rate = None;
-        for state in &self.graph.states {
-            if self.policy.resolved(state)? {
-                // g stops with zero further incremental wealth once resolved.
-                hull(
-                    &mut boundary,
-                    Interval::point(-value_at(at_terminal, state).lower),
-                );
-                continue;
-            }
-            if self.policy.contract.tail.is_none() {
-                return Ok(Err(Unavailable::MissingDisposalTail));
-            }
-            let rule = self
-                .policy
-                .contract
-                .rules
-                .iter()
-                .find(|r| r.mode == state.known_mode)
-                .ok_or("fixed residual disposal rule missing")?;
-            self.policy.check_action(state, &rule.action_id)?;
-            let Some(rate) = residual_rate(
-                &self.policy,
-                &self.kernel_version,
-                state,
-                &rule.action_id,
-                &|next| {
-                    self.graph.state_index(&self.policy.kernel, next)?;
-                    Ok(Some(JointPotentialAtState {
-                        value: value_at(at_terminal, next),
-                        time_derivative: Interval::point(0.0),
-                    }))
-                },
-            )?
-            else {
-                return Ok(Err(Unavailable::UnsupportedDomain));
-            };
-            hull(&mut tail_rate, rate);
-        }
-        let boundary = boundary.ok_or("finite residual closure has no resolved state")?;
-        let residual_rate = tail_rate.unwrap_or(Interval::point(0.0));
-        // If the residual is negative, the upper bound on E[τ] cannot be
-        // multiplied into its upper endpoint as if it were a lower bound.
-        let tail = residual_rate.mul(Interval {
-            lower: 0.0,
-            upper: self.graph.absorption_time,
-        })?;
-        Ok(Ok(DisposalLedger {
-            boundary,
-            tail,
         }))
     }
 
@@ -430,10 +369,11 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
             Ok(rates) => rates,
             Err(reason) => return Ok(Err(reason)),
         };
-        let disposal = match domain.disposal_ledger(&zero)? {
-            Ok(ledger) => ledger.boundary.add(ledger.tail)?,
-            Err(reason) => return Ok(Err(reason)),
-        };
+        let mut hull_g = None;
+        for &value in &domain.graph.disposal {
+            hull(&mut hull_g, value);
+        }
+        let disposal = hull_g.ok_or("empty fixed disposal closure")?;
         let root_value = operating_rate.mul(domain.seconds)?.add(disposal)?;
         Ok(Ok(Self {
             domain,
@@ -441,6 +381,10 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
             disposal,
             root_value,
         }))
+    }
+
+    pub(super) fn graph(&self) -> &FiniteJointProof {
+        &self.domain.graph
     }
 
     pub(super) fn root_value(&self) -> Interval {
@@ -515,20 +459,18 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
             || terminal != self.domain.terminal_time
             || time < self.domain.start_time
             || time != state.time
-            || self
-                .domain
-                .graph
-                .lookup_state(&self.domain.policy.kernel, state)?
-                .is_none()
         {
             return Ok(None);
         }
+        let Some(at) = self
+            .domain
+            .graph
+            .lookup_state(&self.domain.policy.kernel, state)?
+        else {
+            return Ok(None);
+        };
         if time >= terminal {
-            return Ok(Some(if self.domain.policy.resolved(state)? {
-                Interval::point(0.0)
-            } else {
-                self.disposal
-            }));
+            return Ok(Some(self.domain.graph.disposal[at]));
         }
         let remaining = Interval::point(terminal).sub(Interval::point(time))?;
         Ok(Some(
