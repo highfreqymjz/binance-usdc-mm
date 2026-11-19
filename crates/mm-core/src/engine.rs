@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 29;
+pub const STATE_VERSION: u32 = 36;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -5705,10 +5705,10 @@ impl Engine {
         // A state checkpoint does not contain the history of outstanding learning
         // labels. Reconstruct it from the complete canonical chain before the
         // sink is allowed to append any recovered records.
-        if crate::journal::gap(&self.path)?.is_some() {
-            return Err("learning recovery requires the complete canonical WAL".into());
-        }
-        let mut audit_reader = Journal::reader(&self.path, self.journal.maximum_record_bytes())?;
+        let path = &self.path;
+        let maximum = self.journal.maximum_record_bytes();
+        let open = || Journal::learning_reader(path, maximum, from.is_some());
+        let mut audit_reader = open()?;
         let mut audit = Replay::scratch();
         let mut reconstructed = Vec::new();
         let mut cursor_verified = from.is_none();
@@ -5785,7 +5785,7 @@ impl Engine {
         if !cursor_verified || audit_reader.head() != self.journal.head() {
             return Err("learning recovery did not verify the complete canonical WAL".into());
         }
-        let mut reader = Journal::reader(&self.path, self.journal.maximum_record_bytes())?;
+        let mut reader = open()?;
         let mut replay = Replay::scratch();
         let mut verified = from.is_none();
         let mut batch = Vec::new();

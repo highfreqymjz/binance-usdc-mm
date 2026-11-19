@@ -8,15 +8,14 @@
 //! Taking that hull over all rows therefore covers even randomized, history-
 //! dependent switching, not just the best policy holding one flow throughout.
 //! A review/switch has no reward or reset on this domain; impulses are excluded.
-//! For g, apply the same identity to the stationary H(T) up to absorption. The
-//! uniform E[τ] bound and bounded residuals justify passing to that stopping
-//! time. The resolved boundary discrepancy and disposal drift are separate.
+//! At T use the signed wealth interval of the fixed disposal jump chain
+//! through absorption, conditional on the actual reachable state.
 
 use super::{Artifact, Feature, FiniteJointProof, JointExitPolicy, JointPosterior};
 use crate::Result;
 use crate::joint::belief_qvi::{JointGeneratorOnPotential, JointPotentialAtState};
 use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
@@ -59,138 +58,6 @@ fn residual_rate(
 
 type Verification<T> = Result<std::result::Result<T, Unavailable>>;
 
-/// Pathwise zero incremental wealth in the model's flat no-new-risk
-/// subproblem, not an upper on Q with unrestricted continuation. This
-/// argument is structural: public marks, unobserved theta transitions and
-/// coordinate motion need no rate/first-arrival approximation when none can
-/// change exposure, produce a claim or move wealth.
-pub(super) struct FlatSafeClosure {
-    #[expect(
-        dead_code,
-        reason = "#110: the online held-flow closure has no consumer wired yet"
-    )]
-    online_flows: Option<BTreeSet<String>>,
-    modes: usize,
-}
-
-impl FlatSafeClosure {
-    pub(super) fn verify(
-        policy: &JointExitPolicy<'_>,
-        rooted: &JointPosterior,
-    ) -> Verification<Self> {
-        use super::super::{belief_qvi::Affine, parametric::SideState};
-
-        let artifact = policy.artifact;
-        let kernel = &policy.kernel;
-        let runtime = &artifact.joint;
-        if kernel.law.path_risk.is_some()
-            || !kernel.model.risk_budgets.is_empty()
-            || !policy.resolved(rooted)?
-            || rooted.branches.iter().any(|b| !b.pending.is_empty())
-        {
-            return Ok(Err(Unavailable::UnsupportedDomain));
-        }
-        kernel.validate_state(rooted.time, rooted)?;
-        // JointMarkWealth is inventory × price change; the catalog check
-        // below makes it exactly zero on every physical branch (not a
-        // martingale or diffusion-accuracy claim).
-
-        let zero = |f: &Affine| {
-            f.intercept == 0.0 && f.nonlinear.is_empty() && f.coefficients.iter().all(|&c| c == 0.0)
-        };
-        let mut pending: Vec<_> = std::iter::once(rooted.known_mode)
-            .chain(rooted.branches.iter().map(|b| b.state.mode))
-            .collect();
-        let mut seen = BTreeSet::new();
-        let mut common_flows = None;
-        let mut online_closed = true;
-        let mut outcomes = 0usize;
-        while let Some(index) = pending.pop() {
-            if !seen.insert(index) {
-                continue;
-            }
-            let mode = kernel.model.modes.get(index).ok_or(super::qvi::OUTSIDE_SUPPORT)?;
-            if seen.len() > runtime.options.maximum_states
-                || mode.flows.len().saturating_add(mode.interventions.len())
-                    > runtime.options.maximum_actions
-            {
-                return Err(super::qvi::COMPUTE_DEADLINE.into());
-            }
-            let law = kernel.law;
-            let physical = law.catalog.get(index).ok_or(super::qvi::OUTSIDE_SUPPORT)?;
-            if physical.inventory_lots != 0
-                || !physical.commands.is_empty()
-                || physical.sides.iter().any(|(_, s)| !matches!(s, SideState::Empty))
-                || law.events.iter().any(|event| event.mode == index)
-                || law.command_activations.iter().any(|event| event.mode == index)
-                || law.local_execution.iter().any(|event| event.mode == index)
-                || !mode.terminal.iter().all(zero)
-                || mode.resolved_boundary.as_ref().is_some_and(|values| !values.iter().all(zero))
-            {
-                return Ok(Err(Unavailable::UnsupportedDomain));
-            }
-            for impulse in &mode.interventions {
-                // Only remove genuinely risk-adding impulses, which the
-                // online rooted controller refuses at every future decision.
-                if !artifact.adds_risk_offline(index, &impulse.id)? {
-                    return Ok(Err(Unavailable::IncompleteSafePolicyScope));
-                }
-            }
-            let mut flows = BTreeSet::new();
-            for flow in &mode.flows {
-                if !flow.plan.commands.is_empty()
-                    || artifact.execution.as_ref().is_some_and(|execution| {
-                        execution.templates.iter().any(|t| t.mode == index && t.action_id == flow.id)
-                    })
-                    || law.interventions.iter().any(|a| a.mode == index && a.action == flow.id)
-                    || !flow.wealth_rate.iter().all(zero)
-                    || !flow.hidden_wealth.iter().flatten().all(zero)
-                {
-                    return Ok(Err(Unavailable::UnsupportedDomain));
-                }
-                flows.insert(flow.id.clone());
-                for mark in flow.observations.iter().chain(
-                    flow.scheduled.iter().flat_map(|scheduled| scheduled.observations.iter()),
-                ) {
-                    outcomes = outcomes.checked_add(1).ok_or(super::qvi::COMPUTE_DEADLINE)?;
-                    if outcomes > runtime.options.maximum_outcomes {
-                        return Err(super::qvi::COMPUTE_DEADLINE.into());
-                    }
-                    if !mark.wealth.iter().flatten().all(zero) {
-                        return Ok(Err(Unavailable::UnsupportedDomain));
-                    }
-                    // Include even zero-rate or currently disabled edges;
-                    // coordinate motion can enable them after the root.
-                    pending.push(mark.reset.mode);
-                }
-            }
-            // A receipt can move the observed mode before the next proposal
-            // commits. Any previously selected flow (or baseline fallback)
-            // must still exist there. No assumed immediate graph policy switch.
-            online_closed &= flows.contains(&artifact.baseline_action)
-                && common_flows.as_ref().is_none_or(|previous| previous == &flows);
-            common_flows.get_or_insert(flows);
-        }
-        Ok(Ok(Self {
-            online_flows: common_flows.filter(|_| online_closed),
-            modes: seen.len(),
-        }))
-    }
-
-
-    pub(super) fn reachable_modes(&self) -> usize {
-        self.modes
-    }
-
-    #[expect(
-        dead_code,
-        reason = "#110: the online held-flow closure has no consumer wired yet"
-    )]
-    pub(super) fn covers_held_flow(&self, id: &str) -> bool {
-        self.online_flows.as_ref().is_some_and(|flows| flows.contains(id))
-    }
-}
-
 struct FiniteResidualDomain<'a> {
     policy: JointExitPolicy<'a>,
     graph: FiniteJointProof,
@@ -198,11 +65,6 @@ struct FiniteResidualDomain<'a> {
     start_time: f64,
     terminal_time: f64,
     seconds: Interval,
-}
-
-struct DisposalLedger {
-    boundary: Interval,
-    tail: Interval,
 }
 
 impl<'a> FiniteResidualDomain<'a> {
@@ -263,7 +125,7 @@ impl<'a> FiniteResidualDomain<'a> {
         if !policy.resolved(root)? && policy.contract.tail.is_none() {
             return Ok(Err(Unavailable::MissingDisposalTail));
         }
-        let Some(graph) = FiniteJointProof::build_for_residual(&policy, root)? else {
+        let Some(graph) = FiniteJointProof::build(&policy, root)? else {
             return Ok(Err(Unavailable::UnsupportedDomain));
         };
 
@@ -279,61 +141,6 @@ impl<'a> FiniteResidualDomain<'a> {
             start_time: root.time,
             terminal_time: runtime.options.end,
             seconds,
-        }))
-    }
-
-    fn disposal_ledger(&self, at_terminal: &BTreeMap<usize, f64>) -> Verification<DisposalLedger> {
-        let mut boundary = None;
-        let mut tail_rate = None;
-        for state in &self.graph.states {
-            if self.policy.resolved(state)? {
-                // g stops with zero further incremental wealth once resolved.
-                hull(
-                    &mut boundary,
-                    Interval::point(-value_at(at_terminal, state).lower),
-                );
-                continue;
-            }
-            if self.policy.contract.tail.is_none() {
-                return Ok(Err(Unavailable::MissingDisposalTail));
-            }
-            let rule = self
-                .policy
-                .contract
-                .rules
-                .iter()
-                .find(|r| r.mode == state.known_mode)
-                .ok_or("fixed residual disposal rule missing")?;
-            self.policy.check_action(state, &rule.action_id)?;
-            let Some(rate) = residual_rate(
-                &self.policy,
-                &self.kernel_version,
-                state,
-                &rule.action_id,
-                &|next| {
-                    self.graph.state_index(&self.policy.kernel, next)?;
-                    Ok(Some(JointPotentialAtState {
-                        value: value_at(at_terminal, next),
-                        time_derivative: Interval::point(0.0),
-                    }))
-                },
-            )?
-            else {
-                return Ok(Err(Unavailable::UnsupportedDomain));
-            };
-            hull(&mut tail_rate, rate);
-        }
-        let boundary = boundary.ok_or("finite residual closure has no resolved state")?;
-        let residual_rate = tail_rate.unwrap_or(Interval::point(0.0));
-        // If the residual is negative, the upper bound on E[τ] cannot be
-        // multiplied into its upper endpoint as if it were a lower bound.
-        let tail = residual_rate.mul(Interval {
-            lower: 0.0,
-            upper: self.graph.absorption_time,
-        })?;
-        Ok(Ok(DisposalLedger {
-            boundary,
-            tail,
         }))
     }
 
@@ -430,10 +237,11 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
             Ok(rates) => rates,
             Err(reason) => return Ok(Err(reason)),
         };
-        let disposal = match domain.disposal_ledger(&zero)? {
-            Ok(ledger) => ledger.boundary.add(ledger.tail)?,
-            Err(reason) => return Ok(Err(reason)),
-        };
+        let mut hull_g = None;
+        for &value in &domain.graph.disposal {
+            hull(&mut hull_g, value);
+        }
+        let disposal = hull_g.ok_or("empty fixed disposal closure")?;
         let root_value = operating_rate.mul(domain.seconds)?.add(disposal)?;
         Ok(Ok(Self {
             domain,
@@ -443,8 +251,67 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         }))
     }
 
+    pub(super) fn graph(&self) -> &FiniteJointProof {
+        &self.domain.graph
+    }
+
     pub(super) fn root_value(&self) -> Interval {
         self.root_value
+    }
+
+    /// Compare the continuous stopped reward and continuation against the actual
+    /// normalized sparse row. For each possible first receipt time u, the
+    /// residual proof bounds future operating wealth by (T-t-u) times its
+    /// uniform rate hull. This also covers decisions that depend on u.
+    pub(super) fn wait_error(
+        &self,
+        state: &JointPosterior,
+        duration: f64,
+        action: &super::qvi::SparseAction<JointPosterior>,
+    ) -> Result<Option<f64>> {
+        let domain = &self.domain;
+        let kernel = &domain.policy.kernel;
+        if !duration.is_finite() || duration <= 0.0 || state.time < domain.start_time {
+            return Ok(None);
+        }
+        // Compare t+h with T without losing the sign of the addition error
+        // when t+h rounds to T (Knuth TwoSum).
+        let end = state.time + duration;
+        let part = end - state.time;
+        let roundoff = (state.time - (end - part)) + (duration - part);
+        if !end.is_finite() || end <= state.time || end > domain.terminal_time
+            || (end == domain.terminal_time && roundoff > 0.0)
+        {
+            return Ok(None);
+        }
+        let Some(index) = domain.graph.lookup_state(kernel, state)? else {
+            return Ok(None);
+        };
+        let Some(row) = domain.graph.rows[index].get(&action.id) else {
+            return Ok(None);
+        };
+        let (_, elapsed, reward) = row.stopped_reward(duration)?;
+        let remaining = Interval::point(domain.terminal_time).sub(Interval::point(state.time))?;
+        let mut residual_seconds = remaining.sub(elapsed)?;
+        residual_seconds.lower = residual_seconds.lower.max(0.0);
+        let physical = reward.add(self.operating_rate.mul(residual_seconds)?)?.add(self.disposal)?;
+
+        let weights = super::qvi::SparseWeights::new(&action.outcomes)?;
+        let mut mesh = Interval::point(0.0);
+        for out in &action.outcomes {
+            if out.duration <= 0.0 || out.duration > duration || out.state.time != state.time + out.duration
+                || out.state.time > end || out.state.time <= state.time
+            {
+                return Ok(None);
+            }
+            let Some(future) = self.at_cut(out.state.time, domain.terminal_time, &out.state)? else {
+                return Ok(None);
+            };
+            let wealth = Interval::point(out.reward).add(future)?;
+            mesh = mesh.add(weights.mass_bounds(out.probability).mul(wealth)?)?;
+        }
+        let defect = physical.sub(mesh)?;
+        Ok(Some(defect.lower.abs().max(defect.upper.abs())))
     }
 
     /// At a model window/budget cut, use the represented model clock; the
@@ -460,20 +327,18 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
             || terminal != self.domain.terminal_time
             || time < self.domain.start_time
             || time != state.time
-            || self
-                .domain
-                .graph
-                .lookup_state(&self.domain.policy.kernel, state)?
-                .is_none()
         {
             return Ok(None);
         }
+        let Some(at) = self
+            .domain
+            .graph
+            .lookup_state(&self.domain.policy.kernel, state)?
+        else {
+            return Ok(None);
+        };
         if time >= terminal {
-            return Ok(Some(if self.domain.policy.resolved(state)? {
-                Interval::point(0.0)
-            } else {
-                self.disposal
-            }));
+            return Ok(Some(self.domain.graph.disposal[at]));
         }
         let remaining = Interval::point(terminal).sub(Interval::point(time))?;
         Ok(Some(

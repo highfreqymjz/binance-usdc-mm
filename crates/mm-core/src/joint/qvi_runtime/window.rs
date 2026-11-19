@@ -22,120 +22,8 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v2";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v3";
 pub(super) const UNBOUND_ONLINE_CONTINUATION: &str = "OnlineContinuationUnbound: the live controller reoptimizes from fresh facts; no executable-policy certificate covers that continuation, and the recorded graph policy is not enforced";
-
-const FLAT_CERTIFICATE_VERSION: &str = "flat-rooted-online-certificate-v3";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OnlineBoundsUnavailable {
-    OutsideRootedWindow,
-    UnboundRoot,
-    MissingFlatAuthority,
-    Model(residual::Unavailable),
-}
-
-/// Incremental model money through the same absolute T and resolved g.
-/// The verified flat closure describes the model domain. The executable safe
-/// upper and online lower remain unknown until the actual controller, cash
-/// events and protection fallbacks are covered through T/g.
-/// Both are conditional on the same release, single writer/account and no
-/// external account activity or separately authorized risk-adding experiment.
-/// They do not certify path-risk budgets, statistical support or send authority.
-#[derive(Debug, Clone)]
-pub struct FlatOnlineBounds {
-    pub policy_version: &'static str,
-    pub artifact_sha256: String,
-    pub value_sha256: String,
-    pub kernel_version: String,
-    pub exit_version: String,
-    pub posterior_sha256: String,
-    pub authority_sha256: String,
-    pub engine_sequence: u64,
-    pub checked_ns: u64,
-    pub terminal_ns: u64,
-    pub held_flow: Option<String>,
-    pub reachable_modes: usize,
-    pub safe_policy_upper: Option<f64>,
-    /// None until the actual online continuation and its fallback behavior
-    /// have an executable-policy certificate through the fixed T and g.
-    pub online_policy_lower: Option<f64>,
-}
-
-pub(super) fn certify_online_bounds(
-    artifact: &Artifact,
-    state: &EngineState,
-    now_ns: u64,
-) -> Result<std::result::Result<FlatOnlineBounds, OnlineBoundsUnavailable>> {
-    use OnlineBoundsUnavailable::*;
-
-    let runtime = &artifact.joint;
-    if now_ns < artifact.time_origin_ns || now_ns >= artifact.expires_ns {
-        return Ok(Err(OutsideRootedWindow));
-    }
-    let time = artifact.model_time(now_ns)?;
-    if artifact.model_time(artifact.expires_ns)? != runtime.options.end {
-        return Err("flat online certificate requires the artifact's fixed T".into());
-    }
-    let (Some(installed), Some(posterior), Some(information)) = (
-        state.continuous.as_ref(),
-        state.continuous_joint.as_ref(),
-        state.continuous_state.as_ref(),
-    ) else {
-        return Ok(Err(UnboundRoot));
-    };
-    if state.clock_ns != now_ns
-        || state.continuous_time != Some(time)
-        || posterior.time != time
-        || information.mode != posterior.known_mode
-        || information.coordinates != posterior.known_coordinates
-        || state.check_model_available().is_err()
-        || state.continuous_sources.as_ref().is_none_or(|filtered| {
-            filtered.source_sequences != state.source_sequences
-                || filtered.public_sources != state.public_sources
-        })
-        || installed.identity()?.0 != artifact.identity()?.0
-        || artifact.binding.mode_signatures.get(information.mode)
-            != Some(&artifact.execution_signature(state)?)
-    {
-        return Ok(Err(UnboundRoot));
-    }
-    let Some(authority_sha256) = artifact.flat_safe_authority(state, now_ns)? else {
-        return Ok(Err(MissingFlatAuthority));
-    };
-    let policy = JointExitPolicy {
-        kernel: artifact.joint_kernel(runtime),
-        artifact,
-        contract: artifact.validate_joint_exit_contract(runtime)?,
-    };
-    let flat = match residual::FlatSafeClosure::verify(&policy, posterior)? {
-        Ok(flat) => flat,
-        Err(reason) => return Ok(Err(Model(reason))),
-    };
-    // Closure of the modeled flows does not establish which actions the live
-    // controller and its fallbacks will actually execute after fresh facts,
-    // authority expiry, or a failed reoptimization. In particular it does not
-    // bind a policy through T/g or establish the costs of those fallbacks.
-    // Keep the lower unknown until those execution semantics are certified.
-    let held_flow = state.continuous_flow.clone();
-    let online_policy_lower = None;
-    Ok(Ok(FlatOnlineBounds {
-        policy_version: FLAT_CERTIFICATE_VERSION,
-        artifact_sha256: artifact.identity()?.0,
-        value_sha256: artifact.value_hash()?,
-        kernel_version: artifact.joint_kernel_version(runtime)?,
-        exit_version: policy.version()?,
-        posterior_sha256: controller::fingerprint(posterior)?,
-        authority_sha256,
-        engine_sequence: state.sequence,
-        checked_ns: now_ns,
-        terminal_ns: artifact.expires_ns,
-        held_flow,
-        reachable_modes: flat.reachable_modes(),
-        safe_policy_upper: None,
-        online_policy_lower,
-    }))
-}
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -216,7 +104,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v4",
+            "joint-rooted-window-v6",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -239,7 +127,13 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
         self.kernel().intervention_rank(state)
     }
+    fn stopped(&self, time: f64, state: &JointPosterior) -> Result<bool> {
+        Ok(time >= self.business_end() && self.exit().resolved(state)?)
+    }
     fn terminal(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
+        if self.stopped(time, state)? {
+            return self.exit().terminal(time, state);
+        }
         if time >= self.contract.dispose_until {
             if let Some(leaf) = self.finite_leaf(time, state)? {
                 return Ok(leaf);
@@ -263,7 +157,14 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
         if time >= self.business_end() {
-            return qvi::SparseInformationModel::actions(&self.exit(), time, remaining, state);
+            let closure = self
+                .bound
+                .as_ref()
+                .and_then(|bounds| bounds.finite)
+                .map(|proof| proof.graph());
+            return self
+                .exit()
+                .actions_with_closure(time, remaining, state, closure);
         }
         let remaining = remaining.min(self.business_end() - time);
         let kernel = self.kernel();
@@ -280,9 +181,18 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             self.window.minimum_review_seconds,
         )?;
         let mut reviews = Vec::new();
-        for action in &actions {
+        let finite = self.bound.as_ref().and_then(|bounds| bounds.finite);
+        let certify = |action: &mut qvi::SparseAction<JointPosterior>, duration| {
+            if action.local_error.is_none() && let Some(proof) = finite {
+                action.local_error = proof.wait_error(state, duration, action).ok().flatten();
+            }
+        };
+        for action in &mut actions {
             if !flows.iter().any(|flow| flow.id == action.id) {
                 continue;
+            }
+            if finite.is_some() {
+                certify(action, kernel.review_duration(state, remaining)?);
             }
             for (index, review) in plans.iter().enumerate() {
                 // A plan at or beyond the remaining horizon is the base flow.
@@ -291,6 +201,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
                 }
                 let mut variant =
                     kernel.selected_review(time, remaining, state, &action.id, *review)?;
+                certify(&mut variant, *review);
                 variant.id = format!("{}{REVIEW_TAG}{}", action.id, index + 1);
                 reviews.push(variant);
             }
@@ -491,7 +402,7 @@ fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathAdmissibility {
     /// Every visited positive-mass branch in the recorded graph is Clear,
-    /// and its leaves resolve at the disposal horizon. Does not certify
+    /// and its leaves reach the disposal stopping time. Does not certify
     /// the graph's support or its equivalence to the online policy.
     Admissible,
     /// No path-risk contract, or some reachable branch has unknown path risk
@@ -555,8 +466,7 @@ fn path_admissible(
                 return PathAdmissibility::Unknown;
             }
             stack.extend(next.successors.iter().copied());
-        } else if node.time != policy.contract.dispose_until
-            || !matches!(policy.exit().resolved(&node.state), Ok(true))
+        } else if !matches!(policy.stopped(node.time, &node.state), Ok(true))
         {
             // Budget leaves, window tails and unresolved terminal value
             // lookups have no certificate for the omitted continuation.
@@ -843,28 +753,7 @@ pub(super) fn decision(
         safe_root.map(|safe| safe.value.to_bits()),
         safe_root.and_then(|safe| safe.error.map(f64::to_bits)),
     ))?;
-    // A bound for the already-held flow applies to this candidate only when
-    // committing it leaves that flow and the physical account unchanged. The
-    // graph may replace the request coordinate, so also require an identical
-    // posterior rather than transferring a bound to a different root.
-    let online_bounds = artifact
-        .certify_rooted_online_bounds(state, now_ns)
-        .ok()
-        .and_then(std::result::Result::ok)
-        .filter(|certificate| {
-            matches!(&choice, qvi::Choice::Wait(flow) if Some(flow.as_str()) == certificate.held_flow.as_deref())
-                && plan.commands.is_empty()
-                && certificate.engine_sequence == state.sequence
-                && certificate.checked_ns == now_ns
-                && certificate.terminal_ns == artifact.expires_ns
-                && controller::fingerprint(&rooted).ok().as_deref()
-                    == Some(certificate.posterior_sha256.as_str())
-        });
-    let chosen_lower = online_bounds
-        .as_ref()
-        .and_then(|certificate| certificate.online_policy_lower)
-        .filter(|lower| certified_upper(chosen).is_none_or(|upper| *lower <= upper));
-    let mut error_report = qvi::DecisionErrorReport::from_bounds(
+    let error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,
         root.actions
             .iter()
@@ -876,20 +765,16 @@ pub(super) fn decision(
             })
             .collect(),
         Some(chosen.id.clone()),
-        chosen_lower,
+        None,
         vec![
             format!("{UNBOUND_ONLINE_CONTINUATION}; {graph_screen_passes} risk candidate(s) passed the recorded-graph path and root-request screens only"),
-            if chosen_lower.is_some() {
-                format!("finite reoptimization envelope: {finite_status}; online policy lower certified, path-risk clearance and real safe-action coverage remain unknown")
-            } else {
-                format!("finite reoptimization envelope: {finite_status}; no live executable-policy lower, path-risk clearance or real safe-action coverage")
-            },
+            format!("finite reoptimization envelope: {finite_status}; no live executable-policy lower, path-risk clearance or real safe-action coverage"),
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
             ),
             match (finite_root, certified) {
-                (Some(_), _) => "proved finite window/budget cuts use the same-K residual envelope through fixed T/g; it certifies neither path risk at the cut nor the first-arrival operator".into(),
+                (Some(_), _) => "proved finite window/budget cuts use the same-K residual envelope through fixed T/g; eligible finite waits include a stopped-reward mesh error; cut path risk is Unknown".into(),
                 (None, Ok(_)) => "window-end continuation uses the template wealth envelope through T/g; path risk remains Unknown at the cut".into(),
                 (None, Err(reason)) => format!("window-end continuation value and path risk are Unknown: {reason}"),
             },
@@ -907,12 +792,6 @@ pub(super) fn decision(
         ),
         ],
     )?;
-    if let Some(certificate) = online_bounds.as_ref() {
-        error_report.safe_policy_advantage = qvi::SafePolicyAdvantage::certify(
-            chosen_lower,
-            certificate.safe_policy_upper,
-        );
-    }
     Ok((
         qvi::Decision {
             time,

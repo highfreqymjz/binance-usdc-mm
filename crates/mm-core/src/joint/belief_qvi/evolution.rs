@@ -108,6 +108,11 @@ impl JointKernel<'_> {
             observation,
             time_origin_ns,
             known_mode,
+            if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
+                observed
+            } else {
+                &[]
+            },
             |end, duration, unobserved| {
                 // The shared receipt handler checks evidence identity and
                 // returns duplicates before this fresh-receipt check.
@@ -156,7 +161,7 @@ impl JointKernel<'_> {
                         let before = p.with_branches(vec![]);
                         self.refresh_known_quote_edges(&before, p)?;
                     }
-                    // Conditional on the mark, the entire payload is a point
+                    // Conditional on the selected mark variants, the payload is a point
                     // mass of one. Don't select, merge or reweight the atoms,
                     // and don't charge a second likelihood for the payload.
                     return Ok(transition);
@@ -233,7 +238,6 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint hybrid propagation interval or capacity".into());
         }
-        let point = self.law.point_model(self.model);
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
@@ -258,22 +262,24 @@ impl JointKernel<'_> {
                 );
             }
             let mut next = if unobserved {
-                point.joint_unobserved_step_with(
+                self.model.joint_unobserved_step_with(
                     self.law,
                     &endpoint,
                     flow,
                     dt,
                     next_time,
                     self.moment_axes(&endpoint, flow)?,
+                    ContinuousLeg::AtEndpoint,
                 )?
             } else {
-                point.joint_silent_step_with(
+                self.model.joint_silent_step_with(
                     self.law,
                     &endpoint,
                     flow,
                     dt,
                     next_time,
                     self.moment_axes(&endpoint, flow)?,
+                    ContinuousLeg::AtEndpoint,
                 )?
             };
             // Check conservation on the represented row, not just on its

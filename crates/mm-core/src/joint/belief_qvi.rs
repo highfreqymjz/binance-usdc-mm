@@ -1982,6 +1982,8 @@ pub struct JointLaw {
     pub interventions: Vec<JointInterventionBinding>,
     pub schema: u32,
     pub maximum_branches: usize,
+    /// Per physical branch, count outstanding records (including every grouped receipt).
+    /// This is a compute limit, never a saturation level for the physical law.
     pub maximum_pending: usize,
     pub maximum_observations: usize,
     pub delivery: NotificationLaw,
@@ -2002,9 +2004,8 @@ pub struct JointLawCache {
     validated: std::sync::OnceLock<usize>,
     /// Physical event indices by source mode, in law order.
     mode_events: std::sync::OnceLock<Vec<Vec<usize>>>,
-    /// The model's point-event part (`Model::joint_point_model`) and the
-    /// address of the model it was derived from.
-    point_model: std::sync::OnceLock<(usize, Box<Model>)>,
+    /// Labels whose public delivery can be stored without private identities.
+    counted_labels: std::sync::OnceLock<std::collections::BTreeSet<String>>,
     /// Whether `catalog` equals the execution catalog's own modes at `lot`.
     catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
 }
@@ -2188,8 +2189,7 @@ pub struct JointBranch {
     /// coordinate is a point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covariance: Option<BranchCovariance>,
-    /// Poisson measure of pure public market events whose notification is
-    /// still in flight (`unnotified`), sorted by public label.
+    /// Outstanding public-only receipts, grouped by observable label and delivery phase.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unnotified: Vec<UnnotifiedPublic>,
 }
@@ -2292,20 +2292,6 @@ impl JointLaw {
             )
         });
         *owner == identity && *checked_lot == lot && *equal
-    }
-    /// `model.joint_point_model()`, built once per law instance: it clones
-    /// every mode of the model and ran on every received frame.
-    pub(super) fn point_model<'a>(&'a self, model: &'a Model) -> std::borrow::Cow<'a, Model> {
-        let identity = model as *const Model as usize;
-        let (owner, point) = self
-            .cache
-            .point_model
-            .get_or_init(|| (identity, Box::new(model.joint_point_model())));
-        if *owner == identity {
-            std::borrow::Cow::Borrowed(point.as_ref())
-        } else {
-            std::borrow::Cow::Owned(model.joint_point_model())
-        }
     }
     /// The full structural validation, once per (law instance, model
     /// instance): both are immutable inside a released artifact, and this
@@ -2880,15 +2866,12 @@ impl Model {
             if !b.mass.is_finite() || b.mass <= 0.0 || !b.accrued_wealth.is_finite() {
                 return Err("invalid joint branch probability or wealth".into());
             }
-            b.validate_unnotified(self.hidden_states - 1, self.dimension)?;
+            b.validate_unnotified(law)?;
             if let Some(covariance) = &b.covariance {
                 covariance.validate(self.hidden_states - 1, self.dimension)?;
                 if law.path_risk.is_some() {
                     return Err("Gaussian joint branch under a path-risk contract".into());
                 }
-            }
-            if b.pending.len() > law.maximum_pending {
-                return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
             if b.order_keys.len() != law.catalog[b.state.mode].sides.len() {
                 return Err("physical order binding and catalog dimensions differ".into());
@@ -2941,6 +2924,9 @@ impl Model {
                     return Err("invalid pending joint notification".into());
                 }
                 let event = &law.events[pending.event];
+                if event.public_label.is_some() && event.fill_legs.is_empty() && event.completion.is_none() {
+                    return Err("public-only delivery must use counted receipt representation".into());
+                }
                 if pending.completion.is_some() != event.completion.is_some()
                     || event.public_label.is_none()
                         && (!pending.public_received
@@ -3216,8 +3202,9 @@ impl Model {
             .iter()
             .find(|m| m.label == e.label)
             .ok_or("joint physical mark missing")?;
-        let mut base = self.joint_point(b, j, mass)?;
-        base.state = mark.reset.apply(&base.state)?;
+        let mut base = b.clone();
+        base.mass = mass;
+        base.state = mark.reset.apply(&b.state)?;
         base.transform_covariance(&mark.reset)?;
         let mut p = vec![0.0; self.hidden_states];
         p[j] = 1.0;
@@ -3274,9 +3261,7 @@ impl Model {
             }
         }
         base.transport_priority(b, &e.destination_slots)?;
-        if base.pending.len() == law.maximum_pending {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
+        base.check_pending_capacity(law, 1)?;
         let mut result = vec![];
         for (phase, weight) in law.delivery.hypotheses[j].initial.iter().enumerate() {
             if *weight == 0.0 {
@@ -3284,6 +3269,11 @@ impl Model {
             }
             let mut next = base.clone();
             next.mass = positive_product(next.mass, *weight)?;
+            if let Some(label) = &e.public_label && e.completion.is_none() && fills.is_empty() {
+                next.add_public(label, phase)?;
+                result.push(next);
+                continue;
+            }
             next.pending.push(PendingNotification {
                 event,
                 phase,
@@ -3360,6 +3350,12 @@ impl Model {
             .ok_or_else(|| "common joint flow absent in a physical branch".into())
     }
     fn joint_hazard(&self, law: &JointLaw, b: &JointBranch, flow: &str, i: usize) -> Result<f64> {
+        // Mesh selection can pass a mixture; the row being bounded is the
+        // one actually propagated at delta-i, not its mean diagnostic prefix.
+        if b.theta.masses.iter().enumerate().any(|(j, m)| j != i && *m > 0.0) {
+            let point = self.joint_point(b, i, b.mass)?;
+            return self.joint_hazard(law, &point, flow, i);
+        }
         let f = self.joint_flow(&b.state, flow)?;
         if f.scheduled.is_some() {
             return Err("joint notification law requires event-time observations".into());
@@ -3374,21 +3370,11 @@ impl Model {
             if !self.joint_mark_enabled(law, b, flow, &mark.label)? {
                 continue;
             }
-            // A pure public market event is absorbed by the branch's
-            // unnotified measure: its occurrence is not an exit, and the
-            // delivery of that measure is thinned exactly
-            // (`unnotified_silence`), not charged to this first-order hazard.
-            if let Some((event, _)) = law
-                .events_of(b.state.mode)
-                .find(|(_, e)| e.flow == flow && e.label == mark.label)
-                && self.pure_public(law, b, event, i)?.is_some()
-            {
-                continue;
-            }
             for rate in &mark.kernel[i] {
                 hazard += nonnegative_joint(rate.at(&b.state.coordinates)?)?;
             }
         }
+        hazard += b.public_clock_rate(&law.delivery.hypotheses[i])?;
         for activation in law
             .command_activations
             .iter()
@@ -3818,32 +3804,14 @@ fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
     }
     Ok(total)
 }
+/// Continuous coordinates, wealth and path resources precede the point step
+/// in the production split. Both stages read the original physical law.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContinuousLeg {
+    Advance,
+    AtEndpoint,
+}
 impl Model {
-    /// The point-event part of the same generator used by JointKernel's
-    /// positive split. Runtime filtering interleaves this point operator with
-    /// continuous drift/covariance/wealth at each propagation substep.
-    /// Physical and observation jump kernels, resets and rewards are kept.
-    pub fn joint_point_model(&self) -> Self {
-        let mut point_model = self.clone();
-        for mode in &mut point_model.modes {
-            for flow in &mut mode.flows {
-                for field in flow
-                    .drift
-                    .iter_mut()
-                    .chain(&mut flow.variance)
-                    .chain(&mut flow.wealth_rate)
-                {
-                    *field = Affine {
-                        intercept: 0.0,
-                        coefficients: vec![0.0; self.dimension],
-                        nonlinear: vec![],
-                    };
-                }
-                flow.factors.clear();
-            }
-        }
-        point_model
-    }
     /// Positive sub-Markov step. Observable hazards leave the survival mass;
     /// hidden physical events and phase transitions are reinjected once.
     #[cfg(test)]
@@ -3871,10 +3839,16 @@ impl Model {
             ),
             _ => Vec::new(),
         };
-        self.joint_silent_step_with(law, prior, flow, dt, end, moment_axes)
+        self.joint_silent_step_with(
+            law,
+            prior,
+            flow,
+            dt,
+            end,
+            moment_axes,
+            ContinuousLeg::Advance,
+        )
     }
-    /// `moment_axes` come from the full model's flow: the point model this
-    /// step runs on has no drift or diffusion to derive them from.
     pub(super) fn joint_silent_step_with(
         &self,
         law: &JointLaw,
@@ -3883,14 +3857,37 @@ impl Model {
         dt: f64,
         end: f64,
         moment_axes: Vec<usize>,
+        leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes);
-        self.accumulate_joint_silence(law, prior, flow, dt, end, true, &mut measure)?;
+        self.accumulate_joint_silence(law, prior, flow, dt, end, true, leg, &mut measure)?;
         let mut result = prior.with_branches(measure.into_branches());
         result.time = end;
         Ok(result)
     }
 
+    fn advance_point_source(
+        &self,
+        law: &JointLaw,
+        source: &JointBranch,
+        flow: &FlowSpec,
+        theta: usize,
+        dt: f64,
+        end: f64,
+        leg: ContinuousLeg,
+    ) -> Result<JointBranch> {
+        let mut advanced = source.clone();
+        if leg == ContinuousLeg::Advance {
+            for axis in self.hidden_states - 1..self.dimension {
+                advanced.state.coordinates[axis] +=
+                    flow.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
+            }
+            let wealth = dt * flow.wealth_rate[theta].at(&source.state.coordinates)?;
+            advanced.accrued_wealth += wealth;
+            advanced.advance_path(law, end, wealth)?;
+        }
+        Ok(advanced)
+    }
     fn accumulate_joint_silence(
         &self,
         law: &JointLaw,
@@ -3899,81 +3896,48 @@ impl Model {
         dt: f64,
         end: f64,
         observed_silence: bool,
+        leg: ContinuousLeg,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
-            for v in &f.variance {
-                if v.at(&branch.state.coordinates)? != 0.0 {
-                    return Err(
-                        "joint continuous observations require a supplied observation path".into(),
-                    );
+            if leg == ContinuousLeg::Advance {
+                for v in &f.variance {
+                    if v.at(&branch.state.coordinates)? != 0.0 {
+                        return Err(
+                            "joint continuous observations require a supplied observation path"
+                                .into(),
+                        );
+                    }
                 }
-            }
-            for v in &f.factors {
-                if v.variance.at(&branch.state.coordinates)? != 0.0
-                    && v.loadings.iter().any(|u| *u != 0.0)
-                {
-                    return Err(
-                        "joint continuous observations require a supplied observation path".into(),
-                    );
+                for v in &f.factors {
+                    if v.variance.at(&branch.state.coordinates)? != 0.0
+                        && v.loadings.iter().any(|u| *u != 0.0)
+                    {
+                        return Err(
+                            "joint continuous observations require a supplied observation path"
+                                .into(),
+                        );
+                    }
                 }
             }
             for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
                 if pi == 0.0 {
                     continue;
                 }
-                let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
-                // Exact thinning of the in-flight Poisson measure over `dt`
-                // (`unnotified_silence`). Observed silence keeps the mass of
-                // no delivery at all; unseen deliveries are not exits.
-                let (undelivered, departed) = self.unnotified_silence(law, &source, i, dt)?;
-                if observed_silence {
-                    source.mass *= undelivered;
-                }
+                let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
                 let hazard = self.joint_hazard(law, &source, flow, i)?;
                 let remaining = 1.0 - dt * hazard;
                 if !remaining.is_finite() || remaining < 0.0 {
                     return Err("joint propagation step exceeds positive generator bound".into());
                 }
-                let mut advanced = source.clone();
-                for axis in self.hidden_states - 1..self.dimension {
-                    advanced.state.coordinates[axis] +=
-                        f.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
-                }
-                let wealth_delta = dt * f.wealth_rate[i].at(&source.state.coordinates)?;
-                advanced.accrued_wealth += wealth_delta;
-                advanced.advance_path(law, end, wealth_delta)?;
+                let advanced = self.advance_point_source(law, &source, f, i, dt, end, leg)?;
                 if remaining > 0.0 {
                     let mut stay = advanced.clone();
                     stay.mass = positive_product(stay.mass, remaining)?;
-                    // Pure public market events occur inside the staying
-                    // branch (`unnotified`), then the in-flight notifications
-                    // depart at the public delivery rate.
-                    for (event, binding) in law
-                        .events_of(source.state.mode)
-                        .filter(|(_, e)| e.flow == flow)
-                    {
-                        if !self.joint_mark_enabled(law, &source, flow, &binding.label)? {
-                            continue;
-                        }
-                        let Some(pure) = self.pure_public(law, &source, event, i)? else {
-                            continue;
-                        };
-                        let mark = f
-                            .observations
-                            .iter()
-                            .find(|m| m.label == binding.label)
-                            .ok_or("physical mark missing")?;
-                        let rate =
-                            nonnegative_joint(mark.kernel[i][i].at(&source.state.coordinates)?)?;
-                        if rate > 0.0 {
-                            stay.unnotified_occur(&pure, dt * rate);
-                        }
-                    }
-                    stay.unnotified_depart(departed, observed_silence);
                     measure.insert(stay)?;
                 }
+                advanced.advance_public_clocks(&law.delivery.hypotheses[i], dt, observed_silence, measure)?;
                 for j in 0..self.hidden_states {
                     if i == j {
                         continue;
@@ -3997,9 +3961,6 @@ impl Model {
                     .filter(|(_, e)| e.flow == flow)
                 {
                     if !self.joint_mark_enabled(law, &source, flow, &binding.label)? {
-                        continue;
-                    }
-                    if self.pure_public(law, &source, event, i)?.is_some() {
                         continue;
                     }
                     let mark = f
@@ -4058,6 +4019,51 @@ impl Model {
                         next.pending[pending_index].phase = phase;
                         measure.insert(next)?;
                     }
+                }
+                // No source coverage: emissions do not kill mass. Use the same
+                // already-advanced physical branch, not a second propagation.
+                if observed_silence {
+                    continue;
+                }
+                for (k, pending) in source.pending.iter().enumerate() {
+                    let phases = &law.delivery.hypotheses[i];
+                    if !pending.public_received && !pending.public_lost {
+                        let rate = phases.public_rates[pending.phase];
+                        if rate > 0.0 {
+                            let mut emitted = advanced.clone();
+                            emitted.mass =
+                                positive_product(positive_product(emitted.mass, dt)?, rate)?;
+                            emitted.pending[k].public_lost = true;
+                            measure.insert(emitted)?;
+                        }
+                    }
+                    for arrival in private_arrivals(law, pending)? {
+                        let rate = arrival.rates[i];
+                        if rate == 0.0 {
+                            continue;
+                        }
+                        let mut emitted = advanced.clone();
+                        emitted.mass = positive_product(positive_product(emitted.mass, dt)?, rate)?;
+                        if let Some(l) = arrival.leg {
+                            emitted.pending[k].fills[l].lost_atoms += arrival.quantity_atoms;
+                        }
+                        if arrival.completion {
+                            emitted.pending[k]
+                                .completion
+                                .as_mut()
+                                .ok_or("completion state absent")?
+                                .lost = true;
+                        }
+                        measure.insert(emitted)?;
+                    }
+                }
+                for mark in &f.observations {
+                    if law.events_of(source.state.mode).any(|(_, e)| e.flow == flow && e.label == mark.label) {
+                        continue;
+                    }
+                    self.immediate_mark_row(law, flow, &source, &advanced, i, mark, dt, |next| {
+                        measure.insert(next)
+                    })?;
                 }
             }
         }
@@ -4162,19 +4168,10 @@ impl Model {
     ) -> Result<Vec<JointBranch>> {
         let mut branches = Vec::new();
         for branch in &prior.branches {
-            // One notification out of the unnotified Poisson measure.
-            let mut arrived = branch.clone();
-            if let Some(mean) = arrived.unnotified_arrive(label)? {
-                let weights: Vec<_> = law
-                    .delivery
-                    .hypotheses
-                    .iter()
-                    .map(|p| p.public_rates.first().copied().unwrap_or(0.0) * mean)
-                    .collect();
-                if let Some(next) = self.joint_reweight(&arrived, &weights)? {
-                    branches.push(next);
-                }
-            }
+            self.counted_public_emissions(law, branch, Some(label), |_, next| {
+                branches.push(next);
+                Ok(())
+            })?;
             for (k, pending) in branch.pending.iter().enumerate() {
                 if pending.public_received
                     || pending.public_lost
@@ -4360,77 +4357,105 @@ impl Model {
         }
         Ok(branches)
     }
+    /// Disintegrate an immediate observable mark on its *source* physical
+    /// hypothesis. Rates and jump cash are predictable (i); the reset reads
+    /// the pre-jump coordinates, then the diagnostic prefix is projected to j.
+    fn immediate_mark_row(
+        &self,
+        law: &JointLaw,
+        flow: &str,
+        source: &JointBranch,
+        advanced: &JointBranch,
+        i: usize,
+        mark: &MarkedObservation,
+        scale: f64,
+        mut emit: impl FnMut(JointBranch) -> Result<()>,
+    ) -> Result<()> {
+        if !self.joint_mark_enabled(law, source, flow, &mark.label)? {
+            return Ok(());
+        }
+        for (j, field) in mark.kernel[i].iter().enumerate() {
+            let rate = nonnegative_joint(field.at(&source.state.coordinates)?)?;
+            if rate == 0.0 {
+                continue;
+            }
+            let mut next = advanced.clone();
+            next.mass = positive_product(positive_product(source.mass, scale)?, rate)?;
+            next.state = mark.reset.apply(&advanced.state)?;
+            next.transform_covariance(&mark.reset)?;
+            transport_other_orders(law, source.state.mode, flow, &mark.label, &mut next)?;
+            let mut theta = vec![0.0; self.hidden_states];
+            theta[j] = 1.0;
+            next.set_theta(ThetaMeasure::new(theta)?)?;
+            let wealth = &mark.wealth[i][j];
+            let delta = wealth.at(&source.state.coordinates)?;
+            next.accrued_wealth += delta;
+            next.physical_path_reset(law, source, &mark.reset, wealth, delta)?;
+            emit(next)?;
+        }
+        Ok(())
+    }
+
+    fn immediate_emissions(
+        &self,
+        law: &JointLaw,
+        branch: &JointBranch,
+        flow: &str,
+        received: Option<(&str, &[(usize, f64)])>,
+        mut emit: impl FnMut(&str, JointBranch) -> Result<()>,
+    ) -> Result<()> {
+        let f = self.joint_flow(&branch.state, flow)?;
+        for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
+            if pi == 0.0 {
+                continue;
+            }
+            let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
+            for mark in &f.observations {
+                let label = observed_joint_label(&mark.label);
+                if received.is_some_and(|(l, _)| observed_joint_label(l) != label) {
+                    continue;
+                }
+                if law
+                    .events_of(branch.state.mode)
+                    .any(|(_, e)| e.flow == flow && e.label == mark.label)
+                {
+                    if received.is_some() {
+                        return Err(
+                            "physical event cannot be conditioned as an independent command".into(),
+                        );
+                    }
+                    continue;
+                }
+                if received.is_some_and(|(_, payload)| !matches_reset_payload(mark, payload)) {
+                    continue;
+                }
+                self.immediate_mark_row(law, flow, &source, &source, i, mark, 1.0, |next| {
+                    emit(label, next)
+                })?;
+            }
+        }
+        Ok(())
+    }
     fn joint_other_emission(
         &self,
         law: &JointLaw,
         prior: &JointPosterior,
         flow: &str,
         label: &str,
+        reset_payload: &[(usize, f64)],
     ) -> Result<Vec<JointBranch>> {
         let mut branches = Vec::new();
         for branch in &prior.branches {
-            if law
-                .events
-                .iter()
-                .any(|e| e.mode == branch.state.mode && e.flow == flow && e.label == label)
-            {
-                return Err(
-                    "physical event cannot be conditioned as another independent fill".into(),
-                );
-            }
-            let f = self.joint_flow(&branch.state, flow)?;
-            for mark in f
-                .observations
-                .iter()
-                .filter(|m| observed_joint_label(&m.label) == observed_joint_label(label))
-            {
-                if law
-                    .events
-                    .iter()
-                    .any(|e| e.mode == branch.state.mode && e.flow == flow && e.label == mark.label)
-                {
-                    return Err(
-                        "physical event cannot be conditioned as an independent command".into(),
-                    );
-                }
-                if !self.joint_mark_enabled(law, branch, flow, &mark.label)? {
-                    continue;
-                }
-                for (i, pi) in branch.theta.probabilities()?.iter().enumerate() {
-                    for j in 0..self.hidden_states {
-                        let mass = positive_product(
-                            positive_product(branch.mass, *pi)?,
-                            nonnegative_joint(mark.kernel[i][j].at(&branch.state.coordinates)?)?,
-                        )?;
-                        if mass == 0.0 {
-                            continue;
-                        }
-                        let mut next = self.joint_point(branch, j, mass)?;
-                        next.state = mark.reset.apply(&next.state)?;
-                        next.transform_covariance(&mark.reset)?;
-                        transport_other_orders(
-                            law,
-                            branch.state.mode,
-                            flow,
-                            &mark.label,
-                            &mut next,
-                        )?;
-                        let mut posterior = vec![0.0; self.hidden_states];
-                        posterior[j] = 1.0;
-                        next.set_theta(ThetaMeasure::new(posterior)?)?;
-                        let wealth_delta = mark.wealth[i][j].at(&branch.state.coordinates)?;
-                        next.accrued_wealth += wealth_delta;
-                        next.physical_path_reset(
-                            law,
-                            branch,
-                            &mark.reset,
-                            &mark.wealth[i][j],
-                            wealth_delta,
-                        )?;
-                        branches.push(next);
-                    }
-                }
-            }
+            self.immediate_emissions(
+                law,
+                branch,
+                flow,
+                Some((label, reset_payload)),
+                |_, next| {
+                    branches.push(next);
+                    Ok(())
+                },
+            )?;
         }
         Ok(branches)
     }
@@ -4451,6 +4476,7 @@ impl Model {
             observation,
             time_origin_ns,
             known_mode,
+            &[],
             |end, duration, unobserved| {
                 if unobserved {
                     self.joint_unobserved_duration(law, prior, flow, end, duration, options)
@@ -4478,6 +4504,7 @@ impl Model {
         observation: &JointObservation,
         time_origin_ns: u64,
         known_mode: usize,
+        reset_payload: &[(usize, f64)],
         evolve: F,
         finish: G,
     ) -> Result<JointTransition>
@@ -4700,9 +4727,13 @@ impl Model {
                 }
             }
             JointObservation::Other { label, .. } => {
-                posterior.branches = self.joint_other_emission(law, posterior, flow, label)?;
+                posterior.branches =
+                    self.joint_other_emission(law, posterior, flow, label, reset_payload)?;
+                if !reset_payload.is_empty() && posterior.branches.is_empty() {
+                    return Err(qvi::OUTSIDE_SUPPORT.into());
+                }
                 transition.log_likelihood += normalize_joint(posterior)?.ln();
-                update_known_other(self, law, posterior, flow, label)?;
+                update_known_other(self, law, posterior, flow, label, reset_payload)?;
             }
         }
         if let Some(identity) = observation.identity() {
@@ -5313,11 +5344,19 @@ impl JointKernel<'_> {
     ) -> Result<Option<FiniteJointGeneratorRow>> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, state)?;
-        if self.model.hidden_states != 1 || state.branches.len() != 1 {
+        use qvi::cell_enclosure::Interval;
+        if self.model.hidden_states != 1
+            || state.branches.len() != 1
+            || !self.observation.clock_axes.is_empty()
+            || self.law.path_risk.is_some()
+            || !self.model.risk_budgets.is_empty()
+        {
             return Ok(None);
         }
         let branch = &state.branches[0];
-        if branch.mass != 1.0
+        if branch.covariance.is_some()
+            || !branch.unnotified.is_empty()
+            || branch.mass != 1.0
             || !branch.pending.is_empty()
             || state.known_mode != branch.state.mode
             || state.known_coordinates != branch.state.coordinates
@@ -5329,20 +5368,9 @@ impl JointKernel<'_> {
         self.observation.axes(self.model, state)?;
         let f = self.model.joint_flow(&branch.state, flow)?;
         if f.scheduled.is_some()
-            || f.drift
-                .iter()
-                .chain(&f.variance)
-                .chain(&f.wealth_rate)
-                .chain(f.hidden_rates.iter().flatten())
-                .chain(f.hidden_wealth.iter().flatten())
-                .chain(
-                    f.observations
-                        .iter()
-                        .flat_map(|m| m.kernel.iter().flatten().chain(m.wealth.iter().flatten())),
-                )
-                .any(|field| {
-                    !field.nonlinear.is_empty() || field.coefficients.iter().any(|c| *c != 0.0)
-                })
+            || f.drift.iter().chain(&f.variance).any(|field| {
+                !field.nonlinear.is_empty() || field.coefficients.iter().any(|c| *c != 0.0)
+            })
             || f.factors.iter().any(|factor| {
                 !factor.variance.nonlinear.is_empty()
                     || factor.variance.coefficients.iter().any(|c| *c != 0.0)
@@ -5362,6 +5390,27 @@ impl JointKernel<'_> {
                 return Ok(None);
             }
         }
+        // Between arrivals the physical coordinates are stationary. Rates and
+        // cash may depend on the queue or price. A singleton enclosure at the
+        // actual state must agree with K's evaluation on that same state.
+        let point: Vec<_> = branch
+            .state
+            .coordinates
+            .iter()
+            .copied()
+            .map(Interval::point)
+            .collect();
+        let exact_field = |field: &Affine| -> Result<Option<f64>> {
+            let value = field.at(&branch.state.coordinates)?;
+            Ok(
+                matches!(field.enclose(&point)?, enclosure::FieldEnclosure::Known(i)
+                if i == Interval::point(value))
+                .then_some(value),
+            )
+        };
+        let Some(operating_rate) = exact_field(&f.wealth_rate[0])? else {
+            return Ok(None);
+        };
         // hidden_states=1 eliminates all off-diagonal hidden transitions.
         // No pending record means phase and delivery hazards are absent.
         let mut labels = std::collections::BTreeSet::new();
@@ -5381,7 +5430,10 @@ impl JointKernel<'_> {
             {
                 continue;
             }
-            let rate = nonnegative_joint(mark.kernel[0][0].at(&branch.state.coordinates)?)?;
+            let Some(rate) = exact_field(&mark.kernel[0][0])? else {
+                return Ok(None);
+            };
+            let rate = nonnegative_joint(rate)?;
             let physical =
                 self.law.events.iter().any(|e| {
                     e.mode == branch.state.mode && e.flow == flow && e.label == mark.label
@@ -5399,30 +5451,48 @@ impl JointKernel<'_> {
             if rate == 0.0 {
                 continue;
             }
-            // Only the identity coordinate reset is certified. A coincident
-            // floating result does not establish an exact reset contract.
-            if mark.reset.scale.iter().any(|v| *v != 1.0)
-                || mark.reset.shift.iter().any(|v| *v != 0.0)
-                || mark.reset.couplings.iter().flatten().any(|v| *v != 0.0)
-            {
-                return Ok(None);
-            }
+            // Verify the true affine image, including cross-axis terms. A
+            // rounded point coinciding with a closure node is insufficient.
+            let image = mark.reset.enclose(&point)?;
             let mut next = state.clone();
             let physical = &mut next.branches[0];
             physical.state = mark.reset.apply(&branch.state)?;
-            physical.transform_covariance(&mark.reset)?;
-            transport_other_orders(self.law, branch.state.mode, flow, &mark.label, physical)?;
-            next.known_mode = physical.state.mode;
-            next.known_coordinates = physical.state.coordinates.clone();
-            next.known_order_keys = physical.order_keys.clone();
-            next.known_commands = physical.commands.clone();
-            self.refresh_known_quote_edges(state, &mut next)?;
-            if next.known_coordinates != next.branches[0].state.coordinates
-                || next.known_coordinates != state.known_coordinates
+            if image
+                .coordinates
+                .iter()
+                .zip(&physical.state.coordinates)
+                .any(|(bounds, x)| *bounds != Interval::point(*x))
             {
                 return Ok(None);
             }
-            let reward = mark.wealth[0][0].at(&branch.state.coordinates)?;
+            physical.transform_covariance(&mark.reset)?;
+            transport_other_orders(self.law, branch.state.mode, flow, &mark.label, physical)?;
+            // Derive the observable projection through the same receipt rule
+            // used in prediction. Never copy hidden state to the controller.
+            match update_known_other(
+                self.model,
+                self.law,
+                &mut next,
+                flow,
+                observed_joint_label(&mark.label),
+                &[],
+            ) {
+                Ok(()) => {}
+                Err(reason) if reason == AMBIGUOUS_OTHER_PROJECTION => return Ok(None),
+                Err(reason) => return Err(reason),
+            }
+            self.refresh_known_quote_edges(state, &mut next)?;
+            let physical = &next.branches[0];
+            if next.known_coordinates != physical.state.coordinates
+                || next.known_mode != physical.state.mode
+                || next.known_order_keys != physical.order_keys
+                || next.known_commands != physical.commands
+            {
+                return Ok(None);
+            }
+            let Some(reward) = exact_field(&mark.wealth[0][0])? else {
+                return Ok(None);
+            };
             next.branches[0].accrued_wealth += reward;
             next.branches[0].physical_path_reset(
                 self.law,
@@ -5442,14 +5512,12 @@ impl JointKernel<'_> {
         // This equality proves no silent physical or delivery hazard was
         // silently omitted from the extracted row.
         if !total_rate.is_finite()
-            || total_rate
-                != self.model.joint_hazard(self.law, branch, flow, 0)?
-                    + self.model.unnotified_rate(self.law, branch, 0)
+            || total_rate != self.model.joint_hazard(self.law, branch, flow, 0)?
         {
             return Ok(None);
         }
         Ok(Some(FiniteJointGeneratorRow {
-            operating_rate: f.wealth_rate[0].at(&branch.state.coordinates)?,
+            operating_rate,
             rates,
         }))
     }
@@ -5560,73 +5628,18 @@ impl JointKernel<'_> {
         }
         Ok(duration)
     }
-    /// Emission weights per second. With `step`, they are the weights of a
-    /// first arrival within that step, consistent with the exact thinning of
-    /// the unnotified measure in the silent step: a branch whose measure
-    /// stays undelivered with probability `u` emits one of its labels with
-    /// probability `1 - u` (shared by their means) and every other channel
-    /// with its first-order weight times `u`, so silence and emissions sum
-    /// to one. Without `step` they are instantaneous rates.
     fn predicted_emissions(
         &self,
         state: &JointPosterior,
         flow: &str,
-        step: Option<f64>,
     ) -> Result<Vec<(String, Vec<JointBranch>)>> {
         let mut groups: std::collections::BTreeMap<String, Vec<JointBranch>> =
             std::collections::BTreeMap::new();
-        for original in &state.branches {
-            let probabilities = original.theta.probabilities()?;
-            let in_flight = original.unnotified_total();
-            let undelivered = match step {
-                Some(step) if in_flight > 0.0 => {
-                    let hypothesis = probabilities
-                        .iter()
-                        .position(|p| *p > 0.0)
-                        .ok_or("joint branch without a theta hypothesis")?;
-                    Some((
-                        self.model
-                            .unnotified_silence(self.law, original, hypothesis, step)?
-                            .0,
-                        step,
-                    ))
-                }
-                _ => None,
-            };
-            let scaled;
-            let branch = match undelivered {
-                Some((undelivered, _)) => {
-                    let mut thinned = original.clone();
-                    thinned.mass *= undelivered;
-                    scaled = thinned;
-                    &scaled
-                }
-                None => original,
-            };
-            for label in original.unnotified.iter().map(|u| u.label.as_str()) {
-                let mut arrived = original.clone();
-                let Some(mean) = arrived.unnotified_arrive(label)? else {
-                    continue;
-                };
-                let weights: Vec<_> = self
-                    .law
-                    .delivery
-                    .hypotheses
-                    .iter()
-                    .map(|p| match undelivered {
-                        Some((undelivered, step)) => {
-                            mean / in_flight * (1.0 - undelivered) / step
-                        }
-                        None => p.public_rates.first().copied().unwrap_or(0.0) * mean,
-                    })
-                    .collect();
-                if let Some(next) = self.model.joint_reweight(&arrived, &weights)? {
-                    groups
-                        .entry(format!("public:{label}"))
-                        .or_default()
-                        .push(next);
-                }
-            }
+        for branch in &state.branches {
+            self.model.counted_public_emissions(self.law, branch, None, |label, next| {
+                groups.entry(format!("public:{label}")).or_default().push(next);
+                Ok(())
+            })?;
             for (k, pending) in branch.pending.iter().enumerate() {
                 if !pending.public_received && !pending.public_lost {
                     let weights: Vec<_> = self
@@ -5721,60 +5734,10 @@ impl JointKernel<'_> {
                     groups.entry(key).or_default().push(next);
                 }
             }
-            let f = self.model.joint_flow(&branch.state, flow)?;
-            for mark in &f.observations {
-                if self
-                    .law
-                    .events
-                    .iter()
-                    .any(|e| e.mode == branch.state.mode && e.flow == flow && e.label == mark.label)
-                {
-                    continue;
-                }
-                if !self
-                    .model
-                    .joint_mark_enabled(self.law, branch, flow, &mark.label)?
-                {
-                    continue;
-                }
-                for (i, pi) in probabilities.iter().enumerate() {
-                    for j in 0..self.model.hidden_states {
-                        let mass = positive_product(
-                            positive_product(branch.mass, *pi)?,
-                            nonnegative_joint(mark.kernel[i][j].at(&branch.state.coordinates)?)?,
-                        )?;
-                        if mass == 0.0 {
-                            continue;
-                        }
-                        let mut next = self.model.joint_point(branch, j, mass)?;
-                        next.state = mark.reset.apply(&next.state)?;
-                        next.transform_covariance(&mark.reset)?;
-                        transport_other_orders(
-                            self.law,
-                            branch.state.mode,
-                            flow,
-                            &mark.label,
-                            &mut next,
-                        )?;
-                        let mut hidden = vec![0.0; self.model.hidden_states];
-                        hidden[j] = 1.0;
-                        next.set_theta(ThetaMeasure::new(hidden)?)?;
-                        let wealth_delta = mark.wealth[i][j].at(&branch.state.coordinates)?;
-                        next.accrued_wealth += wealth_delta;
-                        next.physical_path_reset(
-                            self.law,
-                            branch,
-                            &mark.reset,
-                            &mark.wealth[i][j],
-                            wealth_delta,
-                        )?;
-                        groups
-                            .entry(format!("other:{}", observed_joint_label(&mark.label)))
-                            .or_default()
-                            .push(next);
-                    }
-                }
-            }
+            self.model.immediate_emissions(self.law, branch, flow, None, |label, next| {
+                groups.entry(format!("other:{label}")).or_default().push(next);
+                Ok(())
+            })?;
         }
         Ok(groups.into_iter().collect())
     }
@@ -6031,7 +5994,6 @@ impl JointKernel<'_> {
         if mesh.is_empty() || mesh.len() > self.propagation.maximum_steps {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
-        let point = self.law.point_model(self.model);
         let mut survivor = state.clone();
         let mut survival_mass = 1.0;
         let mut elapsed = 0.0;
@@ -6055,15 +6017,16 @@ impl JointKernel<'_> {
                 return Err("frozen first-arrival mesh violates clock or positivity".into());
             }
             let mut silent =
-                point.joint_silent_step_with(
+                self.model.joint_silent_step_with(
                     self.law,
                     &endpoint,
                     flow,
                     step,
                     endpoint.time,
                     self.moment_axes(&endpoint, flow)?,
+                    ContinuousLeg::AtEndpoint,
                 )?;
-            let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
+            let mut emissions = self.predicted_emissions(&endpoint, flow)?;
             let emitted_mass: f64 = emissions
                 .iter()
                 .flat_map(|(_, branches)| branches)
@@ -6156,28 +6119,78 @@ impl JointKernel<'_> {
                         filled,
                     )?;
                 }
-            } else if let Some(label) = observation.strip_prefix("other:") {
-                update_known_other(self.model, self.law, &mut destination, flow, label)?;
             }
-            self.refresh_known_quote_edges(state, &mut destination)?;
-            // Apply the posterior cap after disintegration. A collection of
-            // different possible observations is not one conditional posterior.
-            let axes = self
-                .observation
-                .axes_for_source(self.model, &destination, &observation)?;
-            for (coordinates, mut posterior) in
-                self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?.0
-            {
-                // Receipt time belongs to the observable sigma-field. Keep
-                // different first-arrival times distinct in alpha extraction.
-                posterior.time = endpoint.time;
-                let key = serde_json::to_string(&(
-                    endpoint.time.to_bits(),
-                    observation.clone(),
-                    coordinates,
-                ))
-                .map_err(|e| e.to_string())?;
-                outcomes.push((key, posterior));
+            let mut alternatives = Vec::new();
+            if let Some(label) = observation.strip_prefix("other:") {
+                if let Err(original) =
+                    update_known_other(self.model, self.law, &mut destination, flow, label, &[])
+                {
+                    if original != AMBIGUOUS_OTHER_PROJECTION { return Err(original); }
+                    // A label alone can be ambiguous. Split only on the actual
+                    // source's direct atomic payload, not on latent mark IDs.
+                    let source = self
+                        .observation
+                        .source_axes
+                        .iter()
+                        .find(|s| s.label == observation)
+                        .ok_or(qvi::OUTSIDE_SUPPORT)?;
+                    let mut payload: Vec<_> = source.axes.iter().map(|&axis| (axis, 0.0)).collect();
+                    if self
+                        .validate_atomic_mark_rows(flow, label, &payload)
+                        .is_err()
+                    {
+                        return Err(original);
+                    }
+                    let mut groups =
+                        std::collections::BTreeMap::<Vec<u64>, Vec<JointBranch>>::new();
+                    for branch in std::mem::take(&mut destination.branches) {
+                        let key = source
+                            .axes
+                            .iter()
+                            .map(|&axis| {
+                                let x = branch.state.coordinates[axis];
+                                if x == 0.0 { 0 } else { x.to_bits() }
+                            })
+                            .collect();
+                        groups.entry(key).or_default().push(branch);
+                        if groups.len() > self.law.maximum_observations {
+                            return Err(qvi::COMPUTE_DEADLINE.into());
+                        }
+                    }
+                    for (key, branches) in groups {
+                        for (entry, bits) in payload.iter_mut().zip(key) {
+                            entry.1 = f64::from_bits(bits);
+                        }
+                        let mut group = destination.with_branches(branches);
+                        update_known_other(
+                            self.model, self.law, &mut group, flow, label, &payload,
+                        )?;
+                        alternatives.push(group);
+                    }
+                    destination = alternatives.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
+                }
+            }
+            for mut destination in std::iter::once(destination).chain(alternatives) {
+                self.refresh_known_quote_edges(state, &mut destination)?;
+                // Apply the posterior cap after disintegration. A collection of
+                // different possible observations is not one conditional posterior.
+                let axes =
+                    self.observation
+                        .axes_for_source(self.model, &destination, &observation)?;
+                for (coordinates, mut posterior) in
+                    self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?.0
+                {
+                    // Receipt time belongs to the observable sigma-field. Keep
+                    // different first-arrival times distinct in the observable successor law.
+                    posterior.time = endpoint.time;
+                    let key = serde_json::to_string(&(
+                        endpoint.time.to_bits(),
+                        observation.clone(),
+                        coordinates,
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    outcomes.push((key, posterior));
+                }
             }
         }
         Ok(outcomes)
@@ -6264,8 +6277,8 @@ impl JointKernel<'_> {
         }
         let mass = normalize_joint(&mut next)?;
         // A point match is a probability; a Gaussian receipt is a density
-        // (scale 0 means every received coordinate was a point).
-        let density = density_scale.filter(|scale| *scale != 0.0);
+        // (None identifies a point law, including an atom in a mixed law).
+        let density = density_scale.map(|(_, scale)| scale);
         if density.is_none() && mass > 1.0 + 1e-10 {
             return Err("finite joint observation probability exceeds one".into());
         }
@@ -6311,7 +6324,7 @@ impl JointKernel<'_> {
         dt: f64,
         axes: &[usize],
         receipt: &[(usize, f64)],
-    ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<f64>)> {
+    ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<(Vec<usize>, f64)>)> {
         if !dt.is_finite() || dt < 0.0 {
             return Err("invalid finite joint diffusion interval".into());
         }
@@ -6355,10 +6368,17 @@ impl JointKernel<'_> {
         };
         // Branches conditioned on a real receipt, with the predictive
         // log-density of their Gaussian coordinates (0 for a point match).
-        let mut scored: Vec<(JointBranch, f64)> = Vec::new();
+        let mixed_prediction = receipt.is_empty() && !axes.is_empty() && (dt > 0.0 ||
+            state.branches.iter().any(|b| b.covariance.as_ref().is_some_and(|c|
+                axes.iter().any(|&axis| c.variance(axis) > 0.0))));
+        let mut predictive = Vec::new();
+        let mut scored: Vec<(JointBranch, Vec<usize>, f64)> = Vec::new();
         let mut accept = |mut branch: JointBranch,
-                          scored: &mut Vec<(JointBranch, f64)>|
+                          scored: &mut Vec<(JointBranch, Vec<usize>, f64)>|
          -> Result<()> {
+            if branch.mass == 0.0 {
+                return Ok(());
+            }
             let mark = match self.mark_wealth {
                 Some(mark) => Some((
                     mark.mark_axis,
@@ -6372,15 +6392,13 @@ impl JointKernel<'_> {
                 None => None,
             };
             if !receipt.is_empty() {
-                if let Some(log_density) = branch.condition_received(receipt, mark)? {
-                    scored.push((branch, log_density));
+                if let Some((axes, log_density)) = branch.condition_received(receipt, mark)? {
+                    scored.push((branch, axes, log_density));
                 }
                 return Ok(());
             }
-            if branch.covariance.is_some() && !axes.is_empty() {
-                for outcome in branch.observation_outcomes(axes, mark)? {
-                    place(outcome)?;
-                }
+            if mixed_prediction {
+                predictive.push(branch);
                 return Ok(());
             }
             place(branch)
@@ -6480,7 +6498,6 @@ impl JointKernel<'_> {
                 }
                 let drift_wealth = dt * f.wealth_rate[hidden].at(&source.state.coordinates)?;
                 mean.accrued_wealth += drift_wealth;
-                mean.unnotified_decay(f, dt);
                 // Linear-Gaussian coordinates advance by their exact moment
                 // equations and stay one branch (`gaussian`); a path-risk
                 // contract needs the per-atom enclosure of the cubature.
@@ -6565,22 +6582,84 @@ impl JointKernel<'_> {
                 }
             }
         }
+        if !predictive.is_empty() {
+            if predictive.iter().all(|branch| branch.covariance.is_none()) {
+                for branch in predictive { place(branch)?; }
+            } else {
+                // Quadrature integrates the marginal receipt law. At each
+                // node Bayes must see *all* compatible hidden branches.
+                let mut nodes = std::collections::BTreeMap::<Vec<u64>, (Vec<usize>, f64)>::new();
+                for branch in &predictive {
+                    let stratum: Vec<_> = axes.iter().copied().filter(|&a| {
+                        branch.covariance.as_ref().is_some_and(|p| p.variance(a) > 0.0)
+                    }).collect();
+                    for (point, weight) in branch.observation_nodes(axes)? {
+                        let key = point.iter().map(|x| if *x == 0.0 { 0 } else { x.to_bits() }).collect();
+                        let entry = nodes.entry(key).or_insert_with(|| (stratum.clone(), 0.0));
+                        if entry.0 != stratum {
+                            return Err("cubature node collides with a different receipt stratum".into());
+                        }
+                        entry.1 += weight;
+                        if nodes.len() > self.law.maximum_observations {
+                            return Err(qvi::COMPUTE_DEADLINE.into());
+                        }
+                    }
+                }
+                let mixture = state.with_branches(predictive);
+                let mut outcomes = Vec::with_capacity(nodes.len());
+                for (key, (stratum, weight)) in nodes {
+                    let received: Vec<_> = axes.iter().zip(&key)
+                        .map(|(&axis, &bits)| (axis, f64::from_bits(bits))).collect();
+                    let (mut groups, density) = self.diffusion_raw_for_axes(&mixture, flow, 0.0, axes, &received)?;
+                    if density.as_ref().map_or(&[][..], |(axes, _)| axes.as_slice()) != stratum {
+                        return Err("cubature node lies on a lower-dimensional receipt stratum".into());
+                    }
+                    let (observed_key, mut posterior) = groups.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
+                    if observed_key != key || !groups.is_empty() {
+                        return Err("predictive node has inconsistent observable coordinates".into());
+                    }
+                    normalize_joint(&mut posterior)?;
+                    for branch in &mut posterior.branches {
+                        branch.mass = positive_product(weight, branch.mass)?;
+                    }
+                    outcomes.push((key, posterior));
+                }
+                return Ok((outcomes, None));
+            }
+        }
         // Receipt weights are mass × predictive density; the common factor
         // exp(scale) is returned so the masses stay representable.
         let mut density_scale = None;
-        if !receipt.is_empty() {
-            let scale = scored
-                .iter()
-                .map(|(_, log_density)| *log_density)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if scale.is_finite() {
-                for (mut branch, log_density) in scored {
-                    branch.mass *= (log_density - scale).exp();
-                    if branch.mass > 0.0 {
-                        place(branch)?;
-                    }
+        if let Some((_, axes, _)) = scored.iter().min_by_key(|(_, axes, _)| axes.len()) {
+            // A matching point or lower-dimensional plane carries all the
+            // conditional mass there. Densities on a containing plane have
+            // different units. Refuse crossings with no common smallest plane.
+            let selected = axes.clone();
+            if scored.iter().any(|(_, axes, _)| !selected.iter().all(|a| axes.contains(a))) {
+                return Err("exact receipt lies on incomparable observation strata".into());
+            }
+            scored.retain(|(_, axes, _)| *axes == selected);
+            if selected.is_empty() {
+                for (branch, _, _) in scored {
+                    place(branch)?;
                 }
-                density_scale = Some(scale);
+            } else {
+                let mut scale = f64::NEG_INFINITY;
+                for (branch, _, log_weight) in &mut scored {
+                    *log_weight += branch.mass.ln();
+                    if !log_weight.is_finite() {
+                        return Err("nonfinite Gaussian receipt log weight".into());
+                    }
+                    scale = scale.max(*log_weight);
+                }
+                for (mut branch, _, log_weight) in scored {
+                    branch.mass = (log_weight - scale).exp();
+                    if branch.mass == 0.0 {
+                        return Err("Gaussian receipt weight cannot preserve positive support".into());
+                    }
+                    place(branch)?;
+                }
+                density_scale = Some((selected, scale));
             }
         }
         let mut result = Vec::with_capacity(groups.len());
@@ -6616,6 +6695,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
+            "joint-source-theta-receipt-law-v6",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,
@@ -6851,12 +6931,24 @@ fn apply_known_catalog_transport(
     Ok(())
 }
 
+// Nonempty payloads are supplied only after structural validation that every
+// matching mark resets each observed row to its own constant. Select the
+// joint mark/payload before normalization, never a cubature endpoint.
+fn matches_reset_payload(mark: &MarkedObservation, payload: &[(usize, f64)]) -> bool {
+    payload
+        .iter()
+        .all(|&(axis, value)| mark.reset.shift.get(axis) == Some(&value))
+}
+
+const AMBIGUOUS_OTHER_PROJECTION: &str = "observed command does not determine a unique canonical projection";
+
 fn update_known_other(
     model: &Model,
     law: &JointLaw,
     posterior: &mut JointPosterior,
     flow: &str,
     label: &str,
+    reset_payload: &[(usize, f64)],
 ) -> Result<()> {
     let source = State {
         mode: posterior.known_mode,
@@ -6868,11 +6960,9 @@ fn update_known_other(
         Vec<Option<JointOrderBinding>>,
         Vec<JointCommandBinding>,
     )> = None;
-    for mark in f
-        .observations
-        .iter()
-        .filter(|m| observed_joint_label(&m.label) == label)
-    {
+    for mark in f.observations.iter().filter(|m| {
+        observed_joint_label(&m.label) == label && matches_reset_payload(m, reset_payload)
+    }) {
         let binding = law
             .other_events
             .iter()
@@ -6930,9 +7020,7 @@ fn update_known_other(
                 || *previous_keys != keys
                 || *previous_commands != commands
             {
-                return Err(
-                    "observed command does not determine a unique canonical projection".into(),
-                );
+                return Err(AMBIGUOUS_OTHER_PROJECTION.into());
             }
         } else {
             mapped = Some((state, keys, commands));
@@ -8817,7 +8905,7 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
-        let emitted = kernel.predicted_emissions(&initial, "wait", None).unwrap();
+        let emitted = kernel.predicted_emissions(&initial, "wait").unwrap();
         assert_eq!(emitted.len(), 2);
         assert!(
             (emitted
@@ -9134,7 +9222,7 @@ mod joint_notification_invariants {
                 .unwrap(),
             9.0
         );
-        let emitted = kernel.predicted_emissions(&initial, "wait", None).unwrap();
+        let emitted = kernel.predicted_emissions(&initial, "wait").unwrap();
         assert_eq!(
             emitted
                 .iter()
@@ -9802,7 +9890,7 @@ mod joint_notification_invariants {
             },
         };
         let emitted: f64 = kernel
-            .predicted_emissions(&initial, "wait", None)
+            .predicted_emissions(&initial, "wait")
             .unwrap()
             .into_iter()
             .flat_map(|(_, b)| b)
@@ -10093,7 +10181,7 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
-        let outcomes = kernel.predicted_emissions(&queried, "wait", None).unwrap();
+        let outcomes = kernel.predicted_emissions(&queried, "wait").unwrap();
         assert!(
             outcomes
                 .iter()
@@ -10321,90 +10409,6 @@ mod joint_notification_invariants {
             // Expected physical position is zero; both branch risks remain.
             // JointTransition carries total accrued wealth, not its increment.
             assert!((received.expected_wealth - (16.0 + 0.5)).abs() < 1e-12);
-        }
-    }
-    #[test]
-    fn continuous_mark_wealth_does_not_rebook_point_jumps_or_fill_notifications() {
-        let (mut model, law, prior, propagation) = fixture();
-        for mode in &mut model.modes {
-            mode.flows[0].drift = vec![scalar(1.0)];
-            mode.flows[0].variance = vec![scalar(4.0)];
-        }
-        let initial = pending(&model, &law, &prior);
-        assert_eq!(initial.branches[0].accrued_wealth, 7.0);
-        assert_eq!(initial.branches[0].state.coordinates[0], 5.0);
-        let wealth = JointMarkWealth {
-            mark_axis: 0,
-            tick_lot_value: 0.5,
-        };
-        let kernel = JointKernel {
-            model: &model,
-            law: &law,
-            propagation: &propagation,
-            maximum_review_seconds: 0.25,
-            observation: JointObservationMap {
-                clock_axes: vec![],
-                source_axes: vec![
-                    JointSourceAxes {
-                        label: "public:trade".into(),
-                        axes: vec![],
-                    },
-                    JointSourceAxes {
-                        label: "other:receipt".into(),
-                        axes: vec![],
-                    },
-                ],
-                direct_axes: vec![0],
-                order_relative_axes: vec![],
-                quote_edges: vec![],
-            },
-            mark_wealth: Some(&wealth),
-        };
-        let point = model.joint_point_model();
-        for (_, posterior) in kernel
-            .diffusion_outcomes_for_axes(
-                &initial,
-                "wait",
-                0.25,
-                &kernel.observation.axes(&model, &initial).unwrap(),
-            )
-            .unwrap()
-        {
-            let mark = posterior.known_coordinates[0];
-            // Fill and its price jump are already booked: only 2 lots times
-            // the new continuous increment from post-jump mark 5 remains.
-            let expected = 7.0 + 2.0 * (mark - 5.0) * 0.5;
-            assert!((joint_wealth(&posterior) - expected).abs() < 1e-12);
-            let partial = point
-                .condition_joint(
-                    &law,
-                    &posterior,
-                    "wait",
-                    &private(1, 11),
-                    0,
-                    1,
-                    &propagation,
-                )
-                .unwrap();
-            assert!((partial.expected_wealth - expected).abs() < 1e-12);
-            assert!((joint_wealth(&partial.posterior) - expected).abs() < 1e-12);
-            let complete = point
-                .condition_joint(
-                    &law,
-                    &partial.posterior,
-                    "wait",
-                    &private(2, 12),
-                    0,
-                    2,
-                    &propagation,
-                )
-                .unwrap();
-            assert!((complete.expected_wealth - expected).abs() < 1e-12);
-            let unchanged = kernel
-                .condition_continuous(&complete.posterior, "wait", 0.0, &[(0, mark)])
-                .unwrap();
-            assert!((unchanged.expected_wealth - expected).abs() < 1e-12);
-            assert!((joint_wealth(&unchanged.posterior) - expected).abs() < 1e-12);
         }
     }
     #[test]
@@ -10765,10 +10769,16 @@ impl Model {
             ),
             _ => Vec::new(),
         };
-        self.joint_unobserved_step_with(law, prior, flow, dt, end, moment_axes)
+        self.joint_unobserved_step_with(
+            law,
+            prior,
+            flow,
+            dt,
+            end,
+            moment_axes,
+            ContinuousLeg::Advance,
+        )
     }
-    /// `moment_axes` come from the full model's flow: the point model this
-    /// step runs on has no drift or diffusion to derive them from.
     pub(super) fn joint_unobserved_step_with(
         &self,
         law: &JointLaw,
@@ -10777,102 +10787,10 @@ impl Model {
         dt: f64,
         end: f64,
         moment_axes: Vec<usize>,
+        leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes);
-        self.accumulate_joint_silence(law, prior, flow, dt, end, false, &mut measure)?;
-        for branch in &prior.branches {
-            let f = self.joint_flow(&branch.state, flow)?;
-            for (i, probability) in branch.theta.probabilities()?.iter().enumerate() {
-                if *probability == 0.0 {
-                    continue;
-                }
-                let source =
-                    self.joint_point(branch, i, positive_product(branch.mass, *probability)?)?;
-                let mut advanced = source.clone();
-                for axis in self.hidden_states - 1..self.dimension {
-                    advanced.state.coordinates[axis] +=
-                        f.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
-                }
-                let wealth_delta = dt * f.wealth_rate[i].at(&source.state.coordinates)?;
-                advanced.accrued_wealth += wealth_delta;
-                advanced.advance_path(law, end, wealth_delta)?;
-                for (k, pending) in source.pending.iter().enumerate() {
-                    let phases = &law.delivery.hypotheses[i];
-                    if !pending.public_received && !pending.public_lost {
-                        let rate = phases.public_rates[pending.phase];
-                        if rate > 0.0 {
-                            let mut emitted = advanced.clone();
-                            emitted.mass =
-                                positive_product(positive_product(emitted.mass, dt)?, rate)?;
-                            emitted.pending[k].public_lost = true;
-                            measure.insert(emitted)?;
-                        }
-                    }
-                    for arrival in private_arrivals(law, pending)? {
-                        let rate = arrival.rates[i];
-                        if rate == 0.0 {
-                            continue;
-                        }
-                        let mut emitted = advanced.clone();
-                        emitted.mass = positive_product(positive_product(emitted.mass, dt)?, rate)?;
-                        if let Some(l) = arrival.leg {
-                            emitted.pending[k].fills[l].lost_atoms += arrival.quantity_atoms;
-                        }
-                        if arrival.completion {
-                            emitted.pending[k]
-                                .completion
-                                .as_mut()
-                                .ok_or("completion state absent")?
-                                .lost = true;
-                        }
-                        measure.insert(emitted)?;
-                    }
-                }
-                for mark in &f.observations {
-                    if law.events.iter().any(|e| {
-                        e.mode == source.state.mode && e.flow == flow && e.label == mark.label
-                    }) {
-                        continue;
-                    }
-                    if !self.joint_mark_enabled(law, &source, flow, &mark.label)? {
-                        continue;
-                    }
-                    for j in 0..self.hidden_states {
-                        let rate =
-                            nonnegative_joint(mark.kernel[i][j].at(&source.state.coordinates)?)?;
-                        if rate == 0.0 {
-                            continue;
-                        }
-                        let mut emitted = self.joint_point(
-                            &advanced,
-                            j,
-                            positive_product(positive_product(source.mass, dt)?, rate)?,
-                        )?;
-                        emitted.state = mark.reset.apply(&emitted.state)?;
-                        transport_other_orders(
-                            law,
-                            source.state.mode,
-                            flow,
-                            &mark.label,
-                            &mut emitted,
-                        )?;
-                        let mut hidden = vec![0.0; self.hidden_states];
-                        hidden[j] = 1.0;
-                        emitted.set_theta(ThetaMeasure::new(hidden)?)?;
-                        let wealth_delta = mark.wealth[i][j].at(&source.state.coordinates)?;
-                        emitted.accrued_wealth += wealth_delta;
-                        emitted.physical_path_reset(
-                            law,
-                            &source,
-                            &mark.reset,
-                            &mark.wealth[i][j],
-                            wealth_delta,
-                        )?;
-                        measure.insert(emitted)?;
-                    }
-                }
-            }
-        }
+        self.accumulate_joint_silence(law, prior, flow, dt, end, false, leg, &mut measure)?;
         let mut next = prior.with_branches(measure.into_branches());
         next.time = end;
         let total = normalize_joint(&mut next)?;
