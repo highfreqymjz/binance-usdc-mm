@@ -700,7 +700,7 @@ impl Session {
                 engine.apply(Event::ObservedPrior {
                     initial: Box::new(initial),
                     flow_id: config.initial_flow.clone(),
-                    model_hash: mm_core::joint::controller::fingerprint(&artifact.model)?,
+                    model_hash: artifact.identity()?.1,
                     evidence_hash: config.prior_evidence_hash.clone(),
                     received: Box::new(received.clone()),
                     now_ns,

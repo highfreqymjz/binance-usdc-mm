@@ -619,7 +619,7 @@ pub struct Artifact {
     /// The static value identity: a fingerprint of the kernel, the exit, the
     /// execution binding and the action evidence, the same for every event.
     #[serde(skip)]
-    value_hash_cache: std::sync::OnceLock<String>,
+    value_hash_cache: std::sync::OnceLock<std::result::Result<String, String>>,
     #[serde(skip)]
     continuation_bound_cache:
         std::sync::OnceLock<std::result::Result<continuation_bound::ContinuationBound, String>>,
@@ -1615,16 +1615,19 @@ impl Artifact {
     /// binds the online policy semantics; a per-root diagnostic hash is
     /// deliberately not a send-compatible value hash.
     pub fn value_hash(&self) -> Result<String> {
-        if let Some(hash) = self.value_hash_cache.get() {
-            return Ok(hash.clone());
-        }
-        let runtime = &self.joint;
-        let hash = controller::fingerprint(&(
-            window::ONLINE_POLICY_VERSION,
-            "value-contract",
-            self.joint_contract_hash(runtime)?,
-        ))?;
-        Ok(self.value_hash_cache.get_or_init(|| hash).clone())
+        // The refusal is cached like the hash: an artifact without a value
+        // identity is asked for it on every event, and deriving the answer
+        // fingerprints the kernel.
+        self.value_hash_cache
+            .get_or_init(|| {
+                let runtime = &self.joint;
+                controller::fingerprint(&(
+                    window::ONLINE_POLICY_VERSION,
+                    "value-contract",
+                    self.joint_contract_hash(runtime)?,
+                ))
+            })
+            .clone()
     }
     pub fn value_terminal_time(&self) -> Result<f64> {
         Ok(self.joint.options.end)
