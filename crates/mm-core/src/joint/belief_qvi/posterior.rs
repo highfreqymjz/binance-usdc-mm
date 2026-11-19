@@ -467,12 +467,26 @@ impl JointBranchMeasure {
             } else {
                 (branch.mass - mass) + existing.mass
             };
-            let next_correction = *correction + lost;
-            if !next_correction.is_finite() || !(mass + next_correction).is_finite() {
-                return Err("joint branch mass overflow".into());
+            if let Some(projection) = &mut self.projection {
+                // FastTwoSum above gives the exact signed residual of the
+                // two incoming binary weights. Keep a submeasure and charge
+                // only its actual deficit, including upward-rounded sums.
+                let (lower, deficit) = if lost < 0.0 {
+                    let lower = mass.next_down();
+                    (lower, Interval::point(mass - lower).add(Interval::point(lost))?)
+                } else {
+                    (mass, Interval::point(lost))
+                };
+                existing.mass = lower;
+                projection.escaped = projection.escaped.add(deficit)?;
+            } else {
+                let next_correction = *correction + lost;
+                if !next_correction.is_finite() || !(mass + next_correction).is_finite() {
+                    return Err("joint branch mass overflow".into());
+                }
+                existing.mass = mass;
+                *correction = next_correction;
             }
-            existing.mass = mass;
-            *correction = next_correction;
             // Do not synthesize/round a new theta vector. Either representative
             // has the same ratios and exact guard signs. Choose deterministically.
             if branch

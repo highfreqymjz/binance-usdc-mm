@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v3-receipt-row";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v4-directed-merge";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior has escaped support; complete-kernel error is unknown";
 

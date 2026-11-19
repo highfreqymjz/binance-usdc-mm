@@ -13,8 +13,8 @@ use super::projection::ProjectionMode;
 use crate::joint::qvi::cell_enclosure::Interval;
 
 /// Encloses the exact sum of the *stored binary64* atom masses, before
-/// normalization. Does not enclose their products, reductions in the branch
-/// accumulator, or the mass of paths outside the finite approximation.
+/// normalization. The bounded accumulator books its own merge deficits.
+/// Products before insertion and paths outside the grid have separate errors.
 pub(super) fn represented_mass(branches: &[JointBranch]) -> Result<Interval> {
     let mut total = Interval::point(0.0);
     for branch in branches {
