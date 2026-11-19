@@ -1,7 +1,8 @@
 //! Bounded sparse accumulation of the existing joint kernel's target states.
-//! This is an exact real-measure quotient, not a distance or a tail cutoff.
+//! Exact key coalescence with a separate, conditional moment projection at capacity.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 // Atom iteration and the representative of proportional theta measures affect
 // numerical replay and persisted value artifacts, even with no wire change.
@@ -121,6 +122,7 @@ pub(super) struct JointBranchMeasure {
     physical_key: PhysicalKey,
     len: usize,
     maximum: usize,
+    stage: Option<(&'static str, f64)>,
     /// Coordinates a moment-preserving merge may average (`gaussian`).
     /// Empty: distinct branches are never merged.
     moment_axes: Vec<usize>,
@@ -136,8 +138,74 @@ impl JointBranchMeasure {
             physical_key: PhysicalKey::default(),
             len: 0,
             maximum,
+            stage: None,
             moment_axes,
         }
+    }
+
+    pub(super) fn at_stage(mut self, stage: &'static str, time: f64) -> Self {
+        self.stage = Some((stage, time));
+        self
+    }
+
+    /// Summarize the support reached at the first rejected insertion. The
+    /// marginals overlap and cannot identify an unenumerated remainder.
+    #[cold]
+    fn capacity_error(&self, incoming: &JointBranch, projection_attempted: bool) -> String {
+        let mut modes = BTreeSet::new();
+        let mut coordinates = BTreeSet::new();
+        let mut thetas = BTreeSet::new();
+        let mut covariances = BTreeSet::new();
+        let mut wealth = BTreeSet::new();
+        let mut public_measures = BTreeSet::new();
+        let mut pending_max = 0;
+        let mut public_labels: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
+        let has_context = self.contexts.contains_key(&self.context_key);
+        let entries = self
+            .contexts
+            .values()
+            .flat_map(|group| group.iter().map(|(key, (branch, _))| (key, branch)));
+        for (key, branch) in entries.chain(std::iter::once((&self.physical_key, incoming))) {
+            modes.insert(key.mode);
+            coordinates.insert(key.coordinates.as_slice());
+            thetas.insert(key.theta.as_slice());
+            covariances.insert(key.covariance.as_slice());
+            wealth.insert(key.wealth);
+            public_measures.insert(key.unnotified.as_slice());
+            pending_max = pending_max.max(branch.pending.len());
+            for item in &branch.unnotified {
+                let (atoms, maximum) = public_labels.entry(&item.label).or_default();
+                *atoms += 1;
+                *maximum = maximum.max(item.mean);
+            }
+        }
+        let stage = match self.stage {
+            Some((stage, time)) => format!("{stage}@{time:.6}s"),
+            None => "compact".into(),
+        };
+        let contexts = self.contexts.len() + usize::from(!has_context);
+        let mut message = format!(
+            "{}: {stage} distinct posterior branches {} exceed limit {} ctx={contexts} x={} pub={} theta={} cov={} mode={} wealth={} pending_max={pending_max} projected={projection_attempted} labels={}",
+            qvi::COMPUTE_DEADLINE,
+            self.len.saturating_add(1),
+            self.maximum,
+            coordinates.len(),
+            public_measures.len(),
+            thetas.len(),
+            covariances.len(),
+            modes.len(),
+            wealth.len(),
+            public_labels.len(),
+        );
+        // Bound the text independently of the atom limit. Ties use the
+        // ascending label order of the map. Values are means, not counts.
+        let mut labels: Vec<_> = public_labels.into_iter().collect();
+        labels.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
+        for (label, (atoms, maximum)) in labels.into_iter().take(4) {
+            let label: String = label.chars().take(24).collect();
+            let _ = write!(message, " {label:?}[atoms={atoms},max_mean={maximum:.3e}]");
+        }
+        message
     }
 
     /// At capacity: replace the branches that share one discrete context
@@ -398,17 +466,13 @@ impl JointBranchMeasure {
             return Ok(());
         }
         if self.len == self.maximum {
-            if !self.moment_axes.is_empty() && self.collapse()? {
+            let projection_attempted = !self.moment_axes.is_empty();
+            if projection_attempted && self.collapse()? {
                 return self.insert(branch);
             }
-            return Err(format!(
-                "{}: belief_qvi:{}: distinct posterior branches {} exceed limit {}",
-                qvi::COMPUTE_DEADLINE,
-                line!(),
-                self.len.saturating_add(1),
-                self.maximum,
-            )
-            .into());
+            // collapse() only rebuilds with empty moment axes and swaps the
+            // completed index. The scratch keys still identify `branch`.
+            return Err(self.capacity_error(&branch, projection_attempted));
         }
         let group = if let Some(group) = self.contexts.get_mut(&self.context_key) {
             group

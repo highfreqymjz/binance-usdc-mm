@@ -3863,7 +3863,8 @@ impl Model {
         moment_axes: Vec<usize>,
         leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes);
+        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes)
+            .at_stage("silence", end);
         self.accumulate_joint_silence(law, prior, flow, dt, end, true, leg, &mut measure)?;
         let mut result = prior.with_branches(measure.into_branches());
         result.time = end;
@@ -6463,6 +6464,10 @@ impl JointKernel<'_> {
                     JointBranchMeasure::with_moment_axes(
                         self.law.maximum_branches,
                         moment_axes.clone(),
+                    )
+                    .at_stage(
+                        if receipt.is_empty() { "diffusion" } else { "receipt" },
+                        state.time,
                     )
                 })
                 .insert(branch)?;
@@ -10895,7 +10900,8 @@ impl Model {
         moment_axes: Vec<usize>,
         leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes);
+        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes)
+            .at_stage("gap", end);
         self.accumulate_joint_silence(law, prior, flow, dt, end, false, leg, &mut measure)?;
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
