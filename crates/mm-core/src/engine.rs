@@ -4130,7 +4130,7 @@ impl State {
                 }
                 self.check_delivered(received, *now_ns)?;
                 let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
-                if model_hash != &crate::joint::controller::fingerprint(&artifact.model)?
+                if model_hash != &artifact.identity()?.1
                     || *now_ns >= artifact.expires_ns
                 {
                     return Err("observed prior model identity or expiry mismatch".into());
@@ -6273,7 +6273,7 @@ impl Engine {
         })?;
         let (base_sequence, received) =
             base.ok_or("the installed model has no recorded prior to refilter from")?;
-        let model_hash = crate::joint::controller::fingerprint(&artifact.model)?;
+        let model_hash = artifact.identity()?.1;
         let evidence_hash = crate::joint::controller::fingerprint(&(base_sequence, &received))?;
         let mut start = self.visit_history_after(base_sequence, |_, _, _, _| Ok(()))?;
         start.continuous = Some(Arc::from(artifact.clone()));

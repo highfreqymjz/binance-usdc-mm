@@ -55,6 +55,14 @@ impl CoreBatch {
         ))
     }
     fn validate(&self) -> Result<()> {
+        if self.sha256 != self.checksum()? {
+            return Err("learning Core batch checksum mismatch".into());
+        }
+        self.validate_shape()
+    }
+    /// Everything `validate` checks except the checksum: for a batch whose
+    /// checksum this process has just computed from the same fields.
+    fn validate_shape(&self) -> Result<()> {
         self.through.validate()?;
         if let Some(from) = &self.from {
             from.validate()?;
@@ -69,7 +77,6 @@ impl CoreBatch {
         }
         if self.kind != "core_batch"
             || self.schema != 1
-            || self.sha256 != self.checksum()?
             || self.records.iter().any(|r| {
                 !matches!(
                     r["kind"].as_str(),
@@ -264,6 +271,10 @@ impl PendingIndex {
             format!("unsupported learning evidence; canonical Core batch required: {e}")
         })?;
         batch.validate()?;
+        self.apply_batch(&batch)
+    }
+    /// Apply a batch already validated (or built and checksummed here).
+    fn apply_batch(&mut self, batch: &CoreBatch) -> Result<()> {
         if self.core_watermark.as_ref() == Some(&batch.through)
             && self.last_batch_sha256.as_ref() == Some(&batch.sha256)
         {
@@ -272,8 +283,8 @@ impl PendingIndex {
         if batch.from != self.core_watermark {
             return Err("learning Core batch does not extend its durable watermark".into());
         }
-        self.core_watermark = Some(batch.through);
-        self.last_batch_sha256 = Some(batch.sha256);
+        self.core_watermark = Some(batch.through.clone());
+        self.last_batch_sha256 = Some(batch.sha256.clone());
         for record in &batch.records {
             self.apply_record(record)?;
         }
@@ -658,14 +669,21 @@ impl Store {
     }
     /// Every record commits or failure latches; callers must stop new risk on
     /// Err. A failed partial batch cannot safely be retried in this process.
-    fn append(&mut self, records: &[serde_json::Value]) -> Result<usize> {
+    /// `typed` is the batch `records[0]` was serialized from, built and
+    /// checksummed by the caller: the index applies it directly instead of
+    /// parsing and re-hashing its own serialization.
+    fn append_typed(
+        &mut self,
+        records: &[serde_json::Value],
+        typed: Option<&CoreBatch>,
+    ) -> Result<usize> {
         if let Some(reason) = &self.failed {
             return Err(reason.clone());
         }
         if records.is_empty() {
             return Ok(0);
         }
-        match self.append_inner(records) {
+        match self.append_inner(records, typed) {
             Ok(n) => Ok(n),
             Err(reason) => {
                 self.dropped = self.dropped.saturating_add(records.len() as u64);
@@ -674,7 +692,11 @@ impl Store {
             }
         }
     }
-    fn append_inner(&mut self, records: &[serde_json::Value]) -> Result<usize> {
+    fn append_inner(
+        &mut self,
+        records: &[serde_json::Value],
+        typed: Option<&CoreBatch>,
+    ) -> Result<usize> {
         let mut pending = self.pending.clone();
         for record in records {
             let mut line = serde_json::to_vec(record).map_err(|e| e.to_string())?;
@@ -688,7 +710,10 @@ impl Store {
             {
                 return Err("learning evidence byte capacity exceeded".into());
             }
-            pending.apply(record)?;
+            match typed {
+                Some(batch) => pending.apply_batch(batch)?,
+                None => pending.apply(record)?,
+            }
             if self.file.is_none() || self.file_bytes + n > MAXIMUM_FILE_BYTES {
                 self.rotate()?;
             }
@@ -738,7 +763,7 @@ impl Store {
             sha256: String::new(),
         };
         batch.sha256 = batch.checksum()?;
-        batch.validate()?;
+        batch.validate_shape()?;
         if self.pending.core_watermark.as_ref() == Some(through)
             && self.pending.last_batch_sha256.as_ref() == Some(&batch.sha256)
         {
@@ -747,7 +772,8 @@ impl Store {
         if self.pending.core_watermark.as_ref() != from {
             return Err("learning batch starts at a different durable Core watermark".into());
         }
-        self.append(&[serde_json::to_value(batch).map_err(|e| e.to_string())?])?;
+        let value = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
+        self.append_typed(&[value], Some(&batch))?;
         Ok(records.len())
     }
     pub fn pending(&self) -> Vec<mm_core::learning::PendingMarkout> {
