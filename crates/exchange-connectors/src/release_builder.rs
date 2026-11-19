@@ -1289,48 +1289,13 @@ pub struct MarketLaw {
     pub maximum_mark_ticks: f64,
 }
 
-/// Probability that one trade of quantity bin `bin` exceeds `ahead` lots:
-/// uniform quantities inside a finite bin, the fitted geometric tail beyond.
-fn passes(p: &Parameters, channel: usize, bin: usize, edges: &[i64], ahead: i64) -> f64 {
-    if bin < edges.len() {
-        let lower = if bin == 0 { 1 } else { edges[bin - 1] };
-        let upper = edges[bin] - 1;
-        if upper < lower {
-            return 0.0;
-        }
-        let above = (upper - ahead).clamp(0, upper - lower + 1);
-        above as f64 / (upper - lower + 1) as f64
-    } else {
-        let law = &p.channels[channel].marks;
-        if ahead < law.tail_start {
-            1.0
-        } else {
-            (1.0 - law.tail_success).powf((ahead - law.tail_start + 1) as f64)
-        }
-    }
-}
-/// Hawkes intensity of aggressor `channel` trading in bin `bin`, times
-/// `factor`.
-fn bin_rate(
-    g: &Generator,
-    p: &Parameters,
-    channel: usize,
-    bin: usize,
-    factor: f64,
-) -> Result<Affine> {
-    let edges = &g.schema.trade_lots;
-    let law = &p.channels[channel].marks;
-    let (quantity, weight) = if bin < edges.len() {
-        let lower = if bin == 0 { 1 } else { edges[bin - 1] };
-        let upper = edges[bin] - 1;
-        (lower, (upper - lower + 1).max(1) as f64)
-    } else {
-        (law.tail_start, 1.0 / law.tail_success)
-    };
+/// Unmarked physical channel intensity. The path weight integrates the mark
+/// exactly once over the intersection of the sweep region and receipt bin.
+fn channel_rate(g: &Generator, p: &Parameters, channel: usize) -> Result<Affine> {
     let d = g.dimension();
     let mut rate = constant(0.0, d);
     rate.nonlinear.push(Nonlinear::HawkesMark {
-        weight: weight * factor,
+        weight: 1.0,
         parameters: Box::new(p.clone()),
         // The queue-reactive baseline's features: 1 and the book's depth
         // imbalance (the fitted weights' order, `calibrate`).
@@ -1345,10 +1310,7 @@ fn bin_rate(
         },
         memory_axes: vec![vec![g.buy_memory()], vec![g.sell_memory()]],
         channel,
-        mark: Some(Mark {
-            quantity,
-            offset: 0,
-        }),
+        mark: None,
         context: MarkContext {
             bounds: vec![None; p.channels.len()],
         },
@@ -2472,26 +2434,33 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                                 .checked_add(quantity)
                                 .ok_or("own sweep volume overflow")?;
                         }
-                        let mut breaks = vec![1];
-                        for (ahead, quantity) in &starts {
-                            for step in 1..=*quantity {
-                                breaks.push(
-                                    ahead.checked_add(step).ok_or("sweep threshold overflow")?,
-                                );
+                        let edges = &g.schema.trade_lots;
+                        let bin_lo = bin.checked_sub(1).map_or(1, |i| edges[i]);
+                        let bin_hi = edges.get(bin).map(|edge| edge - 1);
+                        // Only enumerate queue changes inside this receipt bin. A singleton
+                        // lot bin has just one sweep, however large the resting order is.
+                        let mut breaks = vec![bin_lo];
+                        for &(ahead, quantity) in &starts {
+                            if quantity == 0 { continue; }
+                            let last = ahead.checked_add(quantity).ok_or("sweep threshold overflow")?;
+                            let hi = bin_hi.map_or(last, |v| v.min(last));
+                            let first = ahead + 1; // quantity > 0 and last was checked
+                            // bin_lo is already present; fill ranges follow FIFO and do
+                            // not overlap. Enforce construction capacity before allocating.
+                            let lo = first.max(bin_lo.saturating_add(1));
+                            if lo <= hi {
+                                let count = usize::try_from(hi - lo + 1).map_err(|_| "sweep region count overflow")?;
+                                if breaks.len().checked_add(count).is_none_or(|n| n > limit) {
+                                    return Err("physical sweep regions exceed construction capacity".into());
+                                }
+                                breaks.extend(lo..=hi);
                             }
                         }
                         breaks.sort_unstable();
                         breaks.dedup();
-                        let survival = |volume| {
-                            if volume <= 1 {
-                                1.0
-                            } else {
-                                passes(p, channel, bin, &g.schema.trade_lots, volume - 1)
-                            }
-                        };
                         for (i, from) in breaks.iter().enumerate() {
-                            let probability =
-                                survival(*from) - breaks.get(i + 1).map_or(0.0, |v| survival(*v));
+                            let hi = breaks.get(i + 1).map(|next| next - 1).or(bin_hi);
+                            let probability = p.channels[channel].marks.quantity_interval_mass(0, *from, hi)?;
                             if probability <= 0.0 {
                                 continue;
                             }
@@ -2633,6 +2602,18 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         .joint
         .as_ref()
         .ok_or("joint generation contract missing")?;
+    let p = joint.physical_hawkes.as_ref().ok_or("physical-time Hawkes missing")?;
+    if p.channels.len() != 2 || p.beta.len() != 1
+        || p.channels[0].kind != EventKind::ConsumeAsk || p.channels[1].kind != EventKind::ConsumeBid {
+        return Err("physical sweep requires buy/sell aggressor channels and one decay basis".into());
+    }
+    for c in &p.channels {
+        c.marks.validate()?;
+        if c.marks.bins.iter().any(|b| b.offset != 0 && b.probability > 0.0)
+            || c.marks.tail_offset != 0 && c.marks.tail_probability > 0.0 {
+            return Err("physical sweep lacks released nonzero-offset marks".into());
+        }
+    }
     let lot = g.contract.units().lot;
     let mut catalog = seed.clone();
     catalog.structured_modes.clear();
@@ -2973,7 +2954,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             let rate = if event.ioc.is_some() || event.amend_cancel.is_some() {
                 constant(1.0, d)
             } else {
-                bin_rate(g, physical_hawkes, event.channel, event.bin, 1.0)?
+                channel_rate(g, physical_hawkes, event.channel)?
             };
             let label = execution_label(&event.label, &modes[event.destination].name);
             let mut reset = event.transition.reset(g, event.destination);
@@ -3413,12 +3394,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v13:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
+            "builder-v14:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
             2 * g.levels,
             g.maximum_commands,
             g.imbalance_levels
         ),
-        observation_version: "builder-v13:source-receipts+command-dag+physical-priority".into(),
+        observation_version: "builder-v14:source-receipts+command-dag+physical-priority".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -4509,7 +4490,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v13:dataset={}:plan={}:report={}",
+        "builder-v14:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

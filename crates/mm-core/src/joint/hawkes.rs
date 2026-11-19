@@ -69,6 +69,53 @@ impl MarkLaw {
                 b.probability.ln() - ((b.upper - b.lower + 1) as f64).ln()
             })
     }
+    /// P(offset, lower <= Q <= upper) for a validated physical mark law. None is
+    /// an open-ended upper limit. Integrate each component before summing: the
+    /// difference of two rounded tail CDFs can erase a positive sweep row.
+    pub fn quantity_interval_mass(
+        &self,
+        offset: i64,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> Result<f64> {
+        if lower < 1 || upper.is_some_and(|hi| hi < lower) {
+            return Err("invalid physical quantity interval".into());
+        }
+        let mut mass = 0.0;
+        for b in self
+            .bins
+            .iter()
+            .filter(|b| b.offset == offset && b.probability > 0.0)
+        {
+            let lo = lower.max(b.lower);
+            let hi = upper.map_or(b.upper, |hi| b.upper.min(hi));
+            if hi >= lo {
+                let part = b.probability * ((hi - lo + 1) as f64 / (b.upper - b.lower + 1) as f64);
+                if part == 0.0 {
+                    return Err("positive finite mark mass underflows".into());
+                }
+                mass += part;
+            }
+        }
+        let lo = lower.max(self.tail_start);
+        if self.tail_offset == offset
+            && self.tail_probability > 0.0
+            && upper.is_none_or(|hi| lo <= hi)
+        {
+            let log_q = (-self.tail_success).ln_1p();
+            let interval = upper.map_or(1.0, |hi| -(((hi - lo + 1) as f64) * log_q).exp_m1());
+            let part =
+                self.tail_probability * (((lo - self.tail_start) as f64) * log_q).exp() * interval;
+            if part == 0.0 {
+                return Err("positive geometric mark mass underflows".into());
+            }
+            mass += part;
+        }
+        if !mass.is_finite() {
+            return Err("nonfinite physical mark interval mass".into());
+        }
+        Ok(mass)
+    }
     /// Finite physical support, conditional on the current removable quantities.
     /// The geometric tail is integrated analytically, not clipped at a sample cap.
     pub fn bounded_mass(&self, bounds: &BTreeMap<i64, i64>) -> Result<f64> {
@@ -76,20 +123,12 @@ impl MarkLaw {
         if bounds.values().any(|n| *n < 0) {
             return Err("negative mark support".into());
         }
-        let mut mass = 0.0;
-        for b in &self.bins {
-            let hi = b.upper.min(bounds.get(&b.offset).copied().unwrap_or(0));
-            if hi >= b.lower {
-                mass += b.probability * (hi - b.lower + 1) as f64 / (b.upper - b.lower + 1) as f64;
-            }
-        }
-        let max = bounds.get(&self.tail_offset).copied().unwrap_or(0);
-        if max >= self.tail_start {
-            let count = max - self.tail_start + 1;
-            mass +=
-                self.tail_probability * (-(count as f64 * (-self.tail_success).ln_1p()).exp_m1());
-        }
-        Ok(mass)
+        bounds
+            .iter()
+            .filter(|(_, hi)| **hi > 0)
+            .try_fold(0.0, |mass, (&offset, &hi)| {
+                Ok(mass + self.quantity_interval_mass(offset, 1, Some(hi))?)
+            })
     }
     pub fn bounded_log_probability(&self, mark: &Mark, bounds: &BTreeMap<i64, i64>) -> Result<f64> {
         let mass = self.bounded_mass(bounds)?;

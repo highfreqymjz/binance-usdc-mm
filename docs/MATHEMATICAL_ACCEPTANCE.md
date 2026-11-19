@@ -588,3 +588,9 @@ State v48、Proposal replay v21、ModelRelease v22，投影身份 `joint-grid-su
 支持域：物理行发出一笔聚合成交，绑定的自有腿总量不超过该笔量、成交价一致；方向取主动方（Post-only 腿反向，Reduce IOC 同向）。价格不明而仍可能发出该观察时不能静默删去该质量。原生区间仅由端点确定所有权，区间内部不充当唯一关联。上述是必要相容性条件，并非已拟合匿名成交逐价逐量的条件分布；一般 Depth/Mark 批次密度、Own Fill 资格和经济上下界仍未证明。
 
 核身份 `joint-source-theta-receipt-law-v12-canonical-print`，State v50 / Proposal replay v23 / ModelRelease v24。全工作区离线编译、`git diff --check` 通过；未执行测试、WAL 恢复或 Shadow。
+
+### #96 同一物理数量律上的联合扫单行
+
+基线 `a9e7f5b`。设 B 为收到的整数数量分箱，I 为在给定 θ、队列、命令效果和优先级下产生同一自有成交向量的整数区间。生成器现在以通道强度乘 `MarkLaw(B∩I)` 编译物理跳转行，不再把代表数量的点概率放大成分箱概率，再乘另一套排队生存概率。有限均匀段按交集长度计量；无上限几何段以 log1p / expm1 积分，避免相减两个接近 1 的生存值。正质量下溢拒绝构建。分箱内仅展开实际改变成交向量的阈值，并在分配前检查构建容量。Core 有界撤单数量的归一化也使用同一积分函数。
+
+这是给定冻结参数、零 offset、两侧单基 Hawkes 及 FIFO 队列假设的数值点值，不是浮点误差证书；尾段的记忆重置仍用代表数量。它不单独给出实收精确数量在延迟送达时的条件律，也不是 Own Fill 统计验证。生成身份 builder-v14，State v51 / Proposal replay v24 / ModelRelease v25。仅手工编译与差异检查，不代表部署或恢复验收。
