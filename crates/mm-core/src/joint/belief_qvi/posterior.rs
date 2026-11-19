@@ -1,5 +1,5 @@
 //! Bounded sparse accumulation of the existing joint kernel's target states.
-//! Exact key coalescence with a separate, conditional moment projection at capacity.
+//! Only equivalent atoms coalesce. Bounded projection accounts for omitted mass separately.
 use super::*;
 use qvi::cell_enclosure::Interval;
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,9 +124,7 @@ pub(super) struct JointBranchMeasure {
     maximum: usize,
     projection: Option<ProjectionAccumulator>,
     stage: Option<(&'static str, f64)>,
-    /// Coordinates a moment-preserving merge may average (`gaussian`).
-    /// Empty: distinct branches are never merged.
-    moment_axes: Vec<usize>,
+
 }
 struct ProjectionAccumulator {
     escaped: Interval,
@@ -136,9 +134,6 @@ struct ProjectionAccumulator {
 }
 impl JointBranchMeasure {
     pub(super) fn new(maximum: usize) -> Self {
-        Self::with_moment_axes(maximum, Vec::new())
-    }
-    pub(super) fn with_moment_axes(maximum: usize, moment_axes: Vec<usize>) -> Self {
         Self {
             contexts: BTreeMap::new(),
             context_key: Vec::new(),
@@ -147,7 +142,6 @@ impl JointBranchMeasure {
             maximum,
             projection: None,
             stage: None,
-            moment_axes,
         }
     }
 
@@ -156,7 +150,6 @@ impl JointBranchMeasure {
             escaped: Interval::point(0.0),
             floor: 0.0,
         });
-        self.moment_axes.clear();
         self
     }
 
@@ -213,7 +206,7 @@ impl JointBranchMeasure {
     /// Summarize the support reached at the first rejected insertion. The
     /// marginals overlap and cannot identify an unenumerated remainder.
     #[cold]
-    fn capacity_error(&self, incoming: &JointBranch, projection_attempted: bool) -> String {
+    fn capacity_error(&self, incoming: &JointBranch) -> String {
         let mut modes = BTreeSet::new();
         let mut coordinates = BTreeSet::new();
         let mut thetas = BTreeSet::new();
@@ -247,7 +240,7 @@ impl JointBranchMeasure {
         };
         let contexts = self.contexts.len() + usize::from(!has_context);
         let mut message = format!(
-            "{}: {stage} distinct posterior branches {} exceed limit {} ctx={contexts} x={} pub={} theta={} cov={} mode={} wealth={} pending_max={pending_max} projected={projection_attempted} labels={}",
+            "{}: {stage} distinct posterior branches {} exceed limit {} ctx={contexts} x={} pub={} theta={} cov={} mode={} wealth={} pending_max={pending_max} labels={}",
             qvi::COMPUTE_DEADLINE,
             self.len.saturating_add(1),
             self.maximum,
@@ -268,117 +261,6 @@ impl JointBranchMeasure {
             let _ = write!(message, " {label:?}[atoms={atoms},max_count={maximum}]");
         }
         message
-    }
-
-    /// At capacity: replace the branches that share one discrete context
-    /// (pending notifications, orders, commands, mode, theta ray, path-risk
-    /// absence and every non-moment coordinate) by one branch with their
-    /// total mass, mass-weighted mean and wealth, and the covariance
-    /// Σ wᵢ (Pᵢ + (xᵢ − m)(xᵢ − m)ᵀ). No mass and no pending event is
-    /// dropped; the first two moments of the group are exact. The shape of
-    /// the mixture inside a context is projected on those moments, and the
-    /// correlation of wealth with the averaged coordinates is not kept.
-    fn collapse(&mut self) -> Result<bool> {
-        let before = self.len;
-        let axes = std::mem::take(&mut self.moment_axes);
-        let mut parts: BTreeMap<(Vec<u8>, usize, Vec<(u64, i32)>, Vec<u64>), Vec<JointBranch>> =
-            BTreeMap::new();
-        let mut single = Vec::new();
-        for (context, group) in std::mem::take(&mut self.contexts) {
-            for (key, (mut branch, correction)) in group {
-                // Fold the compensated low-order mass in, as `into_branches`.
-                branch.mass += correction;
-                if branch.path_risk.is_some() || !branch.unnotified.is_empty() {
-                    single.push(branch);
-                    continue;
-                }
-                let fixed = key
-                    .coordinates
-                    .iter()
-                    .enumerate()
-                    .filter(|(axis, _)| !axes.contains(axis))
-                    .map(|(_, bits)| *bits)
-                    .collect();
-                parts
-                    .entry((context.clone(), key.mode, key.theta, fixed))
-                    .or_default()
-                    .push(branch);
-            }
-        }
-        let mut rebuilt = Self::new(usize::MAX);
-        for branch in single {
-            rebuilt.insert(branch)?;
-        }
-        for (_, mut members) in parts {
-            if members.len() == 1 {
-                rebuilt.insert(members.pop().ok_or("empty posterior part")?)?;
-                continue;
-            }
-            let total: f64 = members.iter().map(|b| b.mass).sum();
-            if !total.is_finite() || total <= 0.0 {
-                return Err("invalid posterior part mass".into());
-            }
-            let mut union: Vec<usize> = members
-                .iter()
-                .flat_map(|b| b.covariance.iter().flat_map(|c| c.axes.iter().copied()))
-                .collect();
-            for axis in &axes {
-                let first = members[0].state.coordinates[*axis];
-                if members.iter().any(|b| b.state.coordinates[*axis] != first) {
-                    union.push(*axis);
-                }
-            }
-            union.sort_unstable();
-            union.dedup();
-            let k = union.len();
-            let mut mean = vec![0.0; k];
-            let mut wealth = 0.0;
-            for b in &members {
-                let w = b.mass / total;
-                for (i, axis) in union.iter().enumerate() {
-                    mean[i] += w * b.state.coordinates[*axis];
-                }
-                wealth += w * b.accrued_wealth;
-            }
-            let mut values = vec![0.0; k * k];
-            for b in &members {
-                let w = b.mass / total;
-                let own = b.covariance.as_ref().map(|c| c.on(&union));
-                for i in 0..k {
-                    let di = b.state.coordinates[union[i]] - mean[i];
-                    for j in 0..k {
-                        let dj = b.state.coordinates[union[j]] - mean[j];
-                        values[i * k + j] +=
-                            w * (own.as_ref().map_or(0.0, |p| p[i * k + j]) + di * dj);
-                    }
-                }
-            }
-            let heaviest = members
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.mass.total_cmp(&b.1.mass))
-                .map(|(i, _)| i)
-                .ok_or("empty posterior part")?;
-            let mut merged = members.swap_remove(heaviest);
-            for other in &members {
-                for (old, new) in merged.pending.iter_mut().zip(&other.pending) {
-                    if new.occurred_at.total_cmp(&old.occurred_at).is_lt() {
-                        old.occurred_at = new.occurred_at;
-                    }
-                }
-            }
-            merged.mass = total;
-            merged.accrued_wealth = wealth;
-            for (i, axis) in union.iter().enumerate() {
-                merged.state.coordinates[*axis] = mean[i];
-            }
-            merged.covariance = BranchCovariance::finish(union, values)?;
-            rebuilt.insert(merged)?;
-        }
-        self.contexts = rebuilt.contexts;
-        self.len = rebuilt.len;
-        self.moment_axes = axes;
-        Ok(self.len < before)
     }
 
     pub(super) fn insert(&mut self, mut branch: JointBranch) -> Result<()> {
@@ -514,11 +396,7 @@ impl JointBranchMeasure {
                     return Ok(());
                 }
             } else {
-                let projection_attempted = !self.moment_axes.is_empty();
-                if projection_attempted && self.collapse()? {
-                    return self.insert(branch);
-                }
-                return Err(self.capacity_error(&branch, projection_attempted));
+                return Err(self.capacity_error(&branch));
             }
         }
         let group = if let Some(group) = self.contexts.get_mut(&self.context_key) {

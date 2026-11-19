@@ -2,19 +2,11 @@
 //!
 //! The finite sigma-point lattice multiplies the branch count by 2·(drivers)
 //! at every mesh step and can never equal a real received coordinate. For
-//! the axes whose flow is a linear SDE (drift affine in those axes only,
-//! diffusion independent of them, apart from a variance that depends on its
-//! own axis), a branch instead carries the conditional mean in
-//! `state.coordinates` and the conditional covariance here.
-//!
-//! Exact under those assumptions: the mean and covariance over a step
-//! (series of the linear moment equations), affine event resets (J P Jᵀ), and
-//! conditioning on an exactly received coordinate (Gaussian formula; the
-//! predictive log-density is the observation's score). Not exact, and stated
-//! as such by the caller: a variance depending on its own axis uses
-//! E[q(x)] = q(m) + ½ q″ P at the step start; rates and other nonlinear
-//! fields are evaluated at the mean; a bounded coordinate's law is projected
-//! on its first two moments.
+//! an affine continuous subsystem driven by additive Brownian noise, carry
+//! its joint mean and covariance. Include indirectly forced coordinates,
+//! even when their instantaneous variance is zero. A Jacobi diffusion is
+//! not Gaussian; two moments cannot supply its receipt likelihood.
+//! These are numerical moment equations, not joint filtering error bounds.
 use super::*;
 
 /// Row-major covariance over `axes` (strictly increasing coordinate axes).
@@ -102,12 +94,11 @@ impl BranchCovariance {
                 values[i * k + j] = v;
                 values[j * k + i] = v;
             }
-            // Rounding of P − XᵀX may leave a tiny negative variance.
-            if values[i * k + i] < 0.0 {
-                if values[i * k + i] < -1e-9 * (1.0 + values[i * k + i].abs()) {
-                    return Err("joint branch covariance lost positivity".into());
-                }
-                values[i * k + i] = 0.0;
+            // A negative variance has no Gaussian law. Do not convert it to
+            // a point observation using an absolute jitter tolerance.
+            if values[i * k + i] < 0.0 || (values[i * k + i] == 0.0
+                && (0..k).any(|j| values[i * k + j] != 0.0 || values[j * k + i] != 0.0)) {
+                return Err("joint branch covariance lost positivity".into());
             }
         }
         if values.iter().any(|v| !v.is_finite()) {
@@ -286,58 +277,45 @@ impl JointBranch {
 
 }
 
-/// Coordinates a moment-preserving merge may average: those the flow moves
-/// by a self-reverting linear drift (Hawkes memory, book edges, imbalance)
-/// or by diffusion. Constant coordinates and clocks (own order prices,
-/// resource budgets, ages) are never averaged; branches that differ on them
-/// stay separate.
-pub(super) fn moment_axes(f: &FlowSpec, prefix: usize) -> Vec<usize> {
-    (prefix..f.drift.len())
-        .filter(|axis| {
-            let drift = &f.drift[*axis];
-            let variance = &f.variance[*axis];
-            drift.nonlinear.is_empty()
-                && (drift.coefficients[*axis] != 0.0
-                    || variance.intercept != 0.0
-                    || !variance.nonlinear.is_empty()
-                    || variance.coefficients.iter().any(|c| *c != 0.0)
-                    || f.factors.iter().any(|factor| {
-                        factor.loadings.get(*axis).is_some_and(|l| *l != 0.0)
-                    }))
-        })
-        .collect()
+/// Find the closed physical drift block containing the Brownian drivers and
+/// any incoming uncertainty. A coordinate may transmit Brownian noise purely
+/// through its drift (e.g. an integrated price). Conversely a moving affine
+/// input must be integrated, not frozen at its start value. Theta's prefix is
+/// fixed on the source branch during the continuous leg.
+fn affine_noise_block(
+    f: &FlowSpec, prefix: usize, dimension: usize, incoming: Option<&BranchCovariance>,
+) -> Option<Vec<usize>> {
+    let constant_variance = |v: &Affine| v.nonlinear.is_empty()
+        && v.coefficients.len() == dimension && v.coefficients.iter().all(|c| *c == 0.0)
+        && v.intercept.is_finite() && v.intercept >= 0.0;
+    if f.drift.len() != dimension || f.variance.len() != dimension
+        || !f.variance.iter().all(constant_variance)
+        || f.factors.iter().any(|v| v.loadings.len() != dimension || !constant_variance(&v.variance)) {
+        return None;
+    }
+    let mut axes: Vec<_> = (0..dimension).filter(|&axis| {
+        f.variance[axis].intercept > 0.0
+            || f.factors.iter().any(|v| v.variance.intercept > 0.0 && v.loadings[axis] != 0.0)
+            || incoming.is_some_and(|p| p.axes.contains(&axis))
+    }).collect();
+    if axes.iter().any(|&a| a < prefix) { return None; }
+    loop {
+        let old = axes.len();
+        for (axis, field) in f.drift.iter().enumerate().skip(prefix) {
+            if axes.contains(&axis) || depends(field, &axes) {
+                if !field.nonlinear.is_empty() || field.coefficients.len() != dimension { return None; }
+                if !axes.contains(&axis) { axes.push(axis); }
+                for (input, &c) in field.coefficients.iter().enumerate().skip(prefix) {
+                    if c != 0.0 && !axes.contains(&input) { axes.push(input); }
+                }
+            }
+        }
+        if old == axes.len() { break; }
+    }
+    axes.sort_unstable();
+    Some(axes)
 }
 
-/// Whether `step` carries this flow's diffusion as an exact conditional
-/// Gaussian (never as cubature atoms): every diffusing axis has a drift
-/// affine in the diffusing axes only, factor variances do not depend on
-/// them, and an axis variance depends on no other diffusing axis.
-pub(super) fn flow_is_linear_gaussian(f: &FlowSpec, dimension: usize) -> bool {
-    let axes: Vec<usize> = (0..dimension)
-        .filter(|axis| {
-            let variance = &f.variance[*axis];
-            variance.intercept != 0.0
-                || !variance.nonlinear.is_empty()
-                || variance.coefficients.iter().any(|c| *c != 0.0)
-                || f.factors
-                    .iter()
-                    .any(|factor| factor.loadings.get(*axis).is_some_and(|l| *l != 0.0))
-        })
-        .collect();
-    let outside: Vec<usize> = (0..dimension).filter(|a| !axes.contains(a)).collect();
-    axes.iter().all(|a| {
-        let drift = &f.drift[*a];
-        drift.nonlinear.is_empty() && !depends(drift, &outside)
-    }) && f.factors.iter().all(|factor| !depends(&factor.variance, &axes))
-        && f.variance.iter().enumerate().all(|(axis, field)| {
-            let others: Vec<usize> = axes.iter().copied().filter(|a| *a != axis).collect();
-            !depends(field, &others)
-        })
-}
-
-/// One step of the linear moment equations for `source` under flow `f`, or
-/// None when the flow has no diffusion here and the branch has no covariance.
-/// Err when a Gaussian branch meets a flow outside the linear-Gaussian class.
 pub(super) fn step(
     f: &FlowSpec,
     source: &JointBranch,
@@ -346,61 +324,15 @@ pub(super) fn step(
     dt: f64,
 ) -> Result<Option<(Vec<(usize, f64)>, Option<BranchCovariance>)>> {
     let x = &source.state.coordinates;
-    let mut diffusing = std::collections::BTreeSet::new();
-    for (axis, field) in f.variance.iter().enumerate() {
-        if field.intercept == 0.0
-            && field.nonlinear.is_empty()
-            && field.coefficients.iter().all(|c| *c == 0.0)
-        {
-            continue;
-        }
-        if axis < prefix {
-            return Err("physical diffusion cannot perturb a posterior simplex coordinate".into());
-        }
-        diffusing.insert(axis);
-    }
-    for factor in &f.factors {
-        if factor.loadings.len() != dimension || factor.loadings.iter().any(|v| !v.is_finite()) {
-            return Err("invalid joint diffusion loading".into());
-        }
-        if nonnegative_joint(factor.variance.at(x)?)? == 0.0 {
-            continue;
-        }
-        for (axis, loading) in factor.loadings.iter().enumerate() {
-            if *loading != 0.0 {
-                if axis < prefix {
-                    return Err(
-                        "physical diffusion cannot perturb a posterior simplex coordinate".into(),
-                    );
-                }
-                diffusing.insert(axis);
-            }
-        }
-    }
-    if let Some(cov) = &source.covariance {
-        diffusing.extend(cov.axes.iter().copied());
-    }
-    if diffusing.is_empty() {
-        return Ok(None);
-    }
-    let axes: Vec<usize> = diffusing.into_iter().collect();
-    let k = axes.len();
-    let outside: Vec<usize> = (0..dimension).filter(|a| !axes.contains(a)).collect();
-    let linear = axes.iter().all(|a| {
-        let drift = &f.drift[*a];
-        drift.nonlinear.is_empty() && !depends(drift, &outside)
-    }) && f.factors.iter().all(|factor| !depends(&factor.variance, &axes))
-        && f.variance.iter().enumerate().all(|(axis, field)| {
-            let others: Vec<usize> = axes.iter().copied().filter(|a| *a != axis).collect();
-            !depends(field, &others)
-        });
-    if !linear {
+    let Some(axes) = affine_noise_block(f, prefix, dimension, source.covariance.as_ref()) else {
         return if source.covariance.is_some() {
-            Err("Gaussian joint branch entered a flow outside the linear-Gaussian class".into())
+            Err("Gaussian joint branch entered a flow outside the affine additive-noise class".into())
         } else {
             Ok(None)
         };
-    }
+    };
+    if axes.is_empty() { return Ok(None); }
+    let k = axes.len();
     let mut a = vec![0.0; k * k];
     let mut rate = vec![0.0; k];
     for (i, axis) in axes.iter().enumerate() {
@@ -415,23 +347,10 @@ pub(super) fn step(
         .map_or_else(|| vec![0.0; k * k], |c| c.on(&axes));
     let mut q = vec![0.0; k * k];
     for (i, axis) in axes.iter().enumerate() {
-        let field = &f.variance[*axis];
-        let mut variance = nonnegative_joint(field.at(x)?)?;
-        if depends(field, &[*axis]) && prior[i * k + i] > 0.0 {
-            // E[q(x)] = q(m) + ½ q″ P for a variance quadratic in its own
-            // axis (exact for the Jacobi law σ²(1 − x²)); h is a power of 2.
-            let h = 1.0 / 1024.0;
-            let mut up = x.clone();
-            up[*axis] += h;
-            let mut down = x.clone();
-            down[*axis] -= h;
-            let second = (field.at(&up)? + field.at(&down)? - 2.0 * field.at(x)?) / (h * h);
-            variance = (variance + 0.5 * second * prior[i * k + i]).max(0.0);
-        }
-        q[i * k + i] += variance;
+        q[i * k + i] = f.variance[*axis].intercept;
     }
     for factor in &f.factors {
-        let variance = nonnegative_joint(factor.variance.at(x)?)?;
+        let variance = factor.variance.intercept;
         if variance == 0.0 {
             continue;
         }
@@ -440,6 +359,20 @@ pub(super) fn step(
                 q[i * k + j] += variance * factor.loadings[*a] * factor.loadings[*b];
             }
         }
+    }
+    // Scale the generator before evaluating the exponential. The covariance
+    // generator has infinity norm at most 2||A||∞ on max-entry boxes. Direct
+    // Taylor iteration at a stiff negative eigenvalue suffers cancellation.
+    let norm = a.chunks_exact(k).map(|row| row.iter().map(|c| c.abs()).sum::<f64>())
+        .fold(0.0_f64, f64::max);
+    if !norm.is_finite() || !dt.is_finite() || dt < 0.0 {
+        return Err("invalid Gaussian moment generator scale".into());
+    }
+    let mut dt = dt;
+    let mut doublings = 0;
+    while norm * dt > 0.25 {
+        dt *= 0.5;
+        doublings += 1;
     }
     // Series of m' = Φm + ∫e^{As}ds·a, P' = ΦPΦᵀ + ∫e^{As}Qe^{Aᵀs}ds.
     let mut increment = vec![0.0; k];
@@ -461,17 +394,11 @@ pub(super) fn step(
             phi[i] += power[i];
             integral[i] += d[i];
         }
-        let size = term
-            .iter()
-            .chain(&power)
-            .chain(&d)
-            .fold(0.0f64, |m, v| m.max(v.abs()));
-        let total = increment
-            .iter()
-            .chain(&phi)
-            .chain(&integral)
-            .fold(0.0f64, |m, v| m.max(v.abs()));
-        if n > 0 && size <= f64::EPSILON * total {
+        if term.iter().chain(&power).chain(&d).all(|v| *v == 0.0)
+            || n >= k.saturating_mul(2) && term.iter().zip(&increment)
+            .chain(power.iter().zip(&phi)).chain(d.iter().zip(&integral))
+            .all(|(delta, sum)| delta.is_finite() && sum.is_finite()
+                && delta.abs() <= f64::EPSILON * sum.abs()) {
             converged = true;
             break;
         }
@@ -494,16 +421,33 @@ pub(super) fn step(
     if !converged || increment.iter().any(|v| !v.is_finite()) {
         return Err("linear moment series did not converge; refine the propagation step".into());
     }
+    // Compose identical half-steps, including correlated process noise:
+    // (F,u,C)² = (FF, u+Fu, C+FCFᵀ). u is relative to the original mean.
+    for _ in 0..doublings {
+        let offsets: Vec<_> = phi.chunks_exact(k)
+            .map(|row| row.iter().zip(&increment).map(|(a,b)| a*b).sum::<f64>())
+            .collect();
+        let spread = multiply(&multiply(&phi, &integral, k), &transpose(&phi, k), k);
+        for (x, dx) in increment.iter_mut().zip(offsets) { *x += dx; }
+        for (c, dc) in integral.iter_mut().zip(spread) { *c += dc; }
+        phi = multiply(&phi, &phi, k);
+    }
+    if phi.iter().chain(&increment).chain(&integral).any(|x| !x.is_finite()) {
+        return Err("nonfinite composed Gaussian transition".into());
+    }
     let pp = multiply(&phi, &prior, k);
     let mut values = multiply(&pp, &transpose(&phi, k), k);
     for i in 0..k * k {
         values[i] += integral[i];
     }
-    let moved = axes
+    let moved: Vec<_> = axes
         .iter()
         .zip(&increment)
         .map(|(axis, inc)| (*axis, x[*axis] + inc))
         .collect();
+    if moved.iter().any(|(_, mean)| !mean.is_finite()) {
+        return Err("nonfinite Gaussian endpoint mean".into());
+    }
     Ok(Some((moved, BranchCovariance::finish(axes, values)?)))
 }
 

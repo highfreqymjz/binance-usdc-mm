@@ -294,11 +294,10 @@ impl JointKernel<'_> {
             let (mut next, point_escape) = if support.is_some() {
                 self.model.bounded_joint_point_step(self.law, &endpoint, flow, dt, next_time, !unobserved)?
             } else {
-                let axes = self.moment_axes(&endpoint, flow)?;
                 let next = if unobserved {
-                    self.model.joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, axes, ContinuousLeg::AtEndpoint)?
+                    self.model.joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, ContinuousLeg::AtEndpoint)?
                 } else {
-                    self.model.joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, axes, ContinuousLeg::AtEndpoint)?
+                    self.model.joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, ContinuousLeg::AtEndpoint)?
                 };
                 (next, Interval::point(0.0))
             };

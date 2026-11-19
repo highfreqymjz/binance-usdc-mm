@@ -179,21 +179,13 @@ impl JointKernel<'_> {
                             _ => true,
                         })
             });
-        // A cubature hit cannot stand in for a measurement law, hence the
-        // point-reset contract. When every flow is in the linear-Gaussian
-        // class and there is no path-risk contract, the diffusing coordinates
-        // are carried as an exact conditional Gaussian (`gaussian`), never as
-        // atoms, and a receipt is conditioned by its predictive density.
-        let conditional_gaussian = self.law.path_risk.is_none()
-            && self
-                .model
-                .modes
-                .iter()
-                .flat_map(|m| &m.flows)
-                .all(|f| gaussian::flow_is_linear_gaussian(f, self.model.dimension));
+        // Even an exactly Gaussian latent transition is not a measurement
+        // contract for a rounded Binance wire price or derived L2 coordinate.
+        // Only explicit exact-endpoint callers may request a Lebesgue score.
         let atomic = !observed.is_empty()
             && self.validate_canonical_point_reset(flow, observation, observed).is_ok();
-        let coordinate_law = if atomic || (has_potential_diffusion && !conditional_gaussian) {
+        let uncertain = !observed.is_empty() && prior.branches.iter().any(|b| b.covariance.is_some());
+        let coordinate_law = if atomic || has_potential_diffusion || uncertain {
             super::evolution::ReceivedCoordinateLaw::PointReset
         } else {
             super::evolution::ReceivedCoordinateLaw::FiniteEndpoint

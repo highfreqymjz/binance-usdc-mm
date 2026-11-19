@@ -3913,14 +3913,12 @@ impl Model {
         dt: f64,
         end: f64,
     ) -> Result<JointPosterior> {
-        let moment_axes = self.joint_moment_axes(law, prior, flow)?;
         self.joint_silent_step_with(
             law,
             prior,
             flow,
             dt,
             end,
-            moment_axes,
             ContinuousLeg::Advance,
         )
     }
@@ -3931,10 +3929,9 @@ impl Model {
         flow: &str,
         dt: f64,
         end: f64,
-        moment_axes: Vec<usize>,
         leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes)
+        let mut measure = JointBranchMeasure::new(law.maximum_branches)
             .at_stage("silence", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, true, leg, &mut measure)?;
         let mut result = prior.with_branches(measure.into_branches());
@@ -6399,7 +6396,6 @@ impl JointKernel<'_> {
                     flow,
                     step,
                     endpoint.time,
-                    self.moment_axes(&endpoint, flow)?,
                     ContinuousLeg::AtEndpoint,
                 )?;
             let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
@@ -6732,11 +6728,6 @@ impl JointKernel<'_> {
         let prefix = self.model.hidden_states - 1;
         let n = self.model.dimension;
         let mut groups = std::collections::BTreeMap::<Vec<u64>, JointBranchMeasure>::new();
-        let moment_axes = if bounded {
-            Vec::new()
-        } else {
-            self.moment_axes(state, flow)?
-        };
         let mut place = |branch: JointBranch| -> Result<()> {
             let key = axes
                 .iter()
@@ -6752,10 +6743,7 @@ impl JointKernel<'_> {
             groups
                 .entry(key)
                 .or_insert_with(|| {
-                    let measure = JointBranchMeasure::with_moment_axes(
-                        self.law.maximum_branches,
-                        moment_axes.clone(),
-                    )
+                    let measure = JointBranchMeasure::new(self.law.maximum_branches)
                     .at_stage(
                         if receipt.is_empty() { "diffusion" } else { "receipt" },
                         state.time,
@@ -7079,32 +7067,6 @@ impl JointKernel<'_> {
         Ok((result, density_scale))
     }
 }
-impl Model {
-    fn joint_moment_axes(
-        &self,
-        law: &JointLaw,
-        state: &JointPosterior,
-        flow: &str,
-    ) -> Result<Vec<usize>> {
-        // A capacity projection would lose the mixture of physical arrival
-        // histories, including atoms with no remaining notifications.
-        if law.path_risk.is_some() || !law.events.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(branch) = state.branches.first() else {
-            return Ok(Vec::new());
-        };
-        Ok(gaussian::moment_axes(
-            self.joint_flow(&branch.state, flow)?,
-            self.hidden_states - 1,
-        ))
-    }
-}
-impl JointKernel<'_> {
-    pub(super) fn moment_axes(&self, state: &JointPosterior, flow: &str) -> Result<Vec<usize>> {
-        self.model.joint_moment_axes(self.law, state, flow)
-    }
-}
 impl qvi::SparseInformationModel for JointKernel<'_> {
     type State = JointPosterior;
     fn state_key(&self, time: f64, state: &JointPosterior) -> Result<(u64, Vec<u8>)> {
@@ -7115,7 +7077,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v16-bounded-sweep-memory",
+            "joint-source-theta-receipt-law-v17-affine-noise-mixture",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
@@ -11193,7 +11155,6 @@ impl Model {
             flow,
             dt,
             end,
-            self.joint_moment_axes(law, prior, flow)?,
             ContinuousLeg::Advance,
         )?;
         let mass = evolution::represented_mass(&next.branches)?;
@@ -11210,10 +11171,9 @@ impl Model {
         flow: &str,
         dt: f64,
         end: f64,
-        moment_axes: Vec<usize>,
         leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::with_moment_axes(law.maximum_branches, moment_axes)
+        let mut measure = JointBranchMeasure::new(law.maximum_branches)
             .at_stage("gap", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, false, leg, &mut measure)?;
         let mut next = prior.with_branches(measure.into_branches());
