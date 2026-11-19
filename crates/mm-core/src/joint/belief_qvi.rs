@@ -1953,11 +1953,35 @@ pub struct CommandCompletionBinding {
     /// IndependentAfterExecution permits it on any fill arrival.
     pub fill_probability: Vec<Vec<f64>>,
 }
+/// Mark interval selected at physical jump time. The source row has already
+/// integrated its mass; a delayed exact quantity uses the conditional PMF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepQuantity {
+    pub channel: usize,
+    pub side: i8,
+    pub lower: i64,
+    pub upper: Option<i64>,
+}
+impl SweepQuantity {
+    fn likelihood(self, law: &JointLaw, trade: &crate::facts::PublicTrade) -> Result<f64> {
+        if trade.side != self.side || trade.quantity % law.lot_atoms != 0 { return Ok(0.0); }
+        let q = trade.quantity / law.lot_atoms;
+        if q < self.lower || self.upper.is_some_and(|hi| q > hi) { return Ok(0.0); }
+        let marks = law.sweep_marks.get(self.channel).ok_or("missing physical sweep law")?;
+        let point = marks.quantity_interval_mass(0, q, Some(q))?;
+        let total = marks.quantity_interval_mass(0, self.lower, self.upper)?;
+        if total <= 0.0 { return Err("empty released sweep interval".into()); }
+        Ok((point / total).min(1.0))
+    }
+}
 /// References the physical K, wealth and reset rather than creating another
 /// independent fill law. Slot transport preserves stable order identities.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalEventBinding {
+    #[serde(deserialize_with = "required_joint_option")]
+    pub sweep: Option<SweepQuantity>,
     pub mode: usize,
     pub flow: String,
     pub label: String,
@@ -1975,6 +1999,7 @@ pub struct PhysicalEventBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointLaw {
+    pub sweep_marks: Vec<super::hawkes::MarkLaw>,
     #[serde(deserialize_with = "required_joint_option")]
     pub path_risk: Option<crate::risk::PathRiskContract>,
     pub lot_atoms: i64,
@@ -2004,7 +2029,7 @@ pub struct JointLawCache {
     /// Physical event indices by source mode, in law order.
     mode_events: std::sync::OnceLock<Vec<Vec<usize>>>,
     /// Anonymous public labels in the immutable receipt contract.
-    anonymous_public_labels: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+    anonymous_public_labels: std::sync::OnceLock<std::collections::BTreeSet<(String, Option<SweepQuantity>)>>,
     /// Whether `catalog` equals the execution catalog's own modes at `lot`.
     catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
 }
@@ -2311,7 +2336,8 @@ impl JointLaw {
         if let Some(contract) = &self.path_risk {
             contract.validate()?;
         }
-        if self.schema != 4
+        for marks in &self.sweep_marks { marks.validate()?; }
+        if self.schema != 5
             || model.hidden_states == 0
             || self.lot_atoms <= 0
             || self.catalog.len() != model.modes.len()
@@ -2415,6 +2441,13 @@ impl JointLaw {
             };
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.events {
+            if let Some(sweep) = e.sweep {
+                let marks = self.sweep_marks.get(sweep.channel).ok_or("physical sweep law absent")?;
+                if !matches!(sweep.side, -1 | 1) || e.public_label.is_none() || e.completion.is_some()
+                    || marks.quantity_interval_mass(0, sweep.lower, sweep.upper)? <= 0.0 {
+                    return Err("invalid physical sweep receipt law".into());
+                }
+            }
             if e.public_label.as_ref().is_some_and(|s| s.is_empty())
                 || !seen.insert((e.mode, e.flow.clone(), e.label.clone()))
             {
@@ -2426,6 +2459,28 @@ impl JointLaw {
                 .and_then(|m| m.flows.iter().find(|f| f.id == e.flow))
                 .and_then(|f| f.observations.iter().find(|m| m.label == e.label))
                 .ok_or("physical event absent from joint kernel")?;
+            if let Some(sweep) = e.sweep {
+                let marks = &self.sweep_marks[sweep.channel];
+                let mass = marks.quantity_interval_mass(0, sweep.lower, sweep.upper)?;
+                let mut supported = false;
+                for row in mark.kernel.iter().flatten() {
+                    if row.intercept != 0.0 || row.coefficients.iter().any(|v| *v != 0.0) {
+                        return Err("sweep rate has independent additive component".into());
+                    }
+                    if row.nonlinear.is_empty() { continue; }
+                    let [Nonlinear::HawkesMark { weight, parameters, channel, mark: None, context, .. }] = row.nonlinear.as_slice() else {
+                        return Err("sweep receipt requires the same integrated physical Hawkes row".into());
+                    };
+                    let source = parameters.channels.get(*channel).ok_or("missing sweep channel")?;
+                    let kind = if sweep.side > 0 { super::hawkes::EventKind::ConsumeAsk } else { super::hawkes::EventKind::ConsumeBid };
+                    if *weight != mass || *channel != sweep.channel || source.marks != *marks
+                        || source.kind != kind || context.bounds.iter().any(Option::is_some) {
+                        return Err("sweep quantity law differs from physical row".into());
+                    }
+                    supported = true;
+                }
+                if !supported { return Err("sweep receipt has no physical source".into()); }
+            }
             transport(e.mode, mark.reset.mode, &e.destination_slots)?;
             self.command_transport(e.mode, mark.reset.mode, &e.destination_commands)?;
             self.validate_effect_guard(e.mode, &e.effect_guard)?;
@@ -3972,7 +4027,7 @@ impl Model {
                         bounded,
                     )?
                 };
-                let mut emit = |next: JointBranch, birth: Option<&str>| -> Result<()> {
+                let mut emit = |next: JointBranch, birth: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
                     if next.pending.len() > law.maximum_pending {
                         return measure.escape(qvi::cell_enclosure::Interval::point(next.mass));
                     }
@@ -4275,10 +4330,14 @@ impl Model {
                 required
             };
             // Receipt decrements the count and size-biases the joint atoms.
-            if required.is_none() && let Ok(index) = branch
-                .unnotified
-                .binary_search_by(|item| item.label.as_str().cmp(label))
-            {
+            let start = branch.unnotified.partition_point(|item| item.label.as_str() < label);
+            for (index, item) in branch.unnotified.iter().enumerate().skip(start) {
+                if required.is_some() || item.label != label { break; }
+                let likelihood = match item.sweep {
+                    Some(sweep) => sweep.likelihood(law, trade)?,
+                    None => return Err("exact aggregate quantity lacks anonymous mark law".into()),
+                };
+                if likelihood == 0.0 { continue; }
                 let mut arrived = branch.clone();
                 let count = arrived.remove_public_receipt(index);
                 let weights: Vec<_> = law
@@ -4286,7 +4345,7 @@ impl Model {
                     .hypotheses
                     .iter()
                     .map(|p| {
-                        positive_product(p.public_rates[0], f64::from(count))
+                        positive_product(positive_product(p.public_rates[0], f64::from(count))?, likelihood)
                     })
                     .collect::<Result<_>>()?;
                 if let Some(next) = self.joint_reweight(&arrived, &weights)? {
@@ -4323,18 +4382,20 @@ impl Model {
                     remaining -= fill.quantity_atoms;
                 }
                 if !compatible { continue; }
+                if !law.delivery.hypotheses.iter().zip(&branch.theta.masses)
+                    .any(|(p, mass)| *mass > 0.0 && p.public_rates[pending.phase] > 0.0) { continue; }
+                let likelihood = match law.events[pending.event].sweep {
+                    Some(sweep) => sweep.likelihood(law, trade)?,
+                    None => return Err("exact aggregate quantity lacks execution mark law".into()),
+                };
+                if likelihood == 0.0 { continue; }
                 // A planned order has no canonical limit. Do not discard its mass or
                 // silently score a real payload whose price cannot be conditioned.
-                if unknown_price && law.delivery.hypotheses.iter().zip(&branch.theta.masses)
-                    .any(|(hypothesis, mass)| *mass > 0.0 && hypothesis.public_rates[pending.phase] > 0.0) {
+                if unknown_price {
                     return Err("public trade likelihood requires a bound execution price".into());
                 }
-                let weights: Vec<_> = law
-                    .delivery
-                    .hypotheses
-                    .iter()
-                    .map(|p| p.public_rates[pending.phase])
-                    .collect();
+                let weights = law.delivery.hypotheses.iter().map(|p|
+                    positive_product(p.public_rates[pending.phase], likelihood)).collect::<Result<Vec<_>>>()?;
                 if let Some(mut next) = self.joint_reweight(branch, &weights)? {
                     next.pending[k].public_received = true;
                     next.pending[k].public_range = Some(range);
@@ -6967,7 +7028,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v13-integrated-marks",
+            "joint-source-theta-receipt-law-v14-conditional-sweep-quantity",
             "physical-risk-reset-source-theta-v1",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
@@ -7770,6 +7831,7 @@ mod joint_notification_invariants {
             })
             .collect();
         let law = JointLaw {
+            sweep_marks: vec![],
             path_risk: None,
             command_activations: vec![],
             local_execution: vec![],
@@ -7780,7 +7842,7 @@ mod joint_notification_invariants {
             catalog,
             other_events: vec![],
             interventions: vec![],
-            schema: 4,
+            schema: 5,
             maximum_branches: 1000,
             maximum_pending: 10,
             maximum_observations: 100,
@@ -7800,6 +7862,7 @@ mod joint_notification_invariants {
                 }],
             },
             events: vec![PhysicalEventBinding {
+                sweep: None,
                 price_guard: vec![],
                 mode: 0,
                 flow: "wait".into(),

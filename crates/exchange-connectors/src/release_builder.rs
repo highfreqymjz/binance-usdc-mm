@@ -334,7 +334,7 @@ pub fn seed_event_identity(
     binding.mode = 0;
     observation.reset.mode = 0;
     fingerprint(&(
-        "physical-event-semantic-v1",
+        "physical-event-semantic-v2-sweep",
         &model.identity,
         model.dimension,
         model.hidden_states,
@@ -476,6 +476,7 @@ fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program)
             || joint.seed.known_order_keys.iter().any(Option::is_some)
             || joint.seed.branches.iter().any(|branch| {
                 !branch.pending.is_empty()
+                    || !branch.unnotified.is_empty()
                     || !branch.commands.is_empty()
                     || branch.order_keys.iter().any(Option::is_some)
             })
@@ -504,7 +505,9 @@ fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program)
     let model = program.model()?;
     let runtime = program.joint.as_ref().ok_or("new joint runtime absent")?;
     let law = &runtime.law;
-    if source.model.dimension != model.dimension
+    if source.law.sweep_marks != law.sweep_marks
+        || source.law.lot_atoms != law.lot_atoms
+        || source.model.dimension != model.dimension
         || source.model.hidden_states != model.hidden_states
         || fingerprint(&source.model.hypotheses)? != fingerprint(&model.hypotheses)?
         || fingerprint(&source.law.delivery)? != fingerprint(&law.delivery)?
@@ -1564,7 +1567,7 @@ struct PhysicalDraft {
     label: String,
     base: String,
     channel: usize,
-    bin: usize,
+    sweep: Option<mm_core::joint::belief_qvi::SweepQuantity>,
     transition: Transition,
     destination: usize,
     guard: Vec<(usize, CommandEffect)>,
@@ -2338,7 +2341,7 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
                 ),
                 base: String::new(),
                 channel: 0,
-                bin: 0,
+                sweep: None,
                 transition,
                 destination: 0,
                 guard: vec![(command, CommandEffect::NotEffective)],
@@ -2406,7 +2409,7 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                 .collect();
             for priority in permutations(&eligible, limit)? {
                 for bin in 0..=g.schema.trade_lots.len() {
-                    let mut merged: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
+                    let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>), Vec<f64>> = BTreeMap::new();
                     for theta in 0..g.hidden() {
                         let under = g.under(&g.hypotheses[theta]);
                         let mut ahead = 0i64;
@@ -2468,11 +2471,11 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                                 .iter()
                                 .map(|(ahead, quantity)| (*from - *ahead).clamp(0, *quantity))
                                 .collect();
-                            merged.entry(fills).or_insert_with(|| vec![0.0; g.hidden()])[theta] +=
+                            merged.entry((fills, *from, hi)).or_insert_with(|| vec![0.0; g.hidden()])[theta] +=
                                 probability;
                         }
                     }
-                    for (fills, probabilities) in merged {
+                    for ((fills, lower, upper), probabilities) in merged {
                         let mut transition = Transition::new(g, mode);
                         let mut legs = Vec::new();
                         let mut removals = Vec::new();
@@ -2503,7 +2506,7 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                         let base = format!("{name}:v{bin}");
                         let label = format!(
                             "{base}:physical:{}",
-                            &fingerprint(&(&guard, &priority, &fills))?[..24]
+                            &fingerprint(&(&guard, &priority, &fills, lower, upper))?[..24]
                         );
                         bounded_push(
                             &mut out,
@@ -2511,7 +2514,7 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                                 label,
                                 base,
                                 channel,
-                                bin,
+                                sweep: Some(mm_core::joint::belief_qvi::SweepQuantity { channel, side: -side, lower, upper }),
                                 transition,
                                 destination: 0,
                                 guard: guard.clone(),
@@ -2573,7 +2576,7 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                         label: format!("ioc-{command}-{}", outcome.id),
                         base: outcome.public_label.clone().unwrap_or_default(),
                         channel: 0,
-                        bin: 0,
+                        sweep: None,
                         transition,
                         destination: 0,
                         guard: vec![(command, CommandEffect::Effective)],
@@ -3020,21 +3023,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 wealth: zeros(h, d),
                 reset,
             });
-            let quantity = if event.bin < g.schema.trade_lots.len() {
-                if event.bin == 0 {
-                    1
-                } else {
-                    g.schema.trade_lots[event.bin - 1]
-                }
-            } else {
-                law.marks
-                    .iter()
-                    .find(|m| m.label == event.base)
-                    .map_or(*g.schema.trade_lots.last().unwrap_or(&1), |m| {
-                        m.quantity.max(1)
-                    })
-            };
-            if event.ioc.is_none() && event.amend_cancel.is_none() {
+            if let Some(interval) = event.sweep {
+                let quantity = if interval.upper == Some(interval.lower) { interval.lower } else {
+                    let representative = law.marks.iter().find(|m| m.label == event.base)
+                        .map_or(interval.lower, |m| m.quantity.max(interval.lower));
+                    interval.upper.map_or(representative, |hi| hi.min(representative))
+                };
                 received.push((
                     label.clone(),
                     event.channel,
@@ -3045,6 +3039,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 ));
             }
             physical.push(PhysicalEventBinding {
+                sweep: event.sweep,
                 mode: mi,
                 flow: FLOW.into(),
                 label: label.clone(),
@@ -3307,12 +3302,13 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         joint: Some(mm_core::joint::qvi_runtime::JointRuntime {
             source_axes,
             law: mm_core::joint::belief_qvi::JointLaw {
+                sweep_marks: physical_hawkes.channels.iter().map(|ch| ch.marks.clone()).collect(),
                 path_risk: joint.path_risk.clone(),
                 lot_atoms: lot,
                 catalog: modes.clone(),
                 other_events: others,
                 interventions,
-                schema: 4,
+                schema: 5,
                 maximum_branches: joint.maximum_branches,
                 maximum_pending: joint.maximum_pending,
                 maximum_observations: joint.maximum_observations,
@@ -3394,12 +3390,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v14:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
+            "builder-v15:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
             2 * g.levels,
             g.maximum_commands,
             g.imbalance_levels
         ),
-        observation_version: "builder-v14:source-receipts+command-dag+physical-priority".into(),
+        observation_version: "builder-v15:source-receipts+command-dag+physical-priority".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -4490,7 +4486,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v14:dataset={}:plan={}:report={}",
+        "builder-v15:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

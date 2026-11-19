@@ -8,6 +8,7 @@ use qvi::cell_enclosure::Interval;
 #[serde(deny_unknown_fields)]
 pub struct UnnotifiedPublic {
     pub label: String,
+    pub sweep: Option<SweepQuantity>,
     pub count: u32,
 }
 
@@ -19,14 +20,14 @@ impl JointBranch {
         let labels = law.cache.anonymous_public_labels.get_or_init(|| {
             law.events
                 .iter()
-                .filter_map(|event| anonymous_label(law, event).map(str::to_owned))
+                .filter_map(|event| anonymous_label(law, event).map(|(label, sweep)| (label.to_owned(), sweep)))
                 .collect()
         });
-        if self.unnotified.windows(2).any(|w| w[0].label >= w[1].label)
+        if self.unnotified.windows(2).any(|w| (&w[0].label, w[0].sweep) >= (&w[1].label, w[1].sweep))
             || self
                 .unnotified
                 .iter()
-                .any(|u| u.count == 0 || !labels.contains(&u.label))
+                .any(|u| u.count == 0 || !labels.contains(&(u.label.clone(), u.sweep)))
         {
             return Err("invalid anonymous public receipt counts".into());
         }
@@ -60,7 +61,7 @@ impl JointBranch {
 pub(super) fn anonymous_label<'a>(
     law: &JointLaw,
     event: &'a PhysicalEventBinding,
-) -> Option<&'a str> {
+) -> Option<(&'a str, Option<SweepQuantity>)> {
     // Without fills or a completion there is no identity to reconcile with a
     // later private receipt. Mode, wealth, path risk and order transport are
     // resolved by the original physical transition before counting its label.
@@ -72,14 +73,14 @@ pub(super) fn anonymous_label<'a>(
             .iter()
             .all(|p| p.initial.as_slice() == [1.0])
     {
-        event.public_label.as_deref()
+        event.public_label.as_deref().map(|s| (s, event.sweep))
     } else {
         None
     }
 }
 
-pub(super) fn add_count(counts: &mut Vec<UnnotifiedPublic>, label: &str) -> Result<()> {
-    match counts.binary_search_by(|u| u.label.as_str().cmp(label)) {
+pub(super) fn add_count(counts: &mut Vec<UnnotifiedPublic>, (label, sweep): (&str, Option<SweepQuantity>)) -> Result<()> {
+    match counts.binary_search_by(|u| (u.label.as_str(), u.sweep).cmp(&(label, sweep))) {
         Ok(index) => {
             counts[index].count = counts[index]
                 .count
@@ -90,6 +91,7 @@ pub(super) fn add_count(counts: &mut Vec<UnnotifiedPublic>, label: &str) -> Resu
             index,
             UnnotifiedPublic {
                 label: label.to_owned(),
+                sweep,
                 count: 1,
             },
         ),
@@ -126,7 +128,7 @@ impl GapCounts {
     pub(super) fn accumulate(
         &self,
         mut destination: JointBranch,
-        birth: Option<&str>,
+        birth: Option<(&str, Option<SweepQuantity>)>,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
         let original = destination.mass;
@@ -261,6 +263,7 @@ fn projected_gap_counts(
                 if count != 0 {
                     counts.push(UnnotifiedPublic {
                         label: item.label.clone(),
+                        sweep: item.sweep,
                         count,
                     });
                 }
@@ -368,6 +371,7 @@ pub(super) fn gap_counts(
                 if count > 0 {
                     counts.push(UnnotifiedPublic {
                         label: item.label.clone(),
+                        sweep: item.sweep,
                         count,
                     });
                 }

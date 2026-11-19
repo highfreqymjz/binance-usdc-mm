@@ -1952,10 +1952,10 @@ fn validate_reduce_execution(
     }
     Ok(())
 }
-/// Schema 4 prices are frozen per command. Verify the template reset and the
+/// Joint prices are frozen per command. Verify the template reset and the
 /// physical fill's self-financing attachment against the same declared field.
 fn validate_joint_prices(program: &Program) -> Result<()> {
-    let Some(runtime) = program.joint.as_ref().filter(|joint| joint.law.schema == 4) else {
+    let Some(runtime) = program.joint.as_ref() else {
         return Ok(());
     };
     let law = &runtime.law;
@@ -2093,11 +2093,11 @@ impl Execution {
         if self.maximum_slots == 0 || self.maximum_commands == 0 || self.templates.is_empty() {
             return Err("missing finite execution template domain".into());
         }
-        if let Some(joint) = program.joint.as_ref().filter(|joint| joint.law.schema == 4) {
+        if let Some(joint) = program.joint.as_ref() {
             let offset = program
                 .hidden_states
                 .checked_sub(1)
-                .ok_or("schema 4 theta domain empty")?;
+                .ok_or("joint theta domain empty")?;
             let price_axes: std::collections::BTreeSet<_> = program
                 .binding
                 .features
@@ -2120,17 +2120,17 @@ impl Execution {
                 .position(|f| matches!(f, Feature::RemainingRequests))
                 .map(|index| offset + index);
             if joint.law.catalog.len() != program.modes.len() {
-                return Err("schema 4 catalog/model mode count mismatch".into());
+                return Err("joint catalog/model mode count mismatch".into());
             }
             for (index, mode) in program.modes.iter().enumerate() {
                 let commands = joint.law.catalog[index].commands.len();
                 let rank = self
                     .maximum_commands
                     .checked_sub(commands)
-                    .ok_or("schema 4 command capacity exceeded")? as u64;
+                    .ok_or("joint command capacity exceeded")? as u64;
                 if mode.resource_rank != rank {
                     return Err(
-                        "schema 4 resource rank must equal remaining command capacity".into(),
+                        "joint resource rank must equal remaining command capacity".into(),
                     );
                 }
                 for action in &mode.interventions {
@@ -2157,7 +2157,7 @@ impl Execution {
                                     .is_some_and(|row| row.iter().any(|v| *v != 0.0)))
                         {
                             return Err(
-                                "schema 4 command impulse may change only fixed execution prices"
+                                "joint command impulse may change only fixed execution prices"
                                     .into(),
                             );
                         }
@@ -2166,7 +2166,7 @@ impl Execution {
                         .law
                         .catalog
                         .get(action.reset.mode)
-                        .ok_or("schema 4 intervention destination absent")?;
+                        .ok_or("joint intervention destination absent")?;
                     if destination.inventory_lots != joint.law.catalog[index].inventory_lots {
                         return Err("local command impulse cannot change physical inventory".into());
                     }
@@ -2174,7 +2174,7 @@ impl Execution {
                         .templates
                         .iter()
                         .find(|template| template.mode == index && template.action_id == action.id)
-                        .ok_or("schema 4 command impulse lacks exact template")?;
+                        .ok_or("joint command impulse lacks exact template")?;
                     if let Some(axis) = request_axis
                         && (action.reset.scale[axis] != 1.0
                             || action.reset.shift[axis] != -(template.commands.len() as f64)
@@ -2185,7 +2185,7 @@ impl Execution {
                                 .is_some_and(|row| row.iter().any(|v| *v != 0.0)))
                     {
                         return Err(
-                            "schema 4 command impulse must consume one request unit per command"
+                            "joint command impulse must consume one request unit per command"
                                 .into(),
                         );
                     }
@@ -2251,10 +2251,7 @@ impl Execution {
                 };
                 if let Some((side, price, lots)) = economic {
                     let reduce = matches!(command.action, TemplateAction::Reduce { .. });
-                    let direct_joint = program
-                        .joint
-                        .as_ref()
-                        .is_some_and(|joint| joint.law.schema == 4);
+                    let direct_joint = program.joint.is_some();
                     if ![-1, 1].contains(&side)
                         || lots <= 0
                         || !direct_joint && !reduce && command.wealth_links.is_empty()
@@ -2284,7 +2281,7 @@ impl Execution {
                             Some(Feature::BestBid | Feature::BestAsk | Feature::SlotPrice { .. })
                         ) {
                             return Err(
-                                "schema 4 command price requires an absolute tick source".into()
+                                "joint command price requires an absolute tick source".into()
                             );
                         }
                         validate_joint_command_price(program, template, command_index, price)?;

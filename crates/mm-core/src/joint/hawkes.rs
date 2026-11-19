@@ -11,14 +11,14 @@ pub struct Mark {
     /// Tick offset from the best quote of the affected side; signed for adds.
     pub offset: i64,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MarkBin {
     pub lower: i64,
     pub upper: i64,
     pub offset: i64,
     pub probability: f64,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MarkLaw {
     pub bins: Vec<MarkBin>,
     /// An unbounded geometric tail, not a maximum observed quantity cutoff.
