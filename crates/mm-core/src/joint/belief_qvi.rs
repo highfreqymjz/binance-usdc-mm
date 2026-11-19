@@ -3375,7 +3375,9 @@ impl Model {
                 continue;
             }
             // A pure public market event is absorbed by the branch's
-            // unnotified measure: its occurrence is not an exit.
+            // unnotified measure: its occurrence is not an exit, and the
+            // delivery of that measure is thinned exactly
+            // (`unnotified_silence`), not charged to this first-order hazard.
             if let Some((event, _)) = law
                 .events_of(b.state.mode)
                 .find(|(_, e)| e.flow == flow && e.label == mark.label)
@@ -3387,7 +3389,6 @@ impl Model {
                 hazard += nonnegative_joint(rate.at(&b.state.coordinates)?)?;
             }
         }
-        hazard += self.unnotified_rate(law, b, i);
         for activation in law
             .command_activations
             .iter()
@@ -3922,12 +3923,15 @@ impl Model {
                 if pi == 0.0 {
                     continue;
                 }
-                let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
-                let mut hazard = self.joint_hazard(law, &source, flow, i)?;
-                if !observed_silence {
-                    // Unseen deliveries of the unnotified measure are not exits.
-                    hazard -= self.unnotified_rate(law, &source, i);
+                let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
+                // Exact thinning of the in-flight Poisson measure over `dt`
+                // (`unnotified_silence`). Observed silence keeps the mass of
+                // no delivery at all; unseen deliveries are not exits.
+                let (undelivered, departed) = self.unnotified_silence(law, &source, i, dt)?;
+                if observed_silence {
+                    source.mass *= undelivered;
                 }
+                let hazard = self.joint_hazard(law, &source, flow, i)?;
                 let remaining = 1.0 - dt * hazard;
                 if !remaining.is_finite() || remaining < 0.0 {
                     return Err("joint propagation step exceeds positive generator bound".into());
@@ -3966,17 +3970,6 @@ impl Model {
                         if rate > 0.0 {
                             stay.unnotified_occur(&pure, dt * rate);
                         }
-                    }
-                    let departed = dt
-                        * law.delivery.hypotheses[i]
-                            .public_rates
-                            .first()
-                            .copied()
-                            .unwrap_or(0.0);
-                    if !(0.0..=1.0).contains(&departed) {
-                        return Err(
-                            "joint propagation step exceeds positive generator bound".into()
-                        );
                     }
                     stay.unnotified_depart(departed, observed_silence);
                     measure.insert(stay)?;
@@ -5449,7 +5442,9 @@ impl JointKernel<'_> {
         // This equality proves no silent physical or delivery hazard was
         // silently omitted from the extracted row.
         if !total_rate.is_finite()
-            || total_rate != self.model.joint_hazard(self.law, branch, flow, 0)?
+            || total_rate
+                != self.model.joint_hazard(self.law, branch, flow, 0)?
+                    + self.model.unnotified_rate(self.law, branch, 0)
         {
             return Ok(None);
         }
@@ -5565,17 +5560,51 @@ impl JointKernel<'_> {
         }
         Ok(duration)
     }
+    /// Emission weights per second. With `step`, they are the weights of a
+    /// first arrival within that step, consistent with the exact thinning of
+    /// the unnotified measure in the silent step: a branch whose measure
+    /// stays undelivered with probability `u` emits one of its labels with
+    /// probability `1 - u` (shared by their means) and every other channel
+    /// with its first-order weight times `u`, so silence and emissions sum
+    /// to one. Without `step` they are instantaneous rates.
     fn predicted_emissions(
         &self,
         state: &JointPosterior,
         flow: &str,
+        step: Option<f64>,
     ) -> Result<Vec<(String, Vec<JointBranch>)>> {
         let mut groups: std::collections::BTreeMap<String, Vec<JointBranch>> =
             std::collections::BTreeMap::new();
-        for branch in &state.branches {
-            let probabilities = branch.theta.probabilities()?;
-            for label in branch.unnotified.iter().map(|u| u.label.as_str()) {
-                let mut arrived = branch.clone();
+        for original in &state.branches {
+            let probabilities = original.theta.probabilities()?;
+            let in_flight = original.unnotified_total();
+            let undelivered = match step {
+                Some(step) if in_flight > 0.0 => {
+                    let hypothesis = probabilities
+                        .iter()
+                        .position(|p| *p > 0.0)
+                        .ok_or("joint branch without a theta hypothesis")?;
+                    Some((
+                        self.model
+                            .unnotified_silence(self.law, original, hypothesis, step)?
+                            .0,
+                        step,
+                    ))
+                }
+                _ => None,
+            };
+            let scaled;
+            let branch = match undelivered {
+                Some((undelivered, _)) => {
+                    let mut thinned = original.clone();
+                    thinned.mass *= undelivered;
+                    scaled = thinned;
+                    &scaled
+                }
+                None => original,
+            };
+            for label in original.unnotified.iter().map(|u| u.label.as_str()) {
+                let mut arrived = original.clone();
                 let Some(mean) = arrived.unnotified_arrive(label)? else {
                     continue;
                 };
@@ -5584,7 +5613,12 @@ impl JointKernel<'_> {
                     .delivery
                     .hypotheses
                     .iter()
-                    .map(|p| p.public_rates.first().copied().unwrap_or(0.0) * mean)
+                    .map(|p| match undelivered {
+                        Some((undelivered, step)) => {
+                            mean / in_flight * (1.0 - undelivered) / step
+                        }
+                        None => p.public_rates.first().copied().unwrap_or(0.0) * mean,
+                    })
                     .collect();
                 if let Some(next) = self.model.joint_reweight(&arrived, &weights)? {
                     groups
@@ -6029,7 +6063,7 @@ impl JointKernel<'_> {
                     endpoint.time,
                     self.moment_axes(&endpoint, flow)?,
                 )?;
-            let mut emissions = self.predicted_emissions(&endpoint, flow)?;
+            let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
             let emitted_mass: f64 = emissions
                 .iter()
                 .flat_map(|(_, branches)| branches)
@@ -8783,7 +8817,7 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
-        let emitted = kernel.predicted_emissions(&initial, "wait").unwrap();
+        let emitted = kernel.predicted_emissions(&initial, "wait", None).unwrap();
         assert_eq!(emitted.len(), 2);
         assert!(
             (emitted
@@ -9100,7 +9134,7 @@ mod joint_notification_invariants {
                 .unwrap(),
             9.0
         );
-        let emitted = kernel.predicted_emissions(&initial, "wait").unwrap();
+        let emitted = kernel.predicted_emissions(&initial, "wait", None).unwrap();
         assert_eq!(
             emitted
                 .iter()
@@ -9768,7 +9802,7 @@ mod joint_notification_invariants {
             },
         };
         let emitted: f64 = kernel
-            .predicted_emissions(&initial, "wait")
+            .predicted_emissions(&initial, "wait", None)
             .unwrap()
             .into_iter()
             .flat_map(|(_, b)| b)
@@ -10059,7 +10093,7 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
-        let outcomes = kernel.predicted_emissions(&queried, "wait").unwrap();
+        let outcomes = kernel.predicted_emissions(&queried, "wait", None).unwrap();
         assert!(
             outcomes
                 .iter()

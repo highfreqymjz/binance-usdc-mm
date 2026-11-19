@@ -255,6 +255,32 @@ impl Model {
         }
         Ok(Some(PurePublic { label, shift }))
     }
+    /// Exact thinning of the in-flight measure of `b` over `dt` under
+    /// hypothesis `i`: each of its Poisson(`m`) notifications is delivered
+    /// independently at the public rate `nu`, so a fraction
+    /// `d = 1 - exp(-nu dt)` departs, the count left is Poisson(`m (1 - d)`)
+    /// and no notification at all is delivered with probability
+    /// `exp(-m d)`. Returns `(exp(-m d), d)`. No first-order step is taken
+    /// in `nu m dt`, which a burst of public events makes large.
+    pub(super) fn unnotified_silence(
+        &self,
+        law: &JointLaw,
+        b: &JointBranch,
+        i: usize,
+        dt: f64,
+    ) -> Result<(f64, f64)> {
+        let rate = law.delivery.hypotheses[i]
+            .public_rates
+            .first()
+            .copied()
+            .unwrap_or(0.0);
+        let departed = -(-rate * dt).exp_m1();
+        let undelivered = (-b.unnotified_total() * departed).exp();
+        if !(0.0..=1.0).contains(&departed) || !(undelivered > 0.0 && undelivered <= 1.0) {
+            return Err("unnotified public measure outside its thinning domain".into());
+        }
+        Ok((undelivered, departed))
+    }
     /// Rate of public notifications from the unnotified measure.
     pub(super) fn unnotified_rate(&self, law: &JointLaw, b: &JointBranch, i: usize) -> f64 {
         let total = b.unnotified_total();
