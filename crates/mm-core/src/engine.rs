@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 38;
+pub const STATE_VERSION: u32 = 39;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -3525,6 +3525,7 @@ impl State {
                                 "joint observation does not identify its canonical frame".into()
                             );
                         }
+                        frame.validate_joint_public_receipt(&input.observation)?;
                         // Preserve the exact input during an outage for the
                         // causal refilter. An inactive posterior cannot consume
                         // it until the entire missing suffix is reconstructed.
@@ -3555,6 +3556,14 @@ impl State {
                 observation,
                 now_ns,
             } => {
+                if matches!(
+                    observation.observation,
+                    crate::joint::belief_qvi::JointObservation::Public { .. }
+                ) {
+                    return Err(
+                        "public trade receipt requires an authoritative evidence frame".into(),
+                    );
+                }
                 self.clock(*now_ns)?;
                 self.apply_joint_evidence(observation, *now_ns)?;
             }

@@ -577,6 +577,41 @@ pub struct Frame {
     pub delivered: Option<Delivered>,
 }
 impl Frame {
+    /// Bind the released trade-receipt law to the single aggregate print
+    /// actually carried by this frame. Ordinary book and mark payloads do not
+    /// provide an aggressive trade range.
+    pub(crate) fn validate_joint_public_receipt(
+        &self,
+        observation: &crate::joint::belief_qvi::JointObservation,
+    ) -> Result<()> {
+        use crate::joint::belief_qvi::JointObservation;
+
+        let mut trades = self.facts.iter().filter_map(|fact| match fact {
+            Fact::PublicTrade(trade) => Some(trade),
+            _ => None,
+        });
+        let trade = trades.next();
+        match (observation, trade) {
+            (
+                JointObservation::Public {
+                    first_trade_id: Some(first),
+                    last_trade_id: Some(last),
+                    ..
+                },
+                Some(trade),
+            ) if first <= last
+                && trade.trade_ids == Some((*first, *last))
+                && trades.next().is_none() =>
+            {
+                Ok(())
+            }
+            (JointObservation::Public { .. }, _) | (_, Some(_)) => {
+                Err("joint public receipt differs from the canonical aggregate trade".into())
+            }
+            (_, None) => Ok(()),
+        }
+    }
+
     pub fn validate(&self, maximum_facts: usize) -> Result<()> {
         self.identity.validate()?;
         if self.run_id.is_empty()

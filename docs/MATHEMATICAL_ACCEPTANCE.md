@@ -454,6 +454,12 @@ H 以增量财富计，跳跃财富单独记入补偿项一次。有隐藏交付
 
 **证据状态。** 命题 G、M、P 为 ProvenUnderAssumptions，等待 #56 复核；上面列出的各项为 Unknown。东京连续 Shadow 的结果见 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md)，未跑到的写 NotVerified。
 
+### #96 公共成交回报与源批次绑定（基线 `95db9bb1a209`）
+
+实际发布器将深度与 Mark 更新用于载荷条件化，将单个聚合成交按方向及大小映射到公共回报标签。每次原子 `EvidenceApplied` 在模型更新前检查回报声明的首尾成交 ID，必须与本帧唯一 `PublicTrade` 的原生 ID 范围逐项相等。缺范围、多个成交事实、把成交送到载荷分支或缺权威帧的公共回报均不能用于后验更新。区间在隐藏成交相关性检查中只验证成交 ID 的归属。它不能确定聚合消息内的物理事件顺序、逐事件强度或独立交付时钟。
+
+实时和 WAL 重算共用帧校验。失配时权威事实先按原路径入账，模型通过现有 `model_fault` 阻断更新。State v39、Proposal replay v12 拒绝旧版本。ModelRelease v13 的核身份保持一致。手工 `cargo check --workspace --all-features --offline` 与 `git diff --check` 通过，实际 WAL 恢复未核验。
+
 ### #96 投影模型的送达概率数值修正（基线 `cdcff8fdb72d`）
 
 过滤静默和控制侧预测共用同一组既有在途消息的时钟系数。令 \(x=ν\Delta t\)、\(d=-\operatorname{expm1}(-x)\)、\(y=md\)。分别用 \(\exp(-x)\) 计算保留比例、\(\exp(-y)\) 计算无回报似然、\(-\operatorname{expm1}(-y)\) 计算至少一次回报的概率。避免从一减去已舍入的数值而消去正概率。计算标签速率、静默分支质量、送达后在途均值时检查乘积下溢，无法保留正支持时拒绝模型结果。
