@@ -19,7 +19,7 @@ pub struct OfficialMark {
     pub price_atoms: i64,
     pub receive_ns: u64,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicTrade {
     pub trade_id: u64,
@@ -28,10 +28,17 @@ pub struct PublicTrade {
     pub quantity: i64,
     pub receive_ns: u64,
     /// The venue's individual trade ids the aggregate covers (Binance
-    /// aggTrade `f`, `l`): an own fill whose trade id lies in this range is
-    /// part of this public print (A1–D2 review, B2: exact association).
+    /// aggTrade `f`, `l`). Endpoints identify executions; an interior ID
+    /// alone is not positive evidence of membership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trade_ids: Option<(u64, u64)>,
+}
+impl PublicTrade {
+    pub(crate) fn native_range(&self) -> Result<(u64, u64)> {
+        self.trade_ids.filter(|(first, last)| first <= last && self.price > 0
+            && self.quantity > 0 && matches!(self.side, -1 | 1))
+            .ok_or_else(|| "invalid canonical aggregate trade payload".into())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

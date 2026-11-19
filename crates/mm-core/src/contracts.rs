@@ -710,7 +710,7 @@ pub struct ModelRecovery {
 ///   units, and action evidence summaries that confer no economic permission.
 /// - 7: atomic private completion/Fill, immutable disposal identity and finite
 ///   absorbing tail contracts; explicit current observation and price units.
-pub const RELEASE_SCHEMA_VERSION: u32 = 23;
+pub const RELEASE_SCHEMA_VERSION: u32 = 24;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -998,31 +998,30 @@ impl ModelRelease {
                 .iter()
                 .find(|f| f.id == self.initial_flow)
                 .ok_or("release initial flow missing in a mode")?;
-            let joint = Some(&self.artifact.joint);
-            for label in self.batch_labels.values().flatten() {
-                let base = |l: &str| l.split_once("=>").map_or(l, |(b, _)| b).to_owned();
-                // A joint mark is split by destination as `label=>dest`, and
-                // a physical event is observed through its public label.
-                let in_model = flow
-                    .observations
-                    .iter()
-                    .chain(flow.scheduled.iter().flat_map(|s| &s.observations))
-                    .any(|o| &base(&o.label) == label);
-                let in_joint = joint.is_some_and(|j| {
-                    j.law.events.iter().any(|e| {
-                        e.mode == mode_index
-                            && e.flow == self.initial_flow
-                            && e.public_label.as_deref() == Some(label.as_str())
-                    }) || j.law.other_events.iter().any(|e| {
-                        e.mode == mode_index
-                            && e.flow == self.initial_flow
-                            && base(&e.label) == *label
-                    })
+            let law = &self.artifact.joint.law;
+            for (signature, label) in &self.batch_labels {
+                let Some(label) = label else { continue };
+                let trade_count = crate::observation::kinds(signature)
+                    .split('+').filter(|kind| *kind == "trade").count();
+                let physical = |mark: &str| law.events.iter().any(|event| {
+                    event.mode == mode_index && event.flow == flow.id && event.label == mark
                 });
-                if !in_model && !in_joint {
-                    return Err(format!(
-                        "release batch label {label} absent from the observation law of mode {mode_index}"
-                    ));
+                // The production joint clock propagates event-time rows, not scheduled rows.
+                // A physical jump is not itself an immediate receipt, even with the same name.
+                let supported = flow.scheduled.is_none() && match trade_count {
+                    1 => law.events.iter().any(|event| event.mode == mode_index
+                        && event.flow == flow.id && event.public_label.as_ref() == Some(label)),
+                    0 => {
+                        let mut rows = flow.observations.iter().filter(|mark|
+                            crate::joint::belief_qvi::observed_joint_label(&mark.label) == label);
+                        rows.clone().next().is_some() && rows.all(|mark| !physical(&mark.label)
+                            && law.other_events.iter().any(|binding| binding.mode == mode_index
+                                && binding.flow == flow.id && binding.label == mark.label))
+                    }
+                    _ => false,
+                };
+                if !supported {
+                    return Err(format!("release batch {signature} label {label} lacks its receipt channel in mode {mode_index}"));
                 }
             }
         }

@@ -580,3 +580,11 @@ State v48、Proposal replay v21、ModelRelease v22，投影身份 `joint-grid-su
 ### #58 带参数转移的物理跳转
 
 基线 `07687b8`。对物理转移 i→j，风险算子和点算子均在源参数 i 的坐标上计算跳转财富与仿射重置。区间映射完成后，后继诊断坐标取目的参数 j。这对含有参数坐标耦合项的重置也成立。跳后保证金需要逐笔成交的逐仓权益变化，当前证据域中取 Unknown。State v49、Proposal replay v22、ModelRelease v23，核指纹包含 `physical-risk-reset-source-theta-v1`。全工作区离线编译及差异检查通过。
+
+### #96 真实聚合成交与即时观察不是同一送达通道
+
+基线 `1d9ed85`。Connector 从当期 Canonical 帧取唯一的聚合成交，Core 在 WAL 帧应用时复核来源水位及完整成交载荷。成交走物理事件的延迟公共送达率，其他有标签的批次走即时标记，无标签的条件观察不消耗公共通知。发布校验区分上述两类标签；scheduled 行不能替代生产 joint 的事件时间律。私有回报与历史核账仍由原专用通道处理。
+
+支持域：物理行发出一笔聚合成交，绑定的自有腿总量不超过该笔量、成交价一致；方向取主动方（Post-only 腿反向，Reduce IOC 同向）。价格不明而仍可能发出该观察时不能静默删去该质量。原生区间仅由端点确定所有权，区间内部不充当唯一关联。上述是必要相容性条件，并非已拟合匿名成交逐价逐量的条件分布；一般 Depth/Mark 批次密度、Own Fill 资格和经济上下界仍未证明。
+
+核身份 `joint-source-theta-receipt-law-v12-canonical-print`，State v50 / Proposal replay v23 / ModelRelease v24。全工作区离线编译、`git diff --check` 通过；未执行测试、WAL 恢复或 Shadow。

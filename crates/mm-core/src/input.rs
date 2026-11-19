@@ -577,43 +577,37 @@ pub struct Frame {
     pub delivered: Option<Delivered>,
 }
 impl Frame {
-    /// Bind the released trade-receipt law to the single aggregate print
-    /// actually carried by this frame. Ordinary book and mark payloads do not
-    /// provide an aggressive trade range.
-    pub(crate) fn validate_joint_public_receipt(
-        &self,
-        observation: &crate::joint::belief_qvi::JointObservation,
-    ) -> Result<()> {
-        use crate::joint::belief_qvi::JointObservation;
-
+    /// Return the canonical live print, never a history response or book batch.
+    pub fn joint_aggregate_trade(&self) -> Result<Option<&facts::PublicTrade>> {
         let mut trades = self.facts.iter().filter_map(|fact| match fact {
             Fact::PublicTrade(trade) => Some(trade),
             _ => None,
         });
-        let trade = trades.next();
-        match (observation, trade) {
-            (
-                JointObservation::Public {
-                    first_trade_id: Some(first),
-                    last_trade_id: Some(last),
-                    ..
-                },
-                Some(trade),
-            ) if first <= last
-                && trade.trade_ids == Some((*first, *last))
-                && trades.next().is_none()
-                && self.facts.iter().any(|fact| matches!(fact,
-                    Fact::PublicObservation(native) if native.stream == PublicStream::AggregateTrade
-                        && !native.historical && native.native_sequence == Some(trade.trade_id)
-                )) =>
-            {
-                Ok(())
-            }
-            (JointObservation::Public { .. }, _) | (_, Some(_)) => {
-                Err("joint public receipt differs from the canonical aggregate trade".into())
-            }
-            (_, None) => Ok(()),
+        let Some(trade) = trades.next() else { return Ok(None) };
+        if trades.next().is_some() || trade.receive_ns != self.receive_ns
+            || !self.facts.iter().any(|fact| matches!(fact,
+                Fact::PublicObservation(native) if native.stream == PublicStream::AggregateTrade
+                    && !native.historical && native.native_sequence == Some(trade.trade_id)
+                    && self.source == native.stream.source()
+            )) {
+            return Err("aggregate trade differs from canonical source watermark".into());
         }
+        trade.native_range()?;
+        Ok(Some(trade))
+    }
+
+    pub(crate) fn validate_joint_public_receipt(
+        &self, observation: &crate::joint::belief_qvi::JointObservation,
+    ) -> Result<()> {
+        use crate::joint::belief_qvi::JointObservation;
+        let reported = match observation {
+            JointObservation::Public { trade, .. } => Some(trade),
+            _ => None,
+        };
+        if reported != self.joint_aggregate_trade()? {
+            return Err("joint receipt differs from canonical aggregate trade".into());
+        }
+        Ok(())
     }
 
     pub fn validate(&self, maximum_facts: usize) -> Result<()> {

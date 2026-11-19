@@ -1074,34 +1074,8 @@ impl Session {
                 .ok_or(UNRELEASED_BATCH)?;
             match base {
                 None => JointObservation::Side { identity },
-                Some(label) if frame.source.starts_with("public/") => {
-                    let trades = frame
-                        .facts
-                        .iter()
-                        .filter_map(|fact| match fact {
-                            mm_core::input::Fact::PublicTrade(trade) => Some(trade),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    let range =
-                        match trades.as_slice() {
-                            [] => None,
-                            [trade] => Some(
-                                trade
-                                    .trade_ids
-                                    .ok_or("public trade lacks native trade range")?,
-                            ),
-                            _ => return Err(
-                                "joint public batch requires one canonical aggregate trade range"
-                                    .into(),
-                            ),
-                        };
-                    JointObservation::Public {
-                        identity,
-                        label: label.clone(),
-                        first_trade_id: range.map(|r| r.0),
-                        last_trade_id: range.map(|r| r.1),
-                    }
+                Some(label) if let Some(trade) = frame.joint_aggregate_trade()? => {
+                    JointObservation::Public { identity, label: label.clone(), trade: trade.clone() }
                 }
                 Some(label) => JointObservation::Other {
                     identity,

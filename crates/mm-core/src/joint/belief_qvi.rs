@@ -1831,8 +1831,7 @@ pub enum JointObservation {
     Public {
         identity: ObservationIdentity,
         label: String,
-        first_trade_id: Option<u64>,
-        last_trade_id: Option<u64>,
+        trade: crate::facts::PublicTrade,
     },
     Private {
         identity: ObservationIdentity,
@@ -4252,12 +4251,12 @@ impl Model {
         law: &JointLaw,
         prior: &JointPosterior,
         label: &str,
-        range: Option<(u64, u64)>,
+        trade: &crate::facts::PublicTrade,
         mut emit: impl FnMut(JointBranch) -> Result<()>,
     ) -> Result<()> {
+        let range = trade.native_range()?;
         for branch in &prior.branches {
-            let mut required = None;
-            if let Some(range) = range {
+            let required = {
                 // A distinct fresh aggregate cannot reuse a known endpoint.
                 if branch.print_owner(range.0).is_some() || branch.print_owner(range.1).is_some() {
                     continue;
@@ -4267,13 +4266,14 @@ impl Model {
                         .flat_map(|f| f.deliveries.iter().chain(&f.reconciliations))
                         .any(|leg| is_print_endpoint(leg.trade_id, range))
                 });
-                required = owners.next().map(|(k, _)| k);
+                let required = owners.next().map(|(k, _)| k);
                 if owners.next().is_some() {
                     // This released row emits one aggregate from one physical
                     // event. Two distinct owners cannot produce this receipt.
                     continue;
                 }
-            }
+                required
+            };
             // Receipt decrements the count and size-biases the joint atoms.
             if required.is_none() && let Ok(index) = branch
                 .unnotified
@@ -4301,23 +4301,33 @@ impl Model {
                 {
                     continue;
                 }
-                if let Some((first, last)) = range {
-                    if pending
-                        .fills
-                        .iter()
-                        .flat_map(|f| f.deliveries.iter().chain(&f.reconciliations))
-                        .any(|d| d.trade_id < first || d.trade_id > last)
+                // This physical binding emits one print. Its own execution legs
+                // are a subset of that print, not independent market volume.
+                let mut remaining = trade.quantity;
+                let mut compatible = true;
+                let taker = law.events[pending.event].completion.as_ref()
+                    .is_some_and(|c| matches!(c.kind, CommandCompletionKind::Reduce));
+                let mut unknown_price = false;
+                for fill in &pending.fills {
+                    let price = pending_fill_price(fill)?;
+                    unknown_price |= price.is_none();
+                    if fill.order.side != (if taker { trade.side } else { -trade.side })
+                        || fill.quantity_atoms > remaining
+                        || price.is_some_and(|price| price != trade.price)
+                        || fill.deliveries.iter().chain(&fill.reconciliations)
+                            .any(|d| d.trade_id < range.0 || d.trade_id > range.1 || d.price_atoms != trade.price)
                     {
-                        continue;
+                        compatible = false;
+                        break;
                     }
-                } else if pending
-                    .fills
-                    .iter()
-                    .any(|f| !f.deliveries.is_empty() || !f.reconciliations.is_empty())
-                {
-                    return Err(
-                        "public/private correlation requires authoritative trade range".into(),
-                    );
+                    remaining -= fill.quantity_atoms;
+                }
+                if !compatible { continue; }
+                // A planned order has no canonical limit. Do not discard its mass or
+                // silently score a real payload whose price cannot be conditioned.
+                if unknown_price && law.delivery.hypotheses.iter().zip(&branch.theta.masses)
+                    .any(|(hypothesis, mass)| *mass > 0.0 && hypothesis.public_rates[pending.phase] > 0.0) {
+                    return Err("public trade likelihood requires a bound execution price".into());
                 }
                 let weights: Vec<_> = law
                     .delivery
@@ -4327,7 +4337,7 @@ impl Model {
                     .collect();
                 if let Some(mut next) = self.joint_reweight(branch, &weights)? {
                     next.pending[k].public_received = true;
-                    next.pending[k].public_range = range;
+                    next.pending[k].public_range = Some(range);
                     next.pending.retain(pending_notification_unresolved);
                     emit(next)?;
                 }
@@ -4719,13 +4729,11 @@ impl Model {
                     Some(measure) => measure.insert(branch),
                     None => { branches.push(branch); Ok(()) }
                 };
-                if let JointObservation::Public { label, first_trade_id, last_trade_id, .. } = observation {
-                    let range = match (first_trade_id, last_trade_id) {
-                        (Some(first), Some(last)) if first <= last => Some((*first, *last)),
-                        (None, None) => None,
-                        _ => return Err("invalid public trade range".into()),
-                    };
-                    self.joint_public_emission(law, posterior, label, range, emit)?;
+                if let JointObservation::Public { identity, label, trade } = observation {
+                    if identity.receive_ns != trade.receive_ns {
+                        return Err("aggregate trade and receipt clock differ".into());
+                    }
+                    self.joint_public_emission(law, posterior, label, trade, emit)?;
                 } else if let JointObservation::Other { label, .. } = observation {
                     for branch in &posterior.branches {
                         self.immediate_emissions(law, branch, flow, Some((label, reset_payload)), |_, next| emit(next))?;
@@ -6959,7 +6967,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v11-aggregate-endpoints",
+            "joint-source-theta-receipt-law-v12-canonical-print",
             "physical-risk-reset-source-theta-v1",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
@@ -7093,7 +7101,7 @@ impl Model {
     }
 }
 
-fn observed_joint_label(label: &str) -> &str {
+pub(crate) fn observed_joint_label(label: &str) -> &str {
     label.split_once("=>").map_or(label, |(base, _)| base)
 }
 fn transport_other_orders(
@@ -8653,8 +8661,8 @@ mod joint_notification_invariants {
         JointObservation::Public {
             identity: identity(sequence),
             label: "trade".into(),
-            first_trade_id: Some(11),
-            last_trade_id: Some(12),
+            trade: crate::facts::PublicTrade { trade_id: 1, side: 1, price: 100, quantity: 2,
+                receive_ns: identity(sequence).receive_ns, trade_ids: Some((11, 12)) },
         }
     }
     fn private(sequence: u64, trade_id: u64) -> JointObservation {
