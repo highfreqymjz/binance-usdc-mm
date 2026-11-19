@@ -358,6 +358,7 @@ impl JointKernel<'_> {
             time_origin_ns,
             known_mode,
             &[],
+            super::projection::ProjectionMode::Strict,
             |end, dt, _| {
                 if dt <= 0.0
                     || observed.is_empty()

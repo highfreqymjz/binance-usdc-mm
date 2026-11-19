@@ -4253,8 +4253,8 @@ impl Model {
         prior: &JointPosterior,
         label: &str,
         range: Option<(u64, u64)>,
-    ) -> Result<Vec<JointBranch>> {
-        let mut branches = Vec::new();
+        mut emit: impl FnMut(JointBranch) -> Result<()>,
+    ) -> Result<()> {
         for branch in &prior.branches {
             let mut required = None;
             if let Some(range) = range {
@@ -4290,7 +4290,7 @@ impl Model {
                     })
                     .collect::<Result<_>>()?;
                 if let Some(next) = self.joint_reweight(&arrived, &weights)? {
-                    branches.push(next);
+                    emit(next)?;
                 }
             }
             for (k, pending) in branch.pending.iter().enumerate() {
@@ -4329,11 +4329,11 @@ impl Model {
                     next.pending[k].public_received = true;
                     next.pending[k].public_range = range;
                     next.pending.retain(pending_notification_unresolved);
-                    branches.push(next);
+                    emit(next)?;
                 }
             }
         }
-        Ok(branches)
+        Ok(())
     }
     fn joint_private_emission(
         &self,
@@ -4556,29 +4556,6 @@ impl Model {
         }
         Ok(())
     }
-    fn joint_other_emission(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        label: &str,
-        reset_payload: &[(usize, f64)],
-    ) -> Result<Vec<JointBranch>> {
-        let mut branches = Vec::new();
-        for branch in &prior.branches {
-            self.immediate_emissions(
-                law,
-                branch,
-                flow,
-                Some((label, reset_payload)),
-                |_, next| {
-                    branches.push(next);
-                    Ok(())
-                },
-            )?;
-        }
-        Ok(branches)
-    }
     pub fn condition_joint(
         &self,
         law: &JointLaw,
@@ -4597,6 +4574,7 @@ impl Model {
             time_origin_ns,
             known_mode,
             &[],
+            projection::ProjectionMode::Strict,
             |end, duration, unobserved| {
                 if unobserved {
                     self.joint_unobserved_duration(law, prior, flow, end, duration, options)
@@ -4625,6 +4603,7 @@ impl Model {
         time_origin_ns: u64,
         known_mode: usize,
         reset_payload: &[(usize, f64)],
+        projection_mode: projection::ProjectionMode,
         evolve: F,
         finish: G,
     ) -> Result<JointTransition>
@@ -4719,21 +4698,6 @@ impl Model {
         )?;
         let support = &mut transition.support_projection;
         let posterior = &mut transition.posterior;
-        let update_support = |support: &mut Option<JointSupportProjection>,
-                              posterior: &JointPosterior|
-         -> Result<()> {
-            if let Some(projection) = support {
-                if posterior.branches.is_empty() {
-                    return Err(
-                        "joint receipt lacks retained support and escaped likelihood is unresolved"
-                            .into(),
-                    );
-                }
-                let likelihood = projection.observation_upper(self, law, flow, observation)?;
-                projection.condition(likelihood, evolution::represented_mass(&posterior.branches)?)?;
-            }
-            Ok(())
-        };
         match observation {
             JointObservation::Side { .. } => {
                 if let Some(projection) = support {
@@ -4747,20 +4711,50 @@ impl Model {
                     return Err("unknown source gap cannot condition no-message survival".into());
                 }
             }
-            JointObservation::Public {
-                label,
-                first_trade_id,
-                last_trade_id,
-                ..
-            } => {
-                let range = match (first_trade_id, last_trade_id) {
-                    (Some(first), Some(last)) if first <= last => Some((*first, *last)),
-                    (None, None) => None,
-                    _ => return Err("invalid public trade range".into()),
+            JointObservation::Public { .. } | JointObservation::Other { .. } => {
+                let bounded = matches!(projection_mode, projection::ProjectionMode::Bounded(_));
+                let mut measure = bounded.then(|| JointBranchMeasure::new(law.maximum_branches).retain_bounded());
+                let mut branches = Vec::new();
+                let mut emit = |branch| match &mut measure {
+                    Some(measure) => measure.insert(branch),
+                    None => { branches.push(branch); Ok(()) }
                 };
-                posterior.branches = self.joint_public_emission(law, posterior, label, range)?;
-                update_support(support, posterior)?;
+                if let JointObservation::Public { label, first_trade_id, last_trade_id, .. } = observation {
+                    let range = match (first_trade_id, last_trade_id) {
+                        (Some(first), Some(last)) if first <= last => Some((*first, *last)),
+                        (None, None) => None,
+                        _ => return Err("invalid public trade range".into()),
+                    };
+                    self.joint_public_emission(law, posterior, label, range, emit)?;
+                } else if let JointObservation::Other { label, .. } = observation {
+                    for branch in &posterior.branches {
+                        self.immediate_emissions(law, branch, flow, Some((label, reset_payload)), |_, next| emit(next))?;
+                    }
+                }
+                if let Some(measure) = measure {
+                    let escaped = measure.escaped();
+                    if support.is_none() && escaped.upper > 0.0 {
+                        *support = Some(JointSupportProjection::start(posterior)?);
+                    }
+                    branches = measure.into_branches();
+                    if let Some(projection) = support {
+                        if branches.is_empty() {
+                            return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
+                        }
+                        let upper = if projection.is_complete() { None } else {
+                            projection.observation_upper(self, law, flow, observation)?
+                        };
+                        projection.reweight(upper, escaped, evolution::represented_mass(&branches)?)?;
+                    }
+                }
+                posterior.branches = branches;
+                if !reset_payload.is_empty() && posterior.branches.is_empty() {
+                    return Err(qvi::OUTSIDE_SUPPORT.into());
+                }
                 transition.log_likelihood += normalize_joint(posterior)?.ln();
+                if let JointObservation::Other { label, .. } = observation {
+                    update_known_other(self, law, posterior, flow, label, reset_payload)?;
+                }
             }
             JointObservation::Private { legs, .. }
             | JointObservation::Reconciliation { legs, .. } => {
@@ -4871,16 +4865,6 @@ impl Model {
                         posterior.completed_commands.push(receipt.clone());
                     }
                 }
-            }
-            JointObservation::Other { label, .. } => {
-                posterior.branches =
-                    self.joint_other_emission(law, posterior, flow, label, reset_payload)?;
-                update_support(support, posterior)?;
-                if !reset_payload.is_empty() && posterior.branches.is_empty() {
-                    return Err(qvi::OUTSIDE_SUPPORT.into());
-                }
-                transition.log_likelihood += normalize_joint(posterior)?.ln();
-                update_known_other(self, law, posterior, flow, label, reset_payload)?;
             }
         }
         if let Some(identity) = observation.identity() {

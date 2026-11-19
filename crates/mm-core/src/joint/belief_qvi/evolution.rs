@@ -118,6 +118,7 @@ impl JointKernel<'_> {
             } else {
                 &[]
             },
+            projection_mode,
             |end, duration, unobserved| {
                 // The shared receipt handler checks evidence identity and
                 // returns duplicates before this fresh-receipt check.

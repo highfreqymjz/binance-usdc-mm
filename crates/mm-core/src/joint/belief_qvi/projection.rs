@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v2-notification-support";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v3-receipt-row";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior has escaped support; complete-kernel error is unknown";
 
@@ -70,15 +70,7 @@ impl JointSupportProjection {
         self.reweight(Some(1.0), escaped, retained)
     }
 
-    pub(super) fn condition(
-        &mut self,
-        likelihood_upper: Option<f64>,
-        retained: Interval,
-    ) -> Result<()> {
-        self.reweight(likelihood_upper, Interval::point(0.0), retained)
-    }
-
-    fn reweight(
+    pub(super) fn reweight(
         &mut self,
         likelihood_upper: Option<f64>,
         escaped: Interval,
@@ -86,6 +78,10 @@ impl JointSupportProjection {
     ) -> Result<()> {
         match (self.upper_odds, likelihood_upper) {
             (Some(0.0), _) if escaped.upper == 0.0 => {}
+            (Some(0.0), _) if retained.lower > 0.0 => {
+                self.upper_odds = Interval::point(escaped.upper)
+                    .div_positive(Interval::point(retained.lower)).ok().map(|odds| odds.upper);
+            }
             (Some(old), Some(bound)) if bound > 0.0 && retained.lower > 0.0 => {
                 self.upper_odds = Interval::point(old)
                     .mul(Interval::point(bound))
