@@ -6286,8 +6286,8 @@ impl JointKernel<'_> {
         }
         let mass = normalize_joint(&mut next)?;
         // A point match is a probability; a Gaussian receipt is a density
-        // (scale 0 means every received coordinate was a point).
-        let density = density_scale.filter(|scale| *scale != 0.0);
+        // (None identifies a point law, including an atom in a mixed law).
+        let density = density_scale.map(|(_, scale)| scale);
         if density.is_none() && mass > 1.0 + 1e-10 {
             return Err("finite joint observation probability exceeds one".into());
         }
@@ -6333,7 +6333,7 @@ impl JointKernel<'_> {
         dt: f64,
         axes: &[usize],
         receipt: &[(usize, f64)],
-    ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<f64>)> {
+    ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<(Vec<usize>, f64)>)> {
         if !dt.is_finite() || dt < 0.0 {
             return Err("invalid finite joint diffusion interval".into());
         }
@@ -6377,10 +6377,17 @@ impl JointKernel<'_> {
         };
         // Branches conditioned on a real receipt, with the predictive
         // log-density of their Gaussian coordinates (0 for a point match).
-        let mut scored: Vec<(JointBranch, f64)> = Vec::new();
+        let mixed_prediction = receipt.is_empty() && !axes.is_empty() && (dt > 0.0 ||
+            state.branches.iter().any(|b| b.covariance.as_ref().is_some_and(|c|
+                axes.iter().any(|&axis| c.variance(axis) > 0.0))));
+        let mut predictive = Vec::new();
+        let mut scored: Vec<(JointBranch, Vec<usize>, f64)> = Vec::new();
         let mut accept = |mut branch: JointBranch,
-                          scored: &mut Vec<(JointBranch, f64)>|
+                          scored: &mut Vec<(JointBranch, Vec<usize>, f64)>|
          -> Result<()> {
+            if branch.mass == 0.0 {
+                return Ok(());
+            }
             let mark = match self.mark_wealth {
                 Some(mark) => Some((
                     mark.mark_axis,
@@ -6394,15 +6401,13 @@ impl JointKernel<'_> {
                 None => None,
             };
             if !receipt.is_empty() {
-                if let Some(log_density) = branch.condition_received(receipt, mark)? {
-                    scored.push((branch, log_density));
+                if let Some((axes, log_density)) = branch.condition_received(receipt, mark)? {
+                    scored.push((branch, axes, log_density));
                 }
                 return Ok(());
             }
-            if branch.covariance.is_some() && !axes.is_empty() {
-                for outcome in branch.observation_outcomes(axes, mark)? {
-                    place(outcome)?;
-                }
+            if mixed_prediction {
+                predictive.push(branch);
                 return Ok(());
             }
             place(branch)
@@ -6587,22 +6592,84 @@ impl JointKernel<'_> {
                 }
             }
         }
+        if !predictive.is_empty() {
+            if predictive.iter().all(|branch| branch.covariance.is_none()) {
+                for branch in predictive { place(branch)?; }
+            } else {
+                // Quadrature integrates the marginal receipt law. At each
+                // node Bayes must see *all* compatible hidden branches.
+                let mut nodes = std::collections::BTreeMap::<Vec<u64>, (Vec<usize>, f64)>::new();
+                for branch in &predictive {
+                    let stratum: Vec<_> = axes.iter().copied().filter(|&a| {
+                        branch.covariance.as_ref().is_some_and(|p| p.variance(a) > 0.0)
+                    }).collect();
+                    for (point, weight) in branch.observation_nodes(axes)? {
+                        let key = point.iter().map(|x| if *x == 0.0 { 0 } else { x.to_bits() }).collect();
+                        let entry = nodes.entry(key).or_insert_with(|| (stratum.clone(), 0.0));
+                        if entry.0 != stratum {
+                            return Err("cubature node collides with a different receipt stratum".into());
+                        }
+                        entry.1 += weight;
+                        if nodes.len() > self.law.maximum_observations {
+                            return Err(qvi::COMPUTE_DEADLINE.into());
+                        }
+                    }
+                }
+                let mixture = state.with_branches(predictive);
+                let mut outcomes = Vec::with_capacity(nodes.len());
+                for (key, (stratum, weight)) in nodes {
+                    let received: Vec<_> = axes.iter().zip(&key)
+                        .map(|(&axis, &bits)| (axis, f64::from_bits(bits))).collect();
+                    let (mut groups, density) = self.diffusion_raw_for_axes(&mixture, flow, 0.0, axes, &received)?;
+                    if density.as_ref().map_or(&[][..], |(axes, _)| axes.as_slice()) != stratum {
+                        return Err("cubature node lies on a lower-dimensional receipt stratum".into());
+                    }
+                    let (observed_key, mut posterior) = groups.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
+                    if observed_key != key || !groups.is_empty() {
+                        return Err("predictive node has inconsistent observable coordinates".into());
+                    }
+                    normalize_joint(&mut posterior)?;
+                    for branch in &mut posterior.branches {
+                        branch.mass = positive_product(weight, branch.mass)?;
+                    }
+                    outcomes.push((key, posterior));
+                }
+                return Ok((outcomes, None));
+            }
+        }
         // Receipt weights are mass × predictive density; the common factor
         // exp(scale) is returned so the masses stay representable.
         let mut density_scale = None;
-        if !receipt.is_empty() {
-            let scale = scored
-                .iter()
-                .map(|(_, log_density)| *log_density)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if scale.is_finite() {
-                for (mut branch, log_density) in scored {
-                    branch.mass *= (log_density - scale).exp();
-                    if branch.mass > 0.0 {
-                        place(branch)?;
-                    }
+        if let Some((_, axes, _)) = scored.iter().min_by_key(|(_, axes, _)| axes.len()) {
+            // A matching point or lower-dimensional plane carries all the
+            // conditional mass there. Densities on a containing plane have
+            // different units. Refuse crossings with no common smallest plane.
+            let selected = axes.clone();
+            if scored.iter().any(|(_, axes, _)| !selected.iter().all(|a| axes.contains(a))) {
+                return Err("exact receipt lies on incomparable observation strata".into());
+            }
+            scored.retain(|(_, axes, _)| *axes == selected);
+            if selected.is_empty() {
+                for (branch, _, _) in scored {
+                    place(branch)?;
                 }
-                density_scale = Some(scale);
+            } else {
+                let mut scale = f64::NEG_INFINITY;
+                for (branch, _, log_weight) in &mut scored {
+                    *log_weight += branch.mass.ln();
+                    if !log_weight.is_finite() {
+                        return Err("nonfinite Gaussian receipt log weight".into());
+                    }
+                    scale = scale.max(*log_weight);
+                }
+                for (mut branch, _, log_weight) in scored {
+                    branch.mass = (log_weight - scale).exp();
+                    if branch.mass == 0.0 {
+                        return Err("Gaussian receipt weight cannot preserve positive support".into());
+                    }
+                    place(branch)?;
+                }
+                density_scale = Some((selected, scale));
             }
         }
         let mut result = Vec::with_capacity(groups.len());
@@ -6638,7 +6705,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
-            "joint-atomic-receipt-values-v2",
+            "joint-stratified-receipt-mixture-v3",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,

@@ -72,7 +72,7 @@ impl BranchCovariance {
         }
         Ok(())
     }
-    fn variance(&self, axis: usize) -> f64 {
+    pub(super) fn variance(&self, axis: usize) -> f64 {
         self.axes
             .iter()
             .position(|a| *a == axis)
@@ -138,25 +138,27 @@ impl JointBranch {
         let Some(cov) = self.covariance.take() else {
             return Ok(());
         };
-        let k = cov.k();
-        let mut jacobian = vec![0.0; k * k];
-        for (i, a) in cov.axes.iter().enumerate() {
-            for (j, b) in cov.axes.iter().enumerate() {
-                jacobian[i * k + j] = if i == j {
-                    *reset.scale.get(*a).ok_or("reset dimension mismatch")?
-                } else {
-                    0.0
-                } + reset
-                    .couplings
-                    .get(*a)
-                    .and_then(|row| row.get(*b))
-                    .copied()
-                    .unwrap_or(0.0);
+        let mut axes = cov.axes.clone();
+        // A reset can copy a random mark into a previously deterministic
+        // coordinate. Include those output rows before applying J P Jᵀ.
+        for (axis, row) in reset.couplings.iter().enumerate() {
+            if cov.axes.binary_search(&axis).is_err() && cov.axes.iter().any(|&a| row[a] != 0.0) {
+                axes.push(axis);
             }
         }
-        let jp = multiply(&jacobian, &cov.values, k);
+        axes.sort_unstable();
+        let k = axes.len();
+        let mut jacobian = vec![0.0; k * k];
+        for (i, &a) in axes.iter().enumerate() {
+            for (j, &b) in axes.iter().enumerate() {
+                let diagonal = if i == j { reset.scale[a] } else { 0.0 };
+                jacobian[i * k + j] = diagonal + reset.couplings.get(a).map_or(0.0, |r| r[b]);
+            }
+        }
+        let prior = if axes == cov.axes { cov.values } else { cov.on(&axes) };
+        let jp = multiply(&jacobian, &prior, k);
         let values = multiply(&jp, &transpose(&jacobian, k), k);
-        self.covariance = BranchCovariance::finish(cov.axes, values)?;
+        self.covariance = BranchCovariance::finish(axes, values)?;
         Ok(())
     }
 
@@ -168,7 +170,7 @@ impl JointBranch {
         &mut self,
         received: &[(usize, f64)],
         mark: Option<(usize, f64)>,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<(Vec<usize>, f64)>> {
         let mut gaussian = Vec::new();
         for (axis, value) in received {
             let variance = self.covariance.as_ref().map_or(0.0, |c| c.variance(*axis));
@@ -179,7 +181,7 @@ impl JointBranch {
             }
         }
         if gaussian.is_empty() {
-            return Ok(Some(0.0));
+            return Ok(Some((Vec::new(), 0.0)));
         }
         let cov = self.covariance.take().ok_or("gaussian receipt lost")?;
         let k = cov.k();
@@ -205,7 +207,7 @@ impl JointBranch {
         for i in 0..n {
             log_density -= lower[i * n + i].ln() + 0.5 * z[i] * z[i];
         }
-        if log_density.is_nan() {
+        if !log_density.is_finite() {
             return Err("nonfinite joint observation density".into());
         }
         // w = P_SS⁻¹ d; mean += P_·S w; P −= XᵀX with X = L⁻¹ P_S·.
@@ -249,60 +251,39 @@ impl JointBranch {
             }
         }
         self.covariance = BranchCovariance::finish(cov.axes, values)?;
-        Ok(Some(log_density))
+        Ok(Some((gaussian.into_iter().map(|(axis, _)| axis).collect(), log_density)))
     }
 
-    /// Finite predictive outcomes of the coordinates `axes` for the decision
-    /// graph: the symmetric cubature of the Gaussian marginal (2·s points,
-    /// exact first and second moments), each conditioned as a receipt.
-    pub(super) fn observation_outcomes(
-        &self,
-        axes: &[usize],
-        mark: Option<(usize, f64)>,
-    ) -> Result<Vec<JointBranch>> {
-        let Some(cov) = &self.covariance else {
-            return Ok(vec![self.clone()]);
-        };
-        let k = cov.k();
-        let s: Vec<usize> = (0..k)
-            .filter(|i| axes.contains(&cov.axes[*i]) && cov.values[i * k + i] > 0.0)
-            .collect();
-        let n = s.len();
-        if n == 0 {
-            return Ok(vec![self.clone()]);
+    /// Quadrature of the observed marginal. A node carries an integration
+    /// weight only. It does not reveal the branch that generated it.
+    pub(super) fn observation_nodes(&self, axes: &[usize]) -> Result<Vec<(Vec<f64>, f64)>> {
+        let mean: Vec<_> = axes.iter().map(|&axis| self.state.coordinates[axis]).collect();
+        let Some(cov) = &self.covariance else { return Ok(vec![(mean, self.mass)]); };
+        let positions: Vec<_> = axes.iter().enumerate().filter_map(|(slot, axis)| {
+            cov.axes.binary_search(axis).ok().filter(|&i| cov.values[i * cov.k() + i] > 0.0)
+                .map(|i| (slot, i))
+        }).collect();
+        let n = positions.len();
+        if n == 0 { return Ok(vec![(mean, self.mass)]); }
+        let mut marginal = Vec::with_capacity(n * n);
+        for &(_, i) in &positions {
+            for &(_, j) in &positions { marginal.push(cov.values[i * cov.k() + j]); }
         }
-        let mut pss = vec![0.0; n * n];
-        for (i, a) in s.iter().enumerate() {
-            for (j, b) in s.iter().enumerate() {
-                pss[i * n + j] = cov.values[a * k + b];
-            }
-        }
-        let lower = cholesky(&pss, n)?;
-        let scale = (n as f64).sqrt();
-        let mut out = Vec::with_capacity(2 * n);
+        let lower = cholesky(&marginal, n)?;
+        let weight = positive_product(self.mass, 1.0 / (2 * n) as f64)?;
+        let mut nodes = Vec::with_capacity(2 * n);
         for column in 0..n {
-            for sign in [-1.0, 1.0] {
-                let received: Vec<(usize, f64)> = s
-                    .iter()
-                    .enumerate()
-                    .map(|(row, a)| {
-                        (
-                            cov.axes[*a],
-                            self.state.coordinates[cov.axes[*a]]
-                                + sign * scale * lower[row * n + column],
-                        )
-                    })
-                    .collect();
-                let mut child = self.clone();
-                child.mass = positive_product(child.mass, 1.0 / (2.0 * n as f64))?;
-                child
-                    .condition_received(&received, mark)?
-                    .ok_or("cubature point outside its own Gaussian")?;
-                out.push(child);
+            for scale in [-(n as f64).sqrt(), (n as f64).sqrt()] {
+                let mut point = mean.clone();
+                for (row, &(slot, _)) in positions.iter().enumerate() {
+                    point[slot] += scale * lower[row * n + column];
+                }
+                nodes.push((point, weight));
             }
         }
-        Ok(out)
+        Ok(nodes)
     }
+
 }
 
 /// Coordinates a moment-preserving merge may average: those the flow moves
