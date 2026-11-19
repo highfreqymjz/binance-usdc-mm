@@ -317,6 +317,25 @@ impl FrozenPredictor {
     }
 }
 
+/// Identity of the shared configuration, derived once per instance: it is
+/// the same object for every event until the contract is replaced.
+fn config_sha256(config: &std::sync::Arc<crate::engine::Config>) -> crate::Result<String> {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Option<(std::sync::Arc<crate::engine::Config>, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        if let Some((held, hash)) = known.as_ref()
+            && std::sync::Arc::ptr_eq(held, config)
+        {
+            return Ok(hash.clone());
+        }
+        let hash = crate::joint::controller::fingerprint(&**config)?;
+        *known = Some((config.clone(), hash.clone()));
+        Ok(hash)
+    })
+}
 /// Capture the installed predictor at this canonical state. Offline consumers
 /// must obtain the state from the retained Core history before the outcome;
 /// this identity alone does not prove action-conditional component support.
@@ -335,6 +354,7 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
     };
     let runtime = &artifact.joint;
     let (artifact_sha256, model_version) = artifact.identity()?;
+    let config_sha256 = config_sha256(&state.config)?;
     let frozen = FrozenPredictor {
         schema: 1,
         semantics: PREDICTION_SEMANTICS.into(),
@@ -370,7 +390,7 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
             state.ledger.missing_fees(),
             &state.health,
             state.position_confirmed,
-            &state.config.contract,
+            &config_sha256,
         ))?,
         execution_state_sha256: fingerprint(&(&state.orders, &state.commands, &state.venue_sweep))?,
         observation_state_sha256: fingerprint(&(
@@ -396,7 +416,7 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
             }),
         ))?,
         authorization_sha256: fingerprint(&(
-            &state.config,
+            &config_sha256,
             &state.safety,
             &state.halted,
             &state.reduce_halts,

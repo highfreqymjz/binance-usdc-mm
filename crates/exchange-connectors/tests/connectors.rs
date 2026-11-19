@@ -809,7 +809,7 @@ fn completed_commands_do_not_consume_pending_capacity_or_lose_replay_identity() 
             },
         },
     );
-    state.config.maximum_commands = 1;
+    std::sync::Arc::make_mut(&mut state.config).maximum_commands = 1;
     let mut resolved = state.commands.get(&77).unwrap().clone();
     resolved.status = CommandStatus::Confirmed;
     state.commands.clear();

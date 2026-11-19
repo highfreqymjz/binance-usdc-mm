@@ -216,7 +216,25 @@ pub struct Catalog {
     /// Calibrated reachable execution states; avoids materializing the
     /// full Cartesian product of every layer and command status.
     pub structured_modes: Vec<CatalogState>,
+    /// Modes derived for one lot (`modes_shared`). Not part of the catalog's
+    /// value: skipped on the wire, equal to any other, empty in a clone.
+    #[serde(skip)]
+    pub derived: DerivedModes,
 }
+/// Memo of `Catalog::modes` for the lot it was first asked for.
+#[derive(Debug, Default)]
+pub struct DerivedModes(std::sync::OnceLock<(i64, [usize; 3], std::sync::Arc<[CatalogMode]>)>);
+impl Clone for DerivedModes {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl PartialEq for DerivedModes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for DerivedModes {}
 /// Kind of an unresolved command in an execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CommandKind {
@@ -1377,6 +1395,26 @@ impl Catalog {
     /// Every mode of the catalog, in its canonical order (inventory, then
     /// side states in catalog order). Two states with the same signature
     /// (an orphan command on either side) are one mode, the first kept.
+    /// `modes(lot)`, derived once per catalog instance: the released catalog
+    /// is immutable and its modes were rebuilt for every event. The memo is
+    /// keyed by the lot and the catalog's shape, so a catalog still being
+    /// assembled is derived afresh.
+    pub fn modes_shared(&self, lot: i64) -> Result<std::sync::Arc<[CatalogMode]>> {
+        let shape = [
+            self.sides.len(),
+            self.order_lots.len(),
+            self.structured_modes.len(),
+        ];
+        if let Some((known, known_shape, modes)) = self.derived.0.get()
+            && *known == lot
+            && *known_shape == shape
+        {
+            return Ok(modes.clone());
+        }
+        let modes: std::sync::Arc<[CatalogMode]> = self.modes(lot)?.into();
+        let _ = self.derived.0.set((lot, shape, modes.clone()));
+        Ok(modes)
+    }
     pub fn modes(&self, lot: i64) -> Result<Vec<CatalogMode>> {
         self.validate()?;
         if lot <= 0 {
@@ -2684,7 +2722,7 @@ impl Execution {
             return Ok(None);
         };
         let signature = self.signature(state, features)?;
-        let modes = catalog.modes(state.config.contract.units().lot)?;
+        let modes = catalog.modes_shared(state.config.contract.units().lot)?;
         let (index, mode) = modes
             .iter()
             .enumerate()
@@ -2825,7 +2863,7 @@ impl Execution {
         }
         plan.validate()?;
         if let Some(catalog) = &self.catalog {
-            let modes = catalog.modes(state.config.contract.units().lot)?;
+            let modes = catalog.modes_shared(state.config.contract.units().lot)?;
             let source = modes
                 .get(mode)
                 .ok_or("template source catalog mode absent")?;
@@ -2943,7 +2981,7 @@ mod tests {
         let mut core = state();
         // This fixed-input FSM invariant explicitly exercises cancel support;
         // the deployment fixture deliberately starts with no venue capability.
-        core.config.contract.capabilities.cancel = true;
+        std::sync::Arc::make_mut(&mut core.config).contract.capabilities.cancel = true;
         core.orders.insert(10, order(1, 2, 0, Pending::None));
         core.orders.insert(20, order(1, 2, 0, Pending::None));
         let source = CatalogState {
@@ -2968,6 +3006,7 @@ mod tests {
             minimum_inventory_lots: -4,
             maximum_inventory_lots: 4,
             structured_modes: vec![source],
+            derived: Default::default(),
         };
         let template = Template {
             mode: 0,
@@ -3556,7 +3595,7 @@ impl Execution {
         let modes: &[CatalogMode] = match released_modes {
             Some(modes) => modes,
             None => {
-                computed = catalog.modes(state.config.contract.units().lot)?;
+                computed = catalog.modes_shared(state.config.contract.units().lot)?;
                 &computed
             }
         };
@@ -3844,7 +3883,7 @@ impl Execution {
         let modes: &[CatalogMode] = match released_modes {
             Some(modes) => modes,
             None => {
-                computed = catalog.modes(state.config.contract.units().lot)?;
+                computed = catalog.modes_shared(state.config.contract.units().lot)?;
                 &computed
             }
         };

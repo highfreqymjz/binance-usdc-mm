@@ -657,7 +657,7 @@ fn ws_attempt(engine: &Engine, kind: mm_core::service::Kind, at_ms: u64) -> Even
 #[test]
 fn a_rest_cooldown_refuses_new_connections_but_not_messages_on_open_ones() {
     let mut f = unrenewed("ws-cooldown");
-    let mut config = f.engine.state().config.clone();
+    let mut config = (*f.engine.state().config).clone();
     for kind in ["ws_connect", "ws_message", "public_read", "listen_key"] {
         config
             .requests

@@ -735,7 +735,9 @@ pub struct State {
     pub services: BTreeMap<u64, crate::service::Record>,
     #[serde(deserialize_with = "required_option")]
     pub adapter_binding: Option<String>,
-    pub config: Config,
+    /// Shared: Core copies its state for every transaction and the
+    /// configuration changes only when the contract is replaced.
+    pub config: Arc<Config>,
     pub ledger: Ledger,
     pub book: crate::facts::Book,
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
@@ -1291,7 +1293,7 @@ impl State {
             last_service_id: 0,
             services: BTreeMap::new(),
             adapter_binding: None,
-            config,
+            config: Arc::new(config),
             ledger,
             book,
             orders: imbl::OrdMap::new(),
@@ -3226,7 +3228,7 @@ impl State {
                         .ok_or("missing stale command")?
                         .status = CommandStatus::Abandoned;
                 }
-                self.config.contract = (**contract).clone();
+                Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.health = None;
                 self.safety.health = None;
                 self.continuous = None;

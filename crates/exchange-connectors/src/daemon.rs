@@ -2714,9 +2714,18 @@ pub(crate) fn run_stoppable(
             // A due checkpoint ends the batch early, so checkpoints follow
             // the record count however the ingress is batched.
             let mut checkpoint_cut = false;
+            // A batch is also bounded in time: the turn's clock sample, the
+            // driver tick and the deadlines must not wait for a full batch of
+            // slow records, and a long drain would read as a stalled process.
+            let draining = Instant::now();
+            let mut drain_cut = false;
             while drained < config.maximum_batch_records {
                 if engine.checkpoint_due() {
                     checkpoint_cut = true;
+                    break;
+                }
+                if drained > 0 && draining.elapsed() >= MAXIMUM_DRAIN {
+                    drain_cut = true;
                     break;
                 }
                 // Overloads first: they decide what the next record is worth.
@@ -3219,7 +3228,8 @@ pub(crate) fn run_stoppable(
                     Some(engine.state().sequence),
                 );
             }
-            let no_backlog = drained < config.maximum_batch_records && !checkpoint_cut;
+            let no_backlog =
+                drained < config.maximum_batch_records && !checkpoint_cut && !drain_cut;
             if no_backlog
                 && shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
@@ -3504,6 +3514,9 @@ pub(crate) fn run_stoppable(
     }
     report
 }
+/// Longest one turn drains ingress before it serves the clock, the driver and
+/// the deadlines again.
+const MAXIMUM_DRAIN: Duration = Duration::from_millis(50);
 /// Longest time learning records wait in the Core outbox before publication.
 const LEARNING_GROUP_COMMIT: Duration = Duration::from_millis(250);
 /// Publish a complete committed WAL interval or latch an explicit gap.
