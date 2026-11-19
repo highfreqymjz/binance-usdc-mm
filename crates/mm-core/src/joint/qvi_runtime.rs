@@ -854,7 +854,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 4;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 5;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1150,15 +1150,12 @@ fn upper_add(a: f64, b: f64) -> f64 {
 fn upper_mul(a: f64, b: f64) -> f64 {
     (a * b).next_up()
 }
-impl JointExitPolicy<'_> {
-}
-
 impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         let compute = || {
             controller::fingerprint(&(
-                "joint-fixed-exit-v1",
+                "joint-fixed-exit-v2",
                 self.artifact.time_origin_ns,
                 self.kernel.version()?,
                 self.contract,
@@ -1219,6 +1216,9 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
         self.kernel.intervention_rank(state)
     }
+    fn stopped(&self, _time: f64, state: &JointPosterior) -> Result<bool> {
+        self.resolved(state)
+    }
     fn terminal(&self, _time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
         if !self.resolved(state)? {
             // A disposal still unresolved at its deadline has no certified
@@ -1238,20 +1238,6 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
         remaining: f64,
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        if self.resolved(state)? {
-            let mut resolved = state.clone();
-            resolved.time = self.contract.dispose_until;
-            return Ok(vec![qvi::SparseAction {
-                id: "resolved-disposal".into(),
-                local_error: Some(0.0),
-                outcomes: vec![qvi::SparseOutcome {
-                    probability: 1.0,
-                    duration: remaining,
-                    state: resolved,
-                    reward: 0.0,
-                }],
-            }]);
-        }
         let rule = self
             .contract
             .rules
@@ -1959,7 +1945,7 @@ impl Artifact {
             risk.mandate.exit_policy = None;
         }
         controller::fingerprint(&(
-            "approved-joint-exit-policy-v3",
+            "approved-joint-exit-policy-v4",
             self.time_origin_ns,
             self.expires_ns,
             contract.dispose_until,
@@ -1986,7 +1972,7 @@ impl Artifact {
     }
     fn joint_contract_hash(&self, runtime: &JointRuntime) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-contract-v1",
+            "joint-rooted-window-contract-v2",
             self.time_origin_ns,
             self.expires_ns,
             self.joint_kernel(runtime).version()?,

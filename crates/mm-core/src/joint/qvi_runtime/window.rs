@@ -216,7 +216,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v5",
+            "joint-rooted-window-v6",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -239,7 +239,13 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
         self.kernel().intervention_rank(state)
     }
+    fn stopped(&self, time: f64, state: &JointPosterior) -> Result<bool> {
+        Ok(time >= self.business_end() && self.exit().resolved(state)?)
+    }
     fn terminal(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
+        if self.stopped(time, state)? {
+            return self.exit().terminal(time, state);
+        }
         if time >= self.contract.dispose_until {
             if let Some(leaf) = self.finite_leaf(time, state)? {
                 return Ok(leaf);
@@ -501,7 +507,7 @@ fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathAdmissibility {
     /// Every visited positive-mass branch in the recorded graph is Clear,
-    /// and its leaves resolve at the disposal horizon. Does not certify
+    /// and its leaves reach the disposal stopping time. Does not certify
     /// the graph's support or its equivalence to the online policy.
     Admissible,
     /// No path-risk contract, or some reachable branch has unknown path risk
@@ -565,8 +571,7 @@ fn path_admissible(
                 return PathAdmissibility::Unknown;
             }
             stack.extend(next.successors.iter().copied());
-        } else if node.time != policy.contract.dispose_until
-            || !matches!(policy.exit().resolved(&node.state), Ok(true))
+        } else if !matches!(policy.stopped(node.time, &node.state), Ok(true))
         {
             // Budget leaves, window tails and unresolved terminal value
             // lookups have no certificate for the omitted continuation.

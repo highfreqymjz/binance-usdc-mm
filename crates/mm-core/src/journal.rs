@@ -1579,6 +1579,41 @@ impl Journal {
     pub fn reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         Self::reader_with_policy(path, max_record, TailPolicy::Strict)
     }
+    /// Learning replay requires the original chain from genesis. Fill a retained
+    /// prefix gap only from exact, untransformed sealed files. The normal Scan
+    /// then verifies every transition as an adjacent segment, including the
+    /// return from the archive to the active directory.
+    pub(crate) fn learning_reader(
+        path: &Path,
+        max_record: usize,
+        has_cursor: bool,
+    ) -> Result<RecordReader> {
+        let mut reader = Self::reader(path, max_record)?;
+        if reader.head() != (1, [0; 32]) {
+            return Err("learning recovery requires the canonical WAL genesis".into());
+        }
+        if let Some((first, _)) = reader.scan.segments.get(1)
+            && *first > 1
+        {
+            if !has_cursor {
+                return Err("learning recovery after archival requires a durable cursor".into());
+            }
+            let archive = directory(path).join("archive");
+            let mut prefix = Vec::new();
+            for index in 1..*first {
+                let original = segment_path(path, index);
+                let file = archive.join(original.file_name().ok_or("invalid segment name")?);
+                if !std::fs::symlink_metadata(&file).map_err(err)?.is_file() {
+                    return Err(format!(
+                        "learning recovery requires original WAL segment {index}"
+                    ));
+                }
+                prefix.push((index, file));
+            }
+            reader.scan.segments.splice(1..1, prefix);
+        }
+        Ok(reader)
+    }
     /// Read-only. Under `RepairTorn` an incomplete final frame ends iteration
     /// and is reported by `RecordReader::torn`; the file is left as it is.
     pub fn reader_with_policy(
