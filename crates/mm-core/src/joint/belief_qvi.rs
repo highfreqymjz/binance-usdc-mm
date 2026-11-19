@@ -1288,7 +1288,7 @@ pub fn attach_hawkes_memory(
             .iter_mut()
             .find(|m| m.label == *label)
             .ok_or("marked observation absent")?;
-        let strength = mark.quantity as f64 / (mark.quantity as f64 + c.mark_scale);
+        let strength = c.excitation_strength(mark.quantity)?;
         for (axis, beta) in memory_axes[*channel].iter().zip(&parameters.beta) {
             if event.reset.scale.get(*axis) != Some(&1.0)
                 || event.reset.shift.get(*axis) != Some(&0.0)
@@ -2003,6 +2003,8 @@ pub struct PhysicalEventBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointLaw {
+    /// Maximum absolute error of one sweep memory increment, per basis (1/s).
+    pub maximum_sweep_jump_error: f64,
     pub sweep_marks: Vec<super::hawkes::MarkLaw>,
     #[serde(deserialize_with = "required_joint_option")]
     pub path_risk: Option<crate::risk::PathRiskContract>,
@@ -2341,7 +2343,7 @@ impl JointLaw {
             contract.validate()?;
         }
         for marks in &self.sweep_marks { marks.validate()?; }
-        if self.schema != 5
+        if self.schema != 6 || !self.maximum_sweep_jump_error.is_finite() || self.maximum_sweep_jump_error <= 0.0
             || model.hidden_states == 0
             || self.lot_atoms <= 0
             || self.catalog.len() != model.modes.len()
@@ -2472,7 +2474,7 @@ impl JointLaw {
                         return Err("sweep rate has independent additive component".into());
                     }
                     if row.nonlinear.is_empty() { continue; }
-                    let [Nonlinear::HawkesMark { weight, parameters, channel, mark: None, context, .. }] = row.nonlinear.as_slice() else {
+                    let [Nonlinear::HawkesMark { weight, parameters, channel, memory_axes, mark: None, context, .. }] = row.nonlinear.as_slice() else {
                         return Err("sweep receipt requires the same integrated physical Hawkes row".into());
                     };
                     let source = parameters.channels.get(*channel).ok_or("missing sweep channel")?;
@@ -2480,6 +2482,16 @@ impl JointLaw {
                     if *weight != mass || *channel != sweep.channel || source.marks != *marks
                         || source.kind != kind || context.bounds.iter().any(Option::is_some) {
                         return Err("sweep quantity law differs from physical row".into());
+                    }
+                    let axes = memory_axes.get(*channel).ok_or("missing sweep memory axes")?;
+                    if axes.len() != parameters.beta.len() { return Err("sweep memory basis mismatch".into()); }
+                    for (&axis, &beta) in axes.iter().zip(&parameters.beta) {
+                        let shift = *mark.reset.shift.get(axis).ok_or("missing sweep memory reset")?;
+                        if mark.reset.scale.get(axis) != Some(&1.0)
+                            || mark.reset.couplings.get(axis).is_some_and(|row| row.iter().any(|x| *x != 0.0))
+                            || source.excitation_error(sweep.lower, sweep.upper, beta, shift)? > self.maximum_sweep_jump_error {
+                            return Err("compiled physical sweep exceeds its memory increment error bound".into());
+                        }
                     }
                     supported = true;
                 }
@@ -7095,7 +7107,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v15-predictive-quantity-cells",
+            "joint-source-theta-receipt-law-v16-bounded-sweep-memory",
             "physical-risk-reset-source-theta-v1",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
@@ -7898,6 +7910,7 @@ mod joint_notification_invariants {
             })
             .collect();
         let law = JointLaw {
+            maximum_sweep_jump_error: 0.01,
             sweep_marks: vec![],
             path_risk: None,
             command_activations: vec![],
@@ -7909,7 +7922,7 @@ mod joint_notification_invariants {
             catalog,
             other_events: vec![],
             interventions: vec![],
-            schema: 5,
+            schema: 6,
             maximum_branches: 1000,
             maximum_pending: 10,
             maximum_observations: 100,

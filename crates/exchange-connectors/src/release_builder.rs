@@ -24,8 +24,8 @@
 use crate::{
     Result,
     release_calibration::{
-        HawkesChannelPlan, HawkesPlan, MarkQuantity, Plan, Report, hawkes_request,
-        label_mark_quantities, split_time,
+        HawkesChannelPlan, HawkesPlan, Plan, Report, hawkes_request,
+        split_time,
     },
     training_export::{Dataset, Spec},
 };
@@ -95,6 +95,8 @@ pub struct JointGeneration {
     pub delivery: mm_core::joint::belief_qvi::NotificationLaw,
     pub maximum_branches: usize,
     pub maximum_pending: usize,
+    /// Absolute error budget for one physical Hawkes memory jump (1/s).
+    pub maximum_sweep_jump_error: f64,
     pub maximum_observations: usize,
     pub propagation: mm_core::joint::belief_qvi::Propagation,
     pub options: mm_core::joint::qvi::SparseOptions,
@@ -970,11 +972,10 @@ impl Generator {
             || !positive(self.activation_seconds)
             || !(self.maximum_level_share > 0.0 && self.maximum_level_share <= 1.0)
             || self.activation_seconds > self.receipt_seconds
-            // Every finite trade bin is one quantity (edges 2, 3, …, K): the
-            // swept volume and the memory jump are then exact; only the
-            // geometric tail (≥ K) has a representative quantity.
-            || self.schema.trade_lots.first() != Some(&2)
-            || self.schema.trade_lots.windows(2).any(|w| w[1] != w[0] + 1)
+            // Receipt bins need not be singleton lots: sweep and excitation
+            // partitions refine them without redefining the observed label.
+            || self.schema.trade_lots.first().is_none_or(|q| *q < 2)
+            || self.schema.trade_lots.windows(2).any(|w| w[1] <= w[0])
             || !self.displacement_bp.is_finite()
             || !(self.exit_ticks.is_finite() && self.exit_ticks >= 0.0)
             || !(0.0..=1.0).contains(&self.failed_exit_probability)
@@ -982,7 +983,6 @@ impl Generator {
             || !(self.drift_bound_ticks_per_second.is_finite()
                 && self.drift_bound_ticks_per_second >= 0.0)
             || !positive(self.z)
-            || self.schema.trade_lots.is_empty()
             || self.expires_ns == 0
             || terminal_time < self.window_seconds
             || self.reduce_cross_ticks < 1
@@ -1272,10 +1272,9 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
 
 /// What the generator takes from the fits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MarketLaw {
     pub hawkes: Parameters,
-    /// Mean training-part lots of each trade label, per channel.
-    pub marks: Vec<MarkQuantity>,
     /// Per side (bid, ask): OU (kappa, theta, variance) of the best edge.
     pub ou: [(f64, f64, f64); 2],
     /// Variance per second (ticks²) of the official mark: the common
@@ -2362,6 +2361,24 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
     }
     Ok(out)
 }
+/// Largest contiguous cell satisfying the declared error at the compiled
+/// lower-end jump. Try the unbounded remainder first; finite cuts use
+/// monotonicity, not iteration over every possible exchange quantity.
+fn sweep_cell_end(channel: &mm_core::joint::hawkes::Channel, beta: f64, lo: i64,
+    hi: Option<i64>, tolerance: f64) -> Result<Option<i64>> {
+    let shift = beta * channel.excitation_strength(lo)?;
+    let fits = |end| -> Result<bool> { Ok(channel.excitation_error(lo, end, beta, shift)? <= tolerance) };
+    if fits(hi)? { return Ok(hi); }
+    if !fits(Some(lo))? { return Err("sweep jump tolerance below singleton floating point enclosure".into()); }
+    let mut left = lo;
+    let mut right = hi.unwrap_or(i64::MAX);
+    while left < right {
+        let width = right - left;
+        let mid = left + width / 2 + width % 2;
+        if fits(Some(mid))? { left = mid; } else { right = mid - 1; }
+    }
+    Ok(Some(left))
+}
 fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraft>> {
     let joint = g
         .joint
@@ -2463,16 +2480,18 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                         breaks.dedup();
                         for (i, from) in breaks.iter().enumerate() {
                             let hi = breaks.get(i + 1).map(|next| next - 1).or(bin_hi);
-                            let probability = p.channels[channel].marks.quantity_interval_mass(0, *from, hi)?;
-                            if probability <= 0.0 {
-                                continue;
+                            let mut lo = *from;
+                            loop {
+                                let end = sweep_cell_end(&p.channels[channel], p.beta[0], lo, hi, joint.maximum_sweep_jump_error)?;
+                                let probability = p.channels[channel].marks.quantity_interval_mass(0, lo, end)?;
+                                if probability > 0.0 {
+                                    let fills = starts.iter().map(|(ahead, quantity)| (*from - *ahead).clamp(0, *quantity)).collect();
+                                    merged.entry((fills, lo, end)).or_insert_with(|| vec![0.0; g.hidden()])[theta] = probability;
+                                    if merged.len() > limit { return Err("sweep memory resolution exceeds physical row capacity".into()); }
+                                }
+                                if end == hi { break; }
+                                lo = end.and_then(|q| q.checked_add(1)).ok_or("cannot represent tail excitation partition")?;
                             }
-                            let fills = starts
-                                .iter()
-                                .map(|(ahead, quantity)| (*from - *ahead).clamp(0, *quantity))
-                                .collect();
-                            merged.entry((fills, *from, hi)).or_insert_with(|| vec![0.0; g.hidden()])[theta] +=
-                                probability;
                         }
                     }
                     for ((fills, lower, upper), probabilities) in merged {
@@ -2606,6 +2625,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         .as_ref()
         .ok_or("joint generation contract missing")?;
     let p = joint.physical_hawkes.as_ref().ok_or("physical-time Hawkes missing")?;
+    if !joint.maximum_sweep_jump_error.is_finite() || joint.maximum_sweep_jump_error <= 0.0 { return Err("invalid sweep jump tolerance".into()); }
     if p.channels.len() != 2 || p.beta.len() != 1
         || p.channels[0].kind != EventKind::ConsumeAsk || p.channels[1].kind != EventKind::ConsumeBid {
         return Err("physical sweep requires buy/sell aggressor channels and one decay basis".into());
@@ -3024,11 +3044,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 reset,
             });
             if let Some(interval) = event.sweep {
-                let quantity = if interval.upper == Some(interval.lower) { interval.lower } else {
-                    let representative = law.marks.iter().find(|m| m.label == event.base)
-                        .map_or(interval.lower, |m| m.quantity.max(interval.lower));
-                    interval.upper.map_or(representative, |hi| hi.min(representative))
-                };
+                let quantity = interval.lower;
                 received.push((
                     label.clone(),
                     event.channel,
@@ -3302,13 +3318,14 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         joint: Some(mm_core::joint::qvi_runtime::JointRuntime {
             source_axes,
             law: mm_core::joint::belief_qvi::JointLaw {
+                maximum_sweep_jump_error: joint.maximum_sweep_jump_error,
                 sweep_marks: physical_hawkes.channels.iter().map(|ch| ch.marks.clone()).collect(),
                 path_risk: joint.path_risk.clone(),
                 lot_atoms: lot,
                 catalog: modes.clone(),
                 other_events: others,
                 interventions,
-                schema: 5,
+                schema: 6,
                 maximum_branches: joint.maximum_branches,
                 maximum_pending: joint.maximum_pending,
                 maximum_observations: joint.maximum_observations,
@@ -3390,12 +3407,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v15:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
+            "builder-v16:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
             2 * g.levels,
             g.maximum_commands,
             g.imbalance_levels
         ),
-        observation_version: "builder-v15:source-receipts+command-dag+physical-priority".into(),
+        observation_version: "builder-v16:source-receipts+command-dag+physical-priority".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -4112,40 +4129,11 @@ pub fn calibrate(
             parameters.channels.iter().map(|c| c.cap).collect::<Vec<_>>()
         ));
     }
-    // Memory jump of a tail trade (q ≥ K): Δh = β·q/(q + κ) ∈ [β·K/(K + κ),
-    // β), so the representative quantity is off by at most β·κ/(K + κ) per
-    // tail trade (review of #132, item 5). Finite bins are exact.
-    {
-        let k = *g.schema.trade_lots.last().ok_or("empty trade bins")? as f64;
-        let beta = parameters.beta.first().copied().unwrap_or(0.0);
-        let bounds: Vec<String> = parameters
-            .channels
-            .iter()
-            .enumerate()
-            .map(|(c, ch)| {
-                format!(
-                    "channel {c}: {:e}",
-                    beta * ch.mark_scale / (k + ch.mark_scale)
-                )
-            })
-            .collect();
-        caveats.push(format!(
-            "memory jump of a trade in the tail bin (>= {k} lots) uses the training mean; its error per tail trade is at most beta*markScale/(K + markScale): {}",
-            bounds.join(", ")
-        ));
-    }
+    caveats.push(format!("Physical sweep rows partition the full quantity law to bound each Hawkes memory increment error by {} per second; this local bound does not certify accumulated filtering or value error", joint.maximum_sweep_jump_error));
     caveats.push(
         "the rest of a partially filled order keeps its rank's declared queue-ahead prior (its true position is part of the unidentified own-execution state)"
             .into(),
     );
-    let bins = g.schema.trade_lots.len() + 1;
-    let mut labels = Vec::new();
-    for (channel, name) in [(0usize, "tb"), (1usize, "ts")] {
-        for bin in 0..bins {
-            labels.push((format!("{name}:v{bin}"), channel));
-        }
-    }
-    let marks = label_mark_quantities(&dataset, &labels, &hawkes_plan.channels, Some(split));
     // Fit independent book edges from authoritative Mark and BBO snapshots
     // on their actual source updates, even when an own order is present.
     let mut mean_reverting = Vec::new();
@@ -4357,7 +4345,6 @@ pub fn calibrate(
     );
     let law = MarketLaw {
         hawkes: parameters.clone(),
-        marks: marks.clone(),
         ou,
         mark_variance: mark_diffusion.variance,
         edge_mesh,
@@ -4478,7 +4465,8 @@ pub fn calibrate(
         hawkes: Some(hawkes.clone()),
         physical_hawkes: physical_fit.clone(),
         public_delivery_seconds: public_delay,
-        hawkes_marks: marks,
+        // The generated physical kernel integrates its fitted mark law, not sample means.
+        hawkes_marks: vec![],
         latency: vec![],
         observed: None,
         no_data: vec![],
@@ -4486,7 +4474,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v15:dataset={}:plan={}:report={}",
+        "builder-v16:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

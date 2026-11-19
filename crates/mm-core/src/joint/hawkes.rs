@@ -162,6 +162,63 @@ pub struct Channel {
     pub mark_scale: f64,
     pub marks: MarkLaw,
 }
+impl Channel {
+    pub fn excitation_strength(&self, lots: i64) -> Result<f64> {
+        if lots < 1 || !self.mark_scale.is_finite() || self.mark_scale <= 0.0 {
+            return Err("invalid excitation quantity or scale".into());
+        }
+        let q = lots as f64;
+        let value = q / (q + self.mark_scale);
+        if !value.is_finite() || value <= 0.0 {
+            return Err("invalid excitation strength".into());
+        }
+        Ok(value)
+    }
+
+    /// Bound |beta*g(q) - compiled_shift| for *every* q in the integer
+    /// interval. None includes the limit at infinity, not a sample cutoff.
+    pub fn excitation_error(
+        &self,
+        lo: i64,
+        hi: Option<i64>,
+        beta: f64,
+        compiled_shift: f64,
+    ) -> Result<f64> {
+        use super::qvi::cell_enclosure::Interval;
+        if lo < 1
+            || hi.is_some_and(|v| v < lo)
+            || !beta.is_finite()
+            || beta <= 0.0
+            || !self.mark_scale.is_finite()
+            || self.mark_scale <= 0.0
+        {
+            return Err("invalid excitation enclosure".into());
+        }
+        let strength = |n: i64| -> Result<Interval> {
+            let q = n as f64;
+            let q = if n <= 1_i64 << 53 {
+                Interval::point(q)
+            } else {
+                Interval {
+                    lower: q.next_down(),
+                    upper: q.next_up(),
+                }
+            };
+            q.div_positive(q.add(Interval::point(self.mark_scale))?)
+        };
+        let range = Interval {
+            lower: strength(lo)?.lower.max(0.0),
+            upper: match hi {
+                Some(n) => strength(n)?.upper.min(1.0),
+                None => 1.0,
+            },
+        };
+        let residual = range
+            .mul(Interval::point(beta))?
+            .sub(Interval::point(compiled_shift))?;
+        Ok(residual.lower.abs().max(residual.upper.abs()))
+    }
+}
 /// Unit convention (normalised kernel, final design §5.1):
 ///   phi_ejk(t) = A_ejk * beta_k * g * exp(-beta_k t),
 ///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),
@@ -623,10 +680,7 @@ impl Memory {
     pub fn excite(&mut self, p: &Parameters, event: usize, mark: &Mark) -> Result<()> {
         self.validate(p)?;
         let c = p.channels.get(event).ok_or("unknown event channel")?;
-        if mark.quantity <= 0 {
-            return Err("invalid event mark".into());
-        }
-        let g = mark.quantity as f64 / (mark.quantity as f64 + c.mark_scale);
+        let g = c.excitation_strength(mark.quantity)?;
         for (h, b) in self.h[event].iter_mut().zip(&p.beta) {
             *h += b * g;
             if !h.is_finite() {
