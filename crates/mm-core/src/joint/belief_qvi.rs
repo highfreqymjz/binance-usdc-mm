@@ -6960,6 +6960,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             projection::VERSION,
             "joint-source-theta-receipt-law-v11-aggregate-endpoints",
+            "physical-risk-reset-source-theta-v1",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,

@@ -133,20 +133,18 @@ impl JointBranch {
         let FieldEnclosure::Known(wealth_delta) = wealth.enclose(&coordinates)? else {
             return self.physical_path_jump(law, numerical_wealth);
         };
-        // joint_point selects the destination theta before applying Reset;
-        // wealth is evaluated on the source theta, as in the joint operator.
-        let mut point_source = source.state.clone();
-        for axis in 0..prefix {
-            coordinates[axis] = PathInterval::point(self.state.coordinates[axis]);
-            point_source.coordinates[axis] = self.state.coordinates[axis];
-        }
-        let point_destination = reset.apply(&point_source)?;
+        // The physical mark reads source theta i. Only after applying the
+        // reset does the point operator install destination theta j.
+        let point_destination = reset.apply(&source.state)?;
         if point_destination.mode != self.state.mode
             || point_destination.coordinates[prefix..] != self.state.coordinates[prefix..]
         {
             return self.physical_path_jump(law, numerical_wealth);
         }
-        let image = reset.enclose(&coordinates)?;
+        let mut image = reset.enclose(&coordinates)?;
+        for (axis, interval) in image.coordinates[..prefix].iter_mut().enumerate() {
+            *interval = PathInterval::point(self.state.coordinates[axis]);
+        }
         let quantity = quantity(law, self.state.mode)?;
         let reference = self.state.coordinates.clone();
         if let Some((contract, state)) = contract_state(law, self)? {

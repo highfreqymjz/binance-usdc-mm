@@ -576,3 +576,7 @@ State v47、Proposal replay v20、ModelRelease v21，投影身份 `joint-grid-su
 基线 `1126319`。有界滤波在物理状态完全相同的合并点，按绝对值顺序计算 FastTwoSum 残差。若 binary64 和向上舍入，取相邻较小的可表示质量。逃逸账本通过向外舍入记录精确和与保留质量之差。对每次插入归纳可得，在给定输入二进制权重时，合并后的代表原子质量是下界，累加遗漏量计入总账。这个误差也可能在容量充足时产生。此时已有经济准入会标记该后验的误差待核。算子在生成输入权重时的乘法、连续演化及归一化仍需要各自的界。
 
 State v48、Proposal replay v21、ModelRelease v22，投影身份 `joint-grid-support-projection-v4-directed-merge`。已执行全工作区离线编译及差异检查，真实运行证据为 NotVerified。
+
+### #58 带参数转移的物理跳转
+
+基线 `07687b8`。对物理转移 i→j，风险算子和点算子均在源参数 i 的坐标上计算跳转财富与仿射重置。区间映射完成后，后继诊断坐标取目的参数 j。这对含有参数坐标耦合项的重置也成立。跳后保证金需要逐笔成交的逐仓权益变化，当前证据域中取 Unknown。State v49、Proposal replay v22、ModelRelease v23，核指纹包含 `physical-risk-reset-source-theta-v1`。全工作区离线编译及差异检查通过。
