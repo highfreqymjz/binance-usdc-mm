@@ -238,7 +238,6 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint hybrid propagation interval or capacity".into());
         }
-        let point = self.law.point_model(self.model);
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
@@ -263,22 +262,24 @@ impl JointKernel<'_> {
                 );
             }
             let mut next = if unobserved {
-                point.joint_unobserved_step_with(
+                self.model.joint_unobserved_step_with(
                     self.law,
                     &endpoint,
                     flow,
                     dt,
                     next_time,
                     self.moment_axes(&endpoint, flow)?,
+                    ContinuousLeg::AtEndpoint,
                 )?
             } else {
-                point.joint_silent_step_with(
+                self.model.joint_silent_step_with(
                     self.law,
                     &endpoint,
                     flow,
                     dt,
                     next_time,
                     self.moment_axes(&endpoint, flow)?,
+                    ContinuousLeg::AtEndpoint,
                 )?
             };
             // Check conservation on the represented row, not just on its
