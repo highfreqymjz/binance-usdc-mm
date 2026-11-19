@@ -199,18 +199,6 @@ impl JointKernel<'_> {
         }
         Ok(raw.pop().ok_or("joint continuous group absent")?.1)
     }
-    pub(super) fn endpoint_hazard(&self, endpoint: &JointPosterior, flow: &str) -> Result<f64> {
-        let mut maximum: f64 = 0.0;
-        for branch in &endpoint.branches {
-            for (hidden, mass) in branch.theta.probabilities()?.iter().enumerate() {
-                if *mass > 0.0 {
-                    maximum = maximum.max(self.model.joint_hazard(self.law, branch, flow, hidden)?);
-                }
-            }
-        }
-        Ok(maximum)
-    }
-
     /// Evolve without exposing numerical substep coordinates to the strategy.
     /// `unobserved` denotes missing source coverage and reinjects notifications
     /// as lost/unobserved paths. Otherwise observable arrivals kill mass.
@@ -255,12 +243,6 @@ impl JointKernel<'_> {
                 prior.time + next_elapsed
             };
             let endpoint = self.latent_continuous_endpoint(&posterior, flow, next_time, dt)?;
-            if dt * self.endpoint_hazard(&endpoint, flow)? > 0.5 {
-                return Err(
-                    "released propagation mesh violates positivity; refine model maximum_step"
-                        .into(),
-                );
-            }
             let mut next = if unobserved {
                 self.model.joint_unobserved_step_with(
                     self.law,

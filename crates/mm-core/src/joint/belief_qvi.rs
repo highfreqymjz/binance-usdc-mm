@@ -3932,15 +3932,16 @@ impl Model {
                     continue;
                 }
                 let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
-                // Exact thinning of the in-flight Poisson measure over `dt`
-                // (`unnotified_thinning`). Observed silence keeps the mass of
-                // no delivery at all; unseen deliveries are not exits.
-                let thinning = self.unnotified_thinning(law, &source, i, dt)?;
-                if observed_silence {
-                    source.mass = positive_product(source.mass, thinning.no_receipt)?;
-                }
+                self.apply_existing_public_clock(law, &mut source, i, dt, observed_silence)?;
                 let hazard = self.joint_hazard(law, &source, flow, i)?;
-                let remaining = 1.0 - dt * hazard;
+                let exit = dt * hazard;
+                if leg == ContinuousLeg::AtEndpoint && exit > 0.5 {
+                    return Err(
+                        "released propagation mesh violates positivity; refine model maximum_step"
+                            .into(),
+                    );
+                }
+                let remaining = 1.0 - exit;
                 if !remaining.is_finite() || remaining < 0.0 {
                     return Err("joint propagation step exceeds positive generator bound".into());
                 }
@@ -3948,9 +3949,8 @@ impl Model {
                 if remaining > 0.0 {
                     let mut stay = advanced.clone();
                     stay.mass = positive_product(stay.mass, remaining)?;
-                    // Pure public market events occur inside the staying
-                    // branch (`unnotified`), then the in-flight notifications
-                    // depart at the public delivery rate.
+                    // This point row adds new events at the right endpoint.
+                    // Their delivery clocks apply from the next split step.
                     for (event, binding) in law
                         .events_of(source.state.mode)
                         .filter(|(_, e)| e.flow == flow)
@@ -3972,7 +3972,6 @@ impl Model {
                             stay.unnotified_occur(&pure, positive_product(dt, rate)?);
                         }
                     }
-                    stay.unnotified_depart(thinning, observed_silence)?;
                     measure.insert(stay)?;
                 }
                 for j in 0..self.hidden_states {
@@ -5717,7 +5716,7 @@ impl JointKernel<'_> {
             let branch = match thinning {
                 Some((thinning, _)) => {
                     let mut thinned = original.clone();
-                    thinned.mass = positive_product(thinned.mass, thinning.no_receipt)?;
+                    thinned.apply_public_thinning(thinning, true)?;
                     scaled = thinned;
                     &scaled
                 }
@@ -6126,10 +6125,10 @@ impl JointKernel<'_> {
             } else {
                 state.time + next_elapsed
             };
-            let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
-            if next_time <= survivor.time || step * self.endpoint_hazard(&endpoint, flow)? > 0.5 {
-                return Err("frozen first-arrival mesh violates clock or positivity".into());
+            if next_time <= survivor.time {
+                return Err("frozen first-arrival mesh violates clock".into());
             }
+            let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
             let mut silent =
                 self.model.joint_silent_step_with(
                     self.law,
@@ -6814,7 +6813,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
-            "joint-source-theta-receipt-law-v8-stable-poisson-clock",
+            "joint-source-theta-receipt-law-v9-existing-public-clock-split",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,
@@ -10917,8 +10916,9 @@ impl Model {
                 if *probability == 0.0 {
                     continue;
                 }
-                let source =
+                let mut source =
                     self.joint_point(branch, i, positive_product(branch.mass, *probability)?)?;
+                self.apply_existing_public_clock(law, &mut source, i, dt, false)?;
                 let advanced = self.advance_point_source(law, &source, f, i, dt, end, leg)?;
                 for (k, pending) in source.pending.iter().enumerate() {
                     let phases = &law.delivery.hypotheses[i];

@@ -454,6 +454,12 @@ H 以增量财富计，跳跃财富单独记入补偿项一次。有隐藏交付
 
 **证据状态。** 命题 G、M、P 为 ProvenUnderAssumptions，等待 #56 复核；上面列出的各项为 Unknown。东京连续 Shadow 的结果见 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md)，未跑到的写 NotVerified。
 
+### #96 既有公共通知的同核时钟分裂（基线 `b33ba6acd1be`）
+
+每个传播步先在当前参数与物理分支上处理已有公共在途回报，再用同一条件分支计算离散物理行。静默用无到达概率重加权并更新在途测度与坐标，来源缺口仅无条件稀疏化。该分支作为停留、隐藏切换、物理跳跃和其他回报的共同源。控制侧在相同步内为已有公共回报保留到达概率，其他通道从相同的静默条件分支发射。点行的新生回报在步末加入，下一步起进入送达时钟。正性检查读取实际传播的条件源 hazard，删除了先在未条件化端点评估一次 hazard 的扫描。
+
+同核分裂在现有泊松投影下定义数值行。新生 Hawkes 事件和已有时钟在真实时间内交错，分裂误差和子步内的实际到达时刻仍为 Unknown。联合后验、价值和路径风险还需要相关计数、连续物理状态和域外尾部的误差传递。核身份 `joint-source-theta-receipt-law-v9-existing-public-clock-split`、State v40、Proposal replay v13、ModelRelease v14。手工 `cargo check --workspace --all-features --offline` 和 `git diff --check` 通过，实际 WAL 恢复未核验。
+
 ### #96 公共成交回报与源批次绑定（基线 `95db9bb1a209`）
 
 实际发布器将深度与 Mark 更新用于载荷条件化，将单个聚合成交按方向及大小映射到公共回报标签。每次原子 `EvidenceApplied` 在模型更新前检查回报声明的首尾成交 ID，必须与本帧唯一 `PublicTrade` 的原生 ID 范围逐项相等。缺范围、多个成交事实、把成交送到载荷分支或缺权威帧的公共回报均不能用于后验更新。区间在隐藏成交相关性检查中只验证成交 ID 的归属。它不能确定聚合消息内的物理事件顺序、逐事件强度或独立交付时钟。

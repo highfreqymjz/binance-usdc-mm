@@ -121,11 +121,14 @@ impl JointBranch {
     /// observed silence that is evidence against those events (the mean
     /// coordinates lose their contribution); under an unobserved interval
     /// they were delivered unseen and the coordinates keep it.
-    pub(super) fn unnotified_depart(
+    pub(super) fn apply_public_thinning(
         &mut self,
         thinning: PublicThinning,
         observed_silence: bool,
     ) -> Result<()> {
+        if observed_silence {
+            self.mass = positive_product(self.mass, thinning.no_receipt)?;
+        }
         for entry in &mut self.unnotified {
             for (axis, contribution) in &mut entry.contribution {
                 if observed_silence {
@@ -306,6 +309,23 @@ impl Model {
             some_receipt,
         })
     }
+    /// Apply the existing-message clock before the physical point row.
+    /// With coverage, this returns the unnormalized no-public-receipt atom.
+    pub(super) fn apply_existing_public_clock(
+        &self,
+        law: &JointLaw,
+        source: &mut JointBranch,
+        hidden: usize,
+        dt: f64,
+        observed_silence: bool,
+    ) -> Result<()> {
+        if source.unnotified.is_empty() {
+            return Ok(());
+        }
+        let thinning = self.unnotified_thinning(law, source, hidden, dt)?;
+        source.apply_public_thinning(thinning, observed_silence)
+    }
+
     /// Rate of public notifications from the unnotified measure.
     pub(super) fn unnotified_rate(&self, law: &JointLaw, b: &JointBranch, i: usize) -> f64 {
         let total = b.unnotified_total();
