@@ -855,7 +855,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 8;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 9;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

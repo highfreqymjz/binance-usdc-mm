@@ -495,3 +495,9 @@ H 以增量财富计，跳跃财富单独记入补偿项一次。有隐藏交付
 东京历史制品 `b111a05a2242f28bac908d5b4c4ac662b5f253f8cb05b83984c49369d6f1aea7` 中模型文件的 SHA-256 为 `2c63823a3a35a70dd3fa72b4adc0613bdba84922bcf77474374cf35554beeec1`（manifest 源码 `511cf882eea1`）。主机内只读摘要：180 个模式、11 个坐标、1 个参数假设、1 个交付阶段；2,560 条绑定中 2,360 条仅有公共回报，涉及 10 个标签；pending/branch/observation 限额分别为 8/1024/1024。没有路径合同、处置尾部合同或动作证据摘要。此为制品结构证据，不是当前进程加载证明、延迟测量或新版本 Shadow 结果。
 
 观察核 `joint-stratified-receipt-counted-law-v5`、后验键 `joint-posterior-key-v3-counted-receipts`、State v35、Proposal replay v8、ModelRelease v12。旧泊松均值不能恢复为某一整数计数分布；旧 release/checkpoint/proposal 不作隐式升级，也不改写历史订单或资金事实。手工离线编译仅核对集成类型；真实 WAL 回放、东京本版 Shadow、容量和未来风险仍为 NotVerified。
+
+### 同一参数行上的即时标记、重置与财富（基线 `573041050330`）
+
+对尚未分解的参数后验 b，即时观察 ℓ 的第 i→j 行应使用 `b.mass × P(i|b) × Kᶫᵢⱼ(xᵢ)`；其中 xᵢ 是实际静默生成元使用的源参数点。将 `Kᶫᵢⱼ` 放在平均诊断坐标处求值一般得不到同一测度。类似地，先写入目的参数 j 再做仿射重置会把 j 的诊断坐标误当作发生前坐标。现在实际即时回报、预测首达及来源缺口中的不可见即时事件共用同一标记行：按源状态执行 guard、读取率与跳跃财富，重置后才投影到 j。延迟物理标记也在写入目的参数前执行其重置。择步的 hazard 与实际传播按相同参数点评估；没有因此把用于 mesh 正性的点值当作连续时段强度上界。
+
+变化绑定核 `joint-source-theta-receipt-law-v6`、State v36、Proposal replay v9。Release 的计数字段格式仍为 v12，数值核身份另行绑定。两 crate 的本地 `cargo check --workspace --all-features --offline` 通过；无测试、WAL 回放或该 SHA 的东京运行。本改动统一的是**给定分支和数值时刻**的标记律，不证明网格首达时间、条件财富或连续未来路径在网格之间的误差。
