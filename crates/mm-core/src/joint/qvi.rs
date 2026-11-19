@@ -460,7 +460,7 @@ fn sparse_error(error: Option<f64>) -> Result<Option<f64>> {
 /// The nominal weights preserve the point solver's arithmetic. The bounds
 /// enclose normalization by the exact sum of the represented binary weights,
 /// not a missing probability branch or an error in the physical kernel.
-struct SparseWeights {
+pub(super) struct SparseWeights {
     sum: f64,
     lower: f64,
     upper: f64,
@@ -471,7 +471,7 @@ struct SparseMass {
     bounds: cell_enclosure::Interval,
 }
 impl SparseWeights {
-    fn new<S>(outcomes: &[SparseOutcome<S>]) -> Result<Self> {
+    pub(super) fn new<S>(outcomes: &[SparseOutcome<S>]) -> Result<Self> {
         let mut row = Self {
             sum: 0.0,
             lower: 0.0,
@@ -495,6 +495,10 @@ impl SparseWeights {
             return Err("sparse observable outcomes do not conserve probability".into());
         }
         Ok(row)
+    }
+
+    pub(super) fn mass_bounds(&self, weight: f64) -> cell_enclosure::Interval {
+        self.mass(weight).bounds
     }
 
     fn mass(&self, weight: f64) -> SparseMass {

@@ -4373,6 +4373,7 @@ impl Model {
         prior: &JointPosterior,
         flow: &str,
         label: &str,
+        reset_payload: &[(usize, f64)],
     ) -> Result<Vec<JointBranch>> {
         let mut branches = Vec::new();
         for branch in &prior.branches {
@@ -4399,6 +4400,9 @@ impl Model {
                     return Err(
                         "physical event cannot be conditioned as an independent command".into(),
                     );
+                }
+                if !matches_reset_payload(mark, reset_payload) {
+                    continue;
                 }
                 if !self.joint_mark_enabled(law, branch, flow, &mark.label)? {
                     continue;
@@ -4458,6 +4462,7 @@ impl Model {
             observation,
             time_origin_ns,
             known_mode,
+            &[],
             |end, duration, unobserved| {
                 if unobserved {
                     self.joint_unobserved_duration(law, prior, flow, end, duration, options)
@@ -4485,6 +4490,7 @@ impl Model {
         observation: &JointObservation,
         time_origin_ns: u64,
         known_mode: usize,
+        reset_payload: &[(usize, f64)],
         evolve: F,
         finish: G,
     ) -> Result<JointTransition>
@@ -4707,9 +4713,13 @@ impl Model {
                 }
             }
             JointObservation::Other { label, .. } => {
-                posterior.branches = self.joint_other_emission(law, posterior, flow, label)?;
+                posterior.branches =
+                    self.joint_other_emission(law, posterior, flow, label, reset_payload)?;
+                if !reset_payload.is_empty() && posterior.branches.is_empty() {
+                    return Err(qvi::OUTSIDE_SUPPORT.into());
+                }
                 transition.log_likelihood += normalize_joint(posterior)?.ln();
-                update_known_other(self, law, posterior, flow, label)?;
+                update_known_other(self, law, posterior, flow, label, reset_payload)?;
             }
         }
         if let Some(identity) = observation.identity() {
@@ -5324,7 +5334,9 @@ impl JointKernel<'_> {
             return Ok(None);
         }
         let branch = &state.branches[0];
-        if branch.mass != 1.0
+        if branch.covariance.is_some()
+            || !branch.unnotified.is_empty()
+            || branch.mass != 1.0
             || !branch.pending.is_empty()
             || state.known_mode != branch.state.mode
             || state.known_coordinates != branch.state.coordinates
@@ -6116,28 +6128,78 @@ impl JointKernel<'_> {
                         filled,
                     )?;
                 }
-            } else if let Some(label) = observation.strip_prefix("other:") {
-                update_known_other(self.model, self.law, &mut destination, flow, label)?;
             }
-            self.refresh_known_quote_edges(state, &mut destination)?;
-            // Apply the posterior cap after disintegration. A collection of
-            // different possible observations is not one conditional posterior.
-            let axes = self
-                .observation
-                .axes_for_source(self.model, &destination, &observation)?;
-            for (coordinates, mut posterior) in
-                self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?.0
-            {
-                // Receipt time belongs to the observable sigma-field. Keep
-                // different first-arrival times distinct in alpha extraction.
-                posterior.time = endpoint.time;
-                let key = serde_json::to_string(&(
-                    endpoint.time.to_bits(),
-                    observation.clone(),
-                    coordinates,
-                ))
-                .map_err(|e| e.to_string())?;
-                outcomes.push((key, posterior));
+            let mut alternatives = Vec::new();
+            if let Some(label) = observation.strip_prefix("other:") {
+                if let Err(original) =
+                    update_known_other(self.model, self.law, &mut destination, flow, label, &[])
+                {
+                    if original != AMBIGUOUS_OTHER_PROJECTION { return Err(original); }
+                    // A label alone can be ambiguous. Split only on the actual
+                    // source's direct atomic payload, not on latent mark IDs.
+                    let source = self
+                        .observation
+                        .source_axes
+                        .iter()
+                        .find(|s| s.label == observation)
+                        .ok_or(qvi::OUTSIDE_SUPPORT)?;
+                    let mut payload: Vec<_> = source.axes.iter().map(|&axis| (axis, 0.0)).collect();
+                    if self
+                        .validate_atomic_mark_rows(flow, label, &payload)
+                        .is_err()
+                    {
+                        return Err(original);
+                    }
+                    let mut groups =
+                        std::collections::BTreeMap::<Vec<u64>, Vec<JointBranch>>::new();
+                    for branch in std::mem::take(&mut destination.branches) {
+                        let key = source
+                            .axes
+                            .iter()
+                            .map(|&axis| {
+                                let x = branch.state.coordinates[axis];
+                                if x == 0.0 { 0 } else { x.to_bits() }
+                            })
+                            .collect();
+                        groups.entry(key).or_default().push(branch);
+                        if groups.len() > self.law.maximum_observations {
+                            return Err(qvi::COMPUTE_DEADLINE.into());
+                        }
+                    }
+                    for (key, branches) in groups {
+                        for (entry, bits) in payload.iter_mut().zip(key) {
+                            entry.1 = f64::from_bits(bits);
+                        }
+                        let mut group = destination.with_branches(branches);
+                        update_known_other(
+                            self.model, self.law, &mut group, flow, label, &payload,
+                        )?;
+                        alternatives.push(group);
+                    }
+                    destination = alternatives.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
+                }
+            }
+            for mut destination in std::iter::once(destination).chain(alternatives) {
+                self.refresh_known_quote_edges(state, &mut destination)?;
+                // Apply the posterior cap after disintegration. A collection of
+                // different possible observations is not one conditional posterior.
+                let axes =
+                    self.observation
+                        .axes_for_source(self.model, &destination, &observation)?;
+                for (coordinates, mut posterior) in
+                    self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?.0
+                {
+                    // Receipt time belongs to the observable sigma-field. Keep
+                    // different first-arrival times distinct in the observable successor law.
+                    posterior.time = endpoint.time;
+                    let key = serde_json::to_string(&(
+                        endpoint.time.to_bits(),
+                        observation.clone(),
+                        coordinates,
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    outcomes.push((key, posterior));
+                }
             }
         }
         Ok(outcomes)
@@ -6576,6 +6638,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
+            "joint-atomic-receipt-values-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,
@@ -6811,12 +6874,24 @@ fn apply_known_catalog_transport(
     Ok(())
 }
 
+// Nonempty payloads are supplied only after structural validation that every
+// matching mark resets each observed row to its own constant. Select the
+// joint mark/payload before normalization, never a cubature endpoint.
+fn matches_reset_payload(mark: &MarkedObservation, payload: &[(usize, f64)]) -> bool {
+    payload
+        .iter()
+        .all(|&(axis, value)| mark.reset.shift.get(axis) == Some(&value))
+}
+
+const AMBIGUOUS_OTHER_PROJECTION: &str = "observed command does not determine a unique canonical projection";
+
 fn update_known_other(
     model: &Model,
     law: &JointLaw,
     posterior: &mut JointPosterior,
     flow: &str,
     label: &str,
+    reset_payload: &[(usize, f64)],
 ) -> Result<()> {
     let source = State {
         mode: posterior.known_mode,
@@ -6828,11 +6903,9 @@ fn update_known_other(
         Vec<Option<JointOrderBinding>>,
         Vec<JointCommandBinding>,
     )> = None;
-    for mark in f
-        .observations
-        .iter()
-        .filter(|m| observed_joint_label(&m.label) == label)
-    {
+    for mark in f.observations.iter().filter(|m| {
+        observed_joint_label(&m.label) == label && matches_reset_payload(m, reset_payload)
+    }) {
         let binding = law
             .other_events
             .iter()
@@ -6890,9 +6963,7 @@ fn update_known_other(
                 || *previous_keys != keys
                 || *previous_commands != commands
             {
-                return Err(
-                    "observed command does not determine a unique canonical projection".into(),
-                );
+                return Err(AMBIGUOUS_OTHER_PROJECTION.into());
             }
         } else {
             mapped = Some((state, keys, commands));

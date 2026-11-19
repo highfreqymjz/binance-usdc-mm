@@ -447,6 +447,61 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         self.root_value
     }
 
+    /// Compare the continuous stopped reward and continuation against the actual
+    /// normalized sparse row. For each possible first receipt time u, the
+    /// residual proof bounds future operating wealth by (T-t-u) times its
+    /// uniform rate hull. This also covers decisions that depend on u.
+    pub(super) fn wait_error(
+        &self,
+        state: &JointPosterior,
+        duration: f64,
+        action: &super::qvi::SparseAction<JointPosterior>,
+    ) -> Result<Option<f64>> {
+        let domain = &self.domain;
+        let kernel = &domain.policy.kernel;
+        if !duration.is_finite() || duration <= 0.0 || state.time < domain.start_time {
+            return Ok(None);
+        }
+        // Compare t+h with T without losing the sign of the addition error
+        // when t+h rounds to T (Knuth TwoSum).
+        let end = state.time + duration;
+        let part = end - state.time;
+        let roundoff = (state.time - (end - part)) + (duration - part);
+        if !end.is_finite() || end <= state.time || end > domain.terminal_time
+            || (end == domain.terminal_time && roundoff > 0.0)
+        {
+            return Ok(None);
+        }
+        let Some(index) = domain.graph.lookup_state(kernel, state)? else {
+            return Ok(None);
+        };
+        let Some(row) = domain.graph.rows[index].get(&action.id) else {
+            return Ok(None);
+        };
+        let (_, elapsed, reward) = row.stopped_reward(duration)?;
+        let remaining = Interval::point(domain.terminal_time).sub(Interval::point(state.time))?;
+        let mut residual_seconds = remaining.sub(elapsed)?;
+        residual_seconds.lower = residual_seconds.lower.max(0.0);
+        let physical = reward.add(self.operating_rate.mul(residual_seconds)?)?.add(self.disposal)?;
+
+        let weights = super::qvi::SparseWeights::new(&action.outcomes)?;
+        let mut mesh = Interval::point(0.0);
+        for out in &action.outcomes {
+            if out.duration <= 0.0 || out.duration > duration || out.state.time != state.time + out.duration
+                || out.state.time > end || out.state.time <= state.time
+            {
+                return Ok(None);
+            }
+            let Some(future) = self.at_cut(out.state.time, domain.terminal_time, &out.state)? else {
+                return Ok(None);
+            };
+            let wealth = Interval::point(out.reward).add(future)?;
+            mesh = mesh.add(weights.mass_bounds(out.probability).mul(wealth)?)?;
+        }
+        let defect = physical.sub(mesh)?;
+        Ok(Some(defect.lower.abs().max(defect.upper.abs())))
+    }
+
     /// At a model window/budget cut, use the represented model clock; the
     /// real root duration instead comes from the absolute nanosecond clock.
     /// A post-T cut has only g left, with no operating rewards after T.

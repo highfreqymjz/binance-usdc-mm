@@ -22,7 +22,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v2";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v3";
 pub(super) const UNBOUND_ONLINE_CONTINUATION: &str = "OnlineContinuationUnbound: the live controller reoptimizes from fresh facts; no executable-policy certificate covers that continuation, and the recorded graph policy is not enforced";
 
 const FLAT_CERTIFICATE_VERSION: &str = "flat-rooted-online-certificate-v3";
@@ -216,7 +216,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v4",
+            "joint-rooted-window-v5",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -280,9 +280,18 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             self.window.minimum_review_seconds,
         )?;
         let mut reviews = Vec::new();
-        for action in &actions {
+        let finite = self.bound.as_ref().and_then(|bounds| bounds.finite);
+        let certify = |action: &mut qvi::SparseAction<JointPosterior>, duration| {
+            if action.local_error.is_none() && let Some(proof) = finite {
+                action.local_error = proof.wait_error(state, duration, action).ok().flatten();
+            }
+        };
+        for action in &mut actions {
             if !flows.iter().any(|flow| flow.id == action.id) {
                 continue;
+            }
+            if finite.is_some() {
+                certify(action, kernel.review_duration(state, remaining)?);
             }
             for (index, review) in plans.iter().enumerate() {
                 // A plan at or beyond the remaining horizon is the base flow.
@@ -291,6 +300,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
                 }
                 let mut variant =
                     kernel.selected_review(time, remaining, state, &action.id, *review)?;
+                certify(&mut variant, *review);
                 variant.id = format!("{}{REVIEW_TAG}{}", action.id, index + 1);
                 reviews.push(variant);
             }
@@ -889,7 +899,7 @@ pub(super) fn decision(
                 window.seconds
             ),
             match (finite_root, certified) {
-                (Some(_), _) => "proved finite window/budget cuts use the same-K residual envelope through fixed T/g; it certifies neither path risk at the cut nor the first-arrival operator".into(),
+                (Some(_), _) => "proved finite window/budget cuts use the same-K residual envelope through fixed T/g; eligible finite waits include a stopped-reward mesh error; cut path risk is Unknown".into(),
                 (None, Ok(_)) => "window-end continuation uses the template wealth envelope through T/g; path risk remains Unknown at the cut".into(),
                 (None, Err(reason)) => format!("window-end continuation value and path risk are Unknown: {reason}"),
             },

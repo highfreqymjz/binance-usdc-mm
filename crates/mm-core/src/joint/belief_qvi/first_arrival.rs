@@ -1,6 +1,6 @@
 //! Same-K weak first-arrival enclosures for stationary jumps and exact timer
 //! endpoints. A weak enclosure is not in itself a mesh-action error bound.
-use super::{Affine, JointKernel, JointPosterior, enclosure::FieldEnclosure};
+use super::{Affine, FiniteJointGeneratorRow, JointKernel, JointPosterior, enclosure::FieldEnclosure};
 use crate::{
     Result,
     joint::{
@@ -9,10 +9,30 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-deterministic-clock-timer-v2";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v3";
 
-// No production consumer yet (frozen consumer contract pending): the
-// stationary first-arrival operator is built for its own checks only.
+/// The constant-row stopped law, evaluated on rates extracted from the same K.
+/// The waiting cost stops at the event (it is not charged for the entire mesh bin).
+impl FiniteJointGeneratorRow {
+    pub(crate) fn stopped_reward(&self, duration: f64) -> Result<(Interval, Interval, Interval)> {
+        if !duration.is_finite() || duration < 0.0 {
+            return Err("invalid stopped row duration".into());
+        }
+        let mut hazard = Interval::point(0.0);
+        let mut rate = Interval::point(self.operating_rate);
+        for edge in &self.rates {
+            if !edge.rate.is_finite() || edge.rate < 0.0 {
+                return Err("invalid first-arrival rate".into());
+            }
+            let lambda = Interval::point(edge.rate);
+            hazard = hazard.add(lambda)?;
+            rate = rate.add(lambda.mul(Interval::point(edge.reward))?)?;
+        }
+        let (survival, elapsed) = stopped_clock(hazard, duration)?;
+        Ok((survival, elapsed, elapsed.mul(rate)?))
+    }
+}
+
 #[cfg(test)]
 pub(super) struct StationaryFirstArrival {
     pub(super) survival: Interval,
@@ -86,21 +106,14 @@ impl JointKernel<'_> {
             return Ok(None);
         };
         source.validate()?;
-        let mut hazard = Interval::point(0.0);
-        let mut reward_rate = Interval::point(row.operating_rate);
+        let (survival, elapsed, reward) = row.stopped_reward(duration)?;
         let mut potential_rate = Interval::point(0.0);
-        reward_rate.validate()?;
         for jump in row.rates {
             let Some(next) = potential(&jump.state)? else {
                 return Ok(None);
             };
-            let rate = Interval::point(jump.rate);
-            hazard = hazard.add(rate)?;
-            reward_rate = reward_rate.add(rate.mul(Interval::point(jump.reward))?)?;
-            potential_rate = potential_rate.add(rate.mul(next.sub(source)?)?)?;
+            potential_rate = potential_rate.add(Interval::point(jump.rate).mul(next.sub(source)?)?)?;
         }
-        let (survival, elapsed) = stopped_clock(hazard, duration)?;
-        let reward = elapsed.mul(reward_rate)?;
         let potential_increment = elapsed.mul(potential_rate)?;
         Ok(Some(StationaryFirstArrival {
             survival,
@@ -175,6 +188,8 @@ impl JointKernel<'_> {
             || !state.known_commands.is_empty()
             || state.known_order_keys.iter().any(Option::is_some)
             || !state.terminal_claims.is_empty()
+            || branch.covariance.is_some()
+            || !branch.unnotified.is_empty()
             || branch.mass != 1.0
             || !branch.pending.is_empty()
             || branch.state.mode != state.known_mode
@@ -343,7 +358,6 @@ fn exact_sum(a: f64, b: f64) -> Option<f64> {
     (sum.is_finite() && residual == 0.0).then_some(sum)
 }
 
-#[cfg(test)]
 /// Uses only outward-rounded basic operations, not a platform `exp` or log.
 fn stopped_clock(mut hazard: Interval, duration: f64) -> Result<(Interval, Interval)> {
     // The hazard is a sum of nonnegative rates. Remove only artificial
@@ -393,7 +407,6 @@ fn stopped_clock(mut hazard: Interval, duration: f64) -> Result<(Interval, Inter
     Ok((survival, elapsed))
 }
 
-#[cfg(test)]
 /// At 0 <= z <= 1/2 the terms of both series decrease to zero. The 11th
 /// partial sum is a lower bound and the 12th is an upper bound, pointwise;
 /// interval evaluation of these two sums also covers uncertainty in z.
@@ -420,7 +433,6 @@ fn alternating(z: Interval, denominator_offset: u32) -> Result<Interval> {
     })
 }
 
-#[cfg(test)]
 fn intersect_probability(x: Interval) -> Result<Interval> {
     let x = Interval {
         lower: x.lower.max(0.0),
