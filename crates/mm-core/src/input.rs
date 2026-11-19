@@ -321,9 +321,41 @@ pub struct PublicCursor {
     /// transaction, and these two hold the identity window of every source.
     pub recent: imbl::OrdMap<String, String>,
     pub order: imbl::Vector<String>,
+    /// SHA-256 chain over every identity this cursor accepted, in order:
+    /// `H(previous || event id || 0 || payload hash)`. It names the window
+    /// above (and the history before it) without serializing 256 entries.
+    #[serde(default)]
+    pub accepted_sha256: String,
 }
 pub const PUBLIC_IDENTITY_WINDOW: usize = 256;
 impl PublicCursor {
+    /// Everything of each cursor that identifies its state, with the identity
+    /// window named by its chain (`accepted_sha256`) instead of its entries.
+    pub fn identities(
+        sources: &std::collections::BTreeMap<String, PublicCursor>,
+    ) -> Vec<(&String, impl Serialize + '_)> {
+        sources
+            .iter()
+            .map(|(source, cursor)| {
+                (
+                    source,
+                    (
+                        cursor.epoch,
+                        cursor.history_incomplete,
+                        cursor.last_receive_ns,
+                        cursor.native_sequence,
+                        cursor.reconstruction_until,
+                        cursor.reconstruction_started_ns,
+                        &cursor.last,
+                        &cursor.gap,
+                        &cursor.missing_native_sequences,
+                        cursor.order.len(),
+                        &cursor.accepted_sha256,
+                    ),
+                )
+            })
+            .collect()
+    }
     pub fn duplicate(&self, observation: &PublicObservation) -> Result<bool> {
         if let Some(hash) = self.recent.get(&observation.event_id) {
             return if hash == &observation.payload_sha256 {
@@ -492,6 +524,15 @@ impl PublicCursor {
         self.last = Some(observation.clone());
         if duplicate {
             return Ok(());
+        }
+        {
+            use sha2::{Digest, Sha256};
+            let mut chain = Sha256::new();
+            chain.update(self.accepted_sha256.as_bytes());
+            chain.update(observation.event_id.as_bytes());
+            chain.update([0]);
+            chain.update(observation.payload_sha256.as_bytes());
+            self.accepted_sha256 = format!("{:x}", chain.finalize());
         }
         self.recent.insert(
             observation.event_id.clone(),

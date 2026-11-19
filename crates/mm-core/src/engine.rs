@@ -5215,6 +5215,8 @@ pub struct Engine {
     learning: Vec<serde_json::Value>,
     learning_complete: bool,
     markouts: Vec<crate::learning::PendingMarkout>,
+    /// Predictor of `state`, kept from the last commit (never journaled).
+    predictor: crate::learning::PredictorMemo,
     /// Commands handed to the venue since this process started (each a real
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
@@ -5654,6 +5656,7 @@ impl Engine {
             learning: Vec::new(),
             learning_complete: true,
             markouts: Vec::new(),
+            predictor: Default::default(),
             taken_commands: 0,
         }
     }
@@ -6834,7 +6837,14 @@ impl Engine {
         // exhausted. A separate durable halt makes any omitted learning
         // records explicit and stops new risk while protection can continue.
         let records =
-            crate::learning::records_at(&self.state, &event, &next, &mut self.markouts, sequence);
+            crate::learning::records_remembering(
+                &self.state,
+                &event,
+                &next,
+                &mut self.markouts,
+                sequence,
+                Some(&mut self.predictor),
+            );
         let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
         let evidence_gap =
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
