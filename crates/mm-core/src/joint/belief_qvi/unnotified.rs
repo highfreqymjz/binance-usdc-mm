@@ -13,7 +13,8 @@
 //! at its mean state) and an exponential delivery rate ν:
 //!   occurrence over dt:   m_k += λ_k dt,  C_k += λ_k dt·shift_k,  x += λ_k dt·shift_k
 //!   decay over dt:        C_k decays with the coordinate's own linear drift
-//!   silence over dt:      likelihood 1 − ν m_k dt;  x −= ν dt·C_k;  C_k, m_k *= 1 − ν dt
+//!   silence over dt:      likelihood exp(−m_k d); x −= d·C_k; C_k, m_k *= exp(−ν dt)
+//!                         where d = 1 − exp(−ν dt)
 //!   notification of k:    likelihood ν m_k;  x += C_k / m_k;  m_k, C_k unchanged
 //! These are the exact conditional updates of an M/M/∞ in-flight count with
 //! Poisson arrivals (thinning under silence; a size-biased Poisson minus the
@@ -24,9 +25,8 @@
 //! unconditional mean memory and mean rates are exact in the memory. The
 //! projection is in the conditioning: the true in-flight counts are
 //! clustered, not independent Poisson, so the exact arrival update is
-//! Cov(x, N_k)/E[N_k] and exceeds C_k/m_k, and the exact silence update is
-//! correspondingly larger. This filter therefore under-reacts to bursts; the
-//! size of that error is Unknown. The coordinate covariance created by the
+//! Cov(x, N_k)/E[N_k]; the difference from C_k/m_k has no certified sign or
+//! magnitude. The coordinate covariance created by the
 //! random count is not carried, and a seed starts with an empty measure
 //! (a transient of about one delivery time).
 //! Events with fills, completions, order or mode changes, wealth, guards on
@@ -41,6 +41,14 @@ pub struct UnnotifiedPublic {
     pub mean: f64,
     /// Expected total contribution of those events to each coordinate.
     pub contribution: Vec<(usize, f64)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PublicThinning {
+    pub(super) retained: f64,
+    pub(super) departed: f64,
+    pub(super) no_receipt: f64,
+    pub(super) some_receipt: f64,
 }
 
 pub(super) struct PurePublic<'a> {
@@ -113,18 +121,22 @@ impl JointBranch {
     /// observed silence that is evidence against those events (the mean
     /// coordinates lose their contribution); under an unobserved interval
     /// they were delivered unseen and the coordinates keep it.
-    pub(super) fn unnotified_depart(&mut self, departed: f64, observed_silence: bool) {
-        let keep = 1.0 - departed;
+    pub(super) fn unnotified_depart(
+        &mut self,
+        thinning: PublicThinning,
+        observed_silence: bool,
+    ) -> Result<()> {
         for entry in &mut self.unnotified {
             for (axis, contribution) in &mut entry.contribution {
                 if observed_silence {
-                    self.state.coordinates[*axis] -= departed * *contribution;
+                    self.state.coordinates[*axis] -= thinning.departed * *contribution;
                 }
-                *contribution *= keep;
+                *contribution *= thinning.retained;
             }
-            entry.mean *= keep;
+            entry.mean = positive_product(entry.mean, thinning.retained)?;
         }
         self.unnotified.retain(|u| u.mean > 0.0);
+        Ok(())
     }
     /// The expected contributions follow their coordinates' own linear drift.
     pub(super) fn unnotified_decay(&mut self, f: &FlowSpec, dt: f64) {
@@ -260,26 +272,39 @@ impl Model {
     /// independently at the public rate `nu`, so a fraction
     /// `d = 1 - exp(-nu dt)` departs, the count left is Poisson(`m (1 - d)`)
     /// and no notification at all is delivered with probability
-    /// `exp(-m d)`. Returns `(exp(-m d), d)`. No first-order step is taken
-    /// in `nu m dt`, which a burst of public events makes large.
-    pub(super) fn unnotified_silence(
+    /// `exp(-m d)`. Compute both sides of each pair directly so subtraction
+    /// from one does not erase a small positive retention or arrival.
+    pub(super) fn unnotified_thinning(
         &self,
         law: &JointLaw,
         b: &JointBranch,
         i: usize,
         dt: f64,
-    ) -> Result<(f64, f64)> {
+    ) -> Result<PublicThinning> {
         let rate = law.delivery.hypotheses[i]
             .public_rates
             .first()
             .copied()
             .unwrap_or(0.0);
-        let departed = -(-rate * dt).exp_m1();
-        let undelivered = (-b.unnotified_total() * departed).exp();
-        if !(0.0..=1.0).contains(&departed) || !(undelivered > 0.0 && undelivered <= 1.0) {
-            return Err("unnotified public measure outside its thinning domain".into());
+        let clock = positive_product(rate, dt)?;
+        let retained = (-clock).exp();
+        let departed = -(-clock).exp_m1();
+        let departing_mean = positive_product(b.unnotified_total(), departed)?;
+        let no_receipt = (-departing_mean).exp();
+        let some_receipt = -(-departing_mean).exp_m1();
+        if retained <= 0.0
+            || no_receipt <= 0.0
+            || clock > 0.0 && departed == 0.0
+            || departing_mean > 0.0 && some_receipt == 0.0
+        {
+            return Err("unnotified delivery clock loses positive support".into());
         }
-        Ok((undelivered, departed))
+        Ok(PublicThinning {
+            retained,
+            departed,
+            no_receipt,
+            some_receipt,
+        })
     }
     /// Rate of public notifications from the unnotified measure.
     pub(super) fn unnotified_rate(&self, law: &JointLaw, b: &JointBranch, i: usize) -> f64 {

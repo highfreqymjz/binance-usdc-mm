@@ -3367,7 +3367,7 @@ impl Model {
             // A pure public market event is absorbed by the branch's
             // unnotified measure: its occurrence is not an exit, and the
             // delivery of that measure is thinned exactly
-            // (`unnotified_silence`), not charged to this first-order hazard.
+            // (`unnotified_thinning`), not charged to this first-order hazard.
             if let Some((event, _)) = law
                 .events_of(b.state.mode)
                 .find(|(_, e)| e.flow == flow && e.label == mark.label)
@@ -3933,11 +3933,11 @@ impl Model {
                 }
                 let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
                 // Exact thinning of the in-flight Poisson measure over `dt`
-                // (`unnotified_silence`). Observed silence keeps the mass of
+                // (`unnotified_thinning`). Observed silence keeps the mass of
                 // no delivery at all; unseen deliveries are not exits.
-                let (undelivered, departed) = self.unnotified_silence(law, &source, i, dt)?;
+                let thinning = self.unnotified_thinning(law, &source, i, dt)?;
                 if observed_silence {
-                    source.mass *= undelivered;
+                    source.mass = positive_product(source.mass, thinning.no_receipt)?;
                 }
                 let hazard = self.joint_hazard(law, &source, flow, i)?;
                 let remaining = 1.0 - dt * hazard;
@@ -3969,10 +3969,10 @@ impl Model {
                         let rate =
                             nonnegative_joint(mark.kernel[i][i].at(&source.state.coordinates)?)?;
                         if rate > 0.0 {
-                            stay.unnotified_occur(&pure, dt * rate);
+                            stay.unnotified_occur(&pure, positive_product(dt, rate)?);
                         }
                     }
-                    stay.unnotified_depart(departed, observed_silence);
+                    stay.unnotified_depart(thinning, observed_silence)?;
                     measure.insert(stay)?;
                 }
                 for j in 0..self.hidden_states {
@@ -4215,8 +4215,10 @@ impl Model {
                     .delivery
                     .hypotheses
                     .iter()
-                    .map(|p| p.public_rates.first().copied().unwrap_or(0.0) * mean)
-                    .collect();
+                    .map(|p| {
+                        positive_product(p.public_rates.first().copied().unwrap_or(0.0), mean)
+                    })
+                    .collect::<Result<_>>()?;
                 if let Some(next) = self.joint_reweight(&arrived, &weights)? {
                     branches.push(next);
                 }
@@ -5697,7 +5699,7 @@ impl JointKernel<'_> {
         for original in &state.branches {
             let probabilities = original.theta.probabilities()?;
             let in_flight = original.unnotified_total();
-            let undelivered = match step {
+            let thinning = match step {
                 Some(step) if in_flight > 0.0 => {
                     let hypothesis = probabilities
                         .iter()
@@ -5705,18 +5707,17 @@ impl JointKernel<'_> {
                         .ok_or("joint branch without a theta hypothesis")?;
                     Some((
                         self.model
-                            .unnotified_silence(self.law, original, hypothesis, step)?
-                            .0,
+                            .unnotified_thinning(self.law, original, hypothesis, step)?,
                         step,
                     ))
                 }
                 _ => None,
             };
             let scaled;
-            let branch = match undelivered {
-                Some((undelivered, _)) => {
+            let branch = match thinning {
+                Some((thinning, _)) => {
                     let mut thinned = original.clone();
-                    thinned.mass *= undelivered;
+                    thinned.mass = positive_product(thinned.mass, thinning.no_receipt)?;
                     scaled = thinned;
                     &scaled
                 }
@@ -5732,13 +5733,20 @@ impl JointKernel<'_> {
                     .delivery
                     .hypotheses
                     .iter()
-                    .map(|p| match undelivered {
-                        Some((undelivered, step)) => {
-                            mean / in_flight * (1.0 - undelivered) / step
+                    .map(|p| match thinning {
+                        Some((thinning, step)) => {
+                            let share = mean / in_flight;
+                            let rate = thinning.some_receipt / step;
+                            if thinning.some_receipt > 0.0 && (share == 0.0 || rate == 0.0) {
+                                return Err("public arrival rate loses positive support".into());
+                            }
+                            positive_product(share, rate)
                         }
-                        None => p.public_rates.first().copied().unwrap_or(0.0) * mean,
+                        None => {
+                            positive_product(p.public_rates.first().copied().unwrap_or(0.0), mean)
+                        }
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 if let Some(next) = self.model.joint_reweight(&arrived, &weights)? {
                     groups
                         .entry(format!("public:{label}"))
@@ -6806,7 +6814,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
-            "joint-source-theta-receipt-law-v7-poisson-measure",
+            "joint-source-theta-receipt-law-v8-stable-poisson-clock",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,
