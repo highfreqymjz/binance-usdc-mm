@@ -860,7 +860,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 9;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 10;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1962,7 +1962,7 @@ impl Artifact {
                 || !seed.terminal_claims.is_empty()
                 || order_keys.iter().any(Option::is_some)
                 || seed.branches.iter().any(|b| {
-                    !b.pending.is_empty() || !b.unnotified.is_empty() || b.covariance.is_some()
+                    !b.pending.is_empty()
                         || !b.commands.is_empty()
                         || !b.command_effects.is_empty()
                         || b.order_keys.iter().any(Option::is_some)

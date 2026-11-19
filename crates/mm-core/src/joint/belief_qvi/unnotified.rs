@@ -1,176 +1,297 @@
-//! Exchangeable outstanding public receipts, conditional on a physical branch.
-//! The generator adds a count after applying the physical mark. Each item in
-//! phase p has the same transition and emission rates under the current theta.
-//! Counts therefore suffice for these delivery clocks even with correlated
-//! Hawkes arrivals. A mark carrying a private leg retains its own identity.
+//! Unnotified pure public market events as a Poisson measure (#96).
+//!
+//! A physical event whose only effects are a coordinate shift (the Hawkes
+//! memory jump) and a later public notification used to become one discrete
+//! pending item per occurrence. With a public delay of tens of milliseconds
+//! and tens of events per second, the pending sequences grow as
+//! (1 + event types)^steps and no finite cap holds them.
+//!
+//! For those events a branch carries, per public label k, the mean m_k of
+//! the number of notifications in flight and C_k, the expected total
+//! coordinate contribution of those in-flight events (already included in
+//! the branch's mean coordinates). Given the branch's rates λ_k (evaluated
+//! at its mean state) and an exponential delivery rate ν:
+//!   occurrence over dt:   m_k += λ_k dt,  C_k += λ_k dt·shift_k,  x += λ_k dt·shift_k
+//!   decay over dt:        C_k decays with the coordinate's own linear drift
+//!   silence over dt:      likelihood 1 − ν m_k dt;  x −= ν dt·C_k;  C_k, m_k *= 1 − ν dt
+//!   notification of k:    likelihood ν m_k;  x += C_k / m_k;  m_k, C_k unchanged
+//! These are the exact conditional updates of an M/M/∞ in-flight count with
+//! Poisson arrivals (thinning under silence; a size-biased Poisson minus the
+//! departed item is the same Poisson).
+//!
+//! What is exact and what is projected. The Hawkes intensity is linear in
+//! the memory (`hawkes::Memory::rates`: baseline(features) + Σ A·h), so the
+//! unconditional mean memory and mean rates are exact in the memory. The
+//! projection is in the conditioning: the true in-flight counts are
+//! clustered, not independent Poisson, so the exact arrival update is
+//! Cov(x, N_k)/E[N_k] and exceeds C_k/m_k, and the exact silence update is
+//! correspondingly larger. This filter therefore under-reacts to bursts; the
+//! size of that error is Unknown. The coordinate covariance created by the
+//! random count is not carried, and a seed starts with an empty measure
+//! (a transient of about one delivery time).
+//! Events with fills, completions, order or mode changes, wealth, guards on
+//! a changed order state, or a phase-type delay stay discrete pending items.
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnnotifiedPublic {
     pub label: String,
-    pub phase: usize,
-    pub count: u32,
+    /// Poisson mean of the notifications of this label still in flight.
+    pub mean: f64,
+    /// Expected total contribution of those events to each coordinate.
+    pub contribution: Vec<(usize, f64)>,
 }
 
-impl UnnotifiedPublic {
-    fn key(&self) -> (&str, usize) {
-        (&self.label, self.phase)
-    }
-    pub(super) fn rate(&self, per_item: f64) -> Result<f64> {
-        positive_product(f64::from(self.count), per_item)
-    }
+pub(super) struct PurePublic<'a> {
+    pub(super) label: &'a str,
+    pub(super) shift: Vec<(usize, f64)>,
+}
+
+fn zero(field: &Affine) -> bool {
+    field.intercept == 0.0
+        && field.nonlinear.is_empty()
+        && field.coefficients.iter().all(|c| *c == 0.0)
 }
 
 impl JointBranch {
-    pub(super) fn validate_unnotified(&self, law: &JointLaw) -> Result<()> {
-        if self.unnotified.windows(2).any(|w| w[0].key() >= w[1].key()) {
-            return Err("unordered outstanding public receipt counts".into());
-        }
-        if self.unnotified.is_empty() {
-            return self.check_pending_capacity(law, 0);
-        }
-        let labels = law.cache.counted_labels.get_or_init(|| {
-            law.events
-                .iter()
-                .filter(|binding| binding.fill_legs.is_empty() && binding.completion.is_none())
-                .filter_map(|binding| binding.public_label.clone())
-                .collect()
-        });
-        for group in &self.unnotified {
-            if group.count == 0
-                || group.phase >= law.delivery.hypotheses[0].initial.len()
-                || !labels.contains(&group.label)
-            {
-                return Err("invalid outstanding public receipt group".into());
-            }
-        }
-        self.check_pending_capacity(law, 0)
-    }
-    pub(super) fn check_pending_capacity(&self, law: &JointLaw, additional: usize) -> Result<()> {
-        let initial = self
-            .pending
-            .len()
-            .checked_add(additional)
-            .ok_or(qvi::COMPUTE_DEADLINE)?;
-        let total = self
+    pub(super) fn validate_unnotified(&self, prefix: usize, dimension: usize) -> Result<()> {
+        if self
             .unnotified
-            .iter()
-            .try_fold(initial, |acc, group| acc.checked_add(group.count as usize))
-            .ok_or(qvi::COMPUTE_DEADLINE)?;
-        if total > law.maximum_pending {
-            return Err(qvi::COMPUTE_DEADLINE.into());
-        }
-        Ok(())
-    }
-    pub(super) fn add_public(&mut self, label: &str, phase: usize) -> Result<()> {
-        match self
-            .unnotified
-            .binary_search_by(|group| group.key().cmp(&(label, phase)))
+            .windows(2)
+            .any(|w| w[0].label >= w[1].label)
+            || self.unnotified.iter().any(|u| {
+                u.label.is_empty()
+                    || !u.mean.is_finite()
+                    || u.mean < 0.0
+                    || u.contribution.windows(2).any(|w| w[0].0 >= w[1].0)
+                    || u
+                        .contribution
+                        .iter()
+                        .any(|(axis, c)| *axis < prefix || *axis >= dimension || !c.is_finite())
+            })
         {
-            Ok(at) => {
-                let count = &mut self.unnotified[at].count;
-                *count = count.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
-            }
-            Err(at) => self.unnotified.insert(
-                at,
-                UnnotifiedPublic {
-                    label: label.into(),
-                    phase,
-                    count: 1,
-                },
-            ),
+            return Err("invalid unnotified public measure".into());
         }
         Ok(())
     }
-    fn take_public(&mut self, at: usize) -> Result<()> {
-        let group = self
+    fn unnotified_entry(&mut self, label: &str) -> &mut UnnotifiedPublic {
+        let index = match self
             .unnotified
-            .get_mut(at)
-            .ok_or("missing public receipt group")?;
-        group.count = group
-            .count
-            .checked_sub(1)
-            .ok_or("empty public receipt group")?;
-        if group.count == 0 {
-            self.unnotified.remove(at);
-        }
-        Ok(())
+            .binary_search_by(|u| u.label.as_str().cmp(label))
+        {
+            Ok(index) => index,
+            Err(index) => {
+                self.unnotified.insert(
+                    index,
+                    UnnotifiedPublic {
+                        label: label.to_owned(),
+                        mean: 0.0,
+                        contribution: Vec::new(),
+                    },
+                );
+                index
+            }
+        };
+        &mut self.unnotified[index]
     }
-    pub(super) fn public_clock_rate(&self, phases: &NotificationPhases) -> Result<f64> {
-        let mut rate = 0.0;
-        for group in &self.unnotified {
-            rate += group.rate(phases.public_rates[group.phase])?;
-            for (phase, per_item) in phases.transitions[group.phase].iter().enumerate() {
-                if phase != group.phase {
-                    rate += group.rate(*per_item)?;
-                }
+    /// Occurrences of a pure public event at `rate` over `dt`.
+    pub(super) fn unnotified_occur(&mut self, event: &PurePublic<'_>, expected: f64) {
+        for (axis, shift) in &event.shift {
+            self.state.coordinates[*axis] += expected * shift;
+        }
+        let entry = self.unnotified_entry(event.label);
+        entry.mean += expected;
+        for (axis, shift) in &event.shift {
+            match entry.contribution.binary_search_by(|c| c.0.cmp(axis)) {
+                Ok(i) => entry.contribution[i].1 += expected * shift,
+                Err(i) => entry.contribution.insert(i, (*axis, expected * shift)),
             }
         }
-        nonnegative_joint(rate)
     }
-    /// A covered interval kills mass on emission. For a source gap the same
-    /// emission re-enters with one fewer outstanding message. Phase changes
-    /// are silent under both observation regimes.
-    pub(super) fn advance_public_clocks(
-        &self,
-        phases: &NotificationPhases,
-        dt: f64,
-        covered: bool,
-        measure: &mut JointBranchMeasure,
-    ) -> Result<()> {
-        for (at, group) in self.unnotified.iter().enumerate() {
-            let mut move_one = |phase: Option<usize>, per_item: f64| -> Result<()> {
-                if per_item == 0.0 {
-                    return Ok(());
+    /// A fraction `departed` of every in-flight notification leaves. Under
+    /// observed silence that is evidence against those events (the mean
+    /// coordinates lose their contribution); under an unobserved interval
+    /// they were delivered unseen and the coordinates keep it.
+    pub(super) fn unnotified_depart(&mut self, departed: f64, observed_silence: bool) {
+        let keep = 1.0 - departed;
+        for entry in &mut self.unnotified {
+            for (axis, contribution) in &mut entry.contribution {
+                if observed_silence {
+                    self.state.coordinates[*axis] -= departed * *contribution;
                 }
-                let mut next = self.clone();
-                next.mass =
-                    positive_product(self.mass, positive_product(dt, group.rate(per_item)?)?)?;
-                next.take_public(at)?;
-                if let Some(phase) = phase {
-                    next.add_public(&group.label, phase)?;
-                }
-                measure.insert(next)
-            };
-            for (phase, rate) in phases.transitions[group.phase].iter().enumerate() {
-                if phase != group.phase {
-                    move_one(Some(phase), *rate)?;
-                }
+                *contribution *= keep;
             }
-            if !covered {
-                move_one(None, phases.public_rates[group.phase])?;
+            entry.mean *= keep;
+        }
+        self.unnotified.retain(|u| u.mean > 0.0);
+    }
+    /// The expected contributions follow their coordinates' own linear drift.
+    pub(super) fn unnotified_decay(&mut self, f: &FlowSpec, dt: f64) {
+        for entry in &mut self.unnotified {
+            for (axis, contribution) in &mut entry.contribution {
+                *contribution *= (f.drift[*axis].coefficients[*axis] * dt).exp();
             }
         }
-        Ok(())
+    }
+    /// One notification of `label` arrived: the departed event is one more
+    /// than the Poisson count, so the coordinates gain one mean contribution.
+    /// Returns the in-flight mean (the likelihood factor besides ν).
+    ///
+    /// The measure was accumulated at one hypothesis' rates, so the branch
+    /// must be a point on theta: with several hypotheses of positive mass
+    /// one shared mean would be the wrong conditional mean for each of them.
+    pub(super) fn unnotified_arrive(&mut self, label: &str) -> Result<Option<f64>> {
+        let Ok(index) = self
+            .unnotified
+            .binary_search_by(|u| u.label.as_str().cmp(label))
+        else {
+            return Ok(None);
+        };
+        let entry = &self.unnotified[index];
+        if !(entry.mean > 0.0) {
+            return Ok(None);
+        }
+        if self
+            .theta
+            .probabilities()?
+            .iter()
+            .filter(|p| **p > 0.0)
+            .count()
+            != 1
+        {
+            return Err(
+                "unnotified public measure on a branch with several theta hypotheses".into(),
+            );
+        }
+        let mean = entry.mean;
+        for (axis, contribution) in entry.contribution.clone() {
+            self.state.coordinates[axis] += contribution / mean;
+        }
+        Ok(Some(mean))
+    }
+    pub(super) fn unnotified_total(&self) -> f64 {
+        self.unnotified.iter().map(|u| u.mean).sum()
     }
 }
 
 impl Model {
-    /// First emission density by label and phase. The same disintegration
-    /// drives actual receipt filtering and the predicted observable row.
-    pub(super) fn counted_public_emissions(
+    /// Whether physical event `event` from branch `b` under hypothesis `i`
+    /// is a pure public market event (module doc), with its coordinate shift.
+    pub(super) fn pure_public<'a>(
         &self,
-        law: &JointLaw,
-        branch: &JointBranch,
-        label: Option<&str>,
-        mut emit: impl FnMut(&str, JointBranch) -> Result<()>,
-    ) -> Result<()> {
-        for (at, group) in branch.unnotified.iter().enumerate() {
-            if label.is_some_and(|l| l != group.label) {
+        law: &'a JointLaw,
+        b: &JointBranch,
+        event: usize,
+        i: usize,
+    ) -> Result<Option<PurePublic<'a>>> {
+        let e = &law.events[event];
+        let Some(label) = e.public_label.as_deref() else {
+            return Ok(None);
+        };
+        let phases = &law.delivery.hypotheses[i];
+        if law.path_risk.is_some()
+            || b.path_risk.is_some()
+            || !e.fill_legs.is_empty()
+            || e.completion.is_some()
+            || phases.initial.len() != 1
+            || phases.public_rates.len() != 1
+            || e.destination_slots.len() != b.order_keys.len()
+            || e.destination_commands.len() != b.commands.len()
+            || e
+                .destination_slots
+                .iter()
+                .enumerate()
+                .any(|(slot, source)| match source {
+                    Some(index) => *index != slot,
+                    None => b.order_keys[slot].is_some(),
+                })
+            || e
+                .destination_commands
+                .iter()
+                .enumerate()
+                .any(|(command, source)| *source != Some(command))
+        {
+            return Ok(None);
+        }
+        let flow = self.joint_flow(&b.state, &e.flow)?;
+        let mark = flow
+            .observations
+            .iter()
+            .find(|m| m.label == e.label)
+            .ok_or("joint physical mark missing")?;
+        let reset = &mark.reset;
+        if reset.mode != b.state.mode
+            || reset.scale.iter().any(|s| *s != 1.0)
+            || reset.couplings.iter().flatten().any(|c| *c != 0.0)
+            || !mark.wealth[i].iter().all(zero)
+            || mark.kernel[i]
+                .iter()
+                .enumerate()
+                .any(|(j, rate)| j != i && !zero(rate))
+        {
+            return Ok(None);
+        }
+        let mut shift = Vec::new();
+        for (axis, value) in reset.shift.iter().enumerate() {
+            if *value == 0.0 {
                 continue;
             }
-            let rates = law
-                .delivery
-                .hypotheses
-                .iter()
-                .map(|phases| group.rate(phases.public_rates[group.phase]))
-                .collect::<Result<Vec<_>>>()?;
-            if let Some(mut next) = self.joint_reweight(branch, &rates)? {
-                next.take_public(at)?;
-                emit(&group.label, next)?;
+            // The shifted coordinate must decay by its own linear drift.
+            let drift = &flow.drift[axis];
+            if axis < self.hidden_states - 1
+                || !drift.nonlinear.is_empty()
+                || drift
+                    .coefficients
+                    .iter()
+                    .enumerate()
+                    .any(|(other, c)| other != axis && *c != 0.0)
+                || !zero(&flow.variance[axis])
+                || flow.factors.iter().any(|f| f.loadings[axis] != 0.0)
+            {
+                return Ok(None);
             }
+            shift.push((axis, *value));
         }
-        Ok(())
+        Ok(Some(PurePublic { label, shift }))
+    }
+    /// Exact thinning of the in-flight measure of `b` over `dt` under
+    /// hypothesis `i`: each of its Poisson(`m`) notifications is delivered
+    /// independently at the public rate `nu`, so a fraction
+    /// `d = 1 - exp(-nu dt)` departs, the count left is Poisson(`m (1 - d)`)
+    /// and no notification at all is delivered with probability
+    /// `exp(-m d)`. Returns `(exp(-m d), d)`. No first-order step is taken
+    /// in `nu m dt`, which a burst of public events makes large.
+    pub(super) fn unnotified_silence(
+        &self,
+        law: &JointLaw,
+        b: &JointBranch,
+        i: usize,
+        dt: f64,
+    ) -> Result<(f64, f64)> {
+        let rate = law.delivery.hypotheses[i]
+            .public_rates
+            .first()
+            .copied()
+            .unwrap_or(0.0);
+        let departed = -(-rate * dt).exp_m1();
+        let undelivered = (-b.unnotified_total() * departed).exp();
+        if !(0.0..=1.0).contains(&departed) || !(undelivered > 0.0 && undelivered <= 1.0) {
+            return Err("unnotified public measure outside its thinning domain".into());
+        }
+        Ok((undelivered, departed))
+    }
+    /// Rate of public notifications from the unnotified measure.
+    pub(super) fn unnotified_rate(&self, law: &JointLaw, b: &JointBranch, i: usize) -> f64 {
+        let total = b.unnotified_total();
+        if total == 0.0 {
+            return 0.0;
+        }
+        law.delivery.hypotheses[i]
+            .public_rates
+            .first()
+            .copied()
+            .unwrap_or(0.0)
+            * total
     }
 }
