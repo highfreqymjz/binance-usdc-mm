@@ -5305,7 +5305,7 @@ pub struct JointKernel<'a> {
 /// One actual observable transition of a fully observed finite generator.
 /// Reward is incremental wealth on this transition, in the model's money unit.
 pub struct FiniteJointRate {
-    pub rate: f64,
+    pub rate: qvi::cell_enclosure::Interval,
     pub reward: f64,
     pub state: JointPosterior,
 }
@@ -5334,7 +5334,7 @@ impl FiniteJointGeneratorRow {
             let Some(next) = potential(&edge.state)? else {
                 return Ok(None);
             };
-            let rate = Interval::point(edge.rate);
+            let rate = edge.rate;
             reward = reward.add(rate.mul(Interval::point(edge.reward))?)?;
             potential_rate = potential_rate.add(rate.mul(next.value.sub(source.value)?)?)?;
         }
@@ -5398,8 +5398,9 @@ impl JointGeneratorOnPotential for JointKernel<'_> {
 
 impl JointKernel<'_> {
     /// Extract a genuine fixed-coordinate CTMC row, never rates inferred
-    /// from Euler probabilities. Hidden executions, pending deliveries,
-    /// scheduled laws and continuous motion have no certificate here.
+    /// from Euler probabilities. An anonymous public receipt is supported
+    /// when the count is known on this fully observed state. Explicit
+    /// execution deliveries, scheduled laws and continuous motion are excluded.
     pub fn finite_generator_row(
         &self,
         state: &JointPosterior,
@@ -5418,7 +5419,6 @@ impl JointKernel<'_> {
         }
         let branch = &state.branches[0];
         if branch.covariance.is_some()
-            || !branch.unnotified.is_empty()
             || branch.mass != 1.0
             || !branch.pending.is_empty()
             || state.known_mode != branch.state.mode
@@ -5475,7 +5475,7 @@ impl JointKernel<'_> {
             return Ok(None);
         };
         // hidden_states=1 eliminates all off-diagonal hidden transitions.
-        // No pending record means phase and delivery hazards are absent.
+        // Only the separate anonymous public clocks can deliver here.
         let mut labels = std::collections::BTreeSet::new();
         let mut rates = Vec::new();
         let mut total_rate = 0.0;
@@ -5567,18 +5567,44 @@ impl JointKernel<'_> {
             self.model.validate_joint(self.law, &next)?;
             total_rate += rate;
             rates.push(FiniteJointRate {
-                rate,
+                rate: Interval::point(rate),
                 reward,
                 state: next,
             });
         }
-        // This equality proves no silent physical or delivery hazard was
-        // silently omitted from the extracted row.
+        // The discrete physical row excludes anonymous delivery clocks.
+        // Check coverage before appending those receipt edges.
         if !total_rate.is_finite()
             || total_rate
                 != self.model.joint_hazard(self.law, branch, flow, 0)?
         {
             return Ok(None);
+        }
+        let public_rate = self.law.delivery.hypotheses[0].public_rates[0];
+        if public_rate > 0.0 {
+            for (index, receipt) in branch.unnotified.iter().enumerate() {
+                let mut next = state.clone();
+                let count = next.branches[0].remove_public_receipt(index);
+                let rate = Interval::point(public_rate)
+                    .mul(Interval::point(f64::from(count)))?;
+                self.refresh_known_quote_edges(state, &mut next)?;
+                if next.known_coordinates != next.branches[0].state.coordinates {
+                    return Ok(None);
+                }
+                // All coordinates are already known here. A source cannot
+                // reveal a different latent state or create additional edges.
+                self.observation.axes_for_source(
+                    self.model,
+                    &next,
+                    &format!("public:{}", receipt.label),
+                )?;
+                self.model.validate_joint(self.law, &next)?;
+                rates.push(FiniteJointRate {
+                    rate,
+                    reward: 0.0,
+                    state: next,
+                });
+            }
         }
         Ok(Some(FiniteJointGeneratorRow {
             operating_rate,
@@ -9790,7 +9816,7 @@ mod joint_notification_invariants {
             .unwrap();
         assert_eq!(row.operating_rate, 3.0);
         assert_eq!(row.rates.len(), 1);
-        assert_eq!(row.rates[0].rate, 2.0);
+        assert_eq!(row.rates[0].rate, qvi::cell_enclosure::Interval::point(2.0));
         assert_eq!(row.rates[0].reward, 7.0);
         assert_eq!(row.rates[0].state.known_mode, 2);
         assert_eq!(

@@ -9,7 +9,7 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v4";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v5-counted-receipts";
 
 /// Expected holding time up to the first jump or the requested review,
 /// whichever occurs first. The residual consumer uses the same row for the
@@ -21,10 +21,11 @@ impl FiniteJointGeneratorRow {
         }
         let mut hazard = Interval::point(0.0);
         for edge in &self.rates {
-            if !edge.rate.is_finite() || edge.rate < 0.0 {
+            edge.rate.validate()?;
+            if edge.rate.lower < 0.0 {
                 return Err("invalid first-arrival rate".into());
             }
-            hazard = hazard.add(Interval::point(edge.rate))?;
+            hazard = hazard.add(edge.rate)?;
         }
         let (_, elapsed) = stopped_clock(hazard, duration)?;
         Ok(elapsed)

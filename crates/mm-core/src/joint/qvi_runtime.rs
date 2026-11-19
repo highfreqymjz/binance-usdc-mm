@@ -860,7 +860,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 15;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 16;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1302,7 +1302,6 @@ impl FiniteJointProof {
             || state.branches.len() != 1
             || state.branches[0].mass != 1.0
             || !state.branches[0].pending.is_empty()
-            || !state.branches[0].unnotified.is_empty()
             || !state.confirmed_fills.is_empty()
             || !state.received_fills.is_empty()
             || !state.terminal_claims.is_empty()
@@ -1436,7 +1435,7 @@ impl FiniteJointProof {
             let hazard = row
                 .rates
                 .iter()
-                .try_fold(zero, |sum, edge| sum.add(Interval::point(edge.rate)))?;
+                .try_fold(zero, |sum, edge| sum.add(edge.rate))?;
             if hazard.lower <= 0.0 {
                 return Ok(None);
             }
@@ -1449,7 +1448,7 @@ impl FiniteJointProof {
                 let at = *index
                     .get(&kernel.state_key(0.0, &next)?)
                     .ok_or("fixed disposal escaped closure")?;
-                let mut probability = Interval::point(edge.rate).div_positive(hazard)?;
+                let mut probability = edge.rate.div_positive(hazard)?;
                 probability.lower = probability.lower.max(0.0);
                 probability.upper = probability.upper.min(1.0);
                 cash = cash.add(probability.mul(Interval::point(edge.reward))?)?;

@@ -536,3 +536,9 @@ H 以增量财富计，跳跃财富单独记入补偿项一次。有隐藏交付
 根窗口原先从已安装后验与账户事实构造 `FlatOnlineBounds`。唯一生产消费者拿到的在线策略下界与安全策略上界始终为空。现删除该入口及其空仓闭包和账户指纹计算，根报告直接输出原有的 Unknown。报告的序列化字段、诊断文字及根 Proposal 的指纹输入相同。State v36、Proposal replay v9 和 ModelRelease v12 沿用。已核对生产消费者仍使用有限域 Generator Residual、固定 T/g 尾界以及等待的停时财富界。
 
 删除只由旧测试调用的 `stationary_first_arrival` 包装及对应测试，以及 State v25 的测试 checkpoint 和单一引用。保留生产停时积分、零强度计时器证明和当前恢复的版本检查。本轮的 `cargo check --workspace --all-features --offline` 和 `git diff --check` 通过。实际 WAL 回放与东京 Shadow 为 NotVerified。实际在线续行下界、全安全策略上界和完整未来路径风险仍为 Unknown。
+
+### #56 / #110 已知在途公共回报的停止续行区间
+
+基线 `1bd1e68885fc`。固定坐标、单状态已知参数、单一物理原子且无执行通知、动态时钟或路径风险合同时，同核有限生成元把已知在途公共回报纳入闭合搜索。标签 \(k\) 的边强度区间包住 \(\nu N_k\)。其后继沿用生产收包的计数减一规则，净财富跳变为零，并检查同样的来源坐标及报价投影。证书累计使用区间强度。有限闭包的固定处置嵌入链、停时长度、势函数生成元和窗口等待动作误差共享该行。
+
+生产行在有限子步内分裂公共送达与其他即时事件，连续时间证明使用全部受支持边的竞争风险。窗口残差将该连续过程直到固定 \(T/g\) 的区间与实际网格行及其后继续行区间比较。若真实或网格后继不属于闭合域，局部误差保持 Unknown。正强度物理新生事件、多参数过滤、未通知成交、连续 Hawkes 运动、路径风险及全部合法经营冲量仍需相应证明。State v43、Proposal replay v16、ModelRelease v17、在线策略 v5。`git diff --check` 与 `cargo check --workspace --all-features --offline` 通过。WAL 恢复 NotVerified。
