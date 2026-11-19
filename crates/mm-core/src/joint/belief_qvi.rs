@@ -1968,8 +1968,12 @@ impl SweepQuantity {
         if trade.side != self.side || trade.quantity % law.lot_atoms != 0 { return Ok(0.0); }
         let q = trade.quantity / law.lot_atoms;
         if q < self.lower || self.upper.is_some_and(|hi| q > hi) { return Ok(0.0); }
+        self.conditional_mass(law, q, Some(q))
+    }
+    fn conditional_mass(self, law: &JointLaw, lo: i64, hi: Option<i64>) -> Result<f64> {
+        if lo == self.lower && hi == self.upper { return Ok(1.0); }
         let marks = law.sweep_marks.get(self.channel).ok_or("missing physical sweep law")?;
-        let point = marks.quantity_interval_mass(0, q, Some(q))?;
+        let point = marks.quantity_interval_mass(0, lo, hi)?;
         let total = marks.quantity_interval_mass(0, self.lower, self.upper)?;
         if total <= 0.0 { return Err("empty released sweep interval".into()); }
         Ok((point / total).min(1.0))
@@ -5443,6 +5447,8 @@ impl JointMarkWealth {
     }
 }
 
+type QuantityCells = std::collections::BTreeMap<(String, i8), (usize, std::collections::BTreeSet<i64>)>;
+
 /// Dynamic programming on the observable joint posterior. Hidden physical
 /// paths with the same observation are summed BEFORE the next maximization.
 pub struct JointKernel<'a> {
@@ -5734,6 +5740,16 @@ impl JointKernel<'_> {
         let public_rate = self.law.delivery.hypotheses[0].public_rates[0];
         if public_rate > 0.0 {
             for (index, receipt) in branch.unnotified.iter().enumerate() {
+                // A receipt identifies the removed count only if competing
+                // rows have disjoint observable support. Otherwise the post-
+                // receipt state is a mixture, outside this point CTMC row.
+                let Some(mark) = receipt.sweep else { return Ok(None) };
+                if branch.unnotified[..index].iter().any(|other| {
+                    other.label == receipt.label && other.sweep.is_none_or(|r| {
+                        r.side == mark.side && r.upper.is_none_or(|hi| hi >= mark.lower)
+                            && mark.upper.is_none_or(|hi| hi >= r.lower)
+                    })
+                }) { return Ok(None); }
                 let mut next = state.clone();
                 let count = next.branches[0].remove_public_receipt(index);
                 let rate = Interval::point(public_rate)
@@ -5869,6 +5885,36 @@ impl JointKernel<'_> {
         }
         Ok(duration)
     }
+    /// Partition the *observed* quantity axis at every live sweep boundary,
+    /// not by hidden row identity. Inside one cell the mark PMF is common:
+    /// for row I the conditional density is p(q)/M(I). Thus observing q
+    /// anywhere in the cell produces the same normalized branch weights.
+    /// The final cell integrates the unbounded tail without enumerating lots.
+    fn predictive_quantity_cells(&self, state: &JointPosterior) -> Result<QuantityCells> {
+        let mut cells = QuantityCells::default();
+        let mut register = |label: &str, sweep: Option<SweepQuantity>| -> Result<()> {
+            let Some(sweep) = sweep else { return Ok(()) };
+            let (channel, cuts) = cells.entry((label.to_owned(), sweep.side))
+                .or_insert_with(|| (sweep.channel, std::collections::BTreeSet::new()));
+            if *channel != sweep.channel { return Err("public quantity partition mixes mark laws".into()); }
+            cuts.insert(sweep.lower);
+            if let Some(hi) = sweep.upper { cuts.insert(hi.checked_add(1).ok_or("quantity partition endpoint overflow")?); }
+            if cuts.len().saturating_sub(1) > self.law.maximum_observations {
+                return Err(qvi::COMPUTE_DEADLINE.into());
+            }
+            Ok(())
+        };
+        for branch in &state.branches {
+            for item in &branch.unnotified { register(&item.label, item.sweep)?; }
+            for pending in &branch.pending {
+                if !pending.public_received && !pending.public_lost {
+                    let event = &self.law.events[pending.event];
+                    if let Some(label) = &event.public_label { register(label, event.sweep)?; }
+                }
+            }
+        }
+        Ok(cells)
+    }
     /// Emission weights per second. The split step first races existing
     /// anonymous receipts, then propagates other channels conditional on no
     /// such receipt. Without a step, every channel uses its point intensity.
@@ -5880,6 +5926,33 @@ impl JointKernel<'_> {
     ) -> Result<Vec<(String, Vec<JointBranch>)>> {
         let mut groups: std::collections::BTreeMap<String, Vec<JointBranch>> =
             std::collections::BTreeMap::new();
+        let cells = self.predictive_quantity_cells(state)?;
+        let public = |groups: &mut std::collections::BTreeMap<String, Vec<JointBranch>>,
+                      label: &str, sweep: Option<SweepQuantity>, next: JointBranch| -> Result<()> {
+            let sweep = sweep.ok_or("predicted public quantity lacks a physical mark law")?;
+            let (_, cuts) = cells.get(&(label.to_owned(), sweep.side)).ok_or("public quantity partition absent")?;
+            let key = |lo, hi| serde_json::to_string(&("public-quantity", label, sweep.side, lo, hi))
+                .map_err(|e| e.to_string());
+            let mut bounds = cuts.range(sweep.lower..).copied().peekable();
+            // No competing boundary inside I: the quantity contributes no
+            // additional discrimination. Move the sole successor unchanged.
+            if bounds.clone().nth(1).is_none_or(|b| sweep.upper.is_some_and(|hi| b > hi)) {
+                groups.entry(key(sweep.lower, sweep.upper)?).or_default().push(next);
+                if groups.len() > self.law.maximum_observations { return Err(qvi::COMPUTE_DEADLINE.into()); }
+                return Ok(());
+            }
+            while let Some(lo) = bounds.next() {
+                if sweep.upper.is_some_and(|hi| hi < lo) { break; }
+                let hi = bounds.peek().map(|b| *b - 1).or(sweep.upper);
+                let prob = sweep.conditional_mass(self.law, lo, hi)?;
+                if prob == 0.0 { continue; }
+                let mut row = next.clone();
+                row.mass = positive_product(row.mass, prob)?;
+                groups.entry(key(lo, hi)?).or_default().push(row);
+                if groups.len() > self.law.maximum_observations { return Err(qvi::COMPUTE_DEADLINE.into()); }
+            }
+            Ok(())
+        };
         for branch in &state.branches {
             let in_flight = branch.unnotified_total()?;
             let clocks = match step {
@@ -5917,10 +5990,7 @@ impl JointKernel<'_> {
                         .collect::<Result<_>>()?
                 };
                 if let Some(next) = self.model.joint_reweight(&arrived, &weights)? {
-                    groups
-                        .entry(format!("public:{label}"))
-                        .or_default()
-                        .push(next);
+                    public(&mut groups, label, item.sweep, next)?;
                 }
             }
             let silent;
@@ -5946,16 +6016,8 @@ impl JointKernel<'_> {
                     if let Some(mut next) = self.model.joint_reweight(branch, &weights)? {
                         next.pending[k].public_received = true;
                         next.pending.retain(pending_notification_unresolved);
-                        groups
-                            .entry(format!(
-                                "public:{}",
-                                self.law.events[pending.event]
-                                    .public_label
-                                    .as_deref()
-                                    .ok_or("public channel absent from physical event")?
-                            ))
-                            .or_default()
-                            .push(next);
+                        let event = &self.law.events[pending.event];
+                        public(&mut groups, event.public_label.as_deref().ok_or("public channel absent")?, event.sweep, next)?;
                     }
                 }
                 for arrival in private_arrivals(self.law, pending)? {
@@ -6464,13 +6526,18 @@ impl JointKernel<'_> {
                     destination = alternatives.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
                 }
             }
+            let source = if observation.starts_with("[\"public-quantity\"") {
+                let (_, label, _, _, _): (String, String, i8, i64, Option<i64>) =
+                    serde_json::from_str(&observation).map_err(|e| e.to_string())?;
+                format!("public:{label}")
+            } else { observation.clone() };
             for mut destination in std::iter::once(destination).chain(alternatives) {
                 self.refresh_known_quote_edges(state, &mut destination)?;
                 // Apply the posterior cap after disintegration. A collection of
                 // different possible observations is not one conditional posterior.
                 let axes =
                     self.observation
-                        .axes_for_source(self.model, &destination, &observation)?;
+                        .axes_for_source(self.model, &destination, &source)?;
                 for (coordinates, mut posterior) in
                     self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?.0
                 {
@@ -7028,7 +7095,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v14-conditional-sweep-quantity",
+            "joint-source-theta-receipt-law-v15-predictive-quantity-cells",
             "physical-risk-reset-source-theta-v1",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
