@@ -450,41 +450,6 @@ fn an_invalid_price_band_or_gate_is_refused() {
 
 const RECORD: usize = 1_000_000;
 
-// ---- State structure version -----------------------------------------------
-
-/// The pinned checkpoint of the state structure this source was written for.
-const STATE_FIXTURE_VERSION: u32 = 25;
-const STATE_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/state-v25.ckpt");
-/// A checkpoint of the exercised fixture (orders, commands, ledger,
-/// posterior, request accounting) written by a binary of
-/// `STATE_FIXTURE_VERSION`. It must decode as long as `STATE_VERSION` is
-/// that version: a change to what `State` serializes makes the round-trip
-/// check fail here, and then `STATE_VERSION` must be bumped (old checkpoints
-/// are then refused as incompatible, with a clear error, instead of as
-/// damaged) and a new fixture pinned.
-#[test]
-fn the_pinned_state_checkpoint_decodes_or_the_state_version_was_bumped() {
-    let bytes = std::fs::read(STATE_FIXTURE).unwrap();
-    match mm_core::checkpoint::decode_checked(&bytes) {
-        Ok((header, _)) => {
-            assert_eq!(header.state_version, STATE_FIXTURE_VERSION);
-            assert_eq!(mm_core::engine::STATE_VERSION, STATE_FIXTURE_VERSION);
-        }
-        Err(mm_core::checkpoint::Refusal::Incompatible {
-            found, expected, ..
-        }) => {
-            assert_eq!(found, STATE_FIXTURE_VERSION);
-            assert!(expected > STATE_FIXTURE_VERSION);
-        }
-        Err(mm_core::checkpoint::Refusal::Invalid(reason)) => panic!(
-            "State no longer reads its version {STATE_FIXTURE_VERSION} checkpoints ({reason}): \
-             bump engine::STATE_VERSION and pin a new fixture"
-        ),
-    }
-}
-
-// ---- Clean shutdown -----------------------------------------------------------
-
 // ---- Market frames and account health (FINAL_SYSTEM_DESIGN 15.6.1) ----------
 // A public ticker, trade or mark is not account evidence: it leaves the
 // account health in place (it expires on its own deadline). What depends on

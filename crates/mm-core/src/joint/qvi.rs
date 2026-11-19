@@ -1943,19 +1943,6 @@ pub struct SafePolicyAdvantage {
     pub all_safe_policies_upper: f64,
 }
 
-impl SafePolicyAdvantage {
-    /// Both inputs must already be certified endpoints for the same root,
-    /// horizon, disposal and mandate. Comparing endpoints avoids any
-    /// rounding in the strict-sign test.
-    pub(crate) fn certify(lower: Option<f64>, upper: Option<f64>) -> Option<Self> {
-        let (lower, upper) = lower.zip(upper)?;
-        (lower.is_finite() && upper.is_finite() && lower > upper).then_some(Self {
-            executable_policy_lower: lower,
-            all_safe_policies_upper: upper,
-        })
-    }
-}
-
 /// Candidate comparison and omitted-action uncertainty are separate from the
 /// paired V-W advantage and from the random-review residual ledger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2254,58 +2241,12 @@ mod tests {
         assert!(candidate.lower.is_none(), "the optimum error is unknown");
         let lower = candidate.executable_policy_lower();
         assert!(lower.is_some_and(|lower| lower > 2.9 && lower <= 3.0));
-        assert!(SafePolicyAdvantage::certify(lower, Some(1.0)).is_some());
 
         options.maximum_depth = 1;
         let truncated = solve_sparse(&Graph, 0.0, &0, &options).unwrap();
         let candidate = &truncated.nodes[truncated.root].actions[0];
         assert!(candidate.lower.is_some(), "the value leaf has an enclosure");
         assert!(candidate.executable_policy_lower().is_none());
-    }
-
-    #[test]
-    fn positive_policy_advantage_is_independent_of_both_action_gaps() {
-        let mut report = super::DecisionErrorReport::from_bounds(
-            super::DecisionContinuation::JointRootedWindow,
-            vec![
-                super::DecisionCandidateBound {
-                    key: "post:1".into(),
-                    estimate: Some(2.0),
-                    upper: None,
-                    selectable: true,
-                },
-                super::DecisionCandidateBound {
-                    key: "post:2".into(),
-                    estimate: None,
-                    upper: None,
-                    selectable: false,
-                },
-            ],
-            Some("post:1".into()),
-            Some(1.5),
-            vec!["full price, size and review scope is unknown".into()],
-        )
-        .unwrap();
-        report.safe_policy_advantage =
-            super::SafePolicyAdvantage::certify(report.chosen_executable_lower, Some(1.0));
-        assert!(report.safe_policy_advantage.is_some());
-        assert!(report.candidate_gap.is_none());
-        assert!(report.scope_gap.is_none());
-        assert!(report.scope_gap.is_none());
-
-        let wire = serde_json::to_value(&report).unwrap();
-        let decoded: super::DecisionErrorReport = serde_json::from_value(wire).unwrap();
-        assert_eq!(decoded, report);
-        for (lower, upper) in [
-            (Some(1.0), Some(1.0)),
-            (Some(0.0), Some(1.0)),
-            (Some(1.5), None),
-            (None, Some(1.0)),
-            (Some(f64::INFINITY), Some(1.0)),
-        ] {
-            assert!(super::SafePolicyAdvantage::certify(lower, upper).is_none());
-        }
-        assert!(super::SafePolicyAdvantage::certify(Some(1.0_f64.next_up()), Some(1.0)).is_some());
     }
 
     #[test]

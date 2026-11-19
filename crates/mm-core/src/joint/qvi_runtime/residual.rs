@@ -15,7 +15,7 @@ use super::{Artifact, Feature, FiniteJointProof, JointExitPolicy, JointPosterior
 use crate::Result;
 use crate::joint::belief_qvi::{JointGeneratorOnPotential, JointPotentialAtState};
 use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
@@ -57,138 +57,6 @@ fn residual_rate(
 }
 
 type Verification<T> = Result<std::result::Result<T, Unavailable>>;
-
-/// Pathwise zero incremental wealth in the model's flat no-new-risk
-/// subproblem, not an upper on Q with unrestricted continuation. This
-/// argument is structural: public marks, unobserved theta transitions and
-/// coordinate motion need no rate/first-arrival approximation when none can
-/// change exposure, produce a claim or move wealth.
-pub(super) struct FlatSafeClosure {
-    #[expect(
-        dead_code,
-        reason = "#110: the online held-flow closure has no consumer wired yet"
-    )]
-    online_flows: Option<BTreeSet<String>>,
-    modes: usize,
-}
-
-impl FlatSafeClosure {
-    pub(super) fn verify(
-        policy: &JointExitPolicy<'_>,
-        rooted: &JointPosterior,
-    ) -> Verification<Self> {
-        use super::super::{belief_qvi::Affine, parametric::SideState};
-
-        let artifact = policy.artifact;
-        let kernel = &policy.kernel;
-        let runtime = &artifact.joint;
-        if kernel.law.path_risk.is_some()
-            || !kernel.model.risk_budgets.is_empty()
-            || !policy.resolved(rooted)?
-            || rooted.branches.iter().any(|b| !b.pending.is_empty())
-        {
-            return Ok(Err(Unavailable::UnsupportedDomain));
-        }
-        kernel.validate_state(rooted.time, rooted)?;
-        // JointMarkWealth is inventory × price change; the catalog check
-        // below makes it exactly zero on every physical branch (not a
-        // martingale or diffusion-accuracy claim).
-
-        let zero = |f: &Affine| {
-            f.intercept == 0.0 && f.nonlinear.is_empty() && f.coefficients.iter().all(|&c| c == 0.0)
-        };
-        let mut pending: Vec<_> = std::iter::once(rooted.known_mode)
-            .chain(rooted.branches.iter().map(|b| b.state.mode))
-            .collect();
-        let mut seen = BTreeSet::new();
-        let mut common_flows = None;
-        let mut online_closed = true;
-        let mut outcomes = 0usize;
-        while let Some(index) = pending.pop() {
-            if !seen.insert(index) {
-                continue;
-            }
-            let mode = kernel.model.modes.get(index).ok_or(super::qvi::OUTSIDE_SUPPORT)?;
-            if seen.len() > runtime.options.maximum_states
-                || mode.flows.len().saturating_add(mode.interventions.len())
-                    > runtime.options.maximum_actions
-            {
-                return Err(super::qvi::COMPUTE_DEADLINE.into());
-            }
-            let law = kernel.law;
-            let physical = law.catalog.get(index).ok_or(super::qvi::OUTSIDE_SUPPORT)?;
-            if physical.inventory_lots != 0
-                || !physical.commands.is_empty()
-                || physical.sides.iter().any(|(_, s)| !matches!(s, SideState::Empty))
-                || law.events.iter().any(|event| event.mode == index)
-                || law.command_activations.iter().any(|event| event.mode == index)
-                || law.local_execution.iter().any(|event| event.mode == index)
-                || !mode.terminal.iter().all(zero)
-                || mode.resolved_boundary.as_ref().is_some_and(|values| !values.iter().all(zero))
-            {
-                return Ok(Err(Unavailable::UnsupportedDomain));
-            }
-            for impulse in &mode.interventions {
-                // Only remove genuinely risk-adding impulses, which the
-                // online rooted controller refuses at every future decision.
-                if !artifact.adds_risk_offline(index, &impulse.id)? {
-                    return Ok(Err(Unavailable::IncompleteSafePolicyScope));
-                }
-            }
-            let mut flows = BTreeSet::new();
-            for flow in &mode.flows {
-                if !flow.plan.commands.is_empty()
-                    || artifact.execution.as_ref().is_some_and(|execution| {
-                        execution.templates.iter().any(|t| t.mode == index && t.action_id == flow.id)
-                    })
-                    || law.interventions.iter().any(|a| a.mode == index && a.action == flow.id)
-                    || !flow.wealth_rate.iter().all(zero)
-                    || !flow.hidden_wealth.iter().flatten().all(zero)
-                {
-                    return Ok(Err(Unavailable::UnsupportedDomain));
-                }
-                flows.insert(flow.id.clone());
-                for mark in flow.observations.iter().chain(
-                    flow.scheduled.iter().flat_map(|scheduled| scheduled.observations.iter()),
-                ) {
-                    outcomes = outcomes.checked_add(1).ok_or(super::qvi::COMPUTE_DEADLINE)?;
-                    if outcomes > runtime.options.maximum_outcomes {
-                        return Err(super::qvi::COMPUTE_DEADLINE.into());
-                    }
-                    if !mark.wealth.iter().flatten().all(zero) {
-                        return Ok(Err(Unavailable::UnsupportedDomain));
-                    }
-                    // Include even zero-rate or currently disabled edges;
-                    // coordinate motion can enable them after the root.
-                    pending.push(mark.reset.mode);
-                }
-            }
-            // A receipt can move the observed mode before the next proposal
-            // commits. Any previously selected flow (or baseline fallback)
-            // must still exist there. No assumed immediate graph policy switch.
-            online_closed &= flows.contains(&artifact.baseline_action)
-                && common_flows.as_ref().is_none_or(|previous| previous == &flows);
-            common_flows.get_or_insert(flows);
-        }
-        Ok(Ok(Self {
-            online_flows: common_flows.filter(|_| online_closed),
-            modes: seen.len(),
-        }))
-    }
-
-
-    pub(super) fn reachable_modes(&self) -> usize {
-        self.modes
-    }
-
-    #[expect(
-        dead_code,
-        reason = "#110: the online held-flow closure has no consumer wired yet"
-    )]
-    pub(super) fn covers_held_flow(&self, id: &str) -> bool {
-        self.online_flows.as_ref().is_some_and(|flows| flows.contains(id))
-    }
-}
 
 struct FiniteResidualDomain<'a> {
     policy: JointExitPolicy<'a>,

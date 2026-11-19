@@ -33,15 +33,6 @@ impl FiniteJointGeneratorRow {
     }
 }
 
-#[cfg(test)]
-pub(super) struct StationaryFirstArrival {
-    pub(super) survival: Interval,
-    pub(super) expected_elapsed_seconds: Interval,
-    pub(super) reward: Interval,
-    pub(super) potential_increment: Interval,
-    pub(super) weak_increment: Interval,
-}
-
 struct DeterministicTimer {
     // Exact endpoint except for accrued wealth, which is integrated separately.
     endpoint: JointPosterior,
@@ -49,81 +40,6 @@ struct DeterministicTimer {
 }
 
 impl JointKernel<'_> {
-    #[cfg(test)]
-    /// For a constant flow until the first observable jump or `duration`,
-    /// enclose E[accrued reward + H(S_stop) - H(S_start)]. H must be invariant
-    /// to the posterior timestamp, accrued wealth and receipt/audit metadata
-    /// (it may depend on explicit state coordinates, including clock axes). The
-    /// caller must separately guarantee the flow can remain in force until
-    /// that stop (including external guards, review and fixed T/g).
-    ///
-    /// The finite same-K row establishes no silent state motion and hazards
-    /// λ_i with immediate rewards w_i. With λ = Σ λ_i, survival is e^{-λh}
-    /// and the expected stopped time L is ∫_0^h e^{-λu} du. Mark i has first
-    /// arrival probability λ_i L. Thus the running reward contributes r L,
-    /// and each jump contributes λ_i L (w_i + H(S_i) - H(S_start)). No
-    /// continuation *after* a jump or economic/risk tail is included. If the
-    /// stationary row is unavailable, a certified deterministic, jump-free
-    /// timer may also be used: H is then evaluated at its actual clock image.
-    pub(super) fn stationary_first_arrival(
-        &self,
-        state: &JointPosterior,
-        flow: &str,
-        duration: f64,
-        potential: &dyn Fn(&JointPosterior) -> Result<Option<Interval>>,
-    ) -> Result<Option<StationaryFirstArrival>> {
-        if !duration.is_finite() || duration < 0.0 {
-            return Err("invalid stationary first-arrival duration".into());
-        }
-        if self.law.path_risk.is_some() || !self.model.risk_budgets.is_empty() {
-            return Ok(None);
-        }
-        let row = if self.observation.clock_axes.is_empty() && self.mark_wealth.is_none() {
-            self.finite_generator_row(state, flow)?
-        } else {
-            None
-        };
-        let Some(row) = row else {
-            let Some(timer) = self.deterministic_timer(state, flow, duration)? else {
-                return Ok(None);
-            };
-            let Some(source) = potential(state)? else {
-                return Ok(None);
-            };
-            let Some(target) = potential(&timer.endpoint)? else {
-                return Ok(None);
-            };
-            let potential_increment = target.sub(source)?;
-            return Ok(Some(StationaryFirstArrival {
-                survival: Interval::point(1.0),
-                expected_elapsed_seconds: Interval::point(duration),
-                reward: timer.reward,
-                potential_increment,
-                weak_increment: timer.reward.add(potential_increment)?,
-            }));
-        };
-        let Some(source) = potential(state)? else {
-            return Ok(None);
-        };
-        source.validate()?;
-        let (survival, elapsed, reward) = row.stopped_reward(duration)?;
-        let mut potential_rate = Interval::point(0.0);
-        for jump in row.rates {
-            let Some(next) = potential(&jump.state)? else {
-                return Ok(None);
-            };
-            potential_rate = potential_rate.add(Interval::point(jump.rate).mul(next.sub(source)?)?)?;
-        }
-        let potential_increment = elapsed.mul(potential_rate)?;
-        Ok(Some(StationaryFirstArrival {
-            survival,
-            expected_elapsed_seconds: elapsed,
-            reward,
-            potential_increment,
-            weak_increment: reward.add(potential_increment)?,
-        }))
-    }
-
     /// Certify the existing production row only when its entire stopped law
     /// agrees with the analytic law. Positive-rate rows have continuously
     /// distributed receipt times; exact mark mass or cash alone cannot bound
@@ -445,103 +361,6 @@ fn intersect_probability(x: Interval) -> Result<Interval> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use super::super::{
-        Affine, JointLaw, JointObservationMap, JointOtherBinding, JointSourceAxes, Model,
-        Propagation, joint_notification_invariants::fixture,
-    };
-
-    fn test_kernel<'a>(
-        model: &'a Model,
-        law: &'a JointLaw,
-        propagation: &'a Propagation,
-    ) -> JointKernel<'a> {
-        JointKernel {
-            model,
-            law,
-            propagation,
-            maximum_review_seconds: 1.0,
-            observation: JointObservationMap {
-                source_axes: ["public:trade", "other:receipt"]
-                    .map(|label| JointSourceAxes {
-                        label: label.into(),
-                        axes: vec![],
-                    })
-                    .into(),
-                clock_axes: vec![],
-                direct_axes: vec![0],
-                order_relative_axes: vec![],
-                quote_edges: vec![],
-            },
-            mark_wealth: None,
-        }
-    }
-
-    #[test]
-    fn stationary_first_arrival_uses_joint_jump_and_stops_wealth_at_the_jump() {
-        let (mut model, mut law, prior, propagation) = fixture();
-        let scalar = |intercept| Affine {
-            intercept,
-            coefficients: vec![0.0],
-            nonlinear: vec![],
-        };
-        let potential = |state: &JointPosterior| {
-            Ok(Some(Interval::point(if state.known_mode == 0 {
-                7.0
-            } else {
-                2.0
-            })))
-        };
-        // The original K delivers a physical fill only after hidden motion.
-        assert!(
-            test_kernel(&model, &law, &propagation)
-                .stationary_first_arrival(&prior, "wait", 0.75, &potential)
-                .unwrap()
-                .is_none()
-        );
-
-        // Use an immediate, observed mode transition in the released catalog.
-        model.modes[1].flows[0].observations = model.modes[0].flows[0].observations.clone();
-        law.events[0].mode = 1;
-        law.other_events.push(JointOtherBinding {
-            mode: 0,
-            flow: "wait".into(),
-            label: "receipt".into(),
-            destination_slots: vec![None],
-            destination_commands: vec![],
-            effect_guard: vec![],
-        });
-        let f = &mut model.modes[0].flows[0];
-        f.observations[0].label = "receipt".into();
-        f.observations[0].reset.shift[0] = 0.0;
-        f.wealth_rate[0] = scalar(3.0);
-        let kernel = test_kernel(&model, &law, &propagation);
-        let out = kernel
-            .stationary_first_arrival(&prior, "wait", 0.75, &potential)
-            .unwrap()
-            .unwrap();
-        let expected_survival = (-1.5_f64).exp();
-        let expected_elapsed = (1.0 - expected_survival) / 2.0;
-        contains(out.survival, expected_survival);
-        contains(out.expected_elapsed_seconds, expected_elapsed);
-        contains(out.reward, 17.0 * expected_elapsed);
-        contains(out.potential_increment, -10.0 * expected_elapsed);
-        contains(out.weak_increment, 7.0 * expected_elapsed);
-        assert!(out.weak_increment.upper - out.weak_increment.lower < 1e-11);
-        assert!(
-            kernel
-                .stationary_first_arrival(&prior, "wait", 0.75, &|state| Ok((state.known_mode
-                    == 0)
-                    .then_some(Interval::point(0.0))))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            kernel
-                .stationary_first_arrival(&prior, "wait", f64::NAN, &potential)
-                .is_err()
-        );
-    }
 
     fn contains(interval: Interval, value: f64) {
         assert!(
