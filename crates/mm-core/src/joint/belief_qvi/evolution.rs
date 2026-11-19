@@ -14,7 +14,7 @@ use crate::joint::qvi::cell_enclosure::Interval;
 /// Encloses the exact sum of the *stored binary64* atom masses, before
 /// normalization. Does not enclose their products, reductions in the branch
 /// accumulator, or the mass of paths outside the finite approximation.
-fn represented_mass(branches: &[JointBranch]) -> Result<Interval> {
+pub(super) fn represented_mass(branches: &[JointBranch]) -> Result<Interval> {
     let mut total = Interval::point(0.0);
     for branch in branches {
         if !branch.mass.is_finite() || branch.mass < 0.0 {

@@ -860,7 +860,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 14;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 15;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1302,6 +1302,7 @@ impl FiniteJointProof {
             || state.branches.len() != 1
             || state.branches[0].mass != 1.0
             || !state.branches[0].pending.is_empty()
+            || !state.branches[0].unnotified.is_empty()
             || !state.confirmed_fills.is_empty()
             || !state.received_fills.is_empty()
             || !state.terminal_claims.is_empty()
@@ -1966,6 +1967,7 @@ impl Artifact {
                 || order_keys.iter().any(Option::is_some)
                 || seed.branches.iter().any(|b| {
                     !b.pending.is_empty()
+                        || !b.unnotified.is_empty()
                         || !b.commands.is_empty()
                         || !b.command_effects.is_empty()
                         || b.order_keys.iter().any(Option::is_some)

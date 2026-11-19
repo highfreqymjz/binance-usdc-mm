@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 // Atom iteration and the representative of proportional theta measures affect
 // numerical replay and persisted value artifacts, even with no wire change.
-pub(super) const KEY_VERSION: &str = "joint-posterior-key-v2-gaussian";
+pub(super) const KEY_VERSION: &str = "joint-posterior-key-v3-public-counts";
 
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalKey {
@@ -16,8 +16,7 @@ struct PhysicalKey {
     wealth: u64,
     /// Axes and exact bits of the conditional covariance; empty for a point.
     covariance: Vec<u64>,
-    /// Exact unnotified public measure: label, mean bits, contributions.
-    unnotified: Vec<(String, u64, Vec<(usize, u64)>)>,
+    unnotified: Vec<UnnotifiedPublic>,
 }
 
 /// Borrow the ordered execution/risk context, excluding only diagnostics.
@@ -159,7 +158,7 @@ impl JointBranchMeasure {
         let mut wealth = BTreeSet::new();
         let mut public_measures = BTreeSet::new();
         let mut pending_max = 0;
-        let mut public_labels: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
+        let mut public_labels: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
         let has_context = self.contexts.contains_key(&self.context_key);
         let entries = self
             .contexts
@@ -176,7 +175,7 @@ impl JointBranchMeasure {
             for item in &branch.unnotified {
                 let (atoms, maximum) = public_labels.entry(&item.label).or_default();
                 *atoms += 1;
-                *maximum = maximum.max(item.mean);
+                *maximum = (*maximum).max(item.count);
             }
         }
         let stage = match self.stage {
@@ -198,12 +197,12 @@ impl JointBranchMeasure {
             public_labels.len(),
         );
         // Bound the text independently of the atom limit. Ties use the
-        // ascending label order of the map. Values are means, not counts.
+        // ascending label order of the map.
         let mut labels: Vec<_> = public_labels.into_iter().collect();
         labels.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
         for (label, (atoms, maximum)) in labels.into_iter().take(4) {
             let label: String = label.chars().take(24).collect();
-            let _ = write!(message, " {label:?}[atoms={atoms},max_mean={maximum:.3e}]");
+            let _ = write!(message, " {label:?}[atoms={atoms},max_count={maximum}]");
         }
         message
     }
@@ -226,7 +225,7 @@ impl JointBranchMeasure {
             for (key, (mut branch, correction)) in group {
                 // Fold the compensated low-order mass in, as `into_branches`.
                 branch.mass += correction;
-                if branch.path_risk.is_some() {
+                if branch.path_risk.is_some() || !branch.unnotified.is_empty() {
                     single.push(branch);
                     continue;
                 }
@@ -298,7 +297,6 @@ impl JointBranchMeasure {
                 .map(|(i, _)| i)
                 .ok_or("empty posterior part")?;
             let mut merged = members.swap_remove(heaviest);
-            let heaviest_weight = merged.mass / total;
             for other in &members {
                 for (old, new) in merged.pending.iter_mut().zip(&other.pending) {
                     if new.occurred_at.total_cmp(&old.occurred_at).is_lt() {
@@ -312,28 +310,6 @@ impl JointBranchMeasure {
                 merged.state.coordinates[*axis] = mean[i];
             }
             merged.covariance = BranchCovariance::finish(union, values)?;
-            // A mixture of Poisson measures is projected on its mean measure.
-            let mut labels: BTreeMap<String, (f64, BTreeMap<usize, f64>)> = BTreeMap::new();
-            for (b, w) in std::iter::once((&merged, heaviest_weight))
-                .chain(members.iter().map(|b| (b, b.mass / total)))
-            {
-                for u in &b.unnotified {
-                    let entry = labels.entry(u.label.clone()).or_default();
-                    entry.0 += w * u.mean;
-                    for (axis, c) in &u.contribution {
-                        *entry.1.entry(*axis).or_default() += w * c;
-                    }
-                }
-            }
-            merged.unnotified = labels
-                .into_iter()
-                .filter(|(_, (mean, _))| *mean > 0.0)
-                .map(|(label, (mean, contribution))| UnnotifiedPublic {
-                    label,
-                    mean,
-                    contribution: contribution.into_iter().collect(),
-                })
-                .collect();
             rebuilt.insert(merged)?;
         }
         self.contexts = rebuilt.contexts;
@@ -381,17 +357,7 @@ impl JointBranchMeasure {
             .extend(coordinates.iter().map(|x| x.to_bits()));
         theta_ray(&theta.masses, &mut self.physical_key.theta)?;
         self.physical_key.wealth = accrued_wealth.to_bits();
-        self.physical_key.unnotified.clear();
-        self.physical_key.unnotified.extend(unnotified.iter().map(|u| {
-            (
-                u.label.clone(),
-                u.mean.to_bits(),
-                u.contribution
-                    .iter()
-                    .map(|(axis, c)| (*axis, c.to_bits()))
-                    .collect(),
-            )
-        }));
+        self.physical_key.unnotified.clone_from(unnotified);
         self.physical_key.covariance.clear();
         if let Some(covariance) = covariance {
             self.physical_key

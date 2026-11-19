@@ -442,6 +442,7 @@ impl JointKernel<'_> {
         let mut weighted = Vec::new();
         for branch in &prior.branches {
             if !branch.pending.is_empty()
+                || !branch.unnotified.is_empty()
                 || !branch.commands.is_empty()
                 || branch.order_keys.iter().any(Option::is_some)
                 || observed.iter().any(|&(axis, _)| {
