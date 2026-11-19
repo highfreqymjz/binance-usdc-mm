@@ -2908,7 +2908,8 @@ impl Model {
             }
             total += b.mass;
             let mut branch_records = std::collections::BTreeSet::new();
-            for pending in &b.pending {
+            let mut print_endpoints = std::collections::BTreeSet::new();
+            for (index, pending) in b.pending.iter().enumerate() {
                 if pending.event >= law.events.len()
                     || pending.phase >= law.delivery.hypotheses[0].initial.len()
                     || !pending.occurred_at.is_finite()
@@ -2916,7 +2917,9 @@ impl Model {
                     || pending.public_received && pending.public_lost
                     || pending
                         .public_range
-                        .is_some_and(|(first, last)| first > last)
+                        .is_some_and(|(first, last)| !pending.public_received || first > last
+                            || !print_endpoints.insert(first)
+                            || last != first && !print_endpoints.insert(last))
                     || pending.fills.iter().any(|f| {
                         f.quantity_atoms <= 0
                             || f.delivered_atoms < 0
@@ -3026,9 +3029,7 @@ impl Model {
                         validate_fill_record(record)?;
                         if fill.order.key != JointOrderIdentity::Canonical(record.order.clone())
                             || pending_fill_price(fill)? != Some(record.price_atoms)
-                            || pending.public_range.is_some_and(|(first, last)| {
-                                record.trade_id < first || record.trade_id > last
-                            })
+                            || !b.possible_fill_owner(law, index, record.trade_id, b.print_owner(record.trade_id))
                             || !branch_records.insert((record.order.clone(), record.trade_id))
                         {
                             return Err("conflicting joint pending fill identity".into());
@@ -4220,6 +4221,31 @@ impl Model {
     }
 }
 
+// A live aggregate identifies its first and last native executions. Interior
+// IDs need a venue membership law. Numeric containment alone is insufficient
+// to positively identify those executions. The range still excludes IDs
+// outside it. Private-only events carry no aggregate association contract.
+fn is_print_endpoint(id: u64, (first, last): (u64, u64)) -> bool {
+    id == first || id == last
+}
+
+impl JointBranch {
+    fn print_owner(&self, id: u64) -> Option<usize> {
+        self.pending.iter().position(|p| {
+            p.public_range.is_some_and(|range| is_print_endpoint(id, range))
+        })
+    }
+
+    fn possible_fill_owner(
+        &self, law: &JointLaw, index: usize, id: u64, owner: Option<usize>,
+    ) -> bool {
+        let pending = &self.pending[index];
+        law.events[pending.event].public_label.is_none()
+            || (owner.is_none_or(|k| k == index)
+                && pending.public_range.is_none_or(|(first, last)| first <= id && id <= last))
+    }
+}
+
 impl Model {
     fn joint_public_emission(
         &self,
@@ -4230,8 +4256,26 @@ impl Model {
     ) -> Result<Vec<JointBranch>> {
         let mut branches = Vec::new();
         for branch in &prior.branches {
+            let mut required = None;
+            if let Some(range) = range {
+                // A distinct fresh aggregate cannot reuse a known endpoint.
+                if branch.print_owner(range.0).is_some() || branch.print_owner(range.1).is_some() {
+                    continue;
+                }
+                let mut owners = branch.pending.iter().enumerate().filter(|(_, p)| {
+                    law.events[p.event].public_label.is_some() && p.fills.iter()
+                        .flat_map(|f| f.deliveries.iter().chain(&f.reconciliations))
+                        .any(|leg| is_print_endpoint(leg.trade_id, range))
+                });
+                required = owners.next().map(|(k, _)| k);
+                if owners.next().is_some() {
+                    // This released row emits one aggregate from one physical
+                    // event. Two distinct owners cannot produce this receipt.
+                    continue;
+                }
+            }
             // Receipt decrements the count and size-biases the joint atoms.
-            if let Ok(index) = branch
+            if required.is_none() && let Ok(index) = branch
                 .unnotified
                 .binary_search_by(|item| item.label.as_str().cmp(label))
             {
@@ -4250,7 +4294,8 @@ impl Model {
                 }
             }
             for (k, pending) in branch.pending.iter().enumerate() {
-                if pending.public_received
+                if required.is_some_and(|owner| owner != k)
+                    || pending.public_received
                     || pending.public_lost
                     || law.events[pending.event].public_label.as_deref() != Some(label)
                 {
@@ -4305,18 +4350,16 @@ impl Model {
         }
         let mut branches = Vec::new();
         for branch in &prior.branches {
+            let owner = branch.print_owner(leg.trade_id);
             for (k, pending) in branch.pending.iter().enumerate() {
+                if !branch.possible_fill_owner(law, k, leg.trade_id, owner) || pending.fills.is_empty() {
+                    continue;
+                }
                 if pending.public_received
                     && pending.public_range.is_none()
                     && law.events[pending.event].public_label.is_some()
                 {
                     return Err("private correlation requires public trade range".into());
-                }
-                if pending
-                    .public_range
-                    .is_some_and(|(first, last)| leg.trade_id < first || leg.trade_id > last)
-                {
-                    continue;
                 }
                 for (l, fill) in pending.fills.iter().enumerate() {
                     let queried = branch.pending.iter().flat_map(|p| &p.fills).any(|f| {
@@ -4793,7 +4836,7 @@ impl Model {
                         continue;
                     }
                     posterior.branches = if reconciliation {
-                        self.joint_reconcile_fill(posterior, leg)?
+                        self.joint_reconcile_fill(law, posterior, leg)?
                     } else {
                         self.joint_private_emission(law, posterior, leg, completion)?
                     };
@@ -6932,7 +6975,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v10-joint-public-counts",
+            "joint-source-theta-receipt-law-v11-aggregate-endpoints",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
             self.law,
@@ -11090,6 +11133,7 @@ impl Model {
     /// generated. Ambiguous physical association requires richer evidence.
     fn joint_reconcile_fill(
         &self,
+        law: &JointLaw,
         prior: &JointPosterior,
         leg: &DeliveredFillLeg,
     ) -> Result<Vec<JointBranch>> {
@@ -11101,12 +11145,10 @@ impl Model {
         }
         let mut branches = Vec::new();
         for branch in &prior.branches {
+            let owner = branch.print_owner(leg.trade_id);
             let mut candidates = Vec::new();
             for (k, pending) in branch.pending.iter().enumerate() {
-                if pending
-                    .public_range
-                    .is_some_and(|(first, last)| leg.trade_id < first || leg.trade_id > last)
-                {
+                if !branch.possible_fill_owner(law, k, leg.trade_id, owner) {
                     continue;
                 }
                 for (l, fill) in pending.fills.iter().enumerate() {

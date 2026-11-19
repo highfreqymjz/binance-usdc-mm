@@ -601,7 +601,11 @@ impl Frame {
                 Some(trade),
             ) if first <= last
                 && trade.trade_ids == Some((*first, *last))
-                && trades.next().is_none() =>
+                && trades.next().is_none()
+                && self.facts.iter().any(|fact| matches!(fact,
+                    Fact::PublicObservation(native) if native.stream == PublicStream::AggregateTrade
+                        && !native.historical && native.native_sequence == Some(trade.trade_id)
+                )) =>
             {
                 Ok(())
             }
