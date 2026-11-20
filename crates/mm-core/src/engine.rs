@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 63;
+pub const STATE_VERSION: u32 = 64;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -507,8 +507,8 @@ pub enum Event {
     ExpireUnsent {
         now_ns: u64,
     },
-    /// A prepared post or amend that no longer satisfies official eligibility
-    /// or execution safety is withdrawn unsent. Refused while the quote passes.
+    /// Withdraw an unsent Maker command whose originating feedback right has
+    /// lapsed, or a prepared quote that no longer passes exchange eligibility.
     WithdrawUnsent {
         command_id: u64,
         now_ns: u64,
@@ -2636,6 +2636,16 @@ impl State {
             return Err("independent health/deadman gate is not armed".into());
         }
         safety.check_budget(&self.config.mandate)
+    }
+    /// Shared by the scheduler and the durable withdrawal event. A waiting
+    /// child has no prepared order mutation to undo; exchange eligibility
+    /// is checked upon activation, not against an unconfirmed predecessor.
+    fn unsent_maker_eligibility(&self, intent: &Intent, now_ns: u64) -> Result<()> {
+        self.check_intent_model(intent, now_ns)?;
+        if intent.status == CommandStatus::Prepared {
+            self.quote_gate(&intent.command.action, now_ns)?;
+        }
+        Ok(())
     }
     fn check_intent_model(&self, intent: &Intent, now_ns: u64) -> Result<()> {
         if now_ns < intent.created_ns || now_ns >= self.feedback_send_deadline_ns(intent.command.id)? {
@@ -4945,25 +4955,21 @@ impl State {
                     .get(command_id)
                     .ok_or("unknown withdrawn command")?
                     .clone();
-                if intent.status != CommandStatus::Prepared
-                    || !matches!(
-                        intent.command.action,
-                        Action::Post { .. } | Action::Amend { .. }
-                    )
+                if !matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                    || !matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
                 {
-                    return Err("only a prepared quote can be withdrawn".into());
+                    return Err("only an unsent Maker command can be withdrawn".into());
                 }
-                let Err(reason) = self.quote_gate(&intent.command.action, *now_ns) else {
+                let Err(reason) = self.unsent_maker_eligibility(&intent, *now_ns) else {
                     return Err("quote still passes its admission gates; not withdrawn".into());
                 };
-                let order_id = Self::target(&intent.command)?;
-                let order = self
-                    .orders
-                    .get_mut(&order_id)
-                    .ok_or("withdrawn order missing")?;
-                order.order.reject_command()?;
-                if let Some(price) = intent.previous_price {
-                    order.price = price;
+                if intent.status == CommandStatus::Prepared {
+                    let order_id = Self::target(&intent.command)?;
+                    let order = self.orders.get_mut(&order_id).ok_or("withdrawn order missing")?;
+                    order.order.reject_command()?;
+                    if let Some(price) = intent.previous_price {
+                        order.price = price;
+                    }
                 }
                 let item = self
                     .commands
@@ -7522,7 +7528,7 @@ pub enum Work {
     ExpireUnsent {
         at_ns: u64,
     },
-    /// `Event::WithdrawUnsent` for this prepared quote.
+    /// `Event::WithdrawUnsent` for this unsent Maker command.
     Withdraw {
         command_id: u64,
     },
@@ -7648,7 +7654,7 @@ impl Engine {
                 ) {
                     if self
                         .state
-                        .quote_gate(&command.command.action, now_ns)
+                        .unsent_maker_eligibility(command, now_ns)
                         .is_err()
                     {
                         return Ok(Work::Withdraw { command_id: *id });
@@ -7660,6 +7666,17 @@ impl Engine {
                     }
                 }
                 return Ok(Work::Submit { command_id: *id });
+            }
+        }
+        // A new observation or assessment can supersede a dependent child
+        // before its predecessor resolves. Withdraw only the unsent child;
+        // do not treat that as evidence about the predecessor at the venue.
+        for (id, intent) in &self.state.commands {
+            if intent.status == CommandStatus::Waiting
+                && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+                && self.state.unsent_maker_eligibility(intent, now_ns).is_err()
+            {
+                return Ok(Work::Withdraw { command_id: *id });
             }
         }
         // Renewed on its interval, armed or not, so that lost renewals are
