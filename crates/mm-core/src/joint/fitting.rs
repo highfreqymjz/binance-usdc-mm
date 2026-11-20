@@ -1390,6 +1390,7 @@ mod tests {
             "source_axes": [], "price_atoms_per_tick": 1,
             "law": {
                 "path_risk": null, "lot_atoms": 1, "catalog": [], "other_events": [],
+                "maximum_sweep_jump_error": 0.01,
                 "interventions": [], "schema": 4, "maximum_branches": 1,
                 "maximum_pending": 1, "maximum_observations": 1,
                 "delivery": {"evidence_sha256": "", "physical_calibration_sha256": "",
@@ -1400,7 +1401,7 @@ mod tests {
             "propagation": {"maximum_step": 0.1, "maximum_steps": 10, "tolerance": 0.001},
             "options": {"end": 1.0, "maximum_states": 1, "maximum_actions": 1,
                 "maximum_outcomes": 1, "maximum_depth": 1},
-            "mark_wealth": null, "exit": null, "continuation": null
+            "mark_wealth": null, "exit": null
         });
         let prior = serde_json::json!({
             "known_mode": 0, "known_order_keys": [], "known_commands": [],

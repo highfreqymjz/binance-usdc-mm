@@ -974,15 +974,22 @@ impl JointBranch {
                 }
             }
         }
+        let count = u64::try_from(new_indices.len()).map_err(|_| "command count overflow")?;
         for axis in 0..model.dimension {
-            if !price_axes.contains(&axis)
+            let row = known_action.reset.couplings.get(axis);
+            let coupled = row.is_some_and(|row| row.iter().any(|v| *v != 0.0));
+            if law.request_headroom_axis == Some(axis) {
+                if price_axes.contains(&axis)
+                    || known_action.reset.scale[axis] != 1.0
+                    || known_action.reset.shift[axis] != -(count as f64)
+                    || coupled
+                {
+                    return Err("common command reset must debit exactly one request unit per command".into());
+                }
+            } else if !price_axes.contains(&axis)
                 && (known_action.reset.scale[axis] != 1.0
                     || known_action.reset.shift[axis] != 0.0
-                    || known_action
-                        .reset
-                        .couplings
-                        .get(axis)
-                        .is_some_and(|row| row.iter().any(|v| *v != 0.0)))
+                    || coupled)
             {
                 return Err("command submission changes an undeclared economic coordinate".into());
             }
@@ -992,7 +999,6 @@ impl JointBranch {
         {
             return Err("command submission changes known inventory".into());
         }
-        let count = u64::try_from(new_indices.len()).map_err(|_| "command count overflow")?;
         if model.modes[known_before.known_mode]
             .resource_rank
             .checked_sub(model.modes[known_destination].resource_rank)
@@ -1212,13 +1218,23 @@ impl JointBranch {
             );
         }
         let destination = modes[0];
-        let reset = transport.price_reset_with_new(
+        let mut reset = transport.price_reset_with_new(
             law,
             source.state.mode,
             destination,
             model.dimension,
             &new_prices,
         )?;
+        if let Some(axis) = law.request_headroom_axis {
+            // This is an observed account resource, not a random variable.
+            // Use exactly the known debit in every branch, not the transport's
+            // default identity row or a branch-local request count.
+            reset.scale[axis] = 0.0;
+            reset.shift[axis] = known_coordinates[axis];
+            if let Some(row) = reset.couplings.get_mut(axis) {
+                row.fill(0.0);
+            }
+        }
         self.state = reset.apply(&source.state)?;
         self.transform_covariance(&reset)?;
         self.transport_priority(&source, &transport.destination_slots)?;

@@ -583,13 +583,19 @@ impl Frame {
             Fact::PublicTrade(trade) => Some(trade),
             _ => None,
         });
-        let Some(trade) = trades.next() else { return Ok(None) };
-        if trades.next().is_some() || trade.receive_ns != self.receive_ns
-            || !self.facts.iter().any(|fact| matches!(fact,
-                Fact::PublicObservation(native) if native.stream == PublicStream::AggregateTrade
-                    && !native.historical && native.native_sequence == Some(trade.trade_id)
-                    && self.source == native.stream.source()
-            )) {
+        let Some(trade) = trades.next() else {
+            return Ok(None);
+        };
+        if trades.next().is_some()
+            || trade.receive_ns != self.receive_ns
+            || !self.facts.iter().any(|fact| {
+                matches!(fact,
+                    Fact::PublicObservation(native) if native.stream == PublicStream::AggregateTrade
+                        && !native.historical && native.native_sequence == Some(trade.trade_id)
+                        && self.source == native.stream.source()
+                )
+            })
+        {
             return Err("aggregate trade differs from canonical source watermark".into());
         }
         trade.native_range()?;
@@ -597,7 +603,8 @@ impl Frame {
     }
 
     pub(crate) fn validate_joint_public_receipt(
-        &self, observation: &crate::joint::belief_qvi::JointObservation,
+        &self,
+        observation: &crate::joint::belief_qvi::JointObservation,
     ) -> Result<()> {
         use crate::joint::belief_qvi::JointObservation;
         let reported = match observation {

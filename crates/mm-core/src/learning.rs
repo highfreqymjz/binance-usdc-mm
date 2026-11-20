@@ -526,7 +526,10 @@ pub struct ActionForecastOutcome {
 pub struct SelectedActionForecast {
     pub frozen: SelectedActionPredictor,
     pub outcomes: Vec<ActionForecastOutcome>,
-    pub operator_error: Option<f64>,
+    /// Conditional QVI error for this selected action and continuation class.
+    /// This is separate from the filtering `JointOperatorError` persisted in
+    /// `LikelihoodRecord` and remains unknown when no local proof exists.
+    pub local_error: Option<f64>,
     pub coverage: String,
 }
 
@@ -545,8 +548,7 @@ pub fn expand_selected_action(
         .continuous
         .as_ref()
         .ok_or("selected-action artifact absent")?;
-    let runtime = &artifact
-        .joint;
+    let runtime = &artifact.joint;
     let mut kernel = artifact.joint_kernel(runtime);
     let prior = &frozen.predictor.posterior;
     let duration = frozen.review_time - prior.time;
@@ -583,7 +585,7 @@ pub fn expand_selected_action(
         return Err("selected-action predictive distribution lost probability".into());
     }
     Ok(Some(SelectedActionForecast {
-        frozen, outcomes, operator_error: action.local_error,
+        frozen, outcomes, local_error: action.local_error,
         coverage: "Numerical next-observation/review law conditional on no intervening local command transition; any actual Attempt/activation/control change invalidates this forecast. No continuous-observation matching certificate, future policy, terminal-g, statistical or economic qualification".into(),
     }))
 }

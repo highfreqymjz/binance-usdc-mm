@@ -20,7 +20,7 @@ Runtime 的 Full/Restricted/Gated 和固定 T 后 g 已接入可选界。Gated �
 
 ## 旧代码清理
 
-删除无工作区调用的 `joint/ctmc.rs`、模块声明和零引用 `mpc::Dependencies`，更新市场及数学验收引用。旧 CTMC 的三个自有检查随该后端退役，不移植为新系统证明。实际 `FiniteJointProof → finite_generator_row` 和动作域 `Domain/Slot/IntegerAxis` 调用保留。
+删除无工作区调用的 `joint/ctmc.rs`、模块声明和零引用 `action_domain::Dependencies`，更新市场及数学验收引用。旧 CTMC 的三个自有检查随该后端退役，不移植为新系统证明。实际 `FiniteJointProof → finite_generator_row` 和动作域 `Domain/Slot/IntegerAxis` 调用保留。
 
 ## 实际核验
 

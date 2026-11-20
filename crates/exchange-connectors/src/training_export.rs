@@ -925,7 +925,6 @@ impl<R: std::io::Read> std::io::Read for Hashed<R> {
     }
 }
 
-
 /// Replays a Binance USD-M recording (the `bn` and `bnm` source files of
 /// one recorder run, decompressed) through [`crate::binance_recording`]:
 /// merged by receive clock, one symbol, depth held until a REST snapshot
@@ -1181,7 +1180,20 @@ mod source_evidence_checks {
             "time_origin_ns":0, "prior_time":1.1,
             "features":["MarkPrice","BestBid"], "observation":["Conditioned","Conditioned"],
             "initial":{"mode":0,"coordinates":[100.0001,99.0]}, "initial_flow":"declared",
-            "support":SupportDomain::default(), "maximum_market_age_ns":1_000_000_000_u64,
+            "support":{
+                "minimum_spread_ticks": 1,
+                "maximum_spread_ticks": 1_000,
+                "maximum_order_lots": 100,
+                "maximum_inventory_lots": 1_000,
+                "minimum_reference": 1,
+                "maximum_reference": 1_000_000_000,
+                "minimum_official_mark": 1,
+                "maximum_official_mark": 1_000_000_000,
+                "max_step_seconds": 0.01,
+                "max_steps": 100,
+                "tolerance": 1e-6,
+                "maximum_money_projection_error": 1e-9
+            }, "maximum_market_age_ns":1_000_000_000_u64,
             "schema":{"version":"source-evidence-check"}
         }))
         .unwrap();

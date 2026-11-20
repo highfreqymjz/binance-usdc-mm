@@ -4,12 +4,12 @@
 //! density. In particular, its atomic endpoint law cannot justify a density
 //! likelihood for arbitrary real market samples. The unproved spatial,
 //! splitting, boundary, tail and upstream roundoff errors remain Unknown
-//! (`error: None`). A capacity failure propagates as an error, not as a
-//! renormalized subset of the available finite support.
+//! in the structured operator error. A capacity failure propagates as an error,
+//! not as a renormalized subset of the available finite support.
 //! It nevertheless evolves continuous coordinates *between* point steps, so
 //! later physical/notification rates see the evolved prices, ages and memory.
-use super::*;
 use super::projection::ProjectionMode;
+use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
 
 /// Encloses the exact sum of the *stored binary64* atom masses, before
@@ -125,7 +125,14 @@ impl JointKernel<'_> {
                 if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
                     self.validate_canonical_point_reset(flow, observation, observed)?;
                 }
-                self.evolve_hybrid_with_projection(prior, flow, end, duration, unobserved, projection_mode)
+                self.evolve_hybrid_with_projection(
+                    prior,
+                    flow,
+                    end,
+                    duration,
+                    unobserved,
+                    projection_mode,
+                )
             },
             |mut transition| {
                 project(&mut transition.posterior)?;
@@ -162,11 +169,7 @@ impl JointKernel<'_> {
                     }) {
                         return Err(qvi::OUTSIDE_SUPPORT.into());
                     }
-                    if !self.observation.quote_edges.is_empty() {
-                        // Quote projection only reads the prior known fields.
-                        let before = p.with_branches(vec![]);
-                        self.refresh_known_quote_edges(&before, p)?;
-                    }
+                    self.refresh_known_quote_edges(p)?;
                     // Conditional on the selected mark variants, the payload is a point
                     // mass of one. Don't select, merge or reweight the atoms,
                     // and don't charge a second likelihood for the payload.
@@ -182,8 +185,7 @@ impl JointKernel<'_> {
                     observed,
                 )?;
                 conditioned.log_likelihood += transition.log_likelihood;
-                conditioned.error = None;
-                conditioned.support_projection = transition.support_projection.map(|mut projection| {
+                let support_projection = transition.support_projection.map(|mut projection| {
                     if !observed.is_empty() {
                         // Different continuous/deterministic strata may have different
                         // reference measures. No point density upper is assumed.
@@ -191,6 +193,9 @@ impl JointKernel<'_> {
                     }
                     projection
                 });
+                conditioned.operator_error =
+                    JointOperatorError::from_projection(support_projection);
+                conditioned.support_projection = support_projection;
                 Ok(conditioned)
             },
         )
@@ -218,8 +223,14 @@ impl JointKernel<'_> {
         endpoint.time = end;
         self.observation
             .advance_known_clocks(self.model, &mut endpoint, flow, duration)?;
-        let (mut raw, _) = self.diffusion_raw_with_capacity(
-            &endpoint, flow, duration, &[], &[], escaped,
+        let (mut raw, _) = self.diffusion_raw_with_mode(
+            &endpoint,
+            flow,
+            duration,
+            &[],
+            &[],
+            escaped,
+            DiffusionMode::Cubature,
         )?;
         if raw.len() != 1 {
             return Err("joint latent continuous step lacks a single observation group".into());
@@ -238,7 +249,14 @@ impl JointKernel<'_> {
         duration: f64,
         unobserved: bool,
     ) -> Result<JointTransition> {
-        self.evolve_hybrid_with_projection(prior, flow, end, duration, unobserved, ProjectionMode::Strict)
+        self.evolve_hybrid_with_projection(
+            prior,
+            flow,
+            end,
+            duration,
+            unobserved,
+            ProjectionMode::Strict,
+        )
     }
 
     fn evolve_hybrid_with_projection(
@@ -289,15 +307,40 @@ impl JointKernel<'_> {
             };
             let mut continuous_escape = Interval::point(0.0);
             let endpoint = self.latent_endpoint(
-                &posterior, flow, next_time, dt, support.is_some().then_some(&mut continuous_escape),
+                &posterior,
+                flow,
+                next_time,
+                dt,
+                support.is_some().then_some(&mut continuous_escape),
             )?;
             let (mut next, point_escape) = if support.is_some() {
-                self.model.bounded_joint_point_step(self.law, &endpoint, flow, dt, next_time, !unobserved)?
+                self.model.bounded_joint_point_step(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    dt,
+                    next_time,
+                    !unobserved,
+                )?
             } else {
                 let next = if unobserved {
-                    self.model.joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, ContinuousLeg::AtEndpoint)?
+                    self.model.joint_unobserved_step_with(
+                        self.law,
+                        &endpoint,
+                        flow,
+                        dt,
+                        next_time,
+                        ContinuousLeg::AtEndpoint,
+                    )?
                 } else {
-                    self.model.joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, ContinuousLeg::AtEndpoint)?
+                    self.model.joint_silent_step_with(
+                        self.law,
+                        &endpoint,
+                        flow,
+                        dt,
+                        next_time,
+                        ContinuousLeg::AtEndpoint,
+                    )?
                 };
                 (next, Interval::point(0.0))
             };
@@ -307,7 +350,10 @@ impl JointKernel<'_> {
             let continuous_escape = if unobserved {
                 continuous_escape
             } else {
-                Interval { lower: 0.0, upper: continuous_escape.upper }
+                Interval {
+                    lower: 0.0,
+                    upper: continuous_escape.upper,
+                }
             };
             let escaped = point_escape.add(continuous_escape)?;
             let mass_interval = retained.add(escaped)?;
@@ -348,7 +394,9 @@ impl JointKernel<'_> {
             expected_wealth: joint_wealth(&posterior),
             posterior,
             log_likelihood: log_likelihood + likelihood_correction,
-            error: None,
+            operator_error: JointOperatorError::from_projection(
+                support.filter(|projection| !projection.is_complete()),
+            ),
             support_projection: support.filter(|projection| !projection.is_complete()),
         })
     }

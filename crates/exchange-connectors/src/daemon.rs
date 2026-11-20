@@ -3301,6 +3301,7 @@ pub(crate) fn run_stoppable(
                 let choice = format!("{:?}", proposal.decision.choice);
                 let diagnostic = serde_json::json!({
                     "artifact_hash": proposal.artifact_hash,
+                    "joint_solution_hash": proposal.joint_solution_hash,
                     "engine_sequence": proposal.engine_sequence,
                     "information_sequence": proposal.information_sequence,
                     "account_version": proposal.account_version,
@@ -3313,6 +3314,11 @@ pub(crate) fn run_stoppable(
                     "epsilon_a": proposal.decision.epsilon_a,
                     "residual": proposal.decision.residual,
                     "candidate_plan": proposal.plan,
+                    "unidentified": proposal.decision.unidentified,
+                    "error_report": proposal.decision.error_report,
+                    "readiness": proposal.readiness,
+                    "joint_operator_error": engine.state().continuous_likelihood.as_ref().map(|r| &r.operator_error),
+                    "joint_support_projection": engine.state().continuous_likelihood.as_ref().and_then(|r| r.support_projection),
                     "send_authorized": false,
                 });
                 runlog.emit(

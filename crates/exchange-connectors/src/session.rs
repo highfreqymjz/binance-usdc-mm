@@ -1075,7 +1075,11 @@ impl Session {
             match base {
                 None => JointObservation::Side { identity },
                 Some(label) if let Some(trade) = frame.joint_aggregate_trade()? => {
-                    JointObservation::Public { identity, label: label.clone(), trade: trade.clone() }
+                    JointObservation::Public {
+                        identity,
+                        label: label.clone(),
+                        trade: trade.clone(),
+                    }
                 }
                 Some(label) => JointObservation::Other {
                     identity,
@@ -1477,8 +1481,8 @@ impl Session {
                 }
             }
             // Canonical facts, including BookInvalid, must reach the durable
-            // core even when statistical observations are not supported. Do not
-            // attach a placeholder observation without Delivered.
+            // core even when the statistical observation is unsupported. A
+            // frame without Delivered remains a canonical-only frame.
             // Commit adapter cursors only after the core accepts the frame.
             let kernel_health = self.kernel_health;
             let (source, sequence, hash) = (
@@ -2039,9 +2043,7 @@ impl Session {
         let base_state_sequence = filtered.core_sequence;
         // This pass must finish before the first receive: otherwise even a
         // later refusal has already treated a missing interval as survival.
-        if recovery_history_problem(engine, base_state_sequence, true)?
-            .is_some()
-        {
+        if recovery_history_problem(engine, base_state_sequence, true)?.is_some() {
             *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
                 Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, &config)?, now_ns)?;

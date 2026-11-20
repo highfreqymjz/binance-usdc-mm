@@ -229,7 +229,10 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
     let mut state: State = serde_json::from_slice(body).map_err(|e| invalid(&err(e)))?;
     [
         state.requests.budget.ready,
-        std::sync::Arc::make_mut(&mut state.config).requests.budget.ready,
+        std::sync::Arc::make_mut(&mut state.config)
+            .requests
+            .budget
+            .ready,
     ] = header.requests_ready;
     // Anything the state does not deserialize faithfully shows up here.
     if serde_json::to_vec(&state).map_err(|e| invalid(&err(e)))? != body

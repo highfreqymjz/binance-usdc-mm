@@ -92,8 +92,10 @@ fn append_score(record: &Value, out: &mut Vec<Scored>, seen: &mut BTreeSet<Strin
     let identity = mm_core::joint::controller::fingerprint(&(&observation, &frame))?;
     if let (Some(id), Some(frame)) = (observation.observation.identity(), frame.as_ref()) {
         if id.source != format!("{}/{}", frame.run_id, frame.source)
-            || id.epoch != frame.epoch || id.sequence != frame.sequence
-            || id.receive_ns != frame.receive_ns || id.evidence_sha256 != frame.evidence_hash
+            || id.epoch != frame.epoch
+            || id.sequence != frame.sequence
+            || id.receive_ns != frame.receive_ns
+            || id.evidence_sha256 != frame.evidence_hash
         {
             return Err("scored observation and canonical frame identity differ".into());
         }
@@ -253,7 +255,20 @@ mod tests {
                 coverage_complete: true,
             },
             flow_id: "wait".into(),
-            support: Default::default(),
+            support: mm_core::contracts::SupportDomain {
+                minimum_spread_ticks: 1,
+                maximum_spread_ticks: 1_000,
+                maximum_order_lots: 100,
+                maximum_inventory_lots: 1_000,
+                minimum_reference: 1,
+                maximum_reference: 1_000_000_000,
+                minimum_official_mark: 1,
+                maximum_official_mark: 1_000_000_000,
+                max_step_seconds: 0.01,
+                max_steps: 100,
+                tolerance: 1e-6,
+                maximum_money_projection_error: 1e-9,
+            },
             maximum_market_age_ns: 1,
         };
         json!({"kind":"prediction_scored", "schema":1, "seq":sequence,

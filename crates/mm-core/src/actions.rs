@@ -1,10 +1,10 @@
-//! Exhaustive exact-integer candidate compilation against authoritative core
-//! rules/FSM/resource state. A finite search boundary is explicit, never called
-//! the physical maximum or inferred from the largest historical fill.
+//! Offline exact-integer enumeration for a bounded passive grammar. This
+//! produces a Core feasibility report, not a joint action law or a release
+//! mutation; online control uses bound kernel transitions directly.
 use crate::{
     Result,
     engine::{CommandStatus, State},
-    joint::{control::Plan, mpc::Domain},
+    joint::{action_domain::Domain, control::Plan},
 };
 use serde::{Deserialize, Serialize};
 /// Current-state construction, as opposed to user-supplied candidate offsets.
@@ -45,7 +45,7 @@ pub fn authoritative_domain(
     expires_ns: u64,
     maximum_slots: usize,
 ) -> Result<AuthoritativeDomain> {
-    use crate::joint::{market::OrderKey, mpc::Slot};
+    use crate::joint::{action_domain::Slot, market::OrderKey};
     let rules = &state.config.contract.limits;
     rules.validate()?;
     state.config.mandate.validate()?;
@@ -347,157 +347,4 @@ pub fn compile(
         }
     }
     Ok(result)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BoundDomain {
-    pub legal: DomainReport,
-    pub attached: Vec<String>,
-    /// A legal order is not automatically supported by a calibrated local law.
-    pub unsupported: Vec<(String, String)>,
-}
-/// Restrict the one model's command interventions to the current legal integer
-/// domain. Existing calibrated posterior resets are retained; this function
-/// never invents queue initialization or an execution response for a new quote.
-pub fn bind(
-    program: &mut crate::joint::compile::Program,
-    source_mode: usize,
-    state: &State,
-    information: &crate::joint::qvi::State,
-    domain: &Domain,
-    window: (u64, u64),
-    maximum_points: usize,
-) -> Result<BoundDomain> {
-    use crate::joint::controller::fingerprint;
-    let signature = |state: &State| match &program.execution {
-        Some(execution) => execution.signature(state, &program.binding.features),
-        None => crate::joint::qvi_runtime::mode_signature(state),
-    };
-    if information.mode != source_mode
-        || !program
-            .identity
-            .same_market_rules(&state.config.contract.identity)
-        || program.binding.mode_signatures.get(source_mode) != Some(&signature(state)?)
-        || source_mode >= program.modes.len()
-    {
-        return Err("action binding uses another market, source mode or contract".into());
-    }
-    if let Some(contract) = &program.contract
-        && fingerprint(contract)? != fingerprint(&state.config.contract)?
-    {
-        return Err("action binding contract facts changed".into());
-    }
-    let mut legal = compile(state, domain, window.0, window.1, maximum_points)?;
-    let mut unsupported = Vec::new();
-    let mut supported_signatures = std::collections::BTreeMap::new();
-    for candidate in &mut legal.candidates {
-        let next = state.preview_plan(&candidate.plan, window.0, window.1)?;
-        match signature(&next) {
-            Ok(exact) => {
-                candidate.resulting_mode_signature = exact.clone();
-                supported_signatures.insert(candidate.plan.binding_key()?, exact);
-            }
-            Err(reason) => unsupported.push((
-                candidate.id.clone(),
-                format!("legal plan outside model execution representation: {reason}"),
-            )),
-        }
-    }
-    let candidates = legal
-        .candidates
-        .iter()
-        .map(|c| Ok((c.plan.binding_key()?, c)))
-        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    let mut supported = Vec::new();
-    let mut matched = std::collections::BTreeSet::new();
-    for intervention in &program.modes[source_mode].interventions {
-        let plan = match &program.execution {
-            Some(execution) => execution
-                .instantiate(
-                    source_mode,
-                    &intervention.id,
-                    information,
-                    state,
-                    &program.binding.features,
-                    program
-                        .hidden_states
-                        .checked_sub(1)
-                        .ok_or("empty model hidden support")?,
-                )?
-                .unwrap_or_else(|| intervention.plan.clone()),
-            None => intervention.plan.clone(),
-        };
-        let hash = plan.binding_key()?;
-        let Some(_candidate) = candidates.get(&hash) else {
-            unsupported.push((
-                intervention.id.clone(),
-                "outside current legal integer domain".into(),
-            ));
-            continue;
-        };
-        if plan.commands.is_empty()
-            || !supported_signatures.contains_key(&hash)
-            || program.binding.mode_signatures.get(intervention.reset.mode)
-                != supported_signatures.get(&hash)
-        {
-            unsupported.push((
-                intervention.id.clone(),
-                "calibrated command reset differs from exact FSM preview".into(),
-            ));
-            continue;
-        }
-        if !matched.insert(hash) {
-            return Err("same command plan has competing posterior-reset templates".into());
-        }
-        supported.push(intervention.clone());
-    }
-    for (hash, candidate) in candidates {
-        if !candidate.plan.commands.is_empty() && !matched.contains(&hash) {
-            unsupported.push((
-                candidate.id.clone(),
-                "legal plan lacks calibrated local execution support".into(),
-            ));
-        }
-    }
-    let attached: Vec<String> = supported.iter().map(|i| i.id.clone()).collect();
-    let mut next = program.clone();
-    next.contract = Some(state.config.contract.clone());
-    next.modes[source_mode].interventions = supported;
-    if let Some(execution) = &mut next.execution {
-        execution.templates.retain(|template| {
-            template.mode != source_mode || attached.contains(&template.action_id)
-        });
-    }
-    next.model()?;
-    *program = next;
-    Ok(BoundDomain {
-        legal,
-        attached,
-        unsupported,
-    })
-}
-
-/// Bind an internally reconstructed domain to calibrated execution templates.
-/// Unsupported plans remain evidence of a scope gap, never successful coverage.
-pub fn bind_authoritative(
-    program: &mut crate::joint::compile::Program,
-    source_mode: usize,
-    state: &State,
-    information: &crate::joint::qvi::State,
-    domain: &AuthoritativeDomain,
-    maximum_points: usize,
-) -> Result<BoundDomain> {
-    validate_authoritative_domain(state, domain)?;
-    let mut bound = bind(
-        program,
-        source_mode,
-        state,
-        information,
-        &domain.domain,
-        (domain.now_ns, domain.expires_ns),
-        maximum_points,
-    )?;
-    bound.legal.coverage_omissions = domain.coverage_omissions.clone();
-    bound.legal.scope_hash = crate::joint::controller::fingerprint(domain)?;
-    Ok(bound)
 }

@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-pub const FORMAT: &str = "mm-action-evidence-v6";
+pub const FORMAT: &str = "mm-action-evidence-v7";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateFillSource {
@@ -25,7 +25,9 @@ pub(crate) enum PrivateFillSource {
 
 pub(crate) fn private_fill_source(source: &str) -> Option<PrivateFillSource> {
     match source {
-        "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE" => Some(PrivateFillSource::Notification),
+        "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE" => {
+            Some(PrivateFillSource::Notification)
+        }
         "private/history" | "private/order-query" => Some(PrivateFillSource::Reconciliation),
         _ => None,
     }
@@ -61,7 +63,10 @@ pub(crate) fn official_mark_frame(frame: &Frame) -> bool {
         })
 }
 
-pub(crate) fn same_mark(a: &mm_core::facts::OfficialMark, b: &mm_core::facts::OfficialMark) -> bool {
+pub(crate) fn same_mark(
+    a: &mm_core::facts::OfficialMark,
+    b: &mm_core::facts::OfficialMark,
+) -> bool {
     a.receive_ns == b.receive_ns && a.price_atoms == b.price_atoms
 }
 
@@ -378,7 +383,10 @@ pub fn export(
                         return Ok(());
                     }
                     let Some(mark) = official_mark.as_ref().filter(|mark| {
-                        before.official_mark.as_ref().is_some_and(|current| same_mark(mark, current))
+                        before
+                            .official_mark
+                            .as_ref()
+                            .is_some_and(|current| same_mark(mark, current))
                     }) else {
                         count(&mut refused, "decision_without_canonical_public_mark");
                         return Ok(());
@@ -396,12 +404,15 @@ pub fn export(
                         .iter()
                         .filter_map(|command| command_order(&command.action))
                         .collect();
-                    let post_commands: BTreeMap<_, _> = proposal.plan.commands.iter().filter_map(|command| {
-                        match &command.action {
+                    let post_commands: BTreeMap<_, _> = proposal
+                        .plan
+                        .commands
+                        .iter()
+                        .filter_map(|command| match &command.action {
                             Action::Post { key, .. } => Some((key.id, command.id)),
                             _ => None,
-                        }
-                    }).collect();
+                        })
+                        .collect();
                     // Existing order quantities include fills from earlier
                     // generations/decisions. They cannot label a new action.
                     let post_only = post_commands.len() == command_ids.len();
@@ -514,7 +525,9 @@ pub fn export(
                         episode.attempts.entry(*command_id).or_insert(*now_ns);
                         episode.execution_cut_ns = episode.execution_cut_ns.max(*now_ns);
                     }
-                    if let Some(order_id) = after.commands.get(command_id)
+                    if let Some(order_id) = after
+                        .commands
+                        .get(command_id)
                         .and_then(|intent| command_order(&intent.command.action))
                         && let Some(ids) = order_episodes.get(&order_id)
                     {
@@ -530,11 +543,18 @@ pub fn export(
                         }
                     }
                 }
-                Event::TransportResponse { command_id, payload } => {
-                    if let Some(episode) = command_episode.get(command_id).and_then(|id| episodes.get_mut(id))
+                Event::TransportResponse {
+                    command_id,
+                    payload,
+                } => {
+                    if let Some(episode) = command_episode
+                        .get(command_id)
+                        .and_then(|id| episodes.get_mut(id))
                         && episode.attempts.contains_key(command_id)
                     {
-                        episode.transport_hashes.insert(*command_id, crate::hash(payload));
+                        episode
+                            .transport_hashes
+                            .insert(*command_id, crate::hash(payload));
                     }
                 }
                 Event::Timeout { command_id } => {
@@ -554,8 +574,9 @@ pub fn export(
                     // A later mark cannot mature an earlier receive-clock
                     // horizon. Keep the original observations in the WAL.
                     if !episodes.is_empty() {
-                        *refused.entry("maturity_crosses_clock_discontinuity".into()).or_default()
-                            += episodes.len() as u64;
+                        *refused
+                            .entry("maturity_crosses_clock_discontinuity".into())
+                            .or_default() += episodes.len() as u64;
                         episodes.clear();
                         command_episode.clear();
                         order_episodes.clear();
@@ -581,10 +602,12 @@ pub fn export(
                 // REST reconciliation source has its own provenance.
                 let ws = source == Some(PrivateFillSource::Notification)
                     || frame.source.strip_prefix("private/").is_some_and(|name| {
-                        name == "transport" || crate::private::BINANCE_RECORDED_EVENTS.contains(&name)
+                        name == "transport"
+                            || crate::private::BINANCE_RECORDED_EVENTS.contains(&name)
                     });
                 frame_is_live && ws && {
-                    let changed = private_ws_epoch.replace(frame.epoch)
+                    let changed = private_ws_epoch
+                        .replace(frame.epoch)
                         .is_some_and(|epoch| epoch != frame.epoch);
                     changed || frame.source == "private/listenKeyExpired"
                 }
@@ -607,8 +630,17 @@ pub fn export(
             let mut marks = Vec::new();
             let mut cash_changed = false;
             if let Some(frame) = frame {
-                if !frame_is_live && frame.facts.iter().any(|fact| matches!(fact, Fact::Fill { .. } | Fact::Receipt(_) | Fact::OrderTerminal { .. })) {
-                    for episode in episodes.values_mut() { episode.unknown_interval = true; }
+                if !frame_is_live
+                    && frame.facts.iter().any(|fact| {
+                        matches!(
+                            fact,
+                            Fact::Fill { .. } | Fact::Receipt(_) | Fact::OrderTerminal { .. }
+                        )
+                    })
+                {
+                    for episode in episodes.values_mut() {
+                        episode.unknown_interval = true;
+                    }
                 }
                 for fact in &frame.facts {
                     if source == Some(PrivateFillSource::Reconciliation)
@@ -620,23 +652,40 @@ pub fn export(
                                 // A terminal snapshot settles current state,
                                 // not the at-risk path or notification coverage.
                                 episode.unknown_interval = true;
-                                episode.execution_cut_ns = episode.execution_cut_ns.max(evidence_ns);
+                                episode.execution_cut_ns =
+                                    episode.execution_cut_ns.max(evidence_ns);
                             }
                         }
                     }
                     match fact {
                         Fact::Fill { order_id, trade } => fills.push((*order_id, trade.id)),
                         Fact::Cash { id, .. } => {
-                            cash_changed |= before.ledger.recorded_cash(id) != after.ledger.recorded_cash(id);
+                            cash_changed |=
+                                before.ledger.recorded_cash(id) != after.ledger.recorded_cash(id);
                         }
-                        Fact::Receipt(receipt) | Fact::OrderTerminal { receipt: Some(receipt), .. }
-                            if frame_is_live && source.is_some() && receipt.evidence == frame.evidence_hash => {
+                        Fact::Receipt(receipt)
+                        | Fact::OrderTerminal {
+                            receipt: Some(receipt),
+                            ..
+                        } if frame_is_live
+                            && source.is_some()
+                            && receipt.evidence == frame.evidence_hash =>
+                        {
                             // Query availability is not a private notification time.
-                            let receive = (source == Some(PrivateFillSource::Notification)).then_some(frame.receive_ns);
+                            let receive = (source == Some(PrivateFillSource::Notification))
+                                .then_some(frame.receive_ns);
                             receipts.push((receipt, receive));
                         }
-                        Fact::OfficialMark(mark) if after.official_mark.as_ref().is_some_and(|current| same_mark(mark, current)) => {
-                            if frame_is_live && official_mark_frame(frame) && mark.receive_ns == frame.receive_ns {
+                        Fact::OfficialMark(mark)
+                            if after
+                                .official_mark
+                                .as_ref()
+                                .is_some_and(|current| same_mark(mark, current)) =>
+                        {
+                            if frame_is_live
+                                && official_mark_frame(frame)
+                                && mark.receive_ns == frame.receive_ns
+                            {
                                 live_binding = true;
                                 marks.push(mark);
                             } else {
@@ -652,12 +701,20 @@ pub fn export(
                 match event {
                     Event::Fill { order_id, trade } => fills.push((*order_id, trade.id)),
                     Event::Cash { id, .. } => {
-                        cash_changed = before.ledger.recorded_cash(id) != after.ledger.recorded_cash(id);
+                        cash_changed =
+                            before.ledger.recorded_cash(id) != after.ledger.recorded_cash(id);
                     }
-                    Event::Receipt(receipt) if command_episode.get(&receipt.command_id)
-                        .and_then(|id| episodes.get(id))
-                        .and_then(|episode| episode.transport_hashes.get(&receipt.command_id))
-                        == Some(&receipt.evidence) => receipts.push((receipt, None)),
+                    Event::Receipt(receipt)
+                        if command_episode
+                            .get(&receipt.command_id)
+                            .and_then(|id| episodes.get(id))
+                            .and_then(|episode| {
+                                episode.transport_hashes.get(&receipt.command_id)
+                            })
+                            == Some(&receipt.evidence) =>
+                    {
+                        receipts.push((receipt, None))
+                    }
                     _ => {}
                 }
             }
@@ -679,8 +736,14 @@ pub fn export(
                             episode.unknown_interval = true;
                             episode.execution_cut_ns = episode.execution_cut_ns.max(evidence_ns);
                         }
-                        let candidates = episode.receipt_candidates.entry(receipt.command_id).or_default();
-                        if let Some(candidate) = candidates.iter_mut().find(|candidate| &candidate.0 == receipt) {
+                        let candidates = episode
+                            .receipt_candidates
+                            .entry(receipt.command_id)
+                            .or_default();
+                        if let Some(candidate) = candidates
+                            .iter_mut()
+                            .find(|candidate| &candidate.0 == receipt)
+                        {
                             candidate.1 = candidate.1.or(receive_ns);
                         } else {
                             candidates.push((receipt.clone(), receive_ns));
@@ -691,11 +754,17 @@ pub fn export(
             // Terminal receipts can be deferred until individual trades are
             // booked. Resolve only a source-witnessed canonical receipt.
             for episode in episodes.values_mut() {
-                let matched: Vec<_> = episode.receipt_candidates.iter().filter_map(|(command_id, candidates)| {
-                    let canonical = after.commands.get(command_id)?.receipt.as_ref()?;
-                    let (receipt, receive_ns) = candidates.iter().find(|(candidate, _)| candidate == canonical)?;
-                    Some((*command_id, receipt.outcome, *receive_ns))
-                }).collect();
+                let matched: Vec<_> = episode
+                    .receipt_candidates
+                    .iter()
+                    .filter_map(|(command_id, candidates)| {
+                        let canonical = after.commands.get(command_id)?.receipt.as_ref()?;
+                        let (receipt, receive_ns) = candidates
+                            .iter()
+                            .find(|(candidate, _)| candidate == canonical)?;
+                        Some((*command_id, receipt.outcome, *receive_ns))
+                    })
+                    .collect();
                 for (command_id, outcome, receive_ns) in matched {
                     episode.receipt_candidates.remove(&command_id);
                     episode.resolved.insert(command_id);
@@ -738,13 +807,22 @@ pub fn export(
                 // One Fill may attach only to the decision that durably
                 // attempted the original Post. No assignment to an amendment,
                 // a prepared-only order, or a later decision using the order.
-                let Some(episode) = ids.iter().find_map(|id| {
-                    episodes.get(id).filter(|episode| {
-                        episode.post_commands.get(&order_id)
-                            .and_then(|command| episode.attempts.get(command))
-                            .is_some_and(|attempt| *attempt <= frame.receive_ns)
-                    }).map(|_| *id)
-                }).and_then(|id| episodes.get_mut(&id)) else {
+                let Some(episode) = ids
+                    .iter()
+                    .find_map(|id| {
+                        episodes
+                            .get(id)
+                            .filter(|episode| {
+                                episode
+                                    .post_commands
+                                    .get(&order_id)
+                                    .and_then(|command| episode.attempts.get(command))
+                                    .is_some_and(|attempt| *attempt <= frame.receive_ns)
+                            })
+                            .map(|_| *id)
+                    })
+                    .and_then(|id| episodes.get_mut(&id))
+                else {
                     count(&mut refused, "fill_without_causal_post_attempt");
                     for id in ids {
                         if let Some(episode) = episodes.get_mut(id) {
@@ -1195,8 +1273,11 @@ fn component_outcome(row: &Observation, component: Component) -> Result<Option<u
         Component::FillConditionalPrice => {
             if row.fills.is_empty()
                 || row.fills.iter().any(|fill| {
-                    fill.source.as_deref().and_then(private_fill_source) != Some(PrivateFillSource::Notification)
-                        || fill.receive_ns.is_none_or(|ns| ns < row.decision_ns || ns > row.mature_ns)
+                    fill.source.as_deref().and_then(private_fill_source)
+                        != Some(PrivateFillSource::Notification)
+                        || fill
+                            .receive_ns
+                            .is_none_or(|ns| ns < row.decision_ns || ns > row.mature_ns)
                 })
             {
                 None
@@ -1390,7 +1471,7 @@ pub fn score(
                     || frozen.review_time > frozen.predictor.terminal_time
                     || forecast.outcomes.is_empty()
                     || forecast
-                        .operator_error
+                        .local_error
                         .is_some_and(|e| !e.is_finite() || e < 0.0)
                 {
                     return Err("selected-action forecast identity or support mismatch".into());
@@ -1434,11 +1515,21 @@ pub fn score(
                 || fill.trade.price <= 0
                 || ![-1, 1].contains(&fill.trade.side)
                 || fill.receive_ns.is_none_or(|ns| {
-                    observation.first_attempt_ns.is_none_or(|attempt| ns < attempt)
-                        || ns < observation.decision_ns || ns > observation.mature_ns
+                    observation
+                        .first_attempt_ns
+                        .is_none_or(|attempt| ns < attempt)
+                        || ns < observation.decision_ns
+                        || ns > observation.mature_ns
                 })
-                || fill.source.as_deref().and_then(private_fill_source).is_none()
-                || fill.evidence_hash.as_deref().is_none_or(|h| mm_core::journal::parse_hex(h).is_none())
+                || fill
+                    .source
+                    .as_deref()
+                    .and_then(private_fill_source)
+                    .is_none()
+                || fill
+                    .evidence_hash
+                    .as_deref()
+                    .is_none_or(|h| mm_core::journal::parse_hex(h).is_none())
             {
                 return Err("invalid or duplicated Fill evidence identity".into());
             }
@@ -1463,9 +1554,9 @@ pub fn score(
             || actual_fee_residual != observation.fee_residual
             || missing_fee != observation.missing_fee_fills
             || observation.attempted_commands > observation.command_ids.len() as u64
-            || observation.prepare_ns.is_some_and(|ns| {
-                ns < observation.decision_ns || ns > observation.mature_ns
-            })
+            || observation
+                .prepare_ns
+                .is_some_and(|ns| ns < observation.decision_ns || ns > observation.mature_ns)
             || (observation.attempted_commands == 0) != observation.first_attempt_ns.is_none()
             || observation.first_attempt_ns.is_some_and(|ns| {
                 ns < observation.decision_ns
@@ -1473,14 +1564,19 @@ pub fn score(
                     || observation.prepare_ns.is_some_and(|prepare| ns < prepare)
             })
             || observation.last_receipt_ns.is_some_and(|ns| {
-                observation.first_attempt_ns.is_none_or(|attempt| ns < attempt)
+                observation
+                    .first_attempt_ns
+                    .is_none_or(|attempt| ns < attempt)
                     || ns > observation.mature_ns
             })
             || observation.notification_latency_ns.is_some_and(|latency| {
                 !observation.commands_resolved
                     || observation.attempted_commands != observation.command_ids.len() as u64
-                    || observation.last_receipt_ns.zip(observation.first_attempt_ns)
-                        .and_then(|(end, start)| end.checked_sub(start)) != Some(latency)
+                    || observation
+                        .last_receipt_ns
+                        .zip(observation.first_attempt_ns)
+                        .and_then(|(end, start)| end.checked_sub(start))
+                        != Some(latency)
             })
             || observation.net_wealth_atoms.is_some()
                 && (!observation.commands_resolved

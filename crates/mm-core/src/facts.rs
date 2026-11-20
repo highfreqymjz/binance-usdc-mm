@@ -35,8 +35,10 @@ pub struct PublicTrade {
 }
 impl PublicTrade {
     pub(crate) fn native_range(&self) -> Result<(u64, u64)> {
-        self.trade_ids.filter(|(first, last)| first <= last && self.price > 0
-            && self.quantity > 0 && matches!(self.side, -1 | 1))
+        self.trade_ids
+            .filter(|(first, last)| {
+                first <= last && self.price > 0 && self.quantity > 0 && matches!(self.side, -1 | 1)
+            })
             .ok_or_else(|| "invalid canonical aggregate trade payload".into())
     }
 }
@@ -92,12 +94,17 @@ pub struct Levels {
     digest: [u64; 4],
 }
 impl Serialize for Levels {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         self.map.serialize(serializer)
     }
 }
 impl<'de> Deserialize<'de> for Levels {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         Ok(imbl::OrdMap::<i64, i64>::deserialize(deserializer)?
             .into_iter()
             .collect())
@@ -110,7 +117,11 @@ fn level_digest(price: i64, quantity: i64) -> [u64; 4] {
     bytes[8..].copy_from_slice(&quantity.to_le_bytes());
     let hash = Sha256::digest(bytes);
     std::array::from_fn(|limb| {
-        u64::from_le_bytes(hash[limb * 8..limb * 8 + 8].try_into().expect("eight bytes"))
+        u64::from_le_bytes(
+            hash[limb * 8..limb * 8 + 8]
+                .try_into()
+                .expect("eight bytes"),
+        )
     })
 }
 impl Levels {
@@ -129,7 +140,10 @@ impl Levels {
     }
     /// Content identity of this side (see the type).
     pub fn digest(&self) -> String {
-        self.digest.iter().map(|limb| format!("{limb:016x}")).collect()
+        self.digest
+            .iter()
+            .map(|limb| format!("{limb:016x}"))
+            .collect()
     }
     pub fn len(&self) -> usize {
         self.map.len()

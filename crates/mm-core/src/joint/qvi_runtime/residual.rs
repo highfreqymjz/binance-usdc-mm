@@ -76,13 +76,15 @@ impl<'a> FiniteResidualDomain<'a> {
         // command or impulse, it is not this scope, even if it seems dominated
         // or is absent from a candidate list. In-flight exogenous events are
         // covered only if the same K can extract every reachable row.
-        if artifact.model.modes.iter().any(|mode| {
-            !mode.interventions.is_empty()
-                || mode.flows.iter().any(|flow| !flow.plan.commands.is_empty())
-        }) || artifact
-            .execution
-            .as_ref()
-            .is_some_and(|e| !e.templates.is_empty())
+        if artifact
+            .model
+            .modes
+            .iter()
+            .any(|mode| !mode.interventions.is_empty())
+            || artifact
+                .execution
+                .as_ref()
+                .is_some_and(|e| !e.templates.is_empty())
             || !runtime.law.interventions.is_empty()
             || !runtime.law.local_execution.is_empty()
         {

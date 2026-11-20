@@ -1,12 +1,12 @@
 //! Joint inference and control. Prices/quantities are integer ticks/lots inside this
 //! model; conversion to exchange atoms is explicit at the boundary. Model output
 //! is not execution authorization. All resource truncations are reported or fail.
+pub mod action_domain;
 pub mod adverse_selection;
 pub mod control;
 pub mod hawkes;
 pub mod latency;
 pub mod market;
-pub mod mpc;
 pub mod numeric;
 pub mod statistics;
 
