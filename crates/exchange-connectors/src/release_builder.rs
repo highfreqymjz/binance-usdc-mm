@@ -1842,44 +1842,42 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             groups.push(choices);
         }
     }
+    let plan_capacity = joint.options.maximum_actions
+        .checked_add(1)
+        .ok_or("action capacity overflow")?;
     let mut plans = vec![Vec::<TemplateCommand>::new()];
     for choices in groups {
         let mut next = Vec::new();
+        let mut seen_prefixes = std::collections::BTreeSet::new();
         for prefix in &plans {
             for choice in &choices {
-                if prefix.len() + choice.len() > available {
+                if choice.len() > available - prefix.len() {
                     continue;
                 }
                 let mut plan = prefix.clone();
                 let offset = plan.len();
-                plan.extend(choice.iter().cloned().map(|mut c| {
-                    for dependency in &mut c.after_ack {
+                plan.extend(choice.iter().cloned().map(|mut command| {
+                    for dependency in &mut command.after_ack {
                         *dependency += offset;
                     }
-                    c
+                    command
                 }));
-                bounded_push(
-                    &mut next,
-                    plan,
-                    joint
-                        .options
-                        .maximum_actions
-                        .checked_add(1)
-                        .ok_or("action capacity overflow")?,
-                    "joint action enumeration",
-                )?;
+                // Distinct vacant slots can generate the same concrete
+                // prefix. At this group index they have the same remaining
+                // choices, command budget and dependency offsets. Every
+                // continuation of either prefix is the same ordered DAG.
+                if seen_prefixes.insert(serde_json::to_vec(&plan).map_err(|e| e.to_string())?) {
+                    bounded_push(&mut next, plan, plan_capacity, "joint action enumeration")?;
+                }
             }
         }
         plans = next;
     }
     let mut scheduled = Vec::new();
     let mut schedule_ids = std::collections::BTreeSet::new();
-    for commands in plans {
-        if commands.is_empty() {
-            continue;
-        }
+    for commands in plans.into_iter().filter(|commands| !commands.is_empty()) {
         for commands in command_schedules(&commands, joint.options.maximum_actions)? {
-            if schedule_ids.insert(fingerprint(&commands)?) {
+            if schedule_ids.insert(serde_json::to_vec(&commands).map_err(|e| e.to_string())?) {
                 bounded_push(
                     &mut scheduled,
                     commands,
@@ -1890,15 +1888,8 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
         }
     }
     let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
     for commands in scheduled {
-        if commands.is_empty() {
-            continue;
-        }
         let key = fingerprint(&commands)?;
-        if !seen.insert(key.clone()) {
-            continue;
-        }
         let state = match catalog.after(mode, &commands) {
             Ok(state) => state,
             Err(error)
