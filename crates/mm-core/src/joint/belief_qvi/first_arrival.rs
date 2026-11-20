@@ -76,6 +76,9 @@ pub struct MarkedPacketDensity {
     /// (post-receipt physical catalog mode, post-receipt theta, joint density).
     pub destinations: Vec<(usize, usize, Interval)>,
     pub unresolved_upper_per_second: f64,
+    /// Signed first moment of the wealth increment on the packet reset only,
+    /// weighted by its receipt-time density.
+    pub jump_wealth_density: Option<Interval>,
 }
 
 impl MarkedPacketDensity {
@@ -111,6 +114,9 @@ impl MarkedPacketDensity {
     pub(super) fn validate(&self) -> Result<()> {
         self.duration_seconds.validate()?;
         self.per_second.validate()?;
+        if let Some(moment) = self.jump_wealth_density {
+            moment.validate()?;
+        }
         if self.label.is_empty()
             || !self.origin_seconds.is_finite()
             || self.duration_seconds.lower < 0.0
@@ -139,10 +145,19 @@ impl MarkedPacketDensity {
     }
 }
 
-#[derive(Default)]
 struct PacketPartition {
     cells: std::collections::BTreeMap<(usize, usize), Interval>,
     unresolved: f64,
+    jump_wealth_density: Option<Interval>,
+}
+impl Default for PacketPartition {
+    fn default() -> Self {
+        Self {
+            cells: Default::default(),
+            unresolved: 0.0,
+            jump_wealth_density: Some(Interval::point(0.0)),
+        }
+    }
 }
 impl PacketPartition {
     fn add(&mut self, key: (usize, usize), d: Interval, capacity: usize) -> Result<()> {
@@ -187,6 +202,7 @@ impl PacketPartition {
                 .map(|((m, j), v)| (m, j, v))
                 .collect(),
             unresolved_upper_per_second: self.unresolved,
+            jump_wealth_density: self.jump_wealth_density,
         };
         d.validate()?;
         Ok(d)
@@ -752,6 +768,7 @@ impl JointKernel<'_> {
         let one = Interval::point(1.0);
         let prior_mass = super::evolution::represented_mass(&prior.branches)?;
         let slot_birth_rate = std::cell::OnceCell::new();
+        let unseen_jump = std::cell::OnceCell::new();
         let slot_growth = std::cell::OnceCell::new();
         let mut mixture = zero;
         let mut silence_sum = zero;
@@ -909,6 +926,19 @@ impl JointKernel<'_> {
                                 selected_rate = selected_rate.add(r)?;
                                 if let Some(row) = end_row.as_deref_mut() {
                                     row.add((mark.reset.mode, j), r, self.law.maximum_branches)?;
+                                    if r.upper > 0.0 && row.jump_wealth_density.is_some() {
+                                        let reward = match mark.wealth[i][j]
+                                            .enclose_with_unbounded_axes(tube, &gaussian_axes)
+                                        {
+                                            Ok(FieldEnclosure::Known(v)) => Some(v),
+                                            _ => None,
+                                        };
+                                        super::projection::add_weighted_moment(
+                                            &mut row.jump_wealth_density,
+                                            r,
+                                            reward,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1079,8 +1109,26 @@ impl JointKernel<'_> {
                     silence
                 };
                 silence_sum = silence_sum.add(mass.mul(evidence)?)?;
-                if let Some((_, destination)) = marked.as_mut() {
+                if let Some((weight, destination)) = marked.as_mut() {
                     let scale = mass.mul(quiet)?;
+                    super::projection::add_weighted_moment(
+                        &mut destination.jump_wealth_density,
+                        scale,
+                        row.jump_wealth_density,
+                    );
+                    if unresolved.upper > 0.0 && destination.jump_wealth_density.is_some() {
+                        let reward = *unseen_jump.get_or_init(|| match weight {
+                            ReceiptWeight::Immediate { label, payload, .. } => {
+                                self.global_packet_jump(flow, label, payload)
+                            }
+                            ReceiptWeight::Delivery { .. } => Some(zero),
+                        });
+                        super::projection::add_weighted_moment(
+                            &mut destination.jump_wealth_density,
+                            mass.mul(unresolved)?,
+                            reward,
+                        );
+                    }
                     for (key, rate) in row.cells {
                         destination.add(key, scale.mul(rate)?, self.law.maximum_branches)?;
                     }

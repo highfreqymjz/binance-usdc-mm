@@ -242,6 +242,7 @@ impl ConditionalCmeFsp {
         let zero = Interval::point(0.0);
         let mut retained = zero;
         let mut selected = zero;
+        let mut jump_wealth_density = Some(zero);
         let mut overflow = zero;
         let mut overflow_abs = Some(zero);
         let mut overflow_slots = Some(zero);
@@ -321,8 +322,13 @@ impl ConditionalCmeFsp {
                 &b,
                 flow,
                 Some((label, payload)),
-                |_, next| {
+                |_, next, delta| {
                     let m = state.mass.mul(Interval::point(next.mass))?;
+                    projection::add_weighted_moment(
+                        &mut jump_wealth_density,
+                        m,
+                        Some(Interval::point(delta)),
+                    );
                     record(next, m)
                 },
             )?;
@@ -360,29 +366,23 @@ impl ConditionalCmeFsp {
                 .escaped_delivery_slots_upper
                 .and_then(|n| cap.mul(Interval::point(n)).ok())
                 .map(|v| v.upper);
-            let jump = kernel
-                .model
-                .modes
-                .iter()
-                .flat_map(|m| &m.flows)
-                .filter(|f| f.id == flow)
-                .flat_map(|f| &f.observations)
-                .filter(|m| observed_joint_label(&m.label) == observed_joint_label(label))
-                .flat_map(|m| m.wealth.iter().flatten())
-                .try_fold(0.0_f64, |v, field| {
-                    (field.nonlinear.is_empty() && field.coefficients.iter().all(|&c| c == 0.0))
-                        .then(|| v.max(field.intercept.abs()))
-                });
+            let jump = kernel.global_packet_jump(flow, label, payload);
+            let omitted = escaped.mul(cap)?;
+            projection::add_weighted_moment(&mut jump_wealth_density, omitted, jump);
             abs_wealth = self
                 .escaped_silent_wealth_abs
                 .zip(jump)
                 .and_then(|(w, jump)| {
                     let before_and_jump = Interval::point(w)
-                        .add(escaped.mul(Interval::point(jump)).ok()?)
+                        .add(
+                            escaped
+                                .mul(Interval::point(jump.lower.abs().max(jump.upper.abs())))
+                                .ok()?,
+                        )
                         .ok()?;
                     Some(cap.mul(before_and_jump).ok()?.upper)
                 });
-            escaped.mul(cap)?
+            omitted
         };
         let density = selected.add(omitted)?;
         if density.lower <= 0.0 || retained.lower <= 0.0 {
@@ -401,6 +401,7 @@ impl ConditionalCmeFsp {
         let proof = projection::FilteredFspEnclosure {
             evidence: projection::FspEvidence::Mark {
                 label: label.to_owned(),
+                jump_wealth_density,
                 conditional_intensity: density
                     .div_positive(probability(retained.add(escaped)?)?)?,
             },
@@ -787,6 +788,61 @@ impl projection::FilteredFspEnclosure {
 }
 
 impl JointKernel<'_> {
+    /// Range of the actual selected immediate jump on paths whose physical
+    /// coordinates were not retained. Only the source theta is fixed.
+    pub(super) fn global_packet_jump(
+        &self,
+        flow: &str,
+        label: &str,
+        payload: &[(usize, f64)],
+    ) -> Option<Interval> {
+        let prefix = self.model.hidden_states - 1;
+        let axes: Vec<_> = (prefix..self.model.dimension).collect();
+        let mut coords = vec![Interval::point(0.0); self.model.dimension];
+        let mut range: Option<Interval> = None;
+        for (mode, spec) in self.model.modes.iter().enumerate() {
+            let f = spec.flows.iter().find(|f| f.id == flow)?;
+            if f.scheduled.is_some() {
+                return None;
+            }
+            for mark in f.observations.iter().filter(|m| {
+                observed_joint_label(&m.label) == observed_joint_label(label)
+                    && matches_reset_payload(m, payload)
+                    && !self
+                        .law
+                        .events_of(mode)
+                        .any(|(_, e)| e.flow == flow && e.label == m.label)
+            }) {
+                for (i, row) in mark.wealth.iter().enumerate() {
+                    if i < prefix {
+                        coords[i] = Interval::point(1.0);
+                    }
+                    for (j, wealth) in row.iter().enumerate() {
+                        let rate = &mark.kernel[i][j];
+                        if rate.intercept == 0.0
+                            && rate.nonlinear.is_empty()
+                            && rate.coefficients.iter().all(|&x| x == 0.0)
+                        {
+                            continue;
+                        }
+                        let enclosure::FieldEnclosure::Known(v) =
+                            wealth.enclose_with_unbounded_axes(&coords, &axes).ok()?
+                        else {
+                            return None;
+                        };
+                        range = Some(range.map_or(v, |r| Interval {
+                            lower: r.lower.min(v.lower),
+                            upper: r.upper.max(v.upper),
+                        }));
+                    }
+                    if i < prefix {
+                        coords[i] = Interval::point(0.0);
+                    }
+                }
+            }
+        }
+        range
+    }
     /// Global predictable rate of absolute wealth increments on a silent leg.
     /// A physical event is counted once before its delivery phases; activation
     /// and phase transitions have zero reward. Ignoring guards only increases

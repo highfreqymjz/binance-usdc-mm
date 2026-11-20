@@ -4031,7 +4031,7 @@ impl Model {
                     {
                         continue;
                     }
-                    self.immediate_mark_row(law, flow, &source, i, mark, dt, |next| {
+                    self.immediate_mark_row(law, flow, &source, i, mark, dt, |next, _| {
                         emit(next, None)
                     })?;
                 }
@@ -4484,7 +4484,7 @@ impl Model {
         i: usize,
         mark: &MarkedObservation,
         scale: f64,
-        mut emit: impl FnMut(JointBranch) -> Result<()>,
+        mut emit: impl FnMut(JointBranch, f64) -> Result<()>,
     ) -> Result<()> {
         if !self.joint_mark_enabled(law, source, flow, &mark.label)? {
             return Ok(());
@@ -4506,7 +4506,7 @@ impl Model {
             let delta = wealth.at(&source.state.coordinates)?;
             next.add_accrued_wealth(delta)?;
             next.physical_path_reset(law, source, &mark.reset, wealth, delta, None)?;
-            emit(next)?;
+            emit(next, delta)?;
         }
         Ok(())
     }
@@ -4517,7 +4517,7 @@ impl Model {
         branch: &JointBranch,
         flow: &str,
         received: Option<(&str, &[(usize, f64)])>,
-        mut emit: impl FnMut(&str, JointBranch) -> Result<()>,
+        mut emit: impl FnMut(&str, JointBranch, f64) -> Result<()>,
     ) -> Result<()> {
         let f = self.joint_flow(&branch.state, flow)?;
         for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
@@ -4544,8 +4544,8 @@ impl Model {
                 if received.is_some_and(|(_, payload)| !matches_reset_payload(mark, payload)) {
                     continue;
                 }
-                self.immediate_mark_row(law, flow, &source, i, mark, 1.0, |next| {
-                    emit(label, next)
+                self.immediate_mark_row(law, flow, &source, i, mark, 1.0, |next, delta| {
+                    emit(label, next, delta)
                 })?;
             }
         }
@@ -4711,7 +4711,7 @@ impl Model {
                             branch,
                             flow,
                             Some((label, reset_payload)),
-                            |_, next| emit(next),
+                            |_, next, _| emit(next),
                         )?;
                     }
                 }
@@ -6091,7 +6091,7 @@ impl JointKernel<'_> {
                 }
             }
             self.model
-                .immediate_emissions(self.law, branch, flow, None, |label, next| {
+                .immediate_emissions(self.law, branch, flow, None, |label, next, _| {
                     groups
                         .entry(format!("other:{label}"))
                         .or_default()
@@ -7254,7 +7254,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v45-hybrid-marked-destinations",
+            "joint-source-theta-receipt-law-v46-marked-jump-wealth",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

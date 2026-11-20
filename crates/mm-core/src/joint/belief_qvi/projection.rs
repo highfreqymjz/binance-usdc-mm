@@ -9,6 +9,18 @@ pub(super) const VERSION: &str = "joint-grid-support-projection-v5-conditional-p
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
+/// Add a signed first moment without making probability certification depend
+/// on a finite payoff. A zero-weight path needs no payoff bound.
+pub(super) fn add_weighted_moment(
+    sum: &mut Option<Interval>,
+    weight: Interval,
+    value: Option<Interval>,
+) {
+    if weight.upper != 0.0 {
+        *sum = sum.and_then(|s| s.add(weight.mul(value?).ok()?).ok());
+    }
+}
+
 /// The evidence reference measure determines the units of every weight.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +29,8 @@ pub enum FspEvidence {
     Mark {
         label: String,
         conditional_intensity: Interval,
+        /// Signed packet-jump wealth times density (money atoms per second).
+        jump_wealth_density: Option<Interval>,
     },
 }
 
@@ -189,8 +203,12 @@ impl FilteredFspEnclosure {
             FspEvidence::Mark {
                 label,
                 conditional_intensity,
+                jump_wealth_density,
             } => {
                 conditional_intensity.validate()?;
+                if let Some(moment) = jump_wealth_density {
+                    moment.validate()?;
+                }
                 if label.is_empty() || conditional_intensity.lower <= 0.0 {
                     return Err("invalid marked FSP intensity".into());
                 }
@@ -370,6 +388,26 @@ impl Default for JointOperatorError {
 }
 
 impl JointOperatorError {
+    /// Conditional expected increment at the actual packet reset only. This
+    /// is already included in accrued wealth; never add it to that total.
+    pub fn marked_jump_wealth(&self) -> Result<Option<Interval>> {
+        let (moment, density) = if let Some(proof) = &self.filtered_fsp
+            && let FspEvidence::Mark {
+                jump_wealth_density,
+                ..
+            } = proof.evidence
+        {
+            (jump_wealth_density, proof.normalizer)
+        } else if let Some(packet) = &self.marked_packet_density {
+            (packet.jump_wealth_density, packet.per_second)
+        } else {
+            return Ok(None);
+        };
+        if density.lower <= 0.0 {
+            return Ok(None);
+        }
+        moment.map(|m| m.div_positive(density)).transpose()
+    }
     /// Conditional marginal after this identified mark, from the retained
     /// FSP endpoint law or the hybrid path partition. No continuation claim.
     pub fn marked_destination_probability(
