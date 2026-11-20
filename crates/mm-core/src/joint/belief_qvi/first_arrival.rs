@@ -73,6 +73,124 @@ pub struct MarkedPacketDensity {
     pub origin_seconds: f64,
     pub duration_seconds: Interval,
     pub per_second: Interval,
+    /// (post-receipt physical catalog mode, post-receipt theta, joint density).
+    pub destinations: Vec<(usize, usize, Interval)>,
+    pub unresolved_upper_per_second: f64,
+}
+
+impl MarkedPacketDensity {
+    /// Probability of a union of destination strata after this same packet.
+    /// This is a marginal, not an endpoint measure for the next filter step.
+    pub fn destination_probability(
+        &self,
+        mut includes: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Interval> {
+        self.validate()?;
+        if self.per_second.lower <= 0.0 {
+            return Err("packet posterior needs positive evidence".into());
+        }
+        let zero = Interval::point(0.0);
+        let mut yes = zero;
+        let mut no = zero;
+        for &(m, j, d) in &self.destinations {
+            let sum = if includes(m, j) { &mut yes } else { &mut no };
+            *sum = sum.add(d)?;
+        }
+        let tail = Interval {
+            lower: 0.0,
+            upper: self.unresolved_upper_per_second,
+        };
+        let event = yes.add(tail)?.div_positive(self.per_second)?;
+        let complement = Interval::point(1.0).sub(no.add(tail)?.div_positive(self.per_second)?)?;
+        intersect_probability(Interval {
+            lower: event.lower.max(complement.lower),
+            upper: event.upper.min(complement.upper),
+        })
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        self.duration_seconds.validate()?;
+        self.per_second.validate()?;
+        if self.label.is_empty()
+            || !self.origin_seconds.is_finite()
+            || self.duration_seconds.lower < 0.0
+            || self.per_second.lower < 0.0
+            || !self.unresolved_upper_per_second.is_finite()
+            || self.unresolved_upper_per_second < 0.0
+        {
+            return Err("invalid marked packet units or time".into());
+        }
+        let mut total = Interval {
+            lower: 0.0,
+            upper: self.unresolved_upper_per_second,
+        };
+        let mut previous = None;
+        for &(m, j, d) in &self.destinations {
+            if d.lower < 0.0 || previous.is_some_and(|k| k >= (m, j)) {
+                return Err("invalid marked destination stratum".into());
+            }
+            previous = Some((m, j));
+            total = total.add(d)?;
+        }
+        if total.lower > self.per_second.upper || total.upper < self.per_second.lower {
+            return Err("marked destination mass disagrees with packet density".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PacketPartition {
+    cells: std::collections::BTreeMap<(usize, usize), Interval>,
+    unresolved: f64,
+}
+impl PacketPartition {
+    fn add(&mut self, key: (usize, usize), d: Interval, capacity: usize) -> Result<()> {
+        if d.upper == 0.0 {
+            return Ok(());
+        }
+        let d = Interval {
+            lower: d.lower.max(0.0),
+            ..d
+        };
+        if self.cells.len() >= capacity && !self.cells.contains_key(&key) {
+            return self.omit(d);
+        }
+        let value = self.cells.entry(key).or_insert(Interval::point(0.0));
+        *value = value.add(d)?;
+        value.lower = value.lower.max(0.0);
+        Ok(())
+    }
+    fn omit(&mut self, d: Interval) -> Result<()> {
+        self.unresolved = Interval::point(self.unresolved)
+            .add(Interval::point(d.upper))?
+            .upper;
+        Ok(())
+    }
+    fn finish(
+        self,
+        packet: &super::JointObservation,
+        label: &str,
+        origin_seconds: f64,
+        duration_seconds: Interval,
+        per_second: Interval,
+    ) -> Result<MarkedPacketDensity> {
+        let d = MarkedPacketDensity {
+            packet: packet.identity().ok_or("missing receipt identity")?.clone(),
+            label: label.into(),
+            origin_seconds,
+            duration_seconds,
+            per_second,
+            destinations: self
+                .cells
+                .into_iter()
+                .map(|((m, j), v)| (m, j, v))
+                .collect(),
+            unresolved_upper_per_second: self.unresolved,
+        };
+        d.validate()?;
+        Ok(d)
+    }
 }
 impl MarkedBoundaryEvidence {
     pub fn conditional_probability(&self) -> Result<Interval> {
@@ -517,19 +635,16 @@ impl JointKernel<'_> {
         payload: &[(usize, f64)],
     ) -> Result<MarkedPacketDensity> {
         let (label, weight) = self.receipt_weight(prior, flow, observation, payload)?;
-        let (_, per_second) =
-            self.pdmp_weighted_path(prior, flow, duration, None, Some(weight), &mut [])?;
-        per_second.validate()?;
-        Ok(MarkedPacketDensity {
-            packet: observation
-                .identity()
-                .ok_or("missing receipt identity")?
-                .clone(),
-            label: label.to_owned(),
-            origin_seconds: prior.time,
-            duration_seconds: duration,
-            per_second,
-        })
+        let mut partition = PacketPartition::default();
+        let (_, density) = self.pdmp_weighted_path(
+            prior,
+            flow,
+            duration,
+            None,
+            Some((weight, &mut partition)),
+            &mut [],
+        )?;
+        partition.finish(observation, label, prior.time, duration, density)
     }
 
     pub(super) fn boundary_at_receipt(
@@ -540,7 +655,7 @@ impl JointKernel<'_> {
         observation: &super::JointObservation,
         payload: &[(usize, f64)],
         query: PathQuery,
-    ) -> Result<MarkedBoundaryEvidence> {
+    ) -> Result<(MarkedBoundaryEvidence, MarkedPacketDensity)> {
         let identity = observation
             .identity()
             .ok_or("boundary query requires an identified receipt")?;
@@ -565,8 +680,15 @@ impl JointKernel<'_> {
         if self.law.maximum_observations >= 3 && mid > 0.0 && mid < duration.lower {
             knots.push((mid, Interval::point(0.0)));
         }
-        let (hit_and_receipt_density, receipt_density) =
-            self.pdmp_weighted_path(prior, flow, duration, Some(query), Some(weight), &mut knots)?;
+        let mut partition = PacketPartition::default();
+        let (hit_and_receipt_density, receipt_density) = self.pdmp_weighted_path(
+            prior,
+            flow,
+            duration,
+            Some(query),
+            Some((weight, &mut partition)),
+            &mut knots,
+        )?;
         if receipt_density.lower <= 0.0 {
             return Err("marked boundary lacks a positive evidence density lower bound".into());
         }
@@ -594,7 +716,10 @@ impl JointKernel<'_> {
             receipt_density,
         };
         evidence.conditional_probability()?;
-        Ok(evidence)
+        Ok((
+            evidence,
+            partition.finish(observation, label, prior.time, duration, receipt_density)?,
+        ))
     }
 
     fn pdmp_weighted_path(
@@ -603,10 +728,11 @@ impl JointKernel<'_> {
         flow: &str,
         duration: Interval,
         query: Option<PathQuery>,
-        mark_weight: Option<ReceiptWeight<'_>>,
+        mut marked: Option<(ReceiptWeight<'_>, &mut PacketPartition)>,
         earlier: &mut [(f64, Interval)],
     ) -> Result<(Interval, Interval)> {
         use super::enclosure::FieldEnclosure;
+        let mark_weight = marked.as_ref().map(|v| v.0);
         duration.validate()?;
         if duration.lower < 0.0 {
             return Err("negative path horizon".into());
@@ -719,7 +845,10 @@ impl JointKernel<'_> {
                 let start = endpoint(0.0)?;
                 let end = endpoint(dt)?;
                 let tube = hull(&start, &end);
-                let rates = |tube: &[Interval]| -> Result<(Interval, Interval, Interval)> {
+                let mut row = PacketPartition::default();
+                let rates = |tube: &[Interval],
+                             mut end_row: Option<&mut PacketPartition>|
+                 -> Result<(Interval, Interval, Interval)> {
                     let rate = |field: &Affine| -> Result<Interval> {
                         match field.enclose_with_unbounded_axes(tube, &gaussian_axes)? {
                         FieldEnclosure::Known(r) if r.lower >= 0.0 => Ok(r),
@@ -765,7 +894,7 @@ impl JointKernel<'_> {
                         } else {
                             &mut receipt
                         };
-                        for field in &mark.kernel[i] {
+                        for (j, field) in mark.kernel[i].iter().enumerate() {
                             let mut r = rate(field)?;
                             if variable_guard {
                                 r.lower = 0.0;
@@ -778,6 +907,9 @@ impl JointKernel<'_> {
                                 && super::matches_reset_payload(mark, payload)
                             {
                                 selected_rate = selected_rate.add(r)?;
+                                if let Some(row) = end_row.as_deref_mut() {
+                                    row.add((mark.reset.mode, j), r, self.law.maximum_branches)?;
+                                }
                             }
                         }
                     }
@@ -825,8 +957,8 @@ impl JointKernel<'_> {
                         && start != end
                     {
                         let middle = endpoint(mid)?;
-                        let (h0, r0, _) = rates(&hull(&start, &middle))?;
-                        let (h1, r1, selected) = rates(&hull(&middle, &end))?;
+                        let (h0, r0, _) = rates(&hull(&start, &middle), None)?;
+                        let (h1, r1, selected) = rates(&hull(&middle, &end), Some(&mut row))?;
                         let left = Interval::point(mid);
                         let right = duration.sub(left)?;
                         (
@@ -835,7 +967,7 @@ impl JointKernel<'_> {
                             selected,
                         )
                     } else {
-                        let (h, r, selected) = rates(&tube)?;
+                        let (h, r, selected) = rates(&tube, Some(&mut row))?;
                         (h.mul(duration)?, r.mul(duration)?, selected)
                     };
                 let mut quiet = stopped_clock(hidden_integral.add(receipt_integral)?, 1.0)?.0;
@@ -847,8 +979,19 @@ impl JointKernel<'_> {
                     ))?
                 };
                 if let Some(ReceiptWeight::Delivery { packet, .. }) = mark_weight {
-                    packet.visit_rates(self.law, &point, i, z, |_, r| {
+                    packet.visit_rates(self.law, &point, i, z, |owner, r| {
                         selected_rate = selected_rate.add(r)?;
+                        if r.upper > 0.0 {
+                            // Only a terminal private receipt can change the
+                            // catalog mode. Anonymous PGF roots need not be rebuilt.
+                            let mode = match owner {
+                                super::delivery_evidence::DeliveryOwner::Private(_, _, true) => {
+                                    owner.exact_destination(self.law, &point)?.state.mode
+                                }
+                                _ => point.state.mode,
+                            };
+                            row.add((mode, i), r, self.law.maximum_branches)?;
+                        }
                         Ok(())
                     })?;
                 }
@@ -936,6 +1079,16 @@ impl JointKernel<'_> {
                     silence
                 };
                 silence_sum = silence_sum.add(mass.mul(evidence)?)?;
+                if let Some((_, destination)) = marked.as_mut() {
+                    let scale = mass.mul(quiet)?;
+                    for (key, rate) in row.cells {
+                        destination.add(key, scale.mul(rate)?, self.law.maximum_branches)?;
+                    }
+                    destination.omit(
+                        mass.mul(unresolved)?
+                            .add(scale.mul(Interval::point(row.unresolved))?)?,
+                    )?;
+                }
                 let motion = |axis: usize, time: Interval| -> Result<DiffusionMotion> {
                     // The affine path domain has constant additive variances.
                     let mut variance = Interval::point(f.variance[axis].intercept);

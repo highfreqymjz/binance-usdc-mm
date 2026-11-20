@@ -681,7 +681,10 @@ impl JointKernel<'_> {
                             silent_through_horizon: true,
                         },
                     ) {
-                        Ok(proof) => operator_error.account_limit_at_receipt = Some(proof),
+                        Ok((proof, packet)) => {
+                            operator_error.account_limit_at_receipt = Some(proof);
+                            operator_error.marked_packet_density = Some(packet);
+                        }
                         Err(reason) => {
                             operator_error = operator_error
                                 .with_unknown_reason(format!("marked account boundary: {reason}"))
@@ -732,7 +735,10 @@ impl JointKernel<'_> {
                             silent_through_horizon: true,
                         },
                     ) {
-                        Ok(proof) => operator_error.nonpositive_mark_at_receipt = Some(proof),
+                        Ok((proof, packet)) => {
+                            operator_error.nonpositive_mark_at_receipt = Some(proof);
+                            operator_error.marked_packet_density = Some(packet);
+                        }
                         Err(reason) => {
                             operator_error = operator_error
                                 .with_unknown_reason(format!("marked boundary: {reason}"))

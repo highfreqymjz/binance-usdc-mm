@@ -261,7 +261,7 @@ pub struct JointOperatorError {
     /// packet density, per receive-time second, not a probability.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marked_density_error_per_second: Option<f64>,
-    /// Hybrid evidence when no stopped boundary query supplies the density.
+    /// Hybrid whole-packet evidence with a marginal over post-receipt mode and theta.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marked_packet_density: Option<first_arrival::MarkedPacketDensity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,6 +370,38 @@ impl Default for JointOperatorError {
 }
 
 impl JointOperatorError {
+    /// Conditional marginal after this identified mark, from the retained
+    /// FSP endpoint law or the hybrid path partition. No continuation claim.
+    pub fn marked_destination_probability(
+        &self,
+        mut includes: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Interval>> {
+        if let Some(proof) = &self.filtered_fsp
+            && matches!(proof.evidence, FspEvidence::Mark { .. })
+        {
+            return proof
+                .component_probability(|atom| {
+                    let mut total = Interval::point(0.0);
+                    let mut selected = total;
+                    for (i, &weight) in atom.theta.masses.iter().enumerate() {
+                        if weight < 0.0 {
+                            return Err("negative FSP theta weight".into());
+                        }
+                        let w = Interval::point(weight);
+                        total = total.add(w)?;
+                        if includes(atom.state.mode, i) {
+                            selected = selected.add(w)?;
+                        }
+                    }
+                    cme_fsp::probability(selected.div_positive(total)?)
+                })
+                .map(Some);
+        }
+        self.marked_packet_density
+            .as_ref()
+            .map(|p| p.destination_probability(includes))
+            .transpose()
+    }
     pub fn marked_density(&self) -> Option<Interval> {
         if let Some(proof) = &self.filtered_fsp
             && matches!(proof.evidence, FspEvidence::Mark { .. })
@@ -463,16 +495,29 @@ impl JointOperatorError {
             return Err("invalid marked density error or missing marked measure".into());
         }
         if let Some(p) = &self.marked_packet_density {
-            p.duration_seconds.validate()?;
-            p.per_second.validate()?;
-            if !p.origin_seconds.is_finite()
-                || p.duration_seconds.lower < 0.0
-                || p.per_second.lower < 0.0
-                || p.label.is_empty()
-                || self.nonpositive_mark_given_silence.is_some()
+            p.validate()?;
+            if self.nonpositive_mark_given_silence.is_some()
                 || self.account_limit_given_silence.is_some()
             {
                 return Err("invalid hybrid marked packet density".into());
+            }
+            for b in [
+                &self.account_limit_at_receipt,
+                &self.nonpositive_mark_at_receipt,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if b.packet != p.packet
+                    || b.label != p.label
+                    || b.duration_seconds != p.duration_seconds
+                    || b.hit_by_given_receipt.origin_seconds != p.origin_seconds
+                    || b.receipt_density != p.per_second
+                {
+                    return Err(
+                        "marked destination and boundary refer to different packet evidence".into(),
+                    );
+                }
             }
         }
         if (self.account_limit_given_silence.is_some()
