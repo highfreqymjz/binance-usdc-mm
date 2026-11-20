@@ -744,6 +744,10 @@ impl Session {
                     })?;
                 }
             }
+            if now_ns >= engine.state().risk_send_deadline_ns()? {
+                *self.shadow_proposal.borrow_mut() = None;
+                return Ok(());
+            }
             let id = engine
                 .state()
                 .commands

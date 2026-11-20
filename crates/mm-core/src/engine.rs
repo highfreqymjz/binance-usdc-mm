@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 59;
+pub const STATE_VERSION: u32 = 60;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -232,6 +232,15 @@ impl ExitTier {
         }
     }
 }
+/// The exact approved g intervention selected for this durable exit prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisposalBinding {
+    pub kernel_version: String,
+    pub policy_hash: String,
+    pub action_id: String,
+    pub deadline_ns: u64,
+}
 /// The emergency the kernel derived, with the reasons that selected its tier
 /// and whatever inventory the accompanying plan leaves in place.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +251,8 @@ pub struct SafeExit {
     pub residual_position: i64,
     /// Why the residual is not being reduced now; None when it is zero.
     pub residual_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposal: Option<DisposalBinding>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
@@ -2800,6 +2811,33 @@ impl State {
         now_ns: u64,
         first_command_id: u64,
     ) -> Result<Option<(SafeExit, Plan)>> {
+        let Some((mut exit, fallback)) = self.protective_exit_plan(now_ns, first_command_id)? else {
+            return Ok(None);
+        };
+        // Use release g at scheduled expiry only. Match the entire fallback
+        // bundle here, including cancel generations, integer quantities and
+        // limits, so model support can never weaken Core's protection.
+        if exit.reasons.iter().map(String::as_str).eq(["session_expired"])
+            && !fallback.commands.is_empty()
+            && self.check_model_available().is_ok()
+            && let Some(artifact) = &self.continuous
+            && self.check_artifact_contract(artifact).is_ok()
+            && let Ok((binding, planned)) = artifact.disposal_plan(self, now_ns)
+            && let Ok(planned_hash) = crate::joint::controller::fingerprint(&planned)
+            && let Ok(fallback_hash) = crate::joint::controller::fingerprint(&fallback)
+            && planned_hash == fallback_hash
+        {
+            exit.disposal = Some(binding);
+            return Ok(Some((exit, planned)));
+        }
+        Ok(Some((exit, fallback)))
+    }
+
+    fn protective_exit_plan(
+        &self,
+        now_ns: u64,
+        first_command_id: u64,
+    ) -> Result<Option<(SafeExit, Plan)>> {
         let mut reasons: Vec<String> = self
             .halted
             .iter()
@@ -2844,6 +2882,7 @@ impl State {
             reasons,
             residual_position: position,
             residual_reason: None,
+            disposal: None,
         };
         if position == 0 {
             return Ok(Some((exit, Plan { commands })));
@@ -3074,7 +3113,8 @@ impl State {
                     | Event::ReactivateContinuous { .. }
                     | Event::ReplaceObservedModel { .. }
             )
-            || matches!(event, Event::EvidenceApplied { joint: Some(_), .. });
+            || matches!(event, Event::EvidenceApplied { joint: Some(_), .. })
+            || matches!(event, Event::SafeExit { exit, .. } if exit.disposal.is_some());
         if filtered
             && self.model_fault.is_none()
             && self.model_unavailable.is_none()
@@ -4660,16 +4700,36 @@ impl State {
                 expires_ns,
             } => {
                 let first = plan.commands.first().ok_or("empty safe-exit plan")?.id;
-                let (expected, derived) = self
-                    .exit_plan(*now_ns, first)?
-                    .ok_or("no emergency is latched")?;
+                let expected_exit = if exit.disposal.is_some() {
+                    self.exit_plan(*now_ns, first)?
+                } else {
+                    self.protective_exit_plan(*now_ns, first)?
+                };
+                let (expected, derived) = expected_exit.ok_or("no emergency is latched")?;
                 if expected != *exit
                     || crate::joint::controller::fingerprint(&derived)?
                         != crate::joint::controller::fingerprint(plan)?
                 {
                     return Err("safe-exit plan differs from the kernel derivation".into());
                 }
-                self.prepare(plan, *now_ns, *expires_ns)?;
+                let deadline = exit.disposal.as_ref()
+                    .map_or(*expires_ns, |binding| (*expires_ns).min(binding.deadline_ns));
+                if exit.disposal.is_none() {
+                    self.interrupt_observation("protective exit has no verified joint intervention")?;
+                }
+                self.prepare(plan, *now_ns, deadline)?;
+                if let Some(binding) = &exit.disposal {
+                    let choice = crate::joint::qvi::Choice::Intervene(binding.action_id.clone());
+                    self.apply_joint_choice(&choice)?;
+                    let artifact = self.continuous.as_ref().ok_or("disposal artifact missing")?;
+                    let posterior = self.continuous_joint.as_ref().ok_or("disposal posterior missing")?;
+                    let information = artifact.model.known_projection(posterior)?;
+                    self.continuous_resources = artifact.model.risk_budgets.iter()
+                        .map(|budget| information.coordinates[budget.axis]).collect();
+                    self.continuous_state = Some(information);
+                    self.continuous_flow = Some(artifact.baseline_action.clone());
+                    self.last_continuous = None;
+                }
             }
             Event::RequestCounters { time, counters } => {
                 self.requests.budget.reconcile(*time, counters)?
@@ -6522,6 +6582,13 @@ impl Engine {
                 | Event::Fill { .. } | Event::Cash { .. }
                     if context.continuous_joint.is_some() => {
                     Err("refilter history contains an unframed account/order observation".into())
+                }
+                Event::SafeExit { exit, .. } if exit.disposal.is_some() => {
+                    // Rebind the recorded intervention against the candidate
+                    // posterior and the exact historical Core prefix.
+                    context.apply_inner(event)?;
+                    *filter = context;
+                    Ok(())
                 }
                 Event::Prepare { .. } | Event::SafeExit { .. } => {
                     Err("refilter history contains a safety action without a joint intervention contract".into())

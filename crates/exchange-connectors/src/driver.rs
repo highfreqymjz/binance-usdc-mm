@@ -657,7 +657,7 @@ impl Driver {
     /// Journals the kernel-derived emergency step, if it has commands. A
     /// refused step (e.g. command capacity held by UNKNOWN intents) is left
     /// for recovery to unblock; it must not stop the service mid-exit.
-    fn plan_exit(&mut self, engine: &mut Engine, now: u64) -> Result<bool> {
+    fn plan_exit(&mut self, engine: &mut Engine, now: u64, bound_only: bool) -> Result<bool> {
         let id = engine
             .state()
             .commands
@@ -670,17 +670,23 @@ impl Driver {
         let Some((exit, plan)) = engine.state().exit_plan(now, id)? else {
             return Ok(false);
         };
-        if plan.commands.is_empty() {
+        if plan.commands.is_empty() || (bound_only && exit.disposal.is_none()) {
             return Ok(false);
         }
+        let admission_ns = self.config.maximum_admission_ms
+            .checked_mul(1_000_000).ok_or("admission overflow")?;
         let expires_ns = now
-            .checked_add(
-                self.config
-                    .maximum_admission_ms
-                    .checked_mul(3_000_000)
-                    .ok_or("emergency TTL overflow")?,
-            )
+            .checked_add(admission_ns.checked_mul(3).ok_or("emergency TTL overflow")?)
             .ok_or("emergency deadline overflow")?;
+        if let Some(disposal) = &exit.disposal {
+            let timeout_ns = u64::try_from(self.client.timeout().as_nanos())
+                .map_err(|_| "timeout overflow")?;
+            let completion = self.clock.now_ns()?
+                .checked_add(admission_ns).and_then(|time| time.checked_add(timeout_ns));
+            if completion.is_none_or(|time| time >= expires_ns.min(disposal.deadline_ns)) {
+                return Ok(false);
+            }
+        }
         let commands = plan.commands.len();
         let tier = exit.tier;
         let residual = exit.residual_reason.clone();
@@ -696,6 +702,17 @@ impl Driver {
             self.note_emergency(engine, commands, tier, residual.as_deref());
         }
         Ok(applied)
+    }
+    /// The reactor supplies the same causal instant used by the drained
+    /// observation timer. Ordinary protection runs on the driver clock.
+    pub(crate) fn prepare_timed_disposal(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+        if self.bootstrapped()
+            && !self.mutation_inflight()
+            && engine.state().continuous.as_ref().is_some_and(|model| now_ns >= model.expires_ns)
+        {
+            self.plan_exit(engine, now_ns, true)?;
+        }
+        Ok(())
     }
     fn safe_exit(
         &mut self,
@@ -725,7 +742,7 @@ impl Driver {
                 term: self.term,
                 timestamp_ms: timestamp,
             };
-            self.dispatch = Some(crate::execution::AsyncDispatch::start(
+            match crate::execution::AsyncDispatch::start(
                 engine,
                 &session.binding,
                 command_id,
@@ -735,8 +752,18 @@ impl Driver {
                 &mut self.clock,
                 self.config.authority.clone(),
                 self.watchdog.clone(),
-            )?);
-            return Ok(Some(crate::session::Step::Progress));
+            ) {
+                Ok(dispatch) => {
+                    self.dispatch = Some(dispatch);
+                    return Ok(Some(crate::session::Step::Progress));
+                }
+                Err(reason) if budget_refused(&reason) || reason == crate::execution::WRITE_NOT_COVERED => {
+                    // The intent may expire while ingress or accounting catches
+                    // up. Continue serving recovery and the expiry path.
+                    return Ok(None);
+                }
+                Err(reason) => return Err(reason),
+            }
         }
         // An expired unsent safety command would otherwise keep its order
         // marked pending and hide it from the next emergency step.
@@ -750,7 +777,7 @@ impl Driver {
             return Ok(Some(crate::session::Step::Progress));
         }
         Ok(self
-            .plan_exit(engine, now)?
+            .plan_exit(engine, now, false)?
             .then_some(crate::session::Step::Progress))
     }
     /// Whether a due deadman renewal may be sent now: admitted at `now`, it
@@ -1576,6 +1603,11 @@ impl Driver {
                     self.watchdog.clone(),
                 ) {
                     Ok(dispatch) => self.dispatch = Some(dispatch),
+                    Err(reason) if !increases_risk && budget_refused(&reason) => {
+                        return Ok(crate::session::Step::NeedsEvidence(
+                            mm_core::engine::Work::WaitUntil { at_ns: now.saturating_add(WRITE_DEFER_NS) },
+                        ));
+                    }
                     Err(reason) => {
                         return defer_uncovered_write(reason).map(|wait| {
                             // Nothing was admitted or sent. The account
@@ -1605,7 +1637,7 @@ impl Driver {
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
-                self.plan_exit(engine, now)?;
+                self.plan_exit(engine, now, false)?;
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::FinishSession => {

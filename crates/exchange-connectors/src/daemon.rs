@@ -3257,6 +3257,9 @@ pub(crate) fn run_stoppable(
                 }
                 if buffered.is_none() && ceiling >= engine.state().clock_ns {
                     session.tick_model(&mut engine, ceiling)?;
+                    if let Some(driver) = &mut driver {
+                        driver.prepare_timed_disposal(&mut engine, ceiling)?;
+                    }
                 }
             }
             // Safety, leases, deadman, recovery and timeouts are served every

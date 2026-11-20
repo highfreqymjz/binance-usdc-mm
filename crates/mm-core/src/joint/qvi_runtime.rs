@@ -4,7 +4,7 @@ use super::{
         JointKernel, JointMarkWealth, JointObservation, JointObservationMap, JointPosterior,
         JointQuoteEdgeMap, Model,
     },
-    control::{Delivered, Plan},
+    control::{Action, Delivered, Plan},
     controller::{self, Identity},
     qvi::{self, SparseInformationModel},
 };
@@ -1933,6 +1933,79 @@ impl Artifact {
             &self.action_support,
         ))
     }
+    /// Compile the approved g at the live Core prefix. A scheduler clock
+    /// reading is not a receipt or a covered interval of silence.
+    pub(crate) fn disposal_plan(
+        &self,
+        state: &EngineState,
+        now_ns: u64,
+    ) -> Result<(crate::engine::DisposalBinding, Plan)> {
+        let contract = self.validate_joint_exit_contract(&self.joint)?;
+        let deadline_ns = self.model_deadline_ns(contract.dispose_until)?;
+        let policy_hash = self.approved_exit_policy_identity()?;
+        if now_ns < self.expires_ns
+            || now_ns >= deadline_ns
+            || state.config.mandate.exit_policy.as_deref() != Some(policy_hash.as_str())
+        {
+            return Err("outside approved disposal authority".into());
+        }
+        let prior = state
+            .continuous_joint
+            .as_ref()
+            .ok_or("disposal posterior unavailable")?;
+        let information = state
+            .continuous_state
+            .as_ref()
+            .ok_or("disposal projection unavailable")?;
+        if state.clock_ns != now_ns
+            || state.continuous_time != Some(prior.time)
+            || super::belief_qvi::model_instant_ns(self.time_origin_ns, prior.time)? != now_ns
+            || information.mode != prior.known_mode
+            || self.binding.mode_signatures.get(information.mode)
+                != Some(&self.execution_signature(state)?)
+            || !state.continuous_sources.as_ref().is_some_and(|sources| {
+                sources.source_sequences == state.source_sequences
+                    && sources.public_sources == state.public_sources
+            })
+        {
+            return Err("disposal projection differs from the authoritative timed execution prefix".into());
+        }
+        let policy = JointExitPolicy {
+            kernel: self.joint_kernel(&self.joint),
+            artifact: self,
+            contract,
+        };
+        let action = contract
+            .rules
+            .iter()
+            .find(|rule| rule.mode == information.mode)
+            .ok_or("fixed disposal lacks the observed mode")?;
+        policy.check_action(prior, &action.action_id)?;
+        let plan = self.compile_action_plan(information.mode, &action.action_id, information, state)?;
+        if plan.commands.is_empty() || Self::adds_risk(&plan) {
+            return Err("disposal does not provide an executable protective intervention".into());
+        }
+        let uses_limit = plan.commands.iter().any(|command| {
+            matches!(command.action, Action::Reduce { limit: Some(_), .. })
+        });
+        if uses_limit && !state.system_health.as_ref().is_some_and(|health| health.book.is_healthy(now_ns)) {
+            return Err("model disposal limit requires a fresh authoritative book".into());
+        }
+        let prepared = state.preview_plan(&plan, now_ns, deadline_ns)?;
+        let choice = qvi::Choice::Intervene(action.action_id.clone());
+        let posterior = self.apply_prepared_choice(&prepared, prior, &choice)?;
+        self.model.known_projection(&posterior)?;
+        Ok((
+            crate::engine::DisposalBinding {
+                kernel_version: self.current_joint_kernel_version()?,
+                policy_hash,
+                action_id: action.action_id.clone(),
+                deadline_ns,
+            },
+            plan,
+        ))
+    }
+
     fn validate_joint_exit_contract<'a>(
         &self,
         runtime: &'a JointRuntime,
@@ -2452,17 +2525,14 @@ impl Artifact {
             mode_signature(state)
         }
     }
-    /// Flow the next received evidence is conditioned on: that of the last
-    /// wait decision; after an intervention the released baseline (the
-    /// submitted commands are the whole action, nothing more is done until
-    /// the next decision); with no decision since the prior, the release's
-    /// `initial_flow`.
+    /// Use the flow persisted with the active posterior. Before a causal
+    /// prior has been installed, only the configured initial flow exists.
     pub fn evidence_flow(&self, state: &EngineState, initial_flow: &str) -> String {
-        match state.last_continuous.as_ref().map(|p| &p.decision.choice) {
-            Some(qvi::Choice::Wait(id)) => id.clone(),
-            Some(qvi::Choice::Intervene(_)) => self.baseline_action.clone(),
-            _ => initial_flow.to_owned(),
-        }
+        state
+            .continuous_flow
+            .as_deref()
+            .unwrap_or(initial_flow)
+            .to_owned()
     }
     /// Required explicit observation rules for every bound feature.
     pub fn observation_rules(&self) -> &[FeatureObservation] {
