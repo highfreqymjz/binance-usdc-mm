@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 50;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 51;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1061,6 +1061,17 @@ fn account_path_risk(
 }
 
 pub fn mode_signature(state: &EngineState) -> Result<String> {
+    execution_facts_signature(state, false)
+}
+/// A local send attempt preserves the decided physical exposure. Receipts,
+/// timeout, expiry and dependency release change the feedback state.
+pub fn feedback_execution_signature(state: &EngineState) -> Result<String> {
+    controller::fingerprint(&(
+        execution_facts_signature(state, true)?,
+        state.continuous_state.as_ref().map(|information| information.mode),
+    ))
+}
+fn execution_facts_signature(state: &EngineState, feedback: bool) -> Result<String> {
     let orders: Vec<_> = state
         .orders
         .iter()
@@ -1086,7 +1097,13 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
                 CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
             )
         })
-        .map(|(id, c)| (*id, c.status))
+        .map(|(id, c)| {
+            let status = match (feedback, c.status) {
+                (true, CommandStatus::Attempted) => CommandStatus::Prepared,
+                _ => c.status,
+            };
+            (*id, status)
+        })
         .collect();
     controller::fingerprint(&(
         state.ledger.position,

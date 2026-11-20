@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 75;
+pub const STATE_VERSION: u32 = 76;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -772,6 +772,9 @@ pub struct State {
     pub continuous: Option<Arc<crate::joint::qvi_runtime::Artifact>>,
     #[serde(deserialize_with = "required_option")]
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
+    /// Actual post-decision execution facts, retained with the WAL decision.
+    #[serde(deserialize_with = "required_option")]
+    pub last_continuous_execution_signature: Option<String>,
     #[serde(deserialize_with = "required_option")]
     pub last_action_assessment: Option<crate::joint::qvi_runtime::Proposal>,
     /// Durable cancel obligation retained across receipts and process restart.
@@ -1377,6 +1380,7 @@ impl State {
             system_health: None,
             continuous: None,
             last_continuous: None,
+            last_continuous_execution_signature: None,
             last_action_assessment: None,
             protective_cancel_ttl_ns: None,
             continuous_resources: Vec::new(),
@@ -2747,6 +2751,8 @@ impl State {
             intent.command.action,
             Action::Post { .. } | Action::Amend { .. }
         ) || proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
+            || self.last_continuous_execution_signature.as_ref()
+                != Some(&crate::joint::qvi_runtime::feedback_execution_signature(self)?)
             || latest.engine_sequence != proposal.engine_sequence
             || latest.readiness.candidate_hash != certificate.candidate_hash
             || proposal.feedback_candidate_hash()? != certificate.candidate_hash
@@ -3477,6 +3483,7 @@ impl State {
                 self.continuous = None;
                 self.joint_frame_coverage = None;
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.continuous_state = None;
                 self.continuous_joint = None;
                 self.continuous_time = None;
@@ -3625,6 +3632,7 @@ impl State {
             Event::ModelFault { reason } => {
                 self.model_fault = Some(reason.clone());
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
             }
@@ -3716,6 +3724,7 @@ impl State {
                 }
                 self.activate_ready(*now_ns)?;
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.model_outages = self
                     .model_outages
                     .checked_add(1)
@@ -3806,6 +3815,7 @@ impl State {
                     if let Err(reason) = checked {
                         self.model_fault = Some(reason);
                         self.last_continuous = None;
+                        self.last_continuous_execution_signature = None;
                         self.halted.insert("model_observation_unsupported".into());
                         self.safety.health = None;
                     }
@@ -4033,6 +4043,7 @@ impl State {
                 self.authority_faults
                     .insert(endpoint.clone(), reason.clone());
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
             }
             Event::AuthorityObservation(value) => {
                 if !matches!(
@@ -4389,6 +4400,7 @@ impl State {
                 self.continuous_likelihood = refiltered.likelihood.clone();
                 self.continuous_resources = resources;
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.retained_continuous = None;
                 self.model_unavailable = None;
             }
@@ -4653,6 +4665,7 @@ impl State {
                 self.retained_continuous = None;
                 self.model_unavailable = None;
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
             }
             Event::ContinuousDecision {
                 proposal,
@@ -4745,6 +4758,9 @@ impl State {
                         return Err("resolved decision cannot leave an active flow".into());
                     }
                 });
+                self.last_continuous_execution_signature = Some(
+                    crate::joint::qvi_runtime::feedback_execution_signature(self)?,
+                );
                 self.last_continuous = Some((**proposal).clone());
                 self.last_action_assessment = Some((**proposal).clone());
                 self.protective_cancel_ttl_ns = None;
@@ -4776,6 +4792,7 @@ impl State {
                 self.check_delivered(delivered, proposal.now_ns)?;
                 self.last_action_assessment = Some((**proposal).clone());
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.protective_cancel_ttl_ns = Some(
                     self.config
                         .safety_policy
@@ -4789,6 +4806,7 @@ impl State {
                 self.clock(*now_ns)?;
                 self.last_action_assessment = None;
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.protective_cancel_ttl_ns = Some(
                     self.config
                         .safety_policy
@@ -4809,6 +4827,7 @@ impl State {
                     .ok_or("cancel deadline overflow")?;
                 self.clock(*now_ns)?;
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
             }
             Event::DeadmanRequested { now_ns } => {
@@ -4946,6 +4965,7 @@ impl State {
                     self.continuous_state = Some(information);
                     self.continuous_flow = Some(artifact.baseline_action.clone());
                     self.last_continuous = None;
+                    self.last_continuous_execution_signature = None;
                 }
             }
             Event::RequestCounters { time, counters } => {
@@ -5080,6 +5100,7 @@ impl State {
                 self.continuous = None;
                 self.joint_frame_coverage = None;
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
             }
             Event::Attempt {
                 command_id,
@@ -5563,6 +5584,7 @@ impl State {
                     );
                 }
                 self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
                 self.continuous_sources = None;
                 self.continuous_state = None;
                 self.continuous_joint = None;
@@ -6663,6 +6685,7 @@ impl Engine {
         start.continuous_state = None;
         start.continuous_joint = None;
         start.last_continuous = None;
+        start.last_continuous_execution_signature = None;
         start.retained_continuous = None;
         start.continuous_likelihood = None;
         let prior_time = start.clock_ns;
@@ -6696,6 +6719,7 @@ impl Engine {
             context.continuous_likelihood = filter.continuous_likelihood.clone();
             context.continuous_resources = filter.continuous_resources.clone();
             context.last_continuous = None;
+            context.last_continuous_execution_signature = None;
             match event {
                 Event::ContinuousDecision {
                     proposal,
@@ -7861,13 +7885,14 @@ impl Engine {
             return renewal_work(&safety);
         }
         if let Some(artifact) = &self.state.continuous {
-            // A decision holds until its review, unless the execution mode it
-            // was taken for (after its own intervention) has since changed:
-            // an acknowledgement, fill or cancel is decided on at once.
+            // Receipts, quantity changes, timeout and dependency release require
+            // a fresh decision even when the model's mode number is unchanged.
             let at_ns = match &self.state.last_continuous {
                 Some(last)
-                    if self.state.continuous_state.as_ref().map(|s| s.mode)
-                        == Some(decided_mode(artifact, &last.decision)?) =>
+                    if self.state.last_continuous_execution_signature.as_ref()
+                        == Some(&crate::joint::qvi_runtime::feedback_execution_signature(
+                            &self.state,
+                        )?) =>
                 {
                     artifact.model_deadline_ns(last.decision.next_review)?
                 }
@@ -7887,21 +7912,6 @@ impl Engine {
 
 /// Execution mode a continuous decision leaves the posterior in: its own
 /// for a wait, the destination of its intervention.
-fn decided_mode(
-    artifact: &crate::joint::qvi_runtime::Artifact,
-    decision: &crate::joint::qvi::Decision,
-) -> Result<usize> {
-    match &decision.choice {
-        crate::joint::qvi::Choice::Intervene(id) => artifact
-            .model
-            .modes
-            .get(decision.state.mode)
-            .and_then(|m| m.interventions.iter().find(|i| &i.id == id))
-            .map(|i| i.reset.mode)
-            .ok_or_else(|| "decided intervention absent from the model".into()),
-        _ => Ok(decision.state.mode),
-    }
-}
 /// `RenewDeadman` when a renewal is due, else a wait until it is.
 fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
     if safety.renewal_due() {
