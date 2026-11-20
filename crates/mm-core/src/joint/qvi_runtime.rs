@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 56;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 57;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2320,7 +2320,13 @@ impl Artifact {
             mode: posterior.known_mode,
             coordinates: posterior.known_coordinates.clone(),
         };
-        self.transport_execution_likelihood(state, prior, posterior, None, |single| {
+        let support = state.continuous_likelihood.as_ref()
+            .and_then(|record| record.operator_error.filtered_fsp.as_ref())
+            .and_then(|proof| proof.command_support.as_ref());
+        let mapped_support = support.map(|support| {
+            support.prepared(&self.model, &self.joint.law, prior, posterior, choice)
+        }).transpose()?.flatten();
+        self.transport_execution_likelihood(state, prior, posterior, mapped_support, |single| {
             let mut next = self.apply_prepared_choice(state, single, choice)?;
             if next.known_mode != projection.mode {
                 return Err("prepared action FSP destination mode differs".into());

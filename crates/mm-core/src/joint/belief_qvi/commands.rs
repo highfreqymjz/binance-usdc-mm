@@ -629,17 +629,7 @@ impl JointBranch {
         Ok(())
     }
     pub(super) fn install_command_orders(&mut self, law: &JointLaw) -> Result<()> {
-        for (index, descriptor) in law.catalog[self.state.mode].commands.iter().enumerate() {
-            if let Some(slot) = command_slot(law, self.state.mode, order_ref(&descriptor.action))? {
-                if self.order_keys[slot].is_none() {
-                    self.order_keys[slot] = self.commands[index]
-                        .result
-                        .clone()
-                        .or_else(|| self.commands[index].target.clone());
-                }
-            }
-        }
-        Ok(())
+        install_command_orders(law, self.state.mode, &mut self.order_keys, &self.commands)
     }
     pub(super) fn transport_commands(
         &mut self,
@@ -811,16 +801,12 @@ impl Model {
             .iter()
             .map(|from| from.and_then(|i| prior.known_order_keys.get(i).cloned().flatten()))
             .collect();
-        for (index, descriptor) in law.catalog[next.known_mode].commands.iter().enumerate() {
-            if let Some(slot) = command_slot(law, next.known_mode, descriptor.action.order())? {
-                if next.known_order_keys[slot].is_none() {
-                    next.known_order_keys[slot] = next.known_commands[index]
-                        .result
-                        .clone()
-                        .or_else(|| next.known_commands[index].target.clone());
-                }
-            }
-        }
+        install_command_orders(
+            law,
+            next.known_mode,
+            &mut next.known_order_keys,
+            &next.known_commands,
+        )?;
         self.validate_joint(law, &next)?;
         Ok(next)
     }
@@ -940,304 +926,20 @@ impl JointBranch {
         known_coordinates: &[f64],
         new_indices: &[usize],
     ) -> Result<()> {
-        use super::super::parametric::{CatalogCommand, CatalogTransport, SideState};
-        use crate::engine::CommandStatus;
         let source = self.clone();
-        let source_catalog = &law.catalog[source.state.mode];
-        let known_destination = known_action.reset.mode;
-        if known_action.wealth.intercept != 0.0
-            || known_action.wealth.coefficients.iter().any(|v| *v != 0.0)
-            || !known_action.wealth.nonlinear.is_empty()
-        {
-            return Err("command submission requires zero instantaneous wealth".into());
-        }
-        let mut price_axes = BTreeSet::new();
-        for mode in [known_before.known_mode, known_destination] {
-            for field in law.order_price_fields[mode]
-                .iter()
-                .chain(law.command_price_fields[mode].iter().flatten())
-            {
-                if field.intercept != 0.0 || !field.nonlinear.is_empty() {
-                    return Err("common command prices require explicit coordinate fields".into());
-                }
-                let axes = field
-                    .coefficients
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| **v != 0.0)
-                    .collect::<Vec<_>>();
-                if axes.len() > 1 || axes.first().is_some_and(|(_, v)| **v != 1.0) {
-                    return Err("common command price field is not a single coordinate".into());
-                }
-                if let Some((axis, _)) = axes.first() {
-                    price_axes.insert(*axis);
-                }
-            }
-        }
-        let count = u64::try_from(new_indices.len()).map_err(|_| "command count overflow")?;
-        for axis in 0..model.dimension {
-            let row = known_action.reset.couplings.get(axis);
-            let coupled = row.is_some_and(|row| row.iter().any(|v| *v != 0.0));
-            if law.request_headroom_axis == Some(axis) {
-                if price_axes.contains(&axis)
-                    || known_action.reset.scale[axis] != 1.0
-                    || known_action.reset.shift[axis] != -(count as f64)
-                    || coupled
-                {
-                    return Err(
-                        "common command reset must debit exactly one request unit per command"
-                            .into(),
-                    );
-                }
-            } else if !price_axes.contains(&axis)
-                && (known_action.reset.scale[axis] != 1.0
-                    || known_action.reset.shift[axis] != 0.0
-                    || coupled)
-            {
-                return Err("command submission changes an undeclared economic coordinate".into());
-            }
-        }
-        if law.catalog[known_destination].inventory_lots
-            != law.catalog[known_before.known_mode].inventory_lots
-        {
-            return Err("command submission changes known inventory".into());
-        }
-        if model.modes[known_before.known_mode]
-            .resource_rank
-            .checked_sub(model.modes[known_destination].resource_rank)
-            != Some(count)
-        {
-            return Err("known command bundle resource consumption differs from its length".into());
-        }
-        let rank = model.modes[source.state.mode]
-            .resource_rank
-            .checked_sub(count)
-            .ok_or("physical command bundle exhausts resource rank")?;
-        // Each physical branch resolves the same stable identity independently.
-        // The stored generation is a signed reference base, not slot rank.
-        let mut references: Vec<(JointOrderIdentity, CatalogOrderRef, i128)> = Vec::new();
-        for (slot, order) in source.order_keys.iter().enumerate() {
-            let Some(order) = order else { continue };
-            if !matches!(source_catalog.sides[slot].1, SideState::Order { .. }) {
-                continue;
-            }
-            let side = source_catalog.sides[slot].0;
-            let index = source_catalog.sides[..slot]
-                .iter()
-                .filter(|(s, state)| *s == side && matches!(state, SideState::Order { .. }))
-                .count();
-            references.push((
-                order.key.clone(),
-                CatalogOrderRef::Active { side, index },
-                i128::from(order_generation(&order.key)),
-            ));
-        }
-        for (index, command) in source.commands.iter().enumerate() {
-            let descriptor = &source_catalog.commands[index].action;
-            let order = command
-                .target
-                .as_ref()
-                .or(command.result.as_ref())
-                .ok_or("physical command has no order family")?;
-            let offset = match descriptor {
-                CatalogCommandAction::Cancel {
-                    generation_offset, ..
-                }
-                | CatalogCommandAction::Amend {
-                    generation_offset, ..
-                } => *generation_offset,
-                _ => 0,
-            };
-            let base = i128::from(order_generation(&order.key)) - i128::from(offset);
-            if let Some((_, _, old_base)) = references
-                .iter_mut()
-                .find(|(key, _, _)| same_order_family(key, &order.key))
-            {
-                *old_base = base;
-            } else {
-                references.push((order.key.clone(), descriptor.order().clone(), base));
-            }
-        }
-        let mut absent = references
-            .iter()
-            .filter_map(|(_, r, _)| match r {
-                CatalogOrderRef::Absent { index } => Some(index + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let mut appended: Vec<CatalogCommand> = Vec::new();
-        let mut new_prices = Vec::new();
-        for (ordinal, index) in new_indices.iter().enumerate() {
-            let mut descriptor = law.catalog[known_destination].commands[*index].clone();
-            let binding = known_commands
-                .get(*index)
-                .ok_or("known new command binding absent")?;
-            let order = binding
-                .target
-                .as_ref()
-                .or(binding.result.as_ref())
-                .ok_or("new command has no stable order family")?;
-            let existing = references
-                .iter()
-                .find(|(key, _, _)| same_order_family(key, &order.key))
-                .cloned();
-            let (_, reference, base) = if let Some(existing) = existing {
-                existing
-            } else {
-                let side = descriptor.action.side();
-                let reference = if matches!(
-                    descriptor.action,
-                    CatalogCommandAction::Post { .. } | CatalogCommandAction::Reduce { .. }
-                ) && descriptor.status == CommandStatus::Prepared
-                {
-                    let rank = source_catalog
-                        .sides
-                        .iter()
-                        .filter(|(s, state)| *s == side && matches!(state, SideState::Order { .. }))
-                        .count()
-                        + appended
-                            .iter()
-                            .filter(|c| {
-                                c.status == CommandStatus::Prepared
-                                    && c.action.side() == side
-                                    && matches!(
-                                        c.action,
-                                        CatalogCommandAction::Post { .. }
-                                            | CatalogCommandAction::Reduce { .. }
-                                    )
-                            })
-                            .count();
-                    CatalogOrderRef::Active { side, index: rank }
-                } else {
-                    let index = absent;
-                    absent = absent.checked_add(1).ok_or("absent order index overflow")?;
-                    CatalogOrderRef::Absent { index }
-                };
-                let entry = (
-                    order.key.clone(),
-                    reference,
-                    i128::from(order_generation(&order.key)),
-                );
-                references.push(entry.clone());
-                entry
-            };
-            *command_reference_mut(&mut descriptor.action) = reference;
-            match &mut descriptor.action {
-                CatalogCommandAction::Cancel {
-                    generation_offset, ..
-                } => {
-                    *generation_offset = i64::try_from(
-                        i128::from(order_generation(
-                            &binding.target.as_ref().ok_or("cancel target absent")?.key,
-                        )) - base,
-                    )
-                    .map_err(|_| "cancel generation offset overflow")?
-                }
-                CatalogCommandAction::Amend {
-                    generation_offset,
-                    new_generation_offset,
-                    ..
-                } => {
-                    *generation_offset = i64::try_from(
-                        i128::from(order_generation(
-                            &binding.target.as_ref().ok_or("amend target absent")?.key,
-                        )) - base,
-                    )
-                    .map_err(|_| "amend generation offset overflow")?;
-                    *new_generation_offset = i64::try_from(
-                        i128::from(order_generation(
-                            &binding.result.as_ref().ok_or("amend result absent")?.key,
-                        )) - base,
-                    )
-                    .map_err(|_| "amend generation offset overflow")?;
-                }
-                _ => {}
-            }
-            let mut dependencies = Vec::new();
-            for dependency in &descriptor.after_ack {
-                if let Some(old) = known_binding
-                    .destination_commands
-                    .get(*dependency)
-                    .copied()
-                    .flatten()
-                {
-                    let identity = &known_before
-                        .known_commands
-                        .get(old)
-                        .ok_or("known dependency identity absent")?
-                        .identity;
-                    if let Some(index) =
-                        source.commands.iter().position(|c| &c.identity == identity)
-                    {
-                        dependencies.push(index);
-                    }
-                } else {
-                    let index = new_indices
-                        .iter()
-                        .position(|i| i == dependency)
-                        .filter(|i| *i < ordinal)
-                        .ok_or("new dependency is not a preceding common command")?;
-                    dependencies.push(source.commands.len() + index);
-                }
-            }
-            dependencies.sort_unstable();
-            dependencies.dedup();
-            descriptor.after_ack = dependencies;
-            appended.push(descriptor);
-            let value = law.command_price_fields[known_destination][*index]
-                .as_ref()
-                .map(|field| field.at(known_coordinates))
-                .transpose()?
-                .unwrap_or(0.0);
-            if !value.is_finite()
-                || law.command_price_fields[known_destination][*index].is_some() && value <= 0.0
-            {
-                return Err("common command price outside positive support".into());
-            }
-            new_prices.push(Affine {
-                intercept: value,
-                coefficients: vec![0.0; model.dimension],
-                nonlinear: vec![],
-            });
-        }
-        let mut transport = CatalogTransport::from_mode(source_catalog);
-        transport.append_commands(&appended)?;
-        let modes = law
-            .catalog
-            .iter()
-            .enumerate()
-            .filter(|(index, m)| {
-                model.modes[*index].resource_rank == rank
-                    && m.inventory_lots == transport.state.inventory_lots
-                    && m.sides == transport.state.sides
-                    && m.commands == transport.state.commands
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if modes.len() != 1 {
-            return Err(
-                "common command bundle lacks a unique released physical catalog destination".into(),
-            );
-        }
-        let destination = modes[0];
-        let mut reset = transport.price_reset_with_new(
+        let (transport, reset) = common_command_transport(
+            model,
             law,
             source.state.mode,
-            destination,
-            model.dimension,
-            &new_prices,
+            &source.order_keys,
+            &source.commands,
+            known_before,
+            known_binding,
+            known_action,
+            known_commands,
+            known_coordinates,
+            new_indices,
         )?;
-        if let Some(axis) = law.request_headroom_axis {
-            // This is an observed account resource, not a random variable.
-            // Use exactly the known debit in every branch, not the transport's
-            // default identity row or a branch-local request count.
-            reset.scale[axis] = 0.0;
-            reset.shift[axis] = known_coordinates[axis];
-            if let Some(row) = reset.couplings.get_mut(axis) {
-                row.fill(0.0);
-            }
-        }
         self.state = reset.apply(&source.state)?;
         self.transform_covariance(&reset)?;
         self.transport_priority(&source, &transport.destination_slots)?;
@@ -1257,4 +959,339 @@ impl JointBranch {
         self.validate_commands(law)?;
         Ok(())
     }
+}
+
+/// Compute the common command bundle's discrete image and affine reset.
+/// The image depends on stable identities and catalog state. It is shared by
+/// actual branches and the complete execution support, including omitted paths.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn common_command_transport(
+    model: &Model,
+    law: &JointLaw,
+    source_mode: usize,
+    source_orders: &[Option<JointOrderBinding>],
+    source_commands: &[JointCommandBinding],
+    known_before: &JointPosterior,
+    known_binding: &JointInterventionBinding,
+    known_action: &InterventionSpec,
+    known_commands: &[JointCommandBinding],
+    known_coordinates: &[f64],
+    new_indices: &[usize],
+) -> Result<(super::super::parametric::CatalogTransport, Reset)> {
+    use super::super::parametric::{CatalogCommand, CatalogTransport, SideState};
+    use crate::engine::CommandStatus;
+    let source_catalog = &law.catalog[source_mode];
+    let known_destination = known_action.reset.mode;
+    if known_action.wealth.intercept != 0.0
+        || known_action.wealth.coefficients.iter().any(|v| *v != 0.0)
+        || !known_action.wealth.nonlinear.is_empty()
+    {
+        return Err("command submission requires zero instantaneous wealth".into());
+    }
+    let mut price_axes = BTreeSet::new();
+    for mode in [known_before.known_mode, known_destination] {
+        for field in law.order_price_fields[mode]
+            .iter()
+            .chain(law.command_price_fields[mode].iter().flatten())
+        {
+            if field.intercept != 0.0 || !field.nonlinear.is_empty() {
+                return Err("common command prices require explicit coordinate fields".into());
+            }
+            let axes = field
+                .coefficients
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v != 0.0)
+                .collect::<Vec<_>>();
+            if axes.len() > 1 || axes.first().is_some_and(|(_, v)| **v != 1.0) {
+                return Err("common command price field is not a single coordinate".into());
+            }
+            if let Some((axis, _)) = axes.first() {
+                price_axes.insert(*axis);
+            }
+        }
+    }
+    let count = u64::try_from(new_indices.len()).map_err(|_| "command count overflow")?;
+    for axis in 0..model.dimension {
+        let row = known_action.reset.couplings.get(axis);
+        let coupled = row.is_some_and(|row| row.iter().any(|v| *v != 0.0));
+        if law.request_headroom_axis == Some(axis) {
+            if price_axes.contains(&axis)
+                || known_action.reset.scale[axis] != 1.0
+                || known_action.reset.shift[axis] != -(count as f64)
+                || coupled
+            {
+                return Err(
+                    "common command reset must debit exactly one request unit per command".into(),
+                );
+            }
+        } else if !price_axes.contains(&axis)
+            && (known_action.reset.scale[axis] != 1.0
+                || known_action.reset.shift[axis] != 0.0
+                || coupled)
+        {
+            return Err("command submission changes an undeclared economic coordinate".into());
+        }
+    }
+    if law.catalog[known_destination].inventory_lots
+        != law.catalog[known_before.known_mode].inventory_lots
+    {
+        return Err("command submission changes known inventory".into());
+    }
+    if model.modes[known_before.known_mode]
+        .resource_rank
+        .checked_sub(model.modes[known_destination].resource_rank)
+        != Some(count)
+    {
+        return Err("known command bundle resource consumption differs from its length".into());
+    }
+    let rank = model.modes[source_mode]
+        .resource_rank
+        .checked_sub(count)
+        .ok_or("physical command bundle exhausts resource rank")?;
+    // Each physical branch resolves the same stable identity independently.
+    // The stored generation is a signed reference base, not slot rank.
+    let mut references: Vec<(JointOrderIdentity, CatalogOrderRef, i128)> = Vec::new();
+    for (slot, order) in source_orders.iter().enumerate() {
+        let Some(order) = order else { continue };
+        if !matches!(source_catalog.sides[slot].1, SideState::Order { .. }) {
+            continue;
+        }
+        let side = source_catalog.sides[slot].0;
+        let index = source_catalog.sides[..slot]
+            .iter()
+            .filter(|(s, state)| *s == side && matches!(state, SideState::Order { .. }))
+            .count();
+        references.push((
+            order.key.clone(),
+            CatalogOrderRef::Active { side, index },
+            i128::from(order_generation(&order.key)),
+        ));
+    }
+    for (index, command) in source_commands.iter().enumerate() {
+        let descriptor = &source_catalog.commands[index].action;
+        let order = command
+            .target
+            .as_ref()
+            .or(command.result.as_ref())
+            .ok_or("physical command has no order family")?;
+        let offset = match descriptor {
+            CatalogCommandAction::Cancel {
+                generation_offset, ..
+            }
+            | CatalogCommandAction::Amend {
+                generation_offset, ..
+            } => *generation_offset,
+            _ => 0,
+        };
+        let base = i128::from(order_generation(&order.key)) - i128::from(offset);
+        if let Some((_, _, old_base)) = references
+            .iter_mut()
+            .find(|(key, _, _)| same_order_family(key, &order.key))
+        {
+            *old_base = base;
+        } else {
+            references.push((order.key.clone(), descriptor.order().clone(), base));
+        }
+    }
+    let mut absent = references
+        .iter()
+        .filter_map(|(_, r, _)| match r {
+            CatalogOrderRef::Absent { index } => Some(index + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut appended: Vec<CatalogCommand> = Vec::new();
+    let mut new_prices = Vec::new();
+    for (ordinal, index) in new_indices.iter().enumerate() {
+        let mut descriptor = law.catalog[known_destination].commands[*index].clone();
+        let binding = known_commands
+            .get(*index)
+            .ok_or("known new command binding absent")?;
+        let order = binding
+            .target
+            .as_ref()
+            .or(binding.result.as_ref())
+            .ok_or("new command has no stable order family")?;
+        let existing = references
+            .iter()
+            .find(|(key, _, _)| same_order_family(key, &order.key))
+            .cloned();
+        let (_, reference, base) = if let Some(existing) = existing {
+            existing
+        } else {
+            let side = descriptor.action.side();
+            let reference = if matches!(
+                descriptor.action,
+                CatalogCommandAction::Post { .. } | CatalogCommandAction::Reduce { .. }
+            ) && descriptor.status == CommandStatus::Prepared
+            {
+                let rank = source_catalog
+                    .sides
+                    .iter()
+                    .filter(|(s, state)| *s == side && matches!(state, SideState::Order { .. }))
+                    .count()
+                    + appended
+                        .iter()
+                        .filter(|c| {
+                            c.status == CommandStatus::Prepared
+                                && c.action.side() == side
+                                && matches!(
+                                    c.action,
+                                    CatalogCommandAction::Post { .. }
+                                        | CatalogCommandAction::Reduce { .. }
+                                )
+                        })
+                        .count();
+                CatalogOrderRef::Active { side, index: rank }
+            } else {
+                let index = absent;
+                absent = absent.checked_add(1).ok_or("absent order index overflow")?;
+                CatalogOrderRef::Absent { index }
+            };
+            let entry = (
+                order.key.clone(),
+                reference,
+                i128::from(order_generation(&order.key)),
+            );
+            references.push(entry.clone());
+            entry
+        };
+        *command_reference_mut(&mut descriptor.action) = reference;
+        match &mut descriptor.action {
+            CatalogCommandAction::Cancel {
+                generation_offset, ..
+            } => {
+                *generation_offset = i64::try_from(
+                    i128::from(order_generation(
+                        &binding.target.as_ref().ok_or("cancel target absent")?.key,
+                    )) - base,
+                )
+                .map_err(|_| "cancel generation offset overflow")?
+            }
+            CatalogCommandAction::Amend {
+                generation_offset,
+                new_generation_offset,
+                ..
+            } => {
+                *generation_offset = i64::try_from(
+                    i128::from(order_generation(
+                        &binding.target.as_ref().ok_or("amend target absent")?.key,
+                    )) - base,
+                )
+                .map_err(|_| "amend generation offset overflow")?;
+                *new_generation_offset = i64::try_from(
+                    i128::from(order_generation(
+                        &binding.result.as_ref().ok_or("amend result absent")?.key,
+                    )) - base,
+                )
+                .map_err(|_| "amend generation offset overflow")?;
+            }
+            _ => {}
+        }
+        let mut dependencies = Vec::new();
+        for dependency in &descriptor.after_ack {
+            if let Some(old) = known_binding
+                .destination_commands
+                .get(*dependency)
+                .copied()
+                .flatten()
+            {
+                let identity = &known_before
+                    .known_commands
+                    .get(old)
+                    .ok_or("known dependency identity absent")?
+                    .identity;
+                if let Some(index) = source_commands.iter().position(|c| &c.identity == identity) {
+                    dependencies.push(index);
+                }
+            } else {
+                let index = new_indices
+                    .iter()
+                    .position(|i| i == dependency)
+                    .filter(|i| *i < ordinal)
+                    .ok_or("new dependency is not a preceding common command")?;
+                dependencies.push(source_commands.len() + index);
+            }
+        }
+        dependencies.sort_unstable();
+        dependencies.dedup();
+        descriptor.after_ack = dependencies;
+        appended.push(descriptor);
+        let value = law.command_price_fields[known_destination][*index]
+            .as_ref()
+            .map(|field| field.at(known_coordinates))
+            .transpose()?
+            .unwrap_or(0.0);
+        if !value.is_finite()
+            || law.command_price_fields[known_destination][*index].is_some() && value <= 0.0
+        {
+            return Err("common command price outside positive support".into());
+        }
+        new_prices.push(Affine {
+            intercept: value,
+            coefficients: vec![0.0; model.dimension],
+            nonlinear: vec![],
+        });
+    }
+    let mut transport = CatalogTransport::from_mode(source_catalog);
+    transport.append_commands(&appended)?;
+    let modes = law
+        .catalog
+        .iter()
+        .enumerate()
+        .filter(|(index, m)| {
+            model.modes[*index].resource_rank == rank
+                && m.inventory_lots == transport.state.inventory_lots
+                && m.sides == transport.state.sides
+                && m.commands == transport.state.commands
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if modes.len() != 1 {
+        return Err(
+            "common command bundle lacks a unique released physical catalog destination".into(),
+        );
+    }
+    let destination = modes[0];
+    let mut reset = transport.price_reset_with_new(
+        law,
+        source_mode,
+        destination,
+        model.dimension,
+        &new_prices,
+    )?;
+    if let Some(axis) = law.request_headroom_axis {
+        // This is an observed account resource, not a random variable.
+        // Use exactly the known debit in every branch, not the transport's
+        // default identity row or a branch-local request count.
+        reset.scale[axis] = 0.0;
+        reset.shift[axis] = known_coordinates[axis];
+        if let Some(row) = reset.couplings.get_mut(axis) {
+            row.fill(0.0);
+        }
+    }
+    Ok((transport, reset))
+}
+
+/// Install identities only for catalog operations whose concrete map does so.
+/// Physical jumps and activation deliberately use their own identity maps.
+pub(super) fn install_command_orders(
+    law: &JointLaw,
+    mode: usize,
+    orders: &mut [Option<JointOrderBinding>],
+    commands: &[JointCommandBinding],
+) -> Result<()> {
+    for (index, descriptor) in law.catalog[mode].commands.iter().enumerate() {
+        if let Some(slot) = command_slot(law, mode, descriptor.action.order())? {
+            if orders[slot].is_none() {
+                orders[slot] = commands[index]
+                    .result
+                    .clone()
+                    .or_else(|| commands[index].target.clone());
+            }
+        }
+    }
+    Ok(())
 }

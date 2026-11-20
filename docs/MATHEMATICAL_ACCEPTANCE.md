@@ -1009,3 +1009,13 @@ FSP 端点新增 CommandSupport，记录完整前驱支持中各命令身份的�
 State v81、Proposal replay v56、在线策略 v34。本轮全工作区离线全特性编译与差异检查通过，未运行测试。检查覆盖同一工作区中的并行修改。发送时刻因果衔接、含持仓及在途命令的完整策略价值界、同策略全期限风险和安全策略上界仍未完成。
 
 非作者 Ampere 对核身份修复及内联收包迁移完成只读复核，在同源完整支持和当前 FSP 生产域前提下未发现新增阻断问题。复核未运行测试。
+
+### 2026-11-20 准备动作对遗漏路径执行身份的完整迁移
+
+- 输入为同一冻结 JointKernel 的 `FilteredFspEnclosure`、原始 posterior、实际 Core 准备动作及完成 canonical binding 的目标 posterior。`CommandSupport` 新增可持久化的联合 `(mode, order bindings, command bindings)` 配置集合，避免将各身份的边缘位置误当成联合可达配置。内部 seed 从所有正上界 retained cells 建立配置，hidden producer 对物理事件和命令 activation 迭代至固定点，覆盖 Poisson remainder 中任意有限跳数的离散身份。忽略 guards/rates/effects 只增加支持，超过模型容量返回 ComputeDeadline。
+- 实际物理分支及遗漏配置共同调用 `commands::common_command_transport`。输入同一个 known command bundle，逐配置解析稳定订单 family、generation、ACK dependency、资源秩与实际报价。适用域沿用已发布 common bundle 合同，提交即时财富严格为零，inventory 不变，只允许声明的报价及请求预算坐标 reset。旧命令及新 canonical commands 使用相同顺序，订单空槽安装共用同一个实现。Post、Cancel、Amend、Replace bundle 使用现有动作编译路径。
+- `Artifact::prepared_choice_likelihood` 是实际消费点，将完整配置映射交给 `transport_execution_likelihood`。每个 retained cell 仍走真实 `apply_prepared_choice`、canonical binding 和公共 projection。消费者校验 time/kernel、known facts、pending/unnotified 及完整 support 覆盖，再重算 accrued wealth error、posterior TV 和 continuation anchor。提交零即时奖励，因此已有 omitted 一阶及绝对财富矩界保持有效。
+- 显式区分迁移语义。物理 event 不补装订单身份，activation 仅应用该命令的 result，identity receipt 保持原配置。Other receipt、completion confirmation、local phase 及 prepared bundle 按真实代码补装空槽。反例为 Amend activation 前后可能分别持有旧／新 generation，统一补装会漏掉真实配置。
+- 缺少 joint configurations 的旧正遗漏证明不能认证 prepared bundle。无新增命令的直接经济 impulse 仍缺 omitted reward transport，正遗漏时拒绝。内部 support 生成归纳是完整性前提，retained coverage 单独不能证明遗漏支持完整。
+- Kernel 增加 `joint-complete-execution-support-v1` 语义身份，State 83、proposal replay 57 防止旧执行语义被复用。独立源码复核由 Ampere 完成，范围为上述完整性、实际动作一致性和零即时奖励财富传播，未发现新增范围内阻断缺陷。复核及编译均未运行测试。
+- 本项未闭合实际 decision-to-durable-attempt 时序、含库存／在途／UNKNOWN 的全期限反馈价值及同策略连续首达风险。其认证结果仍须由后续同 K/π/T/g 消费端建立，现有普通新增风险门禁保持 fail-closed。

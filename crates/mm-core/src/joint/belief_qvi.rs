@@ -7271,6 +7271,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
+            "joint-complete-execution-support-v1",
             projection::VERSION,
             "joint-source-theta-receipt-law-v49-continued-delivery-moments",
             "physical-risk-sweep-decay-tube-v2",
