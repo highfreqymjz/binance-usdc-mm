@@ -140,7 +140,6 @@ pub(super) struct FiniteReoptimizationEnvelope {
     residual_rate: Interval,
     terminal_residual: Interval,
     root_value: Interval,
-    feedback_scope_complete: bool,
 }
 
 impl FiniteReoptimizationEnvelope {
@@ -162,14 +161,6 @@ impl FiniteReoptimizationEnvelope {
             Ok(domain) => domain,
             Err(reason) => return Ok(Err(reason)),
         };
-        // Protective cancels and reductions can be synthesized by Core outside
-        // the release templates. A command-free generator cannot prove those
-        // choices. Its feedback class is complete only if every reachable
-        // state is already resolved, so those commands have no legal target.
-        let mut feedback_scope_complete = true;
-        for state in &domain.graph.states {
-            feedback_scope_complete &= domain.policy.resolved(state)?;
-        }
         // Unlike the abstract comparison, a live wait can still be held
         // while an observation is processed and the next decision commits.
         // Do not use this envelope online if that same flow could disappear.
@@ -260,16 +251,11 @@ impl FiniteReoptimizationEnvelope {
             residual_rate,
             terminal_residual,
             root_value,
-            feedback_scope_complete,
         }))
     }
 
     pub(super) fn root_value(&self) -> Interval {
         self.root_value
-    }
-
-    pub(super) fn feedback_scope_complete(&self) -> bool {
-        self.feedback_scope_complete
     }
 
     pub(super) fn operating_seconds_lower(&self) -> f64 {

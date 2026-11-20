@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v19";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v20";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -370,9 +370,18 @@ fn finite_decision(
     let choice = qvi::Choice::Wait((*flow).to_owned());
     let point = |v: Interval| 0.5 * v.lower + 0.5 * v.upper;
     let root = proof.root_value();
-    let feedback_complete = proof.feedback_scope_complete()
-        && super::continuation_bound::core_has_no_exit_targets(state, now_ns)
-        && state.check_joint_support_for_control().is_ok();
+    // The finite graph is closed under modeled marks, not under every Core
+    // reconciliation/rebind or stopped-accrual interval. Even a graph of
+    // resolved states cannot certify the live controller by itself. Use the
+    // same all-flat-mode comparison as the general window for live bounds;
+    // keep the stopped-row estimates for model ranking only.
+    let policy = JointExitPolicy {
+        artifact,
+        kernel,
+        contract: artifact.validate_joint_exit_contract(&artifact.joint)?,
+    };
+    let flat = super::continuation_bound::flat_policy_bounds(&policy, state, posterior, now_ns)?;
+    let live = flat.as_ref().filter(|v| v.covers_live_wait).map(|v| v.value);
     let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointFiniteResidual,
         candidates
@@ -380,25 +389,25 @@ fn finite_decision(
             .map(|(key, _, _, value)| qvi::DecisionCandidateBound {
                 key: key.clone(),
                 estimate: Some(point(*value)),
-                upper: Some(value.upper),
+                upper: live.map(|v| v.upper),
                 selectable: true,
             })
             .collect(),
         Some(key.clone()),
-        feedback_complete.then_some(root.lower),
+        live.map(|v| v.lower),
         vec![
             format!(
                 "closed finite same-K flow scope through fixed T/g: [{}, {}], selected stopped row [{}, {}]",
                 root.lower, root.upper, value.lower, value.upper
             ),
             format!(
-                "continuous-time bounds cover arbitrary predictable flow selection through the same T/g; complete Core feedback scope={feedback_complete}. Unresolved orders or inventory require protective command closure before these model bounds can qualify the actual policy. Continuous path risk remains Unknown"
+                "finite generator values rank model waits only. Live feedback interval, including flat reconciliation modes and stopped accrual through T/g: {live:?}. Continuous path risk remains Unknown"
             ),
             scope.evidence(),
         ],
     )?;
-    if feedback_complete {
-        error_report = error_report.with_safe_policy_upper(root.upper)?;
+    if let Some(bound) = flat {
+        error_report = error_report.with_safe_policy_upper(bound.value.upper)?;
     }
     let plan = scope.plan(information.mode, flow)?.clone();
     let hash = controller::fingerprint(&(
