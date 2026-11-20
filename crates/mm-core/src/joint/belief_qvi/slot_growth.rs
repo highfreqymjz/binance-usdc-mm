@@ -1,5 +1,6 @@
-//! A finite-horizon first-moment envelope for physical births before the
-//! first receipt. This is not a pathwise cap on a Hawkes intensity.
+//! Finite-horizon growth and wealth bounds from the same physical law.
+//! Physical birth counts use a first-moment envelope before the first receipt.
+//! Flow closures use memory domination and a quadratic wealth potential.
 use super::*;
 use qvi::cell_enclosure::Interval as I;
 use std::collections::BTreeSet;
@@ -210,6 +211,14 @@ impl JointKernel<'_> {
         state: &JointPosterior,
         modes: &BTreeSet<usize>,
     ) -> Result<bool> {
+        if !modes.contains(&state.known_mode)
+            || state
+                .branches
+                .iter()
+                .any(|branch| !modes.contains(&branch.state.mode))
+        {
+            return Ok(false);
+        }
         let mut axes = BTreeSet::new();
         let constant =
             |f: &Affine| f.nonlinear.is_empty() && f.coefficients.iter().all(|&c| c == 0.0);
@@ -240,6 +249,9 @@ impl JointKernel<'_> {
                     }
                 }
                 for mark in &flow.observations {
+                    if !modes.contains(&mark.reset.mode) {
+                        return Ok(false);
+                    }
                     for field in mark.kernel.iter().flatten() {
                         if rate(field, &mut axes).is_err() {
                             return Ok(false);
@@ -288,5 +300,176 @@ impl JointKernel<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Uniform incremental wealth enclosure for a flow-only closure whose
+    /// physical resets are coordinatewise contractions plus bounded shifts.
+    /// Uses V=1+|x|² on physical coordinates, excluding the diagnostic theta
+    /// simplex. Each flow satisfies LV <= a+c V and |r| <= d V. Predictable
+    /// switching gives |E wealth| <= d (E[V(0)]+a t) t exp(c t).
+    pub(crate) fn quadratic_flow_wealth_bound(
+        &self,
+        state: &JointPosterior,
+        modes: &BTreeSet<usize>,
+        seconds: I,
+    ) -> Result<Option<I>> {
+        seconds.validate()?;
+        if seconds.lower < 0.0 {
+            return Err("negative quadratic wealth horizon".into());
+        }
+        if !self.nonexplosive_flow_closure(state, modes)? {
+            return Ok(None);
+        }
+        let prefix = self.model.hidden_states - 1;
+        let dimensions = state.known_coordinates.len();
+        let axes: Vec<_> = (0..dimensions).collect();
+        let points = vec![I::point(0.0); dimensions];
+        let z = I::point(0.0);
+        let one = I::point(1.0);
+        // Both |f(x)| <= w(1+|x|) and |f(x)| <= w V hold.
+        // Diagnostic simplex coordinates lie in [0,1].
+        let wealth_size = |field: &Affine| -> Result<Option<I>> {
+            let mut bounded = field.clone();
+            bounded.coefficients.fill(0.0);
+            let enclosure::FieldEnclosure::Known(value) =
+                bounded.enclose_with_unbounded_axes(&points, &axes)?
+            else {
+                return Ok(None);
+            };
+            let mut size = I::point(value.lower.abs().max(value.upper.abs()));
+            for &coefficient in &field.coefficients {
+                size = size.add(I::point(coefficient.abs()))?;
+            }
+            Ok(Some(size))
+        };
+        let rate_size = |field: &Affine| -> Result<I> {
+            let (a, b) = rate(field, &mut BTreeSet::new())?;
+            a.add(b)
+        };
+        let mut growth = 0.0_f64;
+        let mut diffusion_source = 0.0_f64;
+        let mut reward = 0.0_f64;
+        for &mode in modes {
+            for flow in &self.model.modes[mode].flows {
+                let mut continuous = z;
+                for (axis, field) in flow.drift.iter().enumerate().skip(prefix) {
+                    let mut intercept = I::point(field.intercept.abs());
+                    for &coefficient in &field.coefficients[..prefix] {
+                        intercept = intercept.add(I::point(coefficient.abs()))?;
+                    }
+                    continuous = continuous.add(intercept)?;
+                    for (next, &coefficient) in field.coefficients.iter().enumerate().skip(prefix) {
+                        let magnitude = if next == axis {
+                            coefficient.max(0.0)
+                        } else {
+                            coefficient.abs()
+                        };
+                        continuous = continuous.add(I::point(magnitude).mul(I::point(2.0))?)?;
+                    }
+                }
+                let mut diffusion = z;
+                for field in &flow.variance[prefix..] {
+                    diffusion = diffusion.add(I::point(field.intercept))?;
+                }
+                for factor in &flow.factors {
+                    for &loading in &factor.loadings[prefix..] {
+                        diffusion = diffusion.add(
+                            I::point(loading)
+                                .mul(I::point(loading))?
+                                .mul(I::point(factor.variance.intercept))?,
+                        )?;
+                    }
+                }
+                diffusion_source = diffusion_source.max(diffusion.upper);
+                let mut shifts = Vec::with_capacity(flow.observations.len());
+                for mark in &flow.observations {
+                    let reset = &mark.reset;
+                    let mut shift = z;
+                    let sweep = self.law.events_of(mode).any(|(_, event)| {
+                        event.flow == flow.id && event.label == mark.label && event.sweep.is_some()
+                    });
+                    for axis in prefix..dimensions {
+                        if reset.scale[axis].abs() > 1.0
+                            || reset
+                                .couplings
+                                .get(axis)
+                                .is_some_and(|row| row.iter().any(|&c| c != 0.0))
+                        {
+                            return Ok(None);
+                        }
+                        shift = shift.add(I::point(reset.shift[axis].abs()))?;
+                        if sweep {
+                            shift = shift.add(I::point(self.law.maximum_sweep_jump_error))?;
+                        }
+                    }
+                    // l1 shift dominates its Euclidean norm. Then
+                    // delta V <= (2J+J²)(1+|x|), including negative deltas.
+                    shifts.push(shift.mul(I::point(2.0))?.add(shift.mul(shift)?)?);
+                }
+                for hidden in 0..self.model.hidden_states {
+                    let Some(mut row_reward) = wealth_size(&flow.wealth_rate[hidden])? else {
+                        return Ok(None);
+                    };
+                    for (next, field) in flow.hidden_rates[hidden].iter().enumerate() {
+                        if hidden == next {
+                            continue;
+                        }
+                        let intensity = rate_size(field)?;
+                        if intensity == z {
+                            continue;
+                        }
+                        let Some(size) = wealth_size(&flow.hidden_wealth[hidden][next])? else {
+                            return Ok(None);
+                        };
+                        row_reward = row_reward.add(intensity.mul(size)?.mul(I::point(2.0))?)?;
+                    }
+                    let mut row_growth = continuous;
+                    for (mark, &shift) in flow.observations.iter().zip(&shifts) {
+                        for (field, wealth) in mark.kernel[hidden].iter().zip(&mark.wealth[hidden])
+                        {
+                            let intensity = rate_size(field)?;
+                            if intensity == z {
+                                continue;
+                            }
+                            row_growth =
+                                row_growth.add(intensity.mul(shift)?.mul(I::point(2.0))?)?;
+                            let Some(size) = wealth_size(wealth)? else {
+                                return Ok(None);
+                            };
+                            row_reward =
+                                row_reward.add(intensity.mul(size)?.mul(I::point(2.0))?)?;
+                        }
+                    }
+                    growth = growth.max(row_growth.upper);
+                    reward = reward.max(row_reward.upper);
+                }
+            }
+        }
+        let mut initial = 1.0_f64;
+        for branch in &state.branches {
+            let mut moment = one;
+            for axis in prefix..dimensions {
+                let mean = I::point(branch.state.coordinates[axis]);
+                moment = moment.add(mean.mul(mean)?)?;
+                if let Some(covariance) = &branch.covariance {
+                    moment = moment.add(I::point(covariance.variance(axis)))?;
+                }
+            }
+            initial = initial.max(moment.upper);
+        }
+        let exponent = I::point(growth).mul(seconds)?.upper;
+        if exponent > 700.0 {
+            return Ok(None);
+        }
+        let moment = I::point(initial).add(I::point(diffusion_source).mul(seconds)?)?;
+        let upper = I::point(reward)
+            .mul(moment)?
+            .mul(seconds)?
+            .mul(enclosure::exp_endpoint(exponent)?)?
+            .upper;
+        Ok(Some(I {
+            lower: -upper,
+            upper,
+        }))
     }
 }

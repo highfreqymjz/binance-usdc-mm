@@ -217,6 +217,7 @@ fn flat_flow_envelope(
     let mut covers_live_wait = root_flows.contains(policy.artifact.baseline_action.as_str());
     // Include a stopped/no-accrual interval conservatively.
     let mut rates = Interval::point(0.0);
+    let mut bounded_rewards = true;
     let mut work = vec![state.known_mode];
     work.extend(state.branches.iter().map(|branch| branch.state.mode));
     if matches!(class, PolicyClass::NoNewRisk) {
@@ -271,11 +272,12 @@ fn flat_flow_envelope(
         }
         for flow in &spec.flows {
             for hidden in 0..kernel.model.hidden_states {
-                let Some(row) = flow_reward_rate(flow, hidden, &points, &axes)? else {
-                    return Ok(None);
-                };
-                rates.lower = rates.lower.min(row.lower);
-                rates.upper = rates.upper.max(row.upper);
+                if let Some(row) = flow_reward_rate(flow, hidden, &points, &axes)? {
+                    rates.lower = rates.lower.min(row.lower);
+                    rates.upper = rates.upper.max(row.upper);
+                } else {
+                    bounded_rewards = false;
+                }
             }
             for event in flow.observations.iter().chain(
                 flow.scheduled
@@ -286,16 +288,24 @@ fn flat_flow_envelope(
             }
         }
     }
-    // Reward-free events still need a global existence proof. Check all
-    // reachable flows together so future observation-dependent reviews share
-    // the same memory/count domination through the fixed endpoint.
-    if !kernel.nonexplosive_flow_closure(state, &visited)? {
-        return Ok(None);
-    }
     // Mark wealth has a zero physical inventory coefficient. At T the same
     // disposal rule stops immediately because there is no physical claim.
+    let seconds = remaining_seconds(policy.artifact, state.time)?;
+    let value = if bounded_rewards {
+        // Reward-free events also require global existence. Both value
+        // branches check the complete flow closure through the fixed T.
+        if !kernel.nonexplosive_flow_closure(state, &visited)? {
+            return Ok(None);
+        }
+        rates.mul(seconds)?
+    } else {
+        let Some(value) = kernel.quadratic_flow_wealth_bound(state, &visited, seconds)? else {
+            return Ok(None);
+        };
+        value
+    };
     Ok(Some(FlatFlowEnvelope {
-        value: rates.mul(remaining_seconds(policy.artifact, state.time)?)?,
+        value,
         covers_live_wait,
     }))
 }
