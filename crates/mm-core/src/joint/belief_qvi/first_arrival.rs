@@ -936,18 +936,7 @@ impl JointKernel<'_> {
                     silence
                 };
                 silence_sum = silence_sum.add(mass.mul(evidence)?)?;
-                let motion = |axis: usize, elapsed: Interval| -> Result<(Interval, Interval)> {
-                    // Bound the integrated drift on every no-jump path,
-                    // not just at the starting point or Gaussian mean.
-                    let drift =
-                        match f.drift[axis].enclose_with_unbounded_axes(&tube, &gaussian_axes)? {
-                            FieldEnclosure::Known(value) => value,
-                            FieldEnclosure::Unknown(reason) => {
-                                return Err(format!(
-                                    "first-hit drift not uniformly bounded: {reason:?}"
-                                ));
-                            }
-                        };
+                let motion = |axis: usize, time: Interval| -> Result<DiffusionMotion> {
                     // The affine path domain has constant additive variances.
                     let mut variance = Interval::point(f.variance[axis].intercept);
                     for factor in &f.factors {
@@ -955,7 +944,30 @@ impl JointKernel<'_> {
                         variance = variance
                             .add(l.mul(l)?.mul(Interval::point(factor.variance.intercept))?)?;
                     }
-                    Ok((variance.mul(elapsed)?, drift.mul(elapsed)?))
+                    let x = point.state.coordinates[axis];
+                    let drift = &f.drift[axis];
+                    if let Some(slope) = drift.own_axis_slope(axis).filter(|k| *k < 0.0) {
+                        return DiffusionMotion::reverting(
+                            x,
+                            time,
+                            -slope,
+                            drift.intercept,
+                            variance,
+                        );
+                    }
+                    let shift = match drift.enclose_with_unbounded_axes(&tube, &gaussian_axes)? {
+                        FieldEnclosure::Known(d) => d.mul(time)?,
+                        FieldEnclosure::Unknown(reason) => {
+                            return Err(format!(
+                                "first-hit drift not uniformly bounded: {reason:?}"
+                            ));
+                        }
+                    };
+                    Ok(DiffusionMotion::Bounded {
+                        x,
+                        vt: variance.mul(time)?,
+                        shift,
+                    })
                 };
                 // quiet_weight bounds survival (and, for a selected packet,
                 // its endpoint intensity) pathwise. The common hidden-jump
@@ -994,8 +1006,7 @@ impl JointKernel<'_> {
                     let already = if upper { x >= level } else { x <= level };
                     let free_hit = |time: Interval, band: Option<Interval>| -> Result<Interval> {
                         if gaussian_axes.contains(&axis) {
-                            let (vt, shift) = motion(axis, time)?;
-                            return drift_bounded_hit(x, level, upper, already, band, vt, shift);
+                            return motion(axis, time)?.hit(level, upper, band);
                         }
                         // On a monotone uninterrupted path starting on the near
                         // side, crossing and ending in B is exactly ending in
@@ -1095,10 +1106,9 @@ impl JointKernel<'_> {
                                 .mark_wealth
                                 .filter(|m| time > 0.0 && gaussian_axes.contains(&m.mark_axis))
                             {
-                                let (vt, shift) = motion(mark.mark_axis, Interval::point(time))?;
-                                let x = point.state.coordinates[mark.mark_axis];
+                                let path = motion(mark.mark_axis, Interval::point(time))?;
                                 self.diffusive_financial_breach(&point, f, i, |y, upper| {
-                                    drift_bounded_hit(x, y, upper, false, None, vt, shift)
+                                    path.hit(y, upper, None)
                                 })?
                             } else {
                                 let (a, b) =
@@ -1447,6 +1457,89 @@ pub(super) fn normal_tail(z: Interval) -> Result<Interval> {
     })
 }
 
+enum DiffusionMotion {
+    Bounded {
+        x: f64,
+        vt: Interval,
+        shift: Interval,
+    },
+    Reverting {
+        x: f64,
+        vt: Interval,
+        k: f64,
+        a: f64,
+        integral: Interval,
+    },
+}
+
+impl DiffusionMotion {
+    fn reverting(x: f64, time: Interval, k: f64, a: f64, variance: Interval) -> Result<Self> {
+        let one = Interval::point(1.0);
+        let clock = |t| -> Result<(Interval, Interval)> {
+            let (decay, elapsed) = stopped_clock(Interval::point(k), t)?;
+            // I = integral exp(ks) ds. No subtraction of near-equal exponentials.
+            let integral = elapsed.div_positive(decay)?;
+            let vt = variance
+                .mul(integral)?
+                .mul(Interval::point(0.5))?
+                .mul(one.add(one.div_positive(decay)?)?)?;
+            Ok((integral, vt))
+        };
+        let (mut integral, mut vt) = clock(time.upper)?;
+        if time.lower != time.upper {
+            let (i, v) = clock(time.lower)?;
+            integral.lower = i.lower;
+            vt.lower = v.lower;
+        }
+        Ok(Self::Reverting {
+            x,
+            vt,
+            k,
+            a,
+            integral,
+        })
+    }
+
+    fn hit(&self, level: f64, upper: bool, band: Option<Interval>) -> Result<Interval> {
+        match *self {
+            Self::Bounded { x, vt, shift } => drift_bounded_hit(
+                x,
+                level,
+                upper,
+                if upper { x >= level } else { x <= level },
+                band,
+                vt,
+                shift,
+            ),
+            Self::Reverting {
+                x,
+                vt,
+                k,
+                a,
+                integral,
+            } => {
+                // exp(kt) X_t - a I(t) = x + B(vt). For every barrier y,
+                // its transformed position y + (ky-a) I(s) is monotone in s.
+                let transform = |y: f64| -> Result<Interval> {
+                    let y = Interval::point(y);
+                    y.add(
+                        y.mul(Interval::point(k))?
+                            .sub(Interval::point(a))?
+                            .mul(integral)?,
+                    )
+                };
+                let end = transform(level)?;
+                let levels = Interval {
+                    lower: level.min(end.lower),
+                    upper: level.max(end.upper),
+                };
+                let already = if upper { x >= level } else { x <= level };
+                reflected_enclosure(x, levels, upper, already, band, vt, transform)
+            }
+        }
+    }
+}
+
 /// With constant additive noise, X_s = Y_s + A_s for driftless Y driven by
 /// the *same* Brownian path. If drift is uniformly bounded, A_T belongs to
 /// `end_shift`, and A_s belongs to its hull with 0 for all s <= T. Translate
@@ -1493,6 +1586,20 @@ fn drift_bounded_hit(
         lower: end_shift.lower.min(0.0),
         upper: end_shift.upper.max(0.0),
     })?;
+    reflected_enclosure(x, levels, upper, already, band, vt, |y| {
+        Interval::point(y).sub(end_shift)
+    })
+}
+
+fn reflected_enclosure(
+    x: f64,
+    levels: Interval,
+    upper: bool,
+    already: bool,
+    band: Option<Interval>,
+    vt: Interval,
+    transform_endpoint: impl Fn(f64) -> Result<Interval>,
+) -> Result<Interval> {
     let (hard, easy) = if upper {
         (levels.upper, levels.lower)
     } else {
@@ -1500,8 +1607,8 @@ fn drift_bounded_hit(
     };
     let hit = |h: f64| already || if upper { x >= h } else { x <= h };
     let (inner, outer) = if let Some(b) = band {
-        let l = Interval::point(b.lower).sub(end_shift)?;
-        let u = Interval::point(b.upper).sub(end_shift)?;
+        let l = transform_endpoint(b.lower)?;
+        let u = transform_endpoint(b.upper)?;
         (
             Some(Interval {
                 lower: l.upper,
