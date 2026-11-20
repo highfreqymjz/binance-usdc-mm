@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v8-cme-tv-bound";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v9-closed-silence";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
@@ -18,6 +18,8 @@ pub(crate) const UNQUALIFIED: &str =
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointOperatorError {
+    /// Absolute probability error for an unmarked, fully covered silence
+    /// in a closed finite CME domain, conditional on the represented prior.
     #[serde(default)]
     pub observation_likelihood: Option<f64>,
     #[serde(default)]
@@ -83,17 +85,13 @@ impl JointOperatorError {
     /// numerical diagnostics already produced during propagation.
     pub(crate) fn with_projection(self, projection: Option<JointSupportProjection>) -> Self {
         let mut error = Self::from_projection(projection);
+        error.observation_likelihood = self.observation_likelihood;
         error.conditional_cme_numerical = self.conditional_cme_numerical;
         error
     }
 
     pub(crate) fn with_kernel_version(mut self, kernel_version: String) -> Self {
         self.kernel_version = Some(kernel_version);
-        self
-    }
-
-    pub(crate) fn with_conditional_cme_numerical(mut self, error: f64) -> Self {
-        self.conditional_cme_numerical = Some(error);
         self
     }
 

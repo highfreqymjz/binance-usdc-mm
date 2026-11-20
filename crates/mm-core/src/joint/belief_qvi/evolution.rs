@@ -13,7 +13,7 @@ use super::projection::ProjectionMode;
 use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-hybrid-cell-v2-unnormalized-stopped-row";
+pub(super) const VERSION: &str = "joint-hybrid-cell-v3-closed-silence-likelihood";
 
 struct HybridCell {
     endpoint: JointPosterior,
@@ -125,6 +125,14 @@ impl JointKernel<'_> {
     where
         F: FnOnce(&mut JointPosterior) -> Result<()>,
     {
+        let plain_silence = observed.is_empty()
+            && matches!(
+                observation,
+                JointObservation::NoMessage {
+                    coverage_complete: true,
+                    ..
+                }
+            );
         self.model.condition_joint_with_evolution(
             self.law,
             prior,
@@ -151,6 +159,7 @@ impl JointKernel<'_> {
                     duration,
                     unobserved,
                     projection_mode,
+                    plain_silence,
                 )
             },
             |mut transition| {
@@ -177,6 +186,12 @@ impl JointKernel<'_> {
                     return Err(
                         "projected local command facts differ from canonical known mode".into(),
                     );
+                }
+                if plain_silence {
+                    // No mark or coordinate was observed. The normalized
+                    // stopped posterior already consumed all the evidence.
+                    self.refresh_known_quote_edges(&mut transition.posterior)?;
+                    return Ok(transition);
                 }
                 if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
                     let p = &mut transition.posterior;
@@ -332,9 +347,11 @@ impl JointKernel<'_> {
             duration,
             unobserved,
             ProjectionMode::Strict,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evolve_hybrid_with_projection(
         &self,
         prior: &JointPosterior,
@@ -343,6 +360,7 @@ impl JointKernel<'_> {
         duration: f64,
         unobserved: bool,
         projection_mode: ProjectionMode,
+        plain_silence: bool,
     ) -> Result<JointTransition> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, prior)?;
@@ -371,6 +389,10 @@ impl JointKernel<'_> {
             ProjectionMode::Bounded(Some(support)) => Some(support),
             ProjectionMode::Bounded(None) => Some(JointSupportProjection::start(prior)?),
         };
+        let mut silence_probability = (plain_silence
+            && !unobserved
+            && support.is_none_or(JointSupportProjection::is_complete))
+        .then_some(Interval::point(1.0));
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
@@ -410,6 +432,7 @@ impl JointKernel<'_> {
                 cme_retained,
                 max_notifications,
                 local_cme_error,
+                closed_cme_domain,
             ) = if let Some(cme) = finite {
                 (
                     cme.survivor,
@@ -418,6 +441,7 @@ impl JointKernel<'_> {
                     Some(cme.retained_mass),
                     cme.maximum_new_notifications,
                     Some(cme.numerical_error),
+                    cme.closed_domain,
                 )
             } else {
                 let cell =
@@ -429,6 +453,7 @@ impl JointKernel<'_> {
                     None,
                     Some(1),
                     None,
+                    false,
                 )
             };
             let retained = cme_retained.unwrap_or(represented_mass(&next.branches)?);
@@ -462,16 +487,32 @@ impl JointKernel<'_> {
             } else if mass_interval.upper > 1.0 + 1e-10 {
                 return Err("joint hybrid survival mass not enclosed within tolerance".into());
             }
-            let numerical = conditional_cme_numerical.zip(local_cme_error);
-            let enclosed_total = numerical.and_then(|_| represented_mass(&next.branches).ok());
+            let raw_error = conditional_cme_numerical
+                .zip(local_cme_error)
+                .and_then(|(previous, local)| {
+                    // The killed semigroup contracts L1 on the retained domain.
+                    previous.mul(Interval::point(2.0)).ok()?.add(local).ok()
+                });
+            let enclosed_total = raw_error.and_then(|_| represented_mass(&next.branches).ok());
             let (mass, normalization_roundoff) =
                 normalize_joint_with_roundoff(&mut next, enclosed_total)?;
-            conditional_cme_numerical = numerical
-                .zip(enclosed_total)
+            let mass_and_error = enclosed_total.zip(raw_error);
+            silence_probability = silence_probability
+                .filter(|_| closed_cme_domain)
+                .zip(mass_and_error)
+                .and_then(|(joint, (stored_mass, error))| {
+                    let radius = Interval {
+                        lower: -error.upper,
+                        upper: error.upper,
+                    };
+                    let conditional = probability_interval(stored_mass.add(radius).ok()?);
+                    // The product of successive conditional survival
+                    // probabilities is the likelihood of the whole silence.
+                    Some(probability_interval(joint.mul(conditional).ok()?))
+                });
+            conditional_cme_numerical = mass_and_error
                 .zip(normalization_roundoff)
-                .and_then(|(((previous, local), stored_mass), roundoff)| {
-                    // The killed semigroup contracts L1 on the retained domain.
-                    let raw_error = previous.mul(Interval::point(2.0)).ok()?.add(local).ok()?;
+                .and_then(|((stored_mass, raw_error), roundoff)| {
                     if raw_error.upper >= stored_mass.lower {
                         // The reference conditioning denominator may be zero.
                         return None;
@@ -501,19 +542,36 @@ impl JointKernel<'_> {
         if elapsed != duration || posterior.time != end {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
-        let operator_error = JointOperatorError::from_projection(
+        let log_likelihood = log_likelihood + likelihood_correction;
+        let mut operator_error = JointOperatorError::from_projection(
             support.filter(|projection| !projection.is_complete()),
         );
-        let operator_error = conditional_cme_numerical
-            .map(|error| operator_error.clone().with_conditional_cme_numerical(error.upper))
-            .unwrap_or(operator_error);
+        operator_error.conditional_cme_numerical = conditional_cme_numerical.map(|error| error.upper);
+        operator_error.observation_likelihood = silence_probability.and_then(|probability| {
+            // Compare with the likelihood encoded by the actual stored log,
+            // including log evaluation and accumulated sum roundoff.
+            if !log_likelihood.is_finite() || log_likelihood > 0.0 {
+                return None;
+            }
+            let (encoded, _) =
+                first_arrival::stopped_clock(Interval::point(-log_likelihood), 1.0).ok()?;
+            let error = probability.sub(probability_interval(encoded)).ok()?;
+            Some(error.upper.max(-error.lower).min(1.0))
+        });
         operator_error.validate()?;
         Ok(JointTransition {
             expected_wealth: joint_wealth(&posterior),
             posterior,
-            log_likelihood: log_likelihood + likelihood_correction,
+            log_likelihood,
             operator_error,
             support_projection: support.filter(|projection| !projection.is_complete()),
         })
+    }
+}
+
+fn probability_interval(interval: Interval) -> Interval {
+    Interval {
+        lower: interval.lower.clamp(0.0, 1.0),
+        upper: interval.upper.clamp(0.0, 1.0),
     }
 }

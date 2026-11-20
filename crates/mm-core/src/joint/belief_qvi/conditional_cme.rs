@@ -32,6 +32,9 @@ pub(super) struct ConditionalStep {
     /// FSP first-exit mass plus an upper bound for omitted Poisson powers.
     /// Covered receipts have their own killed sink and never enter this mass.
     pub escaped_tail: Interval,
+    /// True when the supported generator has no finite-domain exit channel.
+    /// Poisson truncation is accounted separately in the numerical error.
+    pub closed_domain: bool,
     /// Local L1 error in the unnormalized survivor measure from reconstruction
     /// and omitted Poisson powers. This is only the CME substep error and
     /// excludes upstream posterior and finite-domain projection errors.
@@ -185,6 +188,7 @@ impl JointKernel<'_> {
             poisson_tail,
             occupation: _,
         } = advance(&rows, &initial, dt, self.propagation.maximum_steps, false)?;
+        let closed_domain = rows.iter().all(|row| row.escape == ZERO);
         let retained_mass = sum_intervals(&weights)?;
         let (survivor, error) = materialize_domain(&domain, &weights, self.model.hidden_states)?;
         // The FSP exit is separately accounted support loss. Only numerical
@@ -211,6 +215,7 @@ impl JointKernel<'_> {
                     upper: escaped.add(poisson_tail)?.upper,
                 }
             },
+            closed_domain,
             numerical_error: error.add(poisson_tail)?,
             retained_mass,
             maximum_new_notifications: if self
