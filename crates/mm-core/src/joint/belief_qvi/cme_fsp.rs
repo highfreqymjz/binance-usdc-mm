@@ -8,7 +8,9 @@ use super::*;
 use qvi::cell_enclosure::Interval;
 use std::collections::BTreeMap;
 mod slot_moment;
+mod command_support;
 pub use slot_moment::SlotMoment;
+pub use command_support::CommandSupport;
 
 impl PhysicalEventBinding {
     pub(super) fn delivery_slot_births(&self) -> Option<usize> {
@@ -215,6 +217,7 @@ pub struct ConditionalCmeArrivalMass {
 #[derive(Debug, Clone)]
 pub struct ConditionalCmeFsp {
     pub kernel_version: String,
+    pub command_support: Option<CommandSupport>,
     pub states: Vec<ConditionalCmeState>,
     pub escaped: Interval,
     /// Arrival mass before any escape. Use `arrival_probability_bound` to
@@ -440,6 +443,9 @@ impl ConditionalCmeFsp {
                     .div_positive(probability(retained.add(escaped)?)?)?,
             },
             continuation_anchor: None,
+            command_support: self.command_support.as_ref()
+                .map(|support| support.receipt(kernel, flow, delivery, label))
+                .transpose()?,
             normalizer: density,
             omitted_delivery_slots: combine_moment(
                 slot_moment::tighter(delivery_slots, marked_moment.and_then(SlotMoment::slots)),
@@ -567,6 +573,7 @@ impl ConditionalCmeFsp {
             let proof = projection::FilteredFspEnclosure {
                 evidence: projection::FspEvidence::Silence,
                 continuation_anchor: None,
+                command_support: self.command_support.clone(),
                 normalizer: evidence,
                 retained: self.states,
                 omitted_weight: omitted,
@@ -1092,6 +1099,8 @@ impl JointKernel<'_> {
                 duration,
             ))
         };
+        let command_support = CommandSupport::seed(prior, fsp_seed)?
+            .map(|support| support.hidden(self, flow)).transpose()?;
         let mut states = Vec::<JointBranch>::new();
         let mut initial = Vec::<Interval>::new();
         let mut keys = BTreeMap::<Vec<u8>, usize>::new();
@@ -1565,6 +1574,7 @@ impl JointKernel<'_> {
             }
             return Ok(Some(ConditionalCmeFsp {
                 kernel_version: qvi::SparseInformationModel::version(self)?,
+                command_support: command_support.clone(),
                 states: states
                     .into_iter()
                     .zip(current.iter().copied())
@@ -1675,6 +1685,7 @@ impl JointKernel<'_> {
         };
         Ok(Some(ConditionalCmeFsp {
             kernel_version: qvi::SparseInformationModel::version(self)?,
+            command_support,
             states: states
                 .into_iter()
                 .zip(result.iter().copied())

@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 54;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 55;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2257,9 +2257,18 @@ impl Artifact {
         state: &EngineState,
         posterior: &mut JointPosterior,
     ) -> Result<()> {
+        self.local_execution_steps(state, posterior).map(|_| ())
+    }
+
+    fn local_execution_steps(
+        &self,
+        state: &EngineState,
+        posterior: &mut JointPosterior,
+    ) -> Result<Vec<(super::belief_qvi::JointCommandIdentity, crate::engine::CommandStatus)>> {
         use super::belief_qvi::JointCommandIdentity;
         let runtime = &self.joint;
         let initial_count = posterior.known_commands.len();
+        let mut steps = Vec::new();
         for _ in 0..=initial_count {
             let catalog = runtime
                 .law
@@ -2289,11 +2298,12 @@ impl Artifact {
                 {
                     return Err("local joint mode differs from canonical Core execution".into());
                 }
-                return Ok(());
+                return Ok(steps);
             };
             *posterior =
                 self.model
                     .joint_local_execution(&runtime.law, posterior, &identity, status)?;
+            steps.push((identity, status));
         }
         Err("local command transport failed to converge".into())
     }
@@ -2310,7 +2320,7 @@ impl Artifact {
             mode: posterior.known_mode,
             coordinates: posterior.known_coordinates.clone(),
         };
-        self.transport_execution_likelihood(state, prior, posterior, |single| {
+        self.transport_execution_likelihood(state, prior, posterior, None, |single| {
             let mut next = self.apply_prepared_choice(state, single, choice)?;
             if next.known_mode != projection.mode {
                 return Err("prepared action FSP destination mode differs".into());
@@ -2331,7 +2341,21 @@ impl Artifact {
         posterior: &JointPosterior,
     ) -> Result<Option<crate::engine::LikelihoodRecord>> {
         let execution = self.execution.as_ref().ok_or("joint lifecycle catalog missing")?;
-        self.transport_execution_likelihood(state, prior, posterior, |single| {
+        let support = state.continuous_likelihood.as_ref()
+            .and_then(|record| record.operator_error.filtered_fsp.as_ref())
+            .and_then(|proof| proof.command_support.as_ref());
+        let mapped_support = if let Some(support) = support {
+            let mut nominal = prior.clone();
+            let steps = self.local_execution_steps(state, &mut nominal)?;
+            let mut support = support.clone();
+            for (identity, status) in steps {
+                support = support.local_step(&self.joint.law, &identity, status)?;
+            }
+            Some(support)
+        } else {
+            None
+        };
+        self.transport_execution_likelihood(state, prior, posterior, mapped_support, |single| {
             let mut next = single.clone();
             self.apply_local_execution(state, &mut next)?;
             execution.bind_joint_execution(state, &self.binding.features, &mut next)?;
@@ -2353,6 +2377,7 @@ impl Artifact {
         state: &EngineState,
         prior: &JointPosterior,
         posterior: &JointPosterior,
+        mapped_support: Option<super::belief_qvi::cme_fsp::CommandSupport>,
         mut transport: impl FnMut(&JointPosterior) -> Result<JointPosterior>,
     ) -> Result<Option<crate::engine::LikelihoodRecord>> {
         use super::belief_qvi::cme_fsp::ConditionalCmeState;
@@ -2376,7 +2401,7 @@ impl Artifact {
         {
             return Err("execution FSP anchor differs from prior".into());
         }
-        if proof.omitted_weight.upper > 0.0 {
+        if proof.omitted_weight.upper > 0.0 && mapped_support.is_none() {
             return Err("execution omitted command identity/phase support is unproved".into());
         }
         let mut single_template = prior.clone();
@@ -2407,6 +2432,16 @@ impl Artifact {
             }
             *cell = next;
         }
+        proof.command_support = match mapped_support {
+            Some(support) => {
+                support.validate(&self.joint.law)?;
+                support.covers(&proof.retained)?;
+                Some(support)
+            }
+            None => Some(super::belief_qvi::cme_fsp::CommandSupport::from_cells(
+                posterior, &proof.retained,
+            )?),
+        };
         // Interventions can pay an immediate reward and change its enclosure.
         // Recompute the accrued-wealth error against the mapped nominal mean.
         let reported = super::belief_qvi::joint_wealth(posterior);

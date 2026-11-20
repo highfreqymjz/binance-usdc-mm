@@ -43,6 +43,10 @@ pub struct FilteredFspEnclosure {
     pub evidence: FspEvidence,
     /// Set by the engine after committing the matching canonical projection.
     pub(crate) continuation_anchor: Option<String>,
+    /// Inductive command locations across retained and omitted physical paths.
+    /// A missing predecessor proof cannot be reconstructed from retained cells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_support: Option<cme_fsp::CommandSupport>,
     pub normalizer: Interval,
     /// Unnormalized absolute wealth and delivery-slot moments on omitted paths.
     pub omitted_abs_wealth: Option<f64>,
@@ -201,6 +205,9 @@ impl FilteredFspEnclosure {
     }
     pub(super) fn validate(&self) -> Result<()> {
         self.normalizer.validate()?;
+        if let Some(support) = &self.command_support {
+            support.covers(&self.retained)?;
+        }
         if self.omitted_slot_moment.is_some_and(|m| !m.valid()) {
             return Err("invalid omitted exponential slot moment".into());
         }
