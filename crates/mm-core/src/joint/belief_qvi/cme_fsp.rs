@@ -233,25 +233,11 @@ impl ConditionalCmeFsp {
         payload: &[(usize, f64)],
         exact_additive: bool,
     ) -> Result<projection::FilteredFspEnclosure> {
-        let (label, private) = match observation {
-            JointObservation::Public { label, .. } | JointObservation::Other { label, .. } => {
-                (label.as_str(), None)
-            }
-            JointObservation::Private {
-                legs, completions, ..
-            } => {
-                let (fresh, done) = private_innovation(kernel.law, prior, legs, completions)?;
-                let fill = fresh.first().copied();
-                let completion = done.first().copied();
-                let name = match (fill, completion) {
-                    (Some(_), Some(_)) => "private:fill+completion",
-                    (Some(_), None) => "private:fill",
-                    (None, Some(_)) => "private:completion",
-                    (None, None) => return Err("private packet has no fresh evidence".into()),
-                };
-                (name, Some((fill, completion)))
-            }
-            _ => return Err("not an immediate mark or identified private fill".into()),
+        let delivery = DeliveryPacket::decode(kernel.law, prior, observation)?;
+        let label = match (delivery, observation) {
+            (Some(d), _) => d.label(),
+            (_, JointObservation::Other { label, .. }) => label,
+            _ => return Err("not a marked receipt".into()),
         };
         let zero = Interval::point(0.0);
         let mut retained = zero;
@@ -294,112 +280,17 @@ impl ConditionalCmeFsp {
             if b.covariance.is_some() && !(exact_additive && payload.is_empty()) {
                 return Err("unqualified Gaussian receipt row".into());
             }
-            if let JointObservation::Public { trade, .. } = observation {
-                // The stationary row builder admits only deterministic PGF cohorts.
-                // Thus this decrement and its u32 multiplicity are exact, not a
-                // certificate for a floating-point derivative root projection.
-                if b.unnotified.iter().any(|g| g.presence() != 1.0)
-                    || b.public_receipt_groups().any(|(_, g)| g.len() != 1)
-                {
-                    return Err("public receipt requires exact count multiplicity".into());
-                }
-                let i = b
-                    .theta
-                    .masses
-                    .iter()
-                    .position(|&p| p == 1.0)
-                    .ok_or("missing source theta")?;
-                Model::public_destinations(
-                    kernel.law,
-                    &b,
-                    label,
-                    trade,
-                    |sweep| {
-                        let p = sweep.likelihood_enclosure(kernel.law, trade)?;
-                        Ok((p.upper > 0.0).then_some(p))
-                    },
-                    |next, phase, count, p| {
-                        let m = state
-                            .mass
-                            .mul(Interval::point(
-                                kernel.law.delivery.hypotheses[i].public_rates[phase],
-                            ))?
-                            .mul(Interval::point(count))?
-                            .mul(p)?;
-                        record(next, m)
-                    },
-                )?;
-                continue;
-            }
-            if let Some((leg, completion)) = private {
+            if let Some(packet) = delivery {
                 let i = b
                     .theta
                     .masses
                     .iter()
                     .position(|&w| w == 1.0)
-                    .ok_or("missing source theta")?;
-                let destination = |owner, fill| -> Result<JointBranch> {
-                    let mut next = b.clone();
-                    apply_private_receipt(
-                        kernel.law,
-                        &mut next,
-                        owner,
-                        fill,
-                        completion.is_some(),
-                    )?;
-                    Ok(next)
-                };
-                let Some(leg) = leg else {
-                    let received = completion.ok_or("standalone terminal receipt missing")?;
-                    for (k, pending) in b.pending.iter().enumerate() {
-                        if !completion_matches(pending, kernel.law, received) {
-                            continue;
-                        }
-                        let Some(contract) = eligible_completion(kernel.law, pending, None)? else {
-                            continue;
-                        };
-                        let m = state
-                            .mass
-                            .mul(Interval::point(contract.rates_per_second[i][pending.phase]))?;
-                        if m.upper > 0.0 {
-                            record(destination(k, None)?, m)?;
-                        }
-                    }
-                    continue;
-                };
-                Model::visit_fill_owners(kernel.law, &b, leg, completion, |k, l, pending| {
-                    let remaining = remaining_fill_atoms(&pending.fills[l])?;
-                    let mut compatible = zero;
-                    let mut selected_size = zero;
-                    for (q, weight) in private_sizes(&kernel.law.delivery, remaining) {
-                        compatible = compatible.add(Interval::point(weight))?;
-                        if q == leg.quantity_atoms {
-                            selected_size = selected_size.add(Interval::point(weight))?;
-                        }
-                    }
-                    if selected_size.upper == 0.0 {
-                        return Ok(());
-                    }
-                    let size = probability(selected_size.div_positive(compatible)?)?;
-                    let terminal =
-                        eligible_completion(kernel.law, pending, Some((l, leg.quantity_atoms)))?;
-                    let bundled = Interval::point(
-                        terminal.map_or(0.0, |c| c.fill_probability[i][pending.phase]),
-                    );
-                    let mark = if completion.is_some() {
-                        bundled
-                    } else {
-                        probability(Interval::point(1.0).sub(bundled)?)?
-                    };
-                    let m = state
-                        .mass
-                        .mul(Interval::point(
-                            kernel.law.delivery.hypotheses[i].private_rates[pending.phase],
-                        ))?
-                        .mul(size)?
-                        .mul(mark)?;
+                    .ok_or("missing CME source theta")?;
+                packet.visit_rates(kernel.law, &b, i, Interval::point(1.0), |owner, rate| {
+                    let m = state.mass.mul(rate)?;
                     if m.upper > 0.0 {
-                        record(destination(k, Some((l, leg)))?, m)?;
+                        record(owner.exact_destination(kernel.law, &b)?, m)?;
                     }
                     Ok(())
                 })?;
@@ -424,48 +315,15 @@ impl ConditionalCmeFsp {
         let mut delivery_slots = None;
         let omitted = if escaped.upper == 0.0 {
             zero
-        } else if matches!(observation, JointObservation::Public { .. }) {
+        } else if let Some(packet) = delivery {
             let slots = self
                 .escaped_delivery_slots_upper
-                .ok_or("missing public delivery-slot bound after escape")?;
-            let cap = kernel
-                .law
-                .delivery
-                .hypotheses
-                .iter()
-                .flat_map(|h| h.public_rates.iter().copied())
-                .fold(0.0, f64::max);
+                .ok_or("missing delivery-slot moment after CME escape")?;
             Interval {
                 lower: 0.0,
                 upper: slots,
             }
-            .mul(Interval::point(cap))?
-        } else if let Some((fill, _)) = private {
-            let slots = self
-                .escaped_delivery_slots_upper
-                .ok_or("missing global private slot birth bound after escape")?;
-            let cap = if fill.is_some() {
-                kernel
-                    .law
-                    .delivery
-                    .hypotheses
-                    .iter()
-                    .flat_map(|h| h.private_rates.iter().copied())
-                    .fold(0.0, f64::max)
-            } else {
-                kernel
-                    .law
-                    .events
-                    .iter()
-                    .filter_map(|e| e.completion.as_ref())
-                    .flat_map(|c| c.rates_per_second.iter().flatten().copied())
-                    .fold(0.0, f64::max)
-            };
-            Interval {
-                lower: 0.0,
-                upper: slots,
-            }
-            .mul(Interval::point(cap))?
+            .mul(Interval::point(packet.per_slot_cap(kernel.law)))?
         } else {
             let projection = JointSupportProjection {
                 upper_odds: None,
@@ -652,6 +510,7 @@ impl ConditionalCmeFsp {
             posterior,
             log_likelihood,
             operator_error: JointOperatorError {
+                propagation_route: None,
                 observation_likelihood: Some(likelihood_error),
                 filtered_fsp,
                 transition: Some(transition_error),
@@ -831,7 +690,7 @@ struct Row {
     total: Interval,
 }
 
-fn probability(mut x: Interval) -> Result<Interval> {
+pub(super) fn probability(mut x: Interval) -> Result<Interval> {
     x.lower = x.lower.max(0.0);
     x.upper = x.upper.min(1.0);
     x.validate()?;
@@ -914,7 +773,7 @@ impl JointKernel<'_> {
     /// Bound the compensator of slot births even outside the enumerated graph.
     /// Ignore enabling guards; phase changes, activation and notification
     /// delivery cannot create new physical fill legs or terminal claims.
-    fn global_delivery_slot_birth_rate(&self, flow: &str) -> Option<Interval> {
+    pub(super) fn global_delivery_slot_birth_rate(&self, flow: &str) -> Option<Interval> {
         let mut cap = 0.0_f64;
         for (mode, model) in self.model.modes.iter().enumerate() {
             let f = model.flows.iter().find(|f| f.id == flow)?;
@@ -1214,17 +1073,9 @@ impl JointKernel<'_> {
         let mut frontier_abs = Some(0.0_f64);
         let mut frontier_slots = Some(0_usize);
         let mut note_escape = |atom: &JointBranch| {
-            let anonymous = atom.unnotified.iter().try_fold(0_usize, |n, g| {
-                n.checked_add(usize::try_from(g.count).ok()?)
-            });
-            let slots = anonymous.and_then(|n| {
-                atom.pending.iter().try_fold(n, |sum, p| {
-                    sum.checked_add(p.fills.len())?
-                        .checked_add(usize::from(p.completion.is_some()))?
-                        .checked_add(usize::from(!p.public_received && !p.public_lost))
-                })
-            });
-            frontier_slots = frontier_slots.zip(slots).map(|(a, b)| a.max(b));
+            frontier_slots = frontier_slots
+                .zip(atom.delivery_slot_ceiling())
+                .map(|(a, b)| a.max(b));
             frontier_abs = frontier_abs.and_then(|old| {
                 (!atom.wealth_is_mean).then(|| {
                     old.max(atom.accrued_wealth_bounds.lower.abs())

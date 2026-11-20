@@ -557,10 +557,14 @@ impl Affine {
         let depends_on_unbounded = !axes.is_empty() && depends(self, axes);
         if depends_on_unbounded
             && (axes.iter().any(|&a| self.coefficients.get(a) != Some(&0.0))
-                || self
-                    .nonlinear
-                    .iter()
-                    .any(|term| !matches!(term, Nonlinear::HawkesMark { .. })))
+                || self.nonlinear.iter().any(|term| {
+                    !matches!(
+                        term,
+                        Nonlinear::HawkesMark { .. }
+                            | Nonlinear::Product { .. }
+                            | Nonlinear::Queue { .. }
+                    )
+                }))
         {
             return Ok(FieldEnclosure::Unknown(UnknownField::UnboundedCoordinate));
         }
@@ -575,9 +579,19 @@ impl Affine {
         for term in &self.nonlinear {
             let enclosed = match term {
                 Nonlinear::Product { left, right } => {
-                    match (left.enclose(coordinates)?, right.enclose(coordinates)?) {
+                    // Queue-lift multiplies a marked intensity by a kernel
+                    // probability. Both fields see the same physical tube;
+                    // neither may read a Gaussian coordinate as its mean.
+                    match (
+                        left.enclose_with_unbounded_axes(coordinates, axes)?,
+                        right.enclose_with_unbounded_axes(coordinates, axes)?,
+                    ) {
                         (FieldEnclosure::Known(left), FieldEnclosure::Known(right)) => {
-                            FieldEnclosure::Known(left.mul(right)?)
+                            let mut product = left.mul(right)?;
+                            if left.lower >= 0.0 && right.lower >= 0.0 {
+                                product.lower = product.lower.max(0.0);
+                            }
+                            FieldEnclosure::Known(product)
                         }
                         (FieldEnclosure::Unknown(reason), _)
                         | (_, FieldEnclosure::Unknown(reason)) => FieldEnclosure::Unknown(reason),
@@ -624,6 +638,11 @@ impl Affine {
                     }
                     unknown => unknown,
                 },
+                Nonlinear::Queue { probability }
+                    if probability.age_axes.iter().any(|a| axes.contains(&a.axis)) =>
+                {
+                    FieldEnclosure::Unknown(UnknownField::UnboundedCoordinate)
+                }
                 Nonlinear::Queue { probability } => queue_probability(probability, coordinates)?,
                 Nonlinear::Hazard {
                     hazard,
@@ -749,15 +768,25 @@ impl Affine {
                         context.bounds[*channel].as_ref(),
                         mark.as_ref(),
                     )? {
-                        FieldEnclosure::Known(probability) => FieldEnclosure::Known(
-                            Interval::point(*weight).mul(rate)?.mul(probability)?,
-                        ),
+                        FieldEnclosure::Known(probability) => {
+                            let mut x = Interval::point(*weight).mul(rate)?.mul(probability)?;
+                            if *weight >= 0.0 {
+                                x.lower = x.lower.max(0.0);
+                            }
+                            FieldEnclosure::Known(x)
+                        }
                         unknown => unknown,
                     }
                 }
             };
             match enclosed {
-                FieldEnclosure::Known(term) => value = value.add(term)?,
+                FieldEnclosure::Known(term) => {
+                    let positive = value.lower >= 0.0 && term.lower >= 0.0;
+                    value = value.add(term)?;
+                    if positive {
+                        value.lower = value.lower.max(0.0);
+                    }
+                }
                 unknown => return Ok(unknown),
             }
         }

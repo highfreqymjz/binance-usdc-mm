@@ -8,7 +8,7 @@
 //! not as a renormalized subset of the available finite support.
 //! It nevertheless evolves continuous coordinates *between* point steps, so
 //! later physical/notification rates see the evolved prices, ages and memory.
-use super::projection::ProjectionMode;
+use super::projection::{ProjectionMode, PropagationRoute};
 use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
 
@@ -353,6 +353,7 @@ impl JointKernel<'_> {
         duration: f64,
     ) -> Result<JointPosterior> {
         self.latent_endpoint(prior, flow, end, duration, None)
+            .map(|v| v.0)
     }
 
     fn latent_endpoint(
@@ -362,7 +363,7 @@ impl JointKernel<'_> {
         end: f64,
         duration: f64,
         escaped: Option<&mut Interval>,
-    ) -> Result<JointPosterior> {
+    ) -> Result<(JointPosterior, DiffusionMode)> {
         let mut endpoint = prior.clone();
         endpoint.time = end;
         self.observation
@@ -387,7 +388,10 @@ impl JointKernel<'_> {
         if raw.len() != 1 {
             return Err("joint latent continuous step lacks a single observation group".into());
         }
-        Ok(raw.pop().ok_or("joint continuous group absent")?.1)
+        Ok((
+            raw.pop().ok_or("joint continuous group absent")?.1,
+            diffusion_mode,
+        ))
     }
 
     fn evolve_hybrid_with_projection(
@@ -450,7 +454,7 @@ impl JointKernel<'_> {
             let exact_additive = exact.is_some();
             let rounded = independent_gaussian && !exact_additive && fsp_seed.is_none();
             let continuous_endpoint = if rounded {
-                Some(self.latent_endpoint(prior, flow, end, duration, None)?)
+                Some(self.latent_continuous_endpoint(prior, flow, end, duration)?)
             } else {
                 None
             };
@@ -495,6 +499,13 @@ impl JointKernel<'_> {
                 if let Some(mut transition) =
                     fsp.into_silent_transition(fsp_prior, end, retain_silence && !rounded)?
                 {
+                    transition.operator_error.propagation_route = Some(if rounded {
+                        PropagationRoute::RoundedGaussianFsp
+                    } else if exact_additive {
+                        PropagationRoute::ExactGaussianFsp
+                    } else {
+                        PropagationRoute::StationaryFsp
+                    });
                     match marked {
                         Some(Ok(proof)) => transition.operator_error.filtered_fsp = Some(proof),
                         Some(Err(reason)) => {
@@ -534,6 +545,7 @@ impl JointKernel<'_> {
             ProjectionMode::Bounded(None) => Some(JointSupportProjection::start(prior)?),
         };
         let mut posterior = prior.clone();
+        let (mut used_cubature, mut used_gaussian) = (false, false);
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
         let mut likelihood_correction: f64 = 0.0;
@@ -550,13 +562,17 @@ impl JointKernel<'_> {
                 prior.time + next_elapsed
             };
             let mut continuous_escape = Interval::point(0.0);
-            let endpoint = self.latent_endpoint(
+            let (endpoint, mode) = self.latent_endpoint(
                 &posterior,
                 flow,
                 next_time,
                 dt,
                 support.is_some().then_some(&mut continuous_escape),
             )?;
+            match mode {
+                DiffusionMode::Gaussian => used_gaussian = true,
+                DiffusionMode::Cubature => used_cubature = true,
+            }
             let (mut next, point_escape) = if support.is_some() {
                 self.model.bounded_joint_point_step(
                     self.law,
@@ -636,6 +652,12 @@ impl JointKernel<'_> {
         }
         let support_projection = support.filter(|projection| !projection.is_complete());
         let mut operator_error = JointOperatorError::from_projection(support_projection);
+        operator_error.propagation_route = Some(match (used_cubature, used_gaussian) {
+            (true, true) => PropagationRoute::HybridMixed,
+            (true, false) => PropagationRoute::HybridCubature,
+            (false, true) => PropagationRoute::HybridGaussian,
+            (false, false) => PropagationRoute::ZeroDuration,
+        });
         operator_error = operator_error.with_unknown_reason("hybrid endpoint propagation has no certified continuous posterior transition enclosure");
         if !unobserved
             && duration > 0.0

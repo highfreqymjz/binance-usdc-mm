@@ -8,6 +8,9 @@ use super::{
 pub mod cme_fsp;
 mod commands;
 mod continuous_receipt;
+mod delivery_evidence;
+mod slot_growth;
+use delivery_evidence::{DeliveryPacket, PublicOwner};
 pub mod enclosure;
 mod evolution;
 mod first_arrival;
@@ -21,7 +24,7 @@ mod posterior;
 use posterior::{JointBranchMeasure, compact_joint_branches};
 pub(crate) mod projection;
 mod theta;
-pub use projection::{JointOperatorError, JointSupportProjection};
+pub use projection::{JointOperatorError, JointSupportProjection, PropagationRoute};
 mod unnotified;
 pub use theta::ThetaMeasure;
 use theta::positive_product;
@@ -4385,8 +4388,19 @@ impl Model {
         branch: &JointBranch,
         label: &str,
         trade: &crate::facts::PublicTrade,
-        mut mark: impl FnMut(SweepQuantity) -> Result<Option<W>>,
+        mark: impl FnMut(SweepQuantity) -> Result<Option<W>>,
         mut emit: impl FnMut(JointBranch, usize, f64, W) -> Result<()>,
+    ) -> Result<()> {
+        Self::public_sources(law, branch, label, trade, mark, |owner, weight| {
+            let (next, phase, count) = owner.destination(branch)?;
+            emit(next, phase, count, weight)
+        })
+    }
+
+    fn public_sources<'a, W>(
+        law: &JointLaw, branch: &'a JointBranch, label: &str, trade: &crate::facts::PublicTrade,
+        mut mark: impl FnMut(SweepQuantity) -> Result<Option<W>>,
+        mut emit: impl FnMut(PublicOwner<'a>, W) -> Result<()>,
     ) -> Result<()> {
         let range = trade.native_range()?;
         let required = {
@@ -4422,9 +4436,7 @@ impl Model {
             else {
                 continue;
             };
-            let mut arrived = branch.clone();
-            let count = arrived.remove_public_receipt_group(index)?;
-            emit(arrived, 0, count, weight)?;
+            emit(PublicOwner::Anonymous(index, group), weight)?;
         }
         for (k, pending) in branch.pending.iter().enumerate() {
             if required.is_some_and(|owner| owner != k)
@@ -4489,11 +4501,7 @@ impl Model {
             if unknown_price {
                 return Err("public trade likelihood requires a bound execution price".into());
             }
-            let mut next = branch.clone();
-            next.pending[k].public_received = true;
-            next.pending[k].public_range = Some(range);
-            next.pending.retain(pending_notification_unresolved);
-            emit(next, pending.phase, 1.0, weight)?;
+            emit(PublicOwner::Pending(k, range), weight)?;
         }
         Ok(())
     }
@@ -4844,6 +4852,7 @@ impl Model {
         // state. Receipt conditioning and canonical endpoint projection can
         // invalidate a posterior certificate, but do not change that forecast.
         let error = &mut transition.operator_error;
+        let route = error.propagation_route;
         let clocks = (
             error.nonpositive_mark_before_receipt.take(),
             error.inventory_limit_before_receipt.take(),
@@ -5086,6 +5095,7 @@ impl Model {
             transition.operator_error = receipt_error;
         }
         let mut transition = finish(transition)?;
+        transition.operator_error.propagation_route = route;
         (
             transition.operator_error.nonpositive_mark_before_receipt,
             transition.operator_error.inventory_limit_before_receipt,
@@ -7397,7 +7407,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v34-marked-boundary-density",
+            "joint-source-theta-receipt-law-v35-delivery-boundary-density",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

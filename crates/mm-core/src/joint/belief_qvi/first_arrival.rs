@@ -141,6 +141,19 @@ enum PathQuery {
     },
 }
 
+#[derive(Clone, Copy)]
+enum ReceiptWeight<'a> {
+    Immediate {
+        label: &'a str,
+        payload: &'a [(usize, f64)],
+        global_cap: Option<f64>,
+    },
+    Delivery {
+        packet: super::DeliveryPacket<'a>,
+        slot_cap: f64,
+    },
+}
+
 impl JointKernel<'_> {
     /// CDF of the first receipt by this horizon, conditional on the supplied
     /// represented prior. This is a marginal of the event clock, not a
@@ -404,21 +417,45 @@ impl JointKernel<'_> {
         observation: &super::JointObservation,
         payload: &[(usize, f64)],
     ) -> Result<MarkedBoundaryEvidence> {
-        let super::JointObservation::Other { label, identity } = observation else {
-            return Err("delivery source has no marked boundary density bound".into());
-        };
-        if !payload.is_empty() {
-            self.validate_atomic_mark_rows(flow, label, payload)?;
-        }
+        let identity = observation
+            .identity()
+            .ok_or("boundary query requires an identified receipt")?;
+        let (label, weight) =
+            if let Some(packet) = super::DeliveryPacket::decode(self.law, prior, observation)? {
+                if !payload.is_empty() {
+                    return Err("delivery has no separately certified coordinate payload".into());
+                }
+                (
+                    packet.label(),
+                    ReceiptWeight::Delivery {
+                        packet,
+                        slot_cap: packet.per_slot_cap(self.law),
+                    },
+                )
+            } else if let super::JointObservation::Other { label, .. } = observation {
+                if !payload.is_empty() {
+                    self.validate_atomic_mark_rows(flow, label, payload)?;
+                }
+                let cap = super::JointSupportProjection {
+                    upper_odds: None,
+                    public_count_ceiling: None,
+                }
+                .observation_upper(self.model, self.law, flow, observation)?;
+                (
+                    label.as_str(),
+                    ReceiptWeight::Immediate {
+                        label: super::observed_joint_label(label),
+                        payload,
+                        global_cap: cap,
+                    },
+                )
+            } else {
+                return Err("no marked boundary clock for this observation".into());
+            };
         let axis = self
             .mark_wealth
             .ok_or("missing physical mark axis")?
             .mark_axis;
-        let cap = super::JointSupportProjection {
-            upper_odds: None,
-            public_count_ceiling: None,
-        }
-        .observation_upper(self.model, self.law, flow, observation)?;
         let mut knots = vec![(0.0, Interval::point(0.0))];
         let mid = duration.lower * 0.5;
         if self.law.maximum_observations >= 3 && mid > 0.0 && mid < duration.lower {
@@ -433,7 +470,7 @@ impl JointKernel<'_> {
                 endpoint: None,
                 silent_through_horizon: true,
             }),
-            Some((super::observed_joint_label(label), payload, cap)),
+            Some(weight),
             &mut knots,
         )?;
         if receipt_density.lower <= 0.0 {
@@ -453,7 +490,7 @@ impl JointKernel<'_> {
         }
         let evidence = MarkedBoundaryEvidence {
             packet: identity.clone(),
-            label: label.clone(),
+            label: label.to_owned(),
             duration_seconds: duration,
             hit_by_given_receipt: FirstHitClock {
                 origin_seconds: prior.time,
@@ -472,7 +509,7 @@ impl JointKernel<'_> {
         flow: &str,
         duration: Interval,
         query: Option<PathQuery>,
-        mark_weight: Option<(&str, &[(usize, f64)], Option<f64>)>,
+        mark_weight: Option<ReceiptWeight<'_>>,
         earlier: &mut [(f64, Interval)],
     ) -> Result<(Interval, Interval)> {
         use super::enclosure::FieldEnclosure;
@@ -494,6 +531,8 @@ impl JointKernel<'_> {
         let zero = Interval::point(0.0);
         let one = Interval::point(1.0);
         let prior_mass = super::evolution::represented_mass(&prior.branches)?;
+        let slot_birth_rate = std::cell::OnceCell::new();
+        let slot_growth = std::cell::OnceCell::new();
         let mut mixture = zero;
         let mut silence_sum = zero;
         for branch in &prior.branches {
@@ -627,10 +666,10 @@ impl JointKernel<'_> {
                         }
                         *sum = sum.add(r)?;
                         if physical.is_none()
-                            && mark_weight.is_some_and(|(label, payload, _)| {
-                                super::observed_joint_label(&mark.label) == label
-                                    && super::matches_reset_payload(mark, payload)
-                            })
+                            && let Some(ReceiptWeight::Immediate { label, payload, .. }) =
+                                mark_weight
+                            && super::observed_joint_label(&mark.label) == label
+                            && super::matches_reset_payload(mark, payload)
                         {
                             selected_rate = selected_rate.add(r)?;
                         }
@@ -667,10 +706,20 @@ impl JointKernel<'_> {
                     receipt = receipt.add(super::private_receipt_rate(self.law, pending, i)?)?;
                 }
                 let mut quiet = survival(hidden.add(receipt)?)?;
-                if !point.unnotified.is_empty() {
-                    let z = survival(Interval::point(
+                let z = if point.unnotified.is_empty() {
+                    one
+                } else {
+                    survival(Interval::point(
                         self.law.delivery.hypotheses[i].public_rates[0],
-                    ))?;
+                    ))?
+                };
+                if let Some(ReceiptWeight::Delivery { packet, .. }) = mark_weight {
+                    packet.visit_rates(self.law, &point, i, z, |_, r| {
+                        selected_rate = selected_rate.add(r)?;
+                        Ok(())
+                    })?;
+                }
+                if !point.unnotified.is_empty() {
                     for cohort in &point.unnotified {
                         let p = Interval::point(cohort.presence());
                         let mut factor = intersect_probability(one.sub(p)?.add(p.mul(z)?)?)?;
@@ -697,17 +746,46 @@ impl JointKernel<'_> {
                 // On an uninterrupted path, multiply the *pathwise* survival
                 // and intensity envelopes. After a hidden jump only a global
                 // intensity cap bounds the unseen receipt density (not 1).
-                let (quiet_weight, unresolved) = if let Some((_, _, cap)) = mark_weight {
-                    let tail = if hidden_chance.upper == 0.0 {
-                        zero
-                    } else {
-                        Interval {
-                            lower: 0.0,
-                            upper: hidden_chance.upper,
+                let (quiet_weight, unresolved) = if let Some(weight) = mark_weight {
+                    let chance = Interval {
+                        lower: 0.0,
+                        upper: hidden_chance.upper,
+                    };
+                    let tail = match weight {
+                        _ if chance.upper == 0.0 => zero,
+                        ReceiptWeight::Immediate { global_cap, .. } => {
+                            chance.mul(Interval::point(
+                                global_cap.ok_or("unbounded marked intensity after hidden jump")?,
+                            ))?
                         }
-                        .mul(Interval::point(
-                            cap.ok_or("unbounded marked intensity after hidden jump")?,
-                        ))?
+                        ReceiptWeight::Delivery { slot_cap, .. } => {
+                            // N(t) 1_{hidden} <= N(0) 1_{hidden} + births(t).
+                            // The birth compensator is unconditional; multiplying
+                            // it by the hidden probability would undercount paths.
+                            let n = point
+                                .delivery_slot_ceiling()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or("initial delivery-slot ceiling not representable")?;
+                            let births = match slot_birth_rate
+                                .get_or_init(|| self.global_delivery_slot_birth_rate(flow))
+                            {
+                                Some(rate) => rate.mul(duration)?,
+                                None => slot_growth
+                                    .get_or_init(|| {
+                                        super::slot_growth::SlotGrowth::for_flow(self, flow)
+                                    })
+                                    .as_ref()
+                                    .map_err(Clone::clone)?
+                                    .births(&point, duration)?,
+                            };
+                            chance
+                                .mul(Interval::point(f64::from(n)))?
+                                .add(Interval {
+                                    lower: 0.0,
+                                    upper: births.upper,
+                                })?
+                                .mul(Interval::point(slot_cap))?
+                        }
                     };
                     (quiet.mul(selected_rate)?, tail)
                 } else {

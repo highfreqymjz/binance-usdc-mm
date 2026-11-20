@@ -180,6 +180,20 @@ impl FilteredFspEnclosure {
     }
 }
 
+/// Completed propagation leg, independent of whether subsequent conditioning
+/// or prefix qualification kept any certificate. Never infer this from TV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PropagationRoute {
+    StationaryFsp,
+    ExactGaussianFsp,
+    RoundedGaussianFsp,
+    HybridCubature,
+    HybridGaussian,
+    HybridMixed,
+    ZeroDuration,
+}
+
 /// Structured error state for the joint filtering/operator path.
 ///
 /// `None` means that the corresponding bound is unknown. It is deliberately
@@ -189,6 +203,8 @@ impl FilteredFspEnclosure {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointOperatorError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub propagation_route: Option<PropagationRoute>,
     #[serde(default)]
     pub observation_likelihood: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +276,7 @@ pub struct JointOperatorError {
 impl Default for JointOperatorError {
     fn default() -> Self {
         Self {
+            propagation_route: None,
             observation_likelihood: None,
             filtered_fsp: None,
             transition: None,
@@ -295,6 +312,7 @@ impl JointOperatorError {
             // A missing support projection does not prove that the observation
             // likelihood error is zero. The current observation paths expose a
             // point estimate unless a separate likelihood certificate exists.
+            propagation_route: None,
             observation_likelihood: None,
             filtered_fsp: None,
             // The current hybrid propagation has no certified transition
