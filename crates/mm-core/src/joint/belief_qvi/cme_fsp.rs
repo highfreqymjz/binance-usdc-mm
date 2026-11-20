@@ -7,6 +7,17 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 use std::collections::BTreeMap;
+mod slot_moment;
+pub use slot_moment::SlotMoment;
+
+impl PhysicalEventBinding {
+    pub(super) fn delivery_slot_births(&self) -> Option<usize> {
+        self.fill_legs
+            .len()
+            .checked_add(usize::from(self.completion.is_some()))?
+            .checked_add(usize::from(self.public_label.is_some()))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContinuousLeg {
@@ -52,7 +63,7 @@ pub struct ConditionalCmeState {
 impl ConditionalCmeState {
     /// Restore the Markov sufficient state after integrating occurrence times.
     /// Delivery rates use the phase. The occurrence timestamp is diagnostic.
-    fn into_branch(self, mass: f64, diagnostic_time: f64) -> JointBranch {
+    pub(crate) fn into_branch(self, mass: f64, diagnostic_time: f64) -> JointBranch {
         JointBranch {
             mass,
             theta: self.theta,
@@ -85,7 +96,7 @@ impl ConditionalCmeState {
         }
     }
 
-    fn from_branch(branch: JointBranch, mass: Interval) -> Self {
+    pub(crate) fn from_branch(branch: JointBranch, mass: Interval) -> Self {
         Self {
             theta: branch.theta,
             path_risk: branch.path_risk,
@@ -214,6 +225,7 @@ pub struct ConditionalCmeFsp {
     pub escaped_silent_wealth_abs: Option<f64>,
     /// Upper bound for the unnormalized outstanding public, fill and terminal slot count on omitted paths.
     pub escaped_delivery_slots_upper: Option<f64>,
+    pub escaped_slot_moment: Option<SlotMoment>,
     /// First-arrival mass indexed by the pre-receipt state in `states`.
     pub first_arrival_by_state: Vec<Interval>,
     pub first_arrival_by_source: Vec<ConditionalCmeArrivalMass>,
@@ -246,6 +258,10 @@ impl ConditionalCmeFsp {
         let mut overflow = zero;
         let mut overflow_abs = Some(zero);
         let mut overflow_slots = Some(zero);
+        let source_moment = self.escaped_slot_moment;
+        let a = source_moment.map_or(1.0, |m| m.exponent);
+        let b = if delivery.is_some() { a * 0.5 } else { a };
+        let mut overflow_moment = (b > 0.0).then(|| SlotMoment::zero(b));
         let mut atoms = BTreeMap::<Vec<u8>, ConditionalCmeState>::new();
         let mut record = |next: JointBranch, mut density: Interval| -> Result<()> {
             // A nonnegative rate times path mass may round below zero at the lower endpoint.
@@ -264,6 +280,16 @@ impl ConditionalCmeFsp {
                 // This receipt happened. Its reset destination is outside the
                 // output projection, but its density still counts in evidence.
                 overflow = overflow.add(density)?;
+                overflow_moment = overflow_moment.and_then(|sum| {
+                    let w = next.accrued_wealth_bounds;
+                    let slots = next.delivery_slot_ceiling()?;
+                    sum.plus(SlotMoment::frontier(
+                        sum.exponent.min(1.0 / slots.max(1) as f64),
+                        slots,
+                        (!next.wealth_is_mean).then_some(w.lower.abs().max(w.upper.abs())),
+                        density,
+                    )?)
+                });
                 overflow_abs = overflow_abs.and_then(|w| {
                     if next.wealth_is_mean {
                         return None;
@@ -339,17 +365,22 @@ impl ConditionalCmeFsp {
         };
         let mut abs_wealth = None;
         let mut delivery_slots = None;
+        let mut marked_moment = None;
         let omitted = if escaped.upper == 0.0 {
             zero
         } else if let Some(packet) = delivery {
-            let slots = self
-                .escaped_delivery_slots_upper
-                .ok_or("missing delivery-slot moment after CME escape")?;
+            let cap = packet.per_slot_cap(kernel.law);
+            marked_moment = source_moment.and_then(|m| m.delivery(cap, b));
+            let slots = slot_moment::tighter(
+                self.escaped_delivery_slots_upper,
+                source_moment.and_then(SlotMoment::slots),
+            )
+            .ok_or("missing delivery-slot moment after CME escape")?;
             Interval {
                 lower: 0.0,
                 upper: slots,
             }
-            .mul(Interval::point(packet.per_slot_cap(kernel.law)))?
+            .mul(Interval::point(cap))?
         } else {
             let projection = JointSupportProjection {
                 upper_odds: None,
@@ -367,6 +398,9 @@ impl ConditionalCmeFsp {
                 .and_then(|n| cap.mul(Interval::point(n)).ok())
                 .map(|v| v.upper);
             let jump = kernel.global_packet_jump(flow, label, payload);
+            marked_moment = source_moment.and_then(|m| m.scale(cap)).map(|m| {
+                m.add_reward(jump.map(|j| Interval::point(j.lower.abs().max(j.upper.abs()))))
+            });
             let omitted = escaped.mul(cap)?;
             projection::add_weighted_moment(&mut jump_wealth_density, omitted, jump);
             abs_wealth = self
@@ -407,8 +441,24 @@ impl ConditionalCmeFsp {
             },
             continuation_anchor: None,
             normalizer: density,
-            omitted_delivery_slots: combine_moment(delivery_slots, overflow_slots),
-            omitted_abs_wealth: combine_moment(abs_wealth, overflow_abs),
+            omitted_delivery_slots: combine_moment(
+                slot_moment::tighter(delivery_slots, marked_moment.and_then(SlotMoment::slots)),
+                overflow_slots,
+            ),
+            omitted_abs_wealth: combine_moment(
+                slot_moment::tighter(
+                    abs_wealth,
+                    marked_moment.and_then(|m| m.weighted_abs_wealth),
+                ),
+                overflow_abs,
+            ),
+            omitted_slot_moment: if omitted.upper == 0.0 {
+                overflow_moment
+            } else {
+                marked_moment
+                    .zip(overflow_moment)
+                    .and_then(|(a, b)| a.plus(b))
+            },
             retained: atoms.into_values().collect(),
             omitted_weight: Interval {
                 lower: 0.0,
@@ -522,6 +572,7 @@ impl ConditionalCmeFsp {
                 omitted_weight: omitted,
                 omitted_abs_wealth: self.escaped_silent_wealth_abs,
                 omitted_delivery_slots: self.escaped_delivery_slots_upper,
+                omitted_slot_moment: self.escaped_slot_moment,
             };
             proof.validate()?;
             Some(proof)
@@ -891,13 +942,7 @@ impl JointKernel<'_> {
                 domain.select(i);
                 let mut row = Interval::point(0.0);
                 for (_, e) in self.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
-                    let slots = u32::try_from(
-                        e.fill_legs
-                            .len()
-                            .checked_add(usize::from(e.completion.is_some()))?
-                            .checked_add(usize::from(e.public_label.is_some()))?,
-                    )
-                    .ok()?;
+                    let slots = u32::try_from(e.delivery_slot_births()?).ok()?;
                     if slots == 0 {
                         continue;
                     }
@@ -1075,7 +1120,9 @@ impl JointKernel<'_> {
         let incoming_slots = incoming_moment(fsp_seed.and_then(|p| p.omitted_delivery_slots));
         let mut frontier_abs = Some(0.0_f64);
         let mut frontier_slots = Some(0_usize);
+        let mut has_frontier = false;
         let mut note_escape = |atom: &JointBranch| {
+            has_frontier = true;
             frontier_slots = frontier_slots
                 .zip(atom.delivery_slot_ceiling())
                 .map(|(a, b)| a.max(b));
@@ -1087,6 +1134,9 @@ impl JointKernel<'_> {
             });
         };
         let mut seed = |atom: JointBranch, weight: Interval| -> Result<()> {
+            if weight.upper == 0.0 {
+                return Ok(());
+            }
             let atom_key = key(&atom)?;
             if let Some(&index) = keys.get(&atom_key) {
                 initial[index] = initial[index].add(weight)?;
@@ -1295,6 +1345,9 @@ impl JointKernel<'_> {
                     next.mass = 1.0;
                     next.pending.retain(pending_notification_unresolved);
                     let rate = Interval::point(rate).mul(Interval::point(phase))?;
+                    if rate.upper == 0.0 {
+                        return Ok(());
+                    }
                     // Do not turn a rounded reward into a point in the joint
                     // state (TV and boundary predicates can distinguish it).
                     if next.accrued_wealth_bounds != Interval::point(next.accrued_wealth)
@@ -1423,6 +1476,17 @@ impl JointKernel<'_> {
                     .upper,
             )
         };
+        let tilted = |escape| {
+            slot_moment::propagate(
+                self,
+                prior,
+                flow,
+                duration,
+                fsp_seed,
+                escape,
+                has_frontier.then_some((frontier_slots, frontier_abs)),
+            )
+        };
         let rate = rows
             .iter()
             .map(|row| row.total.upper)
@@ -1509,6 +1573,7 @@ impl JointKernel<'_> {
                 escaped: current[size],
                 escaped_silent_wealth_abs: wealth_tail(current[size]),
                 escaped_delivery_slots_upper: slot_tail(current[size]),
+                escaped_slot_moment: tilted(current[size]),
                 first_arrival: Interval::point(0.0),
                 first_arrival_by_state: vec![Interval::point(0.0); size],
                 first_arrival_by_source: vec![
@@ -1618,6 +1683,7 @@ impl JointKernel<'_> {
             escaped,
             escaped_silent_wealth_abs: wealth_tail(escaped),
             escaped_delivery_slots_upper: slot_tail(escaped),
+            escaped_slot_moment: tilted(escaped),
             first_arrival: probability(first_arrival)?,
             first_arrival_by_state,
             first_arrival_by_source,

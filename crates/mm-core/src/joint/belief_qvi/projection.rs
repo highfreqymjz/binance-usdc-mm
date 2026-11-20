@@ -47,6 +47,8 @@ pub struct FilteredFspEnclosure {
     /// Unnormalized absolute wealth and delivery-slot moments on omitted paths.
     pub omitted_abs_wealth: Option<f64>,
     pub omitted_delivery_slots: Option<f64>,
+    #[serde(deserialize_with = "crate::joint::qvi::required_report_option")]
+    pub omitted_slot_moment: Option<cme_fsp::SlotMoment>,
     pub retained: Vec<cme_fsp::ConditionalCmeState>,
     pub omitted_weight: Interval,
 }
@@ -199,6 +201,9 @@ impl FilteredFspEnclosure {
     }
     pub(super) fn validate(&self) -> Result<()> {
         self.normalizer.validate()?;
+        if self.omitted_slot_moment.is_some_and(|m| !m.valid()) {
+            return Err("invalid omitted exponential slot moment".into());
+        }
         match &self.evidence {
             FspEvidence::Mark {
                 label,

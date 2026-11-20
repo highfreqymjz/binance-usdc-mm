@@ -92,10 +92,7 @@ impl SlotGrowth {
             let mut rows = vec![(I::point(0.0), I::point(0.0)); kernel.model.hidden_states];
             for (_, e) in kernel.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
                 let slots = e
-                    .fill_legs
-                    .len()
-                    .checked_add(usize::from(e.completion.is_some()))
-                    .and_then(|n| n.checked_add(usize::from(e.public_label.is_some())))
+                    .delivery_slot_births()
                     .and_then(|n| u32::try_from(n).ok())
                     .ok_or("physical birth multiplicity overflow")?;
                 bound.slots = bound.slots.max(slots);
@@ -211,12 +208,23 @@ impl JointKernel<'_> {
         state: &JointPosterior,
         modes: &BTreeSet<usize>,
     ) -> Result<bool> {
-        if !modes.contains(&state.known_mode)
-            || state
-                .branches
-                .iter()
-                .any(|branch| !modes.contains(&branch.state.mode))
-        {
+        self.nonexplosive_from(Some(state), modes)
+    }
+
+    /// Without a physical anchor, nonnegative initial memory cannot be
+    /// inferred from the retained numerical posterior.
+    pub(super) fn nonexplosive_from(
+        &self,
+        state: Option<&JointPosterior>,
+        modes: &BTreeSet<usize>,
+    ) -> Result<bool> {
+        if state.is_some_and(|state| {
+            !modes.contains(&state.known_mode)
+                || state
+                    .branches
+                    .iter()
+                    .any(|branch| !modes.contains(&branch.state.mode))
+        }) {
             return Ok(false);
         }
         let mut axes = BTreeSet::new();
@@ -261,6 +269,9 @@ impl JointKernel<'_> {
             }
         }
         for &h in &axes {
+            let Some(state) = state else {
+                return Ok(false);
+            };
             if state.branches.iter().any(|branch| {
                 branch.state.coordinates[h] < 0.0
                     || branch
