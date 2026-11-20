@@ -350,7 +350,8 @@ fn finite_decision(
     let choice = qvi::Choice::Wait((*flow).to_owned());
     let point = |v: Interval| 0.5 * v.lower + 0.5 * v.upper;
     let root = proof.root_value();
-    let feedback_complete = proof.feedback_scope_complete();
+    let feedback_complete = proof.feedback_scope_complete()
+        && super::continuation_bound::core_has_no_exit_targets(state);
     let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointFiniteResidual,
         candidates

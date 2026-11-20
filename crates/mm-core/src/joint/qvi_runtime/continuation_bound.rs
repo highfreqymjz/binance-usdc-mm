@@ -30,6 +30,21 @@ pub(super) fn leaf(
     Ok(interval.and_then(|bound| window::enclosed_leaf(bound.lower, bound.upper)))
 }
 
+/// Check the authoritative side of a command-free policy closure. A flat
+/// modeled posterior alone cannot rule out Core protection and venue sweeps.
+pub(super) fn core_has_no_exit_targets(core: &EngineState) -> bool {
+    core.position_confirmed
+        && core.ledger.position == 0
+        && core.venue_sweep.open_algo_orders == Some(0)
+        && core.orders.values().all(|order| order.order.terminal)
+        && core.commands.values().all(|intent| {
+            matches!(
+                intent.status,
+                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+            )
+        })
+}
+
 /// Exact upper for the no-new-risk class on a verified flat component of K.
 /// Neither continuous-price dynamics nor the posterior weights are needed:
 /// every possible physical path in that component earns exactly zero.
@@ -40,21 +55,7 @@ pub(super) fn flat_safe_upper(
     core: &EngineState,
     state: &JointPosterior,
 ) -> Result<Option<f64>> {
-    if !core.position_confirmed
-        || core.ledger.position != 0
-        || core.venue_sweep.open_algo_orders != Some(0)
-        || core.orders.values().any(|order| !order.order.terminal)
-        || core.commands.values().any(|intent| {
-            matches!(
-                intent.status,
-                CommandStatus::Waiting
-                    | CommandStatus::Prepared
-                    | CommandStatus::Attempted
-                    | CommandStatus::Unknown
-            )
-        })
-        || !policy.resolved(state)?
-    {
+    if !core_has_no_exit_targets(core) || !policy.resolved(state)? {
         return Ok(None);
     }
     policy.validate_state(state.time, state)?;
