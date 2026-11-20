@@ -1,18 +1,11 @@
 //! Fixed-T Bellman window rooted at the live joint posterior (#107 item 1).
 //!
-//! The exact alpha continuation is a finite graph of the states reachable
-//! from the release seed. A live posterior (actual prices, Hawkes memory,
-//! depth imbalance, resources, an arbitrary clock) is almost never one of its
-//! nodes, so a decision there is `OutsideSupport`; and a graph from the seed
-//! to a T hours away exceeds every depth bound. Here every decision solves
-//! the same fixed-T problem from the actual posterior over [t, W],
-//! W = min(t + seconds, T), with the same joint kernel K and, at and after T,
-//! the same disposal policy g up to `dispose_until`. At a window end W < T
-//! the continuation uses a same-T/g wealth envelope where available. In the
-//! closed command-free finite model, a two-sided residual envelope covers
-//! any in-scope reoptimization, without transferring the graph's greedy
-//! choices, operator errors or path risk to the live controller. Real
-//! fallbacks and ordinary new risk remain unqualified.
+//! A release seed graph cannot cover live prices, Hawkes memory, and resources.
+//! On the closed command-free finite domain, compare the same-K stopped rows
+//! with a residual envelope through the absolute T and fixed disposal g.
+//! Outside this domain the diagnostic window starts at the live posterior and
+//! ends at W = min(t + seconds, T). At W < T it uses the same-T/g template
+//! wealth envelope where available. Ordinary new risk remains unqualified.
 //!
 //! The review plan δ is part of the action (final design §8.1, a = (u, δ)):
 //! every wait flow is offered with δ = D / 2^k for k = 0, 1, ... while
@@ -22,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-core-bound-root-v8";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v9";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -56,11 +49,6 @@ fn split_review(id: &str) -> Result<(&str, Option<usize>)> {
     }
 }
 
-struct WindowValueBounds<'a> {
-    template: Option<&'a super::continuation_bound::ContinuationBound>,
-    finite: Option<&'a residual::FiniteReoptimizationEnvelope<'a>>,
-}
-
 struct WindowPolicy<'a> {
     artifact: &'a Artifact,
     runtime: &'a JointRuntime,
@@ -68,7 +56,7 @@ struct WindowPolicy<'a> {
     window: &'a RootedWindowContract,
     /// Business window end W (<= T).
     end: f64,
-    bound: Option<WindowValueBounds<'a>>,
+    bound: Option<&'a super::continuation_bound::ContinuationBound>,
     scope: &'a ActionScope,
     root: ExitKey,
 }
@@ -87,34 +75,19 @@ impl<'a> WindowPolicy<'a> {
     fn business_end(&self) -> f64 {
         self.runtime.options.end
     }
-    fn finite_leaf(
-        &self,
-        time: f64,
-        state: &JointPosterior,
-    ) -> Result<Option<qvi::SparseTerminal>> {
-        let Some(proof) = self.bound.as_ref().and_then(|bounds| bounds.finite) else {
-            return Ok(None);
-        };
-        Ok(proof
-            .at_cut(time, self.business_end(), state)?
-            .and_then(|interval| enclosed_leaf(interval.lower, interval.upper)))
-    }
 }
 
 impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v8",
+            "joint-rooted-window-v9",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
             self.window.seconds.to_bits(),
             self.window.minimum_review_seconds.to_bits(),
             "shared-full-restricted-v2",
-            self.bound
-                .as_ref()
-                .is_some_and(|bounds| bounds.finite.is_some()),
             self.end.to_bits(),
             self.scope.source_mode,
             &self.root,
@@ -139,9 +112,6 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             return self.exit().terminal(time, state);
         }
         if time >= self.contract.dispose_until {
-            if let Some(leaf) = self.finite_leaf(time, state)? {
-                return Ok(leaf);
-            }
             return qvi::SparseInformationModel::terminal(&self.exit(), time, state);
         }
         if time >= self.business_end() || time != self.end {
@@ -158,14 +128,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
         if time >= self.business_end() {
-            let closure = self
-                .bound
-                .as_ref()
-                .and_then(|bounds| bounds.finite)
-                .map(|proof| proof.graph());
-            return self
-                .exit()
-                .actions_with_closure(time, remaining, state, closure);
+            return self.exit().actions_with_closure(time, remaining, state, None);
         }
         let remaining = remaining.min(self.business_end() - time);
         let kernel = self.kernel();
@@ -184,14 +147,6 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             kernel.maximum_review_seconds,
             self.window.minimum_review_seconds,
         )?;
-        let finite = self.bound.as_ref().and_then(|bounds| bounds.finite);
-        let certify = |action: &mut qvi::SparseAction<JointPosterior>, duration| {
-            if action.local_error.is_none()
-                && let Some(proof) = finite
-            {
-                action.local_error = proof.wait_error(state, duration, action).ok().flatten();
-            }
-        };
         let headroom = request_axis(self.artifact)
             .map(|axis| state.known_coordinates.get(axis).copied().unwrap_or(0.0));
         let mut actions = Vec::new();
@@ -217,7 +172,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             if !kernel.supports_action(state, id)? {
                 continue;
             }
-            let mut action = if at_root && !flow {
+            let action = if at_root && !flow {
                 let next = self
                     .scope
                     .binding(state.known_mode, id)?
@@ -228,9 +183,6 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             } else {
                 kernel.selected_action(time, remaining, state, id)?
             };
-            if flow && finite.is_some() {
-                certify(&mut action, kernel.review_duration(state, remaining)?);
-            }
             actions.push(action);
             if flow {
                 for (index, review) in reviews.iter().enumerate() {
@@ -239,7 +191,6 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
                     }
                     let mut variant =
                         kernel.selected_review(time, remaining, state, id, *review)?;
-                    certify(&mut variant, *review);
                     variant.id = format!("{id}{REVIEW_TAG}{}", index + 1);
                     actions.push(variant);
                 }
@@ -260,10 +211,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         time: f64,
         state: &JointPosterior,
     ) -> Result<Option<qvi::SparseTerminal>> {
-        if let Some(leaf) = self.finite_leaf(time, state)? {
-            return Ok(Some(leaf));
-        }
-        let Some(bound) = self.bound.as_ref().and_then(|bounds| bounds.template) else {
+        let Some(bound) = self.bound else {
             return Ok(None);
         };
         let horizon = self.contract.dispose_until - time;
@@ -464,8 +412,116 @@ fn path_admissible(
     }
 }
 
-/// The joint decision at the live posterior: full and no-new-risk window
-/// solves from the actual state, the gate between them, and the report.
+/// Evaluate the same semi-Markov objective using stopped generator rows on
+/// the closed finite domain. There is no recursive time-window graph here.
+#[allow(clippy::too_many_arguments)]
+fn finite_decision(
+    artifact: &Artifact,
+    state: &EngineState,
+    information: &qvi::State,
+    posterior: &JointPosterior,
+    scope: &ActionScope,
+    proof: &residual::FiniteReoptimizationEnvelope,
+    end: f64,
+    now_ns: u64,
+) -> Result<(qvi::Decision, Plan, String)> {
+    let kernel = artifact.joint_kernel(&artifact.joint);
+    let time = posterior.time;
+    let remaining = (end - time).min(proof.operating_seconds_lower());
+    let maximum = kernel.review_duration(posterior, remaining)?;
+    let shorter = review_plans(
+        kernel.maximum_review_seconds,
+        artifact.joint.rooted_window.minimum_review_seconds,
+    )?;
+    let mut candidates = Vec::new();
+    for (flow, binding) in &scope.bindings {
+        if !binding.plan.commands.is_empty() || binding.successor.is_some() {
+            return Err("finite residual closure unexpectedly admitted an intervention".into());
+        }
+        let mut add_wait = |key: String, seconds: f64| -> Result<()> {
+            let value = proof.held_wait_value(flow, seconds)?;
+            candidates.push((key, flow.as_str(), seconds, value));
+            Ok(())
+        };
+        add_wait(flow.clone(), maximum)?;
+        for (index, &seconds) in shorter.iter().enumerate() {
+            if seconds < remaining && time + seconds > time {
+                add_wait(format!("{flow}{REVIEW_TAG}{}", index + 1), seconds)?;
+            }
+        }
+    }
+    let (key, flow, seconds, value) = candidates
+        .iter()
+        .max_by(|(ak, _, _, av), (bk, _, _, bv)| {
+            av.lower
+                .total_cmp(&bv.lower)
+                .then_with(|| {
+                    (ak == &artifact.baseline_action).cmp(&(bk == &artifact.baseline_action))
+                })
+                .then_with(|| bk.cmp(ak))
+        })
+        .ok_or("finite residual closure has no Core-bound wait")?;
+    let next_review = (time + seconds).min(end);
+    let choice = qvi::Choice::Wait((*flow).to_owned());
+    let point = |v: Interval| 0.5 * v.lower + 0.5 * v.upper;
+    let root = proof.root_value();
+    let error_report = qvi::DecisionErrorReport::from_bounds(
+        qvi::DecisionContinuation::JointFiniteResidual,
+        candidates
+            .iter()
+            .map(|(key, _, _, value)| qvi::DecisionCandidateBound {
+                key: key.clone(),
+                estimate: Some(point(*value)),
+                upper: Some(value.upper),
+                selectable: true,
+            })
+            .collect(),
+        Some(key.clone()),
+        None,
+        vec![
+            format!(
+                "closed finite same-K flow scope through fixed T/g: [{}, {}], selected stopped row [{}, {}]",
+                root.lower, root.upper, value.lower, value.upper
+            ),
+            "bounds cover predictable flow selection from the represented belief in the finite model. Live review timing, omitted lawful actions and path risk have no certificate here".into(),
+            scope.evidence(),
+        ],
+    )?;
+    let plan = scope.plan(information.mode, flow)?.clone();
+    let hash = controller::fingerprint(&(
+        ONLINE_POLICY_VERSION,
+        "finite-residual-root",
+        artifact.current_joint_kernel_version()?,
+        state.sequence,
+        now_ns,
+        time.to_bits(),
+        root,
+        &candidates,
+        key,
+        &plan,
+        next_review.to_bits(),
+    ))?;
+    Ok((
+        qvi::Decision {
+            time,
+            state: information.clone(),
+            choice,
+            value: point(*value),
+            continuation_value: point(root),
+            next_review,
+            advantage: None,
+            epsilon_a: None,
+            error_report,
+            residual: None,
+            unidentified: true,
+        },
+        plan,
+        hash,
+    ))
+}
+
+/// Evaluate the live joint posterior with the certified finite residual
+/// operator when in scope, or with the general diagnostic window.
 pub(super) fn decision(
     artifact: &Artifact,
     state: &EngineState,
@@ -496,56 +552,39 @@ pub(super) fn decision(
         },
         ..window.options.clone()
     };
-    let certified = artifact.continuation_bound();
-    let bound = certified.ok();
-    // Do not certify from a canonical projection different from the
-    // posterior actually supplied to K. Resource replacement below is also
-    // excluded by the residual verifier's fixed-resource guard.
-    let (finite, finite_status) = if information.mode != posterior.known_mode
-        || information.coordinates != posterior.known_coordinates
-    {
-        (
-            None,
-            "Unknown: canonical projection differs from the posterior".into(),
-        )
-    } else {
-        match residual::FiniteReoptimizationEnvelope::build(artifact, now_ns, posterior) {
-            Ok(Ok(proof)) => {
-                let value = proof.root_value();
-                (
-                    Some(proof),
-                    format!(
-                        "model-only continuation [{}, {}], model safe-policy upper {}",
-                        value.lower, value.upper, value.upper
-                    ),
-                )
-            }
-            Ok(Err(reason)) => (None, format!("Unknown: {reason:?}")),
-            Err(reason) => (
-                None,
-                format!("Unknown: residual verification failed: {reason}"),
-            ),
-        }
-    };
-    let finite_root = finite.as_ref().map(|proof| proof.root_value());
-    // One graph: every action's value and the no-new-risk policy's value are
-    // accumulated on the same successors and terminal subproblems (#110).
     let now = server_accounting_time_range(state, now_ns);
     let (rooted, headroom) = artifact.rooted_execution_posterior(state, posterior, now)?;
     let scope = artifact.build_action_scope(state, information, &rooted, now_ns)?;
     if scope.bindings.is_empty() {
         return Err(format!("no Core-bound joint root action; {}", scope.evidence()).into());
     }
+    let finite_status = if information.mode != rooted.known_mode
+        || information.coordinates != rooted.known_coordinates
+        || rooted.known_coordinates != posterior.known_coordinates
+    {
+        "Unknown: canonical projection differs from the posterior".into()
+    } else {
+        match residual::FiniteReoptimizationEnvelope::build(artifact, now_ns, &rooted) {
+            Ok(Ok(proof)) => {
+                return finite_decision(
+                    artifact, state, information, &rooted, &scope, &proof, end, now_ns,
+                );
+            }
+            Ok(Err(reason)) => format!("Unknown: {reason:?}"),
+            Err(reason) => format!("Unknown: residual verification failed: {reason}"),
+        }
+    };
+    let certified = artifact.continuation_bound();
+    let bound = certified.ok();
+    // The diagnostic window accumulates unrestricted and no-new-risk values
+    // over the same successors where the direct residual proof is unavailable.
     let policy = WindowPolicy {
         artifact,
         runtime,
         contract,
         window,
         end,
-        bound: Some(WindowValueBounds {
-            template: bound,
-            finite: finite.as_ref(),
-        }),
+        bound,
         scope: &scope,
         root: artifact.joint_kernel(runtime).state_key(time, &rooted)?,
     };
@@ -559,10 +598,9 @@ pub(super) fn decision(
     // lowers for the live controller (MATHEMATICAL_ACCEPTANCE §15).
     let horizon = contract.dispose_until - time;
     let mut certified_q = std::collections::BTreeMap::new();
-    let state_upper = match (finite_root, bound) {
-        (Some(value), _) => Some(value.upper),
-        (None, Some(bound)) => bound.upper(posterior, horizon)?,
-        (None, None) => None,
+    let state_upper = match bound {
+        Some(bound) => bound.upper(posterior, horizon)?,
+        None => None,
     };
     for action in &root.actions {
         let (base, _) = split_review(&action.id)?;
@@ -717,7 +755,7 @@ pub(super) fn decision(
     // binds the artifact, posterior, facts and authority; this adds the
     // chosen review and actual held flow, without claiming rollout coverage.
     let hash = controller::fingerprint(&(
-        (ONLINE_POLICY_VERSION, "root-proposal", finite_root),
+        (ONLINE_POLICY_VERSION, "root-proposal"),
         &full.model_version,
         &options,
         state.sequence,
@@ -758,10 +796,9 @@ pub(super) fn decision(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
             ),
-            match (finite_root, certified) {
-                (Some(_), _) => "proved finite window/budget cuts use the same-K residual envelope through fixed T/g; eligible finite waits include a stopped-reward mesh error; cut path risk is Unknown".into(),
-                (None, Ok(_)) => "window-end continuation uses the template wealth envelope through T/g; path risk remains Unknown at the cut".into(),
-                (None, Err(reason)) => format!("window-end continuation value and path risk are Unknown: {reason}"),
+            match certified {
+                Ok(_) => "window-end continuation uses the template wealth envelope through T/g; path risk remains Unknown at the cut".into(),
+                Err(reason) => format!("window-end continuation value and path risk are Unknown: {reason}"),
             },
             if bound.is_some() {
                 "template-scope Q uppers are model diagnostics; neither a template advantage gap nor a full lawful-action scope gap is known without a bound on the continuation actually run".into()

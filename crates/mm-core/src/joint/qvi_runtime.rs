@@ -940,7 +940,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 34;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 35;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2767,7 +2767,7 @@ impl Artifact {
             readiness.posterior_hash = controller::fingerprint(posterior)?;
             if decision.unidentified && readiness.value.ready() {
                 readiness.value = ReadinessConclusion::Unknown {
-                    reason: "the evaluated graph does not bind the continuation executed after this decision".into(),
+                    reason: "the model comparison does not bind the continuation executed after this decision".into(),
                 };
             }
         }

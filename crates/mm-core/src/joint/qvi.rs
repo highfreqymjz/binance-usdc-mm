@@ -1903,6 +1903,8 @@ impl ExitBound {
 pub enum DecisionContinuation {
     /// Fixed-T Bellman window solved from the live joint posterior.
     JointRootedWindow,
+    /// Direct stopped-row comparison on a closed finite model with fixed T/g.
+    JointFiniteResidual,
     Boundary,
 }
 

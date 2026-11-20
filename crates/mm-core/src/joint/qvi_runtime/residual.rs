@@ -13,7 +13,7 @@
 
 use super::{Artifact, Feature, FiniteJointProof, JointExitPolicy, JointPosterior};
 use crate::Result;
-use crate::joint::belief_qvi::JointPotentialAtState;
+use crate::joint::belief_qvi::{FiniteJointGeneratorRow, JointPotentialAtState};
 use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
 use std::collections::BTreeMap;
 
@@ -37,8 +37,6 @@ type Verification<T> = Result<std::result::Result<T, Unavailable>>;
 struct FiniteResidualDomain<'a> {
     policy: JointExitPolicy<'a>,
     graph: FiniteJointProof,
-    start_time: f64,
-    terminal_time: f64,
     seconds: Interval,
 }
 
@@ -57,6 +55,7 @@ impl<'a> FiniteResidualDomain<'a> {
             || root.branches.len() != 1
             || runtime.mark_wealth.is_some()
             || runtime.law.path_risk.is_some()
+            || runtime.law.request_headroom_axis.is_some()
             || !artifact.model.risk_budgets.is_empty()
             || artifact.binding.features.iter().any(|feature| {
                 matches!(
@@ -114,8 +113,6 @@ impl<'a> FiniteResidualDomain<'a> {
         Ok(Ok(Self {
             policy,
             graph,
-            start_time: root.time,
-            terminal_time: runtime.options.end,
             seconds,
         }))
     }
@@ -123,22 +120,23 @@ impl<'a> FiniteResidualDomain<'a> {
 
 /// A decision-scoped value enclosure over all predictable flow switches
 /// in the proved domain, including reoptimization after observations.
-pub(super) struct FiniteReoptimizationEnvelope<'a> {
-    domain: FiniteResidualDomain<'a>,
-    potential: Vec<Interval>,
-    row_residuals: Vec<BTreeMap<String, Interval>>,
+pub(super) struct FiniteReoptimizationEnvelope {
+    operating_seconds: Interval,
+    root_potential: Interval,
+    root_rows: BTreeMap<String, FiniteJointGeneratorRow>,
+    root_residuals: BTreeMap<String, Interval>,
     residual_rate: Interval,
     terminal_residual: Interval,
     root_value: Interval,
 }
 
-impl<'a> FiniteReoptimizationEnvelope<'a> {
+impl FiniteReoptimizationEnvelope {
     pub(super) fn build(
-        artifact: &'a Artifact,
+        artifact: &Artifact,
         start_ns: u64,
         root: &JointPosterior,
     ) -> Verification<Self> {
-        let domain = match FiniteResidualDomain::build(artifact, start_ns, root)? {
+        let mut domain = match FiniteResidualDomain::build(artifact, start_ns, root)? {
             Ok(domain) => domain,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -172,7 +170,8 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
         }
         let terminal_residual = terminal_residual.ok_or("empty fixed disposal closure")?;
         let mut residual_rate = None;
-        let mut row_residuals = Vec::with_capacity(domain.graph.rows.len());
+        let root_index = domain.graph.state_index(&domain.policy.kernel, root)?;
+        let mut root_residuals = BTreeMap::new();
         for (index, (state, rows)) in domain
             .graph
             .states
@@ -192,7 +191,6 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
                 value: potential[index],
                 time_derivative: Interval::point(0.0),
             };
-            let mut residuals = BTreeMap::new();
             for (flow, row) in rows {
                 domain.policy.check_action(state, flow)?;
                 let Some((reward, generator)) = row.potential_rates(&at(index), &|successor| {
@@ -204,132 +202,57 @@ impl<'a> FiniteReoptimizationEnvelope<'a> {
                 };
                 let residual = reward.add(generator)?;
                 hull(&mut residual_rate, residual);
-                residuals.insert(flow.clone(), residual);
+                if index == root_index {
+                    root_residuals.insert(flow.clone(), residual);
+                }
             }
-            row_residuals.push(residuals);
         }
         let residual_rate = residual_rate.ok_or("empty residual closure")?;
-        let root_index = domain.graph.state_index(&domain.policy.kernel, root)?;
         let root_value = potential[root_index]
             .add(residual_rate.mul(domain.seconds)?)?
             .add(terminal_residual)?;
+        // The decision only needs the root rows and the verified hulls.
+        // Drop the finite graph before scoring the review candidates.
         Ok(Ok(Self {
-            domain,
-            potential,
-            row_residuals,
+            operating_seconds: domain.seconds,
+            root_potential: potential[root_index],
+            root_rows: domain.graph.rows.swap_remove(root_index),
+            root_residuals,
             residual_rate,
             terminal_residual,
             root_value,
         }))
     }
 
-    pub(super) fn graph(&self) -> &FiniteJointProof {
-        &self.domain.graph
-    }
-
     pub(super) fn root_value(&self) -> Interval {
         self.root_value
     }
 
-    /// Compare the continuous stopped reward and continuation against the actual
-    /// normalized sparse row. For each possible first receipt time u, the
-    /// residual proof bounds future reward after subtracting H at that
-    /// successor. The stopped expectation adds the same H once, using the
-    /// actual held row's residual. This covers decisions depending on u.
-    pub(super) fn wait_error(
-        &self,
-        state: &JointPosterior,
-        duration: f64,
-        action: &super::qvi::SparseAction<JointPosterior>,
-    ) -> Result<Option<f64>> {
-        let domain = &self.domain;
-        let kernel = &domain.policy.kernel;
-        if !duration.is_finite() || duration <= 0.0 || state.time < domain.start_time {
-            return Ok(None);
-        }
-        // Compare t+h with T without losing the sign of the addition error
-        // when t+h rounds to T (Knuth TwoSum).
-        let end = state.time + duration;
-        let part = end - state.time;
-        let roundoff = (state.time - (end - part)) + (duration - part);
-        if !end.is_finite()
-            || end <= state.time
-            || end > domain.terminal_time
-            || (end == domain.terminal_time && roundoff > 0.0)
-        {
-            return Ok(None);
-        }
-        let Some(index) = domain.graph.lookup_state(kernel, state)? else {
-            return Ok(None);
-        };
-        let Some(row) = domain.graph.rows[index].get(&action.id) else {
-            return Ok(None);
-        };
-        let elapsed = row.expected_stopped_duration(duration)?;
-        let remaining = Interval::point(domain.terminal_time).sub(Interval::point(state.time))?;
-        let mut residual_seconds = remaining.sub(elapsed)?;
-        residual_seconds.lower = residual_seconds.lower.max(0.0);
-        let residual = self.row_residuals[index]
-            .get(&action.id)
-            .ok_or("missing certified held-flow residual")?;
-        let physical = self.potential[index]
-            .add(elapsed.mul(*residual)?)?
-            .add(self.residual_rate.mul(residual_seconds)?)?
-            .add(self.terminal_residual)?;
-
-        let weights = super::qvi::SparseWeights::new(&action.outcomes)?;
-        let mut mesh = Interval::point(0.0);
-        for out in &action.outcomes {
-            if out.duration <= 0.0
-                || out.duration > duration
-                || out.state.time != state.time + out.duration
-                || out.state.time > end
-                || out.state.time <= state.time
-            {
-                return Ok(None);
-            }
-            let Some(future) = self.at_cut(out.state.time, domain.terminal_time, &out.state)?
-            else {
-                return Ok(None);
-            };
-            let wealth = Interval::point(out.reward).add(future)?;
-            mesh = mesh.add(weights.mass_bounds(out.probability).mul(wealth)?)?;
-        }
-        let defect = physical.sub(mesh)?;
-        Ok(Some(defect.lower.abs().max(defect.upper.abs())))
+    pub(super) fn operating_seconds_lower(&self) -> f64 {
+        self.operating_seconds.lower
     }
 
-    /// At a model window/budget cut, use the represented model clock; the
-    /// real root duration instead comes from the absolute nanosecond clock.
-    /// A post-T cut has only g left, with no operating rewards after T.
-    pub(super) fn at_cut(
-        &self,
-        time: f64,
-        terminal: f64,
-        state: &JointPosterior,
-    ) -> Result<Option<Interval>> {
-        if !time.is_finite()
-            || terminal != self.domain.terminal_time
-            || time < self.domain.start_time
-            || time != state.time
-        {
-            return Ok(None);
+    /// Value of holding a flow up to its first observation or review, followed
+    /// by arbitrary predictable in-scope flow selection. The same K supplies
+    /// the holding-time law, compensated reward, and fixed disposal residual.
+    pub(super) fn held_wait_value(&self, flow: &str, duration: f64) -> Result<Interval> {
+        if !duration.is_finite() || duration <= 0.0 || duration > self.operating_seconds.lower {
+            return Err("finite residual review lies outside the operating clock".into());
         }
-        let Some(at) = self
-            .domain
-            .graph
-            .lookup_state(&self.domain.policy.kernel, state)?
-        else {
-            return Ok(None);
-        };
-        if time >= terminal {
-            return Ok(Some(self.domain.graph.disposal[at]));
-        }
-        let remaining = Interval::point(terminal).sub(Interval::point(time))?;
-        Ok(Some(
-            self.potential[at]
-                .add(self.residual_rate.mul(remaining)?)?
-                .add(self.terminal_residual)?,
-        ))
+        let row = self
+            .root_rows
+            .get(flow)
+            .ok_or("held flow absent from finite residual closure")?;
+        let elapsed = row.expected_stopped_duration(duration)?;
+        let mut residual_seconds = self.operating_seconds.sub(elapsed)?;
+        residual_seconds.lower = residual_seconds.lower.max(0.0);
+        let residual = self
+            .root_residuals
+            .get(flow)
+            .ok_or("missing certified held-flow residual")?;
+        self.root_potential
+            .add(elapsed.mul(*residual)?)?
+            .add(self.residual_rate.mul(residual_seconds)?)?
+            .add(self.terminal_residual)
     }
 }
