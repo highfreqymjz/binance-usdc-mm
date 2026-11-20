@@ -211,8 +211,9 @@ pub struct SparseSolution<S> {
 /// deterministic horizon/review ratio. Continuous-event quadrature and kernel
 /// compression must supply their own conditional local errors.
 ///
-/// Only reachable states are materialized. Exhausting a declared capacity
-/// returns an explicit error without discarding actions, lots or outcomes.
+/// Only reachable states are retained. At capacity, the complete state is
+/// replaced by its certified fixed-horizon continuation when available.
+/// Missing continuation evidence remains an explicit capacity error.
 pub fn solve_sparse<M: SparseInformationModel>(
     model: &M,
     start: f64,
@@ -256,21 +257,105 @@ pub fn solve_sparse_domain<M: SparseInformationModel>(
         depths: Vec::new(),
         memo: std::collections::BTreeMap::new(),
     };
-    let mut root = None;
-    for (time, initial) in seeds {
+    // Validate every seed before any capacity fallback can stop traversal.
+    for (time, _) in seeds {
         if !time.is_finite() || *time < start || *time > options.end {
             return Err("sparse seed outside fixed horizon".into());
         }
-        let index = builder.visit(*time, initial, 0)?;
-        if *time == start && root.is_none() {
-            root = Some(index);
+    }
+    let mut roots = Vec::with_capacity(seeds.len());
+    let mut enclose_seeds = false;
+    for (time, initial) in seeds {
+        match builder.visit(*time, initial, 0) {
+            Ok(index) => roots.push(index),
+            Err(reason) if compute_deadline(&reason.to_string()) => {
+                enclose_seeds = true;
+                break;
+            }
+            Err(reason) => return Err(reason),
         }
     }
-    let root = root.ok_or("missing sparse root")?;
+    // Collapsing an ancestor to its certified continuation can leave solved
+    // descendants outside every seed's graph. Keep only the reachable graph.
+    let mut reachable = std::collections::BTreeSet::new();
+    let mut pending = if enclose_seeds {
+        Vec::new()
+    } else {
+        roots.clone()
+    };
+    while let Some(index) = pending.pop() {
+        if reachable.insert(index) {
+            let node = builder.nodes[index]
+                .as_ref()
+                .ok_or("unfinished sparse Bellman node")?;
+            pending.extend(
+                node.actions
+                    .iter()
+                    .flat_map(|action| action.successors.iter())
+                    .copied(),
+            );
+        }
+    }
+    if enclose_seeds || reachable.len() > options.maximum_states {
+        // A node limit can be met while earlier frames are still open. Their
+        // distinct boundary leaves also consume storage. Fall back to whole
+        // seed enclosures, with the same absolute horizon and policy class.
+        builder.nodes.clear();
+        builder.depths.clear();
+        builder.memo.clear();
+        roots.clear();
+        for (time, state) in seeds {
+            model.validate_state(*time, state)?;
+            let key = model.state_key(*time, state)?;
+            let index = if let Some(&index) = builder.memo.get(&key) {
+                index
+            } else {
+                if builder.nodes.len() >= options.maximum_states {
+                    return Err(COMPUTE_DEADLINE.into());
+                }
+                let terminal = if *time == options.end || model.stopped(*time, state)? {
+                    model.terminal(*time, state)?
+                } else {
+                    model
+                        .budget_leaf(*time, state)?
+                        .filter(|value| value.error.is_some())
+                        .ok_or(COMPUTE_DEADLINE)?
+                };
+                builder.store_leaf(key, *time, state, terminal)?.0
+            };
+            roots.push(index);
+        }
+        reachable = (0..builder.nodes.len()).collect();
+    }
+    let remap: std::collections::BTreeMap<_, _> = reachable
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(new, old)| (old, new))
+        .collect();
+    let root = seeds
+        .iter()
+        .position(|(time, _)| *time == start)
+        .and_then(|index| remap.get(&roots[index]).copied())
+        .ok_or("missing sparse root")?;
     let nodes = builder
         .nodes
         .into_iter()
-        .map(|node| node.ok_or_else(|| "unfinished sparse Bellman node".to_owned()))
+        .enumerate()
+        .filter(|(index, _)| reachable.contains(index))
+        .map(|(_, node)| {
+            let mut node = node.ok_or_else(|| "unfinished sparse Bellman node".to_owned())?;
+            for next in node
+                .actions
+                .iter_mut()
+                .flat_map(|action| &mut action.successors)
+            {
+                *next = *remap
+                    .get(next)
+                    .ok_or("sparse successor omitted during compaction")?;
+            }
+            Ok(node)
+        })
         .collect::<Result<_>>()?;
     Ok(SparseSolution {
         model_version,
@@ -280,11 +365,12 @@ pub fn solve_sparse_domain<M: SparseInformationModel>(
         nodes,
     })
 }
-/// Validate a reusable, closed finite observable-state domain against the
-/// actual immutable kernel. Every action and successor is regenerated; the
+/// Validate a reusable finite observable-state graph and its certified
+/// continuation boundaries against the actual immutable kernel. Every action and successor is regenerated; the
 /// optimum and recorded-policy errors, values and review counts are recomputed.
-/// This does not certify the online `restricted` by-product or open budget
-/// leaves. A None operator error remains unknown.
+/// Numerical boundary leaves are regenerated from the model's certified
+/// fixed-horizon continuation. This does not certify the online `restricted`
+/// by-product or a live feedback policy. A None operator error remains unknown.
 pub fn validate_sparse<M: SparseInformationModel>(
     model: &M,
     solution: &SparseSolution<M::State>,
@@ -322,12 +408,13 @@ pub fn validate_sparse<M: SparseInformationModel>(
             return Err("duplicate sparse continuation state".into());
         }
         let terminal = node.time == solution.end || model.stopped(node.time, &node.state)?;
-        let rank = if terminal {
-            0 // Terminal rank is not needed by the solver either.
+        let boundary = !terminal && node.choice.is_none();
+        let rank = if terminal || boundary {
+            0 // Leaves have no outgoing instantaneous interventions.
         } else {
             model.intervention_rank(&node.state)?
         };
-        order.push((i, node.time, rank, terminal));
+        order.push((i, node.time, rank, terminal, boundary));
     }
     if solution.nodes[solution.root].time != solution.start {
         return Err("sparse continuation root time mismatch".into());
@@ -336,13 +423,19 @@ pub fn validate_sparse<M: SparseInformationModel>(
     // -0 and +0 as the same instant, so rank orders impulses between them.
     order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.2.cmp(&b.2)));
     let mut depths = vec![None::<usize>; solution.nodes.len()];
-    for (i, _, rank, terminal) in order {
+    for (i, _, rank, terminal, boundary) in order {
         let node = &solution.nodes[i];
         let mut depth = 0;
         let mut values = Vec::new();
         let (value, error, choice, reviews) = if terminal {
             let terminal = model.terminal(node.time, &node.state)?;
             (terminal.value, terminal.error, None, 0.0)
+        } else if boundary {
+            let continuation = model
+                .budget_leaf(node.time, &node.state)?
+                .filter(|value| value.error.is_some())
+                .ok_or("sparse boundary lacks a certified fixed-horizon continuation")?;
+            (continuation.value, continuation.error, None, 0.0)
         } else {
             let actions = model.actions(node.time, solution.end - node.time, &node.state)?;
             if actions.len() > options.maximum_actions {
@@ -824,10 +917,22 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         state: &M::State,
         terminal: SparseTerminal,
     ) -> Result<(usize, Option<SparseFrame<M::State>>)> {
+        let index = self.reserve_node(key);
+        self.finish_leaf(index, time, state, terminal)?;
+        Ok((index, None))
+    }
+
+    fn finish_leaf(
+        &mut self,
+        index: usize,
+        time: f64,
+        state: &M::State,
+        terminal: SparseTerminal,
+    ) -> Result<()> {
         finite(terminal.value)?;
         sparse_interval(terminal.value, terminal.error)?;
         let error = sparse_error(terminal.error)?;
-        let index = self.reserve_node(key);
+        self.depths[index] = 0;
         self.nodes[index] = Some(SparseNode {
             time,
             state: state.clone(),
@@ -841,7 +946,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 error,
             }),
         });
-        Ok((index, None))
+        Ok(())
     }
 
     fn visit(&mut self, time: f64, state: &M::State, depth: usize) -> Result<usize> {
@@ -893,11 +998,27 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 frame.rank,
                 outcome,
             )?;
-            let (next, pending) = self.begin(
+            let successor = self.begin(
                 next_time,
                 &outcome.state,
                 frame.depth.checked_add(1).ok_or(COMPUTE_DEADLINE)?,
-            )?;
+            );
+            let (next, pending) = match successor {
+                Ok(successor) => successor,
+                Err(reason) if compute_deadline(&reason.to_string()) => {
+                    // A reused subtree may exceed this path's remaining
+                    // depth. Cut the current whole state, preserving every
+                    // action in its same-K continuation enclosure.
+                    let terminal = self
+                        .model
+                        .budget_leaf(frame.time, &frame.state)?
+                        .filter(|value| value.error.is_some())
+                        .ok_or(COMPUTE_DEADLINE)?;
+                    self.finish_leaf(frame.index, frame.time, &frame.state, terminal)?;
+                    continue;
+                }
+                Err(reason) => return Err(reason),
+            };
             if let Some(pending) = pending {
                 stack.push(frame);
                 stack.push(pending);

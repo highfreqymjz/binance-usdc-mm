@@ -797,3 +797,14 @@ State v59、ModelRelease v33，posterior key 为 `joint-posterior-key-v7-pgf-der
 - 动作模板校验改名为 action provenance 校验。它只验证发布模板、执行依赖、Catalog 和 evidence summary 的身份与覆盖期，不再被命名为完整 risk qualification。新增风险动作在缺少 action-conditional Own Fill、markout、退出损失与参数不确定性区间时继续返回 `Unknown`。
 
 本修正没有设置 `JointOperatorError::certified=true`，没有把 `unidentified` 改成已识别，也没有放宽 Post/Amend 的控制门禁。普通新增风险 Maker 动作仍需同一 \(K,\pi,T,g\) 下的反馈策略下界、全部合法安全策略上界、完整路径风险及真实行动条件统计证据。
+
+
+### 2026-11-20 固定终点 continuation 的预算传播
+
+`solve_sparse_domain` 在共享后继超过当前路径剩余深度时，向当前完整状态请求 `budget_leaf`。该区间须覆盖相同联合核、许可策略类及固定绝对 T/g 下的全部后续价值。将整个状态替换为该区间后，已计算的父边仍按原概率和同路径奖励传播上下界。截断状态丢弃全部局部动作比较，所有动作通过同一 continuation 获得覆盖。
+
+求解完成后从全部输入种子遍历实际引用的后继，移除截断所遗留的不可达节点并重编号。若保留图超过节点预算，求解器重新获取各输入状态的终端值或有证 continuation，并保留输入状态身份及去重规则。唯一输入状态本身超过预算、或任一必需 continuation 缺证时返回 `ComputeDeadline`。零概率边沿用原有处理。
+
+`validate_sparse` 对非终端叶子重新调用同一模型的 `budget_leaf`，要求有限且已知的误差，并逐位核对区间表示、空动作及零图内复核次数。它继续逐边重建其余节点的概率、奖励和 Bellman 传播。复核次数表示已展开图的计算量；未来反馈策略的调用次数和执行规则需要各自的策略证明。
+
+此实现消费现有 continuation 的适用域。实际生产挂单、在途命令、未知撤单结果、保护回退及同策略全程风险仍需对应 K 的续值和可执行策略证据；新增风险资格继续逐项检查。
