@@ -816,90 +816,6 @@ impl JointKernel<'_> {
         Some(Interval::point(cap))
     }
 
-    /// Transport a certified incoming posterior through the same killed kernel.
-    /// A coupling can disagree on at most `delta` mass. Its common submeasure
-    /// evolves on the nominal rows. Each retained outcome can lose up to delta
-    /// absolute mass, including outcomes entirely inside the chosen support.
-    /// The unmatched true paths enter the unresolved (escape) account at t=0.
-    /// Value callers must bound their payoff on these paths as well.
-    pub fn conditional_cme_fsp_from_transition(
-        &self,
-        prior: &JointTransition,
-        flow: &str,
-        duration: f64,
-        maximum_states: usize,
-        maximum_terms: usize,
-    ) -> Result<Option<ConditionalCmeFsp>> {
-        let error = &prior.operator_error;
-        error.validate()?;
-        if !error.certified {
-            return Ok(None);
-        }
-        let version = qvi::SparseInformationModel::version(self)?;
-        if error.kernel_version.as_deref() != Some(version.as_str()) {
-            return Err("CME incoming error belongs to another joint kernel".into());
-        }
-        let projected = match prior.support_projection {
-            Some(projection) => {
-                projection.validate()?;
-                projection.probability_upper()?
-            }
-            None => 0.0,
-        };
-        let tail = error
-            .escaped_tail
-            .ok_or("missing CME incoming tail bound")?;
-        let tv = error
-            .transition
-            .ok_or("missing CME incoming posterior TV bound")?;
-        // Conservative even for producers reporting retained-law TV separately
-        // from escape. Overlap between these allowances only widens the bound.
-        let delta = Interval::point(tv)
-            .add(Interval::point(tail.max(projected)))?
-            .upper
-            .min(1.0);
-        let Some(mut result) = self.conditional_cme_fsp(
-            &prior.posterior,
-            flow,
-            duration,
-            maximum_states,
-            maximum_terms,
-        )?
-        else {
-            return Ok(None);
-        };
-        if delta > 0.0 {
-            result.escaped_delivery_slots_upper = None;
-            result.escaped_silent_wealth_abs = None; // Unmatched prior paths have no reward envelope.
-            let allowance = Interval::point(delta);
-            let common = |mass: Interval| -> Result<Interval> {
-                Ok(Interval {
-                    lower: mass.sub(allowance)?.lower.max(0.0),
-                    upper: mass.upper,
-                })
-            };
-            for state in &mut result.states {
-                state.mass = common(state.mass)?;
-            }
-            result.first_arrival = common(result.first_arrival)?;
-            for mass in &mut result.first_arrival_by_state {
-                *mass = common(*mass)?;
-            }
-            for mass in &mut result.first_arrival_by_source {
-                mass.public = common(mass.public)?;
-                mass.private = common(mass.private)?;
-                mass.other = common(mass.other)?;
-            }
-            // Nominal escaped paths can lose mass to the unmatched component.
-            // Its actual size can be anywhere from zero through delta.
-            result.escaped = probability(common(result.escaped)?.add(Interval {
-                lower: 0.0,
-                upper: delta,
-            })?)?;
-        }
-        Ok(Some(result))
-    }
-
     /// Solve the finite killed CME until `duration`, retaining at most
     /// `maximum_states` states. `None` indicates a model outside the proved
     /// stationary domain. `maximum_terms` bounds each Poisson series and the
@@ -917,34 +833,11 @@ impl JointKernel<'_> {
         self.conditional_cme_fsp_with_boundary(
             prior,
             flow,
-            duration,
+            Interval::point(duration),
             maximum_states,
             maximum_terms,
             None,
             ContinuousLeg::Stationary,
-            None,
-        )
-    }
-
-    pub(super) fn conditional_cme_fsp_independent_gaussian(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        duration: f64,
-        maximum_states: usize,
-        maximum_terms: usize,
-    ) -> Result<Option<ConditionalCmeFsp>> {
-        if !super::evolution::independent_gaussian_generator(self, flow, prior)? {
-            return Ok(None);
-        }
-        self.conditional_cme_fsp_with_boundary(
-            prior,
-            flow,
-            duration,
-            maximum_states,
-            maximum_terms,
-            None,
-            ContinuousLeg::RoundedEndpoint,
             None,
         )
     }
@@ -977,7 +870,7 @@ impl JointKernel<'_> {
         let Some(stopped) = self.conditional_cme_fsp_with_boundary(
             prior,
             flow,
-            duration,
+            Interval::point(duration),
             maximum_states,
             maximum_terms,
             Some((&predicate, &mut stopped_events)),
@@ -1007,7 +900,7 @@ impl JointKernel<'_> {
         &self,
         prior: &JointPosterior,
         flow: &str,
-        duration: f64,
+        horizon: Interval,
         maximum_states: usize,
         maximum_terms: usize,
         mut stopped: Option<(
@@ -1020,8 +913,15 @@ impl JointKernel<'_> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, prior)?;
         let independent_gaussian = leg != ContinuousLeg::Stationary;
-        if !duration.is_finite() || duration < 0.0 || maximum_states == 0 || maximum_terms == 0 {
+        horizon.validate()?;
+        let duration = horizon.upper;
+        if horizon.lower < 0.0 || maximum_states == 0 || maximum_terms == 0 {
             return Err("invalid conditional CME capacity or duration".into());
+        }
+        if horizon.lower != duration && (stopped.is_some() || leg == ContinuousLeg::ExactAdditive) {
+            return Err(
+                "exact stopping bins or Gaussian parameters require a point horizon".into(),
+            );
         }
         if self.law.path_risk.is_some()
             || !self.model.risk_budgets.is_empty()
@@ -1535,6 +1435,13 @@ impl JointKernel<'_> {
         if step * slices as f64 != duration {
             return Err("CME time subdivision loses duration".into());
         }
+        // For a rounded canonical clock propagate every t in the enclosure.
+        // Reusing an interval at each subdivision can lose dependency, never mass.
+        let step_time = if horizon.lower == duration {
+            Interval::point(step)
+        } else {
+            horizon.div_positive(Interval::point(slices as f64))?
+        };
         let mut result = current;
         let mut tail = Interval::point(0.0);
         let mut last_time = 0.0;
@@ -1550,7 +1457,7 @@ impl JointKernel<'_> {
                 &rows,
                 result,
                 rate,
-                step,
+                step_time,
                 maximum_terms,
                 self.propagation.tolerance,
             )?;
@@ -1623,13 +1530,13 @@ fn uniformization_step(
     rows: &[Row],
     mut current: Vec<Interval>,
     rate: f64,
-    duration: f64,
+    duration: Interval,
     maximum_terms: usize,
     tolerance: f64,
 ) -> Result<(Vec<Interval>, f64)> {
     let size = rows.len();
-    let z = Interval::point(rate).mul(Interval::point(duration))?;
-    let (mut poisson, _) = first_arrival::stopped_clock(Interval::point(rate), duration)?;
+    let z = Interval::point(rate).mul(duration)?;
+    let (mut poisson, _) = first_arrival::stopped_clock(z, 1.0)?;
     let mut sum_poisson = Interval::point(0.0);
     let mut result = vec![Interval::point(0.0); current.len()];
     for term in 0..maximum_terms {

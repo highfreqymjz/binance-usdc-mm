@@ -208,7 +208,7 @@ impl JointKernel<'_> {
         self.coordinate_hit_and_evidence(
             prior,
             flow,
-            duration,
+            Interval::point(duration),
             barrier,
             silent_endpoint,
             silent_endpoint.is_some(),
@@ -226,6 +226,17 @@ impl JointKernel<'_> {
         barrier: CoordinateBarrier,
         endpoint: Option<Interval>,
     ) -> Result<Interval> {
+        self.hit_given_silence_window(prior, flow, Interval::point(duration), barrier, endpoint)
+    }
+
+    pub(super) fn hit_given_silence_window(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: Interval,
+        barrier: CoordinateBarrier,
+        endpoint: Option<Interval>,
+    ) -> Result<Interval> {
         let (mass, evidence) =
             self.coordinate_hit_and_evidence(prior, flow, duration, barrier, endpoint, true)?;
         if evidence.lower <= 0.0 {
@@ -238,7 +249,7 @@ impl JointKernel<'_> {
         &self,
         prior: &JointPosterior,
         flow: &str,
-        duration: f64,
+        duration: Interval,
         barrier: CoordinateBarrier,
         endpoint: Option<Interval>,
         silent_through_horizon: bool,
@@ -252,15 +263,15 @@ impl JointKernel<'_> {
             CoordinateBarrier::AtLeast { axis, level }
             | CoordinateBarrier::AtMost { axis, level } => (axis, level),
         };
-        if !duration.is_finite()
-            || duration < 0.0
+        duration.validate()?;
+        if duration.lower < 0.0
             || !level.is_finite()
             || axis < self.model.hidden_states - 1
             || axis >= self.model.dimension
         {
             return Err("invalid continuous first-hit horizon, level or physical axis".into());
         }
-        self.pdmp_path_enclosure(
+        self.pdmp_weighted_path(
             prior,
             flow,
             duration,
@@ -269,6 +280,8 @@ impl JointKernel<'_> {
                 endpoint,
                 silent_through_horizon,
             }),
+            None,
+            &mut [],
         )
     }
 
@@ -362,7 +375,7 @@ impl JointKernel<'_> {
                 self.coordinate_hit_and_evidence(
                     prior,
                     flow,
-                    0.0,
+                    Interval::point(0.0),
                     barrier,
                     endpoint,
                     silent_through_horizon,
@@ -583,42 +596,54 @@ impl JointKernel<'_> {
                     continue;
                 }
                 let point = self.model.joint_point(branch, i, 1.0)?;
-                let mut tube: Vec<_> = point
-                    .state
-                    .coordinates
-                    .iter()
-                    .copied()
-                    .map(Interval::point)
-                    .collect();
-                for (axis, x) in tube
-                    .iter_mut()
-                    .enumerate()
-                    .skip(self.model.hidden_states - 1)
-                {
-                    if gaussian_axes.contains(&axis) {
-                        continue;
+                // Direct endpoint enclosures from the same no-jump anchor. Autonomous
+                // nonexpanding scalar flows are monotone, so the endpoint hull is
+                // a whole-panel enclosure. Gaussian axes are never clipped to it.
+                let endpoint = |t: f64| -> Result<Vec<Interval>> {
+                    let mut x: Vec<_> = point
+                        .state
+                        .coordinates
+                        .iter()
+                        .copied()
+                        .map(Interval::point)
+                        .collect();
+                    for (axis, v) in x.iter_mut().enumerate().skip(self.model.hidden_states - 1) {
+                        if gaussian_axes.contains(&axis) {
+                            continue;
+                        }
+                        let drift = &f.drift[axis];
+                        let slope = drift
+                            .own_axis_slope(axis)
+                            .filter(|s| *s <= 0.0)
+                            .ok_or("PDMP silence requires autonomous nonexpanding affine drift")?;
+                        if t == 0.0 || (slope == 0.0 && drift.intercept == 0.0) {
+                            continue;
+                        }
+                        let (decay, elapsed) = stopped_clock(Interval::point(-slope), t)?;
+                        *v = v
+                            .mul(decay)?
+                            .add(Interval::point(drift.intercept).mul(elapsed)?)?;
+                        if point.state.coordinates[axis] >= 0.0 && drift.intercept >= 0.0 {
+                            v.lower = v.lower.max(0.0);
+                        }
                     }
-                    let drift = &f.drift[axis];
-                    let slope = drift
-                        .own_axis_slope(axis)
-                        .filter(|s| *s <= 0.0)
-                        .ok_or("PDMP silence requires autonomous nonexpanding affine drift")?;
-                    // x(t) = exp(c*t)x(0) + b*integral(exp(c*s),s=0..t).
-                    // Such scalar trajectories are monotone, including clocks.
-                    let (decay, time) = stopped_clock(Interval::point(-slope), dt)?;
-                    let end = x
-                        .mul(decay)?
-                        .add(Interval::point(drift.intercept).mul(time)?)?;
-                    *x = Interval {
-                        lower: x.lower.min(end.lower),
-                        upper: x.upper.max(end.upper),
-                    };
-                    if point.state.coordinates[axis] >= 0.0 && drift.intercept >= 0.0 {
-                        x.lower = x.lower.max(0.0);
-                    }
-                }
-                let rate = |field: &Affine| -> Result<Interval> {
-                    match field.enclose_with_unbounded_axes(&tube, &gaussian_axes)? {
+                    Ok(x)
+                };
+                let hull = |a: &[Interval], b: &[Interval]| -> Vec<Interval> {
+                    a.iter()
+                        .zip(b)
+                        .map(|(a, b)| Interval {
+                            lower: a.lower.min(b.lower),
+                            upper: a.upper.max(b.upper),
+                        })
+                        .collect()
+                };
+                let start = endpoint(0.0)?;
+                let end = endpoint(dt)?;
+                let tube = hull(&start, &end);
+                let rates = |tube: &[Interval]| -> Result<(Interval, Interval, Interval)> {
+                    let rate = |field: &Affine| -> Result<Interval> {
+                        match field.enclose_with_unbounded_axes(tube, &gaussian_axes)? {
                         FieldEnclosure::Known(r) if r.lower >= 0.0 => Ok(r),
                         // Outward rounding at zero can include a negative ulp.
                         // Only intersect with the structural sign of a positive
@@ -628,84 +653,114 @@ impl JointKernel<'_> {
                             "PDMP rate is not enclosed as nonnegative: {other:?}"
                         )),
                     }
-                };
-                let mut hidden = zero;
-                let mut receipt = zero;
-                let mut selected_rate = zero;
-                for (j, field) in f.hidden_rates[i].iter().enumerate() {
-                    if j != i {
-                        hidden = hidden.add(rate(field)?)?;
-                    }
-                }
-                for mark in &f.observations {
-                    let physical = self
-                        .law
-                        .events_of(point.state.mode)
-                        .find(|(_, e)| e.flow == flow && e.label == mark.label);
-                    // Moving price guards may change inside the tube; a
-                    // disabled endpoint cannot exclude that physical jump.
-                    let variable_guard = physical.is_some_and(|(_, e)| {
-                        !e.price_guard.is_empty() || !e.priority_guard.is_empty()
-                    });
-                    if !variable_guard
-                        && !self
-                            .model
-                            .joint_mark_enabled(self.law, &point, flow, &mark.label)?
-                    {
-                        continue;
-                    }
-                    let sum = if physical.is_some() {
-                        &mut hidden
-                    } else {
-                        &mut receipt
                     };
-                    for field in &mark.kernel[i] {
-                        let mut r = rate(field)?;
-                        if variable_guard {
-                            r.lower = 0.0;
+                    let mut hidden = zero;
+                    let mut receipt = zero;
+                    let mut selected_rate = zero;
+                    for (j, field) in f.hidden_rates[i].iter().enumerate() {
+                        if j != i {
+                            hidden = hidden.add(rate(field)?)?;
                         }
-                        *sum = sum.add(r)?;
-                        if physical.is_none()
-                            && let Some(ReceiptWeight::Immediate { label, payload, .. }) =
-                                mark_weight
-                            && super::observed_joint_label(&mark.label) == label
-                            && super::matches_reset_payload(mark, payload)
+                    }
+                    for mark in &f.observations {
+                        let physical = self
+                            .law
+                            .events_of(point.state.mode)
+                            .find(|(_, e)| e.flow == flow && e.label == mark.label);
+                        // Moving price guards may change inside the tube; a
+                        // disabled endpoint cannot exclude that physical jump.
+                        let variable_guard = physical.is_some_and(|(_, e)| {
+                            !e.price_guard.is_empty() || !e.priority_guard.is_empty()
+                        });
+                        if !variable_guard
+                            && !self.model.joint_mark_enabled(
+                                self.law,
+                                &point,
+                                flow,
+                                &mark.label,
+                            )?
                         {
-                            selected_rate = selected_rate.add(r)?;
+                            continue;
+                        }
+                        let sum = if physical.is_some() {
+                            &mut hidden
+                        } else {
+                            &mut receipt
+                        };
+                        for field in &mark.kernel[i] {
+                            let mut r = rate(field)?;
+                            if variable_guard {
+                                r.lower = 0.0;
+                            }
+                            *sum = sum.add(r)?;
+                            if physical.is_none()
+                                && let Some(ReceiptWeight::Immediate { label, payload, .. }) =
+                                    mark_weight
+                                && super::observed_joint_label(&mark.label) == label
+                                && super::matches_reset_payload(mark, payload)
+                            {
+                                selected_rate = selected_rate.add(r)?;
+                            }
                         }
                     }
-                }
-                for a in self
-                    .law
-                    .command_activations
-                    .iter()
-                    .filter(|a| a.mode == point.state.mode)
-                {
-                    if point.command_effects[a.command] == super::CommandEffect::NotEffective {
-                        hidden = hidden.add(Interval {
-                            lower: if a.price_guard.is_empty() {
-                                a.rates_per_theta[i]
-                            } else {
-                                0.0
-                            },
-                            upper: a.rates_per_theta[i],
-                        })?;
-                    }
-                }
-                let phases = &self.law.delivery.hypotheses[i];
-                for pending in &point.pending {
-                    for (j, &r) in phases.transitions[pending.phase].iter().enumerate() {
-                        if j != pending.phase {
-                            hidden = hidden.add(Interval::point(r))?;
+                    for a in self
+                        .law
+                        .command_activations
+                        .iter()
+                        .filter(|a| a.mode == point.state.mode)
+                    {
+                        if point.command_effects[a.command] == super::CommandEffect::NotEffective {
+                            hidden = hidden.add(Interval {
+                                lower: if a.price_guard.is_empty() {
+                                    a.rates_per_theta[i]
+                                } else {
+                                    0.0
+                                },
+                                upper: a.rates_per_theta[i],
+                            })?;
                         }
                     }
-                    if !pending.public_received && !pending.public_lost {
+                    let phases = &self.law.delivery.hypotheses[i];
+                    for pending in &point.pending {
+                        for (j, &r) in phases.transitions[pending.phase].iter().enumerate() {
+                            if j != pending.phase {
+                                hidden = hidden.add(Interval::point(r))?;
+                            }
+                        }
+                        if !pending.public_received && !pending.public_lost {
+                            receipt =
+                                receipt.add(Interval::point(phases.public_rates[pending.phase]))?;
+                        }
                         receipt =
-                            receipt.add(Interval::point(phases.public_rates[pending.phase]))?;
+                            receipt.add(super::private_receipt_rate(self.law, pending, i)?)?;
                     }
-                    receipt = receipt.add(super::private_receipt_rate(self.law, pending, i)?)?;
-                }
-                let mut quiet = survival(hidden.add(receipt)?)?;
+                    Ok((hidden, receipt, selected_rate))
+                };
+                // Integrate pathwise bounds for the two competing intensities;
+                // the marked density uses an instantaneous rate on the LAST panel,
+                // not the average rate. No independence of price and hazards.
+                let mid = 0.5 * duration.lower;
+                let (hidden_integral, receipt_integral, mut selected_rate) =
+                    if self.propagation.maximum_steps >= 2
+                        && mid > 0.0
+                        && mid < duration.lower
+                        && start != end
+                    {
+                        let middle = endpoint(mid)?;
+                        let (h0, r0, _) = rates(&hull(&start, &middle))?;
+                        let (h1, r1, selected) = rates(&hull(&middle, &end))?;
+                        let left = Interval::point(mid);
+                        let right = duration.sub(left)?;
+                        (
+                            h0.mul(left)?.add(h1.mul(right)?)?,
+                            r0.mul(left)?.add(r1.mul(right)?)?,
+                            selected,
+                        )
+                    } else {
+                        let (h, r, selected) = rates(&tube)?;
+                        (h.mul(duration)?, r.mul(duration)?, selected)
+                    };
+                let mut quiet = stopped_clock(hidden_integral.add(receipt_integral)?, 1.0)?.0;
                 let z = if point.unnotified.is_empty() {
                     one
                 } else {
@@ -735,7 +790,7 @@ impl JointKernel<'_> {
                         }
                     }
                 }
-                let hidden_chance = one.sub(stopped_clock(hidden, dt)?.0)?;
+                let hidden_chance = one.sub(stopped_clock(hidden_integral, 1.0)?.0)?;
                 let mass = Interval::point(branch.mass)
                     .div_positive(prior_mass)?
                     .mul(Interval::point(weight).div_positive(theta_sum)?)?;

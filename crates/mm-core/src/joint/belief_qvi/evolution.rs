@@ -423,6 +423,14 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint hybrid propagation interval or capacity".into());
         }
+        let receipt_time = if exact_receipt_clock {
+            Interval::point(duration)
+        } else {
+            Interval {
+                lower: duration.next_down().max(0.0),
+                upper: duration.next_up(),
+            }
+        };
         // The stationary finite subgenerator is propagated by its sparse
         // killed semigroup, including arbitrarily many hidden jumps. The
         // hybrid path remains available for continuous or unsupported blocks.
@@ -437,22 +445,28 @@ impl JointKernel<'_> {
         {
             use cme_fsp::ContinuousLeg;
             let independent_gaussian = independent_gaussian_generator(self, flow, prior)?;
-            let exact = if independent_gaussian && exact_receipt_clock {
+            let solve = |p: &JointPosterior, leg| {
                 self.conditional_cme_fsp_with_boundary(
-                    prior,
+                    p,
                     flow,
-                    duration,
+                    receipt_time,
                     self.law.maximum_branches,
                     options.maximum_steps,
                     None,
-                    ContinuousLeg::ExactAdditive,
+                    leg,
                     fsp_seed,
-                )?
+                )
+            };
+            let exact = if independent_gaussian && exact_receipt_clock {
+                solve(prior, ContinuousLeg::ExactAdditive)?
             } else {
                 None
             };
             let exact_additive = exact.is_some();
-            let rounded = independent_gaussian && !exact_additive && fsp_seed.is_none();
+            let rounded = independent_gaussian && !exact_additive;
+            if rounded && fsp_seed.is_some() {
+                return Err("incoming FSP measure has no exactly representable additive Gaussian endpoint on this leg".into());
+            }
             let continuous_endpoint = if rounded {
                 Some(self.latent_continuous_endpoint(prior, flow, end, duration)?)
             } else {
@@ -461,35 +475,14 @@ impl JointKernel<'_> {
             let fsp_prior = continuous_endpoint.as_ref().unwrap_or(prior);
             let fsp = if exact_additive {
                 exact
-            } else if let Some(seed) = fsp_seed {
-                if independent_gaussian {
-                    return Err("incoming FSP measure has no exactly representable additive Gaussian endpoint on this leg".into());
-                }
-                self.conditional_cme_fsp_with_boundary(
-                    prior,
-                    flow,
-                    duration,
-                    self.law.maximum_branches,
-                    options.maximum_steps,
-                    None,
-                    ContinuousLeg::Stationary,
-                    Some(seed),
-                )?
-            } else if rounded {
-                self.conditional_cme_fsp_independent_gaussian(
-                    fsp_prior,
-                    flow,
-                    duration,
-                    self.law.maximum_branches,
-                    options.maximum_steps,
-                )?
             } else {
-                self.conditional_cme_fsp(
+                solve(
                     fsp_prior,
-                    flow,
-                    duration,
-                    self.law.maximum_branches,
-                    options.maximum_steps,
+                    if rounded {
+                        ContinuousLeg::RoundedEndpoint
+                    } else {
+                        ContinuousLeg::Stationary
+                    },
                 )?
             };
             if let Some(fsp) = fsp {
@@ -700,18 +693,8 @@ impl JointKernel<'_> {
                         }
                     }
                 } else if let Some((obs, payload)) = receipt {
-                    // Integer nanoseconds are exact over the release clock;
-                    // enclose division by 10^9 rather than certifying the
-                    // rounded binary64 time as the actual arrival instant.
-                    let time = if exact_receipt_clock {
-                        Interval::point(duration)
-                    } else {
-                        Interval {
-                            lower: duration.next_down().max(0.0),
-                            upper: duration.next_up(),
-                        }
-                    };
-                    match self.nonpositive_mark_at_receipt(prior, flow, time, obs, payload) {
+                    match self.nonpositive_mark_at_receipt(prior, flow, receipt_time, obs, payload)
+                    {
                         Ok(proof) => operator_error.nonpositive_mark_at_receipt = Some(proof),
                         Err(reason) => {
                             operator_error = operator_error
