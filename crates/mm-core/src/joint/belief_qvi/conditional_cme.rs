@@ -10,7 +10,7 @@ use posterior::ConditionalStateKey;
 use qvi::cell_enclosure::{Interval, MassBox};
 use std::collections::BTreeMap;
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v7-exact-resets";
+pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v8-stopped-escape";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -49,8 +49,9 @@ pub(super) struct ConditionalStep {
 pub(super) struct ConditionalArrival {
     pub survivor: JointPosterior,
     /// L1 bound for the joint survivor and integrated marked-arrival measure.
-    /// This is local to this CME cell and excludes upstream and Bellman error.
-    pub numerical_error: f64,
+    /// Includes the local FSP first-exit mass. Excludes upstream, mark
+    /// evaluation, receipt-time projection and Bellman error.
+    pub l1_error: f64,
     /// Integrated marked arrival masses, in probability units.
     pub emissions: Vec<(String, Vec<JointBranch>)>,
 }
@@ -232,8 +233,8 @@ impl JointKernel<'_> {
     }
 
     /// Integrate the same killed generator used by the observation filter.
-    /// A closed finite graph is required here because an escaped first-arrival
-    /// path has neither an identified mark nor a conditional successor.
+    /// Retain the evidence inside the finite graph. Charge escaped paths in
+    /// L1 without assigning their mass an invented mark or successor.
     pub(super) fn conditional_cme_arrival(
         &self,
         prior: &JointPosterior,
@@ -242,7 +243,7 @@ impl JointKernel<'_> {
         dt: f64,
     ) -> Result<Option<ConditionalArrival>> {
         let Some((domain, rows, initial)) =
-            self.conditional_cme_domain(prior, flow, end, dt, Coverage::Observed, false)?
+            self.conditional_cme_domain(prior, flow, end, dt, Coverage::Observed, true)?
         else {
             return Ok(None);
         };
@@ -252,8 +253,18 @@ impl JointKernel<'_> {
             poisson_tail,
             occupation,
         } = advance(&rows, &initial, dt, self.propagation.maximum_steps, true)?;
-        if escaped != ZERO {
-            return Err("closed conditional CME arrival graph has an escape channel".into());
+        if !self.propagation.tolerance.is_finite() || self.propagation.tolerance <= 0.0 {
+            return Err("invalid conditional CME first-arrival error budget".into());
+        }
+        // The budget is conditional on entering this cell. Apply it to
+        // the lower bound of the incoming (unnormalized) silent mass.
+        let incoming_mass = sum_intervals(&initial)?;
+        let budget = Interval::point(self.propagation.tolerance.min(1e-12))
+            .mul(Interval::point(incoming_mass.lower.max(0.0)))?
+            .lower
+            .max(0.0);
+        if escaped.upper > budget {
+            return Ok(None);
         }
         let occupation = occupation.ok_or("conditional CME occupation absent")?;
         let (survivor, survivor_error) =
@@ -273,11 +284,14 @@ impl JointKernel<'_> {
         let arrival_error = occupation_error
             .add(Interval::point(dt).mul(poisson_tail)?)?
             .mul(Interval::point(maximum_emission_rate))?;
-        let local_error = survivor_error.add(poisson_tail)?.add(arrival_error)?;
-        if !self.propagation.tolerance.is_finite()
-            || self.propagation.tolerance <= 0.0
-            || local_error.upper > self.propagation.tolerance.min(1e-12)
-        {
+        let numerical = survivor_error.add(poisson_tail)?.add(arrival_error)?;
+        let local_error = numerical.add(escaped)?;
+        if local_error.upper > budget {
+            if escaped.upper > 0.0 {
+                // FSP cannot identify the missing outcomes within this
+                // budget. Use the moving-coordinate diagnostic row.
+                return Ok(None);
+            }
             return Err("conditional CME arrival exceeds its local numerical error budget".into());
         }
         let mut endpoint = prior.with_branches(survivor);
@@ -291,7 +305,7 @@ impl JointKernel<'_> {
         let emissions = self.predicted_emissions(&occupancy, flow, None)?;
         Ok(Some(ConditionalArrival {
             survivor: endpoint,
-            numerical_error: local_error.upper,
+            l1_error: local_error.upper,
             emissions,
         }))
     }

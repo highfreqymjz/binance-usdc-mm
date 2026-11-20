@@ -134,7 +134,7 @@ pub struct SparseAction<S> {
     /// include both optimized and fixed-policy continuations for the bounds
     /// exposed by the sparse solver. Missing proof is represented by None.
     pub local_error: Option<f64>,
-    /// Sum of local first-arrival CME L1 bounds on the propagated silent
+    /// Sum of local first-arrival CME/FSP L1 bounds on the propagated silent
     /// submeasures. Excludes mark evaluation, observation projection,
     /// mesh timing and valuation error.
     /// None means a bound is unavailable or the diagnostic is inapplicable.

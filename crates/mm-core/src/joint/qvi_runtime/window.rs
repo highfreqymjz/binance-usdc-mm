@@ -752,7 +752,7 @@ pub(super) fn decision(
             "no counterfactual decision-to-durable-attempt law is released; forecast Prepared states do not start venue hazards without an attempt, and their estimates are not evidence of post-send wealth or risk".into(),
             format!("finite reoptimization envelope: {finite_status}"),
             format!(
-                "root waits: first-arrival CME L1 contribution on silent submeasures bounded for {first_arrival_known}, Unknown for {first_arrival_unknown}; maximum known bound {first_arrival_max}. Excludes mark evaluation, mesh timing, observation projection, and Bellman continuation error"
+                "root waits: first-arrival CME/FSP L1 contribution on silent submeasures bounded for {first_arrival_known}, Unknown for {first_arrival_unknown}; maximum known bound {first_arrival_max}. Excludes mark evaluation, mesh timing, observation projection, and Bellman continuation error"
             ),
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
