@@ -2002,6 +2002,11 @@ pub struct JointLaw {
     /// consumes a unit in both the known state and the hidden branches.
     #[serde(deserialize_with = "required_joint_option")]
     pub request_headroom_axis: Option<usize>,
+    /// Released deterministic Core dispatch delay from a prepared command to
+    /// its durable attempt. The delay is part of the same causal law used by
+    /// filtering and valuation. A prepared command remains non-physical until
+    /// this transition occurs.
+    pub local_dispatch_seconds: f64,
     pub catalog: Vec<super::parametric::CatalogMode>,
     pub other_events: Vec<JointOtherBinding>,
     pub interventions: Vec<JointInterventionBinding>,
@@ -2335,6 +2340,8 @@ impl JointLaw {
             })
             || !self.maximum_sweep_jump_error.is_finite()
             || self.maximum_sweep_jump_error <= 0.0
+            || !self.local_dispatch_seconds.is_finite()
+            || self.local_dispatch_seconds <= 0.0
             || model.hidden_states == 0
             || self.lot_atoms <= 0
             || self.catalog.len() != model.modes.len()
@@ -6434,9 +6441,23 @@ impl JointKernel<'_> {
     /// posterior weights. Failed positivity requires a finer maximum_step;
     /// it cannot silently create source-dependent receipt times.
     fn first_arrival_mesh(&self, state: &JointPosterior, _flow: &str, dt: f64) -> Result<Vec<f64>> {
-        self.propagation_mesh(state.time, state.time + dt, dt)
+        let dispatch_boundary = state
+            .known_commands
+            .iter()
+            .any(|command| command.status == crate::engine::CommandStatus::Prepared)
+            .then_some(state.time + self.law.local_dispatch_seconds);
+        self.propagation_mesh_with_boundary(state.time, state.time + dt, dt, dispatch_boundary)
     }
     fn propagation_mesh(&self, start: f64, end: f64, duration: f64) -> Result<Vec<f64>> {
+        self.propagation_mesh_with_boundary(start, end, duration, None)
+    }
+    fn propagation_mesh_with_boundary(
+        &self,
+        start: f64,
+        end: f64,
+        duration: f64,
+        boundary_after_start: Option<f64>,
+    ) -> Result<Vec<f64>> {
         let step = self.propagation.maximum_step;
         if !start.is_finite()
             || !end.is_finite()
@@ -6456,7 +6477,13 @@ impl JointKernel<'_> {
             if elapsed == duration {
                 return Ok(mesh);
             }
-            let dt = step.min(duration - elapsed);
+            let mut dt = step.min(duration - elapsed);
+            if let Some(boundary) = boundary_after_start {
+                let boundary_elapsed = boundary - start;
+                if boundary_elapsed > elapsed && boundary_elapsed < duration {
+                    dt = dt.min(boundary_elapsed - elapsed);
+                }
+            }
             // The last step lands on `duration` exactly: elapsed + (duration
             // - elapsed) can round one ulp short, and at model times of 1e5 s
             // start + that sum already rounds to `end`, which the check below
@@ -6524,6 +6551,13 @@ impl JointKernel<'_> {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
         let mut survivor = state.clone();
+        let dispatch_identities = state
+            .known_commands
+            .iter()
+            .filter(|command| command.status == crate::engine::CommandStatus::Prepared)
+            .map(|command| command.identity.clone())
+            .collect::<Vec<_>>();
+        let mut dispatched = false;
         let mut survival_mass = 1.0;
         let mut elapsed = 0.0;
         let mut outcomes = Vec::new();
@@ -6580,6 +6614,24 @@ impl JointKernel<'_> {
             self.model.validate_joint(self.law, &silent)?;
             survivor = silent;
             elapsed = next_elapsed;
+            if !dispatched && elapsed + f64::EPSILON >= self.law.local_dispatch_seconds {
+                for identity in &dispatch_identities {
+                    if survivor
+                        .known_commands
+                        .iter()
+                        .any(|command| &command.identity == identity
+                            && command.status == crate::engine::CommandStatus::Prepared)
+                    {
+                        survivor = self.model.joint_local_execution(
+                            self.law,
+                            &survivor,
+                            identity,
+                            crate::engine::CommandStatus::Attempted,
+                        )?;
+                    }
+                }
+                dispatched = true;
+            }
         }
         if elapsed != dt || survivor.time != end {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
@@ -8148,6 +8200,7 @@ mod joint_notification_invariants {
             other_events: vec![],
             interventions: vec![],
             request_headroom_axis: None,
+            local_dispatch_seconds: 0.01,
             schema: JOINT_LAW_SCHEMA,
             maximum_branches: 1000,
             maximum_pending: 10,

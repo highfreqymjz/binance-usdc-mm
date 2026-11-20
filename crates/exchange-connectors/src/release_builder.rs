@@ -135,7 +135,8 @@ pub struct QuoteSizing {
     pub mark_price_atoms: Option<i64>,
 }
 
-/// Derive the capital-normalized candidate sizes at `mark_price_atoms`.
+/// Derive every legal integer lot in the capital-constrained quantity domain
+/// at `mark_price_atoms`.
 pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
     let Some(sizing) = g.sizing.as_mut() else {
         return Ok(());
@@ -173,11 +174,17 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
             "NoFeasibleOrder: the venue minimum of {minimum} lots exceeds the {maximum} lots the authorized capital and inventory bound allow"
         ));
     }
+    let maximum = i64::try_from(maximum).map_err(|_| "sizing overflow")?;
+    let minimum = i64::try_from(minimum).map_err(|_| "sizing overflow")?;
+    let span = maximum
+        .checked_sub(minimum)
+        .and_then(|value| value.checked_add(1))
+        .ok_or("sizing quantity domain overflow")?;
     let mut lots = Vec::new();
-    let mut q = i128::from(minimum);
-    while q <= maximum {
-        lots.push(i64::try_from(q).map_err(|_| "sizing overflow")?);
-        q = q.checked_mul(2).ok_or("sizing overflow")?;
+    lots.try_reserve_exact(usize::try_from(span).map_err(|_| "sizing quantity domain exceeds memory")?)
+        .map_err(|_| "sizing quantity domain allocation failed")?;
+    for q in minimum..=maximum {
+        lots.push(q);
     }
     sizing.resolved = lots
         .iter()
@@ -3391,6 +3398,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 path_risk: joint.path_risk.clone(),
                 lot_atoms: lot,
                 request_headroom_axis: Some(g.request_axis()),
+                // The released Core loop dispatches durable prepared commands
+                // on this deterministic cadence. QVI inserts the boundary in
+                // its first-arrival mesh before activation/receipt hazards run.
+                local_dispatch_seconds: g.time_step_seconds,
                 catalog: modes.clone(),
                 other_events: others,
                 interventions,
