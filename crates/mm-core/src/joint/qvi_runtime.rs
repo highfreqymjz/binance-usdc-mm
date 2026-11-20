@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 53;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 54;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2297,6 +2297,31 @@ impl Artifact {
         }
         Err("local command transport failed to converge".into())
     }
+    /// Apply the durable action to the retained measure using the same reset
+    /// and canonical execution binding as the nominal posterior.
+    pub(crate) fn prepared_choice_likelihood(
+        &self,
+        state: &EngineState,
+        prior: &JointPosterior,
+        posterior: &JointPosterior,
+        choice: &qvi::Choice,
+    ) -> Result<Option<crate::engine::LikelihoodRecord>> {
+        let projection = qvi::State {
+            mode: posterior.known_mode,
+            coordinates: posterior.known_coordinates.clone(),
+        };
+        self.transport_execution_likelihood(state, prior, posterior, |single| {
+            let mut next = self.apply_prepared_choice(state, single, choice)?;
+            if next.known_mode != projection.mode {
+                return Err("prepared action FSP destination mode differs".into());
+            }
+            // The observed common projection belongs to the entire posterior.
+            // A single physical cell must not replace it with its own theta.
+            self.model.set_known_projection(&mut next, &projection)?;
+            Ok(next)
+        })
+    }
+
     /// Push the complete retained endpoint measure through the same local
     /// lifecycle map as the nominal posterior. No arrival is conditioned here.
     pub(crate) fn local_execution_likelihood(
@@ -2304,6 +2329,31 @@ impl Artifact {
         state: &EngineState,
         prior: &JointPosterior,
         posterior: &JointPosterior,
+    ) -> Result<Option<crate::engine::LikelihoodRecord>> {
+        let execution = self.execution.as_ref().ok_or("joint lifecycle catalog missing")?;
+        self.transport_execution_likelihood(state, prior, posterior, |single| {
+            let mut next = single.clone();
+            self.apply_local_execution(state, &mut next)?;
+            execution.bind_joint_execution(state, &self.binding.features, &mut next)?;
+            let before = &single.branches[0];
+            let after = &next.branches[0];
+            if after.path_risk != before.path_risk
+                || after.accrued_wealth != before.accrued_wealth
+                || after.accrued_wealth_bounds != before.accrued_wealth_bounds
+                || after.wealth_is_mean != before.wealth_is_mean
+            {
+                return Err("local lifecycle changed FSP wealth or path history".into());
+            }
+            Ok(next)
+        })
+    }
+
+    fn transport_execution_likelihood(
+        &self,
+        state: &EngineState,
+        prior: &JointPosterior,
+        posterior: &JointPosterior,
+        mut transport: impl FnMut(&JointPosterior) -> Result<JointPosterior>,
     ) -> Result<Option<crate::engine::LikelihoodRecord>> {
         use super::belief_qvi::cme_fsp::ConditionalCmeState;
         let Some(record) = &state.continuous_likelihood else {
@@ -2315,7 +2365,7 @@ impl Artifact {
             || record.operator_error.kernel_version.as_deref()
                 != Some(&self.current_joint_kernel_version()?)
         {
-            return Err("local lifecycle likelihood endpoint identity differs".into());
+            return Err("execution likelihood endpoint identity differs".into());
         }
         let Some(proof) = &mut record.operator_error.filtered_fsp else {
             // An unknown predecessor remains unknown after a local fact.
@@ -2324,12 +2374,11 @@ impl Artifact {
         if proof.continuation_anchor.as_deref()
             != Some(&controller::fingerprint(prior)?)
         {
-            return Err("local lifecycle FSP anchor differs from prior".into());
+            return Err("execution FSP anchor differs from prior".into());
         }
         if proof.omitted_weight.upper > 0.0 {
-            return Err("local lifecycle omitted command identity/phase support is unproved".into());
+            return Err("execution omitted command identity/phase support is unproved".into());
         }
-        let execution = self.execution.as_ref().ok_or("joint lifecycle catalog missing")?;
         let mut single_template = prior.clone();
         single_template.branches = Vec::new().into();
         for cell in &mut proof.retained {
@@ -2338,28 +2387,35 @@ impl Artifact {
             }
             let mut single = single_template.clone();
             single.branches = vec![cell.clone().into_branch(1.0, prior.time)].into();
-            self.apply_local_execution(state, &mut single)?;
-            execution.bind_joint_execution(state, &self.binding.features, &mut single)?;
-            self.model.validate_live_joint(&self.joint.law, &single)?;
-            if single.known_mode != posterior.known_mode
-                || single.known_coordinates != posterior.known_coordinates
-                || single.known_commands != posterior.known_commands
-                || single.known_order_keys != posterior.known_order_keys
-            {
-                return Err("local lifecycle FSP common facts differ".into());
+            let next = transport(&single)?;
+            self.model.validate_live_joint(&self.joint.law, &next)?;
+            if next.time != prior.time || next.branches.len() != 1 {
+                return Err("execution FSP map changed time or branch count".into());
             }
-            let next = ConditionalCmeState::from_branch(single.branches[0].clone(), cell.mass);
-            if next.accrued_wealth != cell.accrued_wealth
-                || next.accrued_wealth_bounds != cell.accrued_wealth_bounds
-                || next.wealth_is_mean != cell.wealth_is_mean
-                || next.pending != cell.pending
-                || next.unnotified != cell.unnotified
-                || next.path_risk != cell.path_risk
+            if next.known_mode != posterior.known_mode
+                || next.known_coordinates != posterior.known_coordinates
+                || next.known_commands != posterior.known_commands
+                || next.known_order_keys != posterior.known_order_keys
             {
-                return Err("local lifecycle changed FSP wealth, delivery law or path history".into());
+                return Err("execution FSP common facts differ".into());
+            }
+            let next = ConditionalCmeState::from_branch(next.branches[0].clone(), cell.mass);
+            if next.pending != cell.pending
+                || next.unnotified != cell.unnotified
+            {
+                return Err("execution changed FSP delivery law".into());
             }
             *cell = next;
         }
+        // Interventions can pay an immediate reward and change its enclosure.
+        // Recompute the accrued-wealth error against the mapped nominal mean.
+        let reported = super::belief_qvi::joint_wealth(posterior);
+        record.operator_error.expected_wealth_error = proof.accrued_wealth_interval()?
+            .map(|range| {
+                range.sub(qvi::cell_enclosure::Interval::point(reported))
+                    .map(|difference| difference.lower.abs().max(difference.upper.abs()))
+            })
+            .transpose()?;
         proof.continuation_anchor = Some(controller::fingerprint(posterior)?);
         record.operator_error.validate()?;
         Ok(Some(record))

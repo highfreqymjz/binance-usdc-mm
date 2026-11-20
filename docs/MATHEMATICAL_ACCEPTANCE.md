@@ -976,3 +976,14 @@ Core 本地迁移现在同时计算 posterior、已知投影和 likelihood recor
 此次改变 durable replay 语义，State v78、Proposal replay v53、在线策略身份 v31。已执行 `cargo check --workspace --all-features --locked --offline` 和 `git diff --check`，均成功。按用户要求未运行测试。
 
 非作者 Galileo 对本地推前差异完成只读复核，未发现当前零 omitted 分支新增的可确认错误证书或推前运行错误。复核同时确认正 omitted 支持证明与实际发送时刻的因果演化仍未完成。复核未执行测试或真实发送。
+
+
+### 2026-11-20 决策干预与 FSP 端点的原子迁移
+
+`ContinuousDecision`、模型处置 `SafeExit` 和历史动作重过滤共用动作迁移入口。名义 posterior 与 FSP 的每个正上界 retained cell 使用相同的 `apply_prepared_choice`、真实 Core 命令绑定和请求资源更新。正常决策与历史重过滤在此次迁移内安装整个 posterior 的规范 common projection，随后绑定最终 continuation_anchor。所有单分支结果必须保持原端点时刻、单分支结构、完整 pending 通知和 unnotified 分布，且 common mode、坐标、命令与订单身份必须与名义结果一致。区间质量沿确定性动作保持。
+
+本地生命周期仍逐项验证财富、财富界、均值语义和 path history 保持。真实干预允许原联合核的冲量财富与路径状态更新，映射后重新计算累计财富期望误差。历史观察的 likelihood 与计数保留，动作自身不新增观察证据。posterior 与 likelihood 共同验证成功后才写入 Core 状态。
+
+正 omitted 质量的动作身份与 phase 支持仍缺少完整证明，继续拒绝认证该推前。Core 已验证并准备的授权处置命令在模型推前失败时触发既有 ModelUnavailable，合法保护操作继续执行。真实发送前的因果时间传播、非零截断下的完整动作支持、同 T/g 的策略价值界和全期限风险仍待实现。
+
+此次修改使用 State v79、Proposal replay v54、在线策略身份 v32。已执行离线全特性 workspace 编译与差异检查，未运行测试。非作者 Maxwell 完成三个调用入口、保留测度推前、财富误差、最终 common projection/anchor、WAL 原子边界及处置失败保护的只读复核，未发现本次差异中可确认的新增缺陷。结论以前置动作算子正确支持整个 cell 为前提，本次未扩展证明该算子的所有数学支持域，也未执行真实发送。

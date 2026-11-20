@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 78;
+pub const STATE_VERSION: u32 = 79;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1325,7 +1325,11 @@ impl State {
         Ok(())
     }
     /// Apply an observable command to every hidden branch after preparation.
-    fn apply_joint_choice(&mut self, choice: &crate::joint::qvi::Choice) -> Result<()> {
+    fn apply_joint_choice(
+        &mut self,
+        choice: &crate::joint::qvi::Choice,
+        delivered: Option<&crate::joint::control::Delivered>,
+    ) -> Result<()> {
         let Some(prior) = self.continuous_joint.as_ref() else {
             return Ok(());
         };
@@ -1333,7 +1337,14 @@ impl State {
             .continuous
             .clone()
             .ok_or("joint action lacks artifact")?;
-        self.continuous_joint = Some(artifact.apply_prepared_choice(self, prior, choice)?);
+        let mut posterior = artifact.apply_prepared_choice(self, prior, choice)?;
+        if let Some(delivered) = delivered {
+            let projection = artifact.joint_projection(self, &posterior, delivered)?;
+            artifact.model.set_known_projection(&mut posterior, &projection)?;
+        }
+        let likelihood = artifact.prepared_choice_likelihood(self, prior, &posterior, choice)?;
+        self.continuous_likelihood = likelihood;
+        self.continuous_joint = Some(posterior);
         Ok(())
     }
     fn interrupt_observation(&mut self, reason: &str) -> Result<()> {
@@ -4774,17 +4785,14 @@ impl State {
                         reviews: ledger.reviews.saturating_add(1),
                     });
                 }
-                self.apply_joint_choice(&proposal.decision.choice)?;
+                self.apply_joint_choice(&proposal.decision.choice, Some(delivered))?;
                 let artifact = self
                     .continuous
                     .clone()
                     .ok_or("continuous artifact missing")?;
                 let mut next = proposal.decision.state.clone();
                 if let Some(posterior) = &self.continuous_joint {
-                    next = artifact.joint_projection(self, posterior, delivered)?;
-                    let mut posterior = posterior.clone();
-                    artifact.model.set_known_projection(&mut posterior, &next)?;
-                    self.continuous_joint = Some(posterior);
+                    next = artifact.model.known_projection(posterior)?;
                 }
                 self.continuous_resources = artifact
                     .model
@@ -5010,17 +5018,28 @@ impl State {
                 self.prepare(plan, *now_ns, deadline)?;
                 if let Some(binding) = &exit.disposal {
                     let choice = crate::joint::qvi::Choice::Intervene(binding.action_id.clone());
-                    self.apply_joint_choice(&choice)?;
-                    let artifact = self.continuous.as_ref().ok_or("disposal artifact missing")?;
-                    let posterior = self.continuous_joint.as_ref().ok_or("disposal posterior missing")?;
-                    let information = artifact.model.known_projection(posterior)?;
-                    self.continuous_resources = artifact.model.risk_budgets.iter()
-                        .map(|budget| information.coordinates[budget.axis]).collect();
-                    self.continuous_state = Some(information);
-                    self.continuous_flow = Some(artifact.baseline_action.clone());
-                    self.last_continuous = None;
-                    self.last_continuous_execution_signature = None;
-                    self.last_continuous_dispatch_watermark_hash = None;
+                    match self.apply_joint_choice(&choice, None) {
+                        Ok(()) => {
+                            let artifact = self.continuous.as_ref().ok_or("disposal artifact missing")?;
+                            let posterior = self.continuous_joint.as_ref().ok_or("disposal posterior missing")?;
+                            let information = artifact.model.known_projection(posterior)?;
+                            self.continuous_resources = artifact.model.risk_budgets.iter()
+                                .map(|budget| information.coordinates[budget.axis]).collect();
+                            self.continuous_state = Some(information);
+                            self.continuous_flow = Some(artifact.baseline_action.clone());
+                            self.last_continuous = None;
+                            self.last_continuous_execution_signature = None;
+                            self.last_continuous_dispatch_watermark_hash = None;
+                        }
+                        Err(reason) => {
+                            // Core already validated and prepared the authorized
+                            // protection. A missing model transport revokes model
+                            // qualification while the protective commands proceed.
+                            self.interrupt_observation(&format!(
+                                "protective disposal posterior transport: {reason}"
+                            ))?;
+                        }
+                    }
                 }
             }
             Event::RequestCounters { time, counters } => {
@@ -6804,20 +6823,16 @@ impl Engine {
                     if context.continuous_joint.is_none() {
                         return Err("own-action migration requires joint order state".into());
                     }
-                    context.apply_joint_choice(&proposal.decision.choice)?;
+                    context.apply_joint_choice(&proposal.decision.choice, Some(delivered))?;
                     let installed = context
                         .continuous
                         .clone()
                         .ok_or("refilter artifact absent")?;
-                    let mut posterior = context
+                    let posterior = context
                         .continuous_joint
-                        .take()
+                        .as_ref()
                         .ok_or("refilter joint absent")?;
-                    let projection = installed.joint_projection(&context, &posterior, delivered)?;
-                    installed
-                        .model
-                        .set_known_projection(&mut posterior, &projection)?;
-                    context.continuous_joint = Some(posterior);
+                    let projection = installed.model.known_projection(posterior)?;
                     context.continuous_state = Some(projection);
                     context.continuous_flow = Some(match &proposal.decision.choice {
                         crate::joint::qvi::Choice::Wait(id) => id.clone(),
