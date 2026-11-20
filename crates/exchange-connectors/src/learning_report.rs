@@ -10,7 +10,12 @@ use crate::{
         private_fill_source, same_mark,
     },
 };
-use mm_core::{engine::Event, input::Fact, joint::control::Action};
+use mm_core::{
+    engine::{CommandStatus, Event, Intent, State},
+    input::Fact,
+    joint::control::{Action, Command},
+};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,6 +43,193 @@ struct ValuationMark {
     price: i64,
 }
 
+#[derive(Serialize)]
+struct DispatchStart {
+    decision_wal_sequence: u64,
+    decision_sequence: u64,
+    clock_epoch: u64,
+    candidate_hash: String,
+    artifact_hash: String,
+    decision_solution_hash: String,
+    mode: usize,
+    choice: mm_core::joint::qvi::Choice,
+    command: Command,
+    created_ns: u64,
+    expires_ns: u64,
+    first_prepared_ns: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum DispatchOutcome {
+    DurableAttempt { request_serial: u64 },
+    ExpiredUnsent,
+    WithdrawnUnsent,
+    AbandonedUnsent,
+    CensoredAtClockBoundary,
+    CensoredAtArchiveCut,
+}
+
+#[derive(Serialize)]
+struct DispatchEvidence {
+    #[serde(flatten)]
+    start: DispatchStart,
+    #[serde(flatten)]
+    outcome: DispatchOutcome,
+    end_wal_sequence: u64,
+    elapsed_ns: u64,
+}
+
+/// Attribute execution evidence only to the durable Core transition that
+/// reserved the request and moved the exact prepared command to Attempted.
+fn durable_attempt<'a>(event: &Event, before: &State, after: &'a State) -> Option<&'a Intent> {
+    let Event::Attempt {
+        command_id, now_ns, ..
+    } = event
+    else {
+        return None;
+    };
+    before.adapter_binding.as_ref()?;
+    let previous = before.commands.get(command_id)?;
+    let current = after.commands.get(command_id)?;
+    (previous.status == CommandStatus::Prepared
+        && previous.attempted_ns.is_none()
+        && current.status == CommandStatus::Attempted
+        && current.attempted_ns == Some(*now_ns)
+        && current.request_serial.is_some())
+    .then_some(current)
+}
+
+/// One observation per command in a committed decision, including the cases
+/// that never reached Attempt. Only a durable Attempt counts as the event.
+#[derive(Default)]
+struct DecisionDispatch {
+    open: BTreeMap<u64, DispatchStart>,
+    evidence: Vec<DispatchEvidence>,
+}
+
+impl DecisionDispatch {
+    fn record(
+        &mut self,
+        event: &Event,
+        before: &State,
+        after: &State,
+        wal: u64,
+        epoch: u64,
+        attempt: Option<&Intent>,
+    ) -> Result<()> {
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+            return self.censor(wal, before.clock_ns, false);
+        }
+        if let Event::ContinuousDecision { proposal, .. } = event
+            && before.adapter_binding.is_some()
+        {
+            for command in &proposal.plan.commands {
+                if self.open.len() + self.evidence.len() >= MAXIMUM_REPORT_IDENTITIES {
+                    return Err("learning report decision-to-attempt capacity exceeded".into());
+                }
+                let intent = after
+                    .commands
+                    .get(&command.id)
+                    .ok_or("decision command missing after replay")?;
+                let start = DispatchStart {
+                    decision_wal_sequence: wal,
+                    decision_sequence: after.sequence,
+                    clock_epoch: epoch,
+                    candidate_hash: proposal.readiness.candidate_hash.clone(),
+                    artifact_hash: proposal.artifact_hash.clone(),
+                    decision_solution_hash: proposal.joint_solution_hash.clone(),
+                    mode: proposal.decision.state.mode,
+                    choice: proposal.decision.choice.clone(),
+                    command: intent.command.clone(),
+                    created_ns: intent.created_ns,
+                    expires_ns: intent.expires_ns,
+                    first_prepared_ns: None,
+                };
+                if self.open.insert(command.id, start).is_some() {
+                    return Err("duplicate command in decision dispatch history".into());
+                }
+            }
+        }
+        if before.commands.ptr_eq(&after.commands) {
+            return Ok(());
+        }
+        let mut resolved = Vec::new();
+        for (&id, start) in &mut self.open {
+            let intent = after
+                .commands
+                .get(&id)
+                .ok_or("decision command lost before dispatch disposition")?;
+            if intent.status == CommandStatus::Prepared && start.first_prepared_ns.is_none() {
+                start.first_prepared_ns = Some(after.clock_ns);
+            }
+            if let Some(attempt) = attempt.filter(|attempt| attempt.command.id == id) {
+                let request_serial = attempt
+                    .request_serial
+                    .ok_or("durable attempt lacks request serial")?;
+                let attempted_ns = attempt
+                    .attempted_ns
+                    .ok_or("durable attempt lacks Core time")?;
+                resolved.push((
+                    id,
+                    DispatchOutcome::DurableAttempt { request_serial },
+                    attempted_ns,
+                ));
+            } else if intent.status == CommandStatus::Abandoned && intent.attempted_ns.is_none() {
+                let outcome = match event {
+                    Event::ExpireUnsent { now_ns } if *now_ns >= start.expires_ns => {
+                        DispatchOutcome::ExpiredUnsent
+                    }
+                    Event::WithdrawUnsent { command_id, .. } if *command_id == id => {
+                        DispatchOutcome::WithdrawnUnsent
+                    }
+                    _ => DispatchOutcome::AbandonedUnsent,
+                };
+                resolved.push((id, outcome, after.clock_ns));
+            }
+        }
+        for (id, outcome, end) in resolved {
+            let start = self
+                .open
+                .remove(&id)
+                .ok_or("decision dispatch disposition without a start")?;
+            self.finish(start, outcome, wal, end)?;
+        }
+        Ok(())
+    }
+
+    fn censor(&mut self, wal: u64, end: u64, at_cut: bool) -> Result<()> {
+        for start in std::mem::take(&mut self.open).into_values() {
+            let outcome = if at_cut {
+                DispatchOutcome::CensoredAtArchiveCut
+            } else {
+                DispatchOutcome::CensoredAtClockBoundary
+            };
+            self.finish(start, outcome, wal, end)?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        start: DispatchStart,
+        outcome: DispatchOutcome,
+        wal: u64,
+        end: u64,
+    ) -> Result<()> {
+        let elapsed_ns = end
+            .checked_sub(start.created_ns)
+            .ok_or("decision dispatch crossed its clock epoch")?;
+        self.evidence.push(DispatchEvidence {
+            start,
+            outcome,
+            end_wal_sequence: wal,
+            elapsed_ns,
+        });
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct ReplaySources {
     // Record ordinal, not merely Core sequence: one event can emit several
@@ -45,6 +237,7 @@ struct ReplaySources {
     private: BTreeMap<u64, PrivateEvidence>,
     marks: BTreeMap<u64, u64>, // markout record ordinal -> clock epoch
     valuation: Option<ValuationMark>,
+    decision_dispatch: DecisionDispatch,
 }
 
 /// Recompute the retained evidence through the original Core transition path
@@ -61,6 +254,10 @@ pub fn report(
     if report["archive_sha256"] != verified["archive_sha256"] {
         return Err("learning archive changed between Core recomputation and reporting".into());
     }
+    report["decision_dispatch"] = json!({
+        "scope": "Per command from a committed decision through the first durable Attempt, unsent disposition or censoring boundary. Durations use only the decision clock epoch and stop at the verified archive cut. Attempt records a durable reservation, not confirmed transport or execution.",
+        "records": sources.decision_dispatch.evidence,
+    });
     report["core_recomputation"] = verified;
     Ok(report)
 }
@@ -101,20 +298,26 @@ fn verify_core_history(
         mm_core::journal::parse_hex(&watermark.chain_hash)
             .ok_or("invalid learning Core chain hash")?,
         |wal_sequence, before, event, after| {
+            let attempt = durable_attempt(event, before, after);
+            sources.decision_dispatch.record(
+                event,
+                before,
+                after,
+                wal_sequence,
+                clock_epoch,
+                attempt,
+            )?;
             if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
                 clock_epoch = wal_sequence;
                 sources.valuation = None;
             }
-            if let Event::Attempt {
-                command_id, now_ns, ..
-            } = event
-                && before.adapter_binding.is_some()
-                && let Some(intent) = after.commands.get(command_id)
-                && intent.attempted_ns == Some(*now_ns)
-            {
+            if let Some(intent) = attempt {
+                let attempted_ns = intent
+                    .attempted_ns
+                    .ok_or("durable attempt lacks Core time")?;
                 let (order, unmodified_post) = match &intent.command.action {
                     Action::Post { key, .. } => (Some(key.id), true),
-                    Action::Reduce { .. } => (Some(*command_id), false),
+                    Action::Reduce { .. } => (Some(intent.command.id), false),
                     Action::Amend { key, .. } | Action::Cancel { key } => {
                         if let Some(attempt) = attempts.get_mut(&key.id) {
                             attempt.unmodified_post = false;
@@ -125,7 +328,7 @@ fn verify_core_history(
                 if let Some(order) = order {
                     attempts.entry(order).or_insert(OrderAttempt {
                         receive_clock_epoch: clock_epoch,
-                        attempted_ns: *now_ns,
+                        attempted_ns,
                         unmodified_post,
                     });
                     if attempts.len() > MAXIMUM_REPORT_IDENTITIES {
@@ -244,6 +447,9 @@ fn verify_core_history(
     if expected.is_some() {
         return Err("learning archive contains records beyond its frozen Core cut".into());
     }
+    sources
+        .decision_dispatch
+        .censor(watermark.sequence, state.clock_ns, true)?;
     if archive.sha256() != archive_sha256 || archive.watermark() != Some(&watermark) {
         return Err("learning archive changed between cut capture and Core recomputation".into());
     }
