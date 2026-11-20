@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 61;
+pub const STATE_VERSION: u32 = 62;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2574,7 +2574,7 @@ impl State {
             }
             Action::Post { .. } | Action::Amend { .. } => {}
         }
-        self.check_intent_model(intent)?;
+        self.check_intent_model(intent, now_ns)?;
         self.check_risk(now_ns)?;
         self.quote_gate(action, now_ns)?;
         let (side, price) = self
@@ -2605,7 +2605,10 @@ impl State {
         }
         safety.check_budget(&self.config.mandate)
     }
-    fn check_intent_model(&self, intent: &Intent) -> Result<()> {
+    fn check_intent_model(&self, intent: &Intent, now_ns: u64) -> Result<()> {
+        if now_ns < intent.created_ns || now_ns >= self.feedback_send_deadline_ns(intent.command.id)? {
+            return Err("Maker attempt is outside its originating feedback review".into());
+        }
         let certificate = intent
             .decision_certificate
             .as_ref()
@@ -2628,6 +2631,56 @@ impl State {
             );
         }
         Ok(())
+    }
+    /// The first of the selected review, absolute T, and command expiry. Do
+    /// not transfer authorization between plans sharing a flow/template name.
+    /// Fresh evidence requires revaluation; it is not a new dispatch right.
+    pub fn feedback_send_deadline_ns(&self, id: u64) -> Result<u64> {
+        use crate::joint::controller::fingerprint;
+        let intent = self.commands.get(&id).ok_or("missing feedback intent")?;
+        let certificate = intent
+            .decision_certificate
+            .as_ref()
+            .ok_or("missing Maker certificate")?;
+        let proposal = self
+            .last_continuous
+            .as_ref()
+            .ok_or("missing durable feedback decision")?;
+        let latest = self
+            .last_action_assessment
+            .as_ref()
+            .ok_or("missing current feedback assessment")?;
+        let artifact = self.continuous.as_ref().ok_or("missing feedback release")?;
+        let command = proposal
+            .plan
+            .commands
+            .iter()
+            .find(|command| command.id == id)
+            .ok_or("command outside originating feedback plan")?;
+        if !matches!(
+            intent.command.action,
+            Action::Post { .. } | Action::Amend { .. }
+        ) || proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
+            || latest.engine_sequence != proposal.engine_sequence
+            || latest.readiness.candidate_hash != certificate.candidate_hash
+            || proposal.feedback_candidate_hash()? != certificate.candidate_hash
+            || proposal.now_ns != intent.created_ns
+            || fingerprint(command)? != fingerprint(&intent.command)?
+            || certificate.fact_watermark_hash
+                != fingerprint(&(
+                    &self.source_sequences,
+                    &self.public_sources,
+                    &self.continuous_sources,
+                ))?
+        {
+            return Err(
+                "Maker feedback identity or causal watermark changed before dispatch".into(),
+            );
+        }
+        Ok(intent
+            .expires_ns
+            .min(self.risk_send_deadline_ns()?)
+            .min(artifact.model_deadline_ns(proposal.decision.next_review)?))
     }
     pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
         let Some(intent) = self.commands.get(&command_id) else {
@@ -4518,14 +4571,16 @@ impl State {
                 {
                     return Err("continuous decision did not advance physical time".into());
                 }
+                let review_deadline = artifact.model_deadline_ns(proposal.decision.next_review)?;
                 self.check_delivered(delivered, proposal.now_ns)?;
                 self.prepare(&proposal.plan, proposal.now_ns, proposal.expires_ns)?;
                 for command in &proposal.plan.commands {
                     if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
-                        self.commands
-                            .get_mut(&command.id)
-                            .ok_or("missing decided intent")?
-                            .decision_certificate = Some(proposal.readiness.clone());
+                        let intent = self.commands.get_mut(&command.id).ok_or("missing decided intent")?;
+                        // Unsent Maker work expires at review; an attempted or
+                        // unknown venue write still requires reconciliation.
+                        intent.expires_ns = intent.expires_ns.min(review_deadline);
+                        intent.decision_certificate = Some(proposal.readiness.clone());
                     }
                 }
                 // Charge this review's residual to the authorization's
@@ -4902,7 +4957,7 @@ impl State {
                         self.check_reduce(*command_id, *side, quantity)?;
                     }
                     action => {
-                        self.check_intent_model(&intent)?;
+                        self.check_intent_model(&intent, *now_ns)?;
                         self.check_risk(*now_ns)?;
                         // Admission checked the fee and the price band at
                         // the book and mark of its time; the send needs

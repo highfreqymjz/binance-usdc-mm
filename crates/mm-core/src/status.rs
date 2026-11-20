@@ -91,7 +91,7 @@ fn assessment_current(
     Ok(proposal.identity == artifact.model.identity
         && proposal.artifact_hash == artifact_hash
         && certificate.artifact_hash == artifact_hash
-        && !certificate.value_hash.is_empty()
+        && certificate.value_hash == artifact.value_hash()?
         && proposal.now_ns == certificate.checked_ns
         && proposal.now_ns <= now_ns
         && now_ns < proposal.expires_ns
@@ -116,7 +116,7 @@ fn assessment_current(
                 state.ledger.position,
                 state.ledger.cash_product_atoms,
             ))?
-        && certificate.candidate_hash == fingerprint(&(&proposal.decision.choice, &proposal.plan))?
+        && certificate.candidate_hash == proposal.feedback_candidate_hash()?
         && certificate.terminal_hash
             == fingerprint(&(&artifact_hash, artifact.value_terminal_time()?))?
         && certificate.authorization_hash

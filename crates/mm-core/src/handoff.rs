@@ -120,11 +120,11 @@ pub fn dispatch(
             && now.checked_add(maximum_admission_ns).is_none_or(|until| {
                 !engine
                     .state()
-                    .risk_send_deadline_ns()
+                    .feedback_send_deadline_ns(id)
                     .is_ok_and(|deadline| until < deadline)
             })
         {
-            return Err("final handoff exceeds fixed risk mandate endpoint".into());
+            return Err("final handoff exceeds originating Maker feedback deadline".into());
         }
         engine.state().attempt_still_admissible(id, now)
     })();

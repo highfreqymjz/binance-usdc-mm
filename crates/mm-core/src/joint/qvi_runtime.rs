@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 40;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 41;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -953,7 +953,19 @@ pub struct Proposal {
     #[serde(default)]
     pub readiness: ReadinessCertificate,
 }
+/// Identity of the selected root action and the actual review policy. The
+/// solution digest also commits to the held flow and the Core-bound root.
+fn feedback_candidate_hash(decision: &qvi::Decision, plan: &Plan, solution: &str) -> Result<String> {
+    controller::fingerprint(&(
+        "joint-feedback-candidate-v1", window::ONLINE_POLICY_VERSION, solution,
+        decision.time.to_bits(), decision.next_review.to_bits(), &decision.choice, plan,
+    ))
+}
 impl Proposal {
+    pub(crate) fn feedback_candidate_hash(&self) -> Result<String> {
+        feedback_candidate_hash(&self.decision, &self.plan, &self.joint_solution_hash)
+    }
+
     pub fn readiness_disposition(&self) -> ReadinessDisposition {
         if !self.readiness.observation.ready()
             || !self.readiness.belief.ready()
@@ -2926,6 +2938,7 @@ impl Artifact {
             &information,
             &decision,
             &plan,
+            &joint_solution_hash,
             &artifact_hash,
             now_ns,
             observation_only,
@@ -3149,6 +3162,7 @@ impl Artifact {
         information: &qvi::State,
         decision: &qvi::Decision,
         plan: &Plan,
+        joint_solution_hash: &str,
         artifact_hash: &str,
         now_ns: u64,
         observation_only: bool,
@@ -3331,7 +3345,7 @@ impl Artifact {
                 state.ledger.position,
                 state.ledger.cash_product_atoms,
             ))?,
-            candidate_hash: controller::fingerprint(&(&decision.choice, plan))?,
+            candidate_hash: feedback_candidate_hash(decision, plan, joint_solution_hash)?,
             terminal_hash: controller::fingerprint(&(artifact_hash, terminal_time))?,
             authorization_hash: controller::fingerprint(&(
                 &state.config.contract,
