@@ -64,8 +64,11 @@ exchange-offline verify-release --input release.json --dataset dataset.json --pl
 
 ~~~sh
 exchange-offline build-release --diagnostic-only --input build.json --output diagnostic-release.json
-exchange-offline verify-release --diagnostic-only --input diagnostic-release.json --dataset dataset.json --plan plan.json
+exchange-offline verify-release --diagnostic-only --input diagnostic-release.json --dataset dataset.json --plan plan.json \
+    --joint-support-report joint-support.jsonl
 ~~~
+
+`--joint-support-report` 可选，目标文件必须不存在。验收时检查命令退出成功，且 JSONL 末行 `complete` 的指纹与首行 `support.release_fingerprint` 一致。逐字段的范围仅针对报告声明的坐标域；完整导出不表示离开该域的路径已有误差界，也不授予 Real 资格。
 
 `--diagnostic-only` 只跳过发布时的生产经济资格断言，**不会**跳过 Joint 结构、来源、支持域、数值构建条件、模型身份或完整重建；输出的 `production_admitted=false` 不能用作资金许可。Shadow 由 `run_shadow` 硬拒绝私有数据、执行及控制 socket 后才允许加载结构有效的诊断 Release；Real 的 Session 仍强制 `ModelRelease::admit()`。诊断过程中碰到 `OutsideSupport`、错误上界 Unknown 或传播失败，应记录真实反例而不是退回 Dense、使用固定报价或者在 Real 放松门禁。
 

@@ -78,6 +78,9 @@ enum Mode {
         /// The calibration plan it was calibrated with.
         #[arg(long, required_unless_present = "structural_only")]
         plan: Option<PathBuf>,
+        /// Write the compiled support, generator fields and observation channels as JSONL.
+        #[arg(long)]
+        joint_support_report: Option<PathBuf>,
         #[arg(long)]
         action_evidence: Option<PathBuf>,
     },
@@ -393,9 +396,12 @@ fn now_ms() -> Result<u64> {
     )
     .map_err(|_| "system clock overflow".into())
 }
-fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
+fn write_json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(|e| e.to_string())?;
-    out.write_all(b"\n").map_err(|e| e.to_string())?;
+    out.write_all(b"\n").map_err(|e| e.to_string())
+}
+fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    write_json_line(out, value)?;
     out.flush().map_err(|e| e.to_string())
 }
 fn create(path: &PathBuf) -> Result<std::fs::File> {
@@ -498,6 +504,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             dataset,
             plan,
             action_evidence,
+            joint_support_report,
         } => {
             let bytes = read_bounded(input, cli.maximum_bytes)?;
             let release: mm_core::contracts::ModelRelease =
@@ -530,6 +537,23 @@ fn run_cli(cli: Cli) -> Result<()> {
                 } else {
                     release.verify_rebuild()?;
                 }
+            }
+            if let Some(path) = joint_support_report {
+                let support = release.joint_support()?;
+                let mut out = std::io::BufWriter::new(create(path)?);
+                write_json_line(&mut out, &("support", &support))?;
+                for (mode, flows) in support.flows_by_mode.iter().enumerate() {
+                    for &flow in flows {
+                        support.visit_flow_fields(mode, flow, |key, field, range| {
+                            write_json_line(&mut out, &("field", mode, flow, key, field, range))
+                        })?;
+                        support.visit_receipt_channels(mode, flow, |signature, label, channel| {
+                            write_json_line(&mut out, &("channel", mode, flow, signature, label, channel))
+                        })?;
+                    }
+                }
+                write_json_line(&mut out, &("complete", &support.release_fingerprint))?;
+                out.flush().map_err(|e| e.to_string())?;
             }
             write_json(
                 &mut std::io::stdout().lock(),
