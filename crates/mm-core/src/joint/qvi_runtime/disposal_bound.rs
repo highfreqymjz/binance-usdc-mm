@@ -101,6 +101,16 @@ pub(super) fn solve(
     }
     let mut bounds = ranked_tail(&incoming, &fixed, &reward)?;
     drop(incoming);
+    if let Some(mut direct) = eliminate(&transition, &exit_mass, &reward, &fixed, tail) {
+        if let Some(previous) = &bounds {
+            for (value, known) in direct.iter_mut().zip(previous) {
+                value.lower = value.lower.max(known.lower);
+                value.upper = value.upper.min(known.upper);
+                value.validate()?;
+            }
+        }
+        bounds = Some(direct);
+    }
     // After n jumps, V = b_n + P^n V. Once ||P^n||∞ < 1, all
     // live states settle a.s. with finite expected jump count and
     // (finite domain and positive holding rates) integrable wealth.
@@ -307,6 +317,139 @@ fn retry_cycle(
         bounds[index] = next;
     }
     Ok(Some(bounds))
+}
+
+/// Sparse stochastic-complement elimination for branching retry graphs.
+/// Each reduced row has d_i x_i = r_i + sum_{j != i} p_ij x_j, with
+/// d_i = exit_i + sum_{j != i} p_ij. Eliminating k adds only nonnegative
+/// transition and exit masses. Self transitions cancel from both sides.
+/// Thus every denominator comes from actual departures, even for rare exits.
+/// A failed positivity, representability or resource proof leaves the
+/// independent ranked and substochastic tail bounds available.
+fn eliminate(
+    transition: &[Vec<(usize, Interval)>],
+    exit_mass: &[Interval],
+    reward: &[Interval],
+    fixed: &[Option<Interval>],
+    tail: &JointExitTailContract,
+) -> Option<Vec<Interval>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let zero = Interval::point(0.0);
+    let mut rows = vec![BTreeMap::new(); transition.len()];
+    let mut incoming = vec![BTreeSet::new(); transition.len()];
+    let mut edges = 0usize;
+    // Count edge visits and fill relaxations. Retained back-substitution rows
+    // share the same edge storage limit as the original released graph.
+    let mut remaining = tail
+        .maximum_iterations
+        .saturating_mul(tail.maximum_outcomes);
+    let mut spend = || {
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        true
+    };
+    for (source, row) in transition.iter().enumerate() {
+        for &(destination, mass) in row {
+            if !spend() {
+                return None;
+            }
+            if destination == source || mass.upper == 0.0 {
+                continue;
+            }
+            let previous = rows[source].entry(destination).or_insert_with(|| {
+                edges += 1;
+                zero
+            });
+            *previous = previous.add(mass).ok()?;
+            incoming[destination].insert(source);
+        }
+    }
+    if edges > tail.maximum_outcomes {
+        return None;
+    }
+    let mut reward = reward.to_vec();
+    let mut exits = exit_mass.to_vec();
+    let mut eliminated = Vec::new();
+    for pivot in 0..rows.len() {
+        if !spend() {
+            return None;
+        }
+        if fixed[pivot].is_some() {
+            continue;
+        }
+        let departure = rows[pivot].values().try_fold(exits[pivot], |sum, mass| {
+            if !spend() {
+                return None;
+            }
+            sum.add(*mass).ok()
+        })?;
+        if departure.lower <= 0.0 {
+            return None;
+        }
+        let outgoing = std::mem::take(&mut rows[pivot]);
+        for source in std::mem::take(&mut incoming[pivot]) {
+            if !spend() {
+                return None;
+            }
+            let mass = rows[source].remove(&pivot)?;
+            edges -= 1;
+            let mut factor = mass.div_positive(departure).ok()?;
+            factor.lower = factor.lower.max(0.0);
+            let suffix_reward = factor.mul(reward[pivot]).ok()?;
+            let suffix_exit = factor.mul(exits[pivot]).ok()?;
+            reward[source] = reward[source].add(suffix_reward).ok()?;
+            exits[source] = exits[source].add(suffix_exit).ok()?;
+            exits[source].lower = exits[source].lower.max(0.0);
+            for (&destination, &mass) in &outgoing {
+                if !spend() {
+                    return None;
+                }
+                if destination == source {
+                    continue;
+                }
+                let mut additional = factor.mul(mass).ok()?;
+                additional.lower = additional.lower.max(0.0);
+                if additional.upper == 0.0 {
+                    continue;
+                }
+                if !rows[source].contains_key(&destination) {
+                    if edges == tail.maximum_outcomes {
+                        return None;
+                    }
+                    edges += 1;
+                    incoming[destination].insert(source);
+                }
+                let previous = rows[source].entry(destination).or_insert(zero);
+                *previous = previous.add(additional).ok()?;
+            }
+        }
+        for &destination in outgoing.keys() {
+            if !spend() {
+                return None;
+            }
+            incoming[destination].remove(&pivot);
+        }
+        eliminated.push((pivot, departure, reward[pivot], outgoing));
+    }
+    let mut values = vec![zero; rows.len()];
+    for (source, departure, mut value, outgoing) in eliminated.into_iter().rev() {
+        if !spend() {
+            return None;
+        }
+        for (destination, mass) in outgoing {
+            if !spend() {
+                return None;
+            }
+            let continuation = mass.mul(values[destination]).ok()?;
+            value = value.add(continuation).ok()?;
+        }
+        values[source] = value.div_positive(departure).ok()?;
+    }
+    // Positive pivots through the final row prove a nonsingular M-matrix.
+    // On this finite substochastic chain that proves finite mean absorption.
+    Some(values)
 }
 
 /// Build a positive lower bound on entering an already valued suffix in at
