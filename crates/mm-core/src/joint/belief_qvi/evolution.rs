@@ -13,7 +13,35 @@ use super::projection::ProjectionMode;
 use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-hybrid-cell-v3-closed-silence-likelihood";
+pub(super) const VERSION: &str = "joint-hybrid-cell-v4-fsp-silence-likelihood";
+
+/// Absolute mass of paths that have stayed silent and inside each FSP grid,
+/// plus an upper bound on paths that first left any grid before a receipt.
+/// The post-exit dynamics need not be stationary or even represented here.
+struct CmeSilence {
+    retained: Interval,
+    first_exit_upper: f64,
+}
+
+impl CmeSilence {
+    fn advance(self, retained: Interval, first_exit_upper: f64) -> Result<Self> {
+        let new_exit = Interval::point(self.retained.upper)
+            .mul(Interval::point(first_exit_upper))?;
+        let exited = Interval::point(self.first_exit_upper).add(new_exit)?;
+        Ok(Self {
+            retained: probability_interval(self.retained.mul(retained)?),
+            first_exit_upper: exited.upper.min(1.0),
+        })
+    }
+
+    fn likelihood(self) -> Result<Interval> {
+        let total = self.retained.add(Interval {
+            lower: 0.0,
+            upper: self.first_exit_upper,
+        })?;
+        Ok(probability_interval(total))
+    }
+}
 
 struct HybridCell {
     endpoint: JointPosterior,
@@ -398,7 +426,10 @@ impl JointKernel<'_> {
         let mut silence_probability = (plain_silence
             && !unobserved
             && support.is_none_or(JointSupportProjection::is_complete))
-        .then_some(Interval::point(1.0));
+        .then_some(CmeSilence {
+            retained: Interval::point(1.0),
+            first_exit_upper: 0.0,
+        });
         let mut posterior = prior.clone();
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
@@ -493,28 +524,35 @@ impl JointKernel<'_> {
             } else if mass_interval.upper > 1.0 + 1e-10 {
                 return Err("joint hybrid survival mass not enclosed within tolerance".into());
             }
-            let raw_error = conditional_cme_numerical
+            // Bound the incoming L1 defect before applying the retained
+            // substochastic row, or its complementary first-exit channel.
+            let incoming_error = conditional_cme_numerical
+                .and_then(|previous| previous.mul(Interval::point(2.0)).ok());
+            let raw_error = incoming_error
                 .zip(local_cme_error)
-                .and_then(|(previous, local)| {
-                    // The killed semigroup contracts L1 on the retained domain.
-                    previous.mul(Interval::point(2.0)).ok()?.add(local).ok()
-                });
+                .and_then(|(incoming, local)| incoming.add(local).ok());
             let enclosed_total = raw_error.and_then(|_| represented_mass(&next.branches).ok());
             let (mass, normalization_roundoff) =
                 normalize_joint_with_roundoff(&mut next, enclosed_total)?;
             let mass_and_error = enclosed_total.zip(raw_error);
             silence_probability = silence_probability
-                .filter(|_| closed_cme_domain)
                 .zip(mass_and_error)
-                .and_then(|(joint, (stored_mass, error))| {
+                .zip(incoming_error)
+                .and_then(|((joint, (stored_mass, error)), incoming)| {
                     let radius = Interval {
                         lower: -error.upper,
                         upper: error.upper,
                     };
                     let conditional = probability_interval(stored_mass.add(radius).ok()?);
-                    // The product of successive conditional survival
-                    // probabilities is the likelihood of the whole silence.
-                    Some(probability_interval(joint.mul(conditional).ok()?))
+                    let exit_upper = if closed_cme_domain {
+                        0.0
+                    } else {
+                        // First exit is measured on the same unnormalized
+                        // survivor process, with observed arrivals killing
+                        // paths before exit. The channel has L1 norm at most 1.
+                        point_escape.add(incoming).ok()?.upper.min(1.0)
+                    };
+                    joint.advance(conditional, exit_upper).ok()
                 });
             conditional_cme_numerical = mass_and_error
                 .zip(normalization_roundoff)
@@ -560,7 +598,8 @@ impl JointKernel<'_> {
             operator_error.transition = numerical_error;
             operator_error.conditional_cme_numerical = numerical_error;
         }
-        operator_error.observation_likelihood = silence_probability.and_then(|probability| {
+        operator_error.observation_likelihood = silence_probability.and_then(|silent| {
+            let probability = silent.likelihood().ok()?;
             // Compare with the likelihood encoded by the actual stored log,
             // including log evaluation and accumulated sum roundoff.
             if !log_likelihood.is_finite() || log_likelihood > 0.0 {

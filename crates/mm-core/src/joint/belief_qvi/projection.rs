@@ -18,8 +18,9 @@ pub(crate) const UNQUALIFIED: &str =
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointOperatorError {
-    /// Absolute probability error for an unmarked, fully covered silence
-    /// in a closed finite CME domain, conditional on the represented prior.
+    /// Absolute probability error for an unmarked, fully covered silence,
+    /// conditional on the represented prior. FSP first exits contribute only
+    /// an upper bound on survival after leaving the finite domain.
     #[serde(default)]
     pub observation_likelihood: Option<f64>,
     /// Half-L1 error after normalization on the traversed finite CME support,
