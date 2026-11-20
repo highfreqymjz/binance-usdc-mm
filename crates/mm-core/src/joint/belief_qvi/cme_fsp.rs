@@ -806,7 +806,7 @@ fn owned_key(mut branch: JointBranch) -> Result<Vec<u8>> {
 impl projection::FilteredFspEnclosure {
     /// A match couples the entire mixture component (including Gaussian and
     /// PGF laws). Equal means alone do not give any common probability mass.
-    pub(super) fn posterior_tv_upper(&self, posterior: &JointPosterior) -> Result<f64> {
+    pub(crate) fn posterior_tv_upper(&self, posterior: &JointPosterior) -> Result<f64> {
         let zero = Interval::point(0.0);
         let total = evolution::represented_mass(&posterior.branches)?;
         let mut nominal = BTreeMap::new();

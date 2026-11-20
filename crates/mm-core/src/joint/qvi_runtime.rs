@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 55;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 56;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2341,8 +2341,29 @@ impl Artifact {
         posterior: &JointPosterior,
     ) -> Result<Option<crate::engine::LikelihoodRecord>> {
         let execution = self.execution.as_ref().ok_or("joint lifecycle catalog missing")?;
-        let support = state.continuous_likelihood.as_ref()
-            .and_then(|record| record.operator_error.filtered_fsp.as_ref())
+        let Some(record) = &state.continuous_likelihood else {
+            return Ok(None);
+        };
+        self.validate_execution_likelihood(record, prior)?;
+        let mut record = record.clone();
+        record.operator_error = self.local_execution_operator_error(
+            state, prior, posterior, &record.operator_error,
+            |next| execution.bind_joint_execution(state, &self.binding.features, next),
+        )?;
+        Ok(Some(record))
+    }
+
+    /// A receipt and an independent durable lifecycle event use the same
+    /// deterministic map of the conditioned law and its omitted support.
+    fn local_execution_operator_error(
+        &self,
+        state: &EngineState,
+        prior: &JointPosterior,
+        posterior: &JointPosterior,
+        operator_error: &super::belief_qvi::JointOperatorError,
+        mut project: impl FnMut(&mut JointPosterior) -> Result<()>,
+    ) -> Result<super::belief_qvi::JointOperatorError> {
+        let support = operator_error.filtered_fsp.as_ref()
             .and_then(|proof| proof.command_support.as_ref());
         let mapped_support = if let Some(support) = support {
             let mut nominal = prior.clone();
@@ -2355,21 +2376,40 @@ impl Artifact {
         } else {
             None
         };
-        self.transport_execution_likelihood(state, prior, posterior, mapped_support, |single| {
-            let mut next = single.clone();
-            self.apply_local_execution(state, &mut next)?;
-            execution.bind_joint_execution(state, &self.binding.features, &mut next)?;
-            let before = &single.branches[0];
-            let after = &next.branches[0];
-            if after.path_risk != before.path_risk
-                || after.accrued_wealth != before.accrued_wealth
-                || after.accrued_wealth_bounds != before.accrued_wealth_bounds
-                || after.wealth_is_mean != before.wealth_is_mean
-            {
-                return Err("local lifecycle changed FSP wealth or path history".into());
-            }
-            Ok(next)
-        })
+        self.transport_execution_operator_error(
+            prior, posterior, operator_error, mapped_support, |single| {
+                let mut next = single.clone();
+                self.apply_local_execution(state, &mut next)?;
+                project(&mut next)?;
+                let before = &single.branches[0];
+                let after = &next.branches[0];
+                if after.path_risk != before.path_risk
+                    || after.accrued_wealth != before.accrued_wealth
+                    || after.accrued_wealth_bounds != before.accrued_wealth_bounds
+                    || after.wealth_is_mean != before.wealth_is_mean
+                {
+                    return Err("local lifecycle changed FSP wealth or path history".into());
+                }
+                Ok(next)
+            },
+        )
+    }
+
+    fn validate_execution_likelihood(
+        &self,
+        record: &crate::engine::LikelihoodRecord,
+        prior: &JointPosterior,
+    ) -> Result<()> {
+        if record.time != prior.time {
+            return Err("execution likelihood time differs from prior".into());
+        }
+        if let Some(proof) = &record.operator_error.filtered_fsp
+            && proof.continuation_anchor.as_deref()
+                != Some(&controller::fingerprint(prior)?)
+        {
+            return Err("execution FSP anchor differs from prior".into());
+        }
+        Ok(())
     }
 
     fn transport_execution_likelihood(
@@ -2378,29 +2418,48 @@ impl Artifact {
         prior: &JointPosterior,
         posterior: &JointPosterior,
         mapped_support: Option<super::belief_qvi::cme_fsp::CommandSupport>,
-        mut transport: impl FnMut(&JointPosterior) -> Result<JointPosterior>,
+        transport: impl FnMut(&JointPosterior) -> Result<JointPosterior>,
     ) -> Result<Option<crate::engine::LikelihoodRecord>> {
-        use super::belief_qvi::cme_fsp::ConditionalCmeState;
         let Some(record) = &state.continuous_likelihood else {
             return Ok(None);
         };
+        self.validate_execution_likelihood(record, prior)?;
         let mut record = record.clone();
-        if record.time != prior.time
-            || posterior.time != prior.time
-            || record.operator_error.kernel_version.as_deref()
+        record.operator_error = self.transport_execution_operator_error(
+            prior, posterior, &record.operator_error, mapped_support, transport,
+        )?;
+        Ok(Some(record))
+    }
+
+    fn transport_execution_operator_error(
+        &self,
+        prior: &JointPosterior,
+        posterior: &JointPosterior,
+        operator_error: &super::belief_qvi::JointOperatorError,
+        mapped_support: Option<super::belief_qvi::cme_fsp::CommandSupport>,
+        mut transport: impl FnMut(&JointPosterior) -> Result<JointPosterior>,
+    ) -> Result<super::belief_qvi::JointOperatorError> {
+        use super::belief_qvi::cme_fsp::ConditionalCmeState;
+        let mut error = operator_error.clone();
+        if posterior.time != prior.time
+            || error.kernel_version.as_deref()
                 != Some(&self.current_joint_kernel_version()?)
         {
             return Err("execution likelihood endpoint identity differs".into());
         }
-        let Some(proof) = &mut record.operator_error.filtered_fsp else {
-            // An unknown predecessor remains unknown after a local fact.
-            return Ok(Some(record));
+        let Some(proof) = &mut error.filtered_fsp else {
+            // Even a nominal fixed point need not fix omitted paths.
+            error.expected_wealth_error = None;
+            error.wealth_tail = None;
+            error.transition = None;
+            error.path_risk = None;
+            error.certified = false;
+            error = error.with_unknown_reason(
+                "execution lacks a transportable endpoint measure",
+            );
+            error.validate()?;
+            return Ok(error);
         };
-        if proof.continuation_anchor.as_deref()
-            != Some(&controller::fingerprint(prior)?)
-        {
-            return Err("execution FSP anchor differs from prior".into());
-        }
         if proof.omitted_weight.upper > 0.0 && mapped_support.is_none() {
             return Err("execution omitted command identity/phase support is unproved".into());
         }
@@ -2445,15 +2504,17 @@ impl Artifact {
         // Interventions can pay an immediate reward and change its enclosure.
         // Recompute the accrued-wealth error against the mapped nominal mean.
         let reported = super::belief_qvi::joint_wealth(posterior);
-        record.operator_error.expected_wealth_error = proof.accrued_wealth_interval()?
+        error.expected_wealth_error = proof.accrued_wealth_interval()?
             .map(|range| {
                 range.sub(qvi::cell_enclosure::Interval::point(reported))
                     .map(|difference| difference.lower.abs().max(difference.upper.abs()))
             })
             .transpose()?;
+        error.transition = Some(proof.posterior_tv_upper(posterior)?);
         proof.continuation_anchor = Some(controller::fingerprint(posterior)?);
-        record.operator_error.validate()?;
-        Ok(Some(record))
+        error = error.qualify_posterior_paths(posterior);
+        error.validate()?;
+        Ok(error)
     }
 
     /// A fresh reconciled snapshot can change the account anchor, but
@@ -2552,7 +2613,9 @@ impl Artifact {
                     record.and_then(|record| record.support_projection),
                 ),
                 continuation.ok().flatten(),
-                |posterior| {
+                |transition| {
+                    let before = transition.posterior.clone();
+                    let posterior = &mut transition.posterior;
                     self.apply_local_execution(state, posterior)?;
                     let execution = self
                         .execution
@@ -2563,13 +2626,16 @@ impl Artifact {
                             .law
                             .catalog_is(catalog, state.config.contract.units().lot)
                     });
-                    execution.bind_joint_execution_with(
-                        state,
-                        &self.binding.features,
-                        posterior,
-                        released.then_some(runtime.law.catalog.as_slice()),
-                    )?;
-                    self.invalidate_unbounded_account_margin(runtime, state, posterior)?;
+                    let project = |next: &mut JointPosterior| {
+                        execution.bind_joint_execution_with(
+                            state,
+                            &self.binding.features,
+                            next,
+                            released.then_some(runtime.law.catalog.as_slice()),
+                        )?;
+                        self.invalidate_unbounded_account_margin(runtime, state, next)
+                    };
+                    project(posterior)?;
                     let source = match observation {
                         JointObservation::Public { label, .. } => Some(format!("public:{label}")),
                         JointObservation::Other { label, .. } => Some(format!("other:{}", label.split_once("=>").map_or(label.as_str(), |(base, _)| base))),
@@ -2589,6 +2655,19 @@ impl Artifact {
                             return Err("received source payload differs from the joint observation contract".into());
                         }
                     }
+                    let mapped_error = self.local_execution_operator_error(
+                        state, &before, posterior, &transition.operator_error, project,
+                    );
+                    transition.operator_error = mapped_error.unwrap_or_else(|reason| {
+                        let mut error = super::belief_qvi::JointOperatorError::from_projection(
+                            transition.support_projection,
+                        );
+                        error.propagation_route = transition.operator_error.propagation_route;
+                        for detail in &transition.operator_error.unknown_reasons {
+                            error = error.with_unknown_reason(detail.clone());
+                        }
+                        error.with_unknown_reason(format!("conditioned endpoint map: {reason}"))
+                    });
                     Ok(())
                 },
             )?;

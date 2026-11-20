@@ -147,6 +147,8 @@ impl JointKernel<'_> {
     /// In a potentially diffusive model, a fresh coordinate payload is only
     /// supported here when the marked model emits an atomic payload.
     /// Coordinate-free receipts keep the ordinary receipt path.
+    /// The endpoint mapper must push the conditioned enclosure through every
+    /// posterior change, or invalidate its operator evidence when unproved.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn condition_canonical_received_with_projection<F>(
         &self,
@@ -161,7 +163,7 @@ impl JointKernel<'_> {
         project: F,
     ) -> Result<JointTransition>
     where
-        F: FnOnce(&mut JointPosterior) -> Result<()>,
+        F: FnOnce(&mut JointTransition) -> Result<()>,
     {
         let has_potential_diffusion = !observed.is_empty()
             && self.model.modes.iter().flat_map(|m| &m.flows).any(|f| {

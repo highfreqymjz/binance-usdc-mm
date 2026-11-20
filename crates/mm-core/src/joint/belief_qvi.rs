@@ -4878,6 +4878,9 @@ impl Model {
         if !matches!(observation, JointObservation::NoMessage { .. }) {
             let mut receipt_error =
                 JointOperatorError::from_projection(transition.support_projection);
+            // The retained measure was produced by this evolution's kernel.
+            // Keep that identity when replacing survival with receipt evidence.
+            receipt_error.kernel_version = transition.operator_error.kernel_version.clone();
             if matches!(
                 observation,
                 JointObservation::Other { .. }

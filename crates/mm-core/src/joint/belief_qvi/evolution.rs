@@ -193,7 +193,7 @@ impl JointKernel<'_> {
         project: F,
     ) -> Result<JointTransition>
     where
-        F: FnOnce(&mut JointPosterior) -> Result<()>,
+        F: FnOnce(&mut JointTransition) -> Result<()>,
     {
         self.model.condition_joint_with_evolution(
             self.law,
@@ -246,39 +246,11 @@ impl JointKernel<'_> {
                 )
             },
             |mut transition| {
-                let before_projection = if transition.operator_error.transition.is_some()
-                    || transition.operator_error.marked_packet_density.is_some()
-                    || transition
-                        .operator_error
-                        .account_limit_given_silence
-                        .is_some()
-                    || transition.operator_error.account_limit_at_receipt.is_some()
-                    || transition.operator_error.filtered_fsp.is_some()
-                    || transition
-                        .operator_error
-                        .nonpositive_mark_at_receipt
-                        .is_some()
-                    || transition
-                        .operator_error
-                        .nonpositive_mark_given_silence
-                        .is_some()
-                {
-                    Some(serde_json::to_vec(&transition.posterior).map_err(|e| e.to_string())?)
-                } else {
-                    None
-                };
-                project(&mut transition.posterior)?;
-                if let Some(before) = before_projection {
-                    if before
-                        != serde_json::to_vec(&transition.posterior).map_err(|e| e.to_string())?
-                    {
-                        transition.operator_error =
-                            JointOperatorError::from_projection(transition.support_projection)
-                                .with_unknown_reason(
-                                    "canonical projection changed the conditioned state",
-                                );
-                    }
-                }
+                // The endpoint mapper transports or invalidates the evidence
+                // together with the nominal state. A local command reset can
+                // therefore retain its conditioned FSP measure.
+                project(&mut transition)?;
+                transition.operator_error.validate()?;
                 let source_label = match observation {
                     JointObservation::Public { label, .. } => Some(format!("public:{label}")),
                     JointObservation::Other { label, .. } => Some(format!("other:{label}")),
@@ -637,7 +609,8 @@ impl JointKernel<'_> {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
         let support_projection = support.filter(|projection| !projection.is_complete());
-        let mut operator_error = JointOperatorError::from_projection(support_projection);
+        let mut operator_error = JointOperatorError::from_projection(support_projection)
+            .with_kernel_version(qvi::SparseInformationModel::version(self)?);
         operator_error.propagation_route = Some(match (used_cubature, used_gaussian) {
             (true, true) => PropagationRoute::HybridMixed,
             (true, false) => PropagationRoute::HybridCubature,
