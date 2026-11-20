@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v10-public-score-submeasure";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v11-marked-receipt-submeasure";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
@@ -244,6 +244,52 @@ impl JointSupportProjection {
             _ => self.upper_odds = None,
         }
         Ok(())
+    }
+
+    pub(super) fn private_receipt_upper(self, law: &JointLaw, includes_fill: bool) -> Option<f64> {
+        // The ceiling counts pending physical events and anonymous public
+        // notifications, so it bounds the pending private event count too.
+        if self.public_count_ceiling > 1 << 53 {
+            return None;
+        }
+        let &(fill_rate, maximum_legs, completion_rate) =
+            law.cache.private_receipt_ceiling.get_or_init(|| {
+                let fill_rate = law
+                    .delivery
+                    .hypotheses
+                    .iter()
+                    .flat_map(|hypothesis| &hypothesis.private_rates)
+                    .copied()
+                    .fold(0.0, f64::max);
+                let maximum_legs = law
+                    .events
+                    .iter()
+                    .map(|event| event.fill_legs.len())
+                    .max()
+                    .unwrap_or(0);
+                let completion_rate = law
+                    .events
+                    .iter()
+                    .filter_map(|event| event.completion.as_ref())
+                    .flat_map(|completion| completion.rates_per_second.iter().flatten())
+                    .copied()
+                    .fold(0.0, f64::max);
+                (fill_rate, maximum_legs, completion_rate)
+            });
+        let per_event = if includes_fill {
+            // A specified quantity and completion flag have factors in [0,1].
+            // Allow all released legs to match on an omitted physical atom.
+            let legs = u64::try_from(maximum_legs).ok().filter(|&n| n <= 1 << 53)?;
+            Interval::point(fill_rate)
+                .mul(Interval::point(legs as f64))
+                .ok()?
+        } else {
+            Interval::point(completion_rate)
+        };
+        per_event
+            .mul(Interval::point(self.public_count_ceiling as f64))
+            .ok()
+            .map(|bound| bound.upper)
     }
 
     pub(super) fn observation_upper(

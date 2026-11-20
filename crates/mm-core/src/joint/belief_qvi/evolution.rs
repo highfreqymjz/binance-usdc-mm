@@ -133,8 +133,11 @@ impl JointKernel<'_> {
                     ..
                 }
             );
-        let no_coordinate_public =
-            observed.is_empty() && matches!(observation, JointObservation::Public { .. });
+        let no_coordinate_receipt = observed.is_empty()
+            && matches!(
+                observation,
+                JointObservation::Public { .. } | JointObservation::Private { .. }
+            );
         self.model.condition_joint_with_evolution(
             self.law,
             prior,
@@ -189,7 +192,7 @@ impl JointKernel<'_> {
                         "projected local command facts differ from canonical known mode".into(),
                     );
                 }
-                if plain_silence || no_coordinate_public {
+                if plain_silence || no_coordinate_receipt {
                     // No separate coordinate measurement. Preserve the
                     // posterior and accounting of the complete receipt.
                     self.refresh_known_quote_edges(&mut transition.posterior)?;

@@ -3,7 +3,7 @@
 //! Posterior probabilities are continuous coordinates; a mark updates the entire joint law.
 use super::{
     controller::Identity,
-    qvi::{self, Flow, Jump, State},
+    qvi::{self, Flow, Jump, State, cell_enclosure::Interval},
 };
 mod commands;
 mod conditional_cme;
@@ -2070,6 +2070,8 @@ pub struct JointLawCache {
     public_quantity_cells: std::sync::OnceLock<
         std::collections::BTreeMap<String, std::collections::BTreeSet<Option<SweepQuantity>>>,
     >,
+    /// Released upper rates and fill-leg count for scoring omitted private receipts.
+    private_receipt_ceiling: std::sync::OnceLock<(f64, usize, f64)>,
     /// Whether `catalog` equals the execution catalog's own modes at `lot`.
     catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
 }
@@ -3689,7 +3691,63 @@ struct PrivateArrival {
     leg: Option<usize>,
     quantity_atoms: i64,
     completion: bool,
+    completion_possible: bool,
     rates: Vec<f64>,
+}
+
+fn private_completion_probability(
+    law: &JointLaw,
+    pending: &PendingNotification,
+    possible: bool,
+    hypothesis: usize,
+) -> f64 {
+    if possible {
+        law.events[pending.event]
+            .completion
+            .as_ref()
+            .map_or(0.0, |c| c.fill_probability[hypothesis][pending.phase])
+    } else {
+        0.0
+    }
+}
+
+impl PrivateArrival {
+    fn receipt_submeasure(
+        &self,
+        source: &JointBranch,
+        law: &JointLaw,
+        pending: &PendingNotification,
+    ) -> Result<(Option<JointBranch>, Interval)> {
+        let Some(leg) = self.leg else {
+            // A standalone completion rate is a released binary coefficient.
+            return receipt_submeasure(source, |i| Ok(Interval::point(self.rates[i])));
+        };
+        let remaining = remaining_fill_atoms(&pending.fills[leg])?;
+        let size =
+            notification_size_weight_enclosure(&law.delivery, remaining, self.quantity_atoms)?;
+        receipt_submeasure(source, |i| {
+            let probability = Interval::point(private_completion_probability(
+                law,
+                pending,
+                self.completion_possible,
+                i,
+            ));
+            let split = if self.completion {
+                probability
+            } else if probability == Interval::point(0.0) {
+                Interval::point(1.0)
+            } else {
+                let complement = Interval::point(1.0).sub(probability)?;
+                Interval {
+                    lower: complement.lower.max(0.0),
+                    upper: complement.upper.min(1.0),
+                }
+            };
+            Interval::point(law.delivery.hypotheses[i].private_rates[pending.phase])
+                .mul(size)?
+                .mul(split)
+        })
+    }
 }
 
 /// One enumeration defines the event-time hazard, observed filter, prediction
@@ -3714,6 +3772,7 @@ fn private_arrivals(law: &JointLaw, pending: &PendingNotification) -> Result<Vec
             leg: None,
             quantity_atoms: 0,
             completion: true,
+            completion_possible: false,
             rates: contract
                 .rates_per_second
                 .iter()
@@ -3738,31 +3797,33 @@ fn private_arrivals(law: &JointLaw, pending: &PendingNotification) -> Result<Vec
             let may_complete =
                 outstanding && (independent || final_private_arrival(pending, leg, quantity_atoms));
             for completion in [false, true] {
+                let mut supported = false;
                 let rates = law
                     .delivery
                     .hypotheses
                     .iter()
                     .enumerate()
                     .map(|(i, phase)| {
-                        let probability = if may_complete {
-                            terminal.map_or(0.0, |c| c.fill_probability[i][pending.phase])
+                        let probability =
+                            private_completion_probability(law, pending, may_complete, i);
+                        let split = if completion {
+                            probability
                         } else {
-                            0.0
+                            1.0 - probability
                         };
-                        phase.private_rates[pending.phase]
-                            * size_weight
-                            * if completion {
-                                probability
-                            } else {
-                                1.0 - probability
-                            }
+                        let clock = phase.private_rates[pending.phase];
+                        supported |= clock > 0.0 && size_weight > 0.0 && split > 0.0;
+                        clock * size_weight * split
                     })
                     .collect::<Vec<_>>();
-                if rates.iter().any(|rate| *rate > 0.0) {
+                // A rounded rate can underflow. Keep its mark available to
+                // the enclosed receipt scorer whenever the factors are positive.
+                if supported {
                     arrivals.push(PrivateArrival {
                         leg: Some(leg),
                         quantity_atoms,
                         completion,
+                        completion_possible: may_complete,
                         rates,
                     });
                 }
@@ -4027,19 +4088,17 @@ fn joint_normalizer(branches: &[JointBranch]) -> Result<f64> {
     Ok(total)
 }
 
-/// Scale the public submeasure while rounding its stored atom weights down.
+/// Scale the receipt submeasure while rounding its stored atom weights down.
 /// Return the scale, retained mass and new deficit in the receipt's original
 /// likelihood units. The scale is used for the represented log likelihood,
 /// which is not a certificate for the full model's observation probability.
-fn normalize_public_submeasure(
+fn normalize_receipt_submeasure(
     branches: &mut Vec<JointBranch>,
 ) -> Result<(
     f64,
     qvi::cell_enclosure::Interval,
     qvi::cell_enclosure::Interval,
 )> {
-    use qvi::cell_enclosure::Interval;
-
     let scale = Interval::point(evolution::represented_mass(branches)?.upper);
     let mut retained = Interval::point(0.0);
     let mut lost = Interval::point(0.0);
@@ -4394,25 +4453,18 @@ impl JointBranch {
     }
 }
 
-/// Materialize a lower submeasure under the actual receipt rate and size law.
+/// Materialize a lower submeasure under the actual receipt intensity.
 /// If l_i bounds each theta weight from below, a ray with masses l_i and
 /// total at most sum(l_i) is dominated componentwise by the exact receipt.
-fn public_receipt_submeasure(
+fn receipt_submeasure(
     source: &JointBranch,
-    law: &JointLaw,
-    phase: usize,
-    count: u32,
-    likelihood: qvi::cell_enclosure::Interval,
-) -> Result<(Option<JointBranch>, qvi::cell_enclosure::Interval)> {
-    use qvi::cell_enclosure::Interval;
-
+    mut score: impl FnMut(usize) -> Result<Interval>,
+) -> Result<(Option<JointBranch>, Interval)> {
     let mut total = Interval::point(0.0);
     let mut retained = Interval::point(0.0);
     let mut masses = theta::theta_weights(source)?;
-    let multiplicity = Interval::point(f64::from(count));
-    for (weight, delivery) in masses.iter_mut().zip(&law.delivery.hypotheses) {
-        let intensity = Interval::point(delivery.public_rates[phase]).mul(multiplicity)?;
-        let scored = weight.mul(intensity)?.mul(likelihood)?;
+    for (hypothesis, weight) in masses.iter_mut().enumerate() {
+        let scored = weight.mul(score(hypothesis)?)?;
         total = total.add(scored)?;
         *weight = Interval::point(scored.lower.max(0.0));
         retained = retained.add(*weight)?;
@@ -4432,6 +4484,61 @@ fn public_receipt_submeasure(
     Ok((Some(next), deficit))
 }
 
+fn public_receipt_submeasure(
+    source: &JointBranch,
+    law: &JointLaw,
+    phase: usize,
+    count: u32,
+    likelihood: Interval,
+) -> Result<(Option<JointBranch>, Interval)> {
+    let multiplicity = Interval::point(f64::from(count));
+    receipt_submeasure(source, |i| {
+        Interval::point(law.delivery.hypotheses[i].public_rates[phase])
+            .mul(multiplicity)?
+            .mul(likelihood)
+    })
+}
+
+/// Accumulate a released marked packet into the same bounded support used by
+/// the physical evolution. All deficits are in the unnormalized receipt units.
+fn retain_marked_receipt(
+    posterior: &mut JointPosterior,
+    support: &mut Option<JointSupportProjection>,
+    maximum: usize,
+    mode: projection::ProjectionMode,
+    omitted_likelihood: Option<f64>,
+    emit: impl FnOnce(&JointPosterior, &mut dyn FnMut(JointBranch) -> Result<()>) -> Result<Interval>,
+) -> Result<f64> {
+    let mut measure = matches!(mode, projection::ProjectionMode::Bounded(_))
+        .then(|| JointBranchMeasure::new(maximum).retain_bounded());
+    let mut branches = Vec::new();
+    let score_deficit = emit(posterior, &mut |branch| match &mut measure {
+        Some(measure) => measure.insert(branch),
+        None => {
+            branches.push(branch);
+            Ok(())
+        }
+    })?;
+    let mut escaped = score_deficit;
+    if let Some(measure) = measure {
+        escaped = escaped.add(measure.escaped())?;
+        branches = measure.into_support();
+    }
+    if branches.is_empty() {
+        return Err(qvi::OUTSIDE_SUPPORT.into());
+    }
+    let (scale, retained, rounding_deficit) = normalize_receipt_submeasure(&mut branches)?;
+    escaped = escaped.add(rounding_deficit)?;
+    if support.is_none() && escaped.upper > 0.0 {
+        *support = Some(JointSupportProjection::start(posterior)?);
+    }
+    if let Some(projection) = support {
+        projection.reweight(omitted_likelihood, escaped, retained)?;
+    }
+    posterior.branches = branches;
+    Ok(scale.ln())
+}
+
 impl Model {
     fn joint_public_emission(
         &self,
@@ -4441,7 +4548,6 @@ impl Model {
         trade: &crate::facts::PublicTrade,
         mut emit: impl FnMut(JointBranch) -> Result<()>,
     ) -> Result<qvi::cell_enclosure::Interval> {
-        use qvi::cell_enclosure::Interval;
         use std::collections::BTreeMap;
 
         let range = trade.native_range()?;
@@ -4581,14 +4687,15 @@ impl Model {
         prior: &JointPosterior,
         leg: &DeliveredFillLeg,
         completion: Option<&DeliveredCommandCompletion>,
-    ) -> Result<Vec<JointBranch>> {
+        emit: &mut dyn FnMut(JointBranch) -> Result<()>,
+    ) -> Result<Interval> {
         if leg.quantity_atoms <= 0
             || leg.price_atoms <= 0
             || leg.fee_atoms.is_none() && leg.fee_residual != 0
         {
             return Err("invalid authoritative private fill quantities or fee".into());
         }
-        let mut branches = Vec::new();
+        let mut lost = Interval::point(0.0);
         for branch in &prior.branches {
             let owner = branch.print_owner(leg.trade_id);
             for (k, pending) in branch.pending.iter().enumerate() {
@@ -4636,8 +4743,9 @@ impl Model {
                     }) else {
                         continue;
                     };
-                    let weights = arrival.rates;
-                    if let Some(mut next) = self.joint_reweight(branch, &weights)? {
+                    let (next, deficit) = arrival.receipt_submeasure(branch, law, pending)?;
+                    lost = lost.add(deficit)?;
+                    if let Some(mut next) = next {
                         if completion.is_some() {
                             next.pending[k]
                                 .completion
@@ -4665,20 +4773,21 @@ impl Model {
                             )?;
                         }
                         next.pending.retain(pending_notification_unresolved);
-                        branches.push(next);
+                        emit(next)?;
                     }
                 }
             }
         }
-        Ok(branches)
+        Ok(lost)
     }
     fn joint_completion_emission(
         &self,
         law: &JointLaw,
         prior: &JointPosterior,
         received: &DeliveredCommandCompletion,
-    ) -> Result<Vec<JointBranch>> {
-        let mut branches = Vec::new();
+        emit: &mut dyn FnMut(JointBranch) -> Result<()>,
+    ) -> Result<Interval> {
+        let mut lost = Interval::point(0.0);
         for branch in &prior.branches {
             for (index, pending) in branch.pending.iter().enumerate() {
                 if !completion_matches(pending, law, received) {
@@ -4690,7 +4799,9 @@ impl Model {
                 else {
                     continue;
                 };
-                if let Some(mut next) = self.joint_reweight(branch, &arrival.rates)? {
+                let (next, deficit) = arrival.receipt_submeasure(branch, law, pending)?;
+                lost = lost.add(deficit)?;
+                if let Some(mut next) = next {
                     next.pending[index]
                         .completion
                         .as_mut()
@@ -4708,16 +4819,11 @@ impl Model {
                         )?;
                     }
                     next.pending.retain(pending_notification_unresolved);
-                    branches.push(next);
+                    emit(next)?;
                 }
             }
         }
-        if branches.is_empty() {
-            return Err(
-                "IOC completion identity, label or arrival order outside released support".into(),
-            );
-        }
-        Ok(branches)
+        Ok(lost)
     }
     /// Disintegrate an immediate observable mark on its *source* physical
     /// hypothesis. Rates and jump cash are predictable (i); the reset reads
@@ -4931,93 +5037,78 @@ impl Model {
                     return Err("unknown source gap cannot condition no-message survival".into());
                 }
             }
-            JointObservation::Public { .. } | JointObservation::Other { .. } => {
+            JointObservation::Public {
+                identity,
+                label,
+                trade,
+            } => {
+                if identity.receive_ns != trade.receive_ns {
+                    return Err("aggregate trade and receipt clock differ".into());
+                }
+                let upper = if let Some(projection) = support.filter(|p| !p.is_complete()) {
+                    projection.observation_upper(self, law, flow, observation)?
+                } else {
+                    None
+                };
+                transition.log_likelihood += retain_marked_receipt(
+                    posterior,
+                    support,
+                    law.maximum_branches,
+                    projection_mode,
+                    upper,
+                    |prior, emit| self.joint_public_emission(law, prior, label, trade, emit),
+                )?;
+            }
+            JointObservation::Other { label, .. } => {
                 let bounded = matches!(projection_mode, projection::ProjectionMode::Bounded(_));
                 let mut measure =
                     bounded.then(|| JointBranchMeasure::new(law.maximum_branches).retain_bounded());
                 let mut branches = Vec::new();
-                let mut emit = |branch| match &mut measure {
-                    Some(measure) => measure.insert(branch),
-                    None => {
-                        branches.push(branch);
-                        Ok(())
-                    }
-                };
-                let mut score_deficit = qvi::cell_enclosure::Interval::point(0.0);
-                if let JointObservation::Public {
-                    identity,
-                    label,
-                    trade,
-                } = observation
-                {
-                    if identity.receive_ns != trade.receive_ns {
-                        return Err("aggregate trade and receipt clock differ".into());
-                    }
-                    score_deficit =
-                        self.joint_public_emission(law, posterior, label, trade, emit)?;
-                } else if let JointObservation::Other { label, .. } = observation {
-                    for branch in &posterior.branches {
-                        self.immediate_emissions(
-                            law,
-                            branch,
-                            flow,
-                            Some((label, reset_payload)),
-                            |_, next| emit(next),
-                        )?;
-                    }
+                for branch in &posterior.branches {
+                    self.immediate_emissions(
+                        law,
+                        branch,
+                        flow,
+                        Some((label, reset_payload)),
+                        |_, next| {
+                            if let Some(measure) = &mut measure {
+                                measure.insert(next)
+                            } else {
+                                branches.push(next);
+                                Ok(())
+                            }
+                        },
+                    )?;
                 }
-                let escaped = if let Some(measure) = measure {
-                    let escaped = measure.escaped();
+                let mut escaped = Interval::point(0.0);
+                if let Some(measure) = measure {
+                    escaped = measure.escaped();
                     branches = measure.into_support();
-                    escaped
-                } else {
-                    qvi::cell_enclosure::Interval::point(0.0)
-                };
+                }
                 if branches.is_empty() {
                     return Err(qvi::OUTSIDE_SUPPORT.into());
                 }
-                let (mark_mass, retained, rounding_deficit) =
-                    if matches!(observation, JointObservation::Public { .. }) {
-                        let (mass, retained, lost) = normalize_public_submeasure(&mut branches)?;
-                        (Some(mass), retained, lost)
-                    } else {
-                        (
-                            None,
-                            evolution::represented_mass(&branches)?,
-                            qvi::cell_enclosure::Interval::point(0.0),
-                        )
-                    };
-                let escaped = escaped.add(score_deficit)?.add(rounding_deficit)?;
                 if support.is_none() && escaped.upper > 0.0 {
                     *support = Some(JointSupportProjection::start(posterior)?);
                 }
-                // Old omitted support is reweighted by an upper likelihood.
-                // New projection losses and public score deficits are already
-                // in this receipt's unnormalized likelihood units.
                 if let Some(projection) = support {
                     let upper = if projection.is_complete() {
                         None
                     } else {
                         projection.observation_upper(self, law, flow, observation)?
                     };
-                    projection.reweight(upper, escaped, retained)?;
+                    projection.reweight(upper, escaped, evolution::represented_mass(&branches)?)?;
                 }
                 posterior.branches = branches;
-                let mark_mass = match mark_mass {
-                    Some(mass) => mass,
-                    None => normalize_joint(posterior)?,
-                };
-                transition.log_likelihood += mark_mass.ln();
-                if let JointObservation::Other { label, .. } = observation {
-                    update_known_other(self, law, posterior, flow, label, reset_payload)?;
-                }
+                transition.log_likelihood += normalize_joint(posterior)?.ln();
+                update_known_other(self, law, posterior, flow, label, reset_payload)?;
             }
             JointObservation::Private { legs, .. }
             | JointObservation::Reconciliation { legs, .. } => {
-                if let Some(projection) = support {
+                let reconciliation = matches!(observation, JointObservation::Reconciliation { .. });
+                if reconciliation && let Some(projection) = support {
                     projection.upper_odds = None;
                 }
-                let reconciliation = matches!(observation, JointObservation::Reconciliation { .. });
                 let completions = match observation {
                     JointObservation::Private { completions, .. }
                     | JointObservation::Reconciliation { completions, .. } => {
@@ -5070,11 +5161,31 @@ impl Model {
                 } else {
                     fresh_completions.first().copied()
                 };
-                if fresh_legs.is_empty() {
-                    if let Some(receipt) = completion {
-                        posterior.branches =
-                            self.joint_completion_emission(law, posterior, receipt)?;
-                        transition.log_likelihood += normalize_joint(posterior)?.ln();
+                if !reconciliation {
+                    // A Fill accompanied by its terminal status is one marked
+                    // arrival, including when the receipt is scored on omitted support.
+                    let leg = fresh_legs.first().copied();
+                    if leg.is_some() || completion.is_some() {
+                        let upper = if let Some(projection) = support.filter(|p| !p.is_complete()) {
+                            projection.private_receipt_upper(law, leg.is_some())
+                        } else {
+                            None
+                        };
+                        transition.log_likelihood += retain_marked_receipt(
+                            posterior,
+                            support,
+                            law.maximum_branches,
+                            projection_mode,
+                            upper,
+                            |prior, emit| {
+                                if let Some(leg) = leg {
+                                    self.joint_private_emission(law, prior, leg, completion, emit)
+                                } else {
+                                    let receipt = completion.ok_or("missing fresh private mark")?;
+                                    self.joint_completion_emission(law, prior, receipt, emit)
+                                }
+                            },
+                        )?;
                     }
                 }
                 for leg in fresh_legs {
@@ -5085,12 +5196,10 @@ impl Model {
                     if reconciliation && already_confirmed {
                         continue;
                     }
-                    posterior.branches = if reconciliation {
-                        self.joint_reconcile_fill(law, posterior, leg)?
-                    } else {
-                        self.joint_private_emission(law, posterior, leg, completion)?
-                    };
-                    transition.log_likelihood += normalize_joint(posterior)?.ln();
+                    if reconciliation {
+                        posterior.branches = self.joint_reconcile_fill(law, posterior, leg)?;
+                        transition.log_likelihood += normalize_joint(posterior)?.ln();
+                    }
                     if !already_confirmed {
                         let order = known_order_binding(posterior, &leg.order)?.clone();
                         update_predicted_known_fill(law, posterior, &order, leg.quantity_atoms)?;
@@ -5140,22 +5249,66 @@ impl Model {
     }
 }
 
+fn notification_size_weights(
+    law: &NotificationLaw,
+    remaining: i64,
+) -> impl Iterator<Item = (i64, f64)> + '_ {
+    law.private_sizes.iter().filter_map(move |size| {
+        let quantity = size.quantity_atoms.unwrap_or(remaining);
+        (quantity <= remaining).then_some((quantity, size.weight))
+    })
+}
+
 fn notification_size_weight(law: &NotificationLaw, remaining: i64, quantity: i64) -> Result<f64> {
     let mut total = 0.0;
     let mut weight = 0.0;
-    for size in &law.private_sizes {
-        let q = size.quantity_atoms.unwrap_or(remaining);
-        if q <= remaining {
-            total += size.weight;
-            if q == quantity {
-                weight += size.weight;
-            }
+    for (q, w) in notification_size_weights(law, remaining) {
+        total += w;
+        if q == quantity {
+            weight += w;
         }
     }
     if !total.is_finite() || total <= 0.0 {
         return Err("private notification size has no remaining-quantity support".into());
     }
     Ok(weight / total)
+}
+
+fn notification_size_weight_enclosure(
+    law: &NotificationLaw,
+    remaining: i64,
+    quantity: i64,
+) -> Result<Interval> {
+    let mut matching = Interval::point(0.0);
+    let mut other = Interval::point(0.0);
+    for (q, w) in notification_size_weights(law, remaining) {
+        let sum = if q == quantity {
+            &mut matching
+        } else {
+            &mut other
+        };
+        *sum = sum.add(Interval::point(w))?;
+    }
+    if matching.upper == 0.0 {
+        return Ok(matching);
+    }
+    if other.upper == 0.0 {
+        return Ok(Interval::point(1.0));
+    }
+    let total = matching.add(other)?;
+    let lower = Interval::point(matching.lower.max(0.0))
+        .div_positive(Interval::point(total.upper))?
+        .lower
+        .max(0.0);
+    let upper = if matching.upper >= total.lower {
+        1.0
+    } else {
+        Interval::point(matching.upper)
+            .div_positive(Interval::point(total.lower))?
+            .upper
+            .min(1.0)
+    };
+    Ok(Interval { lower, upper })
 }
 
 impl Model {
