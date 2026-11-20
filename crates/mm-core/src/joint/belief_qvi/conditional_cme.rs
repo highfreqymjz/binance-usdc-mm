@@ -8,9 +8,9 @@
 use super::*;
 use posterior::ConditionalStateKey;
 use qvi::cell_enclosure::{Interval, MassBox};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v5-occupation";
+pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v6-grouped-support";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -62,49 +62,89 @@ struct PropagatedMeasure {
 }
 
 struct Point {
-    branch: JointBranch,
     theta: usize,
     depth: usize,
-    context: ConditionalStateKey,
+    context: usize,
+    // These timestamps do not enter the generator or the context key. Keep
+    // variants only where needed to reproduce the node's diagnostics.
+    occurrence_times: Option<Box<[f64]>>,
+}
+
+struct ConditionalContext {
+    representative: JointBranch,
+    theta_nodes: BTreeMap<usize, usize>,
 }
 
 struct SparseDomain {
     points: Vec<Point>,
-    indices: BTreeMap<(ConditionalStateKey, usize), usize>,
-    contexts: BTreeSet<ConditionalStateKey>,
+    contexts: Vec<ConditionalContext>,
+    context_ids: BTreeMap<ConditionalStateKey, usize>,
     maximum: usize,
     prefix: usize,
 }
 
 impl SparseDomain {
-    fn intern(
-        &mut self,
-        mut branch: JointBranch,
-        theta: usize,
-        depth: usize,
-    ) -> Result<Option<usize>> {
-        posterior::canonicalize_pending(&mut branch)?;
-        let context = posterior::conditional_state_key(&branch, self.prefix)?;
-        let key = (context.clone(), theta);
-        if let Some(index) = self.indices.get(&key) {
-            return Ok(Some(*index));
+    fn context_for(&mut self, branch: &mut JointBranch, depth: usize) -> Result<Option<usize>> {
+        posterior::canonicalize_pending(branch)?;
+        let key = posterior::conditional_state_key(branch, self.prefix)?;
+        if let Some(&context) = self.context_ids.get(&key) {
+            return Ok(Some(context));
         }
-        if depth > MAX_ORDER
-            || (!self.contexts.contains(&context) && self.contexts.len() == self.maximum)
-        {
+        if depth > MAX_ORDER || self.contexts.len() == self.maximum {
             return Ok(None);
         }
-        branch.mass = 1.0;
+        let mut representative = branch.clone();
+        representative.mass = 1.0;
+        let context = self.contexts.len();
+        self.context_ids.insert(key, context);
+        self.contexts.push(ConditionalContext {
+            representative,
+            theta_nodes: BTreeMap::new(),
+        });
+        Ok(Some(context))
+    }
+
+    fn intern_theta(
+        &mut self,
+        context: usize,
+        branch: &JointBranch,
+        theta: usize,
+        depth: usize,
+    ) -> Option<usize> {
+        let group = &mut self.contexts[context];
+        if let Some(&index) = group.theta_nodes.get(&theta) {
+            return Some(index);
+        }
+        if depth > MAX_ORDER {
+            return None;
+        }
+        let occurrence_times = branch
+            .pending
+            .iter()
+            .zip(&group.representative.pending)
+            .any(|(left, right)| left.occurred_at.to_bits() != right.occurred_at.to_bits())
+            .then(|| branch.pending.iter().map(|p| p.occurred_at).collect());
         let index = self.points.len();
-        self.contexts.insert(context.clone());
-        self.indices.insert(key, index);
+        group.theta_nodes.insert(theta, index);
         self.points.push(Point {
-            branch,
             theta,
             depth,
             context,
+            occurrence_times,
         });
-        Ok(Some(index))
+        Some(index)
+    }
+
+    fn representative_at(&self, index: usize) -> &JointBranch {
+        &self.contexts[self.points[index].context].representative
+    }
+
+    fn restore_occurrence_times(&self, index: usize, branch: &mut JointBranch) {
+        if let Some(times) = &self.points[index].occurrence_times {
+            for (pending, time) in branch.pending.iter_mut().zip(times.iter()) {
+                pending.occurred_at = *time;
+            }
+        }
     }
 }
 
@@ -272,21 +312,25 @@ impl JointKernel<'_> {
         let n = self.model.hidden_states;
         let mut domain = SparseDomain {
             points: Vec::new(),
-            indices: BTreeMap::new(),
-            contexts: BTreeSet::new(),
+            contexts: Vec::new(),
+            context_ids: BTreeMap::new(),
             maximum: self.law.maximum_branches,
             prefix: n - 1,
         };
         let mut initial = Vec::new();
         for atom in &prior.branches {
-            for (theta, weight) in theta_weights(atom)?.into_iter().enumerate() {
+            let weights = theta_weights(atom)?;
+            let mut atom = atom.clone();
+            let Some(context) = domain.context_for(&mut atom, 0)? else {
+                return Ok(None);
+            };
+            for (theta, weight) in weights.into_iter().enumerate() {
                 if weight == ZERO {
                     continue;
                 }
-                let point = self.model.joint_point(atom, theta, 1.0)?;
-                let Some(index) = domain.intern(point, theta, 0)? else {
-                    return Ok(None);
-                };
+                let index = domain
+                    .intern_theta(context, &atom, theta, 0)
+                    .ok_or("initial conditional CME node exceeds depth bound")?;
                 initial.resize(domain.points.len(), ZERO);
                 initial[index] = initial[index].add(weight)?;
             }
@@ -295,8 +339,12 @@ impl JointKernel<'_> {
         while rows.len() < domain.points.len() {
             let index = rows.len();
             let source = &domain.points[index];
+            let mut point = self
+                .model
+                .joint_point(domain.representative_at(index), source.theta, 1.0)?;
+            domain.restore_occurrence_times(index, &mut point);
             let Some(targets) =
-                self.stationary_point_targets(&source.branch, source.theta, flow, end, coverage)?
+                self.stationary_point_targets(&point, source.theta, flow, end, coverage)?
             else {
                 return Ok(None);
             };
@@ -314,7 +362,7 @@ impl JointKernel<'_> {
                 if rate == ZERO {
                     continue;
                 }
-                let Some(target) = target else {
+                let Some(mut target) = target else {
                     row.kill = row.kill.add(rate)?;
                     continue;
                 };
@@ -325,7 +373,9 @@ impl JointKernel<'_> {
                     .position(|mass| *mass > 0.0)
                     .ok_or("conditional CME target has no theta support")?;
                 let destination = if target.pending.len() <= self.law.maximum_pending {
-                    domain.intern(target, theta, depth)?
+                    domain
+                        .context_for(&mut target, depth)?
+                        .and_then(|context| domain.intern_theta(context, &target, theta, depth))
                 } else {
                     None
                 };
@@ -584,20 +634,30 @@ fn materialize_domain(
     weights: &[Interval],
     n: usize,
 ) -> Result<(Vec<JointBranch>, Interval)> {
-    let mut groups: BTreeMap<ConditionalStateKey, (JointBranch, Vec<Interval>)> = BTreeMap::new();
-    for (point, &weight) in domain.points.iter().zip(weights) {
-        if weight == ZERO {
-            continue;
-        }
-        let (_, weights) = groups
-            .entry(point.context.clone())
-            .or_insert_with(|| (point.branch.clone(), vec![ZERO; n]));
-        weights[point.theta] = weights[point.theta].add(weight)?;
+    if weights.len() != domain.points.len() {
+        return Err("conditional CME materialization has the wrong number of nodes".into());
     }
-    let mut survivor = Vec::with_capacity(groups.len());
+    let mut survivor = Vec::with_capacity(domain.contexts.len());
     let mut error = ZERO;
-    for (_, (atom, weights)) in groups {
-        let (next, rounding) = materialize(&atom, &weights)?;
+    let mut conditional_weights = vec![ZERO; n];
+    // Traverse the same canonical context-key order as insertion into the
+    // posterior. Each context owns its theta indices for both semigroup outputs.
+    for &context in domain.context_ids.values() {
+        let mut first = None::<usize>;
+        for (&theta, &index) in &domain.contexts[context].theta_nodes {
+            let weight = weights[index];
+            conditional_weights[theta] = weight;
+            if weight != ZERO {
+                first = Some(first.map_or(index, |previous| previous.min(index)));
+            }
+        }
+        let Some(first) = first else {
+            continue;
+        };
+        let (mut next, rounding) =
+            materialize(domain.representative_at(first), &conditional_weights)?;
+        domain.restore_occurrence_times(first, &mut next);
+        conditional_weights.fill(ZERO);
         error = error.add(rounding)?;
         survivor.push(next);
     }

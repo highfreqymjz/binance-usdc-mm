@@ -22,7 +22,7 @@ struct PhysicalKey {
 }
 
 impl PhysicalKey {
-    fn update(&mut self, branch: &JointBranch) -> Result<()> {
+    fn update(&mut self, branch: &JointBranch, conditional_prefix: Option<usize>) -> Result<()> {
         let JointBranch {
             mass: _,
             theta,
@@ -37,9 +37,16 @@ impl PhysicalKey {
         }
         self.mode = *mode;
         self.coordinates.clear();
+        let physical_coordinates = coordinates
+            .get(conditional_prefix.unwrap_or(0)..)
+            .ok_or("conditional theta prefix exceeds state dimension")?;
         self.coordinates
-            .extend(coordinates.iter().map(|x| x.to_bits()));
-        theta_ray(&theta.masses, &mut self.theta)?;
+            .extend(physical_coordinates.iter().map(|x| x.to_bits()));
+        if conditional_prefix.is_some() {
+            self.theta.clear();
+        } else {
+            theta_ray(&theta.masses, &mut self.theta)?;
+        }
         self.wealth = accrued_wealth.to_bits();
         self.unnotified.clone_from(unnotified);
         self.covariance.clear();
@@ -66,9 +73,7 @@ pub(super) fn conditional_state_key(
     prefix: usize,
 ) -> Result<ConditionalStateKey> {
     let mut physical = PhysicalKey::default();
-    physical.update(branch)?;
-    physical.coordinates.drain(..prefix);
-    physical.theta.clear();
+    physical.update(branch, Some(prefix))?;
     let execution = &branch.execution;
     let execution = serde_json::to_vec(&ExecutionKey::new(execution)).map_err(|e| e.to_string())?;
     Ok(ConditionalStateKey {
@@ -432,7 +437,7 @@ impl JointBranchMeasure {
         // gaps and any still missing private quantities. Order is significant.
         canonicalize_pending(&mut branch)?;
 
-        self.physical_key.update(&branch)?;
+        self.physical_key.update(&branch, None)?;
         let execution = &branch.execution;
         // Repeated children that leave execution unchanged need neither a
         // deep clone nor re-encoding of the execution key. Weak identity is

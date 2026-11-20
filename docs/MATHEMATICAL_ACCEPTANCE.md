@@ -708,3 +708,9 @@ retained 账本使用有限展开的 θ 区间，不用物化端点的中点质�
 有限 CME 的过滤误差以存储后验与参考后验的 half-L1 距离记账。若两份归一化前的质量相差至多 `e`，且存储质量总和 `m` 的下界大于 `e`，归一化后 half-L1 距离至多 `e/m`。实现用区间包住存储总质量，再加入实际归一化的舍入误差。分母无可靠正下界或转入移动坐标混合算子时，累计界为 Unknown。
 
 核指纹升级为 `joint-hybrid-cell-v2-unnormalized-stopped-row`。连续首达时刻、观测投影、路径风险、固定终点 `T/g` 的价值与 `L_pi/U_safe` 仍缺完整证书。Real 的新增 Maker 风险继续由既有资格门拒绝。已执行 `git diff --check` 与两个 crate 的离线 `cargo check`。测试、恢复和 Linux Shadow 运行证据为 NotVerified。
+
+### #96 有限 CME 在传播期间共享联合上下文
+
+同一物理与执行状态键只保存一个上下文和一组稀疏 theta 节点。生成器展开时才恢复单 theta 状态。节点发现、容量和 FSP 逃逸判定沿用原条件。待通知发生时间的诊断差异按节点保存，出行和后验重建时恢复。静默末端质量与首达 occupation 分别用同一上下文索引重建条件测度，删除了每个 theta 保存完整物理分支、退出时再按键分组的路径。
+
+离线 `cargo check` 和 `git diff --check` 通过。真实源上的吞吐、Peak RSS 与分支增长仍为 NotVerified。该改变覆盖已支持的有限 CME 域，连续 Hawkes 和价格状态仍需要认证混合传播。
