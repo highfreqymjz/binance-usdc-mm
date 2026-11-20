@@ -24,10 +24,10 @@ pub struct JointOperatorError {
     pub transition: Option<f64>,
     #[serde(default)]
     pub escaped_tail: Option<f64>,
-    /// Outward-rounded total-variation bound for conditional CME substeps in
-    /// this receipt. It excludes upstream posterior, finite-domain projection,
-    /// continuous-state, and observation-likelihood errors, so this diagnostic
-    /// alone does not certify transition or likelihood error.
+    /// Outward-rounded half-L1 error bound for the stored CME survivor after
+    /// normalization, relative to the traversed finite conditional substeps.
+    /// Excludes upstream posterior, finite-domain projection, continuous-state,
+    /// and receipt conditioning errors.
     #[serde(default)]
     pub conditional_cme_numerical: Option<f64>,
     #[serde(default)]

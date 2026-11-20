@@ -13,7 +13,7 @@ use super::projection::ProjectionMode;
 use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-hybrid-cell-v1-shared-stopped-row";
+pub(super) const VERSION: &str = "joint-hybrid-cell-v2-unnormalized-stopped-row";
 
 struct HybridCell {
     endpoint: JointPosterior,
@@ -26,8 +26,8 @@ pub(super) struct StoppedCell {
     pub representative: JointPosterior,
     pub survivor: JointPosterior,
     pub emissions: Vec<(String, Vec<JointBranch>)>,
-    /// Local first-arrival CME numerical bound. None means the hybrid path
-    /// supplied no corresponding proof.
+    /// Local first-arrival CME numerical bound for the incoming submeasure.
+    /// None means the hybrid path supplied no corresponding proof.
     pub first_arrival_numerical_error: Option<f64>,
 }
 
@@ -279,9 +279,10 @@ impl JointKernel<'_> {
         })
     }
 
-    /// Build the stopped row from the same observed-silence kernels as the
-    /// filter. Unsupported finite domains use the released moving-coordinate
-    /// split. An error in either numerical method propagates to the caller.
+    /// Apply the stopped row to a silent submeasure from the same
+    /// observed-silence kernels as the filter. Outside the finite CME domain,
+    /// use the released moving-coordinate split. Propagate numerical failures
+    /// from either method to the caller.
     pub(super) fn stopped_cell(
         &self,
         prior: &JointPosterior,
@@ -374,10 +375,15 @@ impl JointKernel<'_> {
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
         let mut likelihood_correction: f64 = 0.0;
-        // Tracks only total-variation error introduced by consecutive
-        // normalized CME substeps. It does not certify upstream posterior or
-        // finite-domain projection error, and becomes unknown on hybrid fallback.
-        let mut conditional_cme_numerical = Some(0.0_f64);
+        // Half-L1 error against the normalized reference for the traversed
+        // CME substeps. Keep the stored mass defect so the bound composes
+        // even when the rounded weights do not sum to exactly one.
+        let mut conditional_cme_numerical = represented_mass(&prior.branches)
+            .and_then(|mass| mass.sub(Interval::point(1.0)))
+            .and_then(|defect| {
+                Interval::point(defect.upper.max(-defect.lower)).mul(Interval::point(0.5))
+            })
+            .ok();
         // Same released clock as first-arrival control, independent of support.
         for dt in self.propagation_mesh(prior.time, end, duration)? {
             let next_elapsed = if dt >= duration - elapsed {
@@ -397,48 +403,34 @@ impl JointKernel<'_> {
             // a retained-mass lower bound.
             let finite =
                 self.conditional_cme_step(&posterior, flow, next_time, dt, coverage, bounded)?;
-            let (mut next, point_escape, continuous_escape, cme_retained, max_notifications) =
-                if let Some(cme) = finite {
-                    conditional_cme_numerical = conditional_cme_numerical
-                        .map(|previous| {
-                            // A previous normalized TV error contributes twice
-                            // that amount in L1. Add this step's unnormalized
-                            // L1 operator error, then condition against a lower
-                            // bound on the retained evidence.
-                            let unnormalized = Interval::point(previous)
-                                .mul(Interval::point(2.0))?
-                                .add(cme.numerical_error)?;
-                            let surviving = cme.retained_mass.lower;
-                            if surviving <= unnormalized.upper {
-                                Ok(1.0)
-                            } else {
-                                let denominator = Interval::point(surviving).sub(unnormalized)?;
-                                Ok(unnormalized
-                                    .div_positive(denominator)?
-                                    .upper
-                                    .min(1.0))
-                            }
-                        })
-                        .transpose()?;
-                    (
-                        cme.survivor,
-                        cme.escaped_tail,
-                        Interval::point(0.0),
-                        Some(cme.retained_mass),
-                        cme.maximum_new_notifications,
-                    )
-                } else {
-                    conditional_cme_numerical = None;
-                    let cell =
-                        self.split_hybrid_cell(&posterior, flow, next_time, dt, coverage, bounded)?;
-                    (
-                        cell.survivor,
-                        cell.point_escape,
-                        cell.continuous_escape,
-                        None,
-                        Some(1),
-                    )
-                };
+            let (
+                mut next,
+                point_escape,
+                continuous_escape,
+                cme_retained,
+                max_notifications,
+                local_cme_error,
+            ) = if let Some(cme) = finite {
+                (
+                    cme.survivor,
+                    cme.escaped_tail,
+                    Interval::point(0.0),
+                    Some(cme.retained_mass),
+                    cme.maximum_new_notifications,
+                    Some(cme.numerical_error),
+                )
+            } else {
+                let cell =
+                    self.split_hybrid_cell(&posterior, flow, next_time, dt, coverage, bounded)?;
+                (
+                    cell.survivor,
+                    cell.point_escape,
+                    cell.continuous_escape,
+                    None,
+                    Some(1),
+                    None,
+                )
+            };
             let retained = cme_retained.unwrap_or(represented_mass(&next.branches)?);
             // The missing continuous paths see a stochastic or killed point
             // row. For silence, all their mass is an upper bound on survival.
@@ -470,7 +462,25 @@ impl JointKernel<'_> {
             } else if mass_interval.upper > 1.0 + 1e-10 {
                 return Err("joint hybrid survival mass not enclosed within tolerance".into());
             }
-            let mass = normalize_joint(&mut next)?;
+            let numerical = conditional_cme_numerical.zip(local_cme_error);
+            let enclosed_total = numerical.and_then(|_| represented_mass(&next.branches).ok());
+            let (mass, normalization_roundoff) =
+                normalize_joint_with_roundoff(&mut next, enclosed_total)?;
+            conditional_cme_numerical = numerical
+                .zip(enclosed_total)
+                .zip(normalization_roundoff)
+                .and_then(|(((previous, local), stored_mass), roundoff)| {
+                    // The killed semigroup contracts L1 on the retained domain.
+                    let raw_error = previous.mul(Interval::point(2.0)).ok()?.add(local).ok()?;
+                    if raw_error.upper >= stored_mass.lower {
+                        // The reference conditioning denominator may be zero.
+                        return None;
+                    }
+                    // If q and q̂ differ by at most e in L1, their exact
+                    // normalizations differ by at most 2e / sum(q̂) in L1.
+                    let error = raw_error.div_positive(stored_mass).ok()?.add(roundoff).ok()?;
+                    (error.upper <= 1.0).then_some(error)
+                });
             if !unobserved {
                 // Compensate the accumulation across propagation steps. The
                 // individual mass, logarithm and the correction are still
@@ -495,7 +505,7 @@ impl JointKernel<'_> {
             support.filter(|projection| !projection.is_complete()),
         );
         let operator_error = conditional_cme_numerical
-            .map(|error| operator_error.clone().with_conditional_cme_numerical(error))
+            .map(|error| operator_error.clone().with_conditional_cme_numerical(error.upper))
             .unwrap_or(operator_error);
         operator_error.validate()?;
         Ok(JointTransition {

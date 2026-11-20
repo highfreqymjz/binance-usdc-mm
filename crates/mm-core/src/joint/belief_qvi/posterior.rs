@@ -713,6 +713,7 @@ pub(super) mod wire_support {
     }
 }
 
+#[cfg(test)]
 pub(super) fn compact_joint_branches(
     branches: &mut Vec<JointBranch>,
     maximum: usize,

@@ -15,7 +15,7 @@ mod gaussian;
 pub use gaussian::BranchCovariance;
 pub(super) mod path_risk;
 mod posterior;
-use posterior::{JointBranchMeasure, compact_joint_branches};
+use posterior::JointBranchMeasure;
 pub(crate) mod projection;
 mod theta;
 pub use projection::{JointOperatorError, JointSupportProjection};
@@ -2976,6 +2976,19 @@ impl Model {
         p: &JointPosterior,
         maximum_branches: Option<usize>,
     ) -> Result<()> {
+        let mass = self.validated_joint_mass(law, p, maximum_branches)?;
+        if (mass - 1.0).abs() > 1e-10 {
+            return Err("joint posterior is not normalized".into());
+        }
+        Ok(())
+    }
+
+    fn validated_joint_mass(
+        &self,
+        law: &JointLaw,
+        p: &JointPosterior,
+        maximum_branches: Option<usize>,
+    ) -> Result<f64> {
         if p.known_mode >= self.modes.len()
             || p.known_coordinates.len() != self.dimension
             || p.known_coordinates.iter().any(|v| !v.is_finite())
@@ -3306,10 +3319,10 @@ impl Model {
                 return Err("received fill lacks matching authoritative confirmation".into());
             }
         }
-        if !total.is_finite() || (total - 1.0).abs() > 1e-10 {
-            return Err("joint posterior is not normalized".into());
+        if !total.is_finite() || total <= 0.0 {
+            return Err("invalid joint total mass".into());
         }
-        Ok(())
+        Ok(total)
     }
     fn joint_reweight(&self, b: &JointBranch, weights: &[f64]) -> Result<Option<JointBranch>> {
         let p = b.theta.probabilities()?;
@@ -3948,9 +3961,19 @@ pub(super) fn joint_wealth(p: &JointPosterior) -> f64 {
     p.branches.iter().map(|b| b.mass * b.accrued_wealth).sum()
 }
 fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
-    // Preserve small positive components when summing a highly imbalanced
-    // posterior. This improves the computed normalizer but does not certify
-    // upstream products, discarded tails, or normalization roundoff.
+    Ok(normalize_joint_with_roundoff(p, None)?.0)
+}
+
+/// Normalize the actual stored atom masses. If supplied with an enclosure of
+/// their sum, also bound half the L1 distance to exact normalization, including
+/// division and normalizer rounding. The theta rays are unchanged.
+fn normalize_joint_with_roundoff(
+    p: &mut JointPosterior,
+    enclosed_total: Option<qvi::cell_enclosure::Interval>,
+) -> Result<(f64, Option<qvi::cell_enclosure::Interval>)> {
+    use qvi::cell_enclosure::Interval;
+
+    // Preserve small positive components in a highly imbalanced posterior.
     let mut sum = 0.0_f64;
     let mut correction = 0.0_f64;
     for branch in &p.branches {
@@ -3969,14 +3992,24 @@ fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
     if !total.is_finite() || total <= 0.0 {
         return Err("joint observation has no supported physical path".into());
     }
+    let mut roundoff = enclosed_total.map(|_| Interval::point(0.0));
     for b in &mut p.branches {
         let mass = b.mass / total;
         if b.mass > 0.0 && mass == 0.0 {
             return Err("joint normalization loses positive support".into());
         }
+        roundoff = roundoff.zip(enclosed_total).and_then(|(sum, exact_total)| {
+            let exact = Interval::point(b.mass).div_positive(exact_total).ok()?;
+            let difference = Interval::point(mass).sub(exact).ok()?;
+            sum.add(Interval::point(difference.upper.max(-difference.lower)))
+                .ok()
+        });
         b.mass = mass;
     }
-    Ok(total)
+    Ok((
+        total,
+        roundoff.and_then(|error| error.mul(Interval::point(0.5)).ok()),
+    ))
 }
 impl Model {
     /// Apply the positive point row to the continuous leg's endpoint.
@@ -6321,32 +6354,8 @@ impl JointKernel<'_> {
         Ok(self.wait_action_raw_with_error(state, flow, dt)?.outcomes)
     }
 
-    /// First local arrival of the same killed hybrid law used by filtering.
-    /// Only silent mass advances to the next quadrature bin; an emitted path
-    /// stops immediately and can never receive another event in this action.
-    /// Intermediate silent coordinates are latent, never decision epochs.
-    ///
-    /// Stationary finite contexts use the filter's killed CME and integrated
-    /// occupation. The remaining supported contexts use the filter's split
-    /// continuous/point cell and its marked complement. Bins follow the
-    /// released mesh without shortening the review. Endpoint representatives
-    /// provide no general continuation or projection error bound.
-    /// Raw outcomes retain subprobability masses before action normalization.
-    fn wait_action_raw_with_error(
-        &self,
-        state: &JointPosterior,
-        flow: &str,
-        dt: f64,
-    ) -> Result<FirstArrivalRaw> {
-        let mesh = self.first_arrival_mesh(state, flow, dt)?;
-        self.wait_action_raw_on_mesh(state, flow, dt, &mesh)
-    }
-    /// The released numerical clock is independent of hidden support and
-    /// posterior weights. Failed positivity requires a finer maximum_step;
-    /// it cannot silently create source-dependent receipt times.
-    fn first_arrival_mesh(&self, state: &JointPosterior, _flow: &str, dt: f64) -> Result<Vec<f64>> {
-        self.propagation_mesh(state.time, state.time + dt, dt)
-    }
+    /// The released numerical clock does not depend on the hidden support.
+    /// Failure of row positivity does not change the receipt timestamps.
     fn propagation_mesh(&self, start: f64, end: f64, duration: f64) -> Result<Vec<f64>> {
         let step = self.propagation.maximum_step;
         if !start.is_finite()
@@ -6412,45 +6421,42 @@ impl JointKernel<'_> {
             Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into())
         }
     }
-    fn wait_action_raw_on_mesh(
+    /// First local arrival of the same killed hybrid law used by filtering.
+    /// Only silent mass advances to the next quadrature bin; an emitted path
+    /// stops immediately and can never receive another event in this action.
+    /// Intermediate silent coordinates are latent, never decision epochs.
+    ///
+    /// Stationary finite contexts use the filter's killed CME and integrated
+    /// occupation. The remaining supported contexts use the filter's split
+    /// continuous/point cell and its marked complement. Bins follow the
+    /// released mesh without shortening the review. Endpoint representatives
+    /// provide no general continuation or projection error bound.
+    /// Raw outcomes retain subprobability masses before action normalization.
+    fn wait_action_raw_with_error(
         &self,
         state: &JointPosterior,
         flow: &str,
         dt: f64,
-        mesh: &[f64],
     ) -> Result<FirstArrivalRaw> {
         use qvi::cell_enclosure::Interval;
 
-        if !dt.is_finite()
-            || dt <= 0.0
-            || !self.propagation.maximum_step.is_finite()
-            || self.propagation.maximum_step <= 0.0
-            || self.propagation.maximum_steps == 0
-        {
-            return Err("invalid first-arrival interval or propagation capacity".into());
+        if dt <= 0.0 {
+            return Err("invalid first-arrival duration".into());
         }
         let end = state.time + dt;
-        if !end.is_finite() || end <= state.time {
-            return Err("first-arrival interval exceeds timestamp precision".into());
-        }
-        if mesh.is_empty() || mesh.len() > self.propagation.maximum_steps {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
+        let mesh = self.propagation_mesh(state.time, end, dt)?;
         // Prepared commands are not physical. There is no release law for
         // the Core scheduler's decision-to-durable-attempt delay. The online
         // filter transports attempts at their recorded times; an autonomous
         // prediction must not manufacture one from the propagation mesh.
         let mut survivor = state.clone();
-        let mut survival_mass = 1.0;
+        let mut survival_mass: f64 = survivor.branches.iter().map(|branch| branch.mass).sum();
         let mut elapsed = 0.0;
         let mut raw = FirstArrivalRaw {
             outcomes: Vec::new(),
             numerical_error: Some(0.0),
         };
-        for step in mesh.iter().copied() {
-            if !step.is_finite() || step <= 0.0 || elapsed >= dt {
-                return Err("invalid frozen first-arrival mesh".into());
-            }
+        for step in mesh {
             let next_elapsed = if step >= dt - elapsed {
                 dt
             } else {
@@ -6465,23 +6471,24 @@ impl JointKernel<'_> {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
             let cell = self.stopped_cell(&survivor, flow, next_time, step)?;
-            // Weight each local contribution by the nominal incoming mass.
-            // Missing or unrepresentable diagnostics leave the wait row intact.
+            // The cell consumes the actual silent submeasure. Its local CME
+            // errors are already in action-probability units. Prior survivor
+            // errors pass through the next stopped row at most once because
+            // its exact silent and marked measures jointly conserve mass.
             raw.numerical_error = raw
                 .numerical_error
                 .zip(cell.first_arrival_numerical_error)
                 .and_then(|(total, local)| {
-                    if !local.is_finite() || local < 0.0 {
-                        return None;
-                    }
-                    let weighted = Interval::point(survival_mass)
-                        .mul(Interval::point(local))
-                        .ok()?;
-                    Some(Interval::point(total).add(weighted).ok()?.upper)
+                    Some(
+                        Interval::point(total)
+                            .add(Interval::point(local))
+                            .ok()?
+                            .upper,
+                    )
                 });
-            let mut silent = cell.survivor;
-            let mut emissions = cell.emissions;
-            let emitted_mass: f64 = emissions
+            let silent = cell.survivor;
+            let emitted_mass: f64 = cell
+                .emissions
                 .iter()
                 .flat_map(|(_, branches)| branches)
                 .map(|branch| branch.mass)
@@ -6489,39 +6496,37 @@ impl JointKernel<'_> {
             let silent_mass = if silent.branches.is_empty() {
                 0.0
             } else {
-                normalize_joint(&mut silent)?
+                self.model.validated_joint_mass(
+                    self.law,
+                    &silent,
+                    Some(self.law.maximum_branches),
+                )?
             };
-            let split_residual = (silent_mass + emitted_mass - 1.0).abs();
+            let split_residual = (silent_mass + emitted_mass - survival_mass).abs();
             if !emitted_mass.is_finite()
                 || emitted_mass < 0.0
                 || !split_residual.is_finite()
-                || split_residual > 1e-9
+                || split_residual > 1e-9 * survival_mass
             {
                 return Err("first-arrival split does not conserve probability".into());
             }
-            for (_, branches) in &mut emissions {
-                for branch in branches {
-                    branch.mass = positive_product(branch.mass, survival_mass)?;
-                }
-            }
-            raw.outcomes
-                .extend(self.project_first_arrival(&cell.representative, flow, emissions)?);
+            raw.outcomes.extend(self.project_first_arrival(
+                &cell.representative,
+                flow,
+                cell.emissions,
+            )?);
             if raw.outcomes.len() > self.law.maximum_observations {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
             if silent_mass == 0.0 {
                 return Ok(raw);
             }
-            survival_mass = positive_product(survival_mass, silent_mass)?;
-            self.model.validate_joint(self.law, &silent)?;
+            survival_mass = silent_mass;
             survivor = silent;
             elapsed = next_elapsed;
         }
         if elapsed != dt || survivor.time != end {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
-        for branch in &mut survivor.branches {
-            branch.mass = positive_product(branch.mass, survival_mass)?;
         }
         let silent = vec![("silent".to_string(), std::mem::take(&mut survivor.branches))];
         raw.outcomes
@@ -7945,6 +7950,7 @@ fn next_planned_sequence(prior: &JointPosterior) -> Result<u64> {
 
 #[cfg(test)]
 mod joint_notification_invariants {
+    use super::posterior::compact_joint_branches;
     use super::super::hawkes::{Channel, EventKind, MarkBin, MarkLaw, Parameters};
     use super::super::parametric::{CatalogMode, OrderPending, SideState};
     use super::*;
