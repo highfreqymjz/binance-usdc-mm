@@ -79,6 +79,14 @@ pub struct MarkedPacketDensity {
     /// Signed first moment of the wealth increment on the packet reset only,
     /// weighted by its receipt-time density.
     pub jump_wealth_density: Option<Interval>,
+    /// Upper bound for total absolute running and hidden jump rewards before
+    /// receipt, weighted by packet density. Excludes continuous mark P&L.
+    #[serde(deserialize_with = "crate::joint::qvi::required_report_option")]
+    pub pre_receipt_activity_upper_per_second: Option<f64>,
+    /// Historical wealth, this leg's hidden/running/mark increments and the
+    /// selected packet reset, in money units times density.
+    #[serde(deserialize_with = "crate::joint::qvi::required_report_option")]
+    pub accrued_wealth_density: Option<Interval>,
 }
 
 impl MarkedPacketDensity {
@@ -117,6 +125,15 @@ impl MarkedPacketDensity {
         if let Some(moment) = self.jump_wealth_density {
             moment.validate()?;
         }
+        if let Some(moment) = self.accrued_wealth_density {
+            moment.validate()?;
+        }
+        if self
+            .pre_receipt_activity_upper_per_second
+            .is_some_and(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err("invalid pre-receipt activity moment".into());
+        }
         if self.label.is_empty()
             || !self.origin_seconds.is_finite()
             || self.duration_seconds.lower < 0.0
@@ -149,6 +166,8 @@ struct PacketPartition {
     cells: std::collections::BTreeMap<(usize, usize), Interval>,
     unresolved: f64,
     jump_wealth_density: Option<Interval>,
+    pre_wealth: Option<Interval>,
+    activity: Option<Interval>,
 }
 impl Default for PacketPartition {
     fn default() -> Self {
@@ -156,6 +175,8 @@ impl Default for PacketPartition {
             cells: Default::default(),
             unresolved: 0.0,
             jump_wealth_density: Some(Interval::point(0.0)),
+            pre_wealth: Some(Interval::point(0.0)),
+            activity: Some(Interval::point(0.0)),
         }
     }
 }
@@ -203,6 +224,11 @@ impl PacketPartition {
                 .collect(),
             unresolved_upper_per_second: self.unresolved,
             jump_wealth_density: self.jump_wealth_density,
+            pre_receipt_activity_upper_per_second: self.activity.map(|v| v.upper),
+            accrued_wealth_density: self
+                .pre_wealth
+                .zip(self.jump_wealth_density)
+                .and_then(|(a, b)| a.add(b).ok()),
         };
         d.validate()?;
         Ok(d)
@@ -769,6 +795,7 @@ impl JointKernel<'_> {
         let prior_mass = super::evolution::represented_mass(&prior.branches)?;
         let slot_birth_rate = std::cell::OnceCell::new();
         let unseen_jump = std::cell::OnceCell::new();
+        let global_activity = std::cell::OnceCell::new();
         let slot_growth = std::cell::OnceCell::new();
         let mut mixture = zero;
         let mut silence_sum = zero;
@@ -1108,8 +1135,101 @@ impl JointKernel<'_> {
                 } else {
                     silence
                 };
-                silence_sum = silence_sum.add(mass.mul(evidence)?)?;
+                let packet_mass = mass.mul(evidence)?;
+                silence_sum = silence_sum.add(packet_mass)?;
                 if let Some((weight, destination)) = marked.as_mut() {
+                    use super::projection::add_weighted_moment;
+                    // All terms here are relative to this source branch/theta.
+                    // Only a pathwise historical anchor survives conditioning.
+                    let anchor = (!point.wealth_is_mean).then_some(point.accrued_wealth_bounds);
+                    add_weighted_moment(&mut destination.pre_wealth, packet_mass, anchor);
+                    if hidden_chance.upper == 0.0 {
+                        let running = match f.wealth_rate[i]
+                            .enclose_with_unbounded_axes(&tube, &gaussian_axes)
+                        {
+                            Ok(FieldEnclosure::Known(v)) => v.mul(duration).ok(),
+                            _ => None,
+                        };
+                        let w = packet_mass;
+                        add_weighted_moment(
+                            &mut destination.activity,
+                            w,
+                            running.map(|v| Interval::point(v.lower.abs().max(v.upper.abs()))),
+                        );
+                        add_weighted_moment(&mut destination.pre_wealth, w, running);
+                        if let Some(mark) = self.mark_wealth {
+                            let axis = mark.mark_axis;
+                            let inventory = self.law.catalog[point.state.mode].inventory_lots;
+                            let move_wealth = || -> Option<Interval> {
+                                if inventory == 0 || dt == 0.0 {
+                                    return Some(zero);
+                                }
+                                if gaussian_axes.contains(&axis) || tube[axis].lower <= 0.0 {
+                                    return None;
+                                }
+                                let lo = axis_endpoint(axis, duration.lower).ok()?;
+                                let hi = end[axis];
+                                Interval {
+                                    lower: lo.lower.min(hi.lower),
+                                    upper: lo.upper.max(hi.upper),
+                                }
+                                .sub(start[axis])
+                                .ok()?
+                                .mul(crate::risk::integer_interval(inventory.into()))
+                                .ok()?
+                                .mul(Interval::point(mark.tick_lot_value))
+                                .ok()
+                            };
+                            add_weighted_moment(&mut destination.pre_wealth, w, move_wealth());
+                        }
+                    } else if packet_mass.upper > 0.0 {
+                        let activity = (|| -> Option<Interval> {
+                            let amount = (*global_activity.get_or_init(|| {
+                                let modes = (0..self.model.modes.len()).collect();
+                                self.nonexplosive_flow_closure(prior, &modes)
+                                    .ok()?
+                                    .then_some(())?;
+                                self.global_abs_reward_rate(flow)?.mul(duration).ok()
+                            }))?;
+                            if amount.upper == 0.0 {
+                                return Some(zero);
+                            }
+                            let cap = match weight {
+                                ReceiptWeight::Immediate { global_cap, .. } => {
+                                    Interval::point((*global_cap)?)
+                                }
+                                ReceiptWeight::Delivery { slot_cap, .. } => {
+                                    if slot_birth_rate
+                                        .get_or_init(|| self.global_delivery_slot_birth_rate(flow))
+                                        .as_ref()?
+                                        .upper
+                                        != 0.0
+                                    {
+                                        return None;
+                                    }
+                                    crate::risk::integer_interval(
+                                        i128::try_from(point.delivery_slot_ceiling()?).ok()?,
+                                    )
+                                    .mul(Interval::point(*slot_cap))
+                                    .ok()?
+                                }
+                            };
+                            amount.mul(cap).ok()
+                        })();
+                        add_weighted_moment(&mut destination.activity, mass, activity);
+                        // The compensator covers the whole stopped leg; do NOT
+                        // multiply it by the chance of a hidden jump again.
+                        let whole = self.mark_wealth.is_none()
+                            || self.law.catalog.iter().all(|m| m.inventory_lots == 0);
+                        add_weighted_moment(
+                            &mut destination.pre_wealth,
+                            mass,
+                            activity.filter(|_| whole).map(|v| Interval {
+                                lower: -v.upper,
+                                upper: v.upper,
+                            }),
+                        );
+                    }
                     let scale = mass.mul(quiet)?;
                     super::projection::add_weighted_moment(
                         &mut destination.jump_wealth_density,

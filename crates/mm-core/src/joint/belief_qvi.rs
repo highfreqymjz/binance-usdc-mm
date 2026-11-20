@@ -4914,13 +4914,28 @@ impl Model {
         }
         self.validate_joint(law, &transition.posterior)?;
         transition.expected_wealth = joint_wealth(&transition.posterior);
+        let error = &mut transition.operator_error;
+        if error.filtered_fsp.is_some() || error.marked_packet_density.is_some() {
+            use qvi::cell_enclosure::Interval;
+            // Compare with the mean actually returned after final projection.
+            // Both numerators already include the receipt reset.
+            let mean = if let Some(proof) = &error.filtered_fsp {
+                proof.accrued_wealth_interval().ok().flatten()
+            } else {
+                error.marked_packet_density.as_ref().and_then(|p| {
+                    if p.per_second.lower <= 0.0 {
+                        return None;
+                    }
+                    p.accrued_wealth_density?.div_positive(p.per_second).ok()
+                })
+            };
+            error.expected_wealth_error = mean.and_then(|v| {
+                let delta = v.sub(Interval::point(transition.expected_wealth)).ok()?;
+                Some(delta.lower.abs().max(delta.upper.abs()))
+            });
+        }
         if let Some(proof) = &transition.operator_error.filtered_fsp {
             use qvi::cell_enclosure::Interval;
-            if let Some(mean) = proof.accrued_wealth_interval()? {
-                let delta = mean.sub(Interval::point(transition.expected_wealth))?;
-                transition.operator_error.expected_wealth_error =
-                    Some(delta.lower.abs().max(delta.upper.abs()));
-            }
             if matches!(proof.evidence, projection::FspEvidence::Mark { .. }) {
                 transition.operator_error.transition =
                     Some(proof.posterior_tv_upper(&transition.posterior)?);
@@ -7254,7 +7269,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v46-marked-jump-wealth",
+            "joint-source-theta-receipt-law-v47-marked-accrued-wealth",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

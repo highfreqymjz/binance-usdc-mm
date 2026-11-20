@@ -846,14 +846,11 @@ impl JointKernel<'_> {
     /// Global predictable rate of absolute wealth increments on a silent leg.
     /// A physical event is counted once before its delivery phases; activation
     /// and phase transitions have zero reward. Ignoring guards only increases
-    /// this bound. Coordinate-dependent coefficients lack a global bound here.
-    fn global_abs_reward_rate(&self, flow: &str) -> Option<Interval> {
-        fn constant(f: &Affine) -> Option<f64> {
-            (f.intercept.is_finite()
-                && f.nonlinear.is_empty()
-                && f.coefficients.iter().all(|&c| c == 0.0))
-            .then_some(f.intercept)
-        }
+    /// this bound. The continuous inventory-price integral is separate.
+    pub(super) fn global_abs_reward_rate(&self, flow: &str) -> Option<Interval> {
+        let prefix = self.model.hidden_states - 1;
+        let axes: Vec<_> = (prefix..self.model.dimension).collect();
+        let mut point = vec![Interval::point(0.0); self.model.dimension];
         let mut bound = 0.0_f64;
         for (mode, spec) in self.model.modes.iter().enumerate() {
             let f = spec.flows.iter().find(|f| f.id == flow)?;
@@ -861,20 +858,27 @@ impl JointKernel<'_> {
                 return None;
             }
             for i in 0..self.model.hidden_states {
-                let mut row = Interval::point(constant(&f.wealth_rate[i])?.abs());
+                if i < prefix {
+                    point[i] = Interval::point(1.0);
+                }
+                let range =
+                    |field: &Affine| match field.enclose_with_unbounded_axes(&point, &axes).ok()? {
+                        enclosure::FieldEnclosure::Known(v) => Some(v),
+                        _ => None,
+                    };
+                let abs = |v: Interval| Interval::point(v.lower.abs().max(v.upper.abs()));
+                let mut row = abs(range(&f.wealth_rate[i])?);
                 let mut edge = |rate: &Affine, reward: &Affine| -> Option<()> {
-                    let rate = constant(rate)?;
-                    if rate < 0.0 {
+                    let cost = range(reward).map(abs);
+                    if cost == Some(Interval::point(0.0)) {
+                        return Some(());
+                    }
+                    let r = range(rate)?;
+                    if r.lower < 0.0 {
                         return None;
                     }
-                    if rate > 0.0 {
-                        row = row
-                            .add(
-                                Interval::point(rate)
-                                    .mul(Interval::point(constant(reward)?.abs()))
-                                    .ok()?,
-                            )
-                            .ok()?;
+                    if r.upper > 0.0 {
+                        row = row.add(Interval::point(r.upper).mul(cost?).ok()?).ok()?;
                     }
                     Some(())
                 };
@@ -890,6 +894,9 @@ impl JointKernel<'_> {
                     }
                 }
                 bound = bound.max(row.upper);
+                if i < prefix {
+                    point[i] = Interval::point(0.0);
+                }
             }
         }
         Some(Interval::point(bound))
