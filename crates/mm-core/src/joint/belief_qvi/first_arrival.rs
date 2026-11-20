@@ -90,8 +90,14 @@ impl FirstHitClock {
 
 #[derive(Clone, Copy)]
 enum PathQuery {
-    Coordinate(CoordinateBarrier, Option<Interval>),
-    AccountLimits { include_financial: bool },
+    Coordinate {
+        barrier: CoordinateBarrier,
+        endpoint: Option<Interval>,
+        silent_through_horizon: bool,
+    },
+    AccountLimits {
+        include_financial: bool,
+    },
 }
 
 impl JointKernel<'_> {
@@ -145,9 +151,47 @@ impl JointKernel<'_> {
         barrier: CoordinateBarrier,
         silent_endpoint: Option<Interval>,
     ) -> Result<Interval> {
+        self.coordinate_hit_and_evidence(
+            prior,
+            flow,
+            duration,
+            barrier,
+            silent_endpoint,
+            silent_endpoint.is_some(),
+        )
+        .map(|(mass, _)| mass)
+    }
+
+    /// Posterior probability of crossing during a complete silence interval,
+    /// optionally restricted to a terminal coordinate band on that same path.
+    pub fn coordinate_hit_given_silence(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: f64,
+        barrier: CoordinateBarrier,
+        endpoint: Option<Interval>,
+    ) -> Result<Interval> {
+        let (mass, evidence) =
+            self.coordinate_hit_and_evidence(prior, flow, duration, barrier, endpoint, true)?;
+        if evidence.lower <= 0.0 {
+            return Err("silent boundary posterior lacks a positive evidence lower bound".into());
+        }
+        intersect_probability(mass.div_positive(evidence)?)
+    }
+
+    fn coordinate_hit_and_evidence(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: f64,
+        barrier: CoordinateBarrier,
+        endpoint: Option<Interval>,
+        silent_through_horizon: bool,
+    ) -> Result<(Interval, Interval)> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, prior)?;
-        if let Some(band) = silent_endpoint {
+        if let Some(band) = endpoint {
             band.validate()?;
         }
         let (axis, level) = match barrier {
@@ -166,9 +210,12 @@ impl JointKernel<'_> {
             prior,
             flow,
             duration,
-            Some(PathQuery::Coordinate(barrier, silent_endpoint)),
+            Some(PathQuery::Coordinate {
+                barrier,
+                endpoint,
+                silent_through_horizon,
+            }),
         )
-        .map(|(event, _)| event)
     }
 
     /// Each CDF is evaluated from the original joint prior, never by
@@ -191,7 +238,16 @@ impl JointKernel<'_> {
         barrier: CoordinateBarrier,
         offsets: &[f64],
     ) -> Result<(FirstHitClock, Interval)> {
-        self.partition_clock(prior, flow, PathQuery::Coordinate(barrier, None), offsets)
+        self.partition_clock(
+            prior,
+            flow,
+            PathQuery::Coordinate {
+                barrier,
+                endpoint: None,
+                silent_through_horizon: false,
+            },
+            offsets,
+        )
     }
     /// First prospective violation of the mandate's quantity, holding-time or
     /// exposure-time limit, before receipt. This is not all-account path risk.
@@ -244,8 +300,20 @@ impl JointKernel<'_> {
             return Err("invalid first-hit time partition or capacity".into());
         }
         let initial = match query {
-            PathQuery::Coordinate(barrier, band) => {
-                self.conditional_coordinate_first_hit(prior, flow, 0.0, barrier, band)?
+            PathQuery::Coordinate {
+                barrier,
+                endpoint,
+                silent_through_horizon,
+            } => {
+                self.coordinate_hit_and_evidence(
+                    prior,
+                    flow,
+                    0.0,
+                    barrier,
+                    endpoint,
+                    silent_through_horizon,
+                )?
+                .0
             }
             PathQuery::AccountLimits { .. } => {
                 self.law.validate(self.model)?;
@@ -483,7 +551,12 @@ impl JointKernel<'_> {
                         drift.mul(Interval::point(dt))?,
                     ))
                 };
-                let target = if let Some(PathQuery::Coordinate(barrier, band)) = query {
+                let target = if let Some(PathQuery::Coordinate {
+                    barrier,
+                    endpoint: band,
+                    silent_through_horizon,
+                }) = query
+                {
                     let (axis, level, upper) = match barrier {
                         CoordinateBarrier::AtLeast { axis, level } => (axis, level, true),
                         CoordinateBarrier::AtMost { axis, level } => (axis, level, false),
@@ -498,12 +571,12 @@ impl JointKernel<'_> {
                     let x = point.state.coordinates[axis];
                     let already = if upper { x >= level } else { x <= level };
                     if already && band.is_none() {
-                        one
+                        if silent_through_horizon { silence } else { one }
                     } else {
                         let (vt, shift) = motion(axis)?;
                         let free = drift_bounded_hit(x, level, upper, already, band, vt, shift)?;
                         let lower = quiet.mul(free)?.lower;
-                        let upper = if band.is_some() {
+                        let upper = if silent_through_horizon {
                             quiet.mul(free)?.upper
                         } else {
                             free.upper

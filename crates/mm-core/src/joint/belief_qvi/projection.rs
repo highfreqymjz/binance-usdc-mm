@@ -162,6 +162,10 @@ pub struct JointOperatorError {
     /// silence, nor a margin/wealth boundary or account safety certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonpositive_mark_before_receipt: Option<FirstHitClock>,
+    /// P(mark reached zero or below | no receipt on this complete interval).
+    /// This is not a forward clock and does not apply to marked packets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonpositive_mark_given_silence: Option<Interval>,
     /// Prospective holding/exposure/quantity limit union, not margin or loss.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory_limit_before_receipt: Option<FirstHitClock>,
@@ -203,6 +207,7 @@ impl Default for JointOperatorError {
             operator_splitting: None,
             boundary_crossing: None,
             nonpositive_mark_before_receipt: None,
+            nonpositive_mark_given_silence: None,
             inventory_limit_before_receipt: None,
             account_limit_before_receipt: None,
             wealth_tail: None,
@@ -238,6 +243,7 @@ impl JointOperatorError {
             operator_splitting: None,
             boundary_crossing: None,
             nonpositive_mark_before_receipt: None,
+            nonpositive_mark_given_silence: None,
             inventory_limit_before_receipt: None,
             account_limit_before_receipt: None,
             wealth_tail: None,
@@ -283,6 +289,12 @@ impl JointOperatorError {
         }
         if let Some(proof) = &self.filtered_fsp {
             proof.validate()?;
+        }
+        if let Some(p) = self.nonpositive_mark_given_silence {
+            p.validate()?;
+            if p.lower < 0.0 || p.upper > 1.0 {
+                return Err("invalid silence-conditioned mark risk".into());
+            }
         }
         for clock in [
             &self.nonpositive_mark_before_receipt,
@@ -348,6 +360,10 @@ impl JointOperatorError {
             && bound_preserved(self.time_discretization, previous.time_discretization)
             && bound_preserved(self.operator_splitting, previous.operator_splitting)
             && bound_preserved(self.boundary_crossing, previous.boundary_crossing)
+            && previous.nonpositive_mark_given_silence.is_none_or(|old| {
+                self.nonpositive_mark_given_silence
+                    .is_some_and(|p| p.lower >= old.lower && p.upper <= old.upper)
+            })
             && previous
                 .nonpositive_mark_before_receipt
                 .as_ref()

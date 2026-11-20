@@ -634,6 +634,15 @@ impl JointKernel<'_> {
                     axis: mark.mark_axis,
                     level: 0.0,
                 };
+                if retain_silence {
+                    match self.coordinate_hit_given_silence(prior, flow, duration, barrier, None) {
+                        Ok(p) => operator_error.nonpositive_mark_given_silence = Some(p),
+                        Err(reason) => {
+                            operator_error = operator_error
+                                .with_unknown_reason(format!("silent mark boundary: {reason}"))
+                        }
+                    }
+                }
                 match self.hit_clock_and_silence(prior, flow, barrier, offsets) {
                     Ok((event, silence)) => {
                         operator_error.nonpositive_mark_before_receipt = Some(event);

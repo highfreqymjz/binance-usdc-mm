@@ -655,6 +655,7 @@ impl ConditionalCmeFsp {
                 operator_splitting: Some(0.0),
                 boundary_crossing: None,
                 nonpositive_mark_before_receipt: None,
+                nonpositive_mark_given_silence: None,
                 inventory_limit_before_receipt: None,
                 account_limit_before_receipt: None,
                 expected_wealth_error,
