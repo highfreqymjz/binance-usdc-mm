@@ -20,8 +20,8 @@ use std::{
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
-/// fail closed: v83 carries joint execution configurations on omitted FSP paths.
-pub const STATE_VERSION: u32 = 83;
+/// fail closed: v84 changes the replayed value bound for a flat wait.
+pub const STATE_VERSION: u32 = 84;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):

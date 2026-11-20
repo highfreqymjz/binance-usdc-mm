@@ -51,12 +51,12 @@ pub(super) fn leaf(
     let interval = if time < artifact.joint.options.end {
         match residual::operating_continuation(artifact, time, state) {
             Ok(Some(envelope)) => Some(envelope),
-            Ok(None) => flat_flow_envelope(policy, state, PolicyClass::All)?.map(|v| v.value),
+            Ok(None) => flat_flow_envelope(policy, state, PolicyClass::All, None)?.map(|v| v.value),
             Err(reason) if qvi::compute_deadline(&reason) => {
                 // The structural bound does not enumerate the finite graph.
                 // Preserve the deadline when this independent proof also fails.
                 Some(
-                    flat_flow_envelope(policy, state, PolicyClass::All)?
+                    flat_flow_envelope(policy, state, PolicyClass::All, None)?
                         .ok_or(reason)?
                         .value,
                 )
@@ -107,6 +107,17 @@ pub(super) struct FlatFlowEnvelope {
     /// Every reachable mode is command-free and every held flow remains
     /// defined after any observation, even before the scheduler can react.
     pub(super) covers_live_wait: bool,
+    uses_filtered_measure: bool,
+}
+
+pub(super) fn flat_evidence(envelope: Option<&FlatFlowEnvelope>) -> &'static str {
+    match envelope {
+        Some(bound) if bound.uses_filtered_measure => {
+            "flat value bound applies uniformly to the complete conditioned FSP support; no nominal posterior weights or historical wealth enter the bound"
+        }
+        Some(_) => "flat value bound uses the exact-operator support route",
+        None => "flat value bound is unknown",
+    }
 }
 
 pub(super) fn flat_policy_bounds(
@@ -115,11 +126,45 @@ pub(super) fn flat_policy_bounds(
     state: &JointPosterior,
     now_ns: u64,
 ) -> Result<Option<FlatFlowEnvelope>> {
-    if !core_has_no_exit_targets(core, now_ns) || core.check_joint_support_for_control().is_err() {
+    if !core_has_no_exit_targets(core, now_ns) {
         return Ok(None);
     }
     policy.validate_state(state.time, state)?;
-    flat_flow_envelope(policy, state, PolicyClass::NoNewRisk)
+    if core.check_joint_support_for_control().is_ok() {
+        return flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None);
+    }
+    let Some(record) = &core.continuous_likelihood else {
+        return Ok(None);
+    };
+    let error = &record.operator_error;
+    let Some(proof) = &error.filtered_fsp else {
+        return Ok(None);
+    };
+    // The retained measure, not the nominal mixture, establishes which
+    // physical states must satisfy the continuation inequalities.
+    if record.time != state.time
+        || error.kernel_version.as_deref() != Some(policy.kernel.version()?.as_str())
+        || proof.continuation_anchor.as_deref()
+            != Some(super::controller::fingerprint(state)?.as_str())
+        || proof.omitted_weight.upper != 0.0
+    {
+        return Ok(None);
+    }
+    error.validate()?;
+    let retained = proof
+        .retained
+        .iter()
+        .filter(|cell| cell.mass.upper > 0.0)
+        .cloned()
+        .map(|cell| cell.into_branch(1.0, state.time))
+        .collect::<Vec<_>>();
+    if retained.is_empty() {
+        return Ok(None);
+    }
+    let mut support = state.clone();
+    // Only a support witness. Its dummy masses must not enter a moment.
+    support.branches = retained.into();
+    flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, Some(&support))
 }
 
 /// Compensate only ordinary intensity rows. Enabled-mark guards may thin a
@@ -199,8 +244,14 @@ fn flat_flow_envelope(
     policy: &JointExitPolicy<'_>,
     state: &JointPosterior,
     class: PolicyClass,
+    filtered_support: Option<&JointPosterior>,
 ) -> Result<Option<FlatFlowEnvelope>> {
     if !policy.resolved(state)? {
+        return Ok(None);
+    }
+    if let Some(support) = filtered_support
+        && !policy.resolved(support)?
+    {
         return Ok(None);
     }
     let kernel = &policy.kernel;
@@ -297,8 +348,19 @@ fn flat_flow_envelope(
         if !kernel.nonexplosive_flow_closure(state, &visited)? {
             return Ok(None);
         }
+        if let Some(support) = filtered_support
+            && !kernel.nonexplosive_flow_closure(support, &visited)?
+        {
+            return Ok(None);
+        }
+        // Every physical state satisfies the same bounds on future
+        // incremental rewards. Any normalized posterior mixture preserves
+        // the bounds, regardless of weight/density or past wealth error.
         rates.mul(seconds)?
     } else {
+        if filtered_support.is_some() {
+            return Ok(None); // The quadratic bound uses nominal moments.
+        }
         let Some(value) = kernel.quadratic_flow_wealth_bound(state, &visited, seconds)? else {
             return Ok(None);
         };
@@ -307,5 +369,6 @@ fn flat_flow_envelope(
     Ok(Some(FlatFlowEnvelope {
         value,
         covers_live_wait,
+        uses_filtered_measure: filtered_support.is_some(),
     }))
 }

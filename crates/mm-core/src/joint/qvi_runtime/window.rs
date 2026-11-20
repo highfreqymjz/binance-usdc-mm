@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v34";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v35";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -403,6 +403,7 @@ fn finite_decision(
             format!(
                 "finite generator values rank model waits only. Live feedback interval, including flat reconciliation modes and stopped accrual through T/g: {live:?}. Continuous path risk remains Unknown"
             ),
+            super::continuation_bound::flat_evidence(flat.as_ref()).into(),
             scope.evidence(),
         ],
     )?;
@@ -497,6 +498,7 @@ fn structural_wait_decision(
         vec![
             format!("diagnostic sparse graph exhausted its capacity before a usable root decision was available ({reason})"),
             "the compute-exhaustion policy selects the concrete command-free release baseline and reviews on the live scheduler; the structural interval covers future admitted flow switches, flat reconciliation modes and stopped accrual through fixed T/g".into(),
+            super::continuation_bound::flat_evidence(Some(&bound)).into(),
             "unsearched intervention values, the full lawful-action optimum and same-policy full-horizon path risk remain Unknown".into(),
             policy.scope.evidence(),
         ],
@@ -831,6 +833,7 @@ pub(super) fn decision(
             "numerical cuts require a same-K continuation through T/g. Each cut still requires a separate same-policy path-risk proof".into(),
             "the solver has no verified full lawful-action cover or omitted-action Q upper bound".into(),
             format!("command-free live feedback envelope through fixed T/g: {live_flow_value:?}; includes arbitrary predictable flow switches and stopped accrual"),
+            super::continuation_bound::flat_evidence(flat.as_ref()).into(),
             scope.evidence(),
             "successor actions are model-local; no-new-risk root actions use the restricted continuation, and neither graph certifies live reoptimization".into(),
             format!(
