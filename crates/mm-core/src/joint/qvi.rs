@@ -275,31 +275,9 @@ pub fn solve_sparse_domain<M: SparseInformationModel>(
             Err(reason) => return Err(reason),
         }
     }
-    // Collapsing an ancestor to its certified continuation can leave solved
-    // descendants outside every seed's graph. Keep only the reachable graph.
-    let mut reachable = std::collections::BTreeSet::new();
-    let mut pending = if enclose_seeds {
-        Vec::new()
-    } else {
-        roots.clone()
-    };
-    while let Some(index) = pending.pop() {
-        if reachable.insert(index) {
-            let node = builder.nodes[index]
-                .as_ref()
-                .ok_or("unfinished sparse Bellman node")?;
-            pending.extend(
-                node.actions
-                    .iter()
-                    .flat_map(|action| action.successors.iter())
-                    .copied(),
-            );
-        }
-    }
-    if enclose_seeds || reachable.len() > options.maximum_states {
-        // A node limit can be met while earlier frames are still open. Their
-        // distinct boundary leaves also consume storage. Fall back to whole
-        // seed enclosures, with the same absolute horizon and policy class.
+    if enclose_seeds {
+        // A later seed may have no free slot. Preserve the original joint
+        // seed domain by falling back to certified whole-seed enclosures.
         builder.nodes.clear();
         builder.depths.clear();
         builder.memo.clear();
@@ -325,37 +303,11 @@ pub fn solve_sparse_domain<M: SparseInformationModel>(
             };
             roots.push(index);
         }
-        reachable = (0..builder.nodes.len()).collect();
     }
-    let remap: std::collections::BTreeMap<_, _> = reachable
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(new, old)| (old, new))
-        .collect();
-    let root = seeds
-        .iter()
-        .position(|(time, _)| *time == start)
-        .and_then(|index| remap.get(&roots[index]).copied())
-        .ok_or("missing sparse root")?;
-    let nodes = builder
-        .nodes
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| reachable.contains(index))
-        .map(|(_, node)| {
-            let mut node = node.ok_or_else(|| "unfinished sparse Bellman node".to_owned())?;
-            for next in node
-                .actions
-                .iter_mut()
-                .flat_map(|action| &mut action.successors)
-            {
-                *next = *remap
-                    .get(next)
-                    .ok_or("sparse successor omitted during compaction")?;
-            }
-            Ok(node)
-        })
+    let root = seeds.iter().position(|(time, _)| *time == start)
+        .and_then(|index| roots.get(index).copied()).ok_or("missing sparse root")?;
+    let nodes = builder.nodes.into_iter()
+        .map(|node| node.ok_or_else(|| "unfinished sparse Bellman node".to_owned()))
         .collect::<Result<_>>()?;
     Ok(SparseSolution {
         model_version,
@@ -837,12 +789,18 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             }
             return Ok((*index, None));
         }
+        // Even a terminal or numerical leaf occupies a distinct graph slot.
+        // The caller may collapse an existing frame, but must never allocate
+        // an unbounded fan-out of leaves first and check the cap afterwards.
+        if self.nodes.len() >= self.options.maximum_states {
+            return Err(COMPUTE_DEADLINE.into());
+        }
         let terminal = time == self.options.end || self.model.stopped(time, state)?;
         if terminal {
             let value = self.model.terminal(time, state)?;
             return self.store_leaf(key, time, state, value);
         }
-        if depth >= self.options.maximum_depth || self.nodes.len() >= self.options.maximum_states {
+        if depth >= self.options.maximum_depth {
             return self.store_budget_leaf(key, time, state);
         }
         let actions = match self.model.actions(time, self.options.end - time, state) {
@@ -1006,15 +964,32 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let (next, pending) = match successor {
                 Ok(successor) => successor,
                 Err(reason) if compute_deadline(&reason.to_string()) => {
-                    // A reused subtree may exceed this path's remaining
-                    // depth. Cut the current whole state, preserving every
-                    // action in its same-K continuation enclosure.
-                    let terminal = self
-                        .model
-                        .budget_leaf(frame.time, &frame.state)?
-                        .filter(|value| value.error.is_some())
-                        .ok_or(COMPUTE_DEADLINE)?;
-                    self.finish_leaf(frame.index, frame.time, &frame.state, terminal)?;
+                    // The nearest enclosing state with a verified T/g
+                    // continuation can replace its entire subtree. Missing
+                    // evidence at the immediate parent need not erase a
+                    // still-solvable decision at the seed.
+                    loop {
+                        match self.model.budget_leaf(frame.time, &frame.state) {
+                            Ok(Some(value)) if value.error.is_some() => {
+                                self.finish_leaf(frame.index, frame.time, &frame.state, value)?;
+                                // DFS allocates this frame before its private
+                                // descendants. Older completed nodes and seed
+                                // roots cannot reference later allocations;
+                                // no suspended caller has consumed this frame.
+                                let keep = frame.index + 1;
+                                if self.nodes.len() > keep {
+                                    self.nodes.truncate(keep);
+                                    self.depths.truncate(keep);
+                                    self.memo.retain(|_, index| *index < keep);
+                                }
+                                break;
+                            }
+                            Ok(_) => (),
+                            Err(e) if compute_deadline(&e) => (),
+                            Err(e) => return Err(e),
+                        }
+                        frame = stack.pop().ok_or(COMPUTE_DEADLINE)?;
+                    }
                     continue;
                 }
                 Err(reason) => return Err(reason),

@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v18";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v19";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -80,7 +80,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v15",
+            "joint-rooted-window-v16",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -151,8 +151,13 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             self.window.minimum_review_seconds,
         )?;
         let headroom = request_axis(self.artifact)
-            .map(|axis| state.known_coordinates.get(axis).copied().unwrap_or(0.0));
-        let mut actions = Vec::new();
+            .map(|axis| state.known_coordinates.get(axis).copied().ok_or(qvi::OUTSIDE_SUPPORT))
+            .transpose()?;
+        // Count the complete supported action domain before constructing any
+        // potentially large joint outcome rows. Never return a partial menu.
+        let short_reviews = reviews.iter().filter(|&&review| review < remaining).count();
+        let mut groups = Vec::new();
+        let mut count = 0usize;
         for (id, flow) in mode
             .flows
             .iter()
@@ -175,6 +180,15 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             if !kernel.supports_action(state, id)? {
                 continue;
             }
+            count = count.checked_add(if flow { 1 + short_reviews } else { 1 })
+                .ok_or(qvi::COMPUTE_DEADLINE)?;
+            if count > self.window.options.maximum_actions {
+                return Err(qvi::COMPUTE_DEADLINE.into());
+            }
+            groups.push((id, flow));
+        }
+        let mut actions = Vec::with_capacity(count);
+        for (id, flow) in groups {
             let action = if at_root && !flow {
                 let next = self
                     .scope
@@ -186,6 +200,9 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             } else {
                 kernel.selected_action(time, remaining, state, id)?
             };
+            if action.outcomes.len() > self.window.options.maximum_outcomes {
+                return Err(qvi::COMPUTE_DEADLINE.into());
+            }
             actions.push(action);
             if flow {
                 for (index, review) in reviews.iter().enumerate() {
@@ -194,6 +211,9 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
                     }
                     let mut variant =
                         kernel.selected_review(time, remaining, state, id, *review)?;
+                    if variant.outcomes.len() > self.window.options.maximum_outcomes {
+                        return Err(qvi::COMPUTE_DEADLINE.into());
+                    }
                     variant.id = format!("{id}{REVIEW_TAG}{}", index + 1);
                     actions.push(variant);
                 }
