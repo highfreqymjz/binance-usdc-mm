@@ -3978,76 +3978,30 @@ fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
     }
     Ok(total)
 }
-/// Continuous coordinates, wealth and path resources precede the point step
-/// in the production split. Both stages read the original physical law.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ContinuousLeg {
-    Advance,
-    AtEndpoint,
-}
 impl Model {
-    /// Positive sub-Markov step. Observable hazards leave the survival mass;
-    /// hidden physical events and phase transitions are reinjected once.
-    #[cfg(test)]
-    fn joint_silent_step(
+    /// Apply the positive point row to the continuous leg's endpoint.
+    /// Covered receipts kill mass. With missing coverage, notifications
+    /// instead transition to their released unobserved states.
+    fn joint_point_step(
         &self,
         law: &JointLaw,
-        prior: &JointPosterior,
+        endpoint: &JointPosterior,
         flow: &str,
         dt: f64,
-    ) -> Result<JointPosterior> {
-        self.joint_silent_step_at(law, prior, flow, dt, prior.time + dt)
-    }
-    fn joint_silent_step_at(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        dt: f64,
-        end: f64,
-    ) -> Result<JointPosterior> {
-        self.joint_silent_step_with(law, prior, flow, dt, end, ContinuousLeg::Advance)
-    }
-    pub(super) fn joint_silent_step_with(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        dt: f64,
-        end: f64,
-        leg: ContinuousLeg,
-    ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("silence", end);
-        self.accumulate_joint_point_row(law, prior, flow, dt, end, true, leg, &mut measure)?;
-        let mut result = prior.with_branches(measure.into_support());
-        result.time = end;
-        Ok(result)
-    }
-
-    fn bounded_joint_point_step(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        dt: f64,
-        end: f64,
-        observed_silence: bool,
+        coverage: conditional_cme::Coverage,
+        bounded: bool,
     ) -> Result<(JointPosterior, qvi::cell_enclosure::Interval)> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-        self.accumulate_joint_point_row(
-            law,
-            prior,
-            flow,
-            dt,
-            end,
-            observed_silence,
-            ContinuousLeg::AtEndpoint,
-            &mut measure,
-        )?;
+        let observed_silence = matches!(coverage, conditional_cme::Coverage::Observed);
+        let stage = if observed_silence { "silence" } else { "gap" };
+        let mut measure = JointBranchMeasure::new(law.maximum_branches);
+        if bounded {
+            measure = measure.retain_bounded();
+        } else {
+            measure = measure.at_stage(stage, endpoint.time);
+        }
+        self.accumulate_joint_point_row(law, endpoint, flow, dt, observed_silence, &mut measure)?;
         let escaped = measure.escaped();
-        let mut result = prior.with_branches(measure.into_support());
-        result.time = end;
-        Ok((result, escaped))
+        Ok((endpoint.with_branches(measure.into_support()), escaped))
     }
 
     fn joint_hidden_target(
@@ -4148,61 +4102,17 @@ impl Model {
         Ok(())
     }
 
-    fn advance_point_source(
-        &self,
-        law: &JointLaw,
-        source: &JointBranch,
-        flow: &FlowSpec,
-        theta: usize,
-        dt: f64,
-        end: f64,
-        leg: ContinuousLeg,
-    ) -> Result<JointBranch> {
-        let mut advanced = source.clone();
-        if leg == ContinuousLeg::Advance {
-            for axis in self.hidden_states - 1..self.dimension {
-                advanced.state.coordinates[axis] +=
-                    flow.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
-            }
-            let wealth = dt * flow.wealth_rate[theta].at(&source.state.coordinates)?;
-            advanced.accrued_wealth += wealth;
-            advanced.advance_path(law, end, wealth)?;
-        }
-        Ok(advanced)
-    }
     fn accumulate_joint_point_row(
         &self,
         law: &JointLaw,
         prior: &JointPosterior,
         flow: &str,
         dt: f64,
-        end: f64,
         observed_silence: bool,
-        leg: ContinuousLeg,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
-            if leg == ContinuousLeg::Advance {
-                for v in &f.variance {
-                    if v.at(&branch.state.coordinates)? != 0.0 {
-                        return Err(
-                            "joint continuous observations require a supplied observation path"
-                                .into(),
-                        );
-                    }
-                }
-                for v in &f.factors {
-                    if v.variance.at(&branch.state.coordinates)? != 0.0
-                        && v.loadings.iter().any(|u| *u != 0.0)
-                    {
-                        return Err(
-                            "joint continuous observations require a supplied observation path"
-                                .into(),
-                        );
-                    }
-                }
-            }
             for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
                 if pi == 0.0 {
                     continue;
@@ -4242,7 +4152,7 @@ impl Model {
                 };
                 let hazard = self.joint_hazard(law, &source, flow, i)?;
                 let exit = positive_product(dt, hazard)?;
-                if leg == ContinuousLeg::AtEndpoint && exit > 0.5 {
+                if exit > 0.5 {
                     return Err(
                         "released propagation mesh violates positivity; refine model maximum_step"
                             .into(),
@@ -4252,9 +4162,8 @@ impl Model {
                 if !remaining.is_finite() || remaining < 0.0 {
                     return Err("joint propagation step exceeds positive generator bound".into());
                 }
-                let advanced = self.advance_point_source(law, &source, f, i, dt, end, leg)?;
                 if remaining > 0.0 {
-                    let mut stay = advanced.clone();
+                    let mut stay = source.clone();
                     stay.mass = positive_product(stay.mass, remaining)?;
                     emit(stay, None)?;
                 }
@@ -4268,7 +4177,7 @@ impl Model {
                         let mut next = self.joint_hidden_target(
                             law,
                             &source,
-                            &advanced,
+                            &source,
                             &f.hidden_wealth[i][j],
                             j,
                         )?;
@@ -4294,11 +4203,11 @@ impl Model {
                         if rate > 0.0 {
                             for destination in self.joint_physical_path(
                                 law,
-                                &advanced,
+                                &source,
                                 event,
                                 i,
                                 j,
-                                end,
+                                prior.time,
                                 positive_product(positive_product(source.mass, dt)?, rate)?,
                             )? {
                                 emit(destination, unnotified::anonymous_label(law, binding))?;
@@ -4309,7 +4218,7 @@ impl Model {
                 self.joint_execution_transitions(
                     law,
                     &source,
-                    &advanced,
+                    &source,
                     i,
                     observed_silence,
                     |next, rate| {
@@ -4330,101 +4239,13 @@ impl Model {
                     {
                         continue;
                     }
-                    self.immediate_mark_row(law, flow, &source, &advanced, i, mark, dt, |next| {
+                    self.immediate_mark_row(law, flow, &source, &source, i, mark, dt, |next| {
                         emit(next, None)
                     })?;
                 }
             }
         }
         Ok(())
-    }
-    pub fn joint_survive(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        self.joint_survive_duration(law, prior, flow, end, end - prior.time, options)
-    }
-    fn joint_survive_duration(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        duration: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        law.validate(self)?;
-        self.validate_joint(law, prior)?;
-        if !end.is_finite()
-            || !duration.is_finite()
-            || duration < 0.0
-            || (duration == 0.0) != (end == prior.time)
-            || end < prior.time
-            || !options.maximum_step.is_finite()
-            || options.maximum_step <= 0.0
-            || options.maximum_steps == 0
-            || !options.tolerance.is_finite()
-            || options.tolerance <= 0.0
-        {
-            return Err("invalid joint propagation interval or capacity".into());
-        }
-        let mut posterior = prior.clone();
-        let mut elapsed = 0.0;
-        let mut log_likelihood = 0.0;
-        for _ in 0..options.maximum_steps {
-            if elapsed == duration {
-                break;
-            }
-            let mut hazard: f64 = 0.0;
-            for branch in &posterior.branches {
-                for (i, pi) in branch.theta.probabilities()?.iter().enumerate() {
-                    if *pi > 0.0 {
-                        hazard = hazard.max(self.joint_hazard(law, branch, flow, i)?);
-                    }
-                }
-            }
-            let dt = options
-                .maximum_step
-                .min(duration - elapsed)
-                .min(if hazard > 0.0 {
-                    0.5 / hazard
-                } else {
-                    f64::INFINITY
-                });
-            let next_elapsed = (elapsed + dt).min(duration);
-            let next_time = if next_elapsed == duration {
-                end
-            } else {
-                prior.time + next_elapsed
-            };
-            if next_elapsed <= elapsed
-                || next_time <= posterior.time
-                || next_time > end
-                || next_elapsed < duration && next_time == end
-            {
-                return Err("joint propagation step exceeds timestamp precision".into());
-            }
-            posterior = self.joint_silent_step_at(law, &posterior, flow, dt, next_time)?;
-            let mass = normalize_joint(&mut posterior)?;
-            log_likelihood += mass.ln();
-            elapsed = next_elapsed;
-        }
-        if elapsed != duration || posterior.time != end {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
-        self.validate_joint(law, &posterior)?;
-        let expected_wealth = joint_wealth(&posterior);
-        Ok(JointTransition {
-            posterior,
-            log_likelihood,
-            expected_wealth,
-            operator_error: JointOperatorError::from_projection(None),
-            support_projection: None,
-        })
     }
 }
 
@@ -4838,44 +4659,8 @@ impl Model {
         }
         Ok(())
     }
-    pub fn condition_joint(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        observation: &JointObservation,
-        time_origin_ns: u64,
-        known_mode: usize,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        let transition = self.condition_joint_with_evolution(
-            law,
-            prior,
-            flow,
-            observation,
-            time_origin_ns,
-            known_mode,
-            &[],
-            projection::ProjectionMode::Strict,
-            |end, duration, unobserved| {
-                if unobserved {
-                    self.joint_unobserved_duration(law, prior, flow, end, duration, options)
-                } else {
-                    self.joint_survive_duration(law, prior, flow, end, duration, options)
-                }
-            },
-            |mut transition| {
-                compact_joint_branches(&mut transition.posterior.branches, law.maximum_branches)?;
-                Ok(transition)
-            },
-        )?;
-        if transition.posterior.known_mode != known_mode {
-            return Err("message projection differs from canonical known mode".into());
-        }
-        Ok(transition)
-    }
-    // Keep evidence identity, duplicate handling, and authoritative event
-    // conditioning common to the finite point and hybrid propagation paths.
+    // Evidence identity and authoritative receipt semantics are shared by
+    // the hybrid filter and the exact continuous-receipt disintegration.
     fn condition_joint_with_evolution<F, G>(
         &self,
         law: &JointLaw,
@@ -8125,6 +7910,60 @@ mod joint_notification_invariants {
     use super::super::parametric::{CatalogMode, OrderPending, SideState};
     use super::*;
 
+    fn fixture_kernel<'a>(
+        model: &'a Model,
+        law: &'a JointLaw,
+        propagation: &'a Propagation,
+    ) -> JointKernel<'a> {
+        JointKernel {
+            model,
+            law,
+            propagation,
+            maximum_review_seconds: propagation.maximum_step,
+            mark_wealth: None,
+            observation: JointObservationMap {
+                direct_axes: vec![],
+                order_relative_axes: vec![],
+                clock_axes: vec![],
+                quote_edges: vec![],
+                source_axes: vec![],
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn condition_fixture(
+        model: &Model,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        flow: &str,
+        observation: &JointObservation,
+        time_origin_ns: u64,
+        known_mode: usize,
+        options: &Propagation,
+    ) -> Result<JointTransition> {
+        let kernel = fixture_kernel(model, law, options);
+        let transition = model.condition_joint_with_evolution(
+            law,
+            prior,
+            flow,
+            observation,
+            time_origin_ns,
+            known_mode,
+            &[],
+            projection::ProjectionMode::Strict,
+            |end, duration, unobserved| kernel.evolve_hybrid(prior, flow, end, duration, unobserved),
+            |mut transition| {
+                compact_joint_branches(&mut transition.posterior.branches, law.maximum_branches)?;
+                Ok(transition)
+            },
+        )?;
+        if transition.posterior.known_mode != known_mode {
+            return Err("message projection differs from canonical known mode".into());
+        }
+        Ok(transition)
+    }
+
     fn scalar(intercept: f64) -> Affine {
         Affine {
             intercept,
@@ -8870,8 +8709,7 @@ mod joint_notification_invariants {
             },
             label: "receipt".into(),
         };
-        let error = model
-            .condition_joint(&law, &prior, "wait", &observation, 0, 0, &propagation)
+        let error = condition_fixture(&model, &law, &prior, "wait", &observation, 0, 0, &propagation)
             .unwrap_err();
         assert!(qvi::compute_deadline(&error));
         let result = kernel
@@ -9293,9 +9131,7 @@ mod joint_notification_invariants {
         assert_eq!(risk.quantity_atoms, 2);
         let wealth = risk.wealth.unwrap();
         assert!(wealth.lower <= 107.0 && wealth.upper >= 107.0);
-        let received = model
-            .condition_joint(
-                &law,
+        let received = condition_fixture(&model, &law,
                 &physically_filled,
                 "wait",
                 &private(1, 1),
@@ -9311,8 +9147,8 @@ mod joint_notification_invariants {
                 .iter()
                 .all(|b| b.path_risk.as_ref() == Some(risk))
         );
-        let evolved = model
-            .joint_unobserved(&law, &physically_filled, "wait", 0.01, &propagation)
+        let evolved = fixture_kernel(&model, &law, &propagation)
+            .evolve_hybrid(&physically_filled, "wait", 0.01, 0.01 - physically_filled.time, true)
             .unwrap();
         for branch in &evolved.posterior.branches {
             let risk = branch.path_risk.as_ref().unwrap();
@@ -9431,9 +9267,7 @@ mod joint_notification_invariants {
             let projected = model_time(origin, origin + offset).unwrap();
             assert_eq!(projected, offset as f64 / 1e9);
             assert!(projected > previous);
-            let observed = model
-                .condition_joint(
-                    &law,
+            let observed = condition_fixture(&model, &law,
                     &prior,
                     "wait",
                     &JointObservation::NoMessage {
@@ -9484,9 +9318,7 @@ mod joint_notification_invariants {
         let at_ns = origin + MAX_MODEL_OFFSET_NS;
         for duration_ns in [1_u64, 100, 129, 1000] {
             prior.time = model_time(origin, at_ns - duration_ns).unwrap();
-            let observed = model
-                .condition_joint(
-                    &law,
+            let observed = condition_fixture(&model, &law,
                     &prior,
                     "wait",
                     &JointObservation::NoMessage {
@@ -9500,14 +9332,13 @@ mod joint_notification_invariants {
                 .unwrap();
             assert_eq!(observed.posterior.time, model_time(origin, at_ns).unwrap());
             assert_eq!(observed.expected_wealth, duration_ns as f64 / 1e9);
-            let unobserved = model
-                .joint_unobserved_duration(
-                    &law,
+            let unobserved = fixture_kernel(&model, &law, &propagation)
+                .evolve_hybrid(
                     &prior,
                     "wait",
                     model_time(origin, at_ns).unwrap(),
                     duration_ns as f64 / 1e9,
-                    &propagation,
+                    true,
                 )
                 .unwrap();
             assert_eq!(unobserved.expected_wealth, duration_ns as f64 / 1e9);
@@ -9521,13 +9352,10 @@ mod joint_notification_invariants {
             legs[0].price_atoms = 100;
         }
         assert!(
-            model
-                .condition_joint(&law, &initial, "wait", &wrong, 0, 2, &propagation)
+            condition_fixture(&model, &law, &initial, "wait", &wrong, 0, 2, &propagation)
                 .is_err()
         );
-        let combined = model
-            .condition_joint(
-                &law,
+        let combined = condition_fixture(&model, &law,
                 &initial,
                 "wait",
                 &ioc_private(1, true, true),
@@ -9540,9 +9368,7 @@ mod joint_notification_invariants {
         assert!(combined.log_likelihood.abs() < 1e-12);
         assert!(combined.posterior.branches[0].pending.is_empty());
         assert_eq!(combined.expected_wealth, 7.0);
-        let plain = model
-            .condition_joint(
-                &law,
+        let plain = condition_fixture(&model, &law,
                 &initial,
                 "wait",
                 &ioc_private(1, false, true),
@@ -9553,9 +9379,7 @@ mod joint_notification_invariants {
             .unwrap();
         assert!((plain.log_likelihood - 3.0f64.ln()).abs() < 1e-12);
         assert!(plain.posterior.branches[0].pending[0].completion.is_some());
-        let terminal = model
-            .condition_joint(
-                &law,
+        let terminal = condition_fixture(&model, &law,
                 &plain.posterior,
                 "wait",
                 &ioc_private(2, true, false),
@@ -9574,8 +9398,7 @@ mod joint_notification_invariants {
         if let JointObservation::Private { legs, .. } = &mut first {
             legs[0].fee_atoms = None;
         }
-        let done = model
-            .condition_joint(&law, &initial, "wait", &first, 0, 2, &propagation)
+        let done = condition_fixture(&model, &law, &initial, "wait", &first, 0, 2, &propagation)
             .unwrap();
         assert_eq!(done.posterior.completed_commands.len(), 1);
         let mut retry = ioc_private(2, true, true);
@@ -9584,8 +9407,7 @@ mod joint_notification_invariants {
             legs[0].fee_atoms = Some(9);
             legs[0].fee_residual = 3;
         }
-        let repeated = model
-            .condition_joint(&law, &done.posterior, "wait", &retry, 0, 2, &propagation)
+        let repeated = condition_fixture(&model, &law, &done.posterior, "wait", &retry, 0, 2, &propagation)
             .unwrap();
         assert_eq!(repeated.log_likelihood, 0.0);
         assert_eq!(repeated.expected_wealth, done.expected_wealth);
@@ -9593,9 +9415,7 @@ mod joint_notification_invariants {
         assert_eq!(repeated.posterior.completed_commands.len(), 1);
         assert_eq!(repeated.posterior.confirmed_fills[0].fee_atoms, Some(9));
         assert_eq!(repeated.posterior.received_fills[0].fee_residual, 3);
-        let terminal_only = model
-            .condition_joint(
-                &law,
+        let terminal_only = condition_fixture(&model, &law,
                 &repeated.posterior,
                 "wait",
                 &ioc_private(3, true, false),
@@ -9612,9 +9432,7 @@ mod joint_notification_invariants {
             completions[0].filled_atoms = 2;
         }
         assert!(
-            model
-                .condition_joint(
-                    &law,
+            condition_fixture(&model, &law,
                     &terminal_only.posterior,
                     "wait",
                     &conflicting,
@@ -9631,9 +9449,7 @@ mod joint_notification_invariants {
             legs[0].fee_atoms = Some(10);
         }
         assert!(
-            model
-                .condition_joint(
-                    &law,
+            condition_fixture(&model, &law,
                     &terminal_only.posterior,
                     "wait",
                     &conflicting_fee,
@@ -9649,9 +9465,7 @@ mod joint_notification_invariants {
             completions[0].order.generation += 1;
         }
         assert!(
-            model
-                .condition_joint(
-                    &law,
+            condition_fixture(&model, &law,
                     &terminal_only.posterior,
                     "wait",
                     &other_generation,
@@ -9708,8 +9522,8 @@ mod joint_notification_invariants {
                 .iter()
                 .any(|o| o.state.known_mode == 2 && o.state.known_order_keys[0].is_none())
         );
-        let lost = model
-            .joint_unobserved(&law, &initial, "wait", 0.01, &propagation)
+        let lost = fixture_kernel(&model, &law, &propagation)
+            .evolve_hybrid(&initial, "wait", 0.01, 0.01 - initial.time, true)
             .unwrap();
         assert!((lost.posterior.branches.iter().map(|b| b.mass).sum::<f64>() - 1.0).abs() < 1e-12);
         assert!(
@@ -9737,12 +9551,10 @@ mod joint_notification_invariants {
             completions[0].order.generation += 1;
         }
         assert!(
-            model
-                .condition_joint(&law, &initial, "wait", &wrong, 0, 2, &propagation)
+            condition_fixture(&model, &law, &initial, "wait", &wrong, 0, 2, &propagation)
                 .is_err()
         );
-        let done = model
-            .condition_joint(&law, &initial, "wait", &receipt, 0, 2, &propagation)
+        let done = condition_fixture(&model, &law, &initial, "wait", &receipt, 0, 2, &propagation)
             .unwrap();
         assert_eq!(done.expected_wealth, 0.0);
         assert!(done.posterior.branches[0].pending.is_empty());
@@ -9754,9 +9566,7 @@ mod joint_notification_invariants {
     #[test]
     fn ioc_full_fill_keeps_orphan_identity_until_terminal_notification() {
         let (model, law, initial, propagation) = ioc_fixture(2, 0.0);
-        let first = model
-            .condition_joint(
-                &law,
+        let first = condition_fixture(&model, &law,
                 &initial,
                 "wait",
                 &ioc_private(1, false, true),
@@ -9769,8 +9579,7 @@ mod joint_notification_invariants {
         if let JointObservation::Private { legs, .. } = &mut second {
             legs[0].trade_id = 12;
         }
-        let mut full = model
-            .condition_joint(&law, &first.posterior, "wait", &second, 0, 3, &propagation)
+        let mut full = condition_fixture(&model, &law, &first.posterior, "wait", &second, 0, 3, &propagation)
             .unwrap()
             .posterior;
         assert_eq!(full.known_mode, 3);
@@ -9780,8 +9589,7 @@ mod joint_notification_invariants {
             completions[0].label = "FILLED".into();
             completions[0].filled_atoms = 2;
         }
-        let done = model
-            .condition_joint(&law, &full, "wait", &receipt, 0, 2, &propagation)
+        let done = condition_fixture(&model, &law, &full, "wait", &receipt, 0, 2, &propagation)
             .unwrap();
         assert!(done.posterior.branches[0].pending.is_empty());
         assert_eq!(done.expected_wealth, 7.0);
@@ -9827,9 +9635,7 @@ mod joint_notification_invariants {
     #[test]
     fn early_terminal_retains_exact_fill_claim_and_mixed_echoes_do_not_repay_wealth() {
         let (model, law, initial, propagation) = early_terminal_fixture();
-        let terminal = model
-            .condition_joint(
-                &law,
+        let terminal = condition_fixture(&model, &law,
                 &initial,
                 "wait",
                 &full_ioc_receipt(1, false),
@@ -9864,9 +9670,7 @@ mod joint_notification_invariants {
         let mut unsupported = law.clone();
         unsupported.delivery.private_echo_policy = PrivateEchoPolicy::Reject;
         assert!(
-            model
-                .condition_joint(
-                    &unsupported,
+            condition_fixture(&model, &unsupported,
                     &terminal.posterior,
                     "wait",
                     &full_ioc_receipt(2, true),
@@ -9877,9 +9681,7 @@ mod joint_notification_invariants {
                 .unwrap_err()
                 .contains("ancillary echo contract")
         );
-        let first = model
-            .condition_joint(
-                &law,
+        let first = condition_fixture(&model, &law,
                 &terminal.posterior,
                 "wait",
                 &full_ioc_receipt(2, true),
@@ -9896,8 +9698,7 @@ mod joint_notification_invariants {
         if let JointObservation::Private { legs, .. } = &mut second {
             legs[0].trade_id = 12;
         }
-        let done = model
-            .condition_joint(&law, &first.posterior, "wait", &second, 0, 2, &propagation)
+        let done = condition_fixture(&model, &law, &first.posterior, "wait", &second, 0, 2, &propagation)
             .unwrap();
         assert_eq!(done.log_likelihood, 4.0_f64.ln());
         assert_eq!(done.expected_wealth, 7.0);
@@ -9909,8 +9710,7 @@ mod joint_notification_invariants {
             completions[0].filled_atoms = 1;
         }
         assert!(
-            model
-                .condition_joint(&law, &done.posterior, "wait", &conflict, 0, 2, &propagation)
+            condition_fixture(&model, &law, &done.posterior, "wait", &conflict, 0, 2, &propagation)
                 .unwrap_err()
                 .contains("conflicting duplicate command")
         );
@@ -9918,9 +9718,7 @@ mod joint_notification_invariants {
     #[test]
     fn echoed_old_fill_with_new_terminal_uses_only_terminal_arrival() {
         let (model, law, initial, propagation) = early_terminal_fixture();
-        let first = model
-            .condition_joint(
-                &law,
+        let first = condition_fixture(&model, &law,
                 &initial,
                 "wait",
                 &ioc_private(1, false, true),
@@ -9930,9 +9728,7 @@ mod joint_notification_invariants {
             )
             .unwrap();
         assert_eq!(first.log_likelihood, 3.0_f64.ln());
-        let terminal = model
-            .condition_joint(
-                &law,
+        let terminal = condition_fixture(&model, &law,
                 &first.posterior,
                 "wait",
                 &full_ioc_receipt(2, true),
@@ -9950,9 +9746,7 @@ mod joint_notification_invariants {
             new.trade_id = 12;
             legs.push(new);
         }
-        let done = model
-            .condition_joint(
-                &law,
+        let done = condition_fixture(&model, &law,
                 &terminal.posterior,
                 "wait",
                 &mixed,
@@ -9967,8 +9761,7 @@ mod joint_notification_invariants {
         assert_eq!(done.expected_wealth, 7.0);
         // Two genuinely new trades in one packet have no declared joint batch law.
         assert!(
-            model
-                .condition_joint(&law, &initial, "wait", &mixed, 0, 3, &propagation)
+            condition_fixture(&model, &law, &initial, "wait", &mixed, 0, 3, &propagation)
                 .unwrap_err()
                 .contains("unidentified joint batch")
         );
@@ -10027,8 +9820,8 @@ mod joint_notification_invariants {
         for outcome in &action.outcomes {
             model.validate_joint(&law, &outcome.state).unwrap();
         }
-        let lost = model
-            .joint_unobserved(&law, &initial, "wait", 0.01, &propagation)
+        let lost = fixture_kernel(&model, &law, &propagation)
+            .evolve_hybrid(&initial, "wait", 0.01, 0.01 - initial.time, true)
             .unwrap();
         assert!((lost.posterior.branches.iter().map(|b| b.mass).sum::<f64>() - 1.0).abs() < 1e-12);
         assert!(
@@ -10040,9 +9833,7 @@ mod joint_notification_invariants {
         );
         assert!(lost.posterior.terminal_claims.is_empty());
         assert_eq!(lost.expected_wealth, 7.0);
-        let terminal = model
-            .condition_joint(
-                &law,
+        let terminal = condition_fixture(&model, &law,
                 &initial,
                 "wait",
                 &full_ioc_receipt(1, false),
@@ -10101,9 +9892,7 @@ mod joint_notification_invariants {
         unexecuted.mass = 0.6;
         prior.branches[0].mass = 0.4;
         prior.branches.push(unexecuted);
-        let queried = model
-            .condition_joint(
-                &law,
+        let queried = condition_fixture(&model, &law,
                 &prior,
                 "wait",
                 &terminal_query(1, false, 2),
@@ -10129,9 +9918,7 @@ mod joint_notification_invariants {
             .as_mut()
             .unwrap()
             .rates_per_second[0][0] = 37.0;
-        let changed = model
-            .condition_joint(
-                &changed_rate,
+        let changed = condition_fixture(&model, &changed_rate,
                 &prior,
                 "wait",
                 &terminal_query(1, false, 2),
@@ -10141,9 +9928,7 @@ mod joint_notification_invariants {
             )
             .unwrap();
         assert_eq!(changed.log_likelihood, queried.log_likelihood);
-        let streamed = model
-            .condition_joint(
-                &law,
+        let streamed = condition_fixture(&model, &law,
                 &queried.posterior,
                 "wait",
                 &full_ioc_receipt(2, false),
@@ -10160,9 +9945,7 @@ mod joint_notification_invariants {
         assert_eq!(streamed.posterior.confirmed_completions.len(), 1);
         assert_eq!(streamed.posterior.completed_commands.len(), 1);
         assert_eq!(streamed.expected_wealth, 7.0);
-        let queried_again = model
-            .condition_joint(
-                &law,
+        let queried_again = condition_fixture(&model, &law,
                 &streamed.posterior,
                 "wait",
                 &terminal_query(3, false, 2),
@@ -10181,9 +9964,7 @@ mod joint_notification_invariants {
             completions[0].total_atoms = 3;
         }
         assert!(
-            model
-                .condition_joint(
-                    &law,
+            condition_fixture(&model, &law,
                     &queried_again.posterior,
                     "wait",
                     &conflict,
@@ -10205,8 +9986,7 @@ mod joint_notification_invariants {
             } else {
                 ioc_private(1, true, true)
             };
-            let first = model
-                .condition_joint(&law, &initial, "wait", &first, 0, 2, &propagation)
+            let first = condition_fixture(&model, &law, &initial, "wait", &first, 0, 2, &propagation)
                 .unwrap();
             assert_eq!(first.log_likelihood, 0.0);
             assert_eq!(first.posterior.confirmed_fills.len(), 1);
@@ -10262,8 +10042,7 @@ mod joint_notification_invariants {
             } else {
                 terminal_query(2, true, 1)
             };
-            let done = model
-                .condition_joint(&law, &first.posterior, "wait", &second, 0, 2, &propagation)
+            let done = condition_fixture(&model, &law, &first.posterior, "wait", &second, 0, 2, &propagation)
                 .unwrap();
             assert_eq!(done.log_likelihood, 0.0);
             assert_eq!(done.expected_wealth, 7.0);
@@ -10278,15 +10057,14 @@ mod joint_notification_invariants {
     #[test]
     fn terminal_query_after_source_gap_preserves_lost_vs_not_yet_delivered() {
         let (model, law, initial, propagation) = early_terminal_fixture();
-        let gap = model
-            .joint_unobserved(&law, &initial, "wait", 0.01, &propagation)
+        let gap = fixture_kernel(&model, &law, &propagation)
+            .evolve_hybrid(&initial, "wait", 0.01, 0.01 - initial.time, true)
             .unwrap();
         let mut query = terminal_query(1, false, 2);
         if let JointObservation::Reconciliation { identity, .. } = &mut query {
             identity.receive_ns = 10_000_000;
         }
-        let queried = model
-            .condition_joint(&law, &gap.posterior, "wait", &query, 0, 4, &propagation)
+        let queried = condition_fixture(&model, &law, &gap.posterior, "wait", &query, 0, 4, &propagation)
             .unwrap();
         assert!(queried.log_likelihood.abs() < 1e-12);
         assert_eq!(
@@ -10316,9 +10094,7 @@ mod joint_notification_invariants {
         if let JointObservation::Private { identity, .. } = &mut stream {
             identity.receive_ns = 10_000_000;
         }
-        let arrived = model
-            .condition_joint(
-                &law,
+        let arrived = condition_fixture(&model, &law,
                 &queried.posterior,
                 "wait",
                 &stream,
@@ -10648,7 +10424,6 @@ mod joint_notification_invariants {
         let (model, law, prior, propagation) = public_sweep_fixture();
         let initial = pending(&model, &law, &prior);
         let dt = 0.01;
-        let silent = model.joint_silent_step(&law, &initial, "wait", dt).unwrap();
         let kernel = JointKernel {
             model: &model,
             law: &law,
@@ -10672,6 +10447,12 @@ mod joint_notification_invariants {
                 quote_edges: vec![],
             },
         };
+        let endpoint = initial.with_branches(initial.branches.clone());
+        let mut endpoint = endpoint;
+        endpoint.time = dt;
+        let (silent, _) = model
+            .joint_point_step(&law, &endpoint, "wait", dt, conditional_cme::Coverage::Observed, false)
+            .unwrap();
         let emitted: f64 = kernel
             .predicted_emissions(&initial, "wait", None)
             .unwrap()
@@ -10681,8 +10462,8 @@ mod joint_notification_invariants {
             .sum();
         let surviving: f64 = silent.branches.iter().map(|b| b.mass).sum();
         assert!((surviving + emitted - 1.0).abs() < 1e-12);
-        let first = model
-            .joint_survive(&law, &prior, "wait", dt, &propagation)
+        let first = kernel
+            .evolve_hybrid(&prior, "wait", dt, dt - prior.time, false)
             .unwrap();
         assert!(
             first
@@ -10709,9 +10490,7 @@ mod joint_notification_invariants {
                 if matches!(observation, JointObservation::Private { .. }) {
                     accounted_lots += 1;
                     assert!(
-                        model
-                            .condition_joint(
-                                &law,
+                        condition_fixture(&model, &law,
                                 &result,
                                 "wait",
                                 observation,
@@ -10723,9 +10502,7 @@ mod joint_notification_invariants {
                             .contains("message projection differs from canonical known mode")
                     );
                 }
-                result = model
-                    .condition_joint(
-                        &law,
+                result = condition_fixture(&model, &law,
                         &result,
                         "wait",
                         observation,
@@ -10743,8 +10520,7 @@ mod joint_notification_invariants {
                 assert_eq!(result.branches[0].state.coordinates, vec![5.0]);
             }
             assert!(result.branches[0].pending.is_empty());
-            let duplicate = model
-                .condition_joint(&law, &result, "wait", &observations[2], 0, 2, &propagation)
+            let duplicate = condition_fixture(&model, &law, &result, "wait", &observations[2], 0, 2, &propagation)
                 .unwrap();
             assert_eq!(duplicate.log_likelihood, 0.0);
             assert_eq!(joint_wealth(&duplicate.posterior), 7.0);
@@ -10755,8 +10531,8 @@ mod joint_notification_invariants {
     fn unobserved_gap_preserves_mass_and_marks_missing_deliveries() {
         let (model, law, prior, propagation) = fixture();
         let initial = pending(&model, &law, &prior);
-        let transition = model
-            .joint_unobserved(&law, &initial, "wait", 0.01, &propagation)
+        let transition = fixture_kernel(&model, &law, &propagation)
+            .evolve_hybrid(&initial, "wait", 0.01, 0.01 - initial.time, true)
             .unwrap();
         assert_eq!(transition.log_likelihood, 0.0);
         assert!(
@@ -10799,9 +10575,7 @@ mod joint_notification_invariants {
         };
         let mut id = identity(1);
         id.receive_ns = 10_000_000;
-        let reconciled = model
-            .condition_joint(
-                &law,
+        let reconciled = condition_fixture(&model, &law,
                 &transition.posterior,
                 "wait",
                 &JointObservation::Reconciliation {
@@ -10837,9 +10611,7 @@ mod joint_notification_invariants {
             JointObservation::Private { legs, .. } => legs,
             _ => unreachable!(),
         };
-        let queried = model
-            .condition_joint(
-                &law,
+        let queried = condition_fixture(&model, &law,
                 &initial,
                 "wait",
                 &JointObservation::Reconciliation {
@@ -10857,8 +10629,7 @@ mod joint_notification_invariants {
         assert!(queried.received_fills.is_empty());
         assert_eq!(queried.confirmed_fills.len(), 1);
         assert_eq!(law.catalog[queried.known_mode].inventory_lots, 1);
-        let arrived = model
-            .condition_joint(&law, &queried, "wait", &private(2, 11), 0, 1, &propagation)
+        let arrived = condition_fixture(&model, &law, &queried, "wait", &private(2, 11), 0, 1, &propagation)
             .unwrap();
         assert!((arrived.log_likelihood - 4.0f64.ln()).abs() < 1e-12);
         assert_eq!(
@@ -10874,9 +10645,7 @@ mod joint_notification_invariants {
         assert_eq!(arrived.posterior.confirmed_fills.len(), 1);
         assert_eq!(joint_wealth(&arrived.posterior), 7.0);
         assert_eq!(law.catalog[arrived.posterior.known_mode].inventory_lots, 1);
-        let duplicate = model
-            .condition_joint(
-                &law,
+        let duplicate = condition_fixture(&model, &law,
                 &arrived.posterior,
                 "wait",
                 &private(3, 11),
@@ -10917,17 +10686,14 @@ mod joint_notification_invariants {
     fn predicted_confirmed_arrival_does_not_increment_known_inventory() {
         let (model, law, prior, propagation) = public_sweep_fixture();
         let initial = pending(&model, &law, &prior);
-        let arrived = model
-            .condition_joint(&law, &initial, "wait", &private(1, 11), 0, 1, &propagation)
+        let arrived = condition_fixture(&model, &law, &initial, "wait", &private(1, 11), 0, 1, &propagation)
             .unwrap()
             .posterior;
         let legs = match private(2, 12) {
             JointObservation::Private { legs, .. } => legs,
             _ => unreachable!(),
         };
-        let queried = model
-            .condition_joint(
-                &law,
+        let queried = condition_fixture(&model, &law,
                 &arrived,
                 "wait",
                 &JointObservation::Reconciliation {
@@ -11382,9 +11148,7 @@ mod joint_notification_invariants {
     fn unknown_coverage_and_planned_live_orders_are_rejected() {
         let (model, law, mut prior, propagation) = fixture();
         assert!(
-            model
-                .condition_joint(
-                    &law,
+            condition_fixture(&model, &law,
                     &prior,
                     "wait",
                     &JointObservation::NoMessage {
@@ -11418,127 +11182,6 @@ mod joint_notification_invariants {
 }
 
 impl Model {
-    /// Propagate an interval for which all notification sources are unobserved.
-    /// Unlike survival, every observable jump is reinjected. No source gap is
-    /// negative evidence, and lost deliveries never become observed fills.
-    pub fn joint_unobserved(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        self.joint_unobserved_duration(law, prior, flow, end, end - prior.time, options)
-    }
-    fn joint_unobserved_duration(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        duration: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        law.validate(self)?;
-        self.validate_joint(law, prior)?;
-        if !end.is_finite()
-            || !duration.is_finite()
-            || duration < 0.0
-            || (duration == 0.0) != (end == prior.time)
-            || end < prior.time
-            || !options.maximum_step.is_finite()
-            || options.maximum_step <= 0.0
-            || options.maximum_steps == 0
-            || !options.tolerance.is_finite()
-            || options.tolerance <= 0.0
-        {
-            return Err("invalid unobserved joint interval".into());
-        }
-        let mut posterior = prior.clone();
-        let mut elapsed = 0.0;
-        for _ in 0..options.maximum_steps {
-            if elapsed == duration {
-                break;
-            }
-            let mut hazard: f64 = 0.0;
-            for branch in &posterior.branches {
-                for (i, p) in branch.theta.probabilities()?.iter().enumerate() {
-                    if *p > 0.0 {
-                        hazard = hazard.max(self.joint_hazard(law, branch, flow, i)?);
-                    }
-                }
-            }
-            let dt = options
-                .maximum_step
-                .min(duration - elapsed)
-                .min(if hazard > 0.0 {
-                    0.5 / hazard
-                } else {
-                    f64::INFINITY
-                });
-            let next_elapsed = (elapsed + dt).min(duration);
-            let next_time = if next_elapsed == duration {
-                end
-            } else {
-                prior.time + next_elapsed
-            };
-            if next_elapsed <= elapsed
-                || next_time <= posterior.time
-                || next_time > end
-                || next_elapsed < duration && next_time == end
-            {
-                return Err("joint propagation step exceeds timestamp precision".into());
-            }
-            let next = self.joint_unobserved_step_at(law, &posterior, flow, dt, next_time)?;
-            posterior = next;
-            elapsed = next_elapsed;
-        }
-        if elapsed != duration || posterior.time != end {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
-        self.validate_joint(law, &posterior)?;
-        let expected_wealth = joint_wealth(&posterior);
-        Ok(JointTransition {
-            posterior,
-            log_likelihood: 0.0,
-            expected_wealth,
-            operator_error: JointOperatorError::from_projection(None),
-            support_projection: None,
-        })
-    }
-    fn joint_unobserved_step_at(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        dt: f64,
-        end: f64,
-    ) -> Result<JointPosterior> {
-        let mut next =
-            self.joint_unobserved_step_with(law, prior, flow, dt, end, ContinuousLeg::Advance)?;
-        let mass = evolution::represented_mass(&next.branches)?;
-        if mass.lower < 1.0 - 1e-10 || mass.upper > 1.0 + 1e-10 {
-            return Err("unobserved joint generator lost probability mass".into());
-        }
-        normalize_joint(&mut next)?;
-        Ok(next)
-    }
-    pub(super) fn joint_unobserved_step_with(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        dt: f64,
-        end: f64,
-        leg: ContinuousLeg,
-    ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("gap", end);
-        self.accumulate_joint_point_row(law, prior, flow, dt, end, false, leg, &mut measure)?;
-        let mut next = prior.with_branches(measure.into_support());
-        next.time = end;
-        Ok(next)
-    }
     /// A positive authoritative terminal query selects already-occurred
     /// physical outcomes. It does not assert stream delivery or an arrival
     /// time, and contributes no standalone notification hazard.

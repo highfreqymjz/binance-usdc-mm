@@ -265,36 +265,9 @@ impl JointKernel<'_> {
             dt,
             bounded.then_some(&mut continuous_escape),
         )?;
-        let (survivor, point_escape) = if bounded {
-            self.model.bounded_joint_point_step(
-                self.law,
-                &endpoint,
-                flow,
-                dt,
-                end,
-                matches!(coverage, Coverage::Observed),
-            )?
-        } else {
-            let survivor = match coverage {
-                Coverage::Observed => self.model.joint_silent_step_with(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    dt,
-                    end,
-                    ContinuousLeg::AtEndpoint,
-                )?,
-                Coverage::Missing => self.model.joint_unobserved_step_with(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    dt,
-                    end,
-                    ContinuousLeg::AtEndpoint,
-                )?,
-            };
-            (survivor, Interval::point(0.0))
-        };
+        let (survivor, point_escape) = self
+            .model
+            .joint_point_step(self.law, &endpoint, flow, dt, coverage, bounded)?;
         Ok(HybridCell {
             endpoint,
             survivor,
