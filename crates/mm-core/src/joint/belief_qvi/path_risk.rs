@@ -18,9 +18,15 @@ fn contract_state<'a>(
     law: &'a JointLaw,
     branch: &'a mut JointBranch,
 ) -> Result<Option<(&'a PathRiskContract, &'a mut PathRiskState)>> {
-    match (&law.path_risk, &mut branch.path_risk) {
-        (None, None) => Ok(None),
-        (Some(contract), Some(state)) => Ok(Some((contract, state))),
+    match &law.path_risk {
+        None if branch.path_risk.is_none() => Ok(None),
+        Some(contract) if branch.path_risk.is_some() => Ok(Some((
+            contract,
+            branch
+                .path_risk
+                .as_mut()
+                .ok_or("joint path risk resources absent")?,
+        ))),
         _ => Err("joint path risk contract and branch resources disagree".into()),
     }
 }

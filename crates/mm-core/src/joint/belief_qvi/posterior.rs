@@ -4,10 +4,11 @@ use super::*;
 use qvi::cell_enclosure::Interval;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Weak;
 
 // Atom iteration and the representative of proportional theta measures affect
 // numerical replay and persisted value artifacts, even with no wire change.
-pub(super) const KEY_VERSION: &str = "joint-posterior-key-v3-public-counts";
+pub(super) const KEY_VERSION: &str = "joint-posterior-key-v4-shared-execution";
 
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalKey {
@@ -22,8 +23,7 @@ struct PhysicalKey {
 
 /// Borrow the ordered execution/risk context, excluding only diagnostics.
 /// The context is interned within a measure, so distinct physical atoms with
-/// the same pending/order/risk context share its key allocation. The emitted
-/// posterior has the same wire schema.
+/// the same pending/order/risk context share its key allocation.
 #[derive(Serialize)]
 struct ExecutionKey<'a> {
     path_risk: &'a Option<crate::risk::PathRiskState>,
@@ -116,21 +116,11 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-// Store the exact execution resources once per conditional mixture.
-// Occurrence times remain atom-local diagnostics, as in the existing key.
+// Keep distinct physical atoms with one execution context during accumulation.
+// Occurrence times are diagnostics (the clock in the generator is the phase).
 struct ConditionalGroup {
-    execution: ExecutionContext,
+    execution: Arc<JointExecutionContext>,
     atoms: BTreeMap<PhysicalKey, (PhysicalAtom, f64)>,
-}
-
-struct ExecutionContext {
-    path_risk: Option<crate::risk::PathRiskState>,
-    pending: Vec<PendingNotification>,
-    order_keys: Vec<Option<JointOrderBinding>>,
-    commands: Vec<JointCommandBinding>,
-    command_effects: Vec<CommandEffect>,
-    order_priority: Vec<Option<u64>>,
-    next_priority: u64,
 }
 
 struct PhysicalAtom {
@@ -144,22 +134,12 @@ struct PhysicalAtom {
 }
 
 impl PhysicalAtom {
-    fn into_branch(self, execution: &ExecutionContext, correction: f64) -> JointBranch {
-        let mut pending = execution.pending.clone();
-        for (message, time) in pending.iter_mut().zip(self.occurrence_times) {
-            message.occurred_at = time;
-        }
+    fn with_execution(self, execution: Arc<JointExecutionContext>, correction: f64) -> JointBranch {
         JointBranch {
             mass: self.mass + correction,
             theta: self.theta,
-            path_risk: execution.path_risk.clone(),
             state: self.state,
-            pending,
-            order_keys: execution.order_keys.clone(),
-            commands: execution.commands.clone(),
-            command_effects: execution.command_effects.clone(),
-            order_priority: execution.order_priority.clone(),
-            next_priority: execution.next_priority,
+            execution,
             accrued_wealth: self.accrued_wealth,
             covariance: self.covariance,
             unnotified: self.unnotified,
@@ -170,6 +150,7 @@ impl PhysicalAtom {
 pub(super) struct JointBranchMeasure {
     contexts: BTreeMap<Vec<u8>, ConditionalGroup>,
     context_key: Vec<u8>,
+    keyed_execution: Weak<JointExecutionContext>,
     physical_key: PhysicalKey,
     len: usize,
     maximum: usize,
@@ -187,6 +168,7 @@ impl JointBranchMeasure {
         Self {
             contexts: BTreeMap::new(),
             context_key: Vec::new(),
+            keyed_execution: Weak::new(),
             physical_key: PhysicalKey::default(),
             len: 0,
             maximum,
@@ -343,7 +325,13 @@ impl JointBranchMeasure {
         }
         // Keep unresolved delivery and reconciliation facts, including source
         // gaps and any still missing private quantities. Order is significant.
-        branch.pending.retain(pending_notification_unresolved);
+        if branch
+            .pending
+            .iter()
+            .any(|p| !pending_notification_unresolved(p))
+        {
+            branch.pending.retain(pending_notification_unresolved);
+        }
         if branch.pending.iter().any(|p| !p.occurred_at.is_finite()) {
             return Err("nonfinite pending occurrence time in posterior key".into());
         }
@@ -351,14 +339,8 @@ impl JointBranchMeasure {
         let JointBranch {
             mass: _,
             theta,
-            path_risk,
             state: State { mode, coordinates },
-            pending,
-            order_keys,
-            commands,
-            command_effects,
-            order_priority,
-            next_priority,
+            execution,
             accrued_wealth,
             covariance,
             unnotified,
@@ -383,20 +365,26 @@ impl JointBranchMeasure {
                 .covariance
                 .extend(covariance.values.iter().map(|v| v.to_bits()));
         }
-        self.context_key.clear();
-        serde_json::to_writer(
-            &mut self.context_key,
-            &ExecutionKey {
-                path_risk,
-                pending: PendingKey(pending),
-                order_keys,
-                commands,
-                command_effects,
-                order_priority,
-                next_priority: *next_priority,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        // Repeated children that leave execution unchanged need neither a
+        // deep clone nor re-encoding of the execution key. Weak identity is
+        // ABA-safe and prevents in-place mutation of a cached allocation.
+        if self.keyed_execution.as_ptr() != Arc::as_ptr(execution) {
+            self.context_key.clear();
+            serde_json::to_writer(
+                &mut self.context_key,
+                &ExecutionKey {
+                    path_risk: &execution.path_risk,
+                    pending: PendingKey(&execution.pending),
+                    order_keys: &execution.order_keys,
+                    commands: &execution.commands,
+                    command_effects: &execution.command_effects,
+                    order_priority: &execution.order_priority,
+                    next_priority: execution.next_priority,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            self.keyed_execution = Arc::downgrade(execution);
+        }
 
         if let Some(group) = self.contexts.get_mut(&self.context_key) {
             // The key is lossless on validated path resources. JSON maps
@@ -454,7 +442,11 @@ impl JointBranchMeasure {
                 }
                 // Phase is the released age state. The timestamp is not read by
                 // the delivery operator, but retained for diagnostic serialization.
-                for (old, new) in existing.occurrence_times.iter_mut().zip(branch.pending) {
+                for (old, new) in existing
+                    .occurrence_times
+                    .iter_mut()
+                    .zip(&branch.execution.pending)
+                {
                     if new.occurred_at.total_cmp(old).is_lt() {
                         *old = new.occurred_at;
                     }
@@ -475,7 +467,12 @@ impl JointBranchMeasure {
             mass: branch.mass,
             theta: branch.theta,
             state: branch.state,
-            occurrence_times: branch.pending.iter().map(|p| p.occurred_at).collect(),
+            occurrence_times: branch
+                .execution
+                .pending
+                .iter()
+                .map(|p| p.occurred_at)
+                .collect(),
             accrued_wealth: branch.accrued_wealth,
             covariance: branch.covariance,
             unnotified: branch.unnotified,
@@ -484,15 +481,7 @@ impl JointBranchMeasure {
             .contexts
             .entry(self.context_key.clone())
             .or_insert_with(|| ConditionalGroup {
-                execution: ExecutionContext {
-                    path_risk: branch.path_risk,
-                    pending: branch.pending,
-                    order_keys: branch.order_keys,
-                    commands: branch.commands,
-                    command_effects: branch.command_effects,
-                    order_priority: branch.order_priority,
-                    next_priority: branch.next_priority,
-                },
+                execution: branch.execution,
                 atoms: BTreeMap::new(),
             });
         group.atoms.insert(self.physical_key.clone(), (atom, 0.0));
@@ -500,17 +489,143 @@ impl JointBranchMeasure {
         Ok(())
     }
 
-    pub(super) fn into_branches(self) -> Vec<JointBranch> {
-        let mut branches = Vec::with_capacity(self.len);
-        for group in self.contexts.into_values() {
-            branches.extend(
-                group
-                    .atoms
-                    .into_values()
-                    .map(|(atom, correction)| atom.into_branch(&group.execution, correction)),
-            );
+    pub(super) fn into_support(self) -> Vec<JointBranch> {
+        let mut support = Vec::with_capacity(self.len);
+        for ConditionalGroup { execution, atoms } in self.contexts.into_values() {
+            let mut clock_variants = BTreeMap::new();
+            for (atom, correction) in atoms.into_values() {
+                let context = if atom
+                    .occurrence_times
+                    .iter()
+                    .zip(&execution.pending)
+                    .all(|(a, p)| a.to_bits() == p.occurred_at.to_bits())
+                {
+                    Arc::clone(&execution)
+                } else {
+                    // The key ignores diagnostic clocks, but the persisted data
+                    // must not overwrite the history of an unrelated atom.
+                    let key = atom
+                        .occurrence_times
+                        .iter()
+                        .map(|time| time.to_bits())
+                        .collect::<Vec<_>>();
+                    Arc::clone(clock_variants.entry(key).or_insert_with(|| {
+                        let mut variant = (*execution).clone();
+                        for (p, time) in variant.pending.iter_mut().zip(&atom.occurrence_times) {
+                            p.occurred_at = *time;
+                        }
+                        Arc::new(variant)
+                    }))
+                };
+                support.push(atom.with_execution(context, correction));
+            }
         }
-        branches
+        support
+    }
+}
+
+/// Persist the same sparse support as a context table and indexed atoms.
+/// Context indexes are assigned by first use, never by allocation address.
+pub(super) mod wire_support {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error as _, ser::Error as _};
+    use std::collections::HashMap;
+
+    #[derive(Serialize)]
+    struct AtomRef<'a> {
+        mass: f64,
+        theta: &'a ThetaMeasure,
+        state: &'a State,
+        execution: usize,
+        accrued_wealth: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        covariance: &'a Option<BranchCovariance>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        unnotified: &'a Vec<UnnotifiedPublic>,
+    }
+
+    #[derive(Serialize)]
+    struct SupportRef<'a> {
+        contexts: Vec<&'a JointExecutionContext>,
+        atoms: Vec<AtomRef<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Support {
+        contexts: Vec<Arc<JointExecutionContext>>,
+        atoms: Vec<JointAtom<usize>>,
+    }
+
+    pub(in crate::joint::belief_qvi) fn serialize<S: Serializer>(
+        support: &[JointBranch],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut by_address = HashMap::new();
+        let mut by_content = HashMap::new();
+        let mut contexts = Vec::new();
+        let mut atoms = Vec::with_capacity(support.len());
+        for atom in support {
+            let address = Arc::as_ptr(&atom.execution);
+            let execution = if let Some(index) = by_address.get(&address) {
+                *index
+            } else {
+                // Content lookup makes checkpoint and fingerprint independent
+                // of whether equal contexts already share an allocation.
+                let key = serde_json::to_vec(&*atom.execution).map_err(S::Error::custom)?;
+                let index = *by_content.entry(key).or_insert_with(|| {
+                    let index = contexts.len();
+                    contexts.push(&*atom.execution);
+                    index
+                });
+                by_address.insert(address, index);
+                index
+            };
+            atoms.push(AtomRef {
+                mass: atom.mass,
+                theta: &atom.theta,
+                state: &atom.state,
+                execution,
+                accrued_wealth: atom.accrued_wealth,
+                covariance: &atom.covariance,
+                unnotified: &atom.unnotified,
+            });
+        }
+        SupportRef { contexts, atoms }.serialize(serializer)
+    }
+
+    pub(in crate::joint::belief_qvi) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<JointBranch>, D::Error> {
+        let Support { contexts, atoms } = Support::deserialize(deserializer)?;
+        let mut next = 0;
+        let mut support = Vec::with_capacity(atoms.len());
+        for atom in atoms {
+            if atom.execution > next {
+                return Err(D::Error::custom(
+                    "joint execution context is not ordered by first use",
+                ));
+            }
+            let execution = contexts.get(atom.execution).ok_or_else(|| {
+                D::Error::custom("joint atom references a missing execution context")
+            })?;
+            if atom.execution == next {
+                next += 1;
+            }
+            support.push(JointBranch {
+                mass: atom.mass,
+                theta: atom.theta,
+                state: atom.state,
+                execution: Arc::clone(execution),
+                accrued_wealth: atom.accrued_wealth,
+                covariance: atom.covariance,
+                unnotified: atom.unnotified,
+            });
+        }
+        if next != contexts.len() {
+            return Err(D::Error::custom("unused joint execution context"));
+        }
+        Ok(support)
     }
 }
 
@@ -522,7 +637,7 @@ pub(super) fn compact_joint_branches(
     for branch in branches.drain(..) {
         measure.insert(branch)?;
     }
-    *branches = measure.into_branches();
+    *branches = measure.into_support();
     Ok(())
 }
 
@@ -541,23 +656,25 @@ mod tests {
         JointBranch {
             mass: 0.5,
             theta,
-            path_risk: None,
             state,
-            pending: vec![PendingNotification {
-                event: 0,
-                phase: 1,
-                occurred_at: 1.0,
-                public_range: None,
-                public_received: false,
-                public_lost: false,
-                completion: None,
-                fills: vec![],
-            }],
-            order_keys: vec![],
-            commands: vec![],
-            command_effects: vec![],
-            order_priority: vec![],
-            next_priority: 0,
+            execution: Arc::new(JointExecutionContext {
+                path_risk: None,
+                pending: vec![PendingNotification {
+                    event: 0,
+                    phase: 1,
+                    occurred_at: 1.0,
+                    public_range: None,
+                    public_received: false,
+                    public_lost: false,
+                    completion: None,
+                    fills: vec![],
+                }],
+                order_keys: vec![],
+                commands: vec![],
+                command_effects: vec![],
+                order_priority: vec![],
+                next_priority: 0,
+            }),
             accrued_wealth: -7.0,
             covariance: None,
             unnotified: vec![],
@@ -574,7 +691,7 @@ mod tests {
             b.pending[0].occurred_at = s;
             measure.insert(b).unwrap();
         }
-        let branches = measure.into_branches();
+        let branches = measure.into_support();
         assert_eq!(branches.len(), 1);
         let b = &branches[0];
         assert_eq!(b.mass, 1.0);
@@ -595,7 +712,7 @@ mod tests {
         measure.insert(first).unwrap();
         measure.insert(second).unwrap();
         assert_eq!(measure.contexts.len(), 1);
-        let atoms = measure.into_branches();
+        let atoms = measure.into_support();
         assert_eq!(atoms.len(), 2);
         assert_eq!(atoms[0].state.coordinates[1], 0.0);
         assert_eq!(atoms[0].pending[0].occurred_at, 1.0);
@@ -627,7 +744,7 @@ mod tests {
         let mut measure = JointBranchMeasure::new(1);
         measure.insert(a).unwrap();
         assert!(qvi::compute_deadline(&measure.insert(b).unwrap_err()));
-        assert_eq!(measure.into_branches()[0].mass, 0.5);
+        assert_eq!(measure.into_support()[0].mass, 0.5);
     }
 
     #[test]
@@ -665,6 +782,6 @@ mod tests {
             assert!(error.contains("distinct posterior branches 2 exceed limit 1"));
         }
         measure.insert(a).unwrap();
-        assert_eq!(measure.into_branches()[0].mass, 1.0);
+        assert_eq!(measure.into_support()[0].mass, 1.0);
     }
 }

@@ -6,6 +6,7 @@ use super::{
     qvi::{self, Flow, Jump, State},
 };
 mod commands;
+mod conditional_cme;
 mod continuous_receipt;
 pub mod enclosure;
 mod evolution;
@@ -25,6 +26,7 @@ pub use unnotified::UnnotifiedPublic;
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2135,7 +2137,7 @@ pub struct JointOrderBinding {
     pub side: i8,
     pub price_atoms: Option<i64>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingFillLeg {
     pub order: JointOrderBinding,
@@ -2148,7 +2150,7 @@ pub struct PendingFillLeg {
     /// Historical query records whose stream notifications have not arrived.
     pub reconciliations: Vec<DeliveredFillLeg>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingCommandCompletion {
     pub order: JointOrderBinding,
@@ -2160,7 +2162,7 @@ pub struct PendingCommandCompletion {
     pub received: bool,
     pub lost: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingNotification {
     pub event: usize,
@@ -2188,23 +2190,33 @@ pub struct KnownTerminalClaim {
     pub accounted_atoms: i64,
 }
 
-/// Conditional theta/effect state times mass is one joint posterior. Physical
-/// inventory, price coordinates and risk resources remain branch-specific.
+/// The execution and risk variables shared by physically distinct atoms.
+/// Transitions copy on write; sharing never means sharing mutable order state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct JointBranch {
-    pub mass: f64,
-    /// Complete conditional theta measure; State posterior coordinates are diagnostic only.
-    pub theta: ThetaMeasure,
+pub struct JointExecutionContext {
     #[serde(deserialize_with = "required_joint_option")]
     pub path_risk: Option<crate::risk::PathRiskState>,
-    pub state: State,
     pub pending: Vec<PendingNotification>,
     pub order_keys: Vec<Option<JointOrderBinding>>,
     pub commands: Vec<JointCommandBinding>,
     pub command_effects: Vec<CommandEffect>,
     pub order_priority: Vec<Option<u64>>,
     pub next_priority: u64,
+}
+
+/// A physical atom carries a full conditional theta measure and a reference
+/// to its execution context. The wire support stores that context by index.
+pub type JointBranch = JointAtom<Arc<JointExecutionContext>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointAtom<C> {
+    pub mass: f64,
+    /// Complete conditional theta measure; State posterior coordinates are diagnostic only.
+    pub theta: ThetaMeasure,
+    pub state: State,
+    execution: C,
     pub accrued_wealth: f64,
     /// Conditional covariance of the linear-Gaussian coordinates, whose
     /// conditional mean is in `state.coordinates` (`gaussian`). None: every
@@ -2214,6 +2226,18 @@ pub struct JointBranch {
     /// Anonymous single-phase notifications still in flight, sorted by label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unnotified: Vec<UnnotifiedPublic>,
+}
+impl std::ops::Deref for JointBranch {
+    type Target = JointExecutionContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.execution
+    }
+}
+impl std::ops::DerefMut for JointBranch {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.execution)
+    }
 }
 fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     let probabilities = theta.probabilities()?;
@@ -2225,6 +2249,32 @@ fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     qvi::project_posterior_prefix(prefix)
 }
 impl JointBranch {
+    /// Construct the unit-mass atom for the initial account and execution state.
+    pub fn from_initial(
+        state: State,
+        theta: ThetaMeasure,
+        path_risk: Option<crate::risk::PathRiskState>,
+        execution: JointExecutionInitial,
+    ) -> Self {
+        Self {
+            mass: 1.0,
+            state,
+            theta,
+            execution: Arc::new(JointExecutionContext {
+                path_risk,
+                pending: Vec::new(),
+                order_keys: execution.order_keys,
+                commands: execution.commands,
+                command_effects: execution.command_effects,
+                order_priority: execution.order_priority,
+                next_priority: execution.next_priority,
+            }),
+            accrued_wealth: 0.0,
+            covariance: None,
+            unnotified: Vec::new(),
+        }
+    }
+
     pub fn set_theta(&mut self, theta: ThetaMeasure) -> Result<()> {
         project_theta(&mut self.state, &theta)?;
         self.theta = theta;
@@ -2239,6 +2289,7 @@ pub struct JointPosterior {
     pub known_commands: Vec<JointCommandBinding>,
     pub known_coordinates: Vec<f64>,
     pub time: f64,
+    #[serde(with = "posterior::wire_support")]
     pub branches: Vec<JointBranch>,
     pub consumed: Vec<ObservationIdentity>,
     pub confirmed_fills: Vec<DeliveredFillLeg>,
@@ -2899,21 +2950,12 @@ impl Model {
             known_commands: execution.commands.clone(),
             known_coordinates: state.coordinates.clone(),
             time,
-            branches: vec![JointBranch {
-                mass: 1.0,
-                theta,
-                path_risk: path_risk::initial(law, initial_risk)?,
+            branches: vec![JointBranch::from_initial(
                 state,
-                pending: vec![],
-                order_keys: execution.order_keys,
-                commands: execution.commands,
-                command_effects: execution.command_effects,
-                order_priority: execution.order_priority,
-                next_priority: execution.next_priority,
-                accrued_wealth: 0.0,
-                covariance: None,
-                unnotified: vec![],
-            }],
+                theta,
+                path_risk::initial(law, initial_risk)?,
+                execution,
+            )],
             consumed: vec![],
             confirmed_fills: vec![],
             received_fills: vec![],
@@ -3977,7 +4019,7 @@ impl Model {
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("silence", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, true, leg, &mut measure)?;
-        let mut result = prior.with_branches(measure.into_branches());
+        let mut result = prior.with_branches(measure.into_support());
         result.time = end;
         Ok(result)
     }
@@ -4003,7 +4045,7 @@ impl Model {
             &mut measure,
         )?;
         let escaped = measure.escaped();
-        let mut result = prior.with_branches(measure.into_branches());
+        let mut result = prior.with_branches(measure.into_support());
         result.time = end;
         Ok((result, escaped))
     }
@@ -4931,7 +4973,7 @@ impl Model {
                     if support.is_none() && escaped.upper > 0.0 {
                         *support = Some(JointSupportProjection::start(posterior)?);
                     }
-                    branches = measure.into_branches();
+                    branches = measure.into_support();
                     if let Some(projection) = support {
                         if branches.is_empty() {
                             return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
@@ -5186,7 +5228,7 @@ impl Model {
             )?;
             posterior.known_mode = known_mode;
             posterior.known_coordinates = known_execution.state.coordinates.clone();
-            posterior.known_commands = known_execution.commands;
+            posterior.known_commands = known_execution.commands.clone();
             for branch in &mut posterior.branches {
                 branch.apply_common_command_bundle(
                     self,
@@ -5327,7 +5369,7 @@ impl Model {
             sequence,
             &canonical_new_indices,
         )?;
-        posterior.known_commands = known_execution.commands;
+        posterior.known_commands = known_execution.commands.clone();
         for branch in &posterior.branches {
             for command in branch.commands.iter().filter(|c|matches!(&c.identity,JointCommandIdentity::Planned {sequence:seq,..} if *seq==sequence)) {
                 let known=posterior.known_commands.iter().find(|c|c.identity==command.identity).ok_or("physical intervention command absent from common action")?;
@@ -6548,16 +6590,31 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
-            let mut silent = self.model.joint_silent_step_with(
-                self.law,
-                &endpoint,
+            let (endpoint, mut silent, mut emissions) = if let Some(cme) = self.conditional_cme_step(
+                &survivor,
                 flow,
+                next_time,
                 step,
-                endpoint.time,
-                ContinuousLeg::AtEndpoint,
-            )?;
-            let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
+                conditional_cme::Coverage::FirstArrival,
+            )? {
+                let occupation = cme
+                    .occupation
+                    .ok_or("conditional CME has no first-arrival occupation")?;
+                let emissions = self.predicted_emissions(&occupation, flow, None)?;
+                (occupation, cme.survivor, emissions)
+            } else {
+                let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
+                let silent = self.model.joint_silent_step_with(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    step,
+                    endpoint.time,
+                    ContinuousLeg::AtEndpoint,
+                )?;
+                let emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
+                (endpoint, silent, emissions)
+            };
             let emitted_mass: f64 = emissions
                 .iter()
                 .flat_map(|(_, branches)| branches)
@@ -7146,9 +7203,13 @@ impl JointKernel<'_> {
                         path_delta =
                             path_delta.add(crate::risk::PathInterval::point(marked_delta))?;
                     }
-                    if let (Some(proof), Some(contract), Some(risk)) =
-                        (&proof, &self.law.path_risk, &mut candidate.path_risk)
+                    if let (Some(proof), Some(contract)) = (&proof, &self.law.path_risk)
+                        && candidate.execution.path_risk.is_some()
                     {
+                        let risk = Arc::make_mut(&mut candidate.execution)
+                            .path_risk
+                            .as_mut()
+                            .ok_or("joint enclosed segment has no path risk resources")?;
                         risk.advance_enclosed_segment(contract, proof)?;
                         // Bind the carried true-coordinate enclosure to the
                         // numerical branch representation that produced it.
@@ -7283,7 +7344,7 @@ impl JointKernel<'_> {
             if let Some(total) = escaped.as_deref_mut() {
                 *total = total.add(measure.escaped())?;
             }
-            let mut posterior = state.with_branches(measure.into_branches());
+            let mut posterior = state.with_branches(measure.into_support());
             for (axis, bits) in axes.iter().zip(&key) {
                 posterior.known_coordinates[*axis] = f64::from_bits(*bits);
             }
@@ -7306,6 +7367,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             "joint-source-theta-receipt-law-v17-affine-noise-mixture",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
+            conditional_cme::VERSION,
             self.model,
             self.law,
             self.propagation,
@@ -11453,7 +11515,7 @@ impl Model {
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("gap", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, false, leg, &mut measure)?;
-        let mut next = prior.with_branches(measure.into_branches());
+        let mut next = prior.with_branches(measure.into_support());
         next.time = end;
         Ok(next)
     }

@@ -306,43 +306,62 @@ impl JointKernel<'_> {
                 prior.time + next_elapsed
             };
             let mut continuous_escape = Interval::point(0.0);
-            let endpoint = self.latent_endpoint(
-                &posterior,
-                flow,
-                next_time,
-                dt,
-                support.is_some().then_some(&mut continuous_escape),
-            )?;
-            let (mut next, point_escape) = if support.is_some() {
-                self.model.bounded_joint_point_step(
-                    self.law,
-                    &endpoint,
+            let finite = if support.is_none_or(|projection| projection.is_complete()) {
+                self.conditional_cme_step(
+                    &posterior,
                     flow,
-                    dt,
                     next_time,
-                    !unobserved,
+                    dt,
+                    if unobserved {
+                        conditional_cme::Coverage::Missing
+                    } else {
+                        conditional_cme::Coverage::Observed
+                    },
                 )?
             } else {
-                let next = if unobserved {
-                    self.model.joint_unobserved_step_with(
+                None
+            };
+            let (mut next, point_escape) = if let Some(cme) = finite {
+                (cme.survivor, Interval::point(0.0))
+            } else {
+                let endpoint = self.latent_endpoint(
+                    &posterior,
+                    flow,
+                    next_time,
+                    dt,
+                    support.is_some().then_some(&mut continuous_escape),
+                )?;
+                if support.is_some() {
+                    self.model.bounded_joint_point_step(
                         self.law,
                         &endpoint,
                         flow,
                         dt,
                         next_time,
-                        ContinuousLeg::AtEndpoint,
+                        !unobserved,
                     )?
                 } else {
-                    self.model.joint_silent_step_with(
-                        self.law,
-                        &endpoint,
-                        flow,
-                        dt,
-                        next_time,
-                        ContinuousLeg::AtEndpoint,
-                    )?
-                };
-                (next, Interval::point(0.0))
+                    let next = if unobserved {
+                        self.model.joint_unobserved_step_with(
+                            self.law,
+                            &endpoint,
+                            flow,
+                            dt,
+                            next_time,
+                            ContinuousLeg::AtEndpoint,
+                        )?
+                    } else {
+                        self.model.joint_silent_step_with(
+                            self.law,
+                            &endpoint,
+                            flow,
+                            dt,
+                            next_time,
+                            ContinuousLeg::AtEndpoint,
+                        )?
+                    };
+                    (next, Interval::point(0.0))
+                }
             };
             let retained = represented_mass(&next.branches)?;
             // The missing continuous paths see a stochastic or killed point

@@ -3792,7 +3792,9 @@ pub fn joint_seed_from_state(
     mm_core::joint::belief_qvi::JointPosterior,
     Vec<CatalogState>,
 )> {
-    use mm_core::joint::belief_qvi::{JointBranch, JointPosterior, ThetaMeasure};
+    use mm_core::joint::belief_qvi::{
+        JointBranch, JointExecutionInitial, JointPosterior, ThetaMeasure,
+    };
     if state.orders.values().any(|o| !o.order.terminal)
         || state.commands.values().any(|c| {
             !matches!(
@@ -3874,36 +3876,34 @@ pub fn joint_seed_from_state(
         return Err("recorded position is not a whole number of lots".into());
     }
     let slots = 2 * request.levels;
-    let branch = JointBranch {
-        mass: 1.0,
-        theta: ThetaMeasure::new(priors)?,
-        path_risk: request
-            .joint
-            .as_ref()
-            .and_then(|j| j.path_risk.as_ref())
-            .map(|contract| {
-                mm_core::joint::qvi_runtime::root_path_risk(
-                    contract,
-                    state,
-                    time,
-                    state.ledger.position,
-                )
-            })
-            .transpose()?,
-        state: State {
+    let path_risk = request
+        .joint
+        .as_ref()
+        .and_then(|j| j.path_risk.as_ref())
+        .map(|contract| {
+            mm_core::joint::qvi_runtime::root_path_risk(
+                contract,
+                state,
+                time,
+                state.ledger.position,
+            )
+        })
+        .transpose()?;
+    let branch = JointBranch::from_initial(
+        State {
             mode: 0,
             coordinates: coordinates.clone(),
         },
-        pending: vec![],
-        order_keys: vec![None; slots],
-        commands: vec![],
-        command_effects: vec![],
-        order_priority: vec![None; slots],
-        next_priority: 0,
-        accrued_wealth: 0.0,
-        covariance: None,
-        unnotified: vec![],
-    };
+        ThetaMeasure::new(priors)?,
+        path_risk,
+        JointExecutionInitial {
+            order_keys: vec![None; slots],
+            commands: vec![],
+            command_effects: vec![],
+            order_priority: vec![None; slots],
+            next_priority: 0,
+        },
+    );
     let seed = JointPosterior {
         known_mode: 0,
         known_order_keys: vec![None; slots],
