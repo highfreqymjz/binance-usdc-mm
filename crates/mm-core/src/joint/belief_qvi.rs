@@ -7269,7 +7269,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v47-marked-accrued-wealth",
+            "joint-source-theta-receipt-law-v48-global-physical-rate-enclosure",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

@@ -19,6 +19,52 @@ pub enum FieldEnclosure {
     Unknown(UnknownField),
 }
 
+/// Domain for an unresolved physical destination. Only the source theta is
+/// fixed: no mesh end, Gaussian mean or last observed price bounds the path.
+pub(super) struct GlobalPhysicalDomain {
+    coordinates: Vec<Interval>,
+    unbounded: Vec<usize>,
+    theta_prefix: usize,
+    selected: Option<usize>,
+}
+
+impl GlobalPhysicalDomain {
+    pub(super) fn new(model: &super::Model) -> Self {
+        let theta_prefix = model.hidden_states - 1;
+        Self {
+            coordinates: vec![Interval::point(0.0); model.dimension],
+            unbounded: (theta_prefix..model.dimension).collect(),
+            theta_prefix,
+            selected: None,
+        }
+    }
+
+    pub(super) fn select(&mut self, theta: usize) {
+        if let Some(i) = self.selected.take() {
+            self.coordinates[i] = Interval::point(0.0);
+        }
+        self.selected = (theta < self.theta_prefix).then_some(theta);
+        if let Some(i) = self.selected {
+            self.coordinates[i] = Interval::point(1.0);
+        }
+    }
+
+    pub(super) fn range(&self, field: &Affine) -> Option<Interval> {
+        match field
+            .enclose_with_unbounded_axes(&self.coordinates, &self.unbounded)
+            .ok()?
+        {
+            FieldEnclosure::Known(v) => Some(v),
+            FieldEnclosure::Unknown(_) => None,
+        }
+    }
+
+    pub(super) fn rate_cap(&self, field: &Affine) -> Option<Interval> {
+        let v = self.range(field)?;
+        (v.lower >= 0.0).then_some(Interval::point(v.upper))
+    }
+}
+
 /// exp(x) for a nonnegative binary endpoint up to 700. Range reduction is
 /// interval arithmetic; the positive Taylor tail is bounded by its next term
 /// times a geometric majorant. No libm accuracy assumption enters the bound.

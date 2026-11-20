@@ -796,9 +796,7 @@ impl JointKernel<'_> {
         label: &str,
         payload: &[(usize, f64)],
     ) -> Option<Interval> {
-        let prefix = self.model.hidden_states - 1;
-        let axes: Vec<_> = (prefix..self.model.dimension).collect();
-        let mut coords = vec![Interval::point(0.0); self.model.dimension];
+        let mut domain = enclosure::GlobalPhysicalDomain::new(self.model);
         let mut range: Option<Interval> = None;
         for (mode, spec) in self.model.modes.iter().enumerate() {
             let f = spec.flows.iter().find(|f| f.id == flow)?;
@@ -814,9 +812,7 @@ impl JointKernel<'_> {
                         .any(|(_, e)| e.flow == flow && e.label == m.label)
             }) {
                 for (i, row) in mark.wealth.iter().enumerate() {
-                    if i < prefix {
-                        coords[i] = Interval::point(1.0);
-                    }
+                    domain.select(i);
                     for (j, wealth) in row.iter().enumerate() {
                         let rate = &mark.kernel[i][j];
                         if rate.intercept == 0.0
@@ -825,18 +821,11 @@ impl JointKernel<'_> {
                         {
                             continue;
                         }
-                        let enclosure::FieldEnclosure::Known(v) =
-                            wealth.enclose_with_unbounded_axes(&coords, &axes).ok()?
-                        else {
-                            return None;
-                        };
+                        let v = domain.range(wealth)?;
                         range = Some(range.map_or(v, |r| Interval {
                             lower: r.lower.min(v.lower),
                             upper: r.upper.max(v.upper),
                         }));
-                    }
-                    if i < prefix {
-                        coords[i] = Interval::point(0.0);
                     }
                 }
             }
@@ -847,10 +836,8 @@ impl JointKernel<'_> {
     /// A physical event is counted once before its delivery phases; activation
     /// and phase transitions have zero reward. Ignoring guards only increases
     /// this bound. The continuous inventory-price integral is separate.
-    pub(super) fn global_abs_reward_rate(&self, flow: &str) -> Option<Interval> {
-        let prefix = self.model.hidden_states - 1;
-        let axes: Vec<_> = (prefix..self.model.dimension).collect();
-        let mut point = vec![Interval::point(0.0); self.model.dimension];
+    pub(crate) fn global_abs_reward_rate(&self, flow: &str) -> Option<Interval> {
+        let mut domain = enclosure::GlobalPhysicalDomain::new(self.model);
         let mut bound = 0.0_f64;
         for (mode, spec) in self.model.modes.iter().enumerate() {
             let f = spec.flows.iter().find(|f| f.id == flow)?;
@@ -858,27 +845,17 @@ impl JointKernel<'_> {
                 return None;
             }
             for i in 0..self.model.hidden_states {
-                if i < prefix {
-                    point[i] = Interval::point(1.0);
-                }
-                let range =
-                    |field: &Affine| match field.enclose_with_unbounded_axes(&point, &axes).ok()? {
-                        enclosure::FieldEnclosure::Known(v) => Some(v),
-                        _ => None,
-                    };
+                domain.select(i);
                 let abs = |v: Interval| Interval::point(v.lower.abs().max(v.upper.abs()));
-                let mut row = abs(range(&f.wealth_rate[i])?);
+                let mut row = abs(domain.range(&f.wealth_rate[i])?);
                 let mut edge = |rate: &Affine, reward: &Affine| -> Option<()> {
-                    let cost = range(reward).map(abs);
+                    let cost = domain.range(reward).map(abs);
                     if cost == Some(Interval::point(0.0)) {
                         return Some(());
                     }
-                    let r = range(rate)?;
-                    if r.lower < 0.0 {
-                        return None;
-                    }
+                    let r = domain.rate_cap(rate)?;
                     if r.upper > 0.0 {
-                        row = row.add(Interval::point(r.upper).mul(cost?).ok()?).ok()?;
+                        row = row.add(r.mul(cost?).ok()?).ok()?;
                     }
                     Some(())
                 };
@@ -894,9 +871,6 @@ impl JointKernel<'_> {
                     }
                 }
                 bound = bound.max(row.upper);
-                if i < prefix {
-                    point[i] = Interval::point(0.0);
-                }
             }
         }
         Some(Interval::point(bound))
@@ -905,7 +879,8 @@ impl JointKernel<'_> {
     /// Bound the compensator of slot births even outside the enumerated graph.
     /// Ignore enabling guards; phase changes, activation and notification
     /// delivery cannot create new physical fill legs or terminal claims.
-    pub(super) fn global_delivery_slot_birth_rate(&self, flow: &str) -> Option<Interval> {
+    pub(crate) fn global_delivery_slot_birth_rate(&self, flow: &str) -> Option<Interval> {
+        let mut domain = enclosure::GlobalPhysicalDomain::new(self.model);
         let mut cap = 0.0_f64;
         for (mode, model) in self.model.modes.iter().enumerate() {
             let f = model.flows.iter().find(|f| f.id == flow)?;
@@ -913,6 +888,7 @@ impl JointKernel<'_> {
                 return None;
             }
             for i in 0..self.model.hidden_states {
+                domain.select(i);
                 let mut row = Interval::point(0.0);
                 for (_, e) in self.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
                     let slots = u32::try_from(
@@ -927,15 +903,10 @@ impl JointKernel<'_> {
                     }
                     let mark = f.observations.iter().find(|m| m.label == e.label)?;
                     for r in &mark.kernel[i] {
-                        if !r.nonlinear.is_empty()
-                            || r.coefficients.iter().any(|&c| c != 0.0)
-                            || r.intercept < 0.0
-                        {
-                            return None;
-                        }
                         row = row
                             .add(
-                                Interval::point(r.intercept)
+                                domain
+                                    .rate_cap(r)?
                                     .mul(Interval::point(f64::from(slots)))
                                     .ok()?,
                             )

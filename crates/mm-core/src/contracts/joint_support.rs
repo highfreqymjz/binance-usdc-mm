@@ -1,5 +1,16 @@
 //! Offline inspection of the active, compiled generator. Bounds on a field
 //! inside the declared box are not bounds on paths leaving that box.
+//!
+//! For each mode and pure source theta, let b_e count the notification slots
+//! created by physical edge e. Its predictable birth rate is sum(q_e b_e).
+//! Bounding each enabled rate on the whole physical space, including disabled
+//! edges in the sum, then maximizing over rows bounds that rate after escape.
+//! Integrating a finite cap for a nonexplosive leg bounds expected births,
+//! not a pathwise count ceiling. Likewise sum(q_e |w_e|) + |running reward|
+//! bounds pre-receipt reward variation in expectation, excluding mark P&L.
+//! For a capped logistic price feature the global range may be finite even
+//! with Gaussian price support. Positive linear exposure to unbounded Hawkes
+//! memory does not acquire a cap from the finite mesh or subcriticality.
 use super::{ModelRelease, SupportDomain};
 use crate::Result;
 use crate::joint::{
@@ -29,9 +40,14 @@ pub struct ReleasedJointSupport<'a> {
     pub simplex_prefix: usize,
     field_box: Vec<Interval>,
     pub flows_by_mode: Vec<Vec<&'a str>>,
+    /// All physical coordinates unbounded, all catalog modes and source theta.
+    /// These are pointwise compensator caps, not error estimates or a claim
+    /// of nonexplosion. Null means that the production bound was unavailable.
+    pub escape_rate_caps: BTreeMap<&'a str, EscapeRateCaps>,
     pub truncated_axes: &'a [usize],
     pub physical_and_delivery_law: &'a JointLaw,
     pub mark_wealth: Option<&'a JointMarkWealth>,
+    pub disposal_policy: Option<&'a crate::joint::qvi_runtime::JointExitContract>,
     pub risk_budgets: &'a [RiskBudget],
     pub initial_risk_resources: &'a [f64],
     pub observation_schema: &'a crate::observation::Schema,
@@ -39,6 +55,14 @@ pub struct ReleasedJointSupport<'a> {
     pub observation_map: JointObservationMap,
     pub time_origin_ns: u64,
     pub initial_flow: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EscapeRateCaps {
+    pub delivery_slot_births_per_second: Option<f64>,
+    /// Running cash and hidden physical jump variation; excludes continuous
+    /// inventory mark-to-market, the selected receipt itself, and disposal.
+    pub absolute_pre_receipt_reward_per_second: Option<f64>,
 }
 
 /// Structural classification of a public batch in a mode/flow. A declared
@@ -187,6 +211,25 @@ impl ModelRelease {
             };
             field_box.push(cell);
         }
+        let kernel = a.joint_kernel(&a.joint);
+        let flows_by_mode: Vec<Vec<&str>> = m
+            .modes
+            .iter()
+            .map(|mode| mode.flows.iter().map(|f| f.id.as_str()).collect())
+            .collect();
+        let mut escape_rate_caps = BTreeMap::new();
+        for &flow in flows_by_mode.iter().flatten() {
+            escape_rate_caps
+                .entry(flow)
+                .or_insert_with(|| EscapeRateCaps {
+                    delivery_slot_births_per_second: kernel
+                        .global_delivery_slot_birth_rate(flow)
+                        .map(|v| v.upper),
+                    absolute_pre_receipt_reward_per_second: kernel
+                        .global_abs_reward_rate(flow)
+                        .map(|v| v.upper),
+                });
+        }
         Ok(ReleasedJointSupport {
             release: self,
             release_fingerprint: fingerprint(self)?,
@@ -200,18 +243,16 @@ impl ModelRelease {
             simplex_prefix: prefix,
             field_box,
             truncated_axes: &m.truncated_axes,
-            flows_by_mode: m
-                .modes
-                .iter()
-                .map(|mode| mode.flows.iter().map(|f| f.id.as_str()).collect())
-                .collect(),
+            flows_by_mode,
+            escape_rate_caps,
             physical_and_delivery_law: &a.joint.law,
             mark_wealth: a.joint.mark_wealth.as_ref(),
+            disposal_policy: a.joint.exit.as_ref(),
             risk_budgets: &m.risk_budgets,
             initial_risk_resources: &self.risk_resources,
             observation_schema: &self.observation_schema,
             batch_labels: &self.batch_labels,
-            observation_map: a.joint_kernel(&a.joint).observation,
+            observation_map: kernel.observation,
             time_origin_ns: a.time_origin_ns,
             initial_flow: &self.initial_flow,
         })

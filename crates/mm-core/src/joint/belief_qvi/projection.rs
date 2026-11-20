@@ -898,24 +898,23 @@ impl JointSupportProjection {
             }
             JointObservation::Other { label, .. } => {
                 let mut upper = 0.0_f64;
+                let mut domain = enclosure::GlobalPhysicalDomain::new(model);
                 for mode in &model.modes {
                     for spec in mode.flows.iter().filter(|f| f.id == flow) {
                         for theta in 0..model.hidden_states {
+                            domain.select(theta);
                             let mut sum = Interval::point(0.0);
                             for mark in spec.observations.iter().filter(|m| {
                                 observed_joint_label(&m.label) == observed_joint_label(label)
                             }) {
                                 for rate in &mark.kernel[theta] {
-                                    if rate.intercept < 0.0
-                                        || !rate.nonlinear.is_empty()
-                                        || rate
-                                            .coefficients
-                                            .iter()
-                                            .any(|coefficient| *coefficient != 0.0)
-                                    {
+                                    let Some(cap) = domain.rate_cap(rate) else {
                                         return Ok(None);
-                                    }
-                                    sum = sum.add(Interval::point(rate.intercept))?;
+                                    };
+                                    let Ok(next) = sum.add(cap) else {
+                                        return Ok(None);
+                                    };
+                                    sum = next;
                                 }
                             }
                             upper = upper.max(sum.upper);
