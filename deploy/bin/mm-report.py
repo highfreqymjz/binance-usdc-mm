@@ -62,7 +62,138 @@ def size(paths):
     return sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
 
 
-def runlog_summary(directory):
+def _millis(values, key):
+    value = values.get(key)
+    return round(value / 1e6, 3) if isinstance(value, (int, float)) else None
+
+
+def latency_summary(events):
+    """Summarize every latency histogram without presenting sparse data as a pass."""
+    out = {}
+    for event in events:
+        reason = event.get("reason")
+        values = event.get("values")
+        if not isinstance(reason, str) or not reason.startswith("latency_") or not isinstance(values, dict):
+            continue
+        item = out.setdefault(reason, {"windows": 0, "records": 0})
+        item["windows"] += 1
+        item["records"] += int(values.get("count", 0) or 0)
+        for source, target in (("p50_ns", "p50_ms"), ("p95_ns", "p95_ms"),
+                               ("p99_ns", "p99_ms"), ("p999_ns", "p999_ms"),
+                               ("max_ns", "max_ms")):
+            converted = _millis(values, source)
+            if converted is not None:
+                item[target] = max(item.get(target, 0), converted)
+        if values.get("quantiles_are_bucket_upper_bounds"):
+            item["quantiles_are_bucket_upper_bounds"] = True
+    return out
+
+
+def operational_summary(events):
+    """Aggregate the separated event, decision, proposal, send and fill counters."""
+    fields = ("events", "decisions", "proposals", "compute_deadlines", "sends", "fills")
+    totals = dict.fromkeys(fields, 0)
+    windows = 0
+    for event in events:
+        if event.get("reason") != "operational_rates" or not isinstance(event.get("values"), dict):
+            continue
+        windows += 1
+        for field in fields:
+            totals[field] += int(event["values"].get(field, 0) or 0)
+    totals["windows"] = windows
+    return totals
+
+
+def compute_deadline_reasons(events):
+    """Keep only explicit runlog evidence for why a ComputeDeadline occurred."""
+    reasons = collections.Counter()
+    for event in events:
+        text = " ".join(str(event.get(key, "")) for key in ("reason", "detail"))
+        compact = re.sub(r"[^a-z]", "", text.lower())
+        if "computedeadline" not in compact and "computeddeadline" not in compact:
+            continue
+        reasons[event.get("detail") or event.get("reason") or "unspecified"] += 1
+    return dict(sorted(reasons.items()))
+
+
+def ingress_batch_summary(events):
+    batches = records = 0
+    maximum = 0
+    windows = 0
+    for event in events:
+        if event.get("reason") != "ingress_batch" or not isinstance(event.get("values"), dict):
+            continue
+        values = event["values"]
+        windows += 1
+        batches += int(values.get("batches", 0) or 0)
+        records += int(values.get("records", 0) or 0)
+        maximum = max(maximum, int(values.get("max", 0) or 0))
+    return {
+        "windows": windows,
+        "batches": batches,
+        "records": records,
+        "max_batch_records_lower_bound": maximum,
+    }
+
+
+def joint_coverage(status):
+    coverage = status.get("joint_frame_coverage") if isinstance(status, dict) else None
+    if not isinstance(coverage, dict):
+        return None
+    routes = coverage.get("routes")
+    routes = routes if isinstance(routes, dict) else {}
+    route_total = sum(int(value or 0) for value in routes.values())
+    other_fields = ("completed_without_route", "no_new_likelihood", "rejected",
+                    "unavailable", "without_joint_input")
+    total = route_total + sum(int(coverage.get(field, 0) or 0) for field in other_fields)
+    route_share = {
+        route: {
+            "count": int(count or 0),
+            "share_of_all_frames": round((int(count or 0) / total) if total else 0.0, 6),
+            "share_of_routed_frames": round((int(count or 0) / route_total) if route_total else 0.0, 6),
+        }
+        for route, count in sorted(routes.items())
+    }
+    return {
+        "artifact_sha256": coverage.get("artifact_sha256"),
+        "kernel_version": coverage.get("kernel_version"),
+        "routes": route_share,
+        "route_total": route_total,
+        "total_frames": total,
+        "unrouted": {field: int(coverage.get(field, 0) or 0) for field in other_fields},
+    }
+
+
+def runtime_summary(run, status, last_report, events):
+    rates = operational_summary(events)
+    report = last_report if isinstance(last_report, dict) else {}
+    unknown = status.get("unknown_model_errors") if isinstance(status, dict) else None
+    unknown = unknown if isinstance(unknown, list) else []
+    return {
+        "joint_frame_coverage": joint_coverage(status),
+        "unknown_model_errors": unknown,
+        "model_fault": status.get("model_fault") if isinstance(status, dict) else None,
+        "model_unavailable": status.get("model_unavailable") if isinstance(status, dict) else None,
+        "operational_rates": rates,
+        "compute_deadline_reasons": compute_deadline_reasons(events),
+        "ingress_batch": ingress_batch_summary(events),
+        "latency": latency_summary(events),
+        "peak_rss_bytes": report.get("peak_rss_bytes"),
+        "maximum_ingress_lag_ns": report.get("maximum_ingress_lag_ns"),
+        "shed_records": report.get("shed_records"),
+        "decision_shadow_no_send": report.get("decision_shadow_no_send"),
+        "send_fill_zero": (
+            rates["windows"] > 0
+            and report.get("decision_shadow_no_send") is True
+            and rates["sends"] == 0
+            and rates["fills"] == 0
+        ),
+        "status_file": os.path.join(run, "status.json"),
+        "status_available": bool(status),
+    }
+
+
+def load_runlog(directory):
     files = sorted(glob.glob(os.path.join(directory, "runlog-*.ndjson")))
     events, truncated = [], 0
     for f in files:
@@ -71,6 +202,11 @@ def runlog_summary(directory):
             e["_file"] = f
         events += ev
         truncated += bad
+    return files, events, truncated
+
+
+def runlog_summary(directory, loaded=None):
+    files, events, truncated = loaded or load_runlog(directory)
     reason = collections.Counter(e.get("reason") for e in events)
     by = collections.Counter("%s/%s" % (e.get("category"), e.get("reason")) for e in events)
     disconnects = collections.Counter(
@@ -96,6 +232,10 @@ def runlog_summary(directory):
                        if k.startswith("wal/") and not k.endswith("/core_checkpoint")},
         "counts": dict(sorted(by.items())),
     }
+    out["operational_rates"] = operational_summary(events)
+    out["compute_deadline_reasons"] = compute_deadline_reasons(events)
+    out["ingress_batch"] = ingress_batch_summary(events)
+    out["latency"] = latency_summary(events)
     lag = [e for e in events if e.get("reason") == "latency_ingress_lag" and isinstance(e.get("values"), dict)]
     if lag:
         n = sum(e["values"].get("count", 0) for e in lag)
@@ -186,6 +326,9 @@ def verdict(s):
         reasons.append("alert %s x%d" % (k, v))
     last = s.get("last_report") or {}
     if last:
+        model = last.get("model")
+        if isinstance(model, str) and (model.startswith("ModelUnavailable") or model.startswith("ModelFault")):
+            reasons.append(model)
         if last.get("clean_shutdown") is False:
             reasons.append("last run did not stop cleanly")
         if last.get("shed_records"):
@@ -202,6 +345,13 @@ def verdict(s):
     gaps = (ev.get("book") or {}).get("gaps")
     if gaps:
         reasons.append("book sequence gaps %d" % gaps)
+    runtime = s.get("runtime") or {}
+    if not runtime.get("status_available"):
+        reasons.append("status.json unavailable")
+    if runtime.get("joint_frame_coverage") is None:
+        reasons.append("JointFrameCoverage unavailable")
+    if not runtime.get("send_fill_zero"):
+        reasons.append("Send=0/Fill=0 Shadow evidence incomplete")
     return {"status": "attention" if reasons else "healthy", "reasons": reasons}
 
 
@@ -234,6 +384,30 @@ def markdown(s):
                   "每秒记录数中位数 %s、最大 %s。" % (lag["records"], lag["mean_ms"], lag["window_p99_ms_median"],
                                            lag["window_p99_ms_max"], lag["max_ms"], lag["records_per_s_median"],
                                            lag["records_per_s_max"])]
+    runtime = s.get("runtime") or {}
+    rates = runtime.get("operational_rates") or {}
+    lines += ["", "## Joint / QVI", "", "| 项 | 值 |", "|---|---|",
+              "| JointFrameCoverage | %s |" % json.dumps(runtime.get("joint_frame_coverage"), ensure_ascii=False),
+              "| decisions | %s |" % rates.get("decisions", 0),
+              "| proposals | %s |" % rates.get("proposals", 0),
+              "| ComputeDeadline | %s |" % rates.get("compute_deadlines", 0),
+              "| ComputeDeadline 原因 | %s |" % json.dumps(runtime.get("compute_deadline_reasons", {}), ensure_ascii=False),
+              "| Unknown 原因 | %s |" % json.dumps(runtime.get("unknown_model_errors", []), ensure_ascii=False),
+              "| ingress batch | %s |" % json.dumps(runtime.get("ingress_batch", {}), ensure_ascii=False),
+              "| Send | %s |" % rates.get("sends", 0),
+              "| Fill | %s |" % rates.get("fills", 0),
+              "| Send=0 且 Fill=0 | %s |" % runtime.get("send_fill_zero"),
+              "| Shadow no-send 标记 | %s |" % runtime.get("decision_shadow_no_send"),
+              "| Peak RSS bytes | %s |" % runtime.get("peak_rss_bytes"),
+              "| maximum ingress lag ns | %s |" % runtime.get("maximum_ingress_lag_ns"),
+              "| shed_records | %s |" % runtime.get("shed_records")]
+    latency = runtime.get("latency") or {}
+    if latency:
+        lines += ["", "### 各阶段延迟", "", "| 阶段 | 样本 | P99.9 ms | 最大 ms |", "|---|---:|---:|---:|"]
+        for stage, values in sorted(latency.items()):
+            lines.append("| %s | %s | %s | %s |" % (
+                stage, values.get("records", 0), values.get("p999_ms"), values.get("max_ms")))
+        lines.append("分位数是 log2 直方图桶上界。样本不足时不据此宣称 P99.9 达标。")
     w = s["storage"]
     lines += ["", "## 存储", "", "| 项 | 字节 |", "|---|---|"]
     lines += ["| %s | %s |" % (k, "{:,}".format(v)) for k, v in w.items()]
@@ -267,6 +441,7 @@ def main(argv=None):
         print("mm-report: %s is not a directory" % run, file=sys.stderr)
         return 1
     config = read_json(os.path.join(run, "config.json"), {}) or {}
+    status = read_json(os.path.join(run, "status.json"), {}) or {}
     contract = ((config.get("binding") or {}).get("contract") or {}).get("identity") or {}
     ident = {
         "venue": (config.get("binding") or {}).get("venue", "unknown"),
@@ -279,12 +454,15 @@ def main(argv=None):
     out = os.path.abspath(a.out or "mm-report-%s-%s" % (os.path.basename(run), stamp))
     alerts, bad_alerts = read_lines(alerts_file)
     unexpected = [x for x in alerts if not (x.get("kind") == "halt" and x.get("reason") in EXPECTED_HALTS)]
+    runlog_events = load_runlog(runlog_dir)
     s = {
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "run": dict(ident, directory=run, private=config.get("private"),
                     execution=config.get("execution") is not None),
-        "runlog": runlog_summary(runlog_dir),
+        "runlog": runlog_summary(runlog_dir, runlog_events),
         "storage": storage(run, config),
+        "runtime": runtime_summary(run, status, read_json(os.path.join(run, "report.json")),
+                                    runlog_events[1]),
         "alerts": {
             "count": len(alerts),
             "unreadable_lines": bad_alerts,
