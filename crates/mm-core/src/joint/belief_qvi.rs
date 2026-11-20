@@ -4924,6 +4924,26 @@ impl Model {
             if matches!(proof.evidence, projection::FspEvidence::Mark { .. }) {
                 transition.operator_error.transition =
                     Some(proof.posterior_tv_upper(&transition.posterior)?);
+                // The reported split-grid posterior and the interval FSP can
+                // retain different reset destinations. Do not overwrite the
+                // former's tail bound with a smaller bound for the latter.
+                let omitted = proof
+                    .omitted_weight
+                    .div_positive(proof.normalizer)?
+                    .upper
+                    .min(1.0);
+                transition.operator_error.escaped_tail = transition
+                    .operator_error
+                    .escaped_tail
+                    .map(|p| p.max(omitted));
+                transition.operator_error.wealth_tail = proof.omitted_abs_wealth.and_then(|v| {
+                    Interval::point(v)
+                        .div_positive(proof.normalizer)
+                        .ok()?
+                        .mul(Interval::point(2.0))
+                        .ok()
+                        .map(|w| w.upper)
+                });
             }
         }
         // Compare the full packet density on this leg, not its intensity
@@ -7234,7 +7254,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v42-reverting-barrier",
+            "joint-source-theta-receipt-law-v43-marked-reset-projection",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

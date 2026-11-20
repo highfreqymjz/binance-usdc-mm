@@ -242,6 +242,9 @@ impl ConditionalCmeFsp {
         let zero = Interval::point(0.0);
         let mut retained = zero;
         let mut selected = zero;
+        let mut overflow = zero;
+        let mut overflow_abs = Some(zero);
+        let mut overflow_slots = Some(zero);
         let mut atoms = BTreeMap::<Vec<u8>, ConditionalCmeState>::new();
         let mut record = |next: JointBranch, mut density: Interval| -> Result<()> {
             // A nonnegative rate times path mass may round below zero at the lower endpoint.
@@ -254,11 +257,28 @@ impl ConditionalCmeFsp {
             if let Some(atom) = atoms.get_mut(&id) {
                 atom.mass = atom.mass.add(density)?;
                 atom.mass.lower = atom.mass.lower.max(0.0);
-            } else {
-                if atoms.len() >= kernel.law.maximum_branches {
-                    return Err("marked posterior sufficient-state capacity exceeded".into());
-                }
+            } else if atoms.len() < kernel.law.maximum_branches {
                 atoms.insert(id, ConditionalCmeState::from_branch(next, density));
+            } else {
+                // This receipt happened. Its reset destination is outside the
+                // output projection, but its density still counts in evidence.
+                overflow = overflow.add(density)?;
+                overflow_abs = overflow_abs.and_then(|w| {
+                    if next.wealth_is_mean {
+                        return None;
+                    }
+                    let abs = next
+                        .accrued_wealth_bounds
+                        .lower
+                        .abs()
+                        .max(next.accrued_wealth_bounds.upper.abs());
+                    w.add(density.mul(Interval::point(abs)).ok()?).ok()
+                });
+                overflow_slots = overflow_slots.and_then(|n| {
+                    let slots = i128::try_from(next.delivery_slot_ceiling()?).ok()?;
+                    n.add(density.mul(crate::risk::integer_interval(slots)).ok()?)
+                        .ok()
+                });
             }
             selected = selected.add(density)?;
             Ok(())
@@ -368,6 +388,16 @@ impl ConditionalCmeFsp {
         if density.lower <= 0.0 || retained.lower <= 0.0 {
             return Err("no positive lower bound on marked CME evidence".into());
         }
+        // Source escape and reset overflow describe disjoint paths. The latter
+        // is already in `selected`: add it only to the omitted-state ledger.
+        let combine_moment = |source: Option<f64>, reset: Option<Interval>| {
+            let source = if omitted.upper == 0.0 {
+                zero
+            } else {
+                Interval::point(source?)
+            };
+            Some(source.add(reset?).ok()?.upper)
+        };
         let proof = projection::FilteredFspEnclosure {
             evidence: projection::FspEvidence::Mark {
                 label: label.to_owned(),
@@ -376,20 +406,12 @@ impl ConditionalCmeFsp {
             },
             continuation_anchor: None,
             normalizer: density,
-            omitted_delivery_slots: if omitted.upper == 0.0 {
-                Some(0.0)
-            } else {
-                delivery_slots
-            },
-            omitted_abs_wealth: if omitted.upper == 0.0 {
-                Some(0.0)
-            } else {
-                abs_wealth
-            },
+            omitted_delivery_slots: combine_moment(delivery_slots, overflow_slots),
+            omitted_abs_wealth: combine_moment(abs_wealth, overflow_abs),
             retained: atoms.into_values().collect(),
             omitted_weight: Interval {
                 lower: 0.0,
-                upper: omitted.upper,
+                upper: omitted.add(overflow)?.upper,
             },
         };
         proof.validate()?;
