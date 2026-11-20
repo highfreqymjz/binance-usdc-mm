@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v15";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v16";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -80,7 +80,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v12",
+            "joint-rooted-window-v13",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -351,7 +351,8 @@ fn finite_decision(
     let point = |v: Interval| 0.5 * v.lower + 0.5 * v.upper;
     let root = proof.root_value();
     let feedback_complete = proof.feedback_scope_complete()
-        && super::continuation_bound::core_has_no_exit_targets(state);
+        && super::continuation_bound::core_has_no_exit_targets(state, now_ns)
+        && state.check_joint_support_for_control().is_ok();
     let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointFiniteResidual,
         candidates
@@ -636,7 +637,19 @@ pub(super) fn decision(
         safe_root.map(|safe| safe.value.to_bits()),
         safe_root.and_then(|safe| safe.error.map(f64::to_bits)),
     ))?;
-    let safe_upper = super::continuation_bound::flat_safe_upper(&policy.exit(), state, &rooted)?;
+    let flat =
+        super::continuation_bound::flat_policy_bounds(&policy.exit(), state, &rooted, now_ns)?;
+    let live_flow_value = flat
+        .as_ref()
+        .filter(|bound| {
+            bound.covers_live_wait
+                && matches!(choice, qvi::Choice::Wait(_))
+                && plan.commands.is_empty()
+                && information.mode == rooted.known_mode
+                && information.coordinates == rooted.known_coordinates
+                && rooted.known_coordinates == posterior.known_coordinates
+        })
+        .map(|bound| bound.value);
     let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,
         root.actions
@@ -644,12 +657,12 @@ pub(super) fn decision(
             .map(|action| qvi::DecisionCandidateBound {
                 key: action.id.clone(),
                 estimate: Some(action.restricted.as_ref().map_or(action.value, |safe| safe.value)),
-                upper: None,
+                upper: live_flow_value.map(|v| v.upper),
                 selectable: selectable.contains(action.id.as_str()),
             })
             .collect(),
         Some(chosen.id.clone()),
-        None,
+        live_flow_value.map(|v| v.lower),
         vec![
             format!("root action diagnostics use Core prefixes, request-budget observations and fixed-T continuation. Selection exclusions: {}", rejection_reasons.join(" | ")),
             "no counterfactual decision-to-durable-attempt law is released; forecast Prepared states do not start venue hazards without an attempt, and their estimates are not evidence of post-send wealth or risk".into(),
@@ -663,6 +676,7 @@ pub(super) fn decision(
             ),
             "numerical cuts require a same-K continuation through T/g. Each cut still requires a separate same-policy path-risk proof".into(),
             "the solver has no verified full lawful-action cover or omitted-action Q upper bound".into(),
+            format!("command-free live feedback envelope through fixed T/g: {live_flow_value:?}; includes arbitrary predictable flow switches and stopped accrual"),
             scope.evidence(),
             "successor actions are model-local; no-new-risk root actions use the restricted continuation, and neither graph certifies live reoptimization".into(),
             format!(
@@ -674,8 +688,8 @@ pub(super) fn decision(
         ),
         ],
     )?;
-    if let Some(upper) = safe_upper {
-        error_report = error_report.with_safe_policy_upper(upper)?;
+    if let Some(bound) = flat {
+        error_report = error_report.with_safe_policy_upper(bound.value.upper)?;
     }
     let hash = controller::fingerprint(&(hash, &error_report))?;
     Ok((

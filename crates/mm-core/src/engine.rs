@@ -1384,7 +1384,7 @@ impl State {
         }
         Ok(false)
     }
-    fn reconciled(&self, now: u64) -> Result<&AccountHealth> {
+    pub(crate) fn reconciled(&self, now: u64) -> Result<&AccountHealth> {
         let health = self
             .health
             .as_ref()

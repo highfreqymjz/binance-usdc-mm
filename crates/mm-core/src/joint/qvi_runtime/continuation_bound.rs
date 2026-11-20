@@ -9,7 +9,7 @@ use super::{
 };
 use crate::Result;
 use crate::engine::CommandStatus;
-use crate::joint::belief_qvi::Affine;
+use crate::joint::belief_qvi::{Affine, FlowSpec, Nonlinear};
 use qvi::cell_enclosure::Interval;
 
 /// Enclose both the represented model endpoint and the absolute mandate T.
@@ -49,9 +49,19 @@ pub(super) fn leaf(
     policy.validate_state(time, state)?;
     let artifact = policy.artifact;
     let interval = if time < artifact.joint.options.end {
-        match residual::operating_continuation(artifact, time, state)? {
-            Some(envelope) => Some(envelope),
-            None => flat_flow_envelope(policy, state, PolicyClass::All)?,
+        match residual::operating_continuation(artifact, time, state) {
+            Ok(Some(envelope)) => Some(envelope),
+            Ok(None) => flat_flow_envelope(policy, state, PolicyClass::All)?.map(|v| v.value),
+            Err(reason) if reason == qvi::COMPUTE_DEADLINE => {
+                // The structural bound does not enumerate the finite graph.
+                // Preserve the deadline when this independent proof also fails.
+                Some(
+                    flat_flow_envelope(policy, state, PolicyClass::All)?
+                        .ok_or(reason)?
+                        .value,
+                )
+            }
+            Err(reason) => return Err(reason),
         }
     } else if policy.resolved(state)? {
         return Ok(Some(policy.terminal(time, state)?));
@@ -65,9 +75,17 @@ pub(super) fn leaf(
 
 /// Check the authoritative side of a command-free policy closure. A flat
 /// modeled posterior alone cannot rule out Core protection and venue sweeps.
-pub(super) fn core_has_no_exit_targets(core: &EngineState) -> bool {
+pub(super) fn core_has_no_exit_targets(core: &EngineState, now_ns: u64) -> bool {
+    let Ok(health) = core.reconciled(now_ns) else {
+        return false;
+    };
     core.position_confirmed
         && core.ledger.position == 0
+        && now_ns < health.private_valid_until_ns
+        && core
+            .venue_sweep
+            .algo_checked_ns
+            .is_some_and(|t| health.observed_ns <= t && t <= now_ns)
         && core.venue_sweep.open_algo_orders == Some(0)
         && core.orders.values().all(|order| order.order.terminal)
         && core.commands.values().all(|intent| {
@@ -84,42 +102,144 @@ enum PolicyClass {
     NoNewRisk,
 }
 
-pub(super) fn flat_safe_upper(
+pub(super) struct FlatFlowEnvelope {
+    pub(super) value: Interval,
+    /// Every reachable mode is command-free and every held flow remains
+    /// defined after any observation, even before the scheduler can react.
+    pub(super) covers_live_wait: bool,
+}
+
+pub(super) fn flat_policy_bounds(
     policy: &JointExitPolicy<'_>,
     core: &EngineState,
     state: &JointPosterior,
-) -> Result<Option<f64>> {
-    if !core_has_no_exit_targets(core) {
+    now_ns: u64,
+) -> Result<Option<FlatFlowEnvelope>> {
+    if !core_has_no_exit_targets(core, now_ns) || core.check_joint_support_for_control().is_err() {
         return Ok(None);
     }
     policy.validate_state(state.time, state)?;
-    Ok(flat_flow_envelope(policy, state, PolicyClass::NoNewRisk)?.map(|v| v.upper))
+    flat_flow_envelope(policy, state, PolicyClass::NoNewRisk)
 }
 
-/// On this invariant component no event transfers wealth and g has no claim
-/// to dispose of. Integrate the extrema of the running reward across all
-/// reachable modes, hidden states and flows. This is a pathwise inequality;
-/// conditioning, continuous diffusion and adaptive reviews require no mesh.
-/// A pre-T unrestricted cut may NOT omit a reachable risk-adding impulse.
+/// A global bound, independent of all continuous coordinates. Sigmoid of
+/// an affine real argument stays in [0,1]; no finite diffusion box is assumed.
+fn global(field: &Affine) -> Result<Option<Interval>> {
+    if field.coefficients.iter().any(|&x| x != 0.0) {
+        return Ok(None);
+    }
+    let mut value = Interval::point(field.intercept);
+    value.validate()?;
+    for term in &field.nonlinear {
+        let Nonlinear::Logistic { weight, field } = term else {
+            return Ok(None);
+        };
+        if !field.nonlinear.is_empty() {
+            return Ok(None);
+        }
+        value = value.add(
+            Interval {
+                lower: 0.0,
+                upper: 1.0,
+            }
+            .mul(Interval::point(*weight))?,
+        )?;
+    }
+    Ok(Some(value))
+}
+
+/// Compensate only ordinary intensity rows. Enabled-mark guards may thin a
+/// row to zero; a scheduled receipt instead uses a categorical mass and must
+/// never be multiplied by an intensity. A zero wealth leg needs no rate cap.
+fn flow_reward_rate(flow: &FlowSpec, hidden: usize) -> Result<Option<Interval>> {
+    let zero = Interval::point(0.0);
+    let Some(mut row) = global(&flow.wealth_rate[hidden])? else {
+        return Ok(None);
+    };
+    let mut add = |rate: &Affine, wealth: &Affine, guarded: bool| -> Result<bool> {
+        let reward = global(wealth)?;
+        if reward == Some(zero) {
+            return Ok(true);
+        }
+        let Some(rate) = global(rate)? else {
+            return Ok(false);
+        };
+        if rate == zero {
+            return Ok(true);
+        }
+        let Some(reward) = reward else {
+            return Ok(false);
+        };
+        if rate.lower < 0.0 {
+            return Ok(false);
+        }
+        let mut leg = rate.mul(reward)?;
+        if guarded {
+            leg.lower = leg.lower.min(0.0);
+            leg.upper = leg.upper.max(0.0);
+        }
+        row = row.add(leg)?;
+        Ok(true)
+    };
+    for (j, rate) in flow.hidden_rates[hidden].iter().enumerate() {
+        if j != hidden && !add(rate, &flow.hidden_wealth[hidden][j], false)? {
+            return Ok(None);
+        }
+    }
+    for mark in &flow.observations {
+        for (rate, wealth) in mark.kernel[hidden].iter().zip(&mark.wealth[hidden]) {
+            if !add(rate, wealth, true)? {
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(schedule) = &flow.scheduled {
+        for mark in &schedule.observations {
+            for wealth in &mark.wealth[hidden] {
+                if global(wealth)? != Some(zero) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(row))
+}
+
+/// Bounded compensators of wealth-bearing transitions on an invariant flat
+/// component. Integrating the extrema covers adaptive, observation-dependent
+/// flow changes through fixed T. This is an expectation bound, not path risk.
 fn flat_flow_envelope(
     policy: &JointExitPolicy<'_>,
     state: &JointPosterior,
     class: PolicyClass,
-) -> Result<Option<Interval>> {
+) -> Result<Option<FlatFlowEnvelope>> {
     if !policy.resolved(state)? {
         return Ok(None);
     }
     let kernel = &policy.kernel;
-    let constant = |field: &Affine| {
-        field.nonlinear.is_empty()
-            && field.coefficients.iter().all(|&x| x == 0.0)
-            && field.intercept.is_finite()
+    let flows = |mode: usize| {
+        kernel.model.modes[mode]
+            .flows
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
     };
-    let zero = |field: &Affine| constant(field) && field.intercept == 0.0;
+    let root_flows = flows(state.known_mode);
+    let mut covers_live_wait = root_flows.contains(policy.artifact.baseline_action.as_str());
     // Include a stopped/no-accrual interval conservatively.
     let mut rates = Interval::point(0.0);
     let mut work = vec![state.known_mode];
     work.extend(state.branches.iter().map(|branch| branch.state.mode));
+    if matches!(class, PolicyClass::NoNewRisk) {
+        // Reconciliation can rebind the known execution catalog mode without
+        // a modeled physical jump. Include every possible flat catalog mode
+        // when claiming a bound for the actual Core feedback class.
+        for mode in 0..kernel.model.modes.len() {
+            if policy.flat_mode(mode)? {
+                work.push(mode);
+            }
+        }
+    }
     let mut visited = std::collections::BTreeSet::new();
     while let Some(mode) = work.pop() {
         if !visited.insert(mode) {
@@ -134,6 +254,7 @@ fn flat_flow_envelope(
         // The only other intervention kinds are Post and Amend. Their plans
         // add risk and are outside this policy class. Reject any released
         // intervention lacking this classification or its concrete commands.
+        covers_live_wait &= spec.interventions.is_empty() && flows(mode) == root_flows;
         for action in &spec.interventions {
             if matches!(class, PolicyClass::All)
                 || !matches!(policy.artifact.action_command_counts(mode, &action.id), Ok((_, n)) if n > 0)
@@ -151,31 +272,26 @@ fn flat_flow_envelope(
             return Ok(None);
         }
         for flow in &spec.flows {
-            if !flow.hidden_wealth.iter().flatten().all(zero) {
-                return Ok(None);
-            }
-            for field in &flow.wealth_rate {
-                if !constant(field) {
+            for hidden in 0..kernel.model.hidden_states {
+                let Some(row) = flow_reward_rate(flow, hidden)? else {
                     return Ok(None);
-                }
-                rates.lower = rates.lower.min(field.intercept);
-                rates.upper = rates.upper.max(field.intercept);
+                };
+                rates.lower = rates.lower.min(row.lower);
+                rates.upper = rates.upper.max(row.upper);
             }
             for event in flow.observations.iter().chain(
                 flow.scheduled
                     .iter()
                     .flat_map(|schedule| &schedule.observations),
             ) {
-                if !event.wealth.iter().flatten().all(zero) {
-                    return Ok(None);
-                }
                 work.push(event.reset.mode);
             }
         }
     }
     // Mark wealth has a zero physical inventory coefficient. At T the same
     // disposal rule stops immediately because there is no physical claim.
-    Ok(Some(
-        rates.mul(remaining_seconds(policy.artifact, state.time)?)?,
-    ))
+    Ok(Some(FlatFlowEnvelope {
+        value: rates.mul(remaining_seconds(policy.artifact, state.time)?)?,
+        covers_live_wait,
+    }))
 }
