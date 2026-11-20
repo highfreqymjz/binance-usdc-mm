@@ -45,6 +45,9 @@ pub(super) struct ConditionalStep {
 
 pub(super) struct ConditionalArrival {
     pub survivor: JointPosterior,
+    /// L1 bound for the joint survivor and integrated marked-arrival measure.
+    /// This is local to this CME cell and excludes upstream and Bellman error.
+    pub numerical_error: f64,
     /// Integrated marked arrival masses, in probability units.
     pub emissions: Vec<(String, Vec<JointBranch>)>,
 }
@@ -243,6 +246,7 @@ impl JointKernel<'_> {
         let emissions = self.predicted_emissions(&occupancy, flow, None)?;
         Ok(Some(ConditionalArrival {
             survivor: endpoint,
+            numerical_error: local_error.upper,
             emissions,
         }))
     }

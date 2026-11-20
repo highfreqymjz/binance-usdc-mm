@@ -5483,6 +5483,11 @@ pub struct JointKernel<'a> {
     pub observation: JointObservationMap,
     pub mark_wealth: Option<&'a JointMarkWealth>,
 }
+struct FirstArrivalRaw {
+    outcomes: Vec<(String, JointPosterior)>,
+    numerical_error: Option<f64>,
+}
+
 /// One actual observable transition of a fully observed finite generator.
 /// Reward is incremental wealth on this transition, in the model's money unit.
 pub struct FiniteJointRate {
@@ -6199,6 +6204,7 @@ impl JointKernel<'_> {
                 reward,
             }],
             local_error: None,
+            first_arrival_numerical_error: None,
         }
     }
     /// Check availability in the current observable mode and its physical
@@ -6268,8 +6274,9 @@ impl JointKernel<'_> {
         dt: f64,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
         let before = joint_wealth(state);
+        let raw = self.wait_action_raw_with_error(state, flow, dt)?;
         let mut outcomes = Vec::new();
-        for (_, mut posterior) in self.wait_action_raw(state, flow, dt)? {
+        for (_, mut posterior) in raw.outcomes {
             let probability = normalize_joint(&mut posterior)?;
             self.model.validate_joint(self.law, &posterior)?;
             let reward = joint_wealth(&posterior) - before;
@@ -6301,8 +6308,19 @@ impl JointKernel<'_> {
             id: flow.into(),
             outcomes,
             local_error,
+            first_arrival_numerical_error: raw.numerical_error,
         })
     }
+    #[cfg(test)]
+    fn wait_action_raw(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        dt: f64,
+    ) -> Result<Vec<(String, JointPosterior)>> {
+        Ok(self.wait_action_raw_with_error(state, flow, dt)?.outcomes)
+    }
+
     /// First local arrival of the same killed hybrid law used by filtering.
     /// Only silent mass advances to the next quadrature bin; an emitted path
     /// stops immediately and can never receive another event in this action.
@@ -6313,13 +6331,13 @@ impl JointKernel<'_> {
     /// continuous/point cell and its marked complement. Bins follow the
     /// released mesh without shortening the review. Endpoint representatives
     /// provide no general continuation or projection error bound.
-    /// Raw subprobability masses are retained for alpha extraction.
-    fn wait_action_raw(
+    /// Raw outcomes retain subprobability masses before action normalization.
+    fn wait_action_raw_with_error(
         &self,
         state: &JointPosterior,
         flow: &str,
         dt: f64,
-    ) -> Result<Vec<(String, JointPosterior)>> {
+    ) -> Result<FirstArrivalRaw> {
         let mesh = self.first_arrival_mesh(state, flow, dt)?;
         self.wait_action_raw_on_mesh(state, flow, dt, &mesh)
     }
@@ -6400,7 +6418,9 @@ impl JointKernel<'_> {
         flow: &str,
         dt: f64,
         mesh: &[f64],
-    ) -> Result<Vec<(String, JointPosterior)>> {
+    ) -> Result<FirstArrivalRaw> {
+        use qvi::cell_enclosure::Interval;
+
         if !dt.is_finite()
             || dt <= 0.0
             || !self.propagation.maximum_step.is_finite()
@@ -6423,7 +6443,10 @@ impl JointKernel<'_> {
         let mut survivor = state.clone();
         let mut survival_mass = 1.0;
         let mut elapsed = 0.0;
-        let mut outcomes = Vec::new();
+        let mut raw = FirstArrivalRaw {
+            outcomes: Vec::new(),
+            numerical_error: Some(0.0),
+        };
         for step in mesh.iter().copied() {
             if !step.is_finite() || step <= 0.0 || elapsed >= dt {
                 return Err("invalid frozen first-arrival mesh".into());
@@ -6442,6 +6465,20 @@ impl JointKernel<'_> {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
             let cell = self.stopped_cell(&survivor, flow, next_time, step)?;
+            // Weight each local contribution by the nominal incoming mass.
+            // Missing or unrepresentable diagnostics leave the wait row intact.
+            raw.numerical_error = raw
+                .numerical_error
+                .zip(cell.first_arrival_numerical_error)
+                .and_then(|(total, local)| {
+                    if !local.is_finite() || local < 0.0 {
+                        return None;
+                    }
+                    let weighted = Interval::point(survival_mass)
+                        .mul(Interval::point(local))
+                        .ok()?;
+                    Some(Interval::point(total).add(weighted).ok()?.upper)
+                });
             let mut silent = cell.survivor;
             let mut emissions = cell.emissions;
             let emitted_mass: f64 = emissions
@@ -6467,12 +6504,13 @@ impl JointKernel<'_> {
                     branch.mass = positive_product(branch.mass, survival_mass)?;
                 }
             }
-            outcomes.extend(self.project_first_arrival(&cell.representative, flow, emissions)?);
-            if outcomes.len() > self.law.maximum_observations {
+            raw.outcomes
+                .extend(self.project_first_arrival(&cell.representative, flow, emissions)?);
+            if raw.outcomes.len() > self.law.maximum_observations {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
             if silent_mass == 0.0 {
-                return Ok(outcomes);
+                return Ok(raw);
             }
             survival_mass = positive_product(survival_mass, silent_mass)?;
             self.model.validate_joint(self.law, &silent)?;
@@ -6486,11 +6524,12 @@ impl JointKernel<'_> {
             branch.mass = positive_product(branch.mass, survival_mass)?;
         }
         let silent = vec![("silent".to_string(), std::mem::take(&mut survivor.branches))];
-        outcomes.extend(self.project_first_arrival(&survivor, flow, silent)?);
-        if outcomes.len() > self.law.maximum_observations {
+        raw.outcomes
+            .extend(self.project_first_arrival(&survivor, flow, silent)?);
+        if raw.outcomes.len() > self.law.maximum_observations {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
-        Ok(outcomes)
+        Ok(raw)
     }
     fn project_first_arrival(
         &self,

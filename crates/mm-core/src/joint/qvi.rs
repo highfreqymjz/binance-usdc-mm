@@ -134,6 +134,10 @@ pub struct SparseAction<S> {
     /// include both optimized and fixed-policy continuations for the bounds
     /// exposed by the sparse solver. Missing proof is represented by None.
     pub local_error: Option<f64>,
+    /// Sum of local first-arrival CME L1 bounds weighted by nominal survivor
+    /// masses, before reweighting error, observation projection and valuation.
+    /// None means a bound is unavailable or the diagnostic is inapplicable.
+    pub first_arrival_numerical_error: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SparseOptions {
@@ -155,6 +159,10 @@ pub struct SparseActionValue {
     /// while certification of the recorded policy uses only its own edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_error: Option<f64>,
+    /// In-memory diagnostics from the source action. Numeric certificates and
+    /// policy identities continue to use only the serialized Bellman values.
+    #[serde(skip)]
+    pub first_arrival_numerical_error: Option<f64>,
     /// This action followed by the same graph's no-new-risk policy.
     /// A model-domain value, not an executable lower or an all-safe upper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,6 +655,7 @@ impl SparseActionAccumulator {
             lower,
             upper,
             policy_error: self.policy_error,
+            first_arrival_numerical_error: None,
             restricted: None,
             maximum_expected_reviews: self.reviews,
             successors: self.successors,
@@ -837,6 +846,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let Some(outcome) = current.action.outcomes.get(current.outcome) else {
                 let evaluated = frame.current.take().ok_or("missing sparse action")?;
                 let mut value = evaluated.accumulation.finish(evaluated.action.id)?;
+                value.first_arrival_numerical_error = evaluated.action.first_arrival_numerical_error;
                 value.restricted = evaluated.restricted;
                 frame.values.push(value);
                 stack.push(frame);
@@ -2192,6 +2202,7 @@ mod tests {
                         reward,
                     }],
                     local_error,
+                    first_arrival_numerical_error: None,
                 };
                 Ok(if *state == 0 {
                     vec![action("post", 0.0, Some(0.0))]
@@ -2602,6 +2613,7 @@ mod sparse_bellman_invariants {
                 Ok(vec![SparseAction {
                     id: "advance".into(),
                     local_error: Some(0.0),
+                    first_arrival_numerical_error: None,
                     outcomes: vec![SparseOutcome {
                         probability: 1.0,
                         duration: if *state == 0 { 0.0 } else { 1.0 },
@@ -2641,6 +2653,7 @@ mod sparse_bellman_invariants {
                     reward: 0.0,
                 }],
                 local_error: Some(0.0),
+                first_arrival_numerical_error: None,
             }])
         }
     }
@@ -2698,6 +2711,7 @@ mod sparse_bellman_invariants {
             let one = |id: &str, reward| SparseAction {
                 id: id.into(),
                 local_error: Some(0.0),
+                first_arrival_numerical_error: None,
                 outcomes: vec![SparseOutcome {
                     probability: 1.0,
                     duration: remaining,
@@ -2733,6 +2747,7 @@ mod sparse_bellman_invariants {
                     id: "wait".into(),
                     outcomes,
                     local_error: Some(0.1),
+                    first_arrival_numerical_error: None,
                 }]);
             }
             if self.constrained {
@@ -2836,6 +2851,7 @@ mod sparse_bellman_invariants {
                 Ok(vec![SparseAction {
                     id: "review".into(),
                     local_error: Some(0.0),
+                    first_arrival_numerical_error: None,
                     outcomes: match state {
                         // The shared suffix is first cached through a short path.
                         0 => vec![outcome(0.5, 2.0, 2), outcome(0.5, 1.0, 1)],
@@ -2948,6 +2964,7 @@ mod sparse_bellman_invariants {
                 Ok(vec![SparseAction {
                     id: "review".into(),
                     local_error: Some(0.0),
+                    first_arrival_numerical_error: None,
                     outcomes,
                 }])
             }

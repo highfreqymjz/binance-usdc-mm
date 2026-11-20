@@ -26,6 +26,9 @@ pub(super) struct StoppedCell {
     pub representative: JointPosterior,
     pub survivor: JointPosterior,
     pub emissions: Vec<(String, Vec<JointBranch>)>,
+    /// Local first-arrival CME numerical bound. None means the hybrid path
+    /// supplied no corresponding proof.
+    pub first_arrival_numerical_error: Option<f64>,
 }
 
 /// Encloses the exact sum of the *stored binary64* atom masses, before
@@ -291,6 +294,7 @@ impl JointKernel<'_> {
                 representative: cme.survivor.with_branches(Vec::new()),
                 survivor: cme.survivor,
                 emissions: cme.emissions,
+                first_arrival_numerical_error: Some(cme.numerical_error),
             });
         }
         let cell = self.split_hybrid_cell(prior, flow, end, dt, Coverage::Observed, false)?;
@@ -304,6 +308,7 @@ impl JointKernel<'_> {
             representative: cell.endpoint,
             survivor: cell.survivor,
             emissions,
+            first_arrival_numerical_error: None,
         })
     }
 

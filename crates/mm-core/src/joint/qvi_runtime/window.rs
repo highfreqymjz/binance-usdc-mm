@@ -655,13 +655,25 @@ pub(super) fn decision(
     };
     let plan = scope.plan(information.mode, chosen_base)?.clone();
     let mut flow_values = Vec::new();
+    let mut first_arrival_known = 0;
+    let mut first_arrival_unknown = 0;
+    let mut first_arrival_max: Option<f64> = None;
     for action in &root.actions {
-        if is_flow(&action.id)?
-            && let Some(restricted) = &action.restricted
-        {
+        if !is_flow(&action.id)? {
+            continue;
+        }
+        if let Some(restricted) = &action.restricted {
             flow_values.push(restricted.value);
         }
+        if let Some(error) = action.first_arrival_numerical_error {
+            first_arrival_known += 1;
+            first_arrival_max = Some(first_arrival_max.map_or(error, |upper| upper.max(error)));
+        } else {
+            first_arrival_unknown += 1;
+        }
     }
+    let first_arrival_max =
+        first_arrival_max.map_or_else(|| "Unknown".into(), |upper| format!("{upper:e}"));
     let continuation_value = flow_values
         .into_iter()
         .max_by(f64::total_cmp)
@@ -739,6 +751,9 @@ pub(super) fn decision(
             format!("root action diagnostics use Core prefixes, request-budget observations, fixed-T continuation and graph-local path screens; selection exclusions: {}", rejection_reasons.join(" | ")),
             "no counterfactual decision-to-durable-attempt law is released; forecast Prepared states do not start venue hazards without an attempt, and their estimates are not evidence of post-send wealth or risk".into(),
             format!("finite reoptimization envelope: {finite_status}"),
+            format!(
+                "root waits: nominal-survival-weighted local first-arrival CME L1 contribution bounded for {first_arrival_known}, Unknown for {first_arrival_unknown}; maximum known bound {first_arrival_max}. Excludes survivor reweighting, mesh timing, observation projection, and Bellman continuation error"
+            ),
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
