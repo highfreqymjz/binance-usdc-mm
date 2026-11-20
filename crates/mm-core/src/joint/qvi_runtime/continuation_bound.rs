@@ -52,7 +52,7 @@ pub(super) fn leaf(
         match residual::operating_continuation(artifact, time, state) {
             Ok(Some(envelope)) => Some(envelope),
             Ok(None) => flat_flow_envelope(policy, state, PolicyClass::All)?.map(|v| v.value),
-            Err(reason) if reason == qvi::COMPUTE_DEADLINE => {
+            Err(reason) if qvi::compute_deadline(&reason) => {
                 // The structural bound does not enumerate the finite graph.
                 // Preserve the deadline when this independent proof also fails.
                 Some(
@@ -285,6 +285,12 @@ fn flat_flow_envelope(
                 work.push(event.reset.mode);
             }
         }
+    }
+    // Reward-free events still need a global existence proof. Check all
+    // reachable flows together so future observation-dependent reviews share
+    // the same memory/count domination through the fixed endpoint.
+    if !kernel.nonexplosive_flow_closure(state, &visited)? {
+        return Ok(None);
     }
     // Mark wealth has a zero physical inventory coefficient. At T the same
     // disposal rule stops immediately because there is no physical claim.

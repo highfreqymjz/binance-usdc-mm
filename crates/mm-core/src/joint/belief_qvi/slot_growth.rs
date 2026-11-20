@@ -8,10 +8,16 @@ use std::collections::BTreeSet;
 /// change the baseline and destination probabilities on the SAME path.
 fn rate(field: &Affine, axes: &mut BTreeSet<usize>) -> Result<(I, I)> {
     let z = I::point(0.0);
-    if field.intercept < 0.0 || field.coefficients.iter().any(|&x| x != 0.0) {
-        return Err("unbounded affine physical birth field".into());
+    if field.intercept < 0.0 || field.coefficients.iter().any(|&x| x < 0.0) {
+        return Err("no nonnegative affine memory growth envelope".into());
     }
     let (mut a, mut b) = (I::point(field.intercept), z);
+    for (axis, &coefficient) in field.coefficients.iter().enumerate() {
+        if coefficient != 0.0 {
+            axes.insert(axis);
+            b = b.add(I::point(coefficient))?;
+        }
+    }
     for term in &field.nonlinear {
         let (c, d) = match term {
             Nonlinear::Queue { .. } => (I::point(1.0), z),
@@ -186,5 +192,101 @@ impl SlotGrowth {
             .mul(I::point(f64::from(self.slots)))?
             .upper;
         Ok(I { lower: 0.0, upper })
+    }
+}
+
+impl JointKernel<'_> {
+    /// Sufficient global existence check for predictable switching among the
+    /// supplied modes and all their flows. Initial Gaussian coordinates may
+    /// be unbounded. Only the Hawkes memory must have anchored finite support.
+    ///
+    /// All event rates are dominated by a+b*M. Noiseless contracting memory
+    /// satisfies M(t) <= M(0)+J*N(t), uniformly across switching. Localization
+    /// and Gronwall then give finite expected counts on every finite horizon.
+    /// Between those finitely many affine resets, affine drift and constant
+    /// diffusion have a global solution. No finite release box is used here.
+    pub(crate) fn nonexplosive_flow_closure(
+        &self,
+        state: &JointPosterior,
+        modes: &BTreeSet<usize>,
+    ) -> Result<bool> {
+        let mut axes = BTreeSet::new();
+        let constant =
+            |f: &Affine| f.nonlinear.is_empty() && f.coefficients.iter().all(|&c| c == 0.0);
+        let zero = |f: &Affine| constant(f) && f.intercept == 0.0;
+        for &mode in modes {
+            let spec = self.model.modes.get(mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+            for flow in &spec.flows {
+                // Scheduled clocks under arbitrary switching require a separate
+                // lower bound on successive clock times.
+                if flow.scheduled.is_some()
+                    || flow.drift.iter().any(|f| !f.nonlinear.is_empty())
+                    || flow
+                        .variance
+                        .iter()
+                        .any(|f| !constant(f) || f.intercept < 0.0)
+                    || flow
+                        .factors
+                        .iter()
+                        .any(|f| !constant(&f.variance) || f.variance.intercept < 0.0)
+                {
+                    return Ok(false);
+                }
+                for (hidden, row) in flow.hidden_rates.iter().enumerate() {
+                    for (next, field) in row.iter().enumerate() {
+                        if hidden != next && rate(field, &mut axes).is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                for mark in &flow.observations {
+                    for field in mark.kernel.iter().flatten() {
+                        if rate(field, &mut axes).is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        for &h in &axes {
+            if state.branches.iter().any(|branch| {
+                branch.state.coordinates[h] < 0.0
+                    || branch
+                        .covariance
+                        .as_ref()
+                        .is_some_and(|p| p.variance(h) != 0.0)
+            }) {
+                return Ok(false);
+            }
+            for &mode in modes {
+                for flow in &self.model.modes[mode].flows {
+                    let drift = &flow.drift[h];
+                    if h < self.model.hidden_states - 1
+                        || drift.intercept != 0.0
+                        || !drift.own_axis_slope(h).is_some_and(|slope| slope <= 0.0)
+                        || !zero(&flow.variance[h])
+                        || flow
+                            .factors
+                            .iter()
+                            .any(|f| f.loadings[h] != 0.0 && !zero(&f.variance))
+                    {
+                        return Ok(false);
+                    }
+                    for mark in &flow.observations {
+                        let reset = &mark.reset;
+                        if !(0.0..=1.0).contains(&reset.scale[h])
+                            || reset.shift[h] < 0.0
+                            || reset
+                                .couplings
+                                .get(h)
+                                .is_some_and(|row| row.iter().any(|&c| c != 0.0))
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 }
