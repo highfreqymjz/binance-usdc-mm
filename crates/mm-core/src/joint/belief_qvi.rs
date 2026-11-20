@@ -4904,14 +4904,32 @@ impl Model {
         }
         self.validate_joint(law, &transition.posterior)?;
         transition.expected_wealth = joint_wealth(&transition.posterior);
-        if let Some(proof) = &transition.operator_error.filtered_fsp
-            && let Some(mean) = proof.accrued_wealth_interval()?
-        {
-            let delta = mean.sub(qvi::cell_enclosure::Interval::point(
-                transition.expected_wealth,
-            ))?;
-            transition.operator_error.expected_wealth_error =
-                Some(delta.lower.abs().max(delta.upper.abs()));
+        if let Some(proof) = &transition.operator_error.filtered_fsp {
+            use qvi::cell_enclosure::Interval;
+            if let Some(mean) = proof.accrued_wealth_interval()? {
+                let delta = mean.sub(Interval::point(transition.expected_wealth))?;
+                transition.operator_error.expected_wealth_error =
+                    Some(delta.lower.abs().max(delta.upper.abs()));
+            }
+            if matches!(proof.evidence, projection::FspEvidence::Mark { .. }) {
+                transition.operator_error.transition =
+                    Some(proof.posterior_tv_upper(&transition.posterior)?);
+                // normalizer is the joint density, not the hazard conditional
+                // on having survived. The reported log score includes silence.
+                match enclosure::exp_endpoint(transition.log_likelihood)
+                    .and_then(|reported| proof.normalizer.sub(reported))
+                {
+                    Ok(d) => {
+                        transition.operator_error.marked_density_error_per_second =
+                            Some(d.lower.abs().max(d.upper.abs()))
+                    }
+                    Err(reason) => {
+                        transition.operator_error = transition
+                            .operator_error
+                            .with_unknown_reason(format!("marked density error: {reason}"))
+                    }
+                }
+            }
         }
         transition.operator_error = transition
             .operator_error
@@ -7204,7 +7222,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v39-conditional-account-boundary",
+            "joint-source-theta-receipt-law-v40-marked-posterior-overlap",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

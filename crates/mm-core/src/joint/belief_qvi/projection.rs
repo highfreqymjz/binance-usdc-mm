@@ -121,17 +121,67 @@ impl FilteredFspEnclosure {
     /// First moment of accrued wealth for this very same filtered law. This
     /// does not bound a quantile, an exit payoff or a future feedback policy.
     pub fn accrued_wealth_interval(&self) -> Result<Option<Interval>> {
-        let Some(tail) = self.omitted_abs_wealth else {
-            return Ok(None);
-        };
-        let value = self.retained.iter().try_fold(
+        Self::integrate_wealth(
+            &self.retained,
+            self.normalizer,
+            self.omitted_weight,
+            self.omitted_abs_wealth,
+            Some(Interval::point(0.0)),
+            |_| Ok(Some(Interval::point(0.0))),
+        )
+    }
+
+    /// Conditional accrued wealth plus future incremental value in the same
+    /// units. Callbacks must enclose the conditional mean on the whole cell
+    /// (including its Gaussian and count law), for the same K, policy, T/g
+    /// and observed information. The omitted range covers future increments
+    /// after this endpoint, not historical wealth. This evaluates supplied
+    /// bounds; it does not prove the policy or its continuation.
+    pub fn conditional_value_bound(
+        &self,
+        omitted_continuation: Option<Interval>,
+        continuation: impl FnMut(&cme_fsp::ConditionalCmeState) -> Result<Option<Interval>>,
+    ) -> Result<Option<Interval>> {
+        Self::integrate_wealth(
+            &self.retained,
+            self.normalizer,
+            self.omitted_weight,
+            self.omitted_abs_wealth,
+            omitted_continuation,
+            continuation,
+        )
+    }
+
+    pub(super) fn integrate_wealth(
+        states: &[cme_fsp::ConditionalCmeState],
+        normalizer: Interval,
+        omitted_weight: Interval,
+        omitted_abs_wealth: Option<f64>,
+        omitted_continuation: Option<Interval>,
+        mut continuation: impl FnMut(&cme_fsp::ConditionalCmeState) -> Result<Option<Interval>>,
+    ) -> Result<Option<Interval>> {
+        let mut value = if omitted_weight.upper == 0.0 {
+            Interval::point(0.0)
+        } else {
+            let (Some(tail), Some(future)) = (omitted_abs_wealth, omitted_continuation) else {
+                return Ok(None);
+            };
             Interval {
                 lower: -tail,
                 upper: tail,
-            },
-            |sum, atom| sum.add(atom.mass.mul(atom.accrued_wealth_bounds)?),
-        )?;
-        Ok(Some(value.div_positive(self.normalizer)?))
+            }
+            .add(omitted_weight.mul(future)?)?
+        };
+        for atom in states {
+            if atom.mass.upper == 0.0 {
+                continue;
+            }
+            let Some(future) = continuation(atom)? else {
+                return Ok(None);
+            };
+            value = value.add(atom.mass.mul(atom.accrued_wealth_bounds.add(future)?)?)?;
+        }
+        Ok(Some(value.div_positive(normalizer)?))
     }
     pub(super) fn validate(&self) -> Result<()> {
         self.normalizer.validate()?;
@@ -207,6 +257,10 @@ pub struct JointOperatorError {
     pub propagation_route: Option<PropagationRoute>,
     #[serde(default)]
     pub observation_likelihood: Option<f64>,
+    /// Absolute error in exp(reported log likelihood) relative to the marked
+    /// packet density, per receive-time second, not a probability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marked_density_error_per_second: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filtered_fsp: Option<FilteredFspEnclosure>,
     #[serde(default)]
@@ -284,6 +338,7 @@ impl Default for JointOperatorError {
         Self {
             propagation_route: None,
             observation_likelihood: None,
+            marked_density_error_per_second: None,
             filtered_fsp: None,
             transition: None,
             escaped_tail: None,
@@ -322,6 +377,7 @@ impl JointOperatorError {
             // point estimate unless a separate likelihood certificate exists.
             propagation_route: None,
             observation_likelihood: None,
+            marked_density_error_per_second: None,
             filtered_fsp: None,
             // The current hybrid propagation has no certified transition
             // enclosure. Keep this unknown until a same-kernel bound exists.
@@ -383,6 +439,16 @@ impl JointOperatorError {
         }
         if let Some(proof) = &self.filtered_fsp {
             proof.validate()?;
+        }
+        if let Some(d) = self.marked_density_error_per_second
+            && (!d.is_finite()
+                || d < 0.0
+                || !matches!(
+                    self.filtered_fsp.as_ref().map(|p| &p.evidence),
+                    Some(FspEvidence::Mark { .. })
+                ))
+        {
+            return Err("invalid marked density error or missing marked measure".into());
         }
         if (self.account_limit_given_silence.is_some()
             || self.nonpositive_mark_given_silence.is_some())
@@ -474,6 +540,10 @@ impl JointOperatorError {
             }
         }
         bound_preserved(self.observation_likelihood, previous.observation_likelihood)
+            && bound_preserved(
+                self.marked_density_error_per_second,
+                previous.marked_density_error_per_second,
+            )
             && previous
                 .filtered_fsp
                 .as_ref()
@@ -550,6 +620,10 @@ impl JointOperatorError {
         self.certified
             && self.kernel_version.as_deref() == Some(kernel_version)
             && self.observation_likelihood == Some(0.0)
+            && (!matches!(
+                self.filtered_fsp.as_ref().map(|p| &p.evidence),
+                Some(FspEvidence::Mark { .. })
+            ) || self.marked_density_error_per_second == Some(0.0))
             && self.transition == Some(0.0)
             && self.escaped_tail == Some(0.0)
             && self.path_risk == Some(0.0)

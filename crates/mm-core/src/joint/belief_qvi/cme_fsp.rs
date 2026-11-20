@@ -512,6 +512,7 @@ impl ConditionalCmeFsp {
             operator_error: JointOperatorError {
                 propagation_route: None,
                 observation_likelihood: Some(likelihood_error),
+                marked_density_error_per_second: None,
                 filtered_fsp,
                 transition: Some(transition_error),
                 escaped_tail: Some(escaped_posterior.upper),
@@ -555,27 +556,25 @@ impl ConditionalCmeFsp {
 
     /// Conditional first moment (not a wealth quantile) for the same no-receipt law.
     pub fn conditional_accrued_wealth(&self) -> Result<Option<Interval>> {
-        let Some(tail) = self.escaped_silent_wealth_abs else {
-            return Ok(None);
-        };
-        let mut value = Interval {
-            lower: -tail,
-            upper: tail,
-        };
         let mut survival = Interval::point(0.0);
         for state in &self.states {
             survival = survival.add(state.mass)?;
-            value = value.add(state.mass.mul(state.accrued_wealth_bounds)?)?;
         }
         if survival.lower <= 0.0 {
             return Ok(None);
         }
-        Ok(Some(value.div_positive(probability(survival.add(
-            Interval {
-                lower: 0.0,
-                upper: self.escaped.upper,
-            },
-        )?)?)?))
+        let omitted = Interval {
+            lower: 0.0,
+            upper: self.escaped.upper,
+        };
+        projection::FilteredFspEnclosure::integrate_wealth(
+            &self.states,
+            probability(survival.add(omitted)?)?,
+            omitted,
+            self.escaped_silent_wealth_abs,
+            Some(Interval::point(0.0)),
+            |_| Ok(Some(Interval::point(0.0))),
+        )
     }
 
     /// Enclose the probability of a first receipt, including all paths that
@@ -710,13 +709,58 @@ fn exact_field(field: &Affine, coordinates: &[f64]) -> Result<Option<f64>> {
 }
 
 fn key(branch: &JointBranch) -> Result<Vec<u8>> {
-    let mut branch = branch.clone();
+    owned_key(branch.clone())
+}
+
+fn owned_key(mut branch: JointBranch) -> Result<Vec<u8>> {
     branch.mass = 1.0;
     // This diagnostic timestamp does not enter any released event hazard.
     for pending in &mut branch.pending {
         pending.occurred_at = 0.0;
     }
     serde_json::to_vec(&branch).map_err(|error| error.to_string())
+}
+
+impl projection::FilteredFspEnclosure {
+    /// A match couples the entire mixture component (including Gaussian and
+    /// PGF laws). Equal means alone do not give any common probability mass.
+    pub(super) fn posterior_tv_upper(&self, posterior: &JointPosterior) -> Result<f64> {
+        let zero = Interval::point(0.0);
+        let total = evolution::represented_mass(&posterior.branches)?;
+        let mut nominal = BTreeMap::new();
+        for branch in &posterior.branches {
+            if branch.mass == 0.0
+                || branch.wealth_is_mean
+                || branch.accrued_wealth_bounds != Interval::point(branch.accrued_wealth)
+            {
+                continue;
+            }
+            let w = nominal.entry(key(branch)?).or_insert(zero);
+            *w = w.add(Interval::point(branch.mass))?;
+        }
+        let mut common = zero;
+        for atom in &self.retained {
+            if atom.mass.lower <= 0.0
+                || atom.wealth_is_mean
+                || atom.accrued_wealth_bounds != Interval::point(atom.accrued_wealth)
+            {
+                continue;
+            }
+            let id = owned_key(atom.clone().into_branch(1.0, 0.0))?;
+            if let Some(w) = nominal.remove(&id) {
+                let lower = atom
+                    .mass
+                    .div_positive(self.normalizer)?
+                    .lower
+                    .min(w.div_positive(total)?.lower)
+                    .max(0.0);
+                common = common.add(Interval::point(lower))?;
+            }
+        }
+        // Escapes and unmatched components earn no overlap. A numerical key
+        // can be consumed only once, even for repeated incoming proof cells.
+        Ok(probability(Interval::point(1.0).sub(common)?)?.upper)
+    }
 }
 
 impl JointKernel<'_> {
