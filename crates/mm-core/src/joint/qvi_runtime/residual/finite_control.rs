@@ -136,6 +136,25 @@ impl Potential {
         Ok(rate)
     }
 
+    /// Time-independent comparison when the refinement budget cannot fit a
+    /// mesh cell. The terminal potential already respects every impulse reset.
+    /// Adding a state-independent linear time correction leaves those reset
+    /// inequalities unchanged. Its slope need only bound the generator rows
+    /// on the stationary potential; no Euler predictor or time mesh is needed.
+    fn stationary(&self, rows: &[Vec<Row>], horizon: Interval) -> Result<Vec<Interval>> {
+        let mut slope = None;
+        for (i, actions) in rows.iter().enumerate() {
+            hull(&mut slope, self.rate(i, actions, &self.values)?);
+        }
+        let offset = self
+            .error
+            .add(horizon.mul(slope.ok_or("empty stationary continuation")?)?)?;
+        self.values
+            .iter()
+            .map(|&v| Interval::point(v).add(offset))
+            .collect()
+    }
+
     /// The candidate endpoint is only a potential. All arithmetic and time
     /// discretization defects are recovered by verifying its affine path.
     fn advance(
@@ -279,14 +298,28 @@ pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>
     order.sort_unstable();
     let closure = ImpulseClosure { graph, order };
     let runtime = &domain.policy.artifact.joint;
-    let steps = (runtime.options.maximum_outcomes / work.max(1))
-        .max(1)
-        .min(runtime.propagation.maximum_steps);
-    if steps == 0 || domain.seconds.lower < 0.0 || domain.seconds.upper <= 0.0 {
+    let steps =
+        (runtime.options.maximum_outcomes / work.max(1)).min(runtime.propagation.maximum_steps);
+    if domain.seconds.lower < 0.0 || domain.seconds.upper <= 0.0 {
         return Err("invalid finite controlled horizon or capacity".into());
     }
     let mut lower = Potential::new(&graph.disposal, Extremum::Minimum, &closure)?;
     let mut upper = Potential::new(&graph.disposal, Extremum::Maximum, &closure)?;
+    if steps == 0 {
+        return lower
+            .stationary(&rows, domain.seconds)?
+            .into_iter()
+            .zip(upper.stationary(&rows, domain.seconds)?)
+            .map(|(lo, hi)| {
+                let bound = Interval {
+                    lower: lo.lower,
+                    upper: hi.upper,
+                };
+                bound.validate()?;
+                Ok(bound)
+            })
+            .collect();
+    }
     let mut start = 0.0;
     let mut answer: Option<Vec<Interval>> = None;
     for step in 1..=steps {
