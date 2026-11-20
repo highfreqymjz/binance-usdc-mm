@@ -10,7 +10,7 @@ use posterior::ConditionalStateKey;
 use qvi::cell_enclosure::{Interval, MassBox};
 use std::collections::BTreeMap;
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v6-grouped-support";
+pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v7-exact-resets";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -481,18 +481,11 @@ impl JointKernel<'_> {
                     targets.push((None, r));
                     continue;
                 }
-                // Continuous resets require their own propagation/error law.
-                // Discrete mode, order, command and delivery changes are kept.
+                // A jump between exact physical coordinates is a node
+                // transition, even though the coordinates are continuous in
+                // the full model. Between jumps they must remain stationary.
                 if !exact_cash_jump(point, &mark.wealth[theta][destination])?
-                    || mark.reset.scale[prefix..].iter().any(|x| *x != 1.0)
-                    || mark.reset.shift[prefix..].iter().any(|x| *x != 0.0)
-                    || mark
-                        .reset
-                        .couplings
-                        .iter()
-                        .skip(prefix)
-                        .flatten()
-                        .any(|x| *x != 0.0)
+                    || !exact_point_reset(&point.state, &mark.reset, prefix)?
                 {
                     return Ok(None);
                 }
@@ -576,6 +569,41 @@ fn zero(field: &Affine) -> bool {
         && field.nonlinear.is_empty()
 }
 
+/// Check the same arithmetic order as Reset::apply on the physical axes.
+/// Theta coordinates are replaced by the destination hypothesis. Products
+/// outside the signed-unit and zero cases require a different proof.
+fn exact_point_reset(source: &State, reset: &Reset, prefix: usize) -> Result<bool> {
+    let nominal = reset.apply(source)?;
+    for (axis, &coordinate) in source.coordinates.iter().enumerate().skip(prefix) {
+        let Some(scaled) = exact_unit_product(coordinate, reset.scale[axis]) else {
+            return Ok(false);
+        };
+        let Some(shifted) = first_arrival::exact_sum(scaled, reset.shift[axis]) else {
+            return Ok(false);
+        };
+        let mut coupled = 0.0;
+        if let Some(row) = reset.couplings.get(axis) {
+            for (&coefficient, &value) in row.iter().zip(&source.coordinates) {
+                let Some(next) = exact_unit_product(coefficient, value)
+                    .and_then(|term| first_arrival::exact_sum(coupled, term))
+                else {
+                    return Ok(false);
+                };
+                coupled = next;
+            }
+        }
+        if first_arrival::exact_sum(shifted, coupled) != Some(nominal.coordinates[axis]) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn exact_unit_product(left: f64, right: f64) -> Option<f64> {
+    (left == 0.0 || right == 0.0 || left.abs() == 1.0 || right.abs() == 1.0)
+        .then(|| left * right)
+}
+
 /// A singleton field enclosure establishes the exact binary cash increment.
 /// TwoSum then checks that the actual stored addition represents it exactly.
 /// Non-singleton cash and rounded accumulation require a wealth enclosure.
@@ -593,13 +621,10 @@ fn exact_cash_jump(source: &JointBranch, wealth: &Affine) -> Result<bool> {
     if delta.lower != delta.upper || wealth.at(&source.state.coordinates)? != delta.lower {
         return Ok(false);
     }
-    let sum = source.accrued_wealth + delta.lower;
-    if !sum.is_finite() {
+    if !(source.accrued_wealth + delta.lower).is_finite() {
         return Err("conditional CME cash accumulation overflow".into());
     }
-    let virtual_delta = sum - source.accrued_wealth;
-    let residual = (source.accrued_wealth - (sum - virtual_delta)) + (delta.lower - virtual_delta);
-    Ok(residual == 0.0)
+    Ok(first_arrival::exact_sum(source.accrued_wealth, delta.lower).is_some())
 }
 
 fn theta_weights(atom: &JointBranch) -> Result<Vec<Interval>> {

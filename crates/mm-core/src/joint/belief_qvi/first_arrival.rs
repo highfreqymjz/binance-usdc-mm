@@ -268,7 +268,7 @@ fn point_field(field: &Affine, tube: &[Interval]) -> Result<Option<f64>> {
 
 /// TwoSum: a rounded binary64 sum plus its exact rounding residual. Reject
 /// overflow/nonfinite intermediate results as well as any nonzero residual.
-fn exact_sum(a: f64, b: f64) -> Option<f64> {
+pub(super) fn exact_sum(a: f64, b: f64) -> Option<f64> {
     let sum = a + b;
     let b_virtual = sum - a;
     let residual = (a - (sum - b_virtual)) + (b - b_virtual);
