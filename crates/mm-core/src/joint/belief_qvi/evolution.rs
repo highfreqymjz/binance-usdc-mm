@@ -8,12 +8,12 @@
 //! not as a renormalized subset of the available finite support.
 //! It nevertheless evolves continuous coordinates *between* point steps, so
 //! later physical/notification rates see the evolved prices, ages and memory.
-use super::conditional_cme::Coverage;
+use super::conditional_cme::{Coverage, Dynamics};
 use super::projection::ProjectionMode;
 use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-hybrid-cell-v4-fsp-silence-likelihood";
+pub(super) const VERSION: &str = "joint-hybrid-cell-v5-conditional-jump-cme";
 
 /// Absolute mass of paths that have stayed silent and inside each FSP grid,
 /// plus an upper bound on paths that first left any grid before a receipt.
@@ -25,8 +25,8 @@ struct CmeSilence {
 
 impl CmeSilence {
     fn advance(self, retained: Interval, first_exit_upper: f64) -> Result<Self> {
-        let new_exit = Interval::point(self.retained.upper)
-            .mul(Interval::point(first_exit_upper))?;
+        let new_exit =
+            Interval::point(self.retained.upper).mul(Interval::point(first_exit_upper))?;
         let exited = Interval::point(self.first_exit_upper).add(new_exit)?;
         Ok(Self {
             retained: probability_interval(self.retained.mul(retained)?),
@@ -44,10 +44,11 @@ impl CmeSilence {
 }
 
 struct HybridCell {
-    endpoint: JointPosterior,
     survivor: JointPosterior,
     point_escape: Interval,
     continuous_escape: Interval,
+    retained_mass: Option<Interval>,
+    maximum_new_notifications: Option<u64>,
 }
 
 pub(super) struct StoppedCell {
@@ -317,14 +318,35 @@ impl JointKernel<'_> {
             dt,
             bounded.then_some(&mut continuous_escape),
         )?;
-        let (survivor, point_escape) = self
-            .model
-            .joint_point_step(self.law, &endpoint, flow, dt, coverage, bounded)?;
+        let jump = self.conditional_cme_step(
+            &endpoint,
+            flow,
+            end,
+            dt,
+            coverage,
+            bounded,
+            Dynamics::FrozenJump,
+        )?;
+        let (survivor, point_escape, retained_mass, maximum_new_notifications) = match jump {
+            Some(jump) => (
+                jump.survivor,
+                jump.escaped_tail,
+                Some(jump.retained_mass),
+                jump.maximum_new_notifications,
+            ),
+            None => {
+                let (survivor, escaped) = self
+                    .model
+                    .joint_point_step(self.law, &endpoint, flow, dt, coverage, bounded)?;
+                (survivor, escaped, None, Some(1))
+            }
+        };
         Ok(HybridCell {
-            endpoint,
             survivor,
             point_escape,
             continuous_escape,
+            retained_mass,
+            maximum_new_notifications,
         })
     }
 
@@ -339,7 +361,9 @@ impl JointKernel<'_> {
         end: f64,
         dt: f64,
     ) -> Result<StoppedCell> {
-        if let Some(cme) = self.conditional_cme_arrival(prior, flow, end, dt)? {
+        if let Some(cme) =
+            self.conditional_cme_arrival(prior, flow, end, dt, Dynamics::Stationary)?
+        {
             return Ok(StoppedCell {
                 representative: cme.survivor.with_branches(Vec::new()),
                 survivor: cme.survivor,
@@ -347,16 +371,36 @@ impl JointKernel<'_> {
                 first_arrival_numerical_error: Some(cme.l1_error),
             });
         }
-        let cell = self.split_hybrid_cell(prior, flow, end, dt, Coverage::Observed, false)?;
-        let mut emissions = self.predicted_emissions(&cell.endpoint, flow, Some(dt))?;
+        let endpoint = self.latent_endpoint(prior, flow, end, dt, None)?;
+        if let Some(jump) =
+            self.conditional_cme_arrival(&endpoint, flow, end, dt, Dynamics::FrozenJump)?
+        {
+            return Ok(StoppedCell {
+                representative: endpoint,
+                survivor: jump.survivor,
+                emissions: jump.emissions,
+                // The occupation is enclosed for the frozen jump leg. The
+                // continuous/cubature and splitting error is still unknown.
+                first_arrival_numerical_error: None,
+            });
+        }
+        let (survivor, _) = self.model.joint_point_step(
+            self.law,
+            &endpoint,
+            flow,
+            dt,
+            Coverage::Observed,
+            false,
+        )?;
+        let mut emissions = self.predicted_emissions(&endpoint, flow, Some(dt))?;
         for (_, branches) in &mut emissions {
             for branch in branches {
                 branch.mass = positive_product(branch.mass, dt)?;
             }
         }
         Ok(StoppedCell {
-            representative: cell.endpoint,
-            survivor: cell.survivor,
+            representative: endpoint,
+            survivor,
             emissions,
             first_arrival_numerical_error: None,
         })
@@ -460,8 +504,15 @@ impl JointKernel<'_> {
             // Its interval survivor mass is kept separate from the midpoint
             // endpoint masses so the ledger never treats a point estimate as
             // a retained-mass lower bound.
-            let finite =
-                self.conditional_cme_step(&posterior, flow, next_time, dt, coverage, bounded)?;
+            let finite = self.conditional_cme_step(
+                &posterior,
+                flow,
+                next_time,
+                dt,
+                coverage,
+                bounded,
+                Dynamics::Stationary,
+            )?;
             let (
                 mut next,
                 point_escape,
@@ -487,8 +538,8 @@ impl JointKernel<'_> {
                     cell.survivor,
                     cell.point_escape,
                     cell.continuous_escape,
-                    None,
-                    Some(1),
+                    cell.retained_mass,
+                    cell.maximum_new_notifications,
                     None,
                     false,
                 )
@@ -554,18 +605,22 @@ impl JointKernel<'_> {
                     };
                     joint.advance(conditional, exit_upper).ok()
                 });
-            conditional_cme_numerical = mass_and_error
-                .zip(normalization_roundoff)
-                .and_then(|((stored_mass, raw_error), roundoff)| {
+            conditional_cme_numerical = mass_and_error.zip(normalization_roundoff).and_then(
+                |((stored_mass, raw_error), roundoff)| {
                     if raw_error.upper >= stored_mass.lower {
                         // The reference conditioning denominator may be zero.
                         return None;
                     }
                     // If q and q̂ differ by at most e in L1, their exact
                     // normalizations differ by at most 2e / sum(q̂) in L1.
-                    let error = raw_error.div_positive(stored_mass).ok()?.add(roundoff).ok()?;
+                    let error = raw_error
+                        .div_positive(stored_mass)
+                        .ok()?
+                        .add(roundoff)
+                        .ok()?;
                     (error.upper <= 1.0).then_some(error)
-                });
+                },
+            );
             if !unobserved {
                 // Compensate the accumulation across propagation steps. The
                 // individual mass, logarithm and the correction are still

@@ -1,17 +1,18 @@
-//! Sparse stationary conditional CME/FSP of the actual joint generator.
+//! Sparse conditional CME/FSP of the joint jump generator.
 //!
 //! Nodes hold a physical/execution context and a theta point. Equal contexts
 //! coalesce into conditional theta vectors on output. Physical births, delayed
 //! notification phases and command effects use the existing joint targets.
-//! Moving continuous coordinates require the hybrid propagator and its error
-//! evidence. This module bounds only its supported stationary substep.
+//! The full stationary operator and the frozen jump leg of hybrid propagation
+//! share the same domain, transitions and occupation integrator. Jump-leg error
+//! bounds exclude continuous motion, splitting and reset-location error.
 use super::*;
 use posterior::ConditionalStateKey;
 use qvi::cell_enclosure::{Interval, MassBox};
 use std::collections::BTreeMap;
 use theta::theta_weights;
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v9-unsupported-successor-exit";
+pub(super) const VERSION: &str = "joint-conditional-fsp-v10-hybrid-jump-leg";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -26,6 +27,14 @@ const MAX_ORDER: usize = 64;
 pub(super) enum Coverage {
     Observed,
     Missing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dynamics {
+    /// Every represented coordinate remains stationary between jumps.
+    Stationary,
+    /// Continuous motion has already been applied by the hybrid cell.
+    FrozenJump,
 }
 
 pub(super) struct ConditionalStep {
@@ -180,6 +189,7 @@ impl GeneratorRow {
 }
 
 impl JointKernel<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn conditional_cme_step(
         &self,
         prior: &JointPosterior,
@@ -188,9 +198,10 @@ impl JointKernel<'_> {
         dt: f64,
         coverage: Coverage,
         bounded: bool,
+        dynamics: Dynamics,
     ) -> Result<Option<ConditionalStep>> {
         let Some((domain, rows, initial)) =
-            self.conditional_cme_domain(prior, flow, end, dt, coverage, bounded)?
+            self.conditional_cme_domain(prior, flow, end, dt, coverage, bounded, dynamics)?
         else {
             return Ok(None);
         };
@@ -252,9 +263,10 @@ impl JointKernel<'_> {
         flow: &str,
         end: f64,
         dt: f64,
+        dynamics: Dynamics,
     ) -> Result<Option<ConditionalArrival>> {
         let Some((domain, rows, initial)) =
-            self.conditional_cme_domain(prior, flow, end, dt, Coverage::Observed, true)?
+            self.conditional_cme_domain(prior, flow, end, dt, Coverage::Observed, true, dynamics)?
         else {
             return Ok(None);
         };
@@ -330,12 +342,14 @@ impl JointKernel<'_> {
         dt: f64,
         coverage: Coverage,
         bounded: bool,
+        dynamics: Dynamics,
     ) -> Result<Option<(SparseDomain, Vec<GeneratorRow>, Vec<Interval>)>> {
         if !dt.is_finite()
             || dt <= 0.0
-            || !self.observation.clock_axes.is_empty()
-            || self.law.path_risk.is_some()
-            || !self.model.risk_budgets.is_empty()
+            || (dynamics == Dynamics::Stationary
+                && (!self.observation.clock_axes.is_empty()
+                    || self.law.path_risk.is_some()
+                    || !self.model.risk_budgets.is_empty()))
         {
             return Ok(None);
         }
@@ -370,12 +384,18 @@ impl JointKernel<'_> {
         while rows.len() < domain.points.len() {
             let index = rows.len();
             let source = &domain.points[index];
-            let mut point = self
-                .model
-                .joint_point(domain.representative_at(index), source.theta, 1.0)?;
+            let mut point =
+                self.model
+                    .joint_point(domain.representative_at(index), source.theta, 1.0)?;
             domain.restore_occurrence_times(index, &mut point);
-            let Some(targets) =
-                self.stationary_point_targets(&point, source.theta, flow, end, coverage)?
+            let Some(targets) = self.conditional_point_targets(
+                &point,
+                source.theta,
+                flow,
+                end,
+                coverage,
+                dynamics,
+            )?
             else {
                 if !bounded || initial.get(index).is_some_and(|weight| *weight != ZERO) {
                     return Ok(None);
@@ -441,25 +461,28 @@ impl JointKernel<'_> {
         Ok(Some((domain, rows, initial)))
     }
 
-    fn stationary_point_targets(
+    fn conditional_point_targets(
         &self,
         point: &JointBranch,
         theta: usize,
         flow: &str,
         time: f64,
         coverage: Coverage,
+        dynamics: Dynamics,
     ) -> Result<Option<Vec<(Option<JointBranch>, Interval)>>> {
         let f = self.model.joint_flow(&point.state, flow)?;
         let prefix = self.model.hidden_states - 1;
         if point.covariance.is_some()
-            || point.path_risk.is_some()
             || f.scheduled.is_some()
-            || f.drift[prefix..].iter().any(|field| !zero(field))
-            || f.variance[prefix..].iter().any(|field| !zero(field))
-            || f.factors.iter().any(|factor| {
-                !zero(&factor.variance) && factor.loadings[prefix..].iter().any(|v| *v != 0.0)
-            })
-            || f.wealth_rate.iter().any(|field| !zero(field))
+            || (dynamics == Dynamics::Stationary
+                && (point.path_risk.is_some()
+                    || f.drift[prefix..].iter().any(|field| !zero(field))
+                    || f.variance[prefix..].iter().any(|field| !zero(field))
+                    || f.factors.iter().any(|factor| {
+                        !zero(&factor.variance)
+                            && factor.loadings[prefix..].iter().any(|v| *v != 0.0)
+                    })
+                    || f.wealth_rate.iter().any(|field| !zero(field))))
         {
             return Ok(None);
         }
@@ -496,7 +519,7 @@ impl JointKernel<'_> {
             };
             if r != ZERO {
                 let wealth = &f.hidden_wealth[theta][destination];
-                if !exact_cash_jump(point, wealth)? {
+                if dynamics == Dynamics::Stationary && !exact_cash_jump(point, wealth)? {
                     return Ok(None);
                 }
                 let next =
@@ -530,8 +553,9 @@ impl JointKernel<'_> {
                 // A jump between exact physical coordinates is a node
                 // transition, even though the coordinates are continuous in
                 // the full model. Between jumps they must remain stationary.
-                if !exact_cash_jump(point, &mark.wealth[theta][destination])?
-                    || !exact_point_reset(&point.state, &mark.reset, prefix)?
+                if dynamics == Dynamics::Stationary
+                    && (!exact_cash_jump(point, &mark.wealth[theta][destination])?
+                        || !exact_point_reset(&point.state, &mark.reset, prefix)?)
                 {
                     return Ok(None);
                 }
@@ -646,8 +670,7 @@ fn exact_point_reset(source: &State, reset: &Reset, prefix: usize) -> Result<boo
 }
 
 fn exact_unit_product(left: f64, right: f64) -> Option<f64> {
-    (left == 0.0 || right == 0.0 || left.abs() == 1.0 || right.abs() == 1.0)
-        .then(|| left * right)
+    (left == 0.0 || right == 0.0 || left.abs() == 1.0 || right.abs() == 1.0).then(|| left * right)
 }
 
 /// A singleton field enclosure establishes the exact binary cash increment.
