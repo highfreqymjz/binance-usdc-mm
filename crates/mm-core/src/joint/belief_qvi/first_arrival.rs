@@ -995,18 +995,23 @@ impl JointKernel<'_> {
                         CoordinateBarrier::AtLeast { axis, level } => (axis, level, true),
                         CoordinateBarrier::AtMost { axis, level } => (axis, level, false),
                     };
-                    if point
-                        .covariance
-                        .as_ref()
-                        .is_some_and(|c| c.variance(axis) != 0.0)
-                    {
-                        return Err("first-hit initial coordinate is not a point".into());
-                    }
+                    let initial_variance =
+                        point.covariance.as_ref().map_or(0.0, |c| c.variance(axis));
                     let x = point.state.coordinates[axis];
-                    let already = if upper { x >= level } else { x <= level };
+                    let already =
+                        initial_variance == 0.0 && if upper { x >= level } else { x <= level };
                     let free_hit = |time: Interval, band: Option<Interval>| -> Result<Interval> {
+                        if time.upper == 0.0 && initial_variance > 0.0 {
+                            return gaussian_far_endpoint(
+                                x,
+                                Interval::point(initial_variance),
+                                level,
+                                upper,
+                                band,
+                            );
+                        }
                         if gaussian_axes.contains(&axis) {
-                            return motion(axis, time)?.hit(level, upper, band);
+                            return motion(axis, time)?.hit(level, upper, band, initial_variance);
                         }
                         // On a monotone uninterrupted path starting on the near
                         // side, crossing and ending in B is exactly ending in
@@ -1038,7 +1043,7 @@ impl JointKernel<'_> {
                         // apply the selected intensity at the actual receipt.
                         let weighted = if already {
                             evidence
-                        } else if *cut == 0.0 {
+                        } else if *cut == 0.0 && initial_variance == 0.0 {
                             zero
                         } else {
                             let free = free_hit(Interval::point(*cut), None)?;
@@ -1108,7 +1113,7 @@ impl JointKernel<'_> {
                             {
                                 let path = motion(mark.mark_axis, Interval::point(time))?;
                                 self.diffusive_financial_breach(&point, f, i, |y, upper| {
-                                    path.hit(y, upper, None)
+                                    path.hit(y, upper, None, 0.0)
                                 })?
                             } else {
                                 let (a, b) =
@@ -1500,17 +1505,17 @@ impl DiffusionMotion {
         })
     }
 
-    fn hit(&self, level: f64, upper: bool, band: Option<Interval>) -> Result<Interval> {
+    fn hit(
+        &self,
+        level: f64,
+        upper: bool,
+        band: Option<Interval>,
+        initial_variance: f64,
+    ) -> Result<Interval> {
         match *self {
-            Self::Bounded { x, vt, shift } => drift_bounded_hit(
-                x,
-                level,
-                upper,
-                if upper { x >= level } else { x <= level },
-                band,
-                vt,
-                shift,
-            ),
+            Self::Bounded { x, vt, shift } => {
+                drift_bounded_hit(x, level, upper, initial_variance, band, vt, shift)
+            }
             Self::Reverting {
                 x,
                 vt,
@@ -1533,8 +1538,18 @@ impl DiffusionMotion {
                     lower: level.min(end.lower),
                     upper: level.max(end.upper),
                 };
-                let already = if upper { x >= level } else { x <= level };
-                reflected_enclosure(x, levels, upper, already, band, vt, transform)
+                let already =
+                    initial_variance == 0.0 && if upper { x >= level } else { x <= level };
+                reflected_enclosure(
+                    x,
+                    levels,
+                    upper,
+                    already,
+                    initial_variance,
+                    band,
+                    vt,
+                    transform,
+                )
             }
         }
     }
@@ -1549,12 +1564,13 @@ fn drift_bounded_hit(
     x: f64,
     level: f64,
     upper: bool,
-    already: bool,
+    initial_variance: f64,
     band: Option<Interval>,
     vt: Interval,
     end_shift: Interval,
 ) -> Result<Interval> {
-    if vt.upper == 0.0 {
+    let already = initial_variance == 0.0 && if upper { x >= level } else { x <= level };
+    if vt.upper == 0.0 && initial_variance == 0.0 {
         // A deterministic no-jump coordinate still crosses if the final
         // position is on the far side. Keep the band on that same endpoint.
         let end = Interval::point(x).add(end_shift)?;
@@ -1580,13 +1596,13 @@ fn drift_bounded_hit(
         });
     }
     if end_shift == Interval::point(0.0) {
-        return reflected_mass(x, level, upper, already, band, vt);
+        return segment_hit(x, initial_variance, level, upper, already, band, vt);
     }
     let levels = Interval::point(level).sub(Interval {
         lower: end_shift.lower.min(0.0),
         upper: end_shift.upper.max(0.0),
     })?;
-    reflected_enclosure(x, levels, upper, already, band, vt, |y| {
+    reflected_enclosure(x, levels, upper, already, initial_variance, band, vt, |y| {
         Interval::point(y).sub(end_shift)
     })
 }
@@ -1596,6 +1612,7 @@ fn reflected_enclosure(
     levels: Interval,
     upper: bool,
     already: bool,
+    initial_variance: f64,
     band: Option<Interval>,
     vt: Interval,
     transform_endpoint: impl Fn(f64) -> Result<Interval>,
@@ -1605,7 +1622,7 @@ fn reflected_enclosure(
     } else {
         (levels.lower, levels.upper)
     };
-    let hit = |h: f64| already || if upper { x >= h } else { x <= h };
+    let hit = |h: f64| already || initial_variance == 0.0 && if upper { x >= h } else { x <= h };
     let (inner, outer) = if let Some(b) = band {
         let l = transform_endpoint(b.lower)?;
         let u = transform_endpoint(b.upper)?;
@@ -1625,12 +1642,96 @@ fn reflected_enclosure(
     let lower = if inner.is_some_and(|b| b.lower > b.upper) {
         0.0
     } else {
-        reflected_mass(x, hard, upper, hit(hard), inner, vt)?.lower
+        segment_hit(x, initial_variance, hard, upper, hit(hard), inner, vt)?.lower
     };
-    let upper_bound = reflected_mass(x, easy, upper, hit(easy), outer, vt)?.upper;
+    let upper_bound = segment_hit(x, initial_variance, easy, upper, hit(easy), outer, vt)?.upper;
     intersect_probability(Interval {
         lower,
         upper: upper_bound,
+    })
+}
+
+/// Gaussian mass on the far side of an oriented barrier, intersected with
+/// the optional endpoint band. Used only for nondegenerate marginals.
+fn gaussian_far_endpoint(
+    mean: f64,
+    variance: Interval,
+    level: f64,
+    upper: bool,
+    band: Option<Interval>,
+) -> Result<Interval> {
+    variance.validate()?;
+    if variance.lower <= 0.0 {
+        return Err("Gaussian endpoint variance not separated from zero".into());
+    }
+    let sd = Interval {
+        lower: variance.lower.sqrt().next_down(),
+        upper: variance.upper.sqrt().next_up(),
+    };
+    let orient = |x: f64| if upper { x } else { -x };
+    let h = orient(level);
+    let tail = |y| {
+        normal_tail(
+            Interval::point(y)
+                .sub(Interval::point(orient(mean)))?
+                .div_positive(sd)?,
+        )
+    };
+    if let Some(b) = band {
+        let (lo, hi) = if upper {
+            (b.lower, b.upper)
+        } else {
+            (-b.upper, -b.lower)
+        };
+        let lo = lo.max(h);
+        if lo >= hi {
+            return Ok(Interval::point(0.0));
+        }
+        intersect_probability(tail(lo)?.sub(tail(hi)?)?)
+    } else {
+        intersect_probability(tail(h)?)
+    }
+}
+
+fn segment_hit(
+    x: f64,
+    initial_variance: f64,
+    level: f64,
+    upper: bool,
+    already: bool,
+    band: Option<Interval>,
+    vt: Interval,
+) -> Result<Interval> {
+    if initial_variance == 0.0 {
+        return reflected_mass(x, level, upper, already, band, vt);
+    }
+    let v = Interval::point(initial_variance);
+    if vt.upper == 0.0 {
+        return gaussian_far_endpoint(x, v, level, upper, band);
+    }
+    // Embed the initial marginal as x+B(v). The future increments are
+    // fresh; a crossing before v must not count as a hit on this segment.
+    let total = v.add(vt)?;
+    let extended = reflected_mass(
+        x,
+        level,
+        upper,
+        if upper { x >= level } else { x <= level },
+        band,
+        total,
+    )?;
+    // Any false hit crossed on [0,v] but ended that prefix on the near side.
+    // Reflection (or simply the near-side tail if x started beyond the level)
+    // gives exactly Q(|level-x|/sqrt(v)) before imposing the endpoint band.
+    let false_prefix = gaussian_far_endpoint(x, v, level, x <= level, None)?;
+    let endpoint = gaussian_far_endpoint(x, total, level, upper, band)?;
+    let mut lower = extended.sub(false_prefix)?.lower.max(endpoint.lower);
+    if band.is_none() {
+        lower = lower.max(gaussian_far_endpoint(x, v, level, upper, None)?.lower);
+    }
+    intersect_probability(Interval {
+        lower,
+        upper: extended.upper,
     })
 }
 
