@@ -31,32 +31,84 @@ pub(super) fn solve(
         }
     }
     let mut fixed = vec![None; live.len()];
-    let mut queue: std::collections::VecDeque<_> = live
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| (*v == zero).then_some(i))
-        .collect();
-    let mut exit_mass = vec![zero; live.len()];
-    while let Some(j) = queue.pop_front() {
-        // A pure retry returns to exactly the same canonical state under g.
-        // Non-self probabilities partition the complement of all retries.
-        // Use their positive mass directly instead of subtracting nearly
-        // equal floats. The per-attempt reward includes failed attempts too.
-        if has_retry[j] {
-            let exit: Interval = exit_mass[j];
-            if exit.lower <= 0.0 {
-                continue;
-            }
-            reward[j] = reward[j].div_positive(exit)?;
+    let mut queue = std::collections::VecDeque::new();
+    for (i, &v) in live.iter().enumerate() {
+        if v == zero {
+            fixed[i] = Some(zero);
+            queue.push_back(i);
         }
-        let value = reward[j];
-        fixed[j] = Some(value);
-        for &(i, p) in &incoming[j] {
-            reward[i] = reward[i].add(p.mul(value)?)?;
-            exit_mass[i] = exit_mass[i].add(p)?;
-            outstanding[i] -= 1;
-            if outstanding[i] == 0 {
-                queue.push_back(i);
+    }
+    let mut exit_mass = vec![zero; live.len()];
+    // First value terminating suffixes. Then eliminate closed two-mode retry
+    // blocks and propagate their full values into their predecessors as well.
+    for pass in 0..2 {
+        while let Some(j) = queue.pop_front() {
+            let value = fixed[j].ok_or("unvalued disposal suffix")?;
+            for &(i, p) in &incoming[j] {
+                if fixed[i].is_some() {
+                    continue;
+                }
+                reward[i] = reward[i].add(p.mul(value)?)?;
+                exit_mass[i] = exit_mass[i].add(p)?;
+                outstanding[i] -= 1;
+                if outstanding[i] == 0 {
+                    if has_retry[i] {
+                        if exit_mass[i].lower <= 0.0 {
+                            continue;
+                        }
+                        reward[i] = reward[i].div_positive(exit_mass[i])?;
+                    }
+                    fixed[i] = Some(reward[i]);
+                    queue.push_back(i);
+                }
+            }
+        }
+        if pass == 0 {
+            // Snapshot the remaining rows before marking new suffixes: their
+            // boundary rewards are not folded in until the next queue drain.
+            let partners = transition
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    if fixed[i].is_some() {
+                        Ok(None)
+                    } else {
+                        only_partner(i, row, &fixed)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (i, &partner) in partners.iter().enumerate() {
+                let Some((j, a)) = partner else { continue };
+                if j <= i {
+                    continue;
+                }
+                let Some((k, b)) = partners[j] else {
+                    continue;
+                };
+                if k != i {
+                    continue;
+                }
+                let (e, f) = (exit_mass[i], exit_mass[j]);
+                // After cancelling self retries, the diagonal entries of I-P
+                // are a+e and b+f. Expand the determinant into positive terms
+                // to avoid subtracting nearly equal retry probabilities.
+                let d = e.mul(b.add(f)?)?.add(a.mul(f)?)?;
+                if d.lower <= 0.0 {
+                    continue;
+                }
+                let x = reward[i]
+                    .mul(b.add(f)?)?
+                    .add(a.mul(reward[j])?)?
+                    .div_positive(d)?;
+                let y = reward[j]
+                    .mul(a.add(e)?)?
+                    .add(b.mul(reward[i])?)?
+                    .div_positive(d)?;
+                for (index, value) in [(i, x), (j, y)] {
+                    reward[index] = value;
+                    fixed[index] = Some(value);
+                    queue.push_back(index);
+                }
             }
         }
     }
@@ -167,6 +219,28 @@ pub(super) fn solve(
         }
     }
     Ok(bounds)
+}
+
+/// All unresolved, non-self marks must lead to the same partner. Distinct
+/// marks can share that destination; their probabilities add, not multiply.
+fn only_partner(
+    i: usize,
+    row: &[(usize, Interval)],
+    fixed: &[Option<Interval>],
+) -> Result<Option<(usize, Interval)>> {
+    let mut partner = None;
+    let mut mass = Interval::point(0.0);
+    for &(j, p) in row {
+        if j == i || fixed[j].is_some() || p.upper == 0.0 {
+            continue;
+        }
+        if partner.is_some_and(|k| k != j) {
+            return Ok(None);
+        }
+        partner = Some(j);
+        mass = mass.add(p)?;
+    }
+    Ok(partner.map(|j| (j, mass)))
 }
 
 /// Build a positive lower bound on entering an already valued suffix in at
