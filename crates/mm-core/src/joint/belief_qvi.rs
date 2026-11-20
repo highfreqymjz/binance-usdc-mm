@@ -21,7 +21,7 @@ mod blocks;
 pub(super) mod path_risk;
 pub use blocks::JointBelief;
 mod posterior;
-use posterior::{JointBranchMeasure, compact_joint_branches};
+use posterior::JointBranchMeasure;
 pub(crate) mod projection;
 mod theta;
 pub use projection::{JointOperatorError, JointSupportProjection, PropagationRoute};
@@ -3900,24 +3900,7 @@ fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
     }
     Ok(total)
 }
-/// Continuous coordinates, wealth and path resources precede the point step
-/// in the production split. Both stages read the original physical law.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ContinuousLeg {
-    Advance,
-    AtEndpoint,
-}
 impl Model {
-    fn joint_silent_step_at(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        dt: f64,
-        end: f64,
-    ) -> Result<JointPosterior> {
-        self.joint_silent_step_with(law, prior, flow, dt, end, ContinuousLeg::Advance)
-    }
     pub(super) fn joint_silent_step_with(
         &self,
         law: &JointLaw,
@@ -3925,10 +3908,9 @@ impl Model {
         flow: &str,
         dt: f64,
         end: f64,
-        leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("silence", end);
-        self.accumulate_joint_point_row(law, prior, flow, dt, end, true, leg, &mut measure)?;
+        self.accumulate_joint_point_row(law, prior, flow, dt, end, true, &mut measure)?;
         let mut result = prior.with_branches(measure.into_belief());
         result.time = end;
         Ok(result)
@@ -3944,44 +3926,13 @@ impl Model {
         observed_silence: bool,
     ) -> Result<(JointPosterior, qvi::cell_enclosure::Interval)> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-        self.accumulate_joint_point_row(
-            law,
-            prior,
-            flow,
-            dt,
-            end,
-            observed_silence,
-            ContinuousLeg::AtEndpoint,
-            &mut measure,
-        )?;
+        self.accumulate_joint_point_row(law, prior, flow, dt, end, observed_silence, &mut measure)?;
         let escaped = measure.escaped();
         let mut result = prior.with_branches(measure.into_belief());
         result.time = end;
         Ok((result, escaped))
     }
 
-    fn advance_point_source(
-        &self,
-        law: &JointLaw,
-        source: &JointBranch,
-        flow: &FlowSpec,
-        theta: usize,
-        dt: f64,
-        end: f64,
-        leg: ContinuousLeg,
-    ) -> Result<JointBranch> {
-        let mut advanced = source.clone();
-        if leg == ContinuousLeg::Advance {
-            for axis in self.hidden_states - 1..self.dimension {
-                advanced.state.coordinates[axis] +=
-                    flow.drift[axis].flow_increment(axis, &source.state.coordinates, dt)?;
-            }
-            let wealth = dt * flow.wealth_rate[theta].at(&source.state.coordinates)?;
-            advanced.add_accrued_wealth(wealth)?;
-            advanced.advance_path(law, end, wealth)?;
-        }
-        Ok(advanced)
-    }
     fn accumulate_joint_point_row(
         &self,
         law: &JointLaw,
@@ -3990,31 +3941,10 @@ impl Model {
         dt: f64,
         end: f64,
         observed_silence: bool,
-        leg: ContinuousLeg,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
-            if leg == ContinuousLeg::Advance {
-                for v in &f.variance {
-                    if v.at(&branch.state.coordinates)? != 0.0 {
-                        return Err(
-                            "joint continuous observations require a supplied observation path"
-                                .into(),
-                        );
-                    }
-                }
-                for v in &f.factors {
-                    if v.variance.at(&branch.state.coordinates)? != 0.0
-                        && v.loadings.iter().any(|u| *u != 0.0)
-                    {
-                        return Err(
-                            "joint continuous observations require a supplied observation path"
-                                .into(),
-                        );
-                    }
-                }
-            }
             for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
                 if pi == 0.0 {
                     continue;
@@ -4031,7 +3961,7 @@ impl Model {
                     };
                 let hazard = self.joint_hazard(law, &source, flow, i)?;
                 let exit = positive_product(dt, hazard)?;
-                if leg == ContinuousLeg::AtEndpoint && exit > 0.5 {
+                if exit > 0.5 {
                     return Err(
                         "released propagation mesh violates positivity; refine model maximum_step"
                             .into(),
@@ -4041,22 +3971,14 @@ impl Model {
                 if !remaining.is_finite() || remaining < 0.0 {
                     return Err("joint propagation step exceeds positive generator bound".into());
                 }
-                let advanced = self.advance_point_source(law, &source, f, i, dt, end, leg)?;
                 if remaining > 0.0 {
-                    let mut stay = advanced.clone();
+                    let mut stay = source.clone();
                     stay.mass = positive_product(stay.mass, remaining)?;
                     emit(stay, None)?;
                 }
-                self.joint_hidden_jumps(
-                    law,
-                    flow,
-                    &source,
-                    &advanced,
-                    i,
-                    dt,
-                    end,
-                    |next, birth, _, _| emit(next, birth),
-                )?;
+                self.joint_hidden_jumps(law, flow, &source, i, dt, end, |next, birth, _, _| {
+                    emit(next, birth)
+                })?;
                 // No source coverage: emissions do not kill mass. Use the same
                 // already-advanced physical branch, not a second propagation.
                 if observed_silence {
@@ -4067,7 +3989,7 @@ impl Model {
                     if !pending.public_received && !pending.public_lost {
                         let rate = phases.public_rates[pending.phase];
                         if rate > 0.0 {
-                            let mut emitted = advanced.clone();
+                            let mut emitted = source.clone();
                             emitted.mass =
                                 positive_product(positive_product(emitted.mass, dt)?, rate)?;
                             emitted.pending[k].public_lost = true;
@@ -4079,7 +4001,7 @@ impl Model {
                         if rate == 0.0 {
                             continue;
                         }
-                        let mut emitted = advanced.clone();
+                        let mut emitted = source.clone();
                         emitted.mass = positive_product(positive_product(emitted.mass, dt)?, rate)?;
                         if let Some(l) = arrival.leg {
                             emitted.pending[k].fills[l].lost_atoms += arrival.quantity_atoms;
@@ -4101,7 +4023,7 @@ impl Model {
                     {
                         continue;
                     }
-                    self.immediate_mark_row(law, flow, &source, &advanced, i, mark, dt, |next| {
+                    self.immediate_mark_row(law, flow, &source, i, mark, dt, |next| {
                         emit(next, None)
                     })?;
                 }
@@ -4118,7 +4040,6 @@ impl Model {
         law: &'l JointLaw,
         flow: &str,
         source: &JointBranch,
-        advanced: &JointBranch,
         i: usize,
         dt: f64,
         end: f64,
@@ -4137,7 +4058,7 @@ impl Model {
             let rate = nonnegative_joint(f.hidden_rates[i][j].at(&source.state.coordinates)?)?;
             if rate > 0.0 {
                 let mut next = self.joint_point(
-                    advanced,
+                    source,
                     j,
                     positive_product(positive_product(source.mass, dt)?, rate)?,
                 )?;
@@ -4164,16 +4085,16 @@ impl Model {
                 if rate > 0.0 {
                     for destination in self.joint_physical_path(
                         law,
-                        advanced,
+                        source,
                         event,
                         i,
                         j,
                         end,
                         positive_product(positive_product(source.mass, dt)?, rate)?,
                     )? {
-                        let weight = if destination.pending.len() > advanced.pending.len() {
+                        let weight = if destination.pending.len() > source.pending.len() {
                             law.delivery.hypotheses[j].initial
-                                [destination.pending[advanced.pending.len()].phase]
+                                [destination.pending[source.pending.len()].phase]
                         } else {
                             1.0
                         };
@@ -4201,7 +4122,7 @@ impl Model {
                 )?
                 && rate > 0.0
             {
-                let mut next = advanced.clone();
+                let mut next = source.clone();
                 next.mass = positive_product(positive_product(next.mass, dt)?, rate)?;
                 next.activate_command(law, activation.command)?;
                 emit(next, None, rate, 1.0)?;
@@ -4215,101 +4136,13 @@ impl Model {
                 if phase == pending.phase || *rate == 0.0 {
                     continue;
                 }
-                let mut next = advanced.clone();
+                let mut next = source.clone();
                 next.mass = positive_product(positive_product(next.mass, dt)?, *rate)?;
                 next.pending[pending_index].phase = phase;
                 emit(next, None, *rate, 1.0)?;
             }
         }
         Ok(())
-    }
-    pub fn joint_survive(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        self.joint_survive_duration(law, prior, flow, end, end - prior.time, options)
-    }
-    fn joint_survive_duration(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        duration: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        law.validate(self)?;
-        self.validate_joint(law, prior)?;
-        if !end.is_finite()
-            || !duration.is_finite()
-            || duration < 0.0
-            || (duration == 0.0) != (end == prior.time)
-            || end < prior.time
-            || !options.maximum_step.is_finite()
-            || options.maximum_step <= 0.0
-            || options.maximum_steps == 0
-            || !options.tolerance.is_finite()
-            || options.tolerance <= 0.0
-        {
-            return Err("invalid joint propagation interval or capacity".into());
-        }
-        let mut posterior = prior.clone();
-        let mut elapsed = 0.0;
-        let mut log_likelihood = 0.0;
-        for _ in 0..options.maximum_steps {
-            if elapsed == duration {
-                break;
-            }
-            let mut hazard: f64 = 0.0;
-            for branch in &posterior.branches {
-                for (i, pi) in branch.theta.probabilities()?.iter().enumerate() {
-                    if *pi > 0.0 {
-                        hazard = hazard.max(self.joint_hazard(law, branch, flow, i)?);
-                    }
-                }
-            }
-            let dt = options
-                .maximum_step
-                .min(duration - elapsed)
-                .min(if hazard > 0.0 {
-                    0.5 / hazard
-                } else {
-                    f64::INFINITY
-                });
-            let next_elapsed = (elapsed + dt).min(duration);
-            let next_time = if next_elapsed == duration {
-                end
-            } else {
-                prior.time + next_elapsed
-            };
-            if next_elapsed <= elapsed
-                || next_time <= posterior.time
-                || next_time > end
-                || next_elapsed < duration && next_time == end
-            {
-                return Err("joint propagation step exceeds timestamp precision".into());
-            }
-            posterior = self.joint_silent_step_at(law, &posterior, flow, dt, next_time)?;
-            let mass = normalize_joint(&mut posterior)?;
-            log_likelihood += mass.ln();
-            elapsed = next_elapsed;
-        }
-        if elapsed != duration || posterior.time != end {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
-        self.validate_joint(law, &posterior)?;
-        let expected_wealth = joint_wealth(&posterior);
-        Ok(JointTransition {
-            posterior,
-            log_likelihood,
-            expected_wealth,
-            operator_error: JointOperatorError::from_projection(None),
-            support_projection: None,
-        })
     }
 }
 
@@ -4398,7 +4231,10 @@ impl Model {
     }
 
     fn public_sources<'a, W>(
-        law: &JointLaw, branch: &'a JointBranch, label: &str, trade: &crate::facts::PublicTrade,
+        law: &JointLaw,
+        branch: &'a JointBranch,
+        label: &str,
+        trade: &crate::facts::PublicTrade,
         mut mark: impl FnMut(SweepQuantity) -> Result<Option<W>>,
         mut emit: impl FnMut(PublicOwner<'a>, W) -> Result<()>,
     ) -> Result<()> {
@@ -4637,7 +4473,6 @@ impl Model {
         law: &JointLaw,
         flow: &str,
         source: &JointBranch,
-        advanced: &JointBranch,
         i: usize,
         mark: &MarkedObservation,
         scale: f64,
@@ -4651,9 +4486,9 @@ impl Model {
             if rate == 0.0 {
                 continue;
             }
-            let mut next = advanced.clone();
+            let mut next = source.clone();
             next.mass = positive_product(positive_product(source.mass, scale)?, rate)?;
-            next.state = mark.reset.apply(&advanced.state)?;
+            next.state = mark.reset.apply(&source.state)?;
             next.transform_covariance(&mark.reset)?;
             transport_other_orders(law, source.state.mode, flow, &mark.label, &mut next)?;
             let mut theta = vec![0.0; self.hidden_states];
@@ -4701,51 +4536,13 @@ impl Model {
                 if received.is_some_and(|(_, payload)| !matches_reset_payload(mark, payload)) {
                     continue;
                 }
-                self.immediate_mark_row(law, flow, &source, &source, i, mark, 1.0, |next| {
+                self.immediate_mark_row(law, flow, &source, i, mark, 1.0, |next| {
                     emit(label, next)
                 })?;
             }
         }
         Ok(())
     }
-    pub fn condition_joint(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        observation: &JointObservation,
-        time_origin_ns: u64,
-        known_mode: usize,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        let transition = self.condition_joint_with_evolution(
-            law,
-            prior,
-            flow,
-            observation,
-            time_origin_ns,
-            known_mode,
-            &[],
-            projection::ProjectionMode::Strict,
-            |end, duration, unobserved| {
-                if unobserved {
-                    self.joint_unobserved_duration(law, prior, flow, end, duration, options)
-                } else {
-                    self.joint_survive_duration(law, prior, flow, end, duration, options)
-                }
-            },
-            |mut transition| {
-                compact_joint_branches(&mut transition.posterior.branches, law.maximum_branches)?;
-                Ok(transition)
-            },
-        )?;
-        if transition.posterior.known_mode != known_mode {
-            return Err("message projection differs from canonical known mode".into());
-        }
-        Ok(transition)
-    }
-    // Keep evidence identity, duplicate handling, and authoritative event
-    // conditioning common to the finite point and hybrid propagation paths.
     fn condition_joint_with_evolution<F, G>(
         &self,
         law: &JointLaw,
@@ -4760,7 +4557,7 @@ impl Model {
         finish: G,
     ) -> Result<JointTransition>
     where
-        F: FnOnce(f64, f64, bool) -> Result<JointTransition>,
+        F: FnOnce(f64, u64, bool) -> Result<JointTransition>,
         G: FnOnce(JointTransition) -> Result<JointTransition>,
     {
         law.validate(self)?;
@@ -4840,12 +4637,11 @@ impl Model {
             .receive_ns()
             .checked_sub(prior_ns)
             .ok_or("joint receipt precedes prior integer timestamp")?;
-        let duration = duration_ns as f64 / 1_000_000_000.0;
         // A reconciliation request is exogenous to delivery time. Its interval
         // carries no no-message evidence while source coverage is unknown.
         let mut transition = evolve(
             end,
-            duration,
+            duration_ns,
             matches!(observation, JointObservation::Reconciliation { .. }),
         )?;
         // These forward distributions answer a question from the PRE-packet
@@ -6677,7 +6473,6 @@ impl JointKernel<'_> {
                 flow,
                 step,
                 endpoint.time,
-                ContinuousLeg::AtEndpoint,
             )?;
             let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
             let emitted_mass: f64 = emissions
@@ -7407,7 +7202,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v36-canonical-clock-interval",
+            "joint-source-theta-receipt-law-v37-silence-clock-interval",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
@@ -8112,112 +7907,6 @@ fn next_planned_sequence(prior: &JointPosterior) -> Result<u64> {
 }
 
 impl Model {
-    /// Propagate an interval for which all notification sources are unobserved.
-    /// Unlike survival, every observable jump is reinjected. No source gap is
-    /// negative evidence, and lost deliveries never become observed fills.
-    pub fn joint_unobserved(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        self.joint_unobserved_duration(law, prior, flow, end, end - prior.time, options)
-    }
-    fn joint_unobserved_duration(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        duration: f64,
-        options: &Propagation,
-    ) -> Result<JointTransition> {
-        law.validate(self)?;
-        self.validate_joint(law, prior)?;
-        if !end.is_finite()
-            || !duration.is_finite()
-            || duration < 0.0
-            || (duration == 0.0) != (end == prior.time)
-            || end < prior.time
-            || !options.maximum_step.is_finite()
-            || options.maximum_step <= 0.0
-            || options.maximum_steps == 0
-            || !options.tolerance.is_finite()
-            || options.tolerance <= 0.0
-        {
-            return Err("invalid unobserved joint interval".into());
-        }
-        let mut posterior = prior.clone();
-        let mut elapsed = 0.0;
-        for _ in 0..options.maximum_steps {
-            if elapsed == duration {
-                break;
-            }
-            let mut hazard: f64 = 0.0;
-            for branch in &posterior.branches {
-                for (i, p) in branch.theta.probabilities()?.iter().enumerate() {
-                    if *p > 0.0 {
-                        hazard = hazard.max(self.joint_hazard(law, branch, flow, i)?);
-                    }
-                }
-            }
-            let dt = options
-                .maximum_step
-                .min(duration - elapsed)
-                .min(if hazard > 0.0 {
-                    0.5 / hazard
-                } else {
-                    f64::INFINITY
-                });
-            let next_elapsed = (elapsed + dt).min(duration);
-            let next_time = if next_elapsed == duration {
-                end
-            } else {
-                prior.time + next_elapsed
-            };
-            if next_elapsed <= elapsed
-                || next_time <= posterior.time
-                || next_time > end
-                || next_elapsed < duration && next_time == end
-            {
-                return Err("joint propagation step exceeds timestamp precision".into());
-            }
-            let next = self.joint_unobserved_step_at(law, &posterior, flow, dt, next_time)?;
-            posterior = next;
-            elapsed = next_elapsed;
-        }
-        if elapsed != duration || posterior.time != end {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
-        self.validate_joint(law, &posterior)?;
-        let expected_wealth = joint_wealth(&posterior);
-        Ok(JointTransition {
-            posterior,
-            log_likelihood: 0.0,
-            expected_wealth,
-            operator_error: JointOperatorError::from_projection(None),
-            support_projection: None,
-        })
-    }
-    fn joint_unobserved_step_at(
-        &self,
-        law: &JointLaw,
-        prior: &JointPosterior,
-        flow: &str,
-        dt: f64,
-        end: f64,
-    ) -> Result<JointPosterior> {
-        let mut next =
-            self.joint_unobserved_step_with(law, prior, flow, dt, end, ContinuousLeg::Advance)?;
-        let mass = evolution::represented_mass(&next.branches)?;
-        if mass.lower < 1.0 - 1e-10 || mass.upper > 1.0 + 1e-10 {
-            return Err("unobserved joint generator lost probability mass".into());
-        }
-        normalize_joint(&mut next)?;
-        Ok(next)
-    }
     pub(super) fn joint_unobserved_step_with(
         &self,
         law: &JointLaw,
@@ -8225,10 +7914,9 @@ impl Model {
         flow: &str,
         dt: f64,
         end: f64,
-        leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("gap", end);
-        self.accumulate_joint_point_row(law, prior, flow, dt, end, false, leg, &mut measure)?;
+        self.accumulate_joint_point_row(law, prior, flow, dt, end, false, &mut measure)?;
         let mut next = prior.with_branches(measure.into_belief());
         next.time = end;
         Ok(next)

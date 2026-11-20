@@ -44,8 +44,8 @@ dH_jk^(θ)/dt=−β_k(θ)H_jk^(θ),  jump=β_k(θ)g_j(mark)
 
 - joint/hawkes.rs：MemoryBasis::{of,matches}、Memory::{validate,advance,excite,history_rate_error} 绑定参数记忆含义；未知历史的强度误差不自动变成财富误差。
 - joint/belief_qvi.rs：Model::flows 同时生成隐藏流入/流出和 survival drift；survive_with_log_likelihood 使用同一 flow，拒绝未给实际观测路径的连续观测扩散。
-- Model::{joint_silent_step,joint_survive,condition_joint} 保留隐藏物理分支、待通知及 phase；source/epoch/sequence 重复只消费一次，冲突重复拒绝，未知 source gap 不允许解释为无消息。
-- joint_silent_step 是具有正性步长条件的一阶 sub-Markov 步；joint_survive 返回 error=None。正性/归一化不构成连续过滤误差上界；Propagation::tolerance 字段存在也不意味着该路径已提供认证误差。
+- Canonical 收包经 JointKernel 条件化，保留隐藏物理分支、待通知及 phase；相同证据只消费一次，冲突重复拒绝，未知 source gap 不允许解释为无消息。
+- 混合传播中的离散静默步仍是一阶 sub-Markov 步；正性、归一化和 `Propagation::tolerance` 本身不构成连续过滤误差上界。
 
 状态：上述商法则/指数记忆为 ProvenUnderAssumptions；真实通知律、长期漂移/参数支持、重过滤与传播数值界 Unknown。既有定向源码：different_beta_memories_and_silence_use_the_same_generator、restored_memory_refuses_a_different_decay_or_mark_basis、missing_history_bound_matches_the_same_events_under_one_basis；本审计未执行。
 
@@ -133,7 +133,7 @@ parametric::{Catalog,SideState} 保存 lot/partial fill/slot/spacing/FSM；Marke
 
 ### B2 单一隐藏成交—消息—账务路径
 
-JointLaw/JointPosterior/PendingNotification 和 joint_public_emission/joint_private_emission/condition_joint 关联公开事件、隐藏物理成交和私有确认，支持模型内 public-first/private-first。Session 已删除 Held/Frozen 经济等待队列，Event::EvidenceApplied 同事务持久提交真实事实与联合 posterior。实际 Ledger 只按确认身份记账，不把概率当 Fill。历史 Reconciliation 与私有到达去重分别保存；空查询不是 no-fill，晚私有消息不结清所有先前 public trade。
+JointKernel 的收包条件化通过 JointLaw/JointPosterior/PendingNotification 关联公开事件、隐藏物理成交和私有确认，支持模型内 public-first/private-first。Session 已删除 Held/Frozen 经济等待队列，Event::EvidenceApplied 同事务持久提交真实事实与联合 posterior。实际 Ledger 只按确认身份记账，不把概率当 Fill。历史 Reconciliation 与私有到达去重分别保存；空查询不是 no-fill，晚私有消息不结清所有先前 public trade。
 
 JointKernel::wait_action 合并同一可观察 emission 后才作 Bellman 选择；逐隐藏分支最大化会给不可用的先知信息。aggTrade 范围不等于完整 L3；L2 净变化不识别真实队列/cancel ordering。时间离散、扩散 cubature、phase law、容量仍需数值/统计资格；无阻塞处理不等于数学闭合。
 
@@ -799,11 +799,19 @@ State v59、ModelRelease v33，posterior key 为 `joint-posterior-key-v7-pgf-der
 
 针对同日 `cea5872` 静态审计，本轮补充两项安全语义。
 
-- `conditional_cme_fsp_from_transition` 现在要求输入 `JointOperatorError` 已被同一 kernel 认证，并将 incoming posterior TV、escaped tail 和已有 support omission 作为未匹配概率质量传播到每个保留结果、首达质量和逃逸账本。支持集内的转移误差不再被隐含当作零。当前生产记录仍为 `certified=false`，因此未经认证的输入显式返回 `None`。
+- 续传 FSP 使用与核、时刻和后验锚点匹配的 `FilteredFspEnclosure`，保留未归一化质量区间、归一化证据和遗漏账本。仅有上一步的 TV 或逃逸标量不等于该条件测度，不能作为续传凭据。
 - 动作模板校验改名为 action provenance 校验。它只验证发布模板、执行依赖、Catalog 和 evidence summary 的身份与覆盖期，不再被命名为完整 risk qualification。新增风险动作在缺少 action-conditional Own Fill、markout、退出损失与参数不确定性区间时继续返回 `Unknown`。
 
 本修正没有设置 `JointOperatorError::certified=true`，没有把 `unidentified` 改成已识别，也没有放宽 Post/Amend 的控制门禁。普通新增风险 Maker 动作仍需同一 \(K,\pi,T,g\) 下的反馈策略下界、全部合法安全策略上界、完整路径风险及真实行动条件统计证据。
 
+
+### Canonical 收包时钟的数值边界
+
+时间差从 Canonical 整数纳秒计算一次。在固定原点允许的范围内，若可精确表示为 binary64 秒，则取点；否则用相邻浮点数包住真值。静态离散 FSP 的 Poisson 权、混合路径的静默证据和实际标记收包的路径查询都使用该时间包络。前向首达 CDF 仍在标明的浮点时刻求值，不作为非点实际时钟的证据。
+
+在无隐藏跳、自主非扩张仿射漂移的支持域内，每段的确定性轨迹由其端点包住；随机坐标必须有全路径适用的强度界。允许两个面板时分别积分隐藏和收包速率的上下界。收包密度使用末段的瞬时强度界，不使用时间平均强度。隐藏跳后的路径仍计入未解析质量；不能从无跳轨迹推断跳后状态。
+
+静默证据与越界后验是无量纲概率；标记收包证据是对时间的密度（每秒），可以大于一。条件化要求相应证据的下界严格为正。该界针对输入代表的先验，不能替代真实 wire 测量律、累积后验误差，或到固定 T/g 的同策略财富与账户路径风险证明。此处没有真实 ModelRelease 回放或 Linux Shadow 验收结果。
 
 ### 2026-11-20 固定终点 continuation 的预算传播
 

@@ -208,7 +208,7 @@ impl JointKernel<'_> {
                 &[]
             },
             projection_mode,
-            |end, duration, unobserved| {
+            |end, duration_ns, unobserved| {
                 // The shared receipt handler checks evidence identity and
                 // returns duplicates before this fresh-receipt check.
                 if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
@@ -218,11 +218,7 @@ impl JointKernel<'_> {
                     prior,
                     flow,
                     end,
-                    duration,
-                    // ns / 10^9 is dyadic iff all factors of five cancel.
-                    // The fixed-origin clock bounds ns to at most 2^52.
-                    (observation.receive_ns() - model_instant_ns(time_origin_ns, prior.time)?)
-                        .is_multiple_of(1_953_125),
+                    duration_ns,
                     unobserved,
                     projection_mode,
                     fsp_seed,
@@ -399,8 +395,7 @@ impl JointKernel<'_> {
         prior: &JointPosterior,
         flow: &str,
         end: f64,
-        duration: f64,
-        exact_receipt_clock: bool,
+        duration_ns: u64,
         unobserved: bool,
         projection_mode: ProjectionMode,
         fsp_seed: Option<&projection::FilteredFspEnclosure>,
@@ -410,6 +405,10 @@ impl JointKernel<'_> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, prior)?;
         let options = self.propagation;
+        let duration = model_time(0, duration_ns)?;
+        // model_time bounds the integer to 2^52. Its conversion to seconds
+        // is exact iff the denominator's factor 5^9 cancels.
+        let exact_receipt_clock = duration_ns.is_multiple_of(1_953_125);
         if !end.is_finite()
             || !duration.is_finite()
             || duration < 0.0
@@ -577,23 +576,11 @@ impl JointKernel<'_> {
                 )?
             } else {
                 let next = if unobserved {
-                    self.model.joint_unobserved_step_with(
-                        self.law,
-                        &endpoint,
-                        flow,
-                        dt,
-                        next_time,
-                        ContinuousLeg::AtEndpoint,
-                    )?
+                    self.model
+                        .joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time)?
                 } else {
-                    self.model.joint_silent_step_with(
-                        self.law,
-                        &endpoint,
-                        flow,
-                        dt,
-                        next_time,
-                        ContinuousLeg::AtEndpoint,
-                    )?
+                    self.model
+                        .joint_silent_step_with(self.law, &endpoint, flow, dt, next_time)?
                 };
                 (next, Interval::point(0.0))
             };
@@ -679,14 +666,18 @@ impl JointKernel<'_> {
                     }
                 }
             }
-            let silence = if let Some(mark) = self.mark_wealth {
+            let mut silence = None;
+            if let Some(mark) = self.mark_wealth {
                 let barrier = CoordinateBarrier::AtMost {
                     axis: mark.mark_axis,
                     level: 0.0,
                 };
                 if retain_silence {
-                    match self.coordinate_hit_given_silence(prior, flow, duration, barrier, None) {
-                        Ok(p) => operator_error.nonpositive_mark_given_silence = Some(p),
+                    match self.hit_given_silence_window(prior, flow, receipt_time, barrier, None) {
+                        Ok((p, evidence)) => {
+                            operator_error.nonpositive_mark_given_silence = Some(p);
+                            silence = Some(evidence);
+                        }
                         Err(reason) => {
                             operator_error = operator_error
                                 .with_unknown_reason(format!("silent mark boundary: {reason}"))
@@ -703,19 +694,22 @@ impl JointKernel<'_> {
                     }
                 }
                 match self.hit_clock_and_silence(prior, flow, barrier, offsets) {
-                    Ok((event, silence)) => {
+                    Ok((event, knot_silence)) => {
                         operator_error.nonpositive_mark_before_receipt = Some(event);
-                        Ok(silence)
+                        // A forecast knot is a point query, not an enclosure
+                        // of the time elapsed on a rounded canonical clock.
+                        if exact_receipt_clock {
+                            silence = Some(knot_silence);
+                        }
                     }
                     Err(reason) => {
                         operator_error = operator_error
                             .with_unknown_reason(format!("mark positivity boundary: {reason}"));
-                        self.silent_pdmp_enclosure(prior, flow, duration)
                     }
                 }
-            } else {
-                self.silent_pdmp_enclosure(prior, flow, duration)
-            };
+            }
+            let silence =
+                silence.map_or_else(|| self.silent_pdmp_enclosure(prior, flow, receipt_time), Ok);
             match silence.and_then(|true_silence| {
                 let reported = first_arrival::stopped_clock(
                     Interval::point(-(log_likelihood + likelihood_correction)),

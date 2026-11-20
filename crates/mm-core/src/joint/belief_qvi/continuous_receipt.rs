@@ -357,7 +357,8 @@ impl JointKernel<'_> {
             known_mode,
             &[],
             super::projection::ProjectionMode::Strict,
-            |end, dt, _| {
+            |end, duration_ns, _| {
+                let dt = model_time(0, duration_ns)?;
                 if dt <= 0.0
                     || observed.is_empty()
                     || observed.len() > MAX_RECEIPT_AXES

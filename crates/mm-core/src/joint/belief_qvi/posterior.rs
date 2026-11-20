@@ -541,12 +541,3 @@ impl JointBranchMeasure {
         JointBelief { blocks }
     }
 }
-
-pub(super) fn compact_joint_branches(branches: &mut JointBelief, maximum: usize) -> Result<()> {
-    let mut measure = JointBranchMeasure::new(maximum);
-    for branch in std::mem::take(branches) {
-        measure.insert(branch)?;
-    }
-    *branches = measure.into_belief();
-    Ok(())
-}

@@ -1185,7 +1185,6 @@ impl JointKernel<'_> {
                 self.law,
                 flow,
                 &source,
-                &source,
                 theta,
                 1.0,
                 prior.time,

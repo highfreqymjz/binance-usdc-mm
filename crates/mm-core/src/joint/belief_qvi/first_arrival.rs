@@ -172,9 +172,11 @@ impl JointKernel<'_> {
         if duration == 0.0 {
             return Ok(Interval::point(0.0));
         }
-        intersect_probability(
-            Interval::point(1.0).sub(self.silent_pdmp_enclosure(prior, flow, duration)?)?,
-        )
+        intersect_probability(Interval::point(1.0).sub(self.silent_pdmp_enclosure(
+            prior,
+            flow,
+            Interval::point(duration),
+        )?)?)
     }
 
     /// Bracket silence without freezing Hawkes rates at the mesh endpoint.
@@ -186,9 +188,9 @@ impl JointKernel<'_> {
         &self,
         prior: &JointPosterior,
         flow: &str,
-        dt: f64,
+        duration: Interval,
     ) -> Result<Interval> {
-        self.pdmp_path_enclosure(prior, flow, dt, None)
+        self.pdmp_weighted_path(prior, flow, duration, None, None, &mut [])
             .map(|(_, silence)| silence)
     }
 
@@ -227,6 +229,7 @@ impl JointKernel<'_> {
         endpoint: Option<Interval>,
     ) -> Result<Interval> {
         self.hit_given_silence_window(prior, flow, Interval::point(duration), barrier, endpoint)
+            .map(|(posterior, _)| posterior)
     }
 
     pub(super) fn hit_given_silence_window(
@@ -236,13 +239,16 @@ impl JointKernel<'_> {
         duration: Interval,
         barrier: CoordinateBarrier,
         endpoint: Option<Interval>,
-    ) -> Result<Interval> {
+    ) -> Result<(Interval, Interval)> {
         let (mass, evidence) =
             self.coordinate_hit_and_evidence(prior, flow, duration, barrier, endpoint, true)?;
         if evidence.lower <= 0.0 {
             return Err("silent boundary posterior lacks a positive evidence lower bound".into());
         }
-        intersect_probability(mass.div_positive(evidence)?)
+        Ok((
+            intersect_probability(mass.div_positive(evidence)?)?,
+            evidence,
+        ))
     }
 
     fn coordinate_hit_and_evidence(
