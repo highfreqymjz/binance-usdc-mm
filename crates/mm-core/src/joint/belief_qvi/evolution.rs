@@ -369,7 +369,10 @@ impl JointKernel<'_> {
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
         let mut likelihood_correction: f64 = 0.0;
-        let mut conditional_cme_numerical: Option<f64> = None;
+        // Tracks only total-variation error introduced by consecutive
+        // normalized CME substeps. It does not certify upstream posterior or
+        // finite-domain projection error, and becomes unknown on hybrid fallback.
+        let mut conditional_cme_numerical = Some(0.0_f64);
         // Same released clock as first-arrival control, independent of support.
         for dt in self.propagation_mesh(prior.time, end, duration)? {
             let next_elapsed = if dt >= duration - elapsed {
@@ -391,11 +394,27 @@ impl JointKernel<'_> {
                 self.conditional_cme_step(&posterior, flow, next_time, dt, coverage, bounded)?;
             let (mut next, point_escape, continuous_escape, cme_retained, max_notifications) =
                 if let Some(cme) = finite {
-                    conditional_cme_numerical = Some(
-                        Interval::point(conditional_cme_numerical.unwrap_or(0.0))
-                            .add(cme.numerical_error)?
-                            .upper,
-                    );
+                    conditional_cme_numerical = conditional_cme_numerical
+                        .map(|previous| {
+                            // A previous normalized TV error contributes twice
+                            // that amount in L1. Add this step's unnormalized
+                            // L1 operator error, then condition against a lower
+                            // bound on the retained evidence.
+                            let unnormalized = Interval::point(previous)
+                                .mul(Interval::point(2.0))?
+                                .add(cme.numerical_error)?;
+                            let surviving = cme.retained_mass.lower;
+                            if surviving <= unnormalized.upper {
+                                Ok(1.0)
+                            } else {
+                                let denominator = Interval::point(surviving).sub(unnormalized)?;
+                                Ok(unnormalized
+                                    .div_positive(denominator)?
+                                    .upper
+                                    .min(1.0))
+                            }
+                        })
+                        .transpose()?;
                     (
                         cme.survivor,
                         cme.escaped_tail,
@@ -404,6 +423,7 @@ impl JointKernel<'_> {
                         cme.maximum_new_notifications,
                     )
                 } else {
+                    conditional_cme_numerical = None;
                     let cell =
                         self.split_hybrid_cell(&posterior, flow, next_time, dt, coverage, bounded)?;
                     (

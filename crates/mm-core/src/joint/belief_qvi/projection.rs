@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v7-fsp-count-tail";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v8-cme-tv-bound";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
@@ -24,10 +24,10 @@ pub struct JointOperatorError {
     pub transition: Option<f64>,
     #[serde(default)]
     pub escaped_tail: Option<f64>,
-    /// Outward-rounded sum of local unnormalized L1 reconstruction errors
-    /// from conditional CME substeps in this receipt. Bayesian normalization
-    /// and subsequent mark likelihoods can amplify those errors, so this
-    /// diagnostic alone does not certify transition or likelihood error.
+    /// Outward-rounded total-variation bound for conditional CME substeps in
+    /// this receipt. It excludes upstream posterior, finite-domain projection,
+    /// continuous-state, and observation-likelihood errors, so this diagnostic
+    /// alone does not certify transition or likelihood error.
     #[serde(default)]
     pub conditional_cme_numerical: Option<f64>,
     #[serde(default)]

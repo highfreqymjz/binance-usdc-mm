@@ -32,7 +32,9 @@ pub(super) struct ConditionalStep {
     /// FSP first-exit mass plus an upper bound for omitted Poisson powers.
     /// Covered receipts have their own killed sink and never enter this mass.
     pub escaped_tail: Interval,
-    /// Local L1 reconstruction error in the stored survivor vector.
+    /// Local L1 error in the unnormalized survivor measure from reconstruction
+    /// and omitted Poisson powers. This is only the CME substep error and
+    /// excludes upstream posterior and finite-domain projection errors.
     pub numerical_error: Interval,
     /// Enclosure of retained finite-expansion mass before materialization.
     pub retained_mass: Interval,
@@ -166,7 +168,7 @@ impl JointKernel<'_> {
                     upper: escaped.add(poisson_tail)?.upper,
                 }
             },
-            numerical_error: error,
+            numerical_error: error.add(poisson_tail)?,
             retained_mass,
             maximum_new_notifications: if self
                 .law
