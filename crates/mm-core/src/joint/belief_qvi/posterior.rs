@@ -207,8 +207,9 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 // Keep distinct physical atoms with one execution context during accumulation.
 // Occurrence times are diagnostics (the clock in the generator is the phase).
 struct ConditionalGroup {
+    key: Arc<[u8]>,
     execution: Arc<JointExecutionContext>,
-    atoms: BTreeMap<PhysicalKey, (PhysicalAtom, f64)>,
+    atoms: BTreeMap<Arc<PhysicalKey>, (PhysicalAtom, f64)>,
 }
 
 struct PhysicalAtom {
@@ -236,7 +237,7 @@ impl PhysicalAtom {
 }
 
 pub(super) struct JointBranchMeasure {
-    contexts: BTreeMap<Vec<u8>, ConditionalGroup>,
+    contexts: BTreeMap<Arc<[u8]>, ConditionalGroup>,
     context_key: Vec<u8>,
     keyed_execution: Weak<JointExecutionContext>,
     physical_key: PhysicalKey,
@@ -247,9 +248,26 @@ pub(super) struct JointBranchMeasure {
 }
 struct ProjectionAccumulator {
     escaped: Interval,
-    // Lower bound on the smallest represented weight currently retained.
-    // Exact-key accumulation can only increase weights.
-    floor: f64,
+    // Build on first overflow. Keep one index entry per retained atom.
+    ranked: Option<BTreeSet<ProjectionKey>>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ProjectionKey {
+    // Positive finite binary64 masses have the same order as their bits.
+    weight: u64,
+    context: Arc<[u8]>,
+    physical: Arc<PhysicalKey>,
+}
+
+impl ProjectionKey {
+    fn new(weight: f64, context: &Arc<[u8]>, physical: &Arc<PhysicalKey>) -> Self {
+        Self {
+            weight: weight.to_bits(),
+            context: Arc::clone(context),
+            physical: Arc::clone(physical),
+        }
+    }
 }
 impl JointBranchMeasure {
     pub(super) fn new(maximum: usize) -> Self {
@@ -268,7 +286,7 @@ impl JointBranchMeasure {
     pub(super) fn retain_bounded(mut self) -> Self {
         self.projection = Some(ProjectionAccumulator {
             escaped: Interval::point(0.0),
-            floor: 0.0,
+            ranked: None,
         });
         self
     }
@@ -299,39 +317,38 @@ impl JointBranchMeasure {
             .projection
             .as_mut()
             .ok_or("missing support projection")?;
-        if incoming > projection.floor {
-            let (context, key, weight) = self
-                .contexts
+        let contexts = &self.contexts;
+        let ranked = projection.ranked.get_or_insert_with(|| {
+            contexts
                 .iter()
                 .flat_map(|(context, group)| {
-                    group.atoms.iter().map(move |(key, (atom, correction))| {
-                        (context, key, atom.mass + correction)
+                    group.atoms.iter().map(move |(key, (atom, _))| {
+                        ProjectionKey::new(atom.mass, context, key)
                     })
                 })
-                .min_by(|a, b| a.2.total_cmp(&b.2))
-                .ok_or("zero retained atom capacity")?;
-            projection.floor = weight;
-            if incoming > weight {
-                let context = context.clone();
-                let key = key.clone();
-                let group = self
-                    .contexts
-                    .get_mut(&context)
-                    .ok_or("missing projection context")?;
-                let (evicted, correction) =
-                    group.atoms.remove(&key).ok_or("missing evicted atom")?;
-                projection.escaped = projection
-                    .escaped
-                    .add(Interval::point(evicted.mass).add(Interval::point(correction))?)?;
-                if group.atoms.is_empty() {
-                    self.contexts.remove(&context);
-                }
-                self.len -= 1;
-                return Ok(true);
-            }
+                .collect()
+        });
+        let lowest = ranked.first().ok_or("zero retained atom capacity")?;
+        // The context and physical keys preserve the original tie order.
+        if incoming.to_bits() <= lowest.weight {
+            projection.escaped = projection.escaped.add(Interval::point(incoming))?;
+            return Ok(false);
         }
-        projection.escaped = projection.escaped.add(Interval::point(incoming))?;
-        Ok(false)
+        let lowest = ranked.pop_first().ok_or("missing lowest projected atom")?;
+        let group = self
+            .contexts
+            .get_mut(&lowest.context)
+            .ok_or("missing projection context")?;
+        let (evicted, _) = group
+            .atoms
+            .remove(&lowest.physical)
+            .ok_or("missing evicted atom")?;
+        projection.escaped = projection.escaped.add(Interval::point(evicted.mass))?;
+        if group.atoms.is_empty() {
+            self.contexts.remove(&lowest.context);
+        }
+        self.len -= 1;
+        Ok(true)
     }
 
     pub(super) fn at_stage(mut self, stage: &'static str, time: f64) -> Self {
@@ -351,12 +368,12 @@ impl JointBranchMeasure {
         let mut public_measures = BTreeSet::new();
         let mut pending_max = 0;
         let mut public_labels: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
-        let has_context = self.contexts.contains_key(&self.context_key);
+        let has_context = self.contexts.contains_key(self.context_key.as_slice());
         let entries = self.contexts.values().flat_map(|group| {
             group
                 .atoms
                 .keys()
-                .map(|key| (key, group.execution.pending.len()))
+                .map(|key| (key.as_ref(), group.execution.pending.len()))
         });
         for (key, pending) in entries.chain(std::iter::once((
             &self.physical_key,
@@ -427,7 +444,7 @@ impl JointBranchMeasure {
             self.keyed_execution = Arc::downgrade(execution);
         }
 
-        if let Some(group) = self.contexts.get_mut(&self.context_key) {
+        if let Some(group) = self.contexts.get_mut(self.context_key.as_slice()) {
             // The key is lossless on validated path resources. JSON maps
             // nonfinite numbers to null; fail closed on any invalid collision
             // instead of merging it with a different or absent risk resource.
@@ -435,6 +452,7 @@ impl JointBranchMeasure {
                 return Err("ambiguous path risk identity in posterior key".into());
             }
             if let Some((existing, correction)) = group.atoms.get_mut(&self.physical_key) {
+                let previous_mass = existing.mass;
                 let mass = existing.mass + branch.mass;
                 if !mass.is_finite() {
                     return Err("joint branch mass overflow".into());
@@ -492,6 +510,19 @@ impl JointBranchMeasure {
                         *old = new.occurred_at;
                     }
                 }
+                let current_mass = existing.mass;
+                if previous_mass != current_mass
+                    && let Some(ranked) = self.projection.as_mut().and_then(|p| p.ranked.as_mut())
+                {
+                    let (physical, _) = group
+                        .atoms
+                        .get_key_value(&self.physical_key)
+                        .ok_or("missing merged projected atom")?;
+                    if !ranked.remove(&ProjectionKey::new(previous_mass, &group.key, physical)) {
+                        return Err("missing projected atom rank".into());
+                    }
+                    ranked.insert(ProjectionKey::new(current_mass, &group.key, physical));
+                }
                 return Ok(());
             }
         }
@@ -518,21 +549,33 @@ impl JointBranchMeasure {
             covariance: branch.covariance,
             unnotified: branch.unnotified,
         };
+        let key = self
+            .contexts
+            .get_key_value(self.context_key.as_slice())
+            .map_or_else(
+                || Arc::from(self.context_key.as_slice()),
+                |(key, _)| Arc::clone(key),
+            );
         let group = self
             .contexts
-            .entry(self.context_key.clone())
+            .entry(Arc::clone(&key))
             .or_insert_with(|| ConditionalGroup {
+                key,
                 execution: branch.execution,
                 atoms: BTreeMap::new(),
             });
-        group.atoms.insert(self.physical_key.clone(), (atom, 0.0));
+        let physical = Arc::new(self.physical_key.clone());
+        if let Some(ranked) = self.projection.as_mut().and_then(|p| p.ranked.as_mut()) {
+            ranked.insert(ProjectionKey::new(atom.mass, &group.key, &physical));
+        }
+        group.atoms.insert(physical, (atom, 0.0));
         self.len += 1;
         Ok(())
     }
 
     pub(super) fn into_support(self) -> Vec<JointBranch> {
         let mut support = Vec::with_capacity(self.len);
-        for ConditionalGroup { execution, atoms } in self.contexts.into_values() {
+        for ConditionalGroup { execution, atoms, .. } in self.contexts.into_values() {
             let mut clock_variants = BTreeMap::new();
             for (atom, correction) in atoms.into_values() {
                 let context = if atom
