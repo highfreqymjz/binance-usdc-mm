@@ -122,21 +122,7 @@ pub(super) fn operating_continuation(
     if state.time != time || time >= artifact.joint.options.end {
         return Err("operating continuation violates the fixed model clock".into());
     }
-    let offset = artifact
-        .expires_ns
-        .checked_sub(artifact.time_origin_ns)
-        .ok_or("authorization T precedes the model origin")?;
-    let exact_end =
-        Interval::point(offset as f64).div_positive(Interval::point(1_000_000_000.0))?;
-    let horizon = Interval {
-        lower: exact_end.lower.min(artifact.joint.options.end),
-        upper: exact_end.upper.max(artifact.joint.options.end),
-    }
-    .sub(Interval::point(time))?;
-    let seconds = Interval {
-        lower: horizon.lower.max(0.0),
-        upper: horizon.upper,
-    };
+    let seconds = super::continuation_bound::remaining_seconds(artifact, time)?;
     let Ok(domain) = FiniteResidualDomain::for_remaining(artifact, seconds, state)? else {
         return Ok(None);
     };
