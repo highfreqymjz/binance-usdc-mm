@@ -89,6 +89,7 @@ fn assessment_current(
         )
     });
     Ok(proposal.identity == artifact.model.identity
+        && proposal.feedback_cancel_ttl_ns == state.feedback_cancel_ttl_ns
         && proposal.artifact_hash == artifact_hash
         && certificate.artifact_hash == artifact_hash
         && certificate.value_hash == artifact.value_hash()?

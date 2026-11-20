@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 51;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 52;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -948,6 +948,7 @@ pub struct Proposal {
     /// Replay identity of the evaluated posterior, exact plans and root
     /// decision; distinct from the immutable send-gate value contract.
     pub joint_solution_hash: String,
+    pub feedback_cancel_ttl_ns: u64,
     pub decision: qvi::Decision,
     pub plan: Plan,
     #[serde(default)]
@@ -955,15 +956,23 @@ pub struct Proposal {
 }
 /// Identity of the selected root action and the actual review policy. The
 /// solution digest also commits to the held flow and the Core-bound root.
-fn feedback_candidate_hash(decision: &qvi::Decision, plan: &Plan, solution: &str) -> Result<String> {
+fn feedback_candidate_hash(
+    decision: &qvi::Decision,
+    plan: &Plan,
+    solution: &str,
+    cancel_ttl_ns: u64,
+) -> Result<String> {
     controller::fingerprint(&(
         "joint-feedback-candidate-v1", window::ONLINE_POLICY_VERSION, solution,
         decision.time.to_bits(), decision.next_review.to_bits(), &decision.choice, plan,
+        cancel_ttl_ns,
     ))
 }
 impl Proposal {
     pub(crate) fn feedback_candidate_hash(&self) -> Result<String> {
-        feedback_candidate_hash(&self.decision, &self.plan, &self.joint_solution_hash)
+        feedback_candidate_hash(
+            &self.decision, &self.plan, &self.joint_solution_hash, self.feedback_cancel_ttl_ns,
+        )
     }
 
     pub fn readiness_disposition(&self) -> ReadinessDisposition {
@@ -1060,18 +1069,14 @@ fn account_path_risk(
     )
 }
 
-pub fn mode_signature(state: &EngineState) -> Result<String> {
-    execution_facts_signature(state, false)
-}
-/// A local send attempt preserves the decided physical exposure. Receipts,
-/// timeout, expiry and dependency release change the feedback state.
+/// Includes the known execution mode and authoritative order/command facts.
 pub fn feedback_execution_signature(state: &EngineState) -> Result<String> {
     controller::fingerprint(&(
-        execution_facts_signature(state, true)?,
+        mode_signature(state)?,
         state.continuous_state.as_ref().map(|information| information.mode),
     ))
 }
-fn execution_facts_signature(state: &EngineState, feedback: bool) -> Result<String> {
+pub fn mode_signature(state: &EngineState) -> Result<String> {
     let orders: Vec<_> = state
         .orders
         .iter()
@@ -1097,13 +1102,7 @@ fn execution_facts_signature(state: &EngineState, feedback: bool) -> Result<Stri
                 CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
             )
         })
-        .map(|(id, c)| {
-            let status = match (feedback, c.status) {
-                (true, CommandStatus::Attempted) => CommandStatus::Prepared,
-                _ => c.status,
-            };
-            (*id, status)
-        })
+        .map(|(id, c)| (*id, c.status))
         .collect();
     controller::fingerprint(&(
         state.ledger.position,
@@ -2985,6 +2984,7 @@ impl Artifact {
             now_ns,
             expires_ns: self.expires_ns,
             joint_solution_hash,
+            feedback_cancel_ttl_ns: state.feedback_cancel_ttl_ns,
             decision,
             plan,
             readiness,
@@ -3363,7 +3363,9 @@ impl Artifact {
                 state.ledger.position,
                 state.ledger.cash_product_atoms,
             ))?,
-            candidate_hash: feedback_candidate_hash(decision, plan, joint_solution_hash)?,
+            candidate_hash: feedback_candidate_hash(
+                decision, plan, joint_solution_hash, state.feedback_cancel_ttl_ns,
+            )?,
             terminal_hash: controller::fingerprint(&(artifact_hash, terminal_time))?,
             authorization_hash: controller::fingerprint(&(
                 &state.config.contract,

@@ -946,3 +946,14 @@ Core 在提交 ContinuousDecision、准备实际命令并应用同核干预之�
 同一计划的本地 Prepared 到 Attempted 转换保留指纹，以允许正常逐条发送和发送后的资格复查。Waiting、UNKNOWN、完成及依赖释放仍分别改变指纹。此规则只定义实际反馈行为，完整反馈策略的价值和风险证明仍有缺口，保护撤单寿命的配置尚需纳入候选策略身份。在线策略身份 v29，Proposal replay v51，State v76。
 
 已执行 `cargo check --workspace --all-features --locked --offline`，编译成功。未运行测试。
+
+
+### 2026-11-20 反馈保护配置与本地发送前缀
+
+Core 的 `feedback_cancel_ttl_ns` 在 State 中持久化，初始值由已有安全合同的健康寿命导出。连接器在观察及决策入口通过 `FeedbackProtectionConfigured` 提交实际 ModelRelease 恢复配置，后续候选 Proposal 和候选哈希包含这项寿命。拒绝评估、ComputeDeadline 和显式保护请求使用已提交值。修改配置会撤销旧决策与评估，已有反馈或保护义务转入新配置的保护调度。配置与保护请求均使用 WAL Safety 类。Restart 保留配置与保护义务。
+
+补充上一节的发送语义。执行事实指纹使用精确的命令状态，成功提交并完成本地模型迁移的 Maker Attempt 在同一事件内推进执行指纹与发送水位。Attempt 先通过原决策的发送资格、账户风险、请求预算与独立保护校验，再持久化新的前缀，供 socket 前复查消费。新行情或私有观察不能通过这个本地前缀推进旧资格。ACK、Fill、Timeout、过期和依赖释放继续使旧资格失效。连续核迁移失败保持 ModelUnavailable，重启清除旧发送身份并保留 UNKNOWN 核账。
+
+此变更交付实际反馈身份与消费路径。实际持仓、挂单、在途及 UNKNOWN 状态下从当前时刻到同一 T/g 的策略价值界、非零核误差消费、同策略全程风险和完整动作组剪枝仍待实现。策略身份 v30，Proposal replay v52，State v77。已执行离线全特性 workspace 编译，未运行测试。
+
+非作者源码复核发现两项仍待完成的本地执行续接。真实发送入口使用新的单调时间，当前本地迁移要求该时间与已过滤 posterior 一致，缺少期间因果演化时会进入 ModelUnavailable。即使时间一致，本地迁移尚未同步推前 filtered_fsp 的 retained 测度及 continuation_anchor，下一次观察会判定前缀不连续。这两项均影响正常发送和后续控制资格，本次编译结果仅证明构建成功。

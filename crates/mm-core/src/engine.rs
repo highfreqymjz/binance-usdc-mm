@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 76;
+pub const STATE_VERSION: u32 = 77;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -435,6 +435,10 @@ pub enum Event {
         delivered: Delivered,
         now_ns: u64,
     },
+    FeedbackProtectionConfigured {
+        cancel_ttl_ns: u64,
+        now_ns: u64,
+    },
     ProtectiveCancelRequested {
         cancel_ttl_ns: u64,
         now_ns: u64,
@@ -775,8 +779,13 @@ pub struct State {
     /// Actual post-decision execution facts, retained with the WAL decision.
     #[serde(deserialize_with = "required_option")]
     pub last_continuous_execution_signature: Option<String>,
+    /// Causal boundary after the root decision or its validated local attempts.
+    #[serde(deserialize_with = "required_option")]
+    pub last_continuous_dispatch_watermark_hash: Option<String>,
     #[serde(deserialize_with = "required_option")]
     pub last_action_assessment: Option<crate::joint::qvi_runtime::Proposal>,
+    /// Configured fallback policy lifetime, committed before evaluating actions.
+    pub feedback_cancel_ttl_ns: u64,
     /// Durable cancel obligation retained across receipts and process restart.
     #[serde(deserialize_with = "required_option")]
     pub protective_cancel_ttl_ns: Option<u64>,
@@ -1355,6 +1364,9 @@ impl State {
         let requests = config.requests.clone();
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
         let book = crate::facts::Book::new(*config.contract.units(), config.maximum_book_levels)?;
+        let feedback_cancel_ttl_ns = config.safety_policy.health_ttl_ms
+            .checked_mul(1_000_000)
+            .ok_or("protective cancel lifetime overflow")?;
         Ok(Self {
             source_epochs: BTreeMap::new(),
             public_sources: BTreeMap::new(),
@@ -1381,7 +1393,9 @@ impl State {
             continuous: None,
             last_continuous: None,
             last_continuous_execution_signature: None,
+            last_continuous_dispatch_watermark_hash: None,
             last_action_assessment: None,
+            feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
             continuous_resources: Vec::new(),
             continuous_state: None,
@@ -2722,6 +2736,11 @@ impl State {
         }
         Ok(())
     }
+    fn feedback_fact_watermark_hash(&self) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            &self.source_sequences, &self.public_sources, &self.continuous_sources,
+        ))
+    }
     /// The first of the selected review, absolute T, and command expiry. Do
     /// not transfer authorization between plans sharing a flow/template name.
     /// Fresh evidence requires revaluation; it is not a new dispatch right.
@@ -2753,17 +2772,14 @@ impl State {
         ) || proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
             || self.last_continuous_execution_signature.as_ref()
                 != Some(&crate::joint::qvi_runtime::feedback_execution_signature(self)?)
+            || proposal.feedback_cancel_ttl_ns != self.feedback_cancel_ttl_ns
             || latest.engine_sequence != proposal.engine_sequence
             || latest.readiness.candidate_hash != certificate.candidate_hash
             || proposal.feedback_candidate_hash()? != certificate.candidate_hash
             || proposal.now_ns != intent.created_ns
             || fingerprint(command)? != fingerprint(&intent.command)?
-            || certificate.fact_watermark_hash
-                != fingerprint(&(
-                    &self.source_sequences,
-                    &self.public_sources,
-                    &self.continuous_sources,
-                ))?
+            || self.last_continuous_dispatch_watermark_hash.as_ref()
+                != Some(&self.feedback_fact_watermark_hash()?)
         {
             return Err(
                 "Maker feedback identity or causal watermark changed before dispatch".into(),
@@ -3280,6 +3296,24 @@ impl State {
                 public_sources: self.public_sources.clone(),
             });
         }
+        // Attempt validated the originating certificate against the prior
+        // causal boundary. Its successful deterministic lifecycle transport
+        // advances that same policy prefix before the socket recheck. A venue
+        // observation, timeout or dependency release cannot advance this right.
+        if let Event::Attempt { command_id, .. } = event
+            && self.last_continuous.is_some()
+            && self.check_model_available().is_ok()
+            && self.commands.get(command_id).is_some_and(|intent| matches!(
+                intent.command.action, Action::Post { .. } | Action::Amend { .. }
+            ))
+        {
+            self.last_continuous_execution_signature = Some(
+                crate::joint::qvi_runtime::feedback_execution_signature(self)?,
+            );
+            self.last_continuous_dispatch_watermark_hash = Some(
+                self.feedback_fact_watermark_hash()?,
+            );
+        }
         Ok(())
     }
     fn apply_event(&mut self, event: &Event) -> Result<()> {
@@ -3484,6 +3518,7 @@ impl State {
                 self.joint_frame_coverage = None;
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
                 self.continuous_state = None;
                 self.continuous_joint = None;
                 self.continuous_time = None;
@@ -3633,6 +3668,7 @@ impl State {
                 self.model_fault = Some(reason.clone());
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
                 self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
             }
@@ -3725,6 +3761,7 @@ impl State {
                 self.activate_ready(*now_ns)?;
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
                 self.model_outages = self
                     .model_outages
                     .checked_add(1)
@@ -3816,6 +3853,7 @@ impl State {
                         self.model_fault = Some(reason);
                         self.last_continuous = None;
                         self.last_continuous_execution_signature = None;
+                        self.last_continuous_dispatch_watermark_hash = None;
                         self.halted.insert("model_observation_unsupported".into());
                         self.safety.health = None;
                     }
@@ -4044,6 +4082,7 @@ impl State {
                     .insert(endpoint.clone(), reason.clone());
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
             }
             Event::AuthorityObservation(value) => {
                 if !matches!(
@@ -4401,6 +4440,7 @@ impl State {
                 self.continuous_resources = resources;
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
                 self.retained_continuous = None;
                 self.model_unavailable = None;
             }
@@ -4666,6 +4706,7 @@ impl State {
                 self.model_unavailable = None;
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
             }
             Event::ContinuousDecision {
                 proposal,
@@ -4761,6 +4802,9 @@ impl State {
                 self.last_continuous_execution_signature = Some(
                     crate::joint::qvi_runtime::feedback_execution_signature(self)?,
                 );
+                self.last_continuous_dispatch_watermark_hash = Some(
+                    self.feedback_fact_watermark_hash()?,
+                );
                 self.last_continuous = Some((**proposal).clone());
                 self.last_action_assessment = Some((**proposal).clone());
                 self.protective_cancel_ttl_ns = None;
@@ -4793,13 +4837,8 @@ impl State {
                 self.last_action_assessment = Some((**proposal).clone());
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
-                self.protective_cancel_ttl_ns = Some(
-                    self.config
-                        .safety_policy
-                        .health_ttl_ms
-                        .checked_mul(1_000_000)
-                        .ok_or("protective cancel lifetime overflow")?,
-                );
+                self.last_continuous_dispatch_watermark_hash = None;
+                self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
             }
             Event::ContinuousComputeDeadline { delivered, now_ns } => {
                 self.check_delivered(delivered, *now_ns)?;
@@ -4807,20 +4846,32 @@ impl State {
                 self.last_action_assessment = None;
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
-                self.protective_cancel_ttl_ns = Some(
-                    self.config
-                        .safety_policy
-                        .health_ttl_ms
-                        .checked_mul(1_000_000)
-                        .ok_or("protective cancel lifetime overflow")?,
-                );
+                self.last_continuous_dispatch_watermark_hash = None;
+                self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
+            }
+            Event::FeedbackProtectionConfigured { cancel_ttl_ns, now_ns } => {
+                if *cancel_ttl_ns == 0 {
+                    return Err("zero feedback cancel lifetime".into());
+                }
+                now_ns.checked_add(*cancel_ttl_ns).ok_or("cancel deadline overflow")?;
+                self.clock(*now_ns)?;
+                if self.feedback_cancel_ttl_ns != *cancel_ttl_ns {
+                    if self.last_continuous.is_some() || self.protective_cancel_ttl_ns.is_some() {
+                        self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
+                    }
+                    self.last_continuous = None;
+                    self.last_continuous_execution_signature = None;
+                    self.last_continuous_dispatch_watermark_hash = None;
+                    self.last_action_assessment = None;
+                    self.feedback_cancel_ttl_ns = *cancel_ttl_ns;
+                }
             }
             Event::ProtectiveCancelRequested {
                 cancel_ttl_ns,
                 now_ns,
             } => {
-                if *cancel_ttl_ns == 0 {
-                    return Err("zero protective cancel lifetime".into());
+                if *cancel_ttl_ns != self.feedback_cancel_ttl_ns {
+                    return Err("protective cancel lifetime differs from feedback policy".into());
                 }
                 now_ns
                     .checked_add(*cancel_ttl_ns)
@@ -4828,6 +4879,7 @@ impl State {
                 self.clock(*now_ns)?;
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
                 self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
             }
             Event::DeadmanRequested { now_ns } => {
@@ -4966,6 +5018,7 @@ impl State {
                     self.continuous_flow = Some(artifact.baseline_action.clone());
                     self.last_continuous = None;
                     self.last_continuous_execution_signature = None;
+                    self.last_continuous_dispatch_watermark_hash = None;
                 }
             }
             Event::RequestCounters { time, counters } => {
@@ -5101,6 +5154,7 @@ impl State {
                 self.joint_frame_coverage = None;
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
             }
             Event::Attempt {
                 command_id,
@@ -5585,6 +5639,7 @@ impl State {
                 }
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
                 self.continuous_sources = None;
                 self.continuous_state = None;
                 self.continuous_joint = None;
@@ -6686,6 +6741,7 @@ impl Engine {
         start.continuous_joint = None;
         start.last_continuous = None;
         start.last_continuous_execution_signature = None;
+        start.last_continuous_dispatch_watermark_hash = None;
         start.retained_continuous = None;
         start.continuous_likelihood = None;
         let prior_time = start.clock_ns;
@@ -6720,6 +6776,7 @@ impl Engine {
             context.continuous_resources = filter.continuous_resources.clone();
             context.last_continuous = None;
             context.last_continuous_execution_signature = None;
+            context.last_continuous_dispatch_watermark_hash = None;
             match event {
                 Event::ContinuousDecision {
                     proposal,
@@ -7346,9 +7403,17 @@ impl Engine {
         }
         result
     }
+    /// Persist the configured fallback before any proposal can bind to it.
+    pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
+        if self.state.feedback_cancel_ttl_ns != cancel_ttl_ns {
+            self.apply(Event::FeedbackProtectionConfigured { cancel_ttl_ns, now_ns })?;
+        }
+        Ok(())
+    }
     /// Persist protection before preparing cancellations. The scheduler retains
     /// this obligation while unresolved commands are awaiting venue evidence.
     pub fn prepare_protective_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
+        self.configure_feedback_protection(cancel_ttl_ns, now_ns)?;
         if self.state.protective_cancel_ttl_ns != Some(cancel_ttl_ns)
             || self.state.last_continuous.is_some()
         {

@@ -532,6 +532,7 @@ impl Session {
         let Some(config) = &self.model else {
             return Ok(());
         };
+        engine.configure_feedback_protection(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
         if engine.state().model_fault.is_some() {
             *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
