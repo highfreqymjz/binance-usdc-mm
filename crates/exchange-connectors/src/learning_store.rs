@@ -19,15 +19,6 @@ const MAXIMUM_FILES: usize = 65_536;
 const INDEX_FILE: &str = "pending_index.json";
 // Atomic replacement reserves space for both old and new indexes.
 const MAXIMUM_EVIDENCE_BYTES: u64 = MAXIMUM_TOTAL_BYTES - 2 * MAXIMUM_INDEX_BYTES;
-/// The archive remains readable after retiring the Prepared forecast. These
-/// historical records are never interpreted as post-Attempt evidence.
-pub(crate) fn is_archived_prepared_forecast(record: &serde_json::Value) -> bool {
-    matches!(
-        record["kind"].as_str(),
-        Some("selected_action_prediction_frozen" | "selected_action_prediction_unavailable")
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoreWatermark {
@@ -106,7 +97,7 @@ impl CoreBatch {
                             | "prediction_unscored"
                             | "prediction_invalidated"
                     )
-                ) && !is_archived_prepared_forecast(r)
+                )
             })
         {
             return Err("invalid learning Core batch checksum or schema".into());
@@ -116,7 +107,6 @@ impl CoreBatch {
             if record["kind"]
                 .as_str()
                 .is_some_and(|kind| kind.starts_with("prediction_"))
-                || is_archived_prepared_forecast(record)
             {
                 // The canonical WAL sequence of the record's event, not the
                 // Core state sequence in `seq` (several steps per WAL record).
@@ -758,9 +748,6 @@ impl Store {
     ) -> Result<usize> {
         if let Some(reason) = &self.failed {
             return Err(reason.clone());
-        }
-        if records.iter().any(is_archived_prepared_forecast) {
-            return Err("retired Prepared forecasts are read-only historical records".into());
         }
         let mut batch = CoreBatch {
             kind: "core_batch".into(),

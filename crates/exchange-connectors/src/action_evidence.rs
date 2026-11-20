@@ -119,8 +119,8 @@ pub struct Observation {
     /// proposal; this prior is not a forecast of unobserved counterfactual fills.
     #[serde(deserialize_with = "present_predictor")]
     pub pre_action_predictor: Option<mm_core::learning::FrozenPredictor>,
-    /// Durable attempt boundaries within this maturity episode. Conditional
-    /// forecasts are shared with the independent dispatch evidence.
+    /// Boundaries indexed from the dispatch replay within this maturity
+    /// episode. Conditional forecasts reside in the dispatch records.
     pub attempts: Vec<AttemptEvidence>,
     pub proposal_wal_sequence: u64,
     pub proposal_sequence: u64,
@@ -369,12 +369,9 @@ pub fn export(
         cut,
         chain_hash,
         |sequence, before, event, after| {
-            dispatch.advance(sequence, before, event, after)?;
+            let durable_attempt = dispatch.advance(sequence, before, event, after)?;
             (|| -> Result<()> {
                 if let Event::ContinuousDecision { proposal, .. } = event {
-                    let Some(id) = action_id(&proposal.decision.choice) else {
-                        return Ok(());
-                    };
                     let Some(artifact) = before.continuous.as_ref() else {
                         count(&mut refused, "decision_without_installed_artifact");
                         return Ok(());
@@ -382,9 +379,12 @@ pub fn export(
                     if proposal.artifact_hash != artifact.identity()?.0 {
                         return Err("decision artifact identity disagrees with Core state".into());
                     }
-                    if live_binding && !proposal.plan.commands.is_empty() {
+                    if !proposal.plan.commands.is_empty() {
                         dispatch.register(sequence, proposal, after)?;
                     }
+                    let Some(id) = action_id(&proposal.decision.choice) else {
+                        return Ok(());
+                    };
                     if !artifact.adds_risk_offline(proposal.decision.state.mode, id)? {
                         return Ok(());
                     }
@@ -535,12 +535,9 @@ pub fn export(
                         .get(command_id)
                         .and_then(|id| episodes.get_mut(id))
                     {
-                        let attempt = AttemptEvidence {
-                            command_id: *command_id,
-                            wal_sequence: sequence,
-                            core_sequence: after.sequence,
-                            attempt_ns: *now_ns,
-                        };
+                        let attempt = durable_attempt
+                            .filter(|attempt| attempt.command_id == *command_id)
+                            .ok_or("mature episode attempt lacks its causal dispatch boundary")?;
                         if episode.attempts.insert(*command_id, attempt).is_some() {
                             return Err("duplicate durable attempt for one command".into());
                         }

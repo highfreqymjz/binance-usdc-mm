@@ -197,16 +197,16 @@ impl Replay {
         before: &State,
         event: &Event,
         after: &State,
-    ) -> Result<()> {
+    ) -> Result<Option<AttemptEvidence>> {
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
             self.censor(
                 Boundary::new(sequence, before),
                 Outcome::CensoredAtClockBoundary,
             );
-            return Ok(());
+            return Ok(None);
         }
         if before.commands.ptr_eq(&after.commands) {
-            return Ok(());
+            return Ok(None);
         }
         let boundary = Boundary::new(sequence, after);
         let mut finished = Vec::new();
@@ -251,10 +251,22 @@ impl Replay {
             };
             finished.push((id, outcome));
         }
+        let mut attempt = None;
         for (id, outcome) in finished {
             let pending = self.pending.remove(&id).ok_or("missing dispatch intent")?;
             let mut observation = pending.finish(boundary, outcome);
             if outcome == Outcome::DurableAttempt {
+                if attempt
+                    .replace(AttemptEvidence {
+                        command_id: id,
+                        wal_sequence: boundary.wal_sequence,
+                        core_sequence: boundary.core_sequence,
+                        attempt_ns: boundary.clock_ns,
+                    })
+                    .is_some()
+                {
+                    return Err("one Core event contains multiple durable attempts".into());
+                }
                 observation.forecast = Some(
                     match mm_core::learning::expand_attempted_action(
                         before,
@@ -273,7 +285,7 @@ impl Replay {
             }
             self.complete.push(observation);
         }
-        Ok(())
+        Ok(attempt)
     }
 
     fn censor(&mut self, boundary: Boundary, outcome: Outcome) {
