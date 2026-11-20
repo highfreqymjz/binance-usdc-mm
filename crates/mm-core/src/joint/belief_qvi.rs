@@ -7395,7 +7395,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v32-silent-boundary-posterior",
+            "joint-source-theta-receipt-law-v33-additive-endpoint-fsp",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

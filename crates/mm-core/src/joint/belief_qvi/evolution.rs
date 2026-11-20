@@ -219,6 +219,10 @@ impl JointKernel<'_> {
                     flow,
                     end,
                     duration,
+                    // ns / 10^9 is dyadic iff all factors of five cancel.
+                    // The fixed-origin clock bounds ns to at most 2^52.
+                    (observation.receive_ns() - model_instant_ns(time_origin_ns, prior.time)?)
+                        .is_multiple_of(1_953_125),
                     unobserved,
                     projection_mode,
                     fsp_seed,
@@ -381,6 +385,7 @@ impl JointKernel<'_> {
         flow: &str,
         end: f64,
         duration: f64,
+        exact_receipt_clock: bool,
         unobserved: bool,
         projection_mode: ProjectionMode,
         fsp_seed: Option<&projection::FilteredFspEnclosure>,
@@ -415,15 +420,9 @@ impl JointKernel<'_> {
                     ProjectionMode::Strict | ProjectionMode::Bounded(None)
                 ))
         {
-            let independent_gaussian =
-                fsp_seed.is_none() && independent_gaussian_generator(self, flow, prior)?;
-            let continuous_endpoint = if independent_gaussian {
-                Some(self.latent_endpoint(prior, flow, end, duration, None)?)
-            } else {
-                None
-            };
-            let fsp_prior = continuous_endpoint.as_ref().unwrap_or(prior);
-            let fsp = if let Some(seed) = fsp_seed {
+            use cme_fsp::ContinuousLeg;
+            let independent_gaussian = independent_gaussian_generator(self, flow, prior)?;
+            let exact = if independent_gaussian && exact_receipt_clock {
                 self.conditional_cme_fsp_with_boundary(
                     prior,
                     flow,
@@ -431,10 +430,37 @@ impl JointKernel<'_> {
                     self.law.maximum_branches,
                     options.maximum_steps,
                     None,
-                    false,
+                    ContinuousLeg::ExactAdditive,
+                    fsp_seed,
+                )?
+            } else {
+                None
+            };
+            let exact_additive = exact.is_some();
+            let rounded = independent_gaussian && !exact_additive && fsp_seed.is_none();
+            let continuous_endpoint = if rounded {
+                Some(self.latent_endpoint(prior, flow, end, duration, None)?)
+            } else {
+                None
+            };
+            let fsp_prior = continuous_endpoint.as_ref().unwrap_or(prior);
+            let fsp = if exact_additive {
+                exact
+            } else if let Some(seed) = fsp_seed {
+                if independent_gaussian {
+                    return Err("incoming FSP measure has no exactly representable additive Gaussian endpoint on this leg".into());
+                }
+                self.conditional_cme_fsp_with_boundary(
+                    prior,
+                    flow,
+                    duration,
+                    self.law.maximum_branches,
+                    options.maximum_steps,
+                    None,
+                    ContinuousLeg::Stationary,
                     Some(seed),
                 )?
-            } else if independent_gaussian {
+            } else if rounded {
                 self.conditional_cme_fsp_independent_gaussian(
                     fsp_prior,
                     flow,
@@ -452,14 +478,12 @@ impl JointKernel<'_> {
                 )?
             };
             if let Some(fsp) = fsp {
-                let marked = receipt
-                    .filter(|_| !independent_gaussian)
-                    .map(|(obs, payload)| fsp.marked_receipt(self, flow, prior, obs, payload));
-                if let Some(mut transition) = fsp.into_silent_transition(
-                    fsp_prior,
-                    end,
-                    retain_silence && !independent_gaussian,
-                )? {
+                let marked = receipt.filter(|_| !rounded).map(|(obs, payload)| {
+                    fsp.marked_receipt(self, flow, prior, obs, payload, exact_additive)
+                });
+                if let Some(mut transition) =
+                    fsp.into_silent_transition(fsp_prior, end, retain_silence && !rounded)?
+                {
                     match marked {
                         Some(Ok(proof)) => transition.operator_error.filtered_fsp = Some(proof),
                         Some(Err(reason)) => {
@@ -468,7 +492,7 @@ impl JointKernel<'_> {
                         }
                         None => (),
                     }
-                    if independent_gaussian {
+                    if rounded {
                         // The interval CME encloses the discrete row on the
                         // supplied floating-point endpoints, not Gaussian TV.
                         transition.operator_error.transition = None;

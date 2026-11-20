@@ -973,7 +973,7 @@ fn positive_normal_tail(x: f64) -> Result<Interval> {
     unreachable!()
 }
 
-fn normal_tail(z: Interval) -> Result<Interval> {
+pub(super) fn normal_tail(z: Interval) -> Result<Interval> {
     fn at(x: f64) -> Result<Interval> {
         if x < 0.0 {
             Interval::point(1.0).sub(positive_normal_tail(-x)?)

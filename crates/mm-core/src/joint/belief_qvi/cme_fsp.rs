@@ -8,6 +8,13 @@ use super::*;
 use qvi::cell_enclosure::Interval;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContinuousLeg {
+    Stationary,
+    RoundedEndpoint,
+    ExactAdditive,
+}
+
 /// The notification state used by the Markov generator. Physical occurrence
 /// times are deliberately excluded because the projection integrates them out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,6 +231,7 @@ impl ConditionalCmeFsp {
         prior: &JointPosterior,
         observation: &JointObservation,
         payload: &[(usize, f64)],
+        exact_additive: bool,
     ) -> Result<projection::FilteredFspEnclosure> {
         let (label, private) = match observation {
             JointObservation::Public { label, .. } | JointObservation::Other { label, .. } => {
@@ -283,7 +291,7 @@ impl ConditionalCmeFsp {
             // Row construction already required exact rates and reset images
             // on every reachable source of this stationary kernel. Reuse the
             // actual enabled-mark selection, payload and destination mapping.
-            if b.covariance.is_some() {
+            if b.covariance.is_some() && !(exact_additive && payload.is_empty()) {
                 return Err("unqualified Gaussian receipt row".into());
             }
             if let JointObservation::Public { trade, .. } = observation {
@@ -1053,7 +1061,7 @@ impl JointKernel<'_> {
             maximum_states,
             maximum_terms,
             None,
-            false,
+            ContinuousLeg::Stationary,
             None,
         )
     }
@@ -1076,7 +1084,7 @@ impl JointKernel<'_> {
             maximum_states,
             maximum_terms,
             None,
-            true,
+            ContinuousLeg::RoundedEndpoint,
             None,
         )
     }
@@ -1113,7 +1121,7 @@ impl JointKernel<'_> {
             maximum_states,
             maximum_terms,
             Some((&predicate, &mut stopped_events)),
-            false,
+            ContinuousLeg::Stationary,
             None,
         )?
         else {
@@ -1146,11 +1154,12 @@ impl JointKernel<'_> {
             &dyn Fn(&JointBranch) -> bool,
             &mut Vec<ConditionalCmeStoppedEvent>,
         )>,
-        independent_gaussian: bool,
+        leg: ContinuousLeg,
         fsp_seed: Option<&projection::FilteredFspEnclosure>,
     ) -> Result<Option<ConditionalCmeFsp>> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, prior)?;
+        let independent_gaussian = leg != ContinuousLeg::Stationary;
         if !duration.is_finite() || duration < 0.0 || maximum_states == 0 || maximum_terms == 0 {
             return Err("invalid conditional CME capacity or duration".into());
         }
@@ -1161,6 +1170,20 @@ impl JointKernel<'_> {
         {
             return Ok(None);
         }
+        // Before theta expansion, admit the complete product generator. Never
+        // normalize or merge nominal Gaussian weights before interval seeding.
+        let push_endpoint = |atom: JointBranch| -> Result<Option<JointBranch>> {
+            if leg != ContinuousLeg::ExactAdditive {
+                return Ok(Some(atom));
+            }
+            let f = self.model.joint_flow(&atom.state, flow)?;
+            Ok(gaussian::exact_additive_endpoint(
+                atom,
+                f,
+                self.model.hidden_states - 1,
+                duration,
+            ))
+        };
         let mut states = Vec::<JointBranch>::new();
         let mut initial = Vec::<Interval>::new();
         let mut keys = BTreeMap::<Vec<u8>, usize>::new();
@@ -1228,7 +1251,7 @@ impl JointKernel<'_> {
                 if cell.mass.upper == 0.0 {
                     continue;
                 }
-                if cell.covariance.is_some()
+                if (cell.covariance.is_some() && !independent_gaussian)
                     || cell.theta.masses.iter().filter(|&&p| p > 0.0).count() != 1
                     || !cell.theta.masses.contains(&1.0)
                 {
@@ -1237,12 +1260,26 @@ impl JointKernel<'_> {
                 let atom = cell.clone().into_branch(1.0, prior.time);
                 single.branches = vec![atom.clone()].into();
                 self.model.validate_joint(self.law, &single)?;
+                // Includes positive-upper, zero-lower cells absent from prior.
+                if independent_gaussian
+                    && !evolution::independent_gaussian_generator(self, flow, &single)?
+                {
+                    return Ok(None);
+                }
+                let Some(atom) = push_endpoint(atom)? else {
+                    return Ok(None);
+                };
                 seed(
                     atom,
                     probability(cell.mass.div_positive(proof.normalizer)?)?,
                 )?;
             }
         } else {
+            if independent_gaussian
+                && !evolution::independent_gaussian_generator(self, flow, prior)?
+            {
+                return Ok(None);
+            }
             let mut prior_sum = Interval::point(0.0);
             for branch in &prior.branches {
                 if branch.covariance.is_some() && !independent_gaussian {
@@ -1266,6 +1303,9 @@ impl JointKernel<'_> {
                         .div_positive(prior_sum)?
                         .mul(Interval::point(mass).div_positive(theta_sum)?)?;
                     let atom = self.model.joint_point(branch, i, 1.0)?;
+                    let Some(atom) = push_endpoint(atom)? else {
+                        return Ok(None);
+                    };
                     seed(atom, weight)?;
                 }
             }

@@ -37,20 +37,80 @@ pub struct FilteredFspEnclosure {
     pub omitted_weight: Interval,
 }
 impl FilteredFspEnclosure {
-    /// Conditional probability of a measurable set of Markov sufficient states.
+    /// Conditional probability of a set of discrete mixture components. A
+    /// Gaussian component's coordinates are means, not physical samples.
     /// Unknown destinations of omitted paths contribute at most once.
     pub fn probability_of(
         &self,
         mut contains: impl FnMut(&cme_fsp::ConditionalCmeState) -> bool,
+    ) -> Result<Interval> {
+        self.component_probability(|cell| Ok(Interval::point(f64::from(contains(cell)))))
+    }
+
+    /// Joint probability of a discrete stratum and a physical endpoint in a
+    /// closed band, conditional on this receipt (or silence). This is not a
+    /// path-crossing probability. Omitted paths may be anywhere in the band.
+    pub fn endpoint_band_probability(
+        &self,
+        axis: usize,
+        band: Interval,
+        mut stratum: impl FnMut(&cme_fsp::ConditionalCmeState) -> bool,
+    ) -> Result<Interval> {
+        band.validate()?;
+        self.component_probability(|cell| {
+            let &mean = cell
+                .state
+                .coordinates
+                .get(axis)
+                .ok_or("unknown FSP endpoint axis")?;
+            if !stratum(cell) {
+                return Ok(Interval::point(0.0));
+            }
+            let variance = match &cell.covariance {
+                Some(cov) => {
+                    cov.validate(0, cell.state.coordinates.len())?;
+                    cov.variance(axis)
+                }
+                None => 0.0,
+            };
+            if variance == 0.0 {
+                return Ok(Interval::point(f64::from(
+                    band.lower <= mean && mean <= band.upper,
+                )));
+            }
+            if band.lower == band.upper {
+                return Ok(Interval::point(0.0));
+            }
+            let sd = variance.sqrt();
+            let scale = Interval {
+                lower: sd.next_down(),
+                upper: sd.next_up(),
+            };
+            let tail = |x| {
+                first_arrival::normal_tail(
+                    Interval::point(x)
+                        .sub(Interval::point(mean))?
+                        .div_positive(scale)?,
+                )
+            };
+            let mass = tail(band.lower)?.sub(tail(band.upper)?)?;
+            Ok(Interval {
+                lower: mass.lower.max(0.0),
+                upper: mass.upper.min(1.0),
+            })
+        })
+    }
+
+    fn component_probability(
+        &self,
+        mut mass: impl FnMut(&cme_fsp::ConditionalCmeState) -> Result<Interval>,
     ) -> Result<Interval> {
         let mut selected = Interval {
             lower: 0.0,
             upper: self.omitted_weight.upper,
         };
         for atom in &self.retained {
-            if contains(atom) {
-                selected = selected.add(atom.mass)?;
-            }
+            selected = selected.add(atom.mass.mul(mass(atom)?)?)?;
         }
         let mut p = selected.div_positive(self.normalizer)?;
         p.upper = p.upper.min(1.0);
