@@ -11,7 +11,7 @@ use qvi::cell_enclosure::{Interval, MassBox};
 use std::collections::BTreeMap;
 use theta::theta_weights;
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v8-stopped-escape";
+pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v9-unsupported-successor-exit";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -159,6 +159,16 @@ struct GeneratorRow {
     transitions: BTreeMap<usize, Interval>,
     kill: Interval,
     escape: Interval,
+}
+
+impl Default for GeneratorRow {
+    fn default() -> Self {
+        Self {
+            transitions: BTreeMap::new(),
+            kill: ZERO,
+            escape: ZERO,
+        }
+    }
 }
 
 impl GeneratorRow {
@@ -356,6 +366,7 @@ impl JointKernel<'_> {
             }
         }
         let mut rows = Vec::new();
+        let mut outside_domain = Vec::new();
         while rows.len() < domain.points.len() {
             let index = rows.len();
             let source = &domain.points[index];
@@ -366,14 +377,19 @@ impl JointKernel<'_> {
             let Some(targets) =
                 self.stationary_point_targets(&point, source.theta, flow, end, coverage)?
             else {
-                return Ok(None);
+                if !bounded || initial.get(index).is_some_and(|weight| *weight != ZERO) {
+                    return Ok(None);
+                }
+                // This state is reachable, but its dynamics are outside the
+                // stationary proof. Retain only the paths up to their first
+                // entry here. The incoming rates are redirected to the FSP
+                // sink before uniformization, so this row carries zero mass.
+                outside_domain.push(index);
+                rows.push(GeneratorRow::default());
+                continue;
             };
             let depth = source.depth + 1;
-            let mut row = GeneratorRow {
-                transitions: BTreeMap::new(),
-                kill: ZERO,
-                escape: ZERO,
-            };
+            let mut row = GeneratorRow::default();
             for (target, rate) in targets {
                 rate.validate()?;
                 if rate.lower < 0.0 {
@@ -410,6 +426,16 @@ impl JointKernel<'_> {
                 }
             }
             rows.push(row);
+        }
+        if !outside_domain.is_empty() {
+            // Nodes are discovered in row order, so the cut indices are sorted.
+            for row in &mut rows {
+                for (_, rate) in row.transitions.extract_if(.., |destination, _| {
+                    outside_domain.binary_search(destination).is_ok()
+                }) {
+                    row.escape = row.escape.add(rate)?;
+                }
+            }
         }
         initial.resize(rows.len(), ZERO);
         Ok(Some((domain, rows, initial)))

@@ -5022,6 +5022,12 @@ impl Model {
             duration,
             matches!(observation, JointObservation::Reconciliation { .. }),
         )?;
+        if !matches!(observation, JointObservation::NoMessage { .. }) {
+            // The receipt update has a support ledger, but no enclosure for
+            // amplification of numerical error in the retained weights or
+            // for the resulting likelihood. Keep the pre-receipt diagnostic.
+            transition.operator_error = transition.operator_error.after_unenclosed_conditioning();
+        }
         let support = &mut transition.support_projection;
         let posterior = &mut transition.posterior;
         match observation {

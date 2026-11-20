@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v11-marked-receipt-submeasure";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v12-cme-transition-error";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
@@ -22,14 +22,19 @@ pub struct JointOperatorError {
     /// in a closed finite CME domain, conditional on the represented prior.
     #[serde(default)]
     pub observation_likelihood: Option<f64>,
+    /// Half-L1 error after normalization on the traversed finite CME support,
+    /// conditional on the represented input belief. Upstream uncertainty and
+    /// omitted support are outside this bound. Cleared by unenclosed receipt
+    /// conditioning, which can amplify a finite pre-receipt bound.
     #[serde(default)]
     pub transition: Option<f64>,
     #[serde(default)]
     pub escaped_tail: Option<f64>,
     /// Outward-rounded half-L1 error bound for the stored CME survivor after
     /// normalization, relative to the traversed finite conditional substeps.
-    /// Excludes upstream posterior, finite-domain projection, continuous-state,
-    /// and receipt conditioning errors.
+    /// This is the pre-receipt diagnostic for the same error as `transition`,
+    /// not an independent contribution. Poisson truncation is also retained
+    /// in the support ledger so subsequent receipt reweighting sees it.
     #[serde(default)]
     pub conditional_cme_numerical: Option<f64>,
     #[serde(default)]
@@ -52,8 +57,8 @@ impl Default for JointOperatorError {
 }
 
 impl JointOperatorError {
-    pub(crate) fn from_projection(projection: Option<JointSupportProjection>) -> Self {
-        let escaped_tail = projection.and_then(|projection| {
+    fn escaped_tail(projection: Option<JointSupportProjection>) -> Option<f64> {
+        projection.and_then(|projection| {
             let odds = Interval::point(projection.upper_odds?);
             let one = Interval::point(1.0);
             // Both forms are monotone in odds. Invert large odds to keep
@@ -65,7 +70,10 @@ impl JointOperatorError {
                     .ok()?
             };
             Some(probability.upper.min(1.0))
-        });
+        })
+    }
+
+    pub(crate) fn from_projection(projection: Option<JointSupportProjection>) -> Self {
         Self {
             // A missing support projection does not prove that the observation
             // likelihood error is zero. The current observation paths expose a
@@ -74,20 +82,29 @@ impl JointOperatorError {
             // The current hybrid propagation has no certified transition
             // enclosure. Keep this unknown until a same-kernel bound exists.
             transition: None,
-            escaped_tail,
+            escaped_tail: Self::escaped_tail(projection),
             conditional_cme_numerical: None,
             kernel_version: Some(VERSION.to_owned()),
             certified: false,
         }
     }
 
-    /// Refresh support after conditioning while preserving the local
-    /// numerical diagnostics already produced during propagation.
-    pub(crate) fn with_projection(self, projection: Option<JointSupportProjection>) -> Self {
-        let mut error = Self::from_projection(projection);
-        error.observation_likelihood = self.observation_likelihood;
-        error.conditional_cme_numerical = self.conditional_cme_numerical;
-        error
+    /// Refresh the omitted-support bound without changing the identity or
+    /// the other components of the current operator error.
+    pub(crate) fn with_projection(mut self, projection: Option<JointSupportProjection>) -> Self {
+        let escaped_tail = Self::escaped_tail(projection);
+        if self.escaped_tail != escaped_tail {
+            self.certified = false;
+        }
+        self.escaped_tail = escaped_tail;
+        self
+    }
+
+    pub(super) fn after_unenclosed_conditioning(mut self) -> Self {
+        self.observation_likelihood = None;
+        self.transition = None;
+        self.certified = false;
+        self
     }
 
     pub(crate) fn with_kernel_version(mut self, kernel_version: String) -> Self {

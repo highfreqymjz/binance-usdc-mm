@@ -234,6 +234,7 @@ impl JointKernel<'_> {
                 });
                 conditioned.operator_error = transition
                     .operator_error
+                    .after_unenclosed_conditioning()
                     .with_projection(support_projection);
                 conditioned.support_projection = support_projection;
                 Ok(conditioned)
@@ -551,7 +552,14 @@ impl JointKernel<'_> {
         let mut operator_error = JointOperatorError::from_projection(
             support.filter(|projection| !projection.is_complete()),
         );
-        operator_error.conditional_cme_numerical = conditional_cme_numerical.map(|error| error.upper);
+        if duration > 0.0 {
+            // The accumulated enclosure covers the normalized survivor of
+            // the finite killed semigroup. A hybrid substep breaks this
+            // enclosure, leaving both fields unknown.
+            let numerical_error = conditional_cme_numerical.map(|error| error.upper);
+            operator_error.transition = numerical_error;
+            operator_error.conditional_cme_numerical = numerical_error;
+        }
         operator_error.observation_likelihood = silence_probability.and_then(|probability| {
             // Compare with the likelihood encoded by the actual stored log,
             // including log evaluation and accumulated sum roundoff.
