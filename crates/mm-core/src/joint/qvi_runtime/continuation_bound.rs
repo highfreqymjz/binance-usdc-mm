@@ -9,7 +9,7 @@ use super::{
 };
 use crate::Result;
 use crate::engine::CommandStatus;
-use crate::joint::belief_qvi::{Affine, FlowSpec, Nonlinear};
+use crate::joint::belief_qvi::{Affine, FlowSpec, enclosure::FieldEnclosure};
 use qvi::cell_enclosure::Interval;
 
 /// Enclose both the represented model endpoint and the absolute mandate T.
@@ -122,36 +122,23 @@ pub(super) fn flat_policy_bounds(
     flat_flow_envelope(policy, state, PolicyClass::NoNewRisk)
 }
 
-/// A global bound, independent of all continuous coordinates. Sigmoid of
-/// an affine real argument stays in [0,1]; no finite diffusion box is assumed.
-fn global(field: &Affine) -> Result<Option<Interval>> {
-    if field.coefficients.iter().any(|&x| x != 0.0) {
-        return Ok(None);
-    }
-    let mut value = Interval::point(field.intercept);
-    value.validate()?;
-    for term in &field.nonlinear {
-        let Nonlinear::Logistic { weight, field } = term else {
-            return Ok(None);
-        };
-        if !field.nonlinear.is_empty() {
-            return Ok(None);
-        }
-        value = value.add(
-            Interval {
-                lower: 0.0,
-                upper: 1.0,
-            }
-            .mul(Interval::point(*weight))?,
-        )?;
-    }
-    Ok(Some(value))
-}
-
 /// Compensate only ordinary intensity rows. Enabled-mark guards may thin a
 /// row to zero; a scheduled receipt instead uses a categorical mass and must
 /// never be multiplied by an intensity. A zero wealth leg needs no rate cap.
-fn flow_reward_rate(flow: &FlowSpec, hidden: usize) -> Result<Option<Interval>> {
+fn flow_reward_rate(
+    flow: &FlowSpec,
+    hidden: usize,
+    points: &[Interval],
+    axes: &[usize],
+) -> Result<Option<Interval>> {
+    // Every coordinate is unbounded. The common kernel enclosure knows which
+    // expressions have a global range and refuses all other dependencies.
+    let global = |field: &Affine| -> Result<Option<Interval>> {
+        Ok(match field.enclose_with_unbounded_axes(points, axes)? {
+            FieldEnclosure::Known(value) => Some(value),
+            FieldEnclosure::Unknown(_) => None,
+        })
+    };
     let zero = Interval::point(0.0);
     let Some(mut row) = global(&flow.wealth_rate[hidden])? else {
         return Ok(None);
@@ -224,6 +211,8 @@ fn flat_flow_envelope(
             .map(|f| f.id.as_str())
             .collect::<std::collections::BTreeSet<_>>()
     };
+    let axes: Vec<_> = (0..state.known_coordinates.len()).collect();
+    let points = vec![Interval::point(0.0); axes.len()];
     let root_flows = flows(state.known_mode);
     let mut covers_live_wait = root_flows.contains(policy.artifact.baseline_action.as_str());
     // Include a stopped/no-accrual interval conservatively.
@@ -257,7 +246,10 @@ fn flat_flow_envelope(
         covers_live_wait &= spec.interventions.is_empty() && flows(mode) == root_flows;
         for action in &spec.interventions {
             if matches!(class, PolicyClass::All)
-                || !matches!(policy.artifact.adds_risk_offline(mode, &action.id), Ok(true))
+                || !matches!(
+                    policy.artifact.adds_risk_offline(mode, &action.id),
+                    Ok(true)
+                )
             {
                 return Ok(None);
             }
@@ -273,7 +265,7 @@ fn flat_flow_envelope(
         }
         for flow in &spec.flows {
             for hidden in 0..kernel.model.hidden_states {
-                let Some(row) = flow_reward_rate(flow, hidden)? else {
+                let Some(row) = flow_reward_rate(flow, hidden, &points, &axes)? else {
                     return Ok(None);
                 };
                 rates.lower = rates.lower.min(row.lower);

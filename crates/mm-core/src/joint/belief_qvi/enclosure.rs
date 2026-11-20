@@ -548,24 +548,14 @@ impl Affine {
     /// The placeholder coordinates on these axes have no finite support. A
     /// capped Hawkes baseline may read them through globally defined affine
     /// features. Its sigmoid remains in [0,1] on *every* diffusion path.
-    pub(super) fn enclose_with_unbounded_axes(
+    pub(crate) fn enclose_with_unbounded_axes(
         &self,
         coordinates: &[Interval],
         axes: &[usize],
     ) -> Result<FieldEnclosure> {
         use super::gaussian::depends;
         let depends_on_unbounded = !axes.is_empty() && depends(self, axes);
-        if depends_on_unbounded
-            && (axes.iter().any(|&a| self.coefficients.get(a) != Some(&0.0))
-                || self.nonlinear.iter().any(|term| {
-                    !matches!(
-                        term,
-                        Nonlinear::HawkesMark { .. }
-                            | Nonlinear::Product { .. }
-                            | Nonlinear::Queue { .. }
-                    )
-                }))
-        {
+        if axes.iter().any(|&a| self.coefficients.get(a) != Some(&0.0)) {
             return Ok(FieldEnclosure::Unknown(UnknownField::UnboundedCoordinate));
         }
         if self.coefficients.len() != coordinates.len() {
@@ -602,8 +592,8 @@ impl Affine {
                     denominator,
                 } => {
                     match (
-                        numerator.enclose(coordinates)?,
-                        denominator.enclose(coordinates)?,
+                        numerator.enclose_with_unbounded_axes(coordinates, axes)?,
+                        denominator.enclose_with_unbounded_axes(coordinates, axes)?,
                     ) {
                         (FieldEnclosure::Known(n), FieldEnclosure::Known(d)) => {
                             if d.lower > 0.0 {
@@ -619,25 +609,47 @@ impl Affine {
                         | (_, FieldEnclosure::Unknown(reason)) => FieldEnclosure::Unknown(reason),
                     }
                 }
-                Nonlinear::Exponential { weight, field } => match field.enclose(coordinates)? {
-                    FieldEnclosure::Known(field) => match exponential(field)? {
-                        FieldEnclosure::Known(exp) => {
-                            FieldEnclosure::Known(Interval::point(*weight).mul(exp)?)
+                Nonlinear::Exponential { weight, field } => {
+                    match field.enclose_with_unbounded_axes(coordinates, axes)? {
+                        FieldEnclosure::Known(field) => match exponential(field)? {
+                            FieldEnclosure::Known(exp) => {
+                                FieldEnclosure::Known(Interval::point(*weight).mul(exp)?)
+                            }
+                            unknown => unknown,
+                        },
+                        unknown => unknown,
+                    }
+                }
+                Nonlinear::Logistic { weight, field }
+                    if field.nonlinear.is_empty() && depends(field, axes) =>
+                {
+                    // The argument is a globally defined affine function. No
+                    // finite box (or evaluation at the posterior mean) is needed.
+                    if field.coefficients.len() != coordinates.len()
+                        || !field.intercept.is_finite()
+                        || !weight.is_finite()
+                        || field.coefficients.iter().any(|x| !x.is_finite())
+                    {
+                        return Err("invalid global sigmoid field".into());
+                    }
+                    let w = *weight;
+                    FieldEnclosure::Known(Interval {
+                        lower: w.min(0.0),
+                        upper: w.max(0.0),
+                    })
+                }
+                Nonlinear::Logistic { weight, field } => {
+                    match field.enclose_with_unbounded_axes(coordinates, axes)? {
+                        FieldEnclosure::Known(field) => {
+                            let sigmoid = Interval {
+                                lower: sigmoid_endpoint(field.lower)?.lower.max(0.0),
+                                upper: sigmoid_endpoint(field.upper)?.upper.min(1.0),
+                            };
+                            FieldEnclosure::Known(Interval::point(*weight).mul(sigmoid)?)
                         }
                         unknown => unknown,
-                    },
-                    unknown => unknown,
-                },
-                Nonlinear::Logistic { weight, field } => match field.enclose(coordinates)? {
-                    FieldEnclosure::Known(field) => {
-                        let sigmoid = Interval {
-                            lower: sigmoid_endpoint(field.lower)?.lower.max(0.0),
-                            upper: sigmoid_endpoint(field.upper)?.upper.min(1.0),
-                        };
-                        FieldEnclosure::Known(Interval::point(*weight).mul(sigmoid)?)
                     }
-                    unknown => unknown,
-                },
+                }
                 Nonlinear::Queue { probability }
                     if probability.age_axes.iter().any(|a| axes.contains(&a.axis)) =>
                 {
@@ -650,6 +662,11 @@ impl Affine {
                     features,
                     ..
                 } => {
+                    if !axes.is_empty()
+                        && (axes.contains(age_axis) || features.iter().any(|f| depends(f, axes)))
+                    {
+                        return Ok(FieldEnclosure::Unknown(UnknownField::UnboundedCoordinate));
+                    }
                     hazard.validate()?;
                     let age = *coordinates
                         .get(*age_axis)
