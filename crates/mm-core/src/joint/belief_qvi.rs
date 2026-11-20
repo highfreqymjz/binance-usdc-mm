@@ -6523,10 +6523,12 @@ impl JointKernel<'_> {
     /// stops immediately and can never receive another event in this action.
     /// Intermediate silent coordinates are latent, never decision epochs.
     ///
-    /// Internal bins follow the released mesh; each row verifies positivity.
-    /// They do not shorten the requested strategy review. This is a positive
-    /// first-arrival quadrature, not an exact continuous arrival-time density;
-    /// time discretization, splitting and compression errors remain Unknown.
+    /// Supported stationary contexts use the filter's killed CME semigroup
+    /// and time-integrated occupation for marked arrival probabilities. A
+    /// context outside that proved propagation domain is rejected. Bins follow
+    /// the released mesh and do not shorten the strategy review. Arrival time
+    /// within a bin is represented by its endpoint, so continuation and
+    /// projection errors remain Unknown even on the stationary domain.
     /// Raw subprobability masses are retained for alpha extraction.
     fn wait_action_raw(
         &self,
@@ -6655,20 +6657,16 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
-            let mut silent = self.model.joint_silent_step_with(
-                self.law,
-                &endpoint,
-                flow,
-                step,
-                endpoint.time,
-                ContinuousLeg::AtEndpoint,
-            )?;
-            let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
+            let arrival = self
+                .conditional_cme_arrival(&survivor, flow, next_time, step)?
+                .ok_or(qvi::OUTSIDE_SUPPORT)?;
+            let endpoint = arrival.survivor;
+            let mut silent = endpoint.clone();
+            let mut emissions = arrival.emissions;
             let emitted_mass: f64 = emissions
                 .iter()
                 .flat_map(|(_, branches)| branches)
-                .map(|branch| branch.mass * step)
+                .map(|branch| branch.mass)
                 .sum();
             let silent_mass = normalize_joint(&mut silent)?;
             let split_residual = (silent_mass + emitted_mass - 1.0).abs();
@@ -6681,8 +6679,7 @@ impl JointKernel<'_> {
             }
             for (_, branches) in &mut emissions {
                 for branch in branches {
-                    branch.mass =
-                        positive_product(branch.mass, positive_product(step, survival_mass)?)?;
+                    branch.mass = positive_product(branch.mass, survival_mass)?;
                 }
             }
             outcomes.extend(self.project_first_arrival(&endpoint, flow, emissions)?);
@@ -11279,39 +11276,6 @@ mod joint_notification_invariants {
                 .unwrap()
         ));
 
-        let mut latent = prior;
-        for step in 1..=12 {
-            latent = kernel
-                .latent_continuous_endpoint(&latent, "wait", f64::from(step), 1.0)
-                .unwrap();
-            assert_eq!(latent.branches.len(), step as usize + 1);
-        }
-        assert_eq!(
-            latent
-                .branches
-                .iter()
-                .map(|branch| branch.mass)
-                .sum::<f64>(),
-            1.0
-        );
-        let at_start = latent
-            .branches
-            .iter()
-            .find(|branch| branch.state.coordinates[0] == start)
-            .unwrap();
-        assert_eq!(at_start.mass, 924.0 / 4096.0);
-        assert_eq!(joint_wealth(&latent), 0.0);
-
-        for step in 13..=15 {
-            latent = kernel
-                .latent_continuous_endpoint(&latent, "wait", f64::from(step), 1.0)
-                .unwrap();
-        }
-        assert_eq!(latent.branches.len(), law.maximum_branches);
-        let error = kernel
-            .latent_continuous_endpoint(&latent, "wait", 16.0, 1.0)
-            .unwrap_err();
-        assert!(qvi::compute_deadline(&error));
     }
 
     #[test]

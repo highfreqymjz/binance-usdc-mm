@@ -657,7 +657,7 @@ retained 账本使用有限展开的 θ 区间，不用物化端点的中点质�
 
 支持域为每 atom 至多 64 个 θ、固定物理坐标、无扩散、无活动命令/未通知事件/路径风险、零连续现金及零隐藏转移现金、无正强度非恒等物理重置。动态 Hawkes/执行状态、带交付的物理出生和连续价格继续使用已有联合混合传播。域内数值预算不足时报错。观察 likelihood、一般转移、连续路径风险及策略优势中缺少的误差仍为 Unknown，新增 Maker 风险仍需完整资格。
 
-已删除条件 CME 首达 occupation 接线。其截断质量尚未获得适用于真实 emission mark kernel 的通用概率界，首达分布由既有首达积分路径计算。条件 CME 当前只承担支持域内的 survivor 传播。一般 CME/FSP、连续首达、完整路径风险、实际反馈策略的 Lπ 和全部合法安全策略的 U_safe 仍未完成。
+本段为后续 occupation 接线前的历史状态，关于已删除接线及仅传播 survivor 的描述已由下方“条件 CME 的标记首达 occupation 接线”记录取代。一般 CME/FSP、完整路径风险、实际反馈策略的 Lπ 和全部合法安全策略的 U_safe 仍未完成。
 
 `JointOperatorError` 增加了带 `serde(default)` 的可选诊断字段 `conditional_cme_numerical`，缺字段读为 Unknown。State v59、Proposal replay v34、ModelRelease v33 保持当前版本，kernel fingerprint 变化会拒绝复用旧条件 CME 计算结果。只执行 `git diff --check` 和离线 `cargo check --workspace --all-features --offline`，两项通过。测试、Shadow、回测、重放、实盘和恢复运行均未执行。
 
@@ -682,3 +682,13 @@ retained 账本使用有限展开的 θ 区间，不用物化端点的中点质�
 本次能力限于上述联合 survivor 传播。动态 Hawkes 和连续价格的认证混合传播、带标记同核首达、连续路径风险、实际反馈策略 Lπ、全部合法安全策略 U_safe，以及可复用继续价值的线上主路径仍未完成。完整观察 likelihood 和 transition error 继续为 Unknown，普通新增风险的资格检查继续生效。
 
 按用户要求只执行源码检查、格式检查和离线编译。运行结果随本提交记录，未取得运行证据的项目保持 NotVerified。
+
+### #96 条件 CME 的标记首达 occupation 接线
+
+基线 `73956d0`，工作分支包含远端 `main` `cea587289403ff58b4c6481720e055dce9e8a071`。条件传播指纹更新为 `joint-stationary-conditional-fsp-v5-occupation`。此前记录中“已删除条件 CME 首达 occupation 接线”的结论已过时。
+
+支持域内的 stationary first-arrival 现在从同一 killed conditional CME 生成元计算 survivor 和时间积分 occupation measure，再用真实标记率与重置映射构造到达质量。覆盖来源上的接收事件进入 kill；物理事件先形成 pending 或未通知计数，后续公共、私有和 completion receipt 继续按执行状态转移处理。Poisson 截断、occupation 重建及 emission-rate 映射误差在子步内累计并受严格局部预算限制，越过预算或离开支持域即拒绝。首达 silent mass 与 marked arrival mass 另做守恒检查。
+
+此实现仅适用于条件 CME 已支持的 stationary finite-domain 路径。网格箱内到达时刻仍以箱端点代表，故 continuation、投影及完整策略价值误差仍为 Unknown。一般 Hawkes 与连续价格的认证混合传播、完整连续路径风险、实际反馈策略 `L_pi`、全部合法安全策略 `U_safe` 及完整策略价值认证仍未完成。普通新增风险继续受现有 fail-closed 资格约束。
+
+清理了未使用的 `latent_continuous_endpoint` 包装入口及只调用该旧入口的测试断言，并移除首达 emission mass 上的恒等缩放变量。保留仍被传播逻辑使用的 `latent_endpoint` 与 `ContinuousLeg::AtEndpoint`。

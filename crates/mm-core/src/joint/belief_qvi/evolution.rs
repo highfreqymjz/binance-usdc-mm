@@ -202,16 +202,6 @@ impl JointKernel<'_> {
         )
     }
 
-    pub(super) fn latent_continuous_endpoint(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        duration: f64,
-    ) -> Result<JointPosterior> {
-        self.latent_endpoint(prior, flow, end, duration, None)
-    }
-
     fn latent_endpoint(
         &self,
         prior: &JointPosterior,

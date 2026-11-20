@@ -10,7 +10,7 @@ use posterior::ConditionalStateKey;
 use qvi::cell_enclosure::{Interval, MassBox};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v4-execution";
+pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v5-occupation";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -39,6 +39,21 @@ pub(super) struct ConditionalStep {
     /// A continuous-time birth chain may make arbitrarily many public
     /// notifications in omitted Poisson powers. None preserves that fact.
     pub maximum_new_notifications: Option<u64>,
+}
+
+pub(super) struct ConditionalArrival {
+    pub survivor: JointPosterior,
+    /// Integrated marked arrival masses, in probability units.
+    pub emissions: Vec<(String, Vec<JointBranch>)>,
+}
+
+struct PropagatedMeasure {
+    weights: Vec<Interval>,
+    escaped: Interval,
+    poisson_tail: Interval,
+    /// Time-integrated silent mass, in seconds. Each entry has the same
+    /// physical/execution/theta identity as its endpoint weight.
+    occupation: Option<Vec<Interval>>,
 }
 
 struct Point {
@@ -114,6 +129,132 @@ impl JointKernel<'_> {
         coverage: Coverage,
         bounded: bool,
     ) -> Result<Option<ConditionalStep>> {
+        let Some((domain, rows, initial)) =
+            self.conditional_cme_domain(prior, flow, end, dt, coverage, bounded)?
+        else {
+            return Ok(None);
+        };
+        let PropagatedMeasure {
+            weights,
+            escaped,
+            poisson_tail,
+            occupation: _,
+        } = advance(&rows, &initial, dt, self.propagation.maximum_steps, false)?;
+        let retained_mass = sum_intervals(&weights)?;
+        let (survivor, error) = materialize_domain(&domain, &weights, self.model.hidden_states)?;
+        // The FSP exit is separately accounted support loss. Only numerical
+        // reconstruction and Poisson truncation consume this local budget.
+        if !self.propagation.tolerance.is_finite()
+            || self.propagation.tolerance <= 0.0
+            || error.add(poisson_tail)?.upper > self.propagation.tolerance.min(1e-12)
+        {
+            return Err("conditional CME exceeds its local numerical error budget".into());
+        }
+        let mut endpoint = prior.with_branches(survivor);
+        endpoint.time = end;
+        self.refresh_known_quote_edges(&mut endpoint)?;
+        Ok(Some(ConditionalStep {
+            survivor: endpoint,
+            // Outside the finite domain a covered emission may kill some
+            // exited paths. During a missing source all first-exit mass is
+            // retained in the unobserved sink, including unresolved receipts.
+            escaped_tail: if matches!(coverage, Coverage::Missing) {
+                escaped.add(poisson_tail)?
+            } else {
+                Interval {
+                    lower: 0.0,
+                    upper: escaped.add(poisson_tail)?.upper,
+                }
+            },
+            numerical_error: error,
+            retained_mass,
+            maximum_new_notifications: if self
+                .law
+                .events
+                .iter()
+                .any(|event| event.public_label.is_some())
+            {
+                None
+            } else {
+                Some(0)
+            },
+        }))
+    }
+
+    /// Integrate the same killed generator used by the observation filter.
+    /// A closed finite graph is required here because an escaped first-arrival
+    /// path has neither an identified mark nor a conditional successor.
+    pub(super) fn conditional_cme_arrival(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        end: f64,
+        dt: f64,
+    ) -> Result<Option<ConditionalArrival>> {
+        let Some((domain, rows, initial)) =
+            self.conditional_cme_domain(prior, flow, end, dt, Coverage::Observed, false)?
+        else {
+            return Ok(None);
+        };
+        let PropagatedMeasure {
+            weights,
+            escaped,
+            poisson_tail,
+            occupation,
+        } = advance(&rows, &initial, dt, self.propagation.maximum_steps, true)?;
+        if escaped != ZERO {
+            return Err("closed conditional CME arrival graph has an escape channel".into());
+        }
+        let occupation = occupation.ok_or("conditional CME occupation absent")?;
+        let (survivor, survivor_error) =
+            materialize_domain(&domain, &weights, self.model.hidden_states)?;
+        let (occupied, occupation_error) =
+            materialize_domain(&domain, &occupation, self.model.hidden_states)?;
+        let maximum_emission_rate = rows
+            .iter()
+            .map(|row| row.exit().map(|exit| exit.upper))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .fold(0.0, f64::max);
+        // The full generator exit rate dominates every represented marked
+        // arrival channel, including immediate, public, private and completion
+        // outputs. A deleted Poisson path can influence occupation for at most
+        // dt, so this bounds its image under the marked kernel.
+        let arrival_error = occupation_error
+            .add(Interval::point(dt).mul(poisson_tail)?)?
+            .mul(Interval::point(maximum_emission_rate))?;
+        let local_error = survivor_error.add(poisson_tail)?.add(arrival_error)?;
+        if !self.propagation.tolerance.is_finite()
+            || self.propagation.tolerance <= 0.0
+            || local_error.upper > self.propagation.tolerance.min(1e-12)
+        {
+            return Err("conditional CME arrival exceeds its local numerical error budget".into());
+        }
+        let mut endpoint = prior.with_branches(survivor);
+        endpoint.time = end;
+        self.refresh_known_quote_edges(&mut endpoint)?;
+        let mut occupancy = prior.with_branches(occupied);
+        occupancy.time = end;
+        // The existing marked kernel partitions public quantities jointly
+        // across all contexts and applies the actual receipt/wealth resets.
+        // Its input is occupation mass, so its output is already integrated.
+        let emissions = self.predicted_emissions(&occupancy, flow, None)?;
+        Ok(Some(ConditionalArrival {
+            survivor: endpoint,
+            emissions,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conditional_cme_domain(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        end: f64,
+        dt: f64,
+        coverage: Coverage,
+        bounded: bool,
+    ) -> Result<Option<(SparseDomain, Vec<GeneratorRow>, Vec<Interval>)>> {
         if !dt.is_finite()
             || dt <= 0.0
             || !self.observation.clock_axes.is_empty()
@@ -195,64 +336,7 @@ impl JointKernel<'_> {
             rows.push(row);
         }
         initial.resize(rows.len(), ZERO);
-        let (weights, escaped, poisson_tail) =
-            advance(&rows, &initial, dt, self.propagation.maximum_steps)?;
-        let retained_mass = sum_intervals(&weights)?;
-        let mut groups: BTreeMap<ConditionalStateKey, (JointBranch, Vec<Interval>)> =
-            BTreeMap::new();
-        for (point, weight) in domain.points.into_iter().zip(weights) {
-            if weight == ZERO {
-                continue;
-            }
-            let (_, weights) = groups
-                .entry(point.context)
-                .or_insert_with(|| (point.branch, vec![ZERO; n]));
-            weights[point.theta] = weights[point.theta].add(weight)?;
-        }
-        let mut survivor = Vec::with_capacity(groups.len());
-        let mut error = ZERO;
-        for (_, (atom, weights)) in groups {
-            let (next, rounding) = materialize(&atom, &weights)?;
-            error = error.add(rounding)?;
-            survivor.push(next);
-        }
-        // The FSP exit is separately accounted support loss. Only numerical
-        // reconstruction and Poisson truncation consume this local budget.
-        if !self.propagation.tolerance.is_finite()
-            || self.propagation.tolerance <= 0.0
-            || error.add(poisson_tail)?.upper > self.propagation.tolerance.min(1e-12)
-        {
-            return Err("conditional CME exceeds its local numerical error budget".into());
-        }
-        let mut endpoint = prior.with_branches(survivor);
-        endpoint.time = end;
-        self.refresh_known_quote_edges(&mut endpoint)?;
-        Ok(Some(ConditionalStep {
-            survivor: endpoint,
-            // Outside the finite domain a covered emission may kill some
-            // exited paths. During a missing source all first-exit mass is
-            // retained in the unobserved sink, including unresolved receipts.
-            escaped_tail: if matches!(coverage, Coverage::Missing) {
-                escaped.add(poisson_tail)?
-            } else {
-                Interval {
-                    lower: 0.0,
-                    upper: escaped.add(poisson_tail)?.upper,
-                }
-            },
-            numerical_error: error,
-            retained_mass,
-            maximum_new_notifications: if self
-                .law
-                .events
-                .iter()
-                .any(|event| event.public_label.is_some())
-            {
-                None
-            } else {
-                Some(0)
-            },
-        }))
+        Ok(Some((domain, rows, initial)))
     }
 
     fn stationary_point_targets(
@@ -489,6 +573,31 @@ fn sum_intervals(values: &[Interval]) -> Result<Interval> {
     values.iter().try_fold(ZERO, |sum, value| sum.add(*value))
 }
 
+fn materialize_domain(
+    domain: &SparseDomain,
+    weights: &[Interval],
+    n: usize,
+) -> Result<(Vec<JointBranch>, Interval)> {
+    let mut groups: BTreeMap<ConditionalStateKey, (JointBranch, Vec<Interval>)> = BTreeMap::new();
+    for (point, &weight) in domain.points.iter().zip(weights) {
+        if weight == ZERO {
+            continue;
+        }
+        let (_, weights) = groups
+            .entry(point.context.clone())
+            .or_insert_with(|| (point.branch.clone(), vec![ZERO; n]));
+        weights[point.theta] = weights[point.theta].add(weight)?;
+    }
+    let mut survivor = Vec::with_capacity(groups.len());
+    let mut error = ZERO;
+    for (_, (atom, weights)) in groups {
+        let (next, rounding) = materialize(&atom, &weights)?;
+        error = error.add(rounding)?;
+        survivor.push(next);
+    }
+    Ok((survivor, error))
+}
+
 fn materialize(atom: &JointBranch, weights: &[Interval]) -> Result<(JointBranch, Interval)> {
     let masses: Vec<_> = weights
         .iter()
@@ -519,14 +628,29 @@ fn advance(
     initial: &[Interval],
     dt: f64,
     maximum_steps: usize,
-) -> Result<(Vec<Interval>, Interval, Interval)> {
+    integrate: bool,
+) -> Result<PropagatedMeasure> {
     let exits = rows
         .iter()
         .map(GeneratorRow::exit)
         .collect::<Result<Vec<_>>>()?;
     let maximum = exits.iter().map(|exit| exit.upper).fold(0.0, f64::max);
     if maximum == 0.0 {
-        return Ok((initial.to_vec(), ZERO, ZERO));
+        return Ok(PropagatedMeasure {
+            weights: initial.to_vec(),
+            escaped: ZERO,
+            poisson_tail: ZERO,
+            occupation: if integrate {
+                Some(
+                    initial
+                        .iter()
+                        .map(|x| x.mul(Interval::point(dt)))
+                        .collect::<Result<_>>()?,
+                )
+            } else {
+                None
+            },
+        });
     }
     // Strict domination protects the holding probability under rounding.
     let rate = Interval::point(maximum.max(0.25 / dt).next_up());
@@ -586,57 +710,91 @@ fn advance(
     matrix.push(vec![(sink, ONE)]);
     let total = sum_intervals(initial)?;
     let (first_poisson, _) = first_arrival::stopped_clock(clock_rate, dt)?;
+    let mut poisson = vec![first_poisson];
+    let mut tail = None;
+    for order in 1..=MAX_ORDER {
+        let term = nonnegative(
+            poisson[order - 1]
+                .mul(z)?
+                .div_positive(Interval::point(order as f64))?,
+        );
+        poisson.push(term);
+        if term.upper <= 2e-17 {
+            let first_omitted = term
+                .mul(z)?
+                .div_positive(Interval::point((order + 1) as f64))?;
+            let ratio = z.div_positive(Interval::point((order + 2) as f64))?;
+            let raw_tail = Interval {
+                lower: first_omitted.lower.max(0.0),
+                upper: first_omitted.div_positive(ONE.sub(ratio)?)?.upper,
+            };
+            let propagated_tail = Interval {
+                lower: 0.0,
+                upper: total.mul(Interval::point(raw_tail.upper))?.upper,
+            };
+            tail = Some((raw_tail, propagated_tail));
+            break;
+        }
+    }
+    let (raw_tail, local_tail) =
+        tail.ok_or("conditional CME Poisson series exhausted its work bound")?;
+    let coefficients = if integrate {
+        // Integral of exp(-lambda s) (lambda s)^k/k! over one piece is
+        // lambda^-1 sum_{j=k+1}^infinity Pois(z,j). Positive suffix sums
+        // avoid cancellation at tiny hazards. Retain through j=N+1.
+        let mut suffix = raw_tail;
+        let mut coefficients = vec![ZERO; poisson.len()];
+        for order in (0..poisson.len()).rev() {
+            coefficients[order] = nonnegative(suffix.div_positive(rate)?);
+            suffix = suffix.add(poisson[order])?;
+        }
+        Some(coefficients)
+    } else {
+        None
+    };
     let mut weights = initial.to_vec();
     weights.push(ZERO);
+    let mut occupation = coefficients.as_ref().map(|_| vec![ZERO; weights.len()]);
     let mut omitted = ZERO;
     for _ in 0..pieces as usize {
-        let mut poisson = first_poisson;
         let mut power = weights;
-        let mut retained = power
-            .iter()
-            .map(|x| x.mul(poisson).map(nonnegative))
-            .collect::<Result<Vec<_>>>()?;
+        let mut retained = vec![ZERO; power.len()];
         let mut next = vec![ZERO; power.len()];
-        let mut tail = None;
-        for order in 1..=MAX_ORDER {
-            poisson = nonnegative(
-                poisson
-                    .mul(z)?
-                    .div_positive(Interval::point(order as f64))?,
-            );
-            next.fill(ZERO);
-            for (source, row) in matrix.iter().enumerate() {
-                for &(destination, probability) in row {
-                    next[destination] =
-                        nonnegative(next[destination].add(power[source].mul(probability)?)?);
+        for (order, probability) in poisson.iter().enumerate() {
+            if order > 0 {
+                next.fill(ZERO);
+                for (source, row) in matrix.iter().enumerate() {
+                    for &(destination, probability) in row {
+                        next[destination] =
+                            nonnegative(next[destination].add(power[source].mul(probability)?)?);
+                    }
+                }
+                std::mem::swap(&mut power, &mut next);
+            }
+            for (out, x) in retained.iter_mut().zip(&power) {
+                *out = nonnegative(out.add(x.mul(*probability)?)?);
+            }
+            if let (Some(occupation), Some(coefficients)) = (&mut occupation, &coefficients) {
+                for (out, x) in occupation.iter_mut().zip(&power) {
+                    *out = nonnegative(out.add(x.mul(coefficients[order])?)?);
                 }
             }
-            std::mem::swap(&mut power, &mut next);
-            for (out, x) in retained.iter_mut().zip(&power) {
-                *out = nonnegative(out.add(x.mul(poisson)?)?);
-            }
-            // Substochastic rows bound every omitted power by the original
-            // mass, including the absorbing FSP state. Earlier omissions stay
-            // omitted under subsequent substochastic semigroup pieces.
-            if poisson.upper <= 2e-17 {
-                let first_omitted = poisson
-                    .mul(z)?
-                    .div_positive(Interval::point((order + 1) as f64))?;
-                let ratio = z.div_positive(Interval::point((order + 2) as f64))?;
-                tail = Some(Interval {
-                    lower: 0.0,
-                    upper: total
-                        .mul(first_omitted)?
-                        .div_positive(ONE.sub(ratio)?)?
-                        .upper,
-                });
-                break;
-            }
         }
-        omitted =
-            omitted.add(tail.ok_or("conditional CME Poisson series exhausted its work bound")?)?;
+        // Substochastic rows bound every omitted power by original mass.
+        // Earlier omissions remain omitted in all later semigroup pieces.
+        omitted = omitted.add(local_tail)?;
         weights = retained;
     }
     let escaped = weights.pop().ok_or("conditional CME escape state absent")?;
-    Ok((weights, escaped, omitted))
+    if let Some(occupation) = &mut occupation {
+        occupation
+            .pop()
+            .ok_or("conditional CME escape occupation absent")?;
+    }
+    Ok(PropagatedMeasure {
+        weights,
+        escaped,
+        poisson_tail: omitted,
+        occupation,
+    })
 }
