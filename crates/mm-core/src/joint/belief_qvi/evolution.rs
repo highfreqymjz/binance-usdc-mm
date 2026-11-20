@@ -8,9 +8,25 @@
 //! not as a renormalized subset of the available finite support.
 //! It nevertheless evolves continuous coordinates *between* point steps, so
 //! later physical/notification rates see the evolved prices, ages and memory.
+use super::conditional_cme::Coverage;
 use super::projection::ProjectionMode;
 use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
+
+pub(super) const VERSION: &str = "joint-hybrid-cell-v1-shared-stopped-row";
+
+struct HybridCell {
+    endpoint: JointPosterior,
+    survivor: JointPosterior,
+    point_escape: Interval,
+    continuous_escape: Interval,
+}
+
+pub(super) struct StoppedCell {
+    pub representative: JointPosterior,
+    pub survivor: JointPosterior,
+    pub emissions: Vec<(String, Vec<JointBranch>)>,
+}
 
 /// Encloses the exact sum of the *stored binary64* atom masses, before
 /// normalization. The bounded accumulator books its own merge deficits.
@@ -228,6 +244,96 @@ impl JointKernel<'_> {
         }
         Ok(raw.pop().ok_or("joint continuous group absent")?.1)
     }
+
+    /// One released continuous/point split. The point step and the receipt
+    /// marks read the same pre-jump endpoint with clocks, wealth and risk
+    /// advanced once.
+    fn split_hybrid_cell(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        end: f64,
+        dt: f64,
+        coverage: Coverage,
+        bounded: bool,
+    ) -> Result<HybridCell> {
+        let mut continuous_escape = Interval::point(0.0);
+        let endpoint = self.latent_endpoint(
+            prior,
+            flow,
+            end,
+            dt,
+            bounded.then_some(&mut continuous_escape),
+        )?;
+        let (survivor, point_escape) = if bounded {
+            self.model.bounded_joint_point_step(
+                self.law,
+                &endpoint,
+                flow,
+                dt,
+                end,
+                matches!(coverage, Coverage::Observed),
+            )?
+        } else {
+            let survivor = match coverage {
+                Coverage::Observed => self.model.joint_silent_step_with(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    dt,
+                    end,
+                    ContinuousLeg::AtEndpoint,
+                )?,
+                Coverage::Missing => self.model.joint_unobserved_step_with(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    dt,
+                    end,
+                    ContinuousLeg::AtEndpoint,
+                )?,
+            };
+            (survivor, Interval::point(0.0))
+        };
+        Ok(HybridCell {
+            endpoint,
+            survivor,
+            point_escape,
+            continuous_escape,
+        })
+    }
+
+    /// Build the stopped row from the same observed-silence kernels as the
+    /// filter. Unsupported finite domains use the released moving-coordinate
+    /// split. An error in either numerical method propagates to the caller.
+    pub(super) fn stopped_cell(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        end: f64,
+        dt: f64,
+    ) -> Result<StoppedCell> {
+        if let Some(cme) = self.conditional_cme_arrival(prior, flow, end, dt)? {
+            return Ok(StoppedCell {
+                representative: cme.survivor.with_branches(Vec::new()),
+                survivor: cme.survivor,
+                emissions: cme.emissions,
+            });
+        }
+        let cell = self.split_hybrid_cell(prior, flow, end, dt, Coverage::Observed, false)?;
+        let mut emissions = self.predicted_emissions(&cell.endpoint, flow, Some(dt))?;
+        for (_, branches) in &mut emissions {
+            for branch in branches {
+                branch.mass = positive_product(branch.mass, dt)?;
+            }
+        }
+        Ok(StoppedCell {
+            representative: cell.endpoint,
+            survivor: cell.survivor,
+            emissions,
+        })
+    }
+
     /// Evolve without exposing numerical substep coordinates to the strategy.
     /// `unobserved` denotes missing source coverage and reinjects notifications
     /// as lost/unobserved paths. Otherwise observable arrivals kill mass.
@@ -276,6 +382,11 @@ impl JointKernel<'_> {
             return Err("invalid joint hybrid propagation interval or capacity".into());
         }
         let bounded = matches!(projection_mode, ProjectionMode::Bounded(_));
+        let coverage = if unobserved {
+            Coverage::Missing
+        } else {
+            Coverage::Observed
+        };
         let mut support = match projection_mode {
             ProjectionMode::Strict => None,
             ProjectionMode::Bounded(Some(support)) => Some(support),
@@ -298,25 +409,14 @@ impl JointKernel<'_> {
             } else {
                 prior.time + next_elapsed
             };
-            let mut continuous_escape = Interval::point(0.0);
             // The conditional CME is valid for the represented atoms even
             // when the projection ledger already contains omitted support.
             // Its interval survivor mass is kept separate from the midpoint
             // endpoint masses so the ledger never treats a point estimate as
             // a retained-mass lower bound.
-            let finite = self.conditional_cme_step(
-                &posterior,
-                flow,
-                next_time,
-                dt,
-                if unobserved {
-                    conditional_cme::Coverage::Missing
-                } else {
-                    conditional_cme::Coverage::Observed
-                },
-                bounded,
-            )?;
-            let (mut next, point_escape, cme_retained, maximum_new_notifications) =
+            let finite =
+                self.conditional_cme_step(&posterior, flow, next_time, dt, coverage, bounded)?;
+            let (mut next, point_escape, continuous_escape, cme_retained, max_notifications) =
                 if let Some(cme) = finite {
                     conditional_cme_numerical = Some(
                         Interval::point(conditional_cme_numerical.unwrap_or(0.0))
@@ -326,49 +426,20 @@ impl JointKernel<'_> {
                     (
                         cme.survivor,
                         cme.escaped_tail,
+                        Interval::point(0.0),
                         Some(cme.retained_mass),
                         cme.maximum_new_notifications,
                     )
                 } else {
-                    let endpoint = self.latent_endpoint(
-                        &posterior,
-                        flow,
-                        next_time,
-                        dt,
-                        bounded.then_some(&mut continuous_escape),
-                    )?;
-                    if bounded {
-                        let (next, point_escape) = self.model.bounded_joint_point_step(
-                            self.law,
-                            &endpoint,
-                            flow,
-                            dt,
-                            next_time,
-                            !unobserved,
-                        )?;
-                        (next, point_escape, None, Some(1))
-                    } else {
-                        let next = if unobserved {
-                            self.model.joint_unobserved_step_with(
-                                self.law,
-                                &endpoint,
-                                flow,
-                                dt,
-                                next_time,
-                                ContinuousLeg::AtEndpoint,
-                            )?
-                        } else {
-                            self.model.joint_silent_step_with(
-                                self.law,
-                                &endpoint,
-                                flow,
-                                dt,
-                                next_time,
-                                ContinuousLeg::AtEndpoint,
-                            )?
-                        };
-                        (next, Interval::point(0.0), None, Some(1))
-                    }
+                    let cell =
+                        self.split_hybrid_cell(&posterior, flow, next_time, dt, coverage, bounded)?;
+                    (
+                        cell.survivor,
+                        cell.point_escape,
+                        cell.continuous_escape,
+                        None,
+                        Some(1),
+                    )
                 };
             let retained = cme_retained.unwrap_or(represented_mass(&next.branches)?);
             // The missing continuous paths see a stochastic or killed point
@@ -390,7 +461,7 @@ impl JointKernel<'_> {
                 support = Some(JointSupportProjection::start(&posterior)?);
             }
             if let Some(projection) = &mut support {
-                projection.advance(escaped, retained, maximum_new_notifications)?;
+                projection.advance(escaped, retained, max_notifications)?;
             }
             if unobserved {
                 if mass_interval.lower < 1.0 - 1e-10 || mass_interval.upper > 1.0 + 1e-10 {

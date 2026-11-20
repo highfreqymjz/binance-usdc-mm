@@ -6523,12 +6523,11 @@ impl JointKernel<'_> {
     /// stops immediately and can never receive another event in this action.
     /// Intermediate silent coordinates are latent, never decision epochs.
     ///
-    /// Supported stationary contexts use the filter's killed CME semigroup
-    /// and time-integrated occupation for marked arrival probabilities. A
-    /// context outside that proved propagation domain is rejected. Bins follow
-    /// the released mesh and do not shorten the strategy review. Arrival time
-    /// within a bin is represented by its endpoint, so continuation and
-    /// projection errors remain Unknown even on the stationary domain.
+    /// Stationary finite contexts use the filter's killed CME and integrated
+    /// occupation. The remaining supported contexts use the filter's split
+    /// continuous/point cell and its marked complement. Bins follow the
+    /// released mesh without shortening the review. Endpoint representatives
+    /// provide no general continuation or projection error bound.
     /// Raw subprobability masses are retained for alpha extraction.
     fn wait_action_raw(
         &self,
@@ -6657,18 +6656,19 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            let arrival = self
-                .conditional_cme_arrival(&survivor, flow, next_time, step)?
-                .ok_or(qvi::OUTSIDE_SUPPORT)?;
-            let endpoint = arrival.survivor;
-            let mut silent = endpoint.clone();
-            let mut emissions = arrival.emissions;
+            let cell = self.stopped_cell(&survivor, flow, next_time, step)?;
+            let mut silent = cell.survivor;
+            let mut emissions = cell.emissions;
             let emitted_mass: f64 = emissions
                 .iter()
                 .flat_map(|(_, branches)| branches)
                 .map(|branch| branch.mass)
                 .sum();
-            let silent_mass = normalize_joint(&mut silent)?;
+            let silent_mass = if silent.branches.is_empty() {
+                0.0
+            } else {
+                normalize_joint(&mut silent)?
+            };
             let split_residual = (silent_mass + emitted_mass - 1.0).abs();
             if !emitted_mass.is_finite()
                 || emitted_mass < 0.0
@@ -6682,9 +6682,12 @@ impl JointKernel<'_> {
                     branch.mass = positive_product(branch.mass, survival_mass)?;
                 }
             }
-            outcomes.extend(self.project_first_arrival(&endpoint, flow, emissions)?);
+            outcomes.extend(self.project_first_arrival(&cell.representative, flow, emissions)?);
             if outcomes.len() > self.law.maximum_observations {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
+            }
+            if silent_mass == 0.0 {
+                return Ok(outcomes);
             }
             survival_mass = positive_product(survival_mass, silent_mass)?;
             self.model.validate_joint(self.law, &silent)?;
@@ -7417,6 +7420,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             conditional_cme::VERSION,
+            evolution::VERSION,
             self.model,
             self.law,
             self.propagation,

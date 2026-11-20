@@ -692,3 +692,11 @@ retained 账本使用有限展开的 θ 区间，不用物化端点的中点质�
 此实现仅适用于条件 CME 已支持的 stationary finite-domain 路径。网格箱内到达时刻仍以箱端点代表，故 continuation、投影及完整策略价值误差仍为 Unknown。一般 Hawkes 与连续价格的认证混合传播、完整连续路径风险、实际反馈策略 `L_pi`、全部合法安全策略 `U_safe` 及完整策略价值认证仍未完成。普通新增风险继续受现有 fail-closed 资格约束。
 
 清理了未使用的 `latent_continuous_endpoint` 包装入口及只调用该旧入口的测试断言，并移除首达 emission mass 上的恒等缩放变量。保留仍被传播逻辑使用的 `latent_endpoint` 与 `ContinuousLeg::AtEndpoint`。
+
+### #96 联合过滤与 QVI 共用混合首达子步
+
+基于 `main` 的 `cea5872` 和联合首达提交 `5fb6aee`。`wait_action_raw_on_mesh` 通过 `stopped_cell` 展开真实 JointKernel 的等待动作。有限平稳域仍使用 killed CME 和 occupation。带时钟、连续 Hawkes 记忆、连续价格或路径资源的已发布状态，可在原混合传播器支持的域内生成首达行。过滤和规划共用一次连续推进及其点生成元静默行。标记分支从同一个跳前端点调用公共、私有、completion 和其他观察的真实重置。只有静默质量进入下一格。终态的期望增量财富仍由 QVI 从投影后的后继计算。
+
+有限 CME 明确拒绝该域时才使用混合分裂。CME 数值预算超限、混合行非正、容量不足和质量不守恒继续报错。混合行的到达时标仍由网格端点代表。一般连续首达、后验归一化误差、路径风险及实际策略价值的证书仍为 Unknown。Kernel 指纹包含 `joint-hybrid-cell-v1-shared-stopped-row`。普通新增 Maker 风险继续受原资格门约束。
+
+本次证据为静态代码检查。编译、测试、恢复及 Linux Shadow 未执行。
