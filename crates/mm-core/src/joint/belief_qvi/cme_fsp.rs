@@ -664,6 +664,7 @@ impl ConditionalCmeFsp {
                 boundary_crossing: None,
                 nonpositive_mark_before_receipt: None,
                 nonpositive_mark_given_silence: None,
+                nonpositive_mark_at_receipt: None,
                 inventory_limit_before_receipt: None,
                 account_limit_before_receipt: None,
                 expected_wealth_error,

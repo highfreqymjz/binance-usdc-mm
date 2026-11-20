@@ -252,6 +252,14 @@ impl JointKernel<'_> {
             |mut transition| {
                 let before_projection = if transition.operator_error.transition.is_some()
                     || transition.operator_error.filtered_fsp.is_some()
+                    || transition
+                        .operator_error
+                        .nonpositive_mark_at_receipt
+                        .is_some()
+                    || transition
+                        .operator_error
+                        .nonpositive_mark_given_silence
+                        .is_some()
                 {
                     Some(serde_json::to_vec(&transition.posterior).map_err(|e| e.to_string())?)
                 } else {
@@ -263,7 +271,10 @@ impl JointKernel<'_> {
                         != serde_json::to_vec(&transition.posterior).map_err(|e| e.to_string())?
                     {
                         transition.operator_error =
-                            JointOperatorError::from_projection(transition.support_projection);
+                            JointOperatorError::from_projection(transition.support_projection)
+                                .with_unknown_reason(
+                                    "canonical projection changed the conditioned state",
+                                );
                     }
                 }
                 let source_label = match observation {
@@ -664,6 +675,25 @@ impl JointKernel<'_> {
                         Err(reason) => {
                             operator_error = operator_error
                                 .with_unknown_reason(format!("silent mark boundary: {reason}"))
+                        }
+                    }
+                } else if let Some((obs, payload)) = receipt {
+                    // Integer nanoseconds are exact over the release clock;
+                    // enclose division by 10^9 rather than certifying the
+                    // rounded binary64 time as the actual arrival instant.
+                    let time = if exact_receipt_clock {
+                        Interval::point(duration)
+                    } else {
+                        Interval {
+                            lower: duration.next_down().max(0.0),
+                            upper: duration.next_up(),
+                        }
+                    };
+                    match self.nonpositive_mark_at_receipt(prior, flow, time, obs, payload) {
+                        Ok(proof) => operator_error.nonpositive_mark_at_receipt = Some(proof),
+                        Err(reason) => {
+                            operator_error = operator_error
+                                .with_unknown_reason(format!("marked boundary: {reason}"))
                         }
                     }
                 }

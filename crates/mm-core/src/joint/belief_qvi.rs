@@ -11,7 +11,7 @@ mod continuous_receipt;
 pub mod enclosure;
 mod evolution;
 mod first_arrival;
-pub use first_arrival::{CoordinateBarrier, FirstHitClock};
+pub use first_arrival::{CoordinateBarrier, FirstHitClock, MarkedBoundaryEvidence};
 mod gaussian;
 pub use gaussian::BranchCovariance;
 mod blocks;
@@ -5072,12 +5072,14 @@ impl Model {
                     | JointObservation::Public { .. }
             ) {
                 receipt_error.filtered_fsp = transition.operator_error.filtered_fsp.take();
+                receipt_error.nonpositive_mark_at_receipt =
+                    transition.operator_error.nonpositive_mark_at_receipt.take();
                 if receipt_error.filtered_fsp.is_none() {
                     for reason in transition.operator_error.unknown_reasons {
                         receipt_error = receipt_error.with_unknown_reason(reason);
                     }
                     receipt_error = receipt_error.with_unknown_reason(
-                        "no qualified stopped-law disintegration for this marked receipt",
+                        "no continuable joint endpoint measure for this marked receipt",
                     );
                 }
             }
@@ -7395,7 +7397,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v33-additive-endpoint-fsp",
+            "joint-source-theta-receipt-law-v34-marked-boundary-density",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

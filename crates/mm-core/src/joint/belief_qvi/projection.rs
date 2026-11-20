@@ -226,6 +226,10 @@ pub struct JointOperatorError {
     /// This is not a forward clock and does not apply to marked packets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonpositive_mark_given_silence: Option<Interval>,
+    /// Same-path pre-reset crossing and evidence densities for this packet.
+    /// Neither a realized breach nor a future policy risk qualification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonpositive_mark_at_receipt: Option<MarkedBoundaryEvidence>,
     /// Prospective holding/exposure/quantity limit union, not margin or loss.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory_limit_before_receipt: Option<FirstHitClock>,
@@ -268,6 +272,7 @@ impl Default for JointOperatorError {
             boundary_crossing: None,
             nonpositive_mark_before_receipt: None,
             nonpositive_mark_given_silence: None,
+            nonpositive_mark_at_receipt: None,
             inventory_limit_before_receipt: None,
             account_limit_before_receipt: None,
             wealth_tail: None,
@@ -304,6 +309,7 @@ impl JointOperatorError {
             boundary_crossing: None,
             nonpositive_mark_before_receipt: None,
             nonpositive_mark_given_silence: None,
+            nonpositive_mark_at_receipt: None,
             inventory_limit_before_receipt: None,
             account_limit_before_receipt: None,
             wealth_tail: None,
@@ -349,6 +355,9 @@ impl JointOperatorError {
         }
         if let Some(proof) = &self.filtered_fsp {
             proof.validate()?;
+        }
+        if let Some(evidence) = &self.nonpositive_mark_at_receipt {
+            evidence.conditional_probability()?;
         }
         if let Some(p) = self.nonpositive_mark_given_silence {
             p.validate()?;
@@ -424,6 +433,10 @@ impl JointOperatorError {
                 self.nonpositive_mark_given_silence
                     .is_some_and(|p| p.lower >= old.lower && p.upper <= old.upper)
             })
+            && previous
+                .nonpositive_mark_at_receipt
+                .as_ref()
+                .is_none_or(|old| self.nonpositive_mark_at_receipt.as_ref() == Some(old))
             && previous
                 .nonpositive_mark_before_receipt
                 .as_ref()

@@ -48,6 +48,47 @@ pub enum CoordinateBarrier {
     AtMost { axis: usize, level: f64 },
 }
 
+/// Densities w.r.t. receipt-time seconds and the observed discrete mark. The
+/// hit is pre-reset: a jump at receipt is not a continuous first passage.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkedBoundaryEvidence {
+    pub packet: super::ObservationIdentity,
+    pub label: String,
+    pub duration_seconds: Interval,
+    /// CDF at offsets strictly before receipt, conditional on this very
+    /// packet at the full horizon (NOT on a packet received at each knot).
+    pub hit_by_given_receipt: FirstHitClock,
+    pub hit_and_receipt_density: Interval,
+    pub receipt_density: Interval,
+}
+impl MarkedBoundaryEvidence {
+    pub fn conditional_probability(&self) -> Result<Interval> {
+        let hit = self.hit_and_receipt_density;
+        let evidence = self.receipt_density;
+        self.hit_by_given_receipt.validate()?;
+        self.duration_seconds.validate()?;
+        if self.label.is_empty()
+            || self
+                .hit_by_given_receipt
+                .knots
+                .last()
+                .is_none_or(|(s, _)| *s >= self.duration_seconds.lower)
+            || hit.lower < 0.0
+            || evidence.lower <= 0.0
+            || hit.lower > evidence.upper
+        {
+            return Err("marked boundary lacks consistent positive density evidence".into());
+        }
+        let mut p = intersect_probability(hit.div_positive(evidence)?)?;
+        if let Some((_, last)) = self.hit_by_given_receipt.knots.last() {
+            p.lower = p.lower.max(last.lower);
+        }
+        p.validate()?;
+        Ok(p)
+    }
+}
+
 /// Cumulative *subprobability* of hitting before receipt; the missing mass
 /// is not assigned to the last bin. Knots are offsets from the same prior.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -352,7 +393,104 @@ impl JointKernel<'_> {
         dt: f64,
         query: Option<PathQuery>,
     ) -> Result<(Interval, Interval)> {
+        self.pdmp_weighted_path(prior, flow, Interval::point(dt), query, None, &mut [])
+    }
+
+    pub(super) fn nonpositive_mark_at_receipt(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: Interval,
+        observation: &super::JointObservation,
+        payload: &[(usize, f64)],
+    ) -> Result<MarkedBoundaryEvidence> {
+        let super::JointObservation::Other { label, identity } = observation else {
+            return Err("delivery source has no marked boundary density bound".into());
+        };
+        if !payload.is_empty() {
+            self.validate_atomic_mark_rows(flow, label, payload)?;
+        }
+        let axis = self
+            .mark_wealth
+            .ok_or("missing physical mark axis")?
+            .mark_axis;
+        let cap = super::JointSupportProjection {
+            upper_odds: None,
+            public_count_ceiling: None,
+        }
+        .observation_upper(self.model, self.law, flow, observation)?;
+        let mut knots = vec![(0.0, Interval::point(0.0))];
+        let mid = duration.lower * 0.5;
+        if self.law.maximum_observations >= 3 && mid > 0.0 && mid < duration.lower {
+            knots.push((mid, Interval::point(0.0)));
+        }
+        let (hit_and_receipt_density, receipt_density) = self.pdmp_weighted_path(
+            prior,
+            flow,
+            duration,
+            Some(PathQuery::Coordinate {
+                barrier: CoordinateBarrier::AtMost { axis, level: 0.0 },
+                endpoint: None,
+                silent_through_horizon: true,
+            }),
+            Some((super::observed_joint_label(label), payload, cap)),
+            &mut knots,
+        )?;
+        if receipt_density.lower <= 0.0 {
+            return Err("marked boundary lacks a positive evidence density lower bound".into());
+        }
+        let mut upper =
+            intersect_probability(hit_and_receipt_density.div_positive(receipt_density)?)?.upper;
+        for (_, density) in knots.iter_mut().rev() {
+            *density = intersect_probability(density.div_positive(receipt_density)?)?;
+            upper = upper.min(density.upper);
+            density.upper = upper;
+        }
+        let mut lower = 0.0_f64;
+        for (_, p) in &mut knots {
+            lower = lower.max(p.lower);
+            p.lower = lower;
+        }
+        let evidence = MarkedBoundaryEvidence {
+            packet: identity.clone(),
+            label: label.clone(),
+            duration_seconds: duration,
+            hit_by_given_receipt: FirstHitClock {
+                origin_seconds: prior.time,
+                knots,
+            },
+            hit_and_receipt_density,
+            receipt_density,
+        };
+        evidence.conditional_probability()?;
+        Ok(evidence)
+    }
+
+    fn pdmp_weighted_path(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: Interval,
+        query: Option<PathQuery>,
+        mark_weight: Option<(&str, &[(usize, f64)], Option<f64>)>,
+        earlier: &mut [(f64, Interval)],
+    ) -> Result<(Interval, Interval)> {
         use super::enclosure::FieldEnclosure;
+        duration.validate()?;
+        if duration.lower < 0.0 {
+            return Err("negative path horizon".into());
+        }
+        let dt = duration.upper;
+        let survival = |r| -> Result<Interval> {
+            let p = stopped_clock(r, dt)?.0;
+            if duration.lower == dt {
+                return Ok(p);
+            }
+            Ok(Interval {
+                lower: p.lower,
+                upper: stopped_clock(r, duration.lower)?.0.upper,
+            })
+        };
         let zero = Interval::point(0.0);
         let one = Interval::point(1.0);
         let prior_mass = super::evolution::represented_mass(&prior.branches)?;
@@ -361,6 +499,29 @@ impl JointKernel<'_> {
         for branch in &prior.branches {
             if branch.mass == 0.0 {
                 continue;
+            }
+            // No-event hazards and crossing laws below start at the same
+            // physical anchor. A numerical representative of a wider carried
+            // path tube is not an exact initial position for either law.
+            if let Some(resources) = &branch.path_risk {
+                if resources.at_seconds != prior.time
+                    || !resources.has_physical_coordinate_support()
+                    || resources
+                        .physical_coordinate_tube
+                        .as_ref()
+                        .is_some_and(|tube| {
+                            tube.len() != branch.state.coordinates.len()
+                                || tube
+                                    .iter()
+                                    .zip(&branch.state.coordinates)
+                                    .skip(self.model.hidden_states - 1)
+                                    .any(|(v, x)| *v != Interval::point(*x))
+                        })
+                {
+                    return Err(
+                        "PDMP path rate lacks matching initial physical coordinate support".into(),
+                    );
+                }
             }
             let f = self.model.joint_flow(&branch.state, flow)?;
             if f.scheduled.is_some() {
@@ -431,6 +592,7 @@ impl JointKernel<'_> {
                 };
                 let mut hidden = zero;
                 let mut receipt = zero;
+                let mut selected_rate = zero;
                 for (j, field) in f.hidden_rates[i].iter().enumerate() {
                     if j != i {
                         hidden = hidden.add(rate(field)?)?;
@@ -464,6 +626,14 @@ impl JointKernel<'_> {
                             r.lower = 0.0;
                         }
                         *sum = sum.add(r)?;
+                        if physical.is_none()
+                            && mark_weight.is_some_and(|(label, payload, _)| {
+                                super::observed_joint_label(&mark.label) == label
+                                    && super::matches_reset_payload(mark, payload)
+                            })
+                        {
+                            selected_rate = selected_rate.add(r)?;
+                        }
                     }
                 }
                 for a in self
@@ -496,13 +666,11 @@ impl JointKernel<'_> {
                     }
                     receipt = receipt.add(super::private_receipt_rate(self.law, pending, i)?)?;
                 }
-                let mut quiet = stopped_clock(hidden.add(receipt)?, dt)?.0;
+                let mut quiet = survival(hidden.add(receipt)?)?;
                 if !point.unnotified.is_empty() {
-                    let z = stopped_clock(
-                        Interval::point(self.law.delivery.hypotheses[i].public_rates[0]),
-                        dt,
-                    )?
-                    .0;
+                    let z = survival(Interval::point(
+                        self.law.delivery.hypotheses[i].public_rates[0],
+                    ))?;
                     for cohort in &point.unnotified {
                         let p = Interval::point(cohort.presence());
                         let mut factor = intersect_probability(one.sub(p)?.add(p.mul(z)?)?)?;
@@ -526,8 +694,38 @@ impl JointKernel<'_> {
                     lower: 0.0,
                     upper: hidden_chance.upper,
                 })?)?;
-                silence_sum = silence_sum.add(mass.mul(silence)?)?;
-                let motion = |axis: usize| -> Result<(Interval, Interval)> {
+                // On an uninterrupted path, multiply the *pathwise* survival
+                // and intensity envelopes. After a hidden jump only a global
+                // intensity cap bounds the unseen receipt density (not 1).
+                let (quiet_weight, unresolved) = if let Some((_, _, cap)) = mark_weight {
+                    let tail = if hidden_chance.upper == 0.0 {
+                        zero
+                    } else {
+                        Interval {
+                            lower: 0.0,
+                            upper: hidden_chance.upper,
+                        }
+                        .mul(Interval::point(
+                            cap.ok_or("unbounded marked intensity after hidden jump")?,
+                        ))?
+                    };
+                    (quiet.mul(selected_rate)?, tail)
+                } else {
+                    (
+                        quiet,
+                        Interval {
+                            lower: 0.0,
+                            upper: hidden_chance.upper,
+                        },
+                    )
+                };
+                let evidence = if mark_weight.is_some() {
+                    quiet_weight.add(unresolved)?
+                } else {
+                    silence
+                };
+                silence_sum = silence_sum.add(mass.mul(evidence)?)?;
+                let motion = |axis: usize, elapsed: Interval| -> Result<(Interval, Interval)> {
                     // Bound the integrated drift on every no-jump path,
                     // not just at the starting point or Gaussian mean.
                     let drift =
@@ -546,10 +744,7 @@ impl JointKernel<'_> {
                         variance = variance
                             .add(l.mul(l)?.mul(Interval::point(factor.variance.intercept))?)?;
                     }
-                    Ok((
-                        variance.mul(Interval::point(dt))?,
-                        drift.mul(Interval::point(dt))?,
-                    ))
+                    Ok((variance.mul(elapsed)?, drift.mul(elapsed)?))
                 };
                 let target = if let Some(PathQuery::Coordinate {
                     barrier,
@@ -570,21 +765,41 @@ impl JointKernel<'_> {
                     }
                     let x = point.state.coordinates[axis];
                     let already = if upper { x >= level } else { x <= level };
+                    for (cut, joint_density) in earlier.iter_mut() {
+                        // Stop the crossing query at cut, but kill paths and
+                        // apply the selected intensity at the actual receipt.
+                        let weighted = if already {
+                            evidence
+                        } else if *cut == 0.0 {
+                            zero
+                        } else {
+                            let (vt, shift) = motion(axis, Interval::point(*cut))?;
+                            let free = drift_bounded_hit(x, level, upper, false, None, vt, shift)?;
+                            quiet_weight.mul(free)?.add(unresolved)?
+                        };
+                        *joint_density = joint_density.add(mass.mul(weighted)?)?;
+                    }
                     if already && band.is_none() {
-                        if silent_through_horizon { silence } else { one }
+                        if silent_through_horizon {
+                            evidence
+                        } else {
+                            one
+                        }
                     } else {
-                        let (vt, shift) = motion(axis)?;
+                        let (vt, shift) = motion(axis, duration)?;
                         let free = drift_bounded_hit(x, level, upper, already, band, vt, shift)?;
-                        let lower = quiet.mul(free)?.lower;
+                        let lower = quiet_weight.mul(free)?.lower;
                         let upper = if silent_through_horizon {
-                            quiet.mul(free)?.upper
+                            quiet_weight.mul(free)?.upper
                         } else {
                             free.upper
                         };
-                        intersect_probability(Interval { lower, upper }.add(Interval {
-                            lower: 0.0,
-                            upper: hidden_chance.upper,
-                        })?)?
+                        let weighted = Interval { lower, upper }.add(unresolved)?;
+                        if mark_weight.is_some() {
+                            weighted
+                        } else {
+                            intersect_probability(weighted)?
+                        }
                     }
                 } else if let Some(PathQuery::AccountLimits { include_financial }) = query {
                     let contract = self
@@ -601,28 +816,6 @@ impl JointKernel<'_> {
                             != super::path_risk::quantity(self.law, point.state.mode)?
                     {
                         return Err("inventory first-hit physical anchor mismatch".into());
-                    }
-                    // The no-event rate enclosure above started at a point on
-                    // every deterministic physical axis. Do not reuse it for
-                    // a wider carried account coordinate tube.
-                    let prefix = self.model.hidden_states - 1;
-                    if !resources.has_physical_coordinate_support()
-                        || resources
-                            .physical_coordinate_tube
-                            .as_ref()
-                            .is_some_and(|tube| {
-                                tube.len() != point.state.coordinates.len()
-                                    || tube
-                                        .iter()
-                                        .zip(&point.state.coordinates)
-                                        .skip(prefix)
-                                        .any(|(v, x)| *v != Interval::point(*x))
-                            })
-                    {
-                        return Err(
-                            "account first-hit rate lacks matching physical coordinate support"
-                                .into(),
-                        );
                     }
                     let initial_inventory =
                         resources.inventory_breach_without_jump(contract, 0.0)?;
@@ -644,7 +837,7 @@ impl JointKernel<'_> {
                                 .mark_wealth
                                 .filter(|m| dt > 0.0 && gaussian_axes.contains(&m.mark_axis))
                             {
-                                let (vt, shift) = motion(mark.mark_axis)?;
+                                let (vt, shift) = motion(mark.mark_axis, duration)?;
                                 let x = point.state.coordinates[mark.mark_axis];
                                 self.diffusive_financial_breach(&point, f, i, |y, upper| {
                                     drift_bounded_hit(x, y, upper, false, None, vt, shift)
@@ -680,6 +873,12 @@ impl JointKernel<'_> {
                 };
                 mixture = mixture.add(mass.mul(target)?)?;
             }
+        }
+        if mark_weight.is_some() {
+            // Remove only negative rounding endpoints of nonnegative densities.
+            mixture.lower = mixture.lower.max(0.0);
+            silence_sum.lower = silence_sum.lower.max(0.0);
+            return Ok((mixture, silence_sum));
         }
         let silence = intersect_probability(silence_sum)?;
         Ok((
