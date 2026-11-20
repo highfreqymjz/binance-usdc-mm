@@ -1,0 +1,160 @@
+//! Fixed-g expected incremental wealth for the embedded disposal jump chain.
+use super::{EXIT_TAIL_SCOPE, Interval, JointExitTailContract, qvi};
+use crate::Result;
+
+pub(super) fn solve(
+    mut transition: Vec<Vec<(usize, Interval)>>,
+    mut reward: Vec<Interval>,
+    mut live: Vec<Interval>,
+    tail: Option<&JointExitTailContract>,
+) -> Result<Vec<Interval>> {
+    let zero = Interval::point(0.0);
+    if live.iter().all(|p| *p == zero) {
+        return Ok(vec![zero; live.len()]);
+    }
+    let tail = tail.ok_or(EXIT_TAIL_SCOPE)?;
+    // The caller has bounded the graph by the release's state/edge limits.
+    // Solve finite-depth exit suffixes once in reverse dependency order.
+    // Count edges, not distinct destinations: parallel marks incur separate
+    // probabilities and share the same destination continuation.
+    let mut incoming = vec![Vec::new(); live.len()];
+    let mut outstanding = vec![0usize; live.len()];
+    let mut has_retry = vec![false; live.len()];
+    for (i, row) in transition.iter().enumerate() {
+        for &(j, p) in row {
+            if i == j {
+                has_retry[i] |= p.upper > 0.0;
+            } else if p.upper > 0.0 {
+                incoming[j].push((i, p));
+                outstanding[i] += 1;
+            }
+        }
+    }
+    let mut fixed = vec![None; live.len()];
+    let mut queue: std::collections::VecDeque<_> = live
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| (*v == zero).then_some(i))
+        .collect();
+    let mut exit_mass = vec![zero; live.len()];
+    while let Some(j) = queue.pop_front() {
+        // A pure retry returns to exactly the same canonical state under g.
+        // Non-self probabilities partition the complement of all retries.
+        // Use their positive mass directly instead of subtracting nearly
+        // equal floats. The per-attempt reward includes failed attempts too.
+        if has_retry[j] {
+            let exit: Interval = exit_mass[j];
+            if exit.lower <= 0.0 {
+                continue;
+            }
+            reward[j] = reward[j].div_positive(exit)?;
+        }
+        let value = reward[j];
+        fixed[j] = Some(value);
+        for &(i, p) in &incoming[j] {
+            reward[i] = reward[i].add(p.mul(value)?)?;
+            exit_mass[i] = exit_mass[i].add(p)?;
+            outstanding[i] -= 1;
+            if outstanding[i] == 0 {
+                queue.push_back(i);
+            }
+        }
+    }
+    drop(incoming);
+    if fixed.iter().all(Option::is_some) {
+        return Ok(reward);
+    }
+    // P now runs only until first entry to a proved suffix. Its *full* value,
+    // including disposal costs after that entry, is already in reward.
+    for (i, row) in transition.iter_mut().enumerate() {
+        if fixed[i].is_some() {
+            row.clear();
+            reward[i] = zero;
+            live[i] = zero;
+            exit_mass[i] = zero;
+        } else {
+            row.retain(|(j, p)| fixed[*j].is_none() && p.upper > 0.0);
+        }
+    }
+    // After n jumps, V = b_n + P^n V. Once ||P^n||∞ < 1, all
+    // live states settle a.s. with finite expected jump count and
+    // (finite domain and positive holding rates) integrable wealth.
+    let advance = |initial: &[Interval], values: &[Interval]| -> Result<Vec<Interval>> {
+        transition
+            .iter()
+            .zip(initial)
+            .map(|(edges, start)| {
+                edges
+                    .iter()
+                    .try_fold(*start, |acc, (at, p)| acc.add(p.mul(values[*at])?))
+            })
+            .collect()
+    };
+    let zeros = vec![zero; live.len()];
+    let mut partial = zeros.clone();
+    let mut absorbed = zeros.clone();
+    let mut bounds: Option<Vec<Interval>> = None;
+    for _ in 0..tail.maximum_iterations {
+        partial = advance(&reward, &partial)?;
+        live = advance(&zeros, &live)?;
+        for survival in &mut live {
+            survival.lower = survival.lower.max(0.0);
+            survival.upper = survival.upper.min(1.0);
+        }
+        let q = live.iter().map(|p| p.upper).fold(0.0, f64::max);
+        absorbed = advance(&exit_mass, &absorbed)?;
+        for p in &mut absorbed {
+            p.lower = p.lower.max(0.0);
+            p.upper = p.upper.min(1.0);
+            p.validate()?;
+        }
+        // Direct lower mass on exits survives even if 1-q rounds to
+        // zero for a rare absorbing edge next to a near-unit self loop.
+        let exit_floor = absorbed
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| fixed[*i].is_none())
+            .map(|(_, p)| p.lower)
+            .fold(1.0, f64::min);
+        let gap = Interval {
+            lower: Interval::point(1.0)
+                .sub(Interval::point(q))?
+                .lower
+                .max(exit_floor),
+            upper: 1.0,
+        };
+        if gap.lower <= 0.0 {
+            continue;
+        }
+        let lo = partial.iter().map(|v| v.lower).fold(0.0, f64::min);
+        let hi = partial.iter().map(|v| v.upper).fold(0.0, f64::max);
+        let uniform = Interval {
+            lower: lo,
+            upper: hi,
+        }
+        .div_positive(gap)?;
+        let mut values = Vec::with_capacity(live.len());
+        let mut narrow = true;
+        for (i, (sum, survival)) in partial.iter().zip(&live).enumerate() {
+            let mut v = sum.add(survival.mul(uniform)?)?;
+            if let Some(previous) = &bounds {
+                v.lower = v.lower.max(previous[i].lower);
+                v.upper = v.upper.min(previous[i].upper);
+            }
+            v.validate()?;
+            narrow &= v.upper - v.lower <= tail.absolute_tolerance;
+            values.push(v);
+        }
+        bounds = Some(values);
+        if narrow {
+            break;
+        }
+    }
+    let mut bounds = bounds.ok_or(qvi::COMPUTE_DEADLINE)?;
+    for (result, proved) in bounds.iter_mut().zip(fixed) {
+        if let Some(value) = proved {
+            *result = value;
+        }
+    }
+    Ok(bounds)
+}

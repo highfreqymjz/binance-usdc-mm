@@ -15,6 +15,7 @@ use crate::{
 use qvi::cell_enclosure::Interval;
 use serde::{Deserialize, Serialize};
 mod continuation_bound;
+mod disposal_bound;
 pub mod residual;
 mod window;
 
@@ -646,9 +647,6 @@ pub struct Artifact {
     propagation_cache: std::sync::OnceLock<Model>,
     #[serde(skip)]
     action_provenance_cache: std::sync::OnceLock<bool>,
-    /// The certified continuation bound or the reason it is unavailable,
-    /// derived once per artifact: deriving walks every mode and event and
-    /// must never run on each event or status snapshot.
     /// Version of the artifact's own fixed exit policy g on its default kernel.
     #[serde(skip)]
     exit_version_cache: std::sync::OnceLock<String>,
@@ -1222,7 +1220,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn version(&self) -> Result<String> {
         let compute = || {
             controller::fingerprint(&(
-                "joint-fixed-exit-v5",
+                "joint-fixed-exit-v6",
                 self.artifact.time_origin_ns,
                 self.kernel.version()?,
                 self.contract,
@@ -1621,65 +1619,7 @@ impl FiniteJointProof {
             reward.push(cash);
             live.push(Interval::point(1.0));
         }
-        let disposal = if live.iter().all(|p| *p == zero) {
-            vec![zero; states.len()]
-        } else {
-            let tail = policy.contract.tail.as_ref().ok_or(EXIT_TAIL_SCOPE)?;
-            // After n jumps, V = b_n + P^n V. Once ||P^n||∞ < 1, all
-            // live states settle a.s. with finite expected jump count and
-            // (finite domain and positive holding rates) integrable wealth.
-            let advance = |initial: &[Interval], values: &[Interval]| -> Result<Vec<Interval>> {
-                transition
-                    .iter()
-                    .zip(initial)
-                    .map(|(edges, start)| {
-                        edges
-                            .iter()
-                            .try_fold(*start, |acc, (at, p)| acc.add(p.mul(values[*at])?))
-                    })
-                    .collect()
-            };
-            let zeros = vec![zero; states.len()];
-            let mut partial = zeros.clone();
-            let mut bounds: Option<Vec<Interval>> = None;
-            for _ in 0..tail.maximum_iterations {
-                partial = advance(&reward, &partial)?;
-                live = advance(&zeros, &live)?;
-                for survival in &mut live {
-                    survival.lower = survival.lower.max(0.0);
-                    survival.upper = survival.upper.min(1.0);
-                }
-                let q = live.iter().map(|p| p.upper).fold(0.0, f64::max);
-                let gap = Interval::point(1.0).sub(Interval::point(q))?;
-                if gap.lower <= 0.0 {
-                    continue;
-                }
-                let lo = partial.iter().map(|v| v.lower).fold(0.0, f64::min);
-                let hi = partial.iter().map(|v| v.upper).fold(0.0, f64::max);
-                let uniform = Interval {
-                    lower: lo,
-                    upper: hi,
-                }
-                .div_positive(gap)?;
-                let mut values = Vec::with_capacity(states.len());
-                let mut narrow = true;
-                for (i, (sum, survival)) in partial.iter().zip(&live).enumerate() {
-                    let mut v = sum.add(survival.mul(uniform)?)?;
-                    if let Some(previous) = &bounds {
-                        v.lower = v.lower.max(previous[i].lower);
-                        v.upper = v.upper.min(previous[i].upper);
-                    }
-                    v.validate()?;
-                    narrow &= v.upper - v.lower <= tail.absolute_tolerance;
-                    values.push(v);
-                }
-                bounds = Some(values);
-                if narrow {
-                    break;
-                }
-            }
-            bounds.ok_or(qvi::COMPUTE_DEADLINE)?
-        };
+        let disposal = disposal_bound::solve(transition, reward, live, policy.contract.tail.as_ref())?;
         Ok(Some(Self {
             states,
             index,
