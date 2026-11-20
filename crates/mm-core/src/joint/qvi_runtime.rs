@@ -660,9 +660,6 @@ pub struct Artifact {
     /// execution binding and the action evidence, the same for every event.
     #[serde(skip)]
     value_hash_cache: std::sync::OnceLock<std::result::Result<String, String>>,
-    #[serde(skip)]
-    continuation_bound_cache:
-        std::sync::OnceLock<std::result::Result<continuation_bound::ContinuationBound, String>>,
 }
 impl Artifact {
     pub fn new(data: ArtifactData) -> Self {
@@ -674,14 +671,12 @@ impl Artifact {
             kernel_version_cache: std::sync::OnceLock::new(),
             exit_version_cache: std::sync::OnceLock::new(),
             value_hash_cache: std::sync::OnceLock::new(),
-            continuation_bound_cache: std::sync::OnceLock::new(),
         }
     }
     fn invalidate(&mut self) {
         self.identity_cache.take();
         self.propagation_cache.take();
         self.qualified_cache.take();
-        self.continuation_bound_cache.take();
         self.kernel_version_cache.take();
         self.exit_version_cache.take();
         self.value_hash_cache.take();
@@ -701,19 +696,6 @@ impl Artifact {
             return Ok(self.kernel_version_cache.get_or_init(|| version).clone());
         }
         qvi::SparseInformationModel::version(&self.joint_kernel(runtime))
-    }
-    /// The certified window-end continuation bound (MATHEMATICAL_ACCEPTANCE
-    /// §14), derived once and cached with the artifact.
-    fn continuation_bound(
-        &self,
-    ) -> std::result::Result<&continuation_bound::ContinuationBound, &str> {
-        self.continuation_bound_cache
-            .get_or_init(|| {
-                continuation_bound::ContinuationBound::derive(self, &self.joint)
-                    .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(String::as_str)
     }
 }
 impl std::ops::Deref for Artifact {
@@ -940,7 +922,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 35;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 37;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1247,7 +1229,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn version(&self) -> Result<String> {
         let compute = || {
             controller::fingerprint(&(
-                "joint-fixed-exit-v3",
+                "joint-fixed-exit-v4",
                 self.artifact.time_origin_ns,
                 self.kernel.version()?,
                 self.contract,
@@ -1286,24 +1268,12 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn validate_state(&self, time: f64, state: &JointPosterior) -> Result<()> {
         self.kernel.validate_state(time, state)
     }
-    /// Certified enclosure of an unexpanded disposal state: g is one
-    /// admissible policy, so its value lies in [−Ū_abs, Ū] to dispose_until.
     fn budget_leaf(
         &self,
         time: f64,
         state: &JointPosterior,
     ) -> Result<Option<qvi::SparseTerminal>> {
-        let Ok(bound) = self.artifact.continuation_bound() else {
-            return Ok(None);
-        };
-        let horizon = self.contract.dispose_until - time;
-        match (
-            bound.upper(state, horizon)?,
-            bound.absolute(state, horizon)?,
-        ) {
-            (Some(upper), Some(absolute)) => Ok(window::enclosed_leaf(-absolute, upper)),
-            _ => Ok(None),
-        }
+        continuation_bound::leaf(self, time, state)
     }
     fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
         self.kernel.intervention_rank(state)
@@ -1315,9 +1285,8 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
         if !self.resolved(state)? {
             if time == self.contract.dispose_until
                 && self.contract.tail.is_some()
-                && let Some(proof) = FiniteJointProof::build(self, state)?
+                && let Some(interval) = self.finite_disposal_value(state)?
             {
-                let interval = proof.disposal[proof.state_index(&self.kernel, state)?];
                 return window::enclosed_leaf(interval.lower, interval.upper)
                     .ok_or_else(|| EXIT_TAIL_SCOPE.into());
             }
@@ -1336,17 +1305,25 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
         remaining: f64,
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        self.actions_with_closure(time, remaining, state, None)
+        self.exit_action(time, remaining, state)
     }
 }
 
 impl JointExitPolicy<'_> {
-    fn actions_with_closure(
+    fn finite_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
+        let Some(proof) = FiniteJointProof::disposal(self, state)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            proof.disposal[proof.state_index(&self.kernel, state)?],
+        ))
+    }
+
+    fn exit_action(
         &self,
         time: f64,
         remaining: f64,
         state: &JointPosterior,
-        closure: Option<&FiniteJointProof>,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
         let rule = self
             .contract
@@ -1358,18 +1335,10 @@ impl JointExitPolicy<'_> {
         let mut action = self
             .kernel
             .selected_action(time, remaining, state, &rule.action_id)?;
-        if action.local_error.is_none() {
-            let owned;
-            let proof = match closure {
-                Some(shared) => Some(shared),
-                None => {
-                    owned = FiniteJointProof::build(self, state)?;
-                    owned.as_ref()
-                }
-            };
-            if let Some(proof) = proof {
-                action.local_error = proof.disposal_error(self, state, &action)?;
-            }
+        if action.local_error.is_none()
+            && let Some(proof) = FiniteJointProof::disposal(self, state)?
+        {
+            action.local_error = proof.disposal_error(self, state, &action)?;
         }
         Ok(vec![action])
     }
@@ -1413,18 +1382,33 @@ impl FiniteJointProof {
         Ok(Some(normalized))
     }
     fn build(policy: &JointExitPolicy<'_>, seed: &JointPosterior) -> Result<Option<Self>> {
+        Self::close(policy, seed, false)
+    }
+
+    fn disposal(policy: &JointExitPolicy<'_>, seed: &JointPosterior) -> Result<Option<Self>> {
+        Self::close(policy, seed, true)
+    }
+
+    fn close(
+        policy: &JointExitPolicy<'_>,
+        seed: &JointPosterior,
+        disposal_only: bool,
+    ) -> Result<Option<Self>> {
         let kernel = &policy.kernel;
-        if policy
-            .artifact
-            .binding
-            .features
-            .iter()
-            .any(|f| matches!(f, Feature::Time))
-            || kernel
+        if policy.artifact.binding.features.iter().any(|feature| {
+            matches!(
+                feature,
+                Feature::Time
+                    | Feature::MarketAge
+                    | Feature::MarkReceiptAge
+                    | Feature::IntentAge { .. }
+            )
+        }) || (!disposal_only
+            && kernel
                 .model
                 .modes
                 .iter()
-                .any(|m| !m.interventions.is_empty())
+                .any(|m| !m.interventions.is_empty()))
         {
             return Ok(None);
         }
@@ -1440,11 +1424,35 @@ impl FiniteJointProof {
         let mut count = 0_usize;
         while position < states.len() {
             let source = states[position].clone();
-            let mut flows: Vec<_> = kernel.model.modes[source.known_mode]
-                .flows
-                .iter()
-                .map(|f| f.id.clone())
-                .collect();
+            let mut flows: Vec<_> = if disposal_only {
+                if policy.resolved(&source)? {
+                    rows.push(std::collections::BTreeMap::new());
+                    position += 1;
+                    continue;
+                }
+                let Some(rule) = policy
+                    .contract
+                    .rules
+                    .iter()
+                    .find(|r| r.mode == source.known_mode)
+                else {
+                    return Ok(None);
+                };
+                if !kernel.model.modes[source.known_mode]
+                    .flows
+                    .iter()
+                    .any(|f| f.id == rule.action_id)
+                {
+                    return Ok(None);
+                }
+                vec![rule.action_id.clone()]
+            } else {
+                kernel.model.modes[source.known_mode]
+                    .flows
+                    .iter()
+                    .map(|f| f.id.clone())
+                    .collect()
+            };
             flows.sort();
             if flows.is_empty() {
                 return Ok(None);
@@ -3229,9 +3237,9 @@ impl Artifact {
         {
             missing.push("joint_adl_and_exit_branches");
         }
-        if self.continuation_bound().is_err() {
-            missing.push("joint_finite_operator_error");
-        }
+        // Release metadata alone no longer confers a continuation proof.
+        // The decision must exhibit the actual same-policy error certificate.
+        missing.push("joint_finite_operator_error");
         if self.can_add_risk().unwrap_or(false) && self.validate_action_support().is_err() {
             missing.push("joint_action_support");
         }
@@ -3246,12 +3254,7 @@ impl Artifact {
         if certified_policy {
             // The rooted candidate already has its own bound and a resolved
             // path. Missing all-template errors cannot veto that proof.
-            missing.retain(|error| {
-                !matches!(
-                    *error,
-                    "joint_window_continuation_rate" | "joint_finite_operator_error"
-                )
-            });
+            missing.retain(|error| *error != "joint_finite_operator_error");
         }
         missing
     }

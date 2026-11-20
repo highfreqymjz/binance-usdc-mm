@@ -1,0 +1,273 @@
+//! Time-dependent residual bounds for the verified finite joint generator.
+//!
+//! Write time as remaining operating seconds tau and F_i(v) as the minimum
+//! or maximum of r_i^a + Q_i^a v over every verified flow. On each time cell
+//! the numerical potential is affine. Its derivative and each generator row
+//! are enclosed over the whole cell. The comparison principle for finite
+//! conservative generators propagates the residual defect additively in the
+//! sup norm. It covers predictable switching, including switching between
+//! observations. No grid policy or time-discretized policy is certified.
+use super::{FiniteResidualDomain, hull};
+use crate::Result;
+use crate::joint::qvi::cell_enclosure::Interval;
+
+struct Edge {
+    destination: usize,
+    rate: Interval,
+    reward: f64,
+}
+
+struct Row {
+    operating_rate: f64,
+    edges: Vec<Edge>,
+}
+
+impl Row {
+    fn evaluate(&self, source: usize, values: &[f64]) -> Result<Interval> {
+        self.edges
+            .iter()
+            .try_fold(Interval::point(self.operating_rate), |value, edge| {
+                let increment = Interval::point(edge.reward).add(
+                    Interval::point(values[edge.destination])
+                        .sub(Interval::point(values[source]))?,
+                )?;
+                value.add(edge.rate.mul(increment)?)
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Extremum {
+    Minimum,
+    Maximum,
+}
+
+impl Extremum {
+    fn combine(self, first: Interval, next: Interval) -> Interval {
+        match self {
+            Self::Minimum => Interval {
+                lower: first.lower.min(next.lower),
+                upper: first.upper.min(next.upper),
+            },
+            Self::Maximum => Interval {
+                lower: first.lower.max(next.lower),
+                upper: first.upper.max(next.upper),
+            },
+        }
+    }
+}
+
+struct Potential {
+    values: Vec<f64>,
+    error: Interval,
+    extremum: Extremum,
+}
+
+impl Potential {
+    fn new(disposal: &[Interval], extremum: Extremum) -> Result<Self> {
+        let values: Vec<_> = disposal
+            .iter()
+            .map(|g| 0.5 * g.lower + 0.5 * g.upper)
+            .collect();
+        let mut error = None;
+        for (g, value) in disposal.iter().zip(&values) {
+            hull(&mut error, g.sub(Interval::point(*value))?);
+        }
+        Ok(Self {
+            values,
+            error: error.ok_or("empty finite controlled terminal domain")?,
+            extremum,
+        })
+    }
+
+    fn rate(&self, source: usize, rows: &[Row], values: &[f64]) -> Result<Interval> {
+        let mut rates = rows.iter().map(|row| row.evaluate(source, values));
+        let mut rate = rates
+            .next()
+            .ok_or("finite controlled state has no legal flow")??;
+        for next in rates {
+            rate = self.extremum.combine(rate, next?);
+        }
+        Ok(rate)
+    }
+
+    /// The candidate endpoint is only a potential. All arithmetic and time
+    /// discretization defects are recovered by verifying its affine path.
+    fn advance(
+        &mut self,
+        rows: &[Vec<Row>],
+        seconds: Interval,
+        take: Interval,
+    ) -> Result<Vec<Interval>> {
+        if seconds.lower <= 0.0 || take.lower < 0.0 || take.upper > seconds.upper {
+            return Err("invalid finite controlled potential time cell".into());
+        }
+        let midpoint = |value: Interval| 0.5 * value.lower + 0.5 * value.upper;
+        let next: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(source, actions)| {
+                let value = self.values[source]
+                    + midpoint(seconds) * midpoint(self.rate(source, actions, &self.values)?);
+                if !value.is_finite() {
+                    return Err("finite controlled potential overflow".into());
+                }
+                Ok(value)
+            })
+            .collect::<Result<_>>()?;
+        let mut defect = None;
+        for (source, actions) in rows.iter().enumerate() {
+            // For each fixed action its row is affine along the potential.
+            // First enclose that row over the cell, then take the extremum.
+            // Taking only the extremal endpoint rows can miss a switching
+            // surface in the interior of the cell.
+            let mut rates = None;
+            for action in actions {
+                let first = action.evaluate(source, &self.values)?;
+                let last = action.evaluate(source, &next)?;
+                let row = Interval {
+                    lower: first.lower.min(last.lower),
+                    upper: first.upper.max(last.upper),
+                };
+                rates = Some(rates.map_or(row, |previous| self.extremum.combine(previous, row)));
+            }
+            let derivative = Interval::point(next[source])
+                .sub(Interval::point(self.values[source]))?
+                .div_positive(seconds)?;
+            hull(
+                &mut defect,
+                rates
+                    .ok_or("finite controlled state has no row")?
+                    .sub(derivative)?,
+            );
+        }
+        let defect = defect.ok_or("empty finite controlled potential")?;
+        let fraction = take.div_positive(seconds)?;
+        let fraction = Interval {
+            lower: fraction.lower.max(0.0),
+            upper: fraction.upper.min(1.0),
+        };
+        fraction.validate()?;
+        let error = self.error.add(take.mul(defect)?)?;
+        let bounds = self
+            .values
+            .iter()
+            .zip(&next)
+            .map(|(before, after)| {
+                Interval::point(*before)
+                    .add(fraction.mul(Interval::point(*after).sub(Interval::point(*before))?)?)?
+                    .add(error)
+            })
+            .collect::<Result<_>>()?;
+        self.error = self.error.add(seconds.mul(defect)?)?;
+        self.values = next;
+        Ok(bounds)
+    }
+}
+
+/// Enclose both extremal values through the absolute T and the actual fixed g.
+/// The graph already verifies full lawful flow scope and its disposal closure.
+/// The work budget changes potential accuracy only. A coarser potential still
+/// receives the full residual correction over every continuous time cell.
+pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>> {
+    let graph = &domain.graph;
+    let mut rows = Vec::with_capacity(graph.rows.len());
+    let mut work = 0usize;
+    for actions in &graph.rows {
+        let mut state_rows = Vec::with_capacity(actions.len());
+        for row in actions.values() {
+            let edges = row
+                .rates
+                .iter()
+                .map(|edge| {
+                    edge.rate.validate()?;
+                    if edge.rate.lower < 0.0 {
+                        return Err("negative finite controlled transition rate".into());
+                    }
+                    Ok(Edge {
+                        destination: graph.state_index(&domain.policy.kernel, &edge.state)?,
+                        rate: edge.rate,
+                        reward: edge.reward,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Each step evaluates each row at both endpoints for both
+            // extremal potentials, plus the predictor at the first endpoint.
+            let row_work = edges
+                .len()
+                .checked_add(1)
+                .and_then(|count| count.checked_mul(6))
+                .ok_or("finite controlled work budget overflow")?;
+            work = work
+                .checked_add(row_work)
+                .ok_or("finite controlled work budget overflow")?;
+            state_rows.push(Row {
+                operating_rate: row.operating_rate,
+                edges,
+            });
+        }
+        rows.push(state_rows);
+    }
+    let runtime = &domain.policy.artifact.joint;
+    let steps = (runtime.options.maximum_outcomes / work.max(1))
+        .max(1)
+        .min(runtime.propagation.maximum_steps);
+    if steps == 0 || domain.seconds.lower < 0.0 || domain.seconds.upper <= 0.0 {
+        return Err("invalid finite controlled horizon or capacity".into());
+    }
+    let mut lower = Potential::new(&graph.disposal, Extremum::Minimum)?;
+    let mut upper = Potential::new(&graph.disposal, Extremum::Maximum)?;
+    let mut start = 0.0;
+    let mut answer: Option<Vec<Interval>> = None;
+    for step in 1..=steps {
+        let end = if step == steps {
+            domain.seconds.upper
+        } else {
+            domain.seconds.upper * (step as f64 / steps as f64)
+        };
+        if !end.is_finite() || end <= start {
+            return Err("finite controlled time mesh lost progress".into());
+        }
+        let duration = Interval::point(end).sub(Interval::point(start))?;
+        let overlaps = end >= domain.seconds.lower;
+        let take = if overlaps {
+            Interval {
+                lower: domain.seconds.lower.max(start),
+                upper: domain.seconds.upper.min(end),
+            }
+            .sub(Interval::point(start))?
+        } else {
+            duration
+        };
+        let take = Interval {
+            lower: take.lower.max(0.0),
+            upper: take.upper.min(duration.upper),
+        };
+        let lo = lower.advance(&rows, duration, take)?;
+        let hi = upper.advance(&rows, duration, take)?;
+        if overlaps {
+            let values: Vec<_> = lo
+                .iter()
+                .zip(&hi)
+                .map(|(lo, hi)| {
+                    let value = Interval {
+                        lower: lo.lower,
+                        upper: hi.upper,
+                    };
+                    value.validate()?;
+                    Ok(value)
+                })
+                .collect::<Result<_>>()?;
+            if let Some(answer) = &mut answer {
+                for (previous, value) in answer.iter_mut().zip(values) {
+                    previous.lower = previous.lower.min(value.lower);
+                    previous.upper = previous.upper.max(value.upper);
+                }
+            } else {
+                answer = Some(values);
+            }
+        }
+        start = end;
+    }
+    answer.ok_or("finite controlled horizon absent from time mesh".into())
+}

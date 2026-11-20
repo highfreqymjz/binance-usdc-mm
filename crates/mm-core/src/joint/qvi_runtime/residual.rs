@@ -17,6 +17,8 @@ use crate::joint::belief_qvi::{FiniteJointGeneratorRow, JointPotentialAtState};
 use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
 use std::collections::BTreeMap;
 
+mod finite_control;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
     OutsideOperatingWindow,
@@ -45,10 +47,23 @@ impl<'a> FiniteResidualDomain<'a> {
         if start_ns >= artifact.expires_ns {
             return Ok(Err(Unavailable::OutsideOperatingWindow));
         }
+        if root.time != artifact.model_time(start_ns)? {
+            return Err("residual clock or fixed T mismatch".into());
+        }
+        // Both timestamps are on the fixed model clock, with offsets at most
+        // 2^52 ns. The integer conversion is exact before division.
+        let seconds = Interval::point((artifact.expires_ns - start_ns) as f64)
+            .div_positive(Interval::point(1_000_000_000.0))?;
+        Self::for_remaining(artifact, seconds, root)
+    }
+
+    fn for_remaining(
+        artifact: &'a Artifact,
+        seconds: Interval,
+        root: &JointPosterior,
+    ) -> Verification<Self> {
         let runtime = &artifact.joint;
-        if root.time != artifact.model_time(start_ns)?
-            || artifact.model_time(artifact.expires_ns)? != runtime.options.end
-        {
+        if artifact.model_time(artifact.expires_ns)? != runtime.options.end {
             return Err("residual clock or fixed T mismatch".into());
         }
         if artifact.model.hidden_states != 1
@@ -105,17 +120,45 @@ impl<'a> FiniteResidualDomain<'a> {
             return Ok(Err(Unavailable::UnsupportedDomain));
         };
 
-        // Both timestamps were checked against the fixed model origin (offset
-        // at most 2^52 ns), so the integer conversion is exact. Enclose the
-        // division, not the difference of two rounded model-time floats.
-        let seconds = Interval::point((artifact.expires_ns - start_ns) as f64)
-            .div_positive(Interval::point(1_000_000_000.0))?;
         Ok(Ok(Self {
             policy,
             graph,
             seconds,
         }))
     }
+}
+
+/// Bound a pre-T numerical cut using the same controlled generator and fixed g
+/// as the root residual. At a modeled leaf, enclose both the represented
+/// horizon and the horizon to the exact absolute authorization instant.
+pub(super) fn operating_continuation(
+    artifact: &Artifact,
+    time: f64,
+    state: &JointPosterior,
+) -> Result<Option<Interval>> {
+    if state.time != time || time >= artifact.joint.options.end {
+        return Err("operating continuation violates the fixed model clock".into());
+    }
+    let offset = artifact
+        .expires_ns
+        .checked_sub(artifact.time_origin_ns)
+        .ok_or("authorization T precedes the model origin")?;
+    let exact_end =
+        Interval::point(offset as f64).div_positive(Interval::point(1_000_000_000.0))?;
+    let horizon = Interval {
+        lower: exact_end.lower.min(artifact.joint.options.end),
+        upper: exact_end.upper.max(artifact.joint.options.end),
+    }
+    .sub(Interval::point(time))?;
+    let seconds = Interval {
+        lower: horizon.lower.max(0.0),
+        upper: horizon.upper,
+    };
+    let Ok(domain) = FiniteResidualDomain::for_remaining(artifact, seconds, state)? else {
+        return Ok(None);
+    };
+    let index = domain.graph.state_index(&domain.policy.kernel, state)?;
+    Ok(finite_control::enclose(&domain)?.get(index).copied())
 }
 
 /// A decision-scoped value enclosure over all predictable flow switches
@@ -128,6 +171,7 @@ pub(super) struct FiniteReoptimizationEnvelope {
     residual_rate: Interval,
     terminal_residual: Interval,
     root_value: Interval,
+    feedback_scope_complete: bool,
 }
 
 impl FiniteReoptimizationEnvelope {
@@ -140,6 +184,14 @@ impl FiniteReoptimizationEnvelope {
             Ok(domain) => domain,
             Err(reason) => return Ok(Err(reason)),
         };
+        // Protective cancels and reductions can be synthesized by Core outside
+        // the release templates. A command-free generator cannot prove those
+        // choices. Its feedback class is complete only if every reachable
+        // state is already resolved, so those commands have no legal target.
+        let mut feedback_scope_complete = true;
+        for state in &domain.graph.states {
+            feedback_scope_complete &= domain.policy.resolved(state)?;
+        }
         // Unlike the abstract comparison, a live wait can still be held
         // while an observation is processed and the next decision commits.
         // Do not use this envelope online if that same flow could disappear.
@@ -211,6 +263,15 @@ impl FiniteReoptimizationEnvelope {
         let root_value = potential[root_index]
             .add(residual_rate.mul(domain.seconds)?)?
             .add(terminal_residual)?;
+        let controlled = finite_control::enclose(&domain)?;
+        let refined = controlled
+            .get(root_index)
+            .ok_or("missing finite controlled root")?;
+        let root_value = Interval {
+            lower: root_value.lower.max(refined.lower),
+            upper: root_value.upper.min(refined.upper),
+        };
+        root_value.validate()?;
         // The decision only needs the root rows and the verified hulls.
         // Drop the finite graph before scoring the review candidates.
         Ok(Ok(Self {
@@ -221,11 +282,16 @@ impl FiniteReoptimizationEnvelope {
             residual_rate,
             terminal_residual,
             root_value,
+            feedback_scope_complete,
         }))
     }
 
     pub(super) fn root_value(&self) -> Interval {
         self.root_value
+    }
+
+    pub(super) fn feedback_scope_complete(&self) -> bool {
+        self.feedback_scope_complete
     }
 
     pub(super) fn operating_seconds_lower(&self) -> f64 {
@@ -250,9 +316,18 @@ impl FiniteReoptimizationEnvelope {
             .root_residuals
             .get(flow)
             .ok_or("missing certified held-flow residual")?;
-        self.root_potential
+        let stopped = self
+            .root_potential
             .add(elapsed.mul(*residual)?)?
             .add(self.residual_rate.mul(residual_seconds)?)?
-            .add(self.terminal_residual)
+            .add(self.terminal_residual)?;
+        // Every policy following this initial wait is also in the full
+        // predictable-control class bounded by the time-dependent potential.
+        let value = Interval {
+            lower: stopped.lower.max(self.root_value.lower),
+            upper: stopped.upper.min(self.root_value.upper),
+        };
+        value.validate()?;
+        Ok(value)
     }
 }

@@ -4,8 +4,8 @@
 //! On the closed command-free finite domain, compare the same-K stopped rows
 //! with a residual envelope through the absolute T and fixed disposal g.
 //! Outside this domain the diagnostic window starts at the live posterior and
-//! ends at W = min(t + seconds, T). At W < T it uses the same-T/g template
-//! wealth envelope where available. Ordinary new risk remains unqualified.
+//! ends at W = min(t + seconds, T). At W < T it requires a verified same-T/g
+//! continuation at the cut. Ordinary new risk remains unqualified.
 //!
 //! The review plan δ is part of the action (final design §8.1, a = (u, δ)):
 //! every wait flow is offered with δ = D / 2^k for k = 0, 1, ... while
@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v9";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v11";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -56,7 +56,6 @@ struct WindowPolicy<'a> {
     window: &'a RootedWindowContract,
     /// Business window end W (<= T).
     end: f64,
-    bound: Option<&'a super::continuation_bound::ContinuationBound>,
     scope: &'a ActionScope,
     root: ExitKey,
 }
@@ -81,7 +80,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v9",
+            "joint-rooted-window-v10",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -118,7 +117,11 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             return Err("rooted window terminal off its fixed window end".into());
         }
         self.budget_leaf(time, state)?.ok_or_else(|| {
-            "rooted window continuation is unavailable at the fixed window end".into()
+            format!(
+                "{}: fixed window cut has no verified continuation",
+                qvi::COMPUTE_DEADLINE
+            )
+            .into()
         })
     }
     fn actions(
@@ -128,7 +131,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
         if time >= self.business_end() {
-            return self.exit().actions_with_closure(time, remaining, state, None);
+            return self.exit().actions(time, remaining, state);
         }
         let remaining = remaining.min(self.business_end() - time);
         let kernel = self.kernel();
@@ -202,26 +205,12 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         Ok(actions)
     }
 
-    /// Certified enclosure of an unexpanded state (anytime search, #110):
-    /// every admissible policy from it earns in [−Ū_abs, Ū] to the disposal
-    /// end (MATHEMATICAL_ACCEPTANCE §14–15); value the midpoint, error the
-    /// half width. None without a certified continuation bound.
     fn budget_leaf(
         &self,
         time: f64,
         state: &JointPosterior,
     ) -> Result<Option<qvi::SparseTerminal>> {
-        let Some(bound) = self.bound else {
-            return Ok(None);
-        };
-        let horizon = self.contract.dispose_until - time;
-        match (
-            bound.upper(state, horizon)?,
-            bound.absolute(state, horizon)?,
-        ) {
-            (Some(upper), Some(absolute)) => Ok(enclosed_leaf(-absolute, upper)),
-            _ => Ok(None),
-        }
+        super::continuation_bound::leaf(&self.exit(), time, state)
     }
     /// The no-new-risk policy on the same graph: before T every action that
     /// adds no risk; at and after T the fixed disposal g.
@@ -308,17 +297,6 @@ fn root_requests_admitted(
     }
     requests.budget.admits_sequence(&commands, time)
 }
-fn mode_is_flow(artifact: &Artifact, mode: usize, id: &str) -> Result<bool> {
-    Ok(artifact
-        .model
-        .modes
-        .get(mode)
-        .ok_or("known joint mode missing")?
-        .flows
-        .iter()
-        .any(|flow| flow.id == id))
-}
-
 /// Three-valued path-risk screen for the recorded graph policy only
 /// (final design §6.5, roadmap P0-A). This is not live action admission.
 ///
@@ -465,7 +443,8 @@ fn finite_decision(
     let choice = qvi::Choice::Wait((*flow).to_owned());
     let point = |v: Interval| 0.5 * v.lower + 0.5 * v.upper;
     let root = proof.root_value();
-    let error_report = qvi::DecisionErrorReport::from_bounds(
+    let feedback_complete = proof.feedback_scope_complete();
+    let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointFiniteResidual,
         candidates
             .iter()
@@ -477,16 +456,21 @@ fn finite_decision(
             })
             .collect(),
         Some(key.clone()),
-        None,
+        feedback_complete.then_some(value.lower),
         vec![
             format!(
                 "closed finite same-K flow scope through fixed T/g: [{}, {}], selected stopped row [{}, {}]",
                 root.lower, root.upper, value.lower, value.upper
             ),
-            "bounds cover predictable flow selection from the represented belief in the finite model. Live review timing, omitted lawful actions and path risk have no certificate here".into(),
+            format!(
+                "continuous-time bounds cover arbitrary predictable flow selection through the same T/g; complete Core feedback scope={feedback_complete}. Unresolved orders or inventory require protective command closure before these model bounds can qualify the actual policy. Continuous path risk remains Unknown"
+            ),
             scope.evidence(),
         ],
     )?;
+    if feedback_complete {
+        error_report = error_report.with_safe_policy_upper(root.upper)?;
+    }
     let plan = scope.plan(information.mode, flow)?.clone();
     let hash = controller::fingerprint(&(
         ONLINE_POLICY_VERSION,
@@ -496,6 +480,7 @@ fn finite_decision(
         now_ns,
         time.to_bits(),
         root,
+        &error_report,
         &candidates,
         key,
         &plan,
@@ -574,8 +559,6 @@ pub(super) fn decision(
             Err(reason) => format!("Unknown: residual verification failed: {reason}"),
         }
     };
-    let certified = artifact.continuation_bound();
-    let bound = certified.ok();
     // The diagnostic window accumulates unrestricted and no-new-risk values
     // over the same successors where the direct residual proof is unavailable.
     let policy = WindowPolicy {
@@ -584,7 +567,6 @@ pub(super) fn decision(
         contract,
         window,
         end,
-        bound,
         scope: &scope,
         root: artifact.joint_kernel(runtime).state_key(time, &rooted)?,
     };
@@ -593,38 +575,14 @@ pub(super) fn decision(
         .nodes
         .get(full.root)
         .ok_or("missing rooted window root")?;
-    let safe_root = root.restricted.as_ref();
-    // Template-scope Q uppers are still useful diagnostics. They are not
-    // lowers for the live controller (MATHEMATICAL_ACCEPTANCE §15).
-    let horizon = contract.dispose_until - time;
-    let mut certified_q = std::collections::BTreeMap::new();
-    let state_upper = match bound {
-        Some(bound) => bound.upper(posterior, horizon)?,
-        None => None,
-    };
-    for action in &root.actions {
-        let (base, _) = split_review(&action.id)?;
-        let upper = if mode_is_flow(artifact, posterior.known_mode, base)? {
-            state_upper
-        } else if let Some(bound) = bound {
-            let next = scope
-                .binding(rooted.known_mode, base)?
-                .successor
-                .as_ref()
-                .ok_or("root intervention lacks a bound Core successor")?;
-            let reward = super::super::belief_qvi::joint_wealth(next)
-                - super::super::belief_qvi::joint_wealth(&rooted);
-            bound
-                .upper(next, horizon)?
-                .map(|upper| (reward + upper).next_up())
-        } else {
-            None
-        };
-        certified_q.insert(action.id.clone(), upper);
+    if root.choice.is_none() {
+        return Err(format!(
+            "{}: root was cut before selecting an action",
+            qvi::COMPUTE_DEADLINE
+        )
+        .into());
     }
-    let certified_upper =
-        |action: &qvi::SparseActionValue| certified_q.get(&action.id).copied().flatten();
-
+    let safe_root = root.restricted.as_ref();
     // No graph-local result qualifies a new Maker action. Protective actions
     // still use the restricted value and the separate authoritative Core FSM.
     let mut eligible = Vec::new();
@@ -779,7 +737,7 @@ pub(super) fn decision(
             .map(|action| qvi::DecisionCandidateBound {
                 key: action.id.clone(),
                 estimate: Some(action.restricted.as_ref().map_or(action.value, |safe| safe.value)),
-                upper: certified_upper(action),
+                upper: None,
                 selectable: selectable.contains(action.id.as_str()),
             })
             .collect(),
@@ -796,15 +754,8 @@ pub(super) fn decision(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
             ),
-            match certified {
-                Ok(_) => "window-end continuation uses the template wealth envelope through T/g; path risk remains Unknown at the cut".into(),
-                Err(reason) => format!("window-end continuation value and path risk are Unknown: {reason}"),
-            },
-            if bound.is_some() {
-                "template-scope Q uppers are model diagnostics; neither a template advantage gap nor a full lawful-action scope gap is known without a bound on the continuation actually run".into()
-            } else {
-                "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
-            },
+            "numerical cuts require a same-K continuation through T/g. Each cut still requires a separate same-policy path-risk proof".into(),
+            "the solver has no verified full lawful-action cover or omitted-action Q upper bound".into(),
             scope.evidence(),
             "successor actions are model-local; no-new-risk root actions use the restricted continuation, and neither graph certifies live reoptimization".into(),
             format!(

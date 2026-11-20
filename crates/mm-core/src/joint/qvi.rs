@@ -89,11 +89,10 @@ pub trait SparseInformationModel {
         remaining: f64,
         state: &Self::State,
     ) -> Result<Vec<SparseAction<Self::State>>>;
-    /// A zero-time impulse must strictly decrease this durable resource rank.
-    /// A certified value enclosure for a state the solver will not expand
-    /// (node or depth budget exhausted): every admissible policy's value
-    /// from (time, state) lies in [value − error, value + error]. None: the
-    /// budget is a hard ComputeDeadline, as before.
+    /// A certified value enclosure for a state the solver will not expand.
+    /// Every modeled admissible policy's value from (time, state) lies in
+    /// [value − error, value + error]. A missing enclosure or error is a
+    /// compute refusal. This method supplies neither a choice nor path risk.
     fn budget_leaf(&self, _time: f64, _state: &Self::State) -> Result<Option<SparseTerminal>> {
         Ok(None)
     }
@@ -107,6 +106,7 @@ pub trait SparseInformationModel {
     ) -> Result<Option<bool>> {
         Ok(None)
     }
+    /// A zero-time impulse must strictly decrease this durable resource rank.
     fn intervention_rank(&self, _state: &Self::State) -> Result<u64> {
         Ok(0)
     }
@@ -745,47 +745,28 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             return Ok((*index, None));
         }
         let terminal = time == self.options.end || self.model.stopped(time, state)?;
-        let over =
-            depth > self.options.maximum_depth || self.nodes.len() >= self.options.maximum_states;
-        let leaf = if !terminal && (over || depth == self.options.maximum_depth) {
-            self.model.budget_leaf(time, state)?
-        } else {
-            None
-        };
-        if over && leaf.is_none() {
-            return Err(COMPUTE_DEADLINE.into());
+        if terminal {
+            let value = self.model.terminal(time, state)?;
+            return self.store_leaf(key, time, state, value);
         }
-        let leaf = if terminal {
-            Some(self.model.terminal(time, state)?)
-        } else {
-            leaf
-        };
-        let index = self.nodes.len();
-        self.memo.insert(key, index);
-        self.nodes.push(None);
-        self.depths.push(0);
-        if let Some(terminal) = leaf {
-            finite(terminal.value)?;
-            sparse_interval(terminal.value, terminal.error)?;
-            let error = sparse_error(terminal.error)?;
-            self.nodes[index] = Some(SparseNode {
-                time,
-                state: state.clone(),
-                value: terminal.value,
-                error,
-                choice: None,
-                actions: Vec::new(),
-                maximum_expected_reviews: 0.0,
-                restricted: Some(SparseRestricted {
-                    value: terminal.value,
-                    error,
-                }),
-            });
-            return Ok((index, None));
+        if depth >= self.options.maximum_depth || self.nodes.len() >= self.options.maximum_states {
+            return self.store_budget_leaf(key, time, state);
         }
-        let actions = self.model.actions(time, self.options.end - time, state)?;
-        if actions.len() > self.options.maximum_actions {
-            return Err(COMPUTE_DEADLINE.into());
+        let actions = match self.model.actions(time, self.options.end - time, state) {
+            Ok(actions) => actions,
+            Err(error) if compute_deadline(&error.to_string()) => {
+                return self.store_budget_leaf(key, time, state);
+            }
+            Err(error) => return Err(error),
+        };
+        if actions.len() > self.options.maximum_actions
+            || actions
+                .iter()
+                .any(|action| action.outcomes.len() > self.options.maximum_outcomes)
+        {
+            // Cut the whole state. A partial action set cannot upper-bound
+            // the value over all modeled continuations.
+            return self.store_budget_leaf(key, time, state);
         }
         if actions.is_empty() {
             return Err("empty sparse legal action domain".into());
@@ -793,14 +774,12 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         let rank = self.model.intervention_rank(state)?;
         let mut ids = std::collections::BTreeSet::new();
         for action in &actions {
-            if action.outcomes.len() > self.options.maximum_outcomes {
-                return Err(COMPUTE_DEADLINE.into());
-            }
             if action.id.is_empty() || !ids.insert(action.id.clone()) || action.outcomes.is_empty()
             {
                 return Err("invalid sparse action identity/outcome domain".into());
             }
         }
+        let index = self.reserve_node(key);
         Ok((
             index,
             Some(SparseFrame {
@@ -816,6 +795,55 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             }),
         ))
     }
+    fn reserve_node(&mut self, key: (u64, Vec<u8>)) -> usize {
+        let index = self.nodes.len();
+        self.memo.insert(key, index);
+        self.nodes.push(None);
+        self.depths.push(0);
+        index
+    }
+
+    fn store_budget_leaf(
+        &mut self,
+        key: (u64, Vec<u8>),
+        time: f64,
+        state: &M::State,
+    ) -> Result<(usize, Option<SparseFrame<M::State>>)> {
+        let value = self
+            .model
+            .budget_leaf(time, state)?
+            .filter(|value| value.error.is_some())
+            .ok_or(COMPUTE_DEADLINE)?;
+        self.store_leaf(key, time, state, value)
+    }
+
+    fn store_leaf(
+        &mut self,
+        key: (u64, Vec<u8>),
+        time: f64,
+        state: &M::State,
+        terminal: SparseTerminal,
+    ) -> Result<(usize, Option<SparseFrame<M::State>>)> {
+        finite(terminal.value)?;
+        sparse_interval(terminal.value, terminal.error)?;
+        let error = sparse_error(terminal.error)?;
+        let index = self.reserve_node(key);
+        self.nodes[index] = Some(SparseNode {
+            time,
+            state: state.clone(),
+            value: terminal.value,
+            error,
+            choice: None,
+            actions: Vec::new(),
+            maximum_expected_reviews: 0.0,
+            restricted: Some(SparseRestricted {
+                value: terminal.value,
+                error,
+            }),
+        });
+        Ok((index, None))
+    }
+
     fn visit(&mut self, time: f64, state: &M::State, depth: usize) -> Result<usize> {
         let (root, frame) = self.begin(time, state, depth)?;
         // Legal long event chains use a bounded heap stack rather than
@@ -1957,6 +1985,11 @@ pub struct DecisionErrorReport {
     pub chosen_candidate: Option<String>,
     #[serde(deserialize_with = "required_report_option")]
     pub chosen_executable_lower: Option<f64>,
+    /// Same-K/T/g upper over the complete verified no-new-risk policy class,
+    /// including predictable switching. It remains present when the intervals
+    /// overlap. A strict comparison and same-policy risk are separate checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_safe_policies_upper: Option<f64>,
     /// Verified comparison for the chosen candidate, when available. Old
     /// reports omit this field; neither action gap is needed to populate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1985,6 +2018,24 @@ pub struct DecisionErrorReport {
 }
 
 impl DecisionErrorReport {
+    /// Attach a verified upper on all safe policies to the matching lower.
+    /// The runtime caller owns the common K, fixed T/g, action identity and
+    /// complete safe scope. This only performs the strict numerical comparison.
+    pub(crate) fn with_safe_policy_upper(mut self, upper: f64) -> Result<Self> {
+        if !upper.is_finite() {
+            return Err("safe policy upper is not finite".into());
+        }
+        self.all_safe_policies_upper = Some(upper);
+        self.safe_policy_advantage = self
+            .chosen_executable_lower
+            .filter(|lower| *lower > upper)
+            .map(|lower| SafePolicyAdvantage {
+                executable_policy_lower: lower,
+                all_safe_policies_upper: upper,
+            });
+        Ok(self)
+    }
+
     pub(crate) fn from_bounds(
         continuation: DecisionContinuation,
         candidates: Vec<DecisionCandidateBound>,
@@ -2064,6 +2115,7 @@ impl DecisionErrorReport {
             candidates,
             chosen_candidate,
             chosen_executable_lower,
+            all_safe_policies_upper: None,
             safe_policy_advantage: None,
             candidate_gap,
             candidate_gap_unknown,
