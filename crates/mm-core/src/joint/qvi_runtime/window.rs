@@ -22,8 +22,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-reoptimization-envelope-v5";
-pub(super) const UNBOUND_ONLINE_CONTINUATION: &str = "OnlineContinuationUnbound: the live controller reoptimizes from fresh facts; no executable-policy certificate covers that continuation, and the recorded graph policy is not enforced";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-core-bound-root-v7";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -70,6 +69,8 @@ struct WindowPolicy<'a> {
     /// Business window end W (<= T).
     end: f64,
     bound: Option<WindowValueBounds<'a>>,
+    scope: &'a ActionScope,
+    root: ExitKey,
 }
 
 impl<'a> WindowPolicy<'a> {
@@ -104,18 +105,21 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v7",
+            "joint-rooted-window-v8",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
             self.window.seconds.to_bits(),
-            self.window.value_rate_upper.map(f64::to_bits),
             self.window.minimum_review_seconds.to_bits(),
             "shared-full-restricted-v2",
             self.bound
                 .as_ref()
                 .is_some_and(|bounds| bounds.finite.is_some()),
             self.end.to_bits(),
+            self.scope.source_mode,
+            &self.root,
+            &self.scope.bindings,
+            &self.scope.omissions,
         ))
     }
     fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
@@ -143,12 +147,9 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         if time >= self.business_end() || time != self.end {
             return Err("rooted window terminal off its fixed window end".into());
         }
-        Ok(self
-            .budget_leaf(time, state)?
-            .unwrap_or(qvi::SparseTerminal {
-                value: 0.0,
-                error: None,
-            }))
+        self.budget_leaf(time, state)?.ok_or_else(|| {
+            "rooted window continuation is unavailable at the fixed window end".into()
+        })
     }
     fn actions(
         &self,
@@ -168,65 +169,88 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         }
         let remaining = remaining.min(self.business_end() - time);
         let kernel = self.kernel();
-        let mut actions = qvi::SparseInformationModel::actions(&kernel, time, remaining, state)?;
-        let flows = &self
+        let mode = self
             .artifact
             .model
             .modes
             .get(state.known_mode)
-            .ok_or(qvi::OUTSIDE_SUPPORT)?
-            .flows;
-        let plans = review_plans(
+            .ok_or(qvi::OUTSIDE_SUPPORT)?;
+        // A zero-time command reset can produce a different state at the
+        // same clock. Only the exact root receives the actual Core plans.
+        let at_root = time.to_bits() == self.root.0
+            && state.known_mode == self.scope.source_mode
+            && kernel.state_key(time, state)? == self.root;
+        let reviews = review_plans(
             kernel.maximum_review_seconds,
             self.window.minimum_review_seconds,
         )?;
-        let mut reviews = Vec::new();
         let finite = self.bound.as_ref().and_then(|bounds| bounds.finite);
         let certify = |action: &mut qvi::SparseAction<JointPosterior>, duration| {
-            if action.local_error.is_none() && let Some(proof) = finite {
+            if action.local_error.is_none()
+                && let Some(proof) = finite
+            {
                 action.local_error = proof.wait_error(state, duration, action).ok().flatten();
             }
         };
-        for action in &mut actions {
-            if !flows.iter().any(|flow| flow.id == action.id) {
+        let headroom = request_axis(self.artifact)
+            .map(|axis| state.known_coordinates.get(axis).copied().unwrap_or(0.0));
+        let mut actions = Vec::new();
+        for (id, flow) in mode
+            .flows
+            .iter()
+            .map(|flow| (flow.id.as_str(), true))
+            .chain(
+                mode.interventions
+                    .iter()
+                    .map(|action| (action.id.as_str(), false)),
+            )
+        {
+            if at_root && !self.scope.supports(state.known_mode, id) {
                 continue;
             }
-            if finite.is_some() {
-                certify(action, kernel.review_duration(state, remaining)?);
-            }
-            for (index, review) in plans.iter().enumerate() {
-                // A plan at or beyond the remaining horizon is the base flow.
-                if *review >= remaining {
+            if !at_root && let Some(headroom) = headroom {
+                let (risk, total) = self.artifact.action_command_counts(state.known_mode, id)?;
+                if risk != 0 && total as f64 > headroom {
                     continue;
                 }
-                let mut variant =
-                    kernel.selected_review(time, remaining, state, &action.id, *review)?;
-                certify(&mut variant, *review);
-                variant.id = format!("{}{REVIEW_TAG}{}", action.id, index + 1);
-                reviews.push(variant);
             }
-        }
-        actions.extend(reviews);
-        // Request headroom coordinate (a Core resource set from the actual
-        // ledger at the root, consumed by each new/amended order): a
-        // risk-adding intervention needing more than remains is not lawful.
-        if let Some(axis) = request_axis(self.artifact) {
-            let remaining = state.known_coordinates.get(axis).copied().unwrap_or(0.0);
-            let mut kept = Vec::with_capacity(actions.len());
-            for action in actions {
-                let (base, _) = split_review(&action.id)?;
-                let (risk, total) = order_commands(self.artifact, state.known_mode, base);
-                // Commands that only lower risk are never refused here: they
-                // still consume units, so later risk is checked against what
-                // they leave.
-                if risk == 0 || total as f64 <= remaining {
-                    kept.push(action);
+            if !kernel.supports_action(state, id)? {
+                continue;
+            }
+            let mut action = if at_root && !flow {
+                let next = self
+                    .scope
+                    .binding(state.known_mode, id)?
+                    .successor
+                    .as_ref()
+                    .ok_or("root intervention lacks a bound Core successor")?;
+                JointKernel::intervention_action(state, id, next.clone())
+            } else {
+                kernel.selected_action(time, remaining, state, id)?
+            };
+            if flow && finite.is_some() {
+                certify(&mut action, kernel.review_duration(state, remaining)?);
+            }
+            actions.push(action);
+            if flow {
+                for (index, review) in reviews.iter().enumerate() {
+                    if *review >= remaining {
+                        continue;
+                    }
+                    let mut variant =
+                        kernel.selected_review(time, remaining, state, id, *review)?;
+                    certify(&mut variant, *review);
+                    variant.id = format!("{id}{REVIEW_TAG}{}", index + 1);
+                    actions.push(variant);
                 }
             }
-            return Ok(kept);
         }
+        // Future nodes use the released execution law, not the root's plan.
+        // These are model-local choices; live Core support is rechecked at
+        // the next real decision and is not proved by this graph.
         Ok(actions)
     }
+
     /// Certified enclosure of an unexpanded state (anytime search, #110):
     /// every admissible policy from it earns in [−Ū_abs, Ū] to the disposal
     /// end (MATHEMATICAL_ACCEPTANCE §14–15); value the midpoint, error the
@@ -293,17 +317,12 @@ pub(super) fn enclosed_leaf(lower: f64, upper: f64) -> Option<qvi::SparseTermina
 /// refill inside the window is assumed. The root actions themselves are
 /// checked exactly below.
 fn request_axis(artifact: &Artifact) -> Option<usize> {
-    artifact
-        .binding
-        .features
-        .iter()
-        .position(|f| matches!(f, Feature::RemainingRequests))
-        .map(|i| i + artifact.model.hidden_states - 1)
+    artifact.joint.law.request_headroom_axis
 }
 
 /// Coverage from decision through dispatch under this clock proof. The
 /// driver's send-time reservation is still checked against fresh facts.
-fn server_accounting_time_range(
+pub(super) fn server_accounting_time_range(
     state: &EngineState,
     now_ns: u64,
 ) -> Option<crate::request_budget::TimeRange> {
@@ -317,61 +336,22 @@ fn server_accounting_time_range(
         .request_accounting_range(now_ns)
 }
 
-/// (new or amended orders, all commands) an action's executable template
-/// sends.
-fn order_commands(artifact: &Artifact, mode: usize, id: &str) -> (usize, usize) {
-    artifact.execution.as_ref().map_or((0, 0), |execution| {
-        execution
-            .templates
-            .iter()
-            .find(|t| t.mode == mode && t.action_id == id)
-            .map_or((0, 0), |t| {
-                let risk = t
-                    .commands
-                    .iter()
-                    .filter(|c| {
-                        matches!(
-                            c.action,
-                            super::super::parametric::TemplateAction::Post { .. }
-                                | super::super::parametric::TemplateAction::Amend { .. }
-                        )
-                    })
-                    .count();
-                (risk, t.commands.len())
-            })
-    })
-}
-/// Exact Core admission of a root action's template at decision time: every
-/// command with its own kind's cost vector and purpose, in template order,
-/// on a clone of the actual ledger (#187). Missing cost kinds or an
-/// unbound network command refuse.
+/// Check the exact plan the proposal would carry against the current ledger,
+/// in command order with each kind's cost vector and reserve treatment.
 fn root_requests_admitted(
-    artifact: &Artifact,
+    plan: &Plan,
     requests: &crate::request_budget::ManagedRequests,
-    mode: usize,
-    id: &str,
     time: crate::request_budget::TimeRange,
 ) -> bool {
-    use super::super::parametric::TemplateAction;
+    use super::super::control::Action;
     use crate::request_budget::Purpose;
-    let Some(template) = artifact.execution.as_ref().and_then(|execution| {
-        execution
-            .templates
-            .iter()
-            .find(|t| t.mode == mode && t.action_id == id)
-    }) else {
-        return artifact
-            .model
-            .plan(mode, id)
-            .is_ok_and(|plan| plan.commands.is_empty());
-    };
-    let mut commands = Vec::with_capacity(template.commands.len());
-    for command in &template.commands {
+    let mut commands = Vec::with_capacity(plan.commands.len());
+    for command in &plan.commands {
         let (kind, purpose) = match command.action {
-            TemplateAction::Post { .. } => ("place", Purpose::IncreaseRisk),
-            TemplateAction::Amend { .. } => ("amend", Purpose::IncreaseRisk),
-            TemplateAction::Cancel { .. } => ("cancel", Purpose::Safety),
-            TemplateAction::Reduce { .. } => ("reduce", Purpose::Safety),
+            Action::Post { .. } => ("place", Purpose::IncreaseRisk),
+            Action::Amend { .. } => ("amend", Purpose::IncreaseRisk),
+            Action::Cancel { .. } => ("cancel", Purpose::Safety),
+            Action::Reduce { .. } => ("reduce", Purpose::Safety),
         };
         let Some(costs) = requests.command_costs.get(kind) else {
             return false;
@@ -428,6 +408,7 @@ fn path_admissible(
     }
     let mut stack: Vec<usize> = action.successors.clone();
     stack.push(solution.root);
+    let mut model_only_continuation = false;
     let mut seen = std::collections::BTreeSet::new();
     while let Some(index) = stack.pop() {
         if !seen.insert(index) {
@@ -459,6 +440,10 @@ fn path_admissible(
             continue;
         }
         if let Some(choice) = &node.choice {
+            // No executable continuation receipt from Core or proof covering
+            // live reoptimization yet. A model-local action after the root
+            // cannot confer fresh-risk permission even if its graph is Clear.
+            model_only_continuation |= node.time < policy.business_end();
             let Some(next) = node.actions.iter().find(|a| &a.id == choice) else {
                 return PathAdmissibility::Unknown;
             };
@@ -466,14 +451,17 @@ fn path_admissible(
                 return PathAdmissibility::Unknown;
             }
             stack.extend(next.successors.iter().copied());
-        } else if !matches!(policy.stopped(node.time, &node.state), Ok(true))
-        {
+        } else if !matches!(policy.stopped(node.time, &node.state), Ok(true)) {
             // Budget leaves, window tails and unresolved terminal value
             // lookups have no certificate for the omitted continuation.
             return PathAdmissibility::Unknown;
         }
     }
-    PathAdmissibility::Admissible
+    if model_only_continuation {
+        PathAdmissibility::Unknown
+    } else {
+        PathAdmissibility::Admissible
+    }
 }
 
 /// The joint decision at the live posterior: full and no-new-risk window
@@ -483,16 +471,16 @@ pub(super) fn decision(
     state: &EngineState,
     information: &qvi::State,
     posterior: &JointPosterior,
-    runtime: &JointRuntime,
-    window: &RootedWindowContract,
     time: f64,
     now_ns: u64,
-) -> Result<(qvi::Decision, String)> {
-    // The residual envelope and continuation cache are built from the
-    // artifact's installed runtime. Do not combine either with a decision
-    // evaluated against a different kernel or disposal contract.
-    if !std::ptr::eq(&artifact.joint, runtime) {
-        return Err("rooted window runtime does not match the artifact".into());
+) -> Result<(qvi::Decision, Plan, String)> {
+    let runtime = &artifact.joint;
+    let window = &runtime.rooted_window;
+    if runtime.options.end != artifact.model_time(artifact.expires_ns)?
+        || time >= runtime.options.end
+        || posterior.time != time
+    {
+        return Err("joint Bellman state violates fixed absolute T".into());
     }
     let contract = artifact.validate_joint_exit_contract(runtime)?;
     let business_end = runtime.options.end;
@@ -540,6 +528,14 @@ pub(super) fn decision(
         }
     };
     let finite_root = finite.as_ref().map(|proof| proof.root_value());
+    // One graph: every action's value and the no-new-risk policy's value are
+    // accumulated on the same successors and terminal subproblems (#110).
+    let now = server_accounting_time_range(state, now_ns);
+    let (rooted, headroom) = artifact.rooted_execution_posterior(state, posterior, now)?;
+    let scope = artifact.build_action_scope(state, information, &rooted, now_ns)?;
+    if scope.bindings.is_empty() {
+        return Err(format!("no Core-bound joint root action; {}", scope.evidence()).into());
+    }
     let policy = WindowPolicy {
         artifact,
         runtime,
@@ -550,56 +546,9 @@ pub(super) fn decision(
             template: bound,
             finite: finite.as_ref(),
         }),
+        scope: &scope,
+        root: artifact.joint_kernel(runtime).state_key(time, &rooted)?,
     };
-    // One graph: every action's value and the no-new-risk policy's value are
-    // accumulated on the same successors and terminal subproblems (#110).
-    // Actual request headroom (the real multi-window ledger, protection
-    // reserve and throttle): a risk-adding root action needing more new or
-    // amended orders than it admits is not executable now.
-    //
-    let now = server_accounting_time_range(state, now_ns);
-    // The request axis is one scalar consumed by every command. Its unit is
-    // the per-dimension maximum c̄ of the place/amend/cancel/reduce cost
-    // vectors, and its start the ledger's admissible count of c̄ with the
-    // risk-increasing reserve: any mix of n <= that many commands costs at
-    // most n · c̄ per dimension, so it fits (#187). Conservative when kinds
-    // differ, and no refill inside the window is assumed. The root actions
-    // themselves are checked exactly below.
-    let mut unit = crate::request_budget::Costs::new();
-    for kind in ["place", "amend", "cancel", "reduce"] {
-        if let Some(costs) = state.requests.command_costs.get(kind) {
-            for (dimension, cost) in costs {
-                let entry = unit.entry(dimension.clone()).or_insert(0);
-                *entry = (*entry).max(*cost);
-            }
-        }
-    }
-    let headroom = if let Some(now) = now
-        && state.requests.command_costs.contains_key("place")
-        && state.requests.command_costs.contains_key("amend")
-        && state.requests.command_costs.contains_key("cancel")
-    {
-        state
-            .requests
-            .budget
-            .admissible_count(&unit, now)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    // The root carries the ledger's actual headroom on the request axis.
-    let mut rooted = posterior.clone();
-    if let Some(axis) = request_axis(artifact) {
-        let value = headroom as f64;
-        if let Some(c) = rooted.known_coordinates.get_mut(axis) {
-            *c = value;
-        }
-        for branch in &mut rooted.branches {
-            if let Some(c) = branch.state.coordinates.get_mut(axis) {
-                *c = value;
-            }
-        }
-    }
     let full = qvi::solve_sparse(&policy, time, &rooted, &options)?;
     let root = full
         .nodes
@@ -615,19 +564,21 @@ pub(super) fn decision(
         (None, Some(bound)) => bound.upper(posterior, horizon)?,
         (None, None) => None,
     };
-    let kernel = artifact.joint_kernel(runtime);
     for action in &root.actions {
         let (base, _) = split_review(&action.id)?;
         let upper = if mode_is_flow(artifact, posterior.known_mode, base)? {
             state_upper
         } else if let Some(bound) = bound {
-            let step = kernel.selected_action(time, horizon, posterior, base)?;
-            match step.outcomes.as_slice() {
-                [outcome] => bound
-                    .upper(&outcome.state, horizon)?
-                    .map(|upper| (outcome.reward + upper).next_up()),
-                _ => None,
-            }
+            let next = scope
+                .binding(rooted.known_mode, base)?
+                .successor
+                .as_ref()
+                .ok_or("root intervention lacks a bound Core successor")?;
+            let reward = super::super::belief_qvi::joint_wealth(next)
+                - super::super::belief_qvi::joint_wealth(&rooted);
+            bound
+                .upper(next, horizon)?
+                .map(|upper| (reward + upper).next_up())
         } else {
             None
         };
@@ -637,31 +588,49 @@ pub(super) fn decision(
         |action: &qvi::SparseActionValue| certified_q.get(&action.id).copied().flatten();
 
     // The flat safe upper is not an unrestricted candidate Q upper.
-    // Keep the full and restricted graph estimates for diagnostics, but
-    // choose only roots that do not add risk. Even a positive model-local
-    // lower with a clear graph and a lawful root does not bind later live
-    // actions, reviews, request refreshes, or protection fallbacks.
-    let mut graph_screen_passes = 0usize;
+    // Every root action enters the same selection set only after its concrete
+    // plan, Core preview, request budget and path-risk certificate pass.
     let mut eligible = Vec::new();
+    let mut rejection_reasons = Vec::new();
     for action in &root.actions {
         let (base, _) = split_review(&action.id)?;
-        if !artifact.adds_risk_offline(posterior.known_mode, base)? {
-            eligible.push(action);
-        } else if path_admissible(&policy, &full, action) == PathAdmissibility::Admissible
-            && now.is_some_and(|now| {
-                root_requests_admitted(artifact, &state.requests, posterior.known_mode, base, now)
-            })
-        {
-            graph_screen_passes += 1;
+        let plan = scope.plan(posterior.known_mode, base)?;
+        if !Artifact::adds_risk(plan) {
+            if let Some(restricted) = &action.restricted {
+                eligible.push((action, restricted.value));
+            } else {
+                rejection_reasons.push(format!(
+                    "{}: no continuation in the no-new-risk graph",
+                    action.id
+                ));
+            }
+            continue;
         }
+        let path = path_admissible(&policy, &full, action);
+        let requests = now.is_some_and(|time| root_requests_admitted(plan, &state.requests, time));
+        let evidence = artifact.action_evidence_summaries.iter().any(|summary| {
+            summary.mode == posterior.known_mode
+                && summary.action_id == base
+                && summary.valid_from_ns <= now_ns
+                && summary.valid_until_ns >= artifact.expires_ns
+        });
+        // Neither the full graph's greedy policy nor its restricted value
+        // proves economic dominance over all lawful no-new-risk policies.
+        // Until that proof exists, this action participates in diagnostics
+        // only, even if the local request and recorded path screens pass.
+        rejection_reasons.push(format!(
+            "{}: risk=true, path={path:?}, requests={requests}, evidence={evidence}, executable advantage=Unknown",
+            action.id,
+        ));
     }
-    let selectable: std::collections::BTreeSet<_> =
-        eligible.iter().map(|action| action.id.as_str()).collect();
-    let chosen = eligible
+    let selectable: std::collections::BTreeSet<_> = eligible
+        .iter()
+        .map(|(action, _)| action.id.as_str())
+        .collect();
+    let (chosen, chosen_value) = eligible
         .into_iter()
-        .max_by(|a, b| {
-            a.value
-                .total_cmp(&b.value)
+        .max_by(|(a, av), (b, bv)| {
+            av.total_cmp(bv)
                 .then_with(|| {
                     (a.id == artifact.baseline_action).cmp(&(b.id == artifact.baseline_action))
                 })
@@ -685,22 +654,23 @@ pub(super) fn decision(
     } else {
         return Err("joint chosen action absent from known execution mode".into());
     };
-    let plan = artifact.plan_for(information.mode, chosen_base, information, state)?;
-    if Artifact::adds_risk(&plan) {
-        return Err(UNBOUND_ONLINE_CONTINUATION.into());
-    }
+    let plan = scope.plan(information.mode, chosen_base)?.clone();
     let mut flow_values = Vec::new();
     for action in &root.actions {
-        if is_flow(&action.id)? {
-            flow_values.push(action.value);
+        if is_flow(&action.id)?
+            && let Some(restricted) = &action.restricted
+        {
+            flow_values.push(restricted.value);
         }
     }
     let continuation_value = flow_values
         .into_iter()
         .max_by(f64::total_cmp)
-        .unwrap_or(chosen.value);
-    let rounded_advantage = safe_root.map(|safe| chosen.value - safe.value);
-    let advantage = rounded_advantage.filter(|_| chosen.id != artifact.baseline_action);
+        .unwrap_or(chosen_value);
+    // This point comparison is model-local and deliberately not an economic
+    // certificate; report `safe_policy_advantage` as Unknown below.
+    let advantage =
+        (chosen.id != artifact.baseline_action).then_some(chosen_value - continuation_value);
     if advantage.is_some_and(|v| !v.is_finite()) {
         return Err("rooted window diagnostic advantage overflow".into());
     }
@@ -759,7 +729,7 @@ pub(super) fn decision(
             .iter()
             .map(|action| qvi::DecisionCandidateBound {
                 key: action.id.clone(),
-                estimate: Some(action.value),
+                estimate: Some(action.restricted.as_ref().map_or(action.value, |safe| safe.value)),
                 upper: certified_upper(action),
                 selectable: selectable.contains(action.id.as_str()),
             })
@@ -767,8 +737,8 @@ pub(super) fn decision(
         Some(chosen.id.clone()),
         None,
         vec![
-            format!("{UNBOUND_ONLINE_CONTINUATION}; {graph_screen_passes} risk candidate(s) passed the recorded-graph path and root-request screens only"),
-            format!("finite reoptimization envelope: {finite_status}; no live executable-policy lower, path-risk clearance or real safe-action coverage"),
+            format!("root action admission used concrete Core preview, request-budget admission, action evidence, fixed-T continuation and path-risk checks; rejected candidates: {}", rejection_reasons.join(" | ")),
+            format!("finite reoptimization envelope: {finite_status}"),
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
                 window.seconds
@@ -783,6 +753,8 @@ pub(super) fn decision(
             } else {
                 "supplied price offsets, quantities, levels and management combinations have no verified full lawful-action cover or omitted-action Q upper bound".into()
             },
+            scope.evidence(),
+            "successor actions are model-local; no-new-risk root actions use the restricted continuation, and neither graph certifies live reoptimization".into(),
             format!(
                 "request headroom: the graph starts with {headroom} conservative command units and credits no refill; model-local risk screens consult the current ledger, while all actual plans remain subject to Core admission"
             ),
@@ -797,7 +769,7 @@ pub(super) fn decision(
             time,
             state: information.clone(),
             choice,
-            value: chosen.value,
+            value: chosen_value,
             continuation_value,
             next_review,
             advantage,
@@ -806,6 +778,7 @@ pub(super) fn decision(
             residual: None,
             unidentified: true,
         },
+        plan,
         hash,
     ))
 }

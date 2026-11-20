@@ -1,8 +1,4 @@
-use crate::{
-    joint::controller::Identity,
-    orders::Order,
-    request_budget::Usage,
-};
+use crate::{joint::controller::Identity, orders::Order, request_budget::Usage};
 
 #[kani::proof]
 #[kani::unwind(4)]

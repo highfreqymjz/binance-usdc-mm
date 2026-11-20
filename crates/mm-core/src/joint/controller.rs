@@ -52,7 +52,7 @@ pub struct Candidate {
 }
 
 pub fn compile_candidates(
-    domain: &super::mpc::Domain,
+    domain: &super::action_domain::Domain,
     maximum_points: usize,
 ) -> Result<Vec<Candidate>> {
     domain.axes()?;
@@ -179,9 +179,9 @@ pub fn compile_candidates(
 mod candidate_invariants {
     use super::*;
     use crate::joint::{
+        action_domain::{Domain, Slot},
         control::Action,
         market::OrderKey,
-        mpc::{Domain, Slot},
     };
 
     fn domain() -> Domain {

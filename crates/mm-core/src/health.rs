@@ -90,7 +90,6 @@ pub struct SystemHealth {
 }
 
 impl SystemHealth {
-
     /// True when feeds required for new risk (book, private, account) are usable.
     pub fn risk_usable(&self, now: u64) -> bool {
         self.book.is_usable(now) && self.private.is_usable(now) && self.account.is_usable(now)

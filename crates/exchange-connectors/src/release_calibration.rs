@@ -1444,7 +1444,20 @@ mod timestamp_tests {
             "observation": [],
             "initial": {"mode": 0, "coordinates": []},
             "initial_flow": "declared",
-            "support": mm_core::contracts::SupportDomain::default(),
+            "support": {
+                "minimum_spread_ticks": 1,
+                "maximum_spread_ticks": 1_000,
+                "maximum_order_lots": 100,
+                "maximum_inventory_lots": 1_000,
+                "minimum_reference": 1,
+                "maximum_reference": 1_000_000_000,
+                "minimum_official_mark": 1,
+                "maximum_official_mark": 1_000_000_000,
+                "max_step_seconds": 0.01,
+                "max_steps": 100,
+                "tolerance": 1e-6,
+                "maximum_money_projection_error": 1e-9
+            },
             "maximum_market_age_ns": 1,
             "schema": {"version": "clock-schema-check"}
         });

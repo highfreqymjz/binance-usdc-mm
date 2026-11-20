@@ -704,7 +704,9 @@ fn framed_execution_charges_exposure_across_receive_and_apply_delay() {
         let mut state = State::new(config()).unwrap();
         state.clock_ns = 100;
         state.ledger.position = before;
-        std::sync::Arc::make_mut(&mut state.config).mandate.max_exposure_atom_ns = Some(expected);
+        std::sync::Arc::make_mut(&mut state.config)
+            .mandate
+            .max_exposure_atom_ns = Some(expected);
         order(&mut state, 7);
         state.orders.get_mut(&7).unwrap().order.side = side;
         let mut execution = trade(11, Some(0));
@@ -820,8 +822,6 @@ fn current_checkpoint_requires_each_state_field_and_explicit_nullable_risk() {
         crate::checkpoint::digest(&decoded).unwrap()
     );
 }
-
-
 
 #[test]
 fn canonical_fill_fee_cash_and_markout_evidence_is_exactly_once() {

@@ -354,7 +354,6 @@ impl Schema {
     }
 }
 
-
 /// The fact-type part of a (possibly quantized) signature.
 pub fn kinds(signature: &str) -> &str {
     signature.split('|').next().unwrap_or_default()
@@ -426,7 +425,6 @@ mod tests {
             crate::contracts::batch_signature(&[trade(1, 1010, 12)])
         );
     }
-
 
     #[test]
     fn own_queue_is_an_upper_bound_of_the_visible_level_ahead() {

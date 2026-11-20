@@ -294,26 +294,6 @@ pub struct SupportDomain {
 /// representable as an `f64` (the model's coordinates). `i64::MAX`-style
 /// "unbounded" sentinels are refused.
 pub const MAXIMUM_SUPPORT_BOUND: i64 = 1 << 53;
-/// Unbounded placeholder for observation-only sessions (no model). A model
-/// release refuses it: see [`SupportDomain::validate_release`].
-impl Default for SupportDomain {
-    fn default() -> Self {
-        Self {
-            minimum_spread_ticks: 1,
-            maximum_spread_ticks: i64::MAX,
-            maximum_order_lots: i64::MAX,
-            maximum_inventory_lots: i64::MAX,
-            minimum_reference: 1,
-            maximum_reference: i64::MAX,
-            minimum_official_mark: 1,
-            maximum_official_mark: i64::MAX,
-            max_step_seconds: 0.01,
-            max_steps: 100,
-            tolerance: 1e-6,
-            maximum_money_projection_error: 1e-9,
-        }
-    }
-}
 impl SupportDomain {
     pub fn validate(&self) -> Result<()> {
         if self.minimum_spread_ticks <= 0
@@ -710,7 +690,7 @@ pub struct ModelRecovery {
 ///   units, and action evidence summaries that confer no economic permission.
 /// - 7: atomic private completion/Fill, immutable disposal identity and finite
 ///   absorbing tail contracts; explicit current observation and price units.
-pub const RELEASE_SCHEMA_VERSION: u32 = 30;
+pub const RELEASE_SCHEMA_VERSION: u32 = 31;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -1002,26 +982,43 @@ impl ModelRelease {
             for (signature, label) in &self.batch_labels {
                 let Some(label) = label else { continue };
                 let trade_count = crate::observation::kinds(signature)
-                    .split('+').filter(|kind| *kind == "trade").count();
-                let physical = |mark: &str| law.events.iter().any(|event| {
-                    event.mode == mode_index && event.flow == flow.id && event.label == mark
-                });
+                    .split('+')
+                    .filter(|kind| *kind == "trade")
+                    .count();
+                let physical = |mark: &str| {
+                    law.events.iter().any(|event| {
+                        event.mode == mode_index && event.flow == flow.id && event.label == mark
+                    })
+                };
                 // The production joint clock propagates event-time rows, not scheduled rows.
                 // A physical jump is not itself an immediate receipt, even with the same name.
-                let supported = flow.scheduled.is_none() && match trade_count {
-                    1 => law.events.iter().any(|event| event.mode == mode_index
-                        && event.flow == flow.id && event.public_label.as_ref() == Some(label)),
-                    0 => {
-                        let mut rows = flow.observations.iter().filter(|mark|
-                            crate::joint::belief_qvi::observed_joint_label(&mark.label) == label);
-                        rows.clone().next().is_some() && rows.all(|mark| !physical(&mark.label)
-                            && law.other_events.iter().any(|binding| binding.mode == mode_index
-                                && binding.flow == flow.id && binding.label == mark.label))
-                    }
-                    _ => false,
-                };
+                let supported = flow.scheduled.is_none()
+                    && match trade_count {
+                        1 => law.events.iter().any(|event| {
+                            event.mode == mode_index
+                                && event.flow == flow.id
+                                && event.public_label.as_ref() == Some(label)
+                        }),
+                        0 => {
+                            let mut rows = flow.observations.iter().filter(|mark| {
+                                crate::joint::belief_qvi::observed_joint_label(&mark.label) == label
+                            });
+                            rows.clone().next().is_some()
+                                && rows.all(|mark| {
+                                    !physical(&mark.label)
+                                        && law.other_events.iter().any(|binding| {
+                                            binding.mode == mode_index
+                                                && binding.flow == flow.id
+                                                && binding.label == mark.label
+                                        })
+                                })
+                        }
+                        _ => false,
+                    };
                 if !supported {
-                    return Err(format!("release batch {signature} label {label} lacks its receipt channel in mode {mode_index}"));
+                    return Err(format!(
+                        "release batch {signature} label {label} lacks its receipt channel in mode {mode_index}"
+                    ));
                 }
             }
         }

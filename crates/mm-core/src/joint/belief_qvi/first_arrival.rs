@@ -1,6 +1,8 @@
 //! Same-K weak first-arrival enclosures for stationary jumps and exact timer
 //! endpoints. A weak enclosure is not in itself a mesh-action error bound.
-use super::{Affine, FiniteJointGeneratorRow, JointKernel, JointPosterior, enclosure::FieldEnclosure};
+use super::{
+    Affine, FiniteJointGeneratorRow, JointKernel, JointPosterior, enclosure::FieldEnclosure,
+};
 use crate::{
     Result,
     joint::{
@@ -137,7 +139,7 @@ impl JointKernel<'_> {
         self.model.validate_joint(self.law, state)?;
         self.observation.axes(self.model, state)?;
         let f = self.model.joint_flow(&branch.state, flow)?;
-        if f.scheduled.is_some() || !f.plan.commands.is_empty() {
+        if f.scheduled.is_some() {
             return Ok(None);
         }
         let clocks = &self.observation.clock_axes;
@@ -247,7 +249,7 @@ impl JointKernel<'_> {
             endpoint.known_coordinates[axis] = tube[axis].upper;
             endpoint.branches[0].state.coordinates[axis] = tube[axis].upper;
         }
-        self.refresh_known_quote_edges(state, &mut endpoint)?;
+        self.refresh_known_quote_edges(&mut endpoint)?;
         if endpoint.known_coordinates != endpoint.branches[0].state.coordinates {
             return Ok(None);
         }

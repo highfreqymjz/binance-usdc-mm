@@ -185,11 +185,17 @@ impl Channel {
         compiled_shift: f64,
     ) -> Result<f64> {
         use super::qvi::cell_enclosure::Interval;
-        let residual = self.excitation_interval(lo, hi, beta)?.sub(Interval::point(compiled_shift))?;
+        let residual = self
+            .excitation_interval(lo, hi, beta)?
+            .sub(Interval::point(compiled_shift))?;
         Ok(residual.lower.abs().max(residual.upper.abs()))
     }
-    pub(crate) fn excitation_interval(&self, lo: i64, hi: Option<i64>, beta: f64)
-        -> Result<super::qvi::cell_enclosure::Interval> {
+    pub(crate) fn excitation_interval(
+        &self,
+        lo: i64,
+        hi: Option<i64>,
+        beta: f64,
+    ) -> Result<super::qvi::cell_enclosure::Interval> {
         use super::qvi::cell_enclosure::Interval;
         if lo < 1
             || hi.is_some_and(|v| v < lo)

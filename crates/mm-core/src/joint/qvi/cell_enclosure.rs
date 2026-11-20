@@ -889,7 +889,7 @@ mod cell_enclosure_invariants {
     }
 
     #[test]
-    fn positive_unknown_child_and_missing_operator_error_never_become_zero() {
+    fn positive_unknown_child_and_missing_local_error_never_become_zero() {
         let mut a = action("hold", Guard::MustLegal, 0.0);
         let mut unknown = a.observations[0].clone();
         unknown.observation = "unresolved-first-hit".into();

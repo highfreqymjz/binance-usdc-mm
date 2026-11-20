@@ -232,7 +232,7 @@ g 的一般 pending/Unknown、丢失通知、退出失败/延期、API 中断、
 
 当前 qvi_runtime 的 Clock/decision_time 旧滚动语义、engine 的绝对浮点时间投影/逆查兼容函数、训练中的浮点精度推断旧入口已删除。Program/Artifact 使用必填固定 time_origin_ns，数值时刻与严格可逆整数观察区分，整数 T 不从浮点反推；market 的 next_event/MarkLaw 随机采样仿真链也已从所查文件删除。Dense 保留为明确数学诊断，不能生产准入。旧 schema、ActionQualification 伪证据、Session held/frozen 经济等待路径不保留永久兼容壳。
 
-保留真实账务、保护、UNKNOWN 请求核账、长期学习、checkpoint/WAL 恢复及因果重过滤。control/mpc/controller 在仓库承担合法整组动作编译，不能因名字删除；WalVerify/full_replay 和 training_export 的真实 evidence WAL 读取不是策略回测。任何后续清理须先核对当前引用和实际职责。
+保留真实账务、保护、UNKNOWN 请求核账、长期学习、checkpoint/WAL 恢复及因果重过滤。control/action_domain/controller 在仓库承担合法整组动作编译，不能因名字删除；WalVerify/full_replay 和 training_export 的真实 evidence WAL 读取不是策略回测。任何后续清理须先核对当前引用和实际职责。
 
 ## 13. 关闭条件
 
@@ -267,7 +267,7 @@ g 的一般 pending/Unknown、丢失通知、退出失败/延期、API 中断、
 
 Ū(S, τ) = v·L·(1+1)·E[N_dom(τ)]·(E[sup e⁺] + O + 2E sup|ΔM|) + v·|q_W|·(E[sup e⁺] + 2E sup|ΔM|)。
 
-**开放子引理 U4**：自身成交时 mark 有 displacement 跳跃（相对幅度 δ），它会改变其后其他挂单的收益，因此要对 Σ 跳跃 ≤ δ·N·L·sup m 定界。sup m 本身含跳跃，逐路径只有 (1+δ)^{N·L} 型的界，需要 Hawkes 计数的指数矩 E[e^{δLN}]。次临界多类型分支过程的指数矩在 δ 足够小时有限，但需要不动点证明及数值包络；可行的代替路线是二阶矩 E[N²]（多类型 Galton–Watson 总后代：q=(I−Bᵀ)⁻¹(v∘v)，v=(I−Bᵀ)⁻¹1）配合 δ·sup m 的线性化余项界。U4 未证明前 `value_rate_upper`/continuation upper 保持 Unknown，门控不放行新增风险。
+**开放子引理 U4**：自身成交时 mark 有 displacement 跳跃（相对幅度 δ），它会改变其后其他挂单的收益，因此要对 Σ 跳跃 ≤ δ·N·L·sup m 定界。sup m 本身含跳跃，逐路径只有 (1+δ)^{N·L} 型的界，需要 Hawkes 计数的指数矩 E[e^{δLN}]。次临界多类型分支过程的指数矩在 δ 足够小时有限，但需要不动点证明及数值包络；可行的代替路线是二阶矩 E[N²]（多类型 Galton–Watson 总后代：q=(I−Bᵀ)⁻¹(v∘v)，v=(I−Bᵀ)⁻¹1）配合 δ·sup m 的线性化余项界。U4 未闭合前，continuation upper 保持 Unknown，门控不放行新增风险。
 
 **U4 的闭合（2026-11-17）**：占优过程里，类型 j 父事件的子代是均值 ≤ B_ej 的泊松计数（标记 g<1 是对泊松计数的 thinning）。总后代的母函数 G 满足 G=lim Fⁿ(1)，F_j(x)=z·exp(Σ_e B_ej(x_e−1))；F 单调，所以任何满足 F(y)≤y 的超解 y≥1（向上舍入核验）都给出 G≤y。根事件（baseline 移民和当前记忆的直接子代）是独立泊松计数 Λ_j，所以 E[z^N] ≤ exp(Σ_j Λ_j(y_j−1))（`Memory::count_power_upper`；找不到超解时返回 None，不填数）。
 
@@ -626,3 +626,11 @@ State v48、Proposal replay v21、ModelRelease v22，投影身份 `joint-grid-su
 同一核的加性噪声、仿射漂移块从 Brownian 驱动及已有协方差出发，沿漂移的输入和输出求闭包；即使单轴瞬时方差为零，其积分状态仍可获得相关的非零方差。固定 θ 前缀不随物理漂移传播。按漂移矩阵的范数缩小时间步，再合成对应的均值位移、转移矩阵及完整过程噪声协方差，用于预测与后续仿射重置。结果为数值点估计；非线性强度、一般首达、测量误差和累积舍入没有因此取得证明。该变更不声明真实 Binance 深度的连续 likelihood 已实现。
 
 State v56 / Proposal replay v29 / ModelRelease v30；不复用旧高斯投影或重算旧决策。离线全工作区编译与差异检查；未运行测试、重放或部署。
+
+### #96 条件执行上下文与缺流通知计数投影
+
+基线 `4e237f2`。进入现有联合核累加器的原子按精确执行上下文分组，每组共享待通知负载、订单身份和优先级、命令效果及路径风险资源。价格与 Hawkes 坐标、θ 分布、条件协方差、财富、匿名通知计数和诊断发生时间保存在各自的联合原子中。出栈时恢复原字段，已等价原子的权重及时间合并规则沿用原合同。传播步骤之间仍采用扁平后验，组内原子上限仍然适用。
+
+缺流分裂步内，给定来源原子和 θ，各匿名标签的旧通知幸存数服从其条件二项式。超容量时，按有向下界系数建立边际窗口，使用单调乘积行的堆在每个标签后保留至多容量个前缀。对每个实际计数向量，保留权重不超过对应条件概率。用完整来源质量减去保留权重和，统一计算截断和向下舍入的补量。补量进入现有逃逸账本，覆盖的是该分裂步的计数投影。不同物理原子之间保留联合依赖，新出生消息沿用既定时序。边际卷积在大计数下仍有二次成本，目标机延迟待测。
+
+投影身份 `joint-grid-support-projection-v5-count-frontier`。由于改变保留支持和数值回放结果，State v57、Proposal replay v30、ModelRelease v31。一般带隐藏转移的 killed semigroup、连续价格下的弱价值误差、固定 T/g 的策略证书、Gaussian 首次越界与完整 Binance 批次 likelihood 仍为 Unknown。

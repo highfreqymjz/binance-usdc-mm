@@ -300,8 +300,7 @@ pub struct DeclaredBound {
     pub evidence_sha256: String,
     pub description: String,
 }
-impl DeclaredBound {
-}
+impl DeclaredBound {}
 /// How one error term the solver cannot obtain from mesh changes is
 /// obtained. Untagged in JSON: a [`DeclaredBound`] object, or
 /// `{"unknown": "<why>"}`, or `{"computed": "multi_event_step"}`, or
@@ -382,8 +381,7 @@ impl From<DeclaredBound> for Estimate {
         Estimate::Declared(bound)
     }
 }
-impl Estimate {
-}
+impl Estimate {}
 /// Inputs of the release error budget. The numerical terms are computed by
 /// re-solving the model; these are the ones that cannot be.
 ///

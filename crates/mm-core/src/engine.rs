@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 56;
+pub const STATE_VERSION: u32 = 57;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -841,6 +841,9 @@ pub struct LikelihoodRecord {
     pub cumulative: f64,
     #[serde(deserialize_with = "required_option")]
     pub support_projection: Option<crate::joint::belief_qvi::JointSupportProjection>,
+    /// Structured filtering/operator error. Missing bounds remain unknown.
+    #[serde(default)]
+    pub operator_error: crate::joint::belief_qvi::JointOperatorError,
 }
 fn joint_evidence_already_consumed(
     prior: &crate::joint::belief_qvi::JointPosterior,
@@ -1198,6 +1201,9 @@ impl State {
             JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
             JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
         };
+        let operator_error = transition
+            .operator_error
+            .with_kernel_version(artifact.current_joint_kernel_version()?);
         self.continuous_likelihood = Some(LikelihoodRecord {
             time: posterior.time,
             flow_id: input.flow_id.clone(),
@@ -1205,6 +1211,7 @@ impl State {
             log_likelihood,
             cumulative,
             support_projection: transition.support_projection,
+            operator_error,
             batches: batches
                 .checked_add(1)
                 .ok_or("joint observation counter overflow")?,
@@ -1226,31 +1233,7 @@ impl State {
             .continuous
             .clone()
             .ok_or("joint action lacks artifact")?;
-        let runtime = &artifact.joint;
-        let signature = artifact.execution_signature(self)?;
-        let known_mode = artifact
-            .binding
-            .mode_signatures
-            .iter()
-            .position(|s| s == &signature)
-            .ok_or("joint action known mode outside release")?;
-        let mut posterior =
-            match choice {
-                crate::joint::qvi::Choice::Intervene(id) => artifact
-                    .model
-                    .joint_apply_intervention(&runtime.law, prior, id, known_mode)?,
-                crate::joint::qvi::Choice::Wait(_) => prior.clone(),
-                _ => return Err("resolved action cannot leave a live joint posterior".into()),
-            };
-        artifact
-            .execution
-            .as_ref()
-            .ok_or("joint action lacks execution catalog")?
-            .bind_joint_execution(self, &artifact.binding.features, &mut posterior)?;
-        artifact
-            .model
-            .validate_live_joint(&runtime.law, &posterior)?;
-        self.continuous_joint = Some(posterior);
+        self.continuous_joint = Some(artifact.apply_prepared_choice(self, prior, choice)?);
         Ok(())
     }
     fn interrupt_observation(&mut self, reason: &str) -> Result<()> {
@@ -1978,8 +1961,7 @@ impl State {
         if artifact.joint.price_atoms_per_tick != self.config.contract.units().tick {
             return Err("joint observation price units do not match current contract".into());
         }
-        if let Some(wealth) = artifact.joint.mark_wealth.as_ref()
-        {
+        if let Some(wealth) = artifact.joint.mark_wealth.as_ref() {
             let units = self.config.contract.units();
             let expected = self.config.contract.notional(units.tick, units.lot)? as f64
                 / 10_f64.powi(i32::from(self.config.contract.money_decimals));
@@ -1987,8 +1969,7 @@ impl State {
                 return Err("joint mark wealth units do not match current contract".into());
             }
         }
-        if let Some(risk) = artifact.joint.law.path_risk.as_ref()
-        {
+        if let Some(risk) = artifact.joint.law.path_risk.as_ref() {
             risk.validate()?;
             if risk.time_origin_ns != artifact.time_origin_ns
                 || risk.mandate.expires_ns != Some(artifact.expires_ns)
@@ -2042,7 +2023,19 @@ impl State {
         Ok(())
     }
     pub(crate) fn check_joint_support_for_control(&self) -> Result<()> {
-        if self.continuous_likelihood.as_ref().is_some_and(|record| record.support_projection.is_some()) {
+        let record = self
+            .continuous_likelihood
+            .as_ref()
+            .ok_or(crate::joint::belief_qvi::projection::UNQUALIFIED)?;
+        record.operator_error.validate()?;
+        let artifact = self
+            .continuous
+            .as_ref()
+            .ok_or("joint operator error lacks installed artifact")?;
+        let kernel_version = artifact.current_joint_kernel_version()?;
+        if record.support_projection.is_some()
+            || !record.operator_error.qualifies_for_control(&kernel_version)
+        {
             return Err(crate::joint::belief_qvi::projection::UNQUALIFIED.into());
         }
         Ok(())
@@ -4002,11 +3995,8 @@ impl State {
                         .identity
                         .same_market_rules(&current.model.identity)
                     || artifact.value_terminal_time()? != current.value_terminal_time()?
-                    || crate::joint::controller::fingerprint(
-                        &artifact.joint.exit.as_ref(),
-                    )? != crate::joint::controller::fingerprint(
-                        &current.joint.exit.as_ref(),
-                    )?
+                    || crate::joint::controller::fingerprint(&artifact.joint.exit.as_ref())?
+                        != crate::joint::controller::fingerprint(&current.joint.exit.as_ref())?
                     || artifact.model.modes.len() != current.model.modes.len()
                     || crate::joint::controller::fingerprint(
                         &artifact
@@ -4044,6 +4034,7 @@ impl State {
                 }
                 let received = refiltered.received.as_ref();
                 let sources = &refiltered.filtered_sources;
+                let joint_kernel_version = artifact.current_joint_kernel_version()?;
                 if refiltered.model_time != artifact.model_time(*now_ns)?
                     || refiltered
                         .batch_time
@@ -4062,6 +4053,12 @@ impl State {
                             || record.batches < refiltered.evidence_records
                             || record.flow_id.is_empty()
                             || record.support_projection.is_some_and(|p| p.validate().is_err())
+                            || record.operator_error.validate().is_err()
+                            || record
+                                .operator_error
+                                .kernel_version
+                                .as_deref()
+                                .is_some_and(|version| version != joint_kernel_version)
                     })
                     || sources.core_sequence != self.sequence
                     || sources.source_sequences != self.source_sequences
@@ -4150,9 +4147,7 @@ impl State {
                 }
                 self.check_delivered(received, *now_ns)?;
                 let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
-                if model_hash != &artifact.identity()?.1
-                    || *now_ns >= artifact.expires_ns
-                {
+                if model_hash != &artifact.identity()?.1 || *now_ns >= artifact.expires_ns {
                     return Err("observed prior model identity or expiry mismatch".into());
                 }
                 artifact.check_received(self, initial, received)?;
@@ -4247,13 +4242,44 @@ impl State {
                     .continuous
                     .as_ref()
                     .ok_or("statistical reactivation lacks installed artifact")?;
-                if retained.likelihood.as_ref().is_some_and(|record| record.support_projection.is_some())
-                    && likelihood.as_ref().is_none_or(|record| record.support_projection.is_none())
-                {
-                    return Err("statistical reactivation drops escaped posterior support".into());
+                let joint_kernel_version = artifact.current_joint_kernel_version()?;
+                if let Some(previous) = retained.likelihood.as_ref() {
+                    if previous
+                        .operator_error
+                        .kernel_version
+                        .as_deref()
+                        .is_some_and(|version| version != joint_kernel_version)
+                    {
+                        return Err("statistical reactivation changes joint kernel identity".into());
+                    }
+                    let current = likelihood
+                        .as_ref()
+                        .ok_or("statistical reactivation drops joint likelihood state")?;
+                    if current
+                        .operator_error
+                        .kernel_version
+                        .as_deref()
+                        .is_some_and(|version| version != joint_kernel_version)
+                    {
+                        return Err("statistical reactivation changes joint kernel identity".into());
+                    }
+                    if !current.operator_error.preserves(&previous.operator_error) {
+                        return Err(
+                            "statistical reactivation weakens joint operator error state".into(),
+                        );
+                    }
+                    if previous.support_projection.is_some() && current.support_projection.is_none()
+                    {
+                        return Err(
+                            "statistical reactivation drops escaped posterior support".into()
+                        );
+                    }
                 }
-                if let Some(projection) = likelihood.as_ref().and_then(|record| record.support_projection) {
-                    projection.validate()?;
+                if let Some(current) = likelihood.as_ref() {
+                    current.operator_error.validate()?;
+                    if let Some(projection) = current.support_projection {
+                        projection.validate()?;
+                    }
                 }
                 if retained.observation_interrupted {
                     return Err("statistical reactivation lacks complete history across an observation interruption".into());
@@ -5485,7 +5511,9 @@ fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
 fn unwire(state: Option<&State>, payload: &serde_json::Value) -> Result<Event> {
     for event in ["ContinuousDecision", "ContinuousAssessment"] {
         if let Some(body) = payload.get(event)
-            && body.get("proposal").is_some_and(|proposal| proposal.get("replay_version").is_none())
+            && body
+                .get("proposal")
+                .is_some_and(|proposal| proposal.get("replay_version").is_none())
         {
             return Err(format!(
                 "{event} uses unversioned proposal replay semantics; recovery is refused"
@@ -5762,18 +5790,15 @@ impl Engine {
                         Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
                             before.source_sequences.get(&frame.source)
                                 == after.source_sequences.get(&frame.source)
-                                && frame
-                                    .facts
-                                    .iter()
-                                    .any(|fact| match fact {
-                                        crate::input::Fact::OfficialMark(mark) => {
-                                            crate::learning::duplicate_mark_changes_labels(
-                                                &reconstructed,
-                                                mark,
-                                            )
-                                        }
-                                        _ => false,
-                                    })
+                                && frame.facts.iter().any(|fact| match fact {
+                                    crate::input::Fact::OfficialMark(mark) => {
+                                        crate::learning::duplicate_mark_changes_labels(
+                                            &reconstructed,
+                                            mark,
+                                        )
+                                    }
+                                    _ => false,
+                                })
                         }
                         _ => false,
                     };
@@ -6355,16 +6380,7 @@ impl Engine {
                         | crate::joint::qvi::Choice::Intervene(id) => id,
                         _ => return Err("resolved historical action has no active law".into()),
                     };
-                    let plan = match &candidate.execution {
-                        Some(execution) => match execution.instantiate(
-                            information.mode, id, information, &context,
-                            &candidate.binding.features, candidate.model.hidden_states - 1,
-                        )? {
-                            Some(plan) => plan,
-                            None => candidate.model.plan(information.mode, id)?,
-                        },
-                        None => candidate.model.plan(information.mode, id)?,
-                    };
+                    let plan = candidate.compile_action_plan(information.mode, id, information, &context)?;
                     if crate::joint::controller::fingerprint(&plan)?
                         != crate::joint::controller::fingerprint(&proposal.plan)? {
                         return Err("refilter changes a recorded action's commands, price, quantity or identity".into());
@@ -6372,6 +6388,7 @@ impl Engine {
                     // Condition on the actual action, never re-optimize it.
                     context.orders = after.orders.clone();
                     context.commands = after.commands.clone();
+                    context.clock_ns = proposal.now_ns;
                     if context.continuous_joint.is_none() {
                         return Err("own-action migration requires joint order state".into());
                     }
@@ -6867,15 +6884,14 @@ impl Engine {
         // Keep the committed account fact even if the evidence outbox is
         // exhausted. A separate durable halt makes any omitted learning
         // records explicit and stops new risk while protection can continue.
-        let records =
-            crate::learning::records_remembering(
-                &self.state,
-                &event,
-                &next,
-                &mut self.markouts,
-                sequence,
-                Some(&mut self.predictor),
-            );
+        let records = crate::learning::records_remembering(
+            &self.state,
+            &event,
+            &next,
+            &mut self.markouts,
+            sequence,
+            Some(&mut self.predictor),
+        );
         let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
         let evidence_gap =
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
@@ -7715,7 +7731,6 @@ mod learning_tests;
 #[cfg(test)]
 mod wire_tests {
     use super::*;
-
 
     use crate::{facts, input::Fact, input::Frame};
 

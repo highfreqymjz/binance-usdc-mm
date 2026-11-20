@@ -2,7 +2,6 @@
 //! Local hidden queue/execution states are integrated before maximizing.
 //! Posterior probabilities are continuous coordinates; a mark updates the entire joint law.
 use super::{
-    control::Plan,
     controller::Identity,
     qvi::{self, Flow, Jump, State},
 };
@@ -16,13 +15,13 @@ pub use gaussian::BranchCovariance;
 mod path_risk;
 mod posterior;
 use posterior::{JointBranchMeasure, compact_joint_branches};
-mod theta;
 pub(crate) mod projection;
-pub use projection::JointSupportProjection;
+mod theta;
+pub use projection::{JointOperatorError, JointSupportProjection};
 mod unnotified;
-pub use unnotified::UnnotifiedPublic;
 pub use theta::ThetaMeasure;
 use theta::positive_product;
+pub use unnotified::UnnotifiedPublic;
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -80,8 +79,12 @@ impl Affine {
     pub(super) fn own_axis_slope(&self, axis: usize) -> Option<f64> {
         let slope = *self.coefficients.get(axis)?;
         (self.nonlinear.is_empty()
-            && self.coefficients.iter().enumerate().all(|(a, c)| a == axis || *c == 0.0))
-            .then_some(slope)
+            && self
+                .coefficients
+                .iter()
+                .enumerate()
+                .all(|(a, c)| a == axis || *c == 0.0))
+        .then_some(slope)
     }
     /// Increment of coordinate `axis` over `dt` under this drift field. A
     /// drift that is affine in its own axis only, x' = b + c·x (Hawkes memory
@@ -300,7 +303,6 @@ pub struct FlowSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<ScheduledLaw>,
     pub id: String,
-    pub plan: Plan,
     /// Hidden transitions with no observable event. Diagonal is ignored and
     /// rebuilt as minus off-diagonal sum.
     pub hidden_rates: Vec<Vec<Affine>>,
@@ -325,7 +327,6 @@ pub struct FactorSpec {
 #[serde(deny_unknown_fields)]
 pub struct InterventionSpec {
     pub id: String,
-    pub plan: Plan,
     /// Observable command submission, not a latent effectiveness/ACK event.
     pub reset: Reset,
     pub wealth: Affine,
@@ -726,13 +727,6 @@ impl Model {
                 {
                     return Err("invalid joint flow structure".into());
                 }
-                flow.plan.validate()?;
-                if !flow.plan.commands.is_empty() {
-                    return Err(
-                        "command submission must use the resource-decreasing intervention operator"
-                            .into(),
-                    );
-                }
                 if flow.scheduled.as_ref().is_some_and(|s| {
                     !s.interval.is_finite()
                         || s.interval <= 0.0
@@ -786,7 +780,6 @@ impl Model {
                 {
                     return Err("intervention resource cycle".into());
                 }
-                intervention.plan.validate()?;
             }
         }
         Ok(())
@@ -1044,20 +1037,6 @@ impl Model {
             wealth_change: wealth / rate,
         }))
     }
-    pub fn plan(&self, mode: usize, id: &str) -> Result<Plan> {
-        let mode = self.modes.get(mode).ok_or("unknown control mode")?;
-        mode.flows
-            .iter()
-            .find(|f| f.id == id)
-            .map(|f| f.plan.clone())
-            .or_else(|| {
-                mode.interventions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .map(|f| f.plan.clone())
-            })
-            .ok_or_else(|| "unknown QVI action".into())
-    }
 }
 impl Model {
     pub(crate) fn version(&self) -> Result<String> {
@@ -1201,7 +1180,6 @@ impl Model {
             .collect()
     }
 }
-
 
 /// Populate exponential memory decay and mark excitation using the same
 /// Parameters/Memory convention as inference, likelihood fitting and rollout.
@@ -1677,7 +1655,6 @@ mod hawkes_basis_tests {
                 flows: vec![FlowSpec {
                     scheduled: None,
                     id: "wait".into(),
-                    plan: Plan::default(),
                     hidden_rates: vec![
                         vec![constant(0.0), constant(0.4)],
                         vec![constant(0.6), constant(0.0)],
@@ -1964,17 +1941,28 @@ pub struct SweepQuantity {
 }
 impl SweepQuantity {
     fn likelihood(self, law: &JointLaw, trade: &crate::facts::PublicTrade) -> Result<f64> {
-        if trade.side != self.side || trade.quantity % law.lot_atoms != 0 { return Ok(0.0); }
+        if trade.side != self.side || trade.quantity % law.lot_atoms != 0 {
+            return Ok(0.0);
+        }
         let q = trade.quantity / law.lot_atoms;
-        if q < self.lower || self.upper.is_some_and(|hi| q > hi) { return Ok(0.0); }
+        if q < self.lower || self.upper.is_some_and(|hi| q > hi) {
+            return Ok(0.0);
+        }
         self.conditional_mass(law, q, Some(q))
     }
     fn conditional_mass(self, law: &JointLaw, lo: i64, hi: Option<i64>) -> Result<f64> {
-        if lo == self.lower && hi == self.upper { return Ok(1.0); }
-        let marks = law.sweep_marks.get(self.channel).ok_or("missing physical sweep law")?;
+        if lo == self.lower && hi == self.upper {
+            return Ok(1.0);
+        }
+        let marks = law
+            .sweep_marks
+            .get(self.channel)
+            .ok_or("missing physical sweep law")?;
         let point = marks.quantity_interval_mass(0, lo, hi)?;
         let total = marks.quantity_interval_mass(0, self.lower, self.upper)?;
-        if total <= 0.0 { return Err("empty released sweep interval".into()); }
+        if total <= 0.0 {
+            return Err("empty released sweep interval".into());
+        }
         Ok((point / total).min(1.0))
     }
 }
@@ -1999,6 +1987,8 @@ pub struct PhysicalEventBinding {
     pub priority_guard: Vec<usize>,
     pub price_guard: Vec<JointPriceGuard>,
 }
+pub const JOINT_LAW_SCHEMA: u32 = 7;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointLaw {
@@ -2008,6 +1998,10 @@ pub struct JointLaw {
     #[serde(deserialize_with = "required_joint_option")]
     pub path_risk: Option<crate::risk::PathRiskContract>,
     pub lot_atoms: i64,
+    /// Observed conservative request units. Every locally prepared command
+    /// consumes a unit in both the known state and the hidden branches.
+    #[serde(deserialize_with = "required_joint_option")]
+    pub request_headroom_axis: Option<usize>,
     pub catalog: Vec<super::parametric::CatalogMode>,
     pub other_events: Vec<JointOtherBinding>,
     pub interventions: Vec<JointInterventionBinding>,
@@ -2031,10 +2025,9 @@ pub struct JointLaw {
 pub struct JointLawCache {
     /// Address of the model this law instance was fully validated against.
     validated: std::sync::OnceLock<usize>,
-    /// Physical event indices by source mode, in law order.
-    mode_events: std::sync::OnceLock<Vec<Vec<usize>>>,
     /// Anonymous public labels in the immutable receipt contract.
-    anonymous_public_labels: std::sync::OnceLock<std::collections::BTreeSet<(String, Option<SweepQuantity>)>>,
+    anonymous_public_labels:
+        std::sync::OnceLock<std::collections::BTreeSet<(String, Option<SweepQuantity>)>>,
     /// Whether `catalog` equals the execution catalog's own modes at `lot`.
     catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
 }
@@ -2284,8 +2277,10 @@ pub struct JointTransition {
     pub posterior: JointPosterior,
     pub log_likelihood: f64,
     pub expected_wealth: f64,
-    /// Numerical convergence diagnostics are not certified operator bounds.
-    pub error: Option<f64>,
+    /// Structured filtering/operator error. Unknown components remain
+    /// `None` and cannot authorize new risk.
+    #[serde(default)]
+    pub operator_error: JointOperatorError,
     /// Escaped grid support of this conditioning result.
     #[serde(deserialize_with = "required_joint_option")]
     pub support_projection: Option<JointSupportProjection>,
@@ -2293,22 +2288,10 @@ pub struct JointTransition {
 impl JointLaw {
     /// Physical events whose source mode is `mode`, with their law index.
     pub fn events_of(&self, mode: usize) -> impl Iterator<Item = (usize, &PhysicalEventBinding)> {
-        let index = self.cache.mode_events.get_or_init(|| {
-            let mut index: Vec<Vec<usize>> = Vec::new();
-            for (event, binding) in self.events.iter().enumerate() {
-                if binding.mode >= index.len() {
-                    index.resize(binding.mode + 1, Vec::new());
-                }
-                index[binding.mode].push(event);
-            }
-            index
-        });
-        index
-            .get(mode)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.events
             .iter()
-            .map(|event| (*event, &self.events[*event]))
+            .enumerate()
+            .filter(move |(_, binding)| binding.mode == mode)
     }
     /// Whether this law's materialized `catalog` equals `execution`'s modes
     /// at `lot`, computed once per (law instance, catalog instance, lot).
@@ -2341,8 +2324,17 @@ impl JointLaw {
         if let Some(contract) = &self.path_risk {
             contract.validate()?;
         }
-        for marks in &self.sweep_marks { marks.validate()?; }
-        if self.schema != 6 || !self.maximum_sweep_jump_error.is_finite() || self.maximum_sweep_jump_error <= 0.0
+        for marks in &self.sweep_marks {
+            marks.validate()?;
+        }
+        if self.schema != JOINT_LAW_SCHEMA
+            || self.request_headroom_axis.is_some_and(|axis| {
+                axis < model.hidden_states.saturating_sub(1)
+                    || axis >= model.dimension
+                    || model.risk_budgets.iter().any(|budget| budget.axis == axis)
+            })
+            || !self.maximum_sweep_jump_error.is_finite()
+            || self.maximum_sweep_jump_error <= 0.0
             || model.hidden_states == 0
             || self.lot_atoms <= 0
             || self.catalog.len() != model.modes.len()
@@ -2447,9 +2439,15 @@ impl JointLaw {
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.events {
             if let Some(sweep) = e.sweep {
-                let marks = self.sweep_marks.get(sweep.channel).ok_or("physical sweep law absent")?;
-                if !matches!(sweep.side, -1 | 1) || e.public_label.is_none() || e.completion.is_some()
-                    || marks.quantity_interval_mass(0, sweep.lower, sweep.upper)? <= 0.0 {
+                let marks = self
+                    .sweep_marks
+                    .get(sweep.channel)
+                    .ok_or("physical sweep law absent")?;
+                if !matches!(sweep.side, -1 | 1)
+                    || e.public_label.is_none()
+                    || e.completion.is_some()
+                    || marks.quantity_interval_mass(0, sweep.lower, sweep.upper)? <= 0.0
+                {
                     return Err("invalid physical sweep receipt law".into());
                 }
             }
@@ -2472,29 +2470,74 @@ impl JointLaw {
                     if row.intercept != 0.0 || row.coefficients.iter().any(|v| *v != 0.0) {
                         return Err("sweep rate has independent additive component".into());
                     }
-                    if row.nonlinear.is_empty() { continue; }
-                    let [Nonlinear::HawkesMark { weight, parameters, channel, memory_axes, mark: None, context, .. }] = row.nonlinear.as_slice() else {
-                        return Err("sweep receipt requires the same integrated physical Hawkes row".into());
+                    if row.nonlinear.is_empty() {
+                        continue;
+                    }
+                    let [
+                        Nonlinear::HawkesMark {
+                            weight,
+                            parameters,
+                            channel,
+                            memory_axes,
+                            mark: None,
+                            context,
+                            ..
+                        },
+                    ] = row.nonlinear.as_slice()
+                    else {
+                        return Err(
+                            "sweep receipt requires the same integrated physical Hawkes row".into(),
+                        );
                     };
-                    let source = parameters.channels.get(*channel).ok_or("missing sweep channel")?;
-                    let kind = if sweep.side > 0 { super::hawkes::EventKind::ConsumeAsk } else { super::hawkes::EventKind::ConsumeBid };
-                    if *weight != mass || *channel != sweep.channel || source.marks != *marks
-                        || source.kind != kind || context.bounds.iter().any(Option::is_some) {
+                    let source = parameters
+                        .channels
+                        .get(*channel)
+                        .ok_or("missing sweep channel")?;
+                    let kind = if sweep.side > 0 {
+                        super::hawkes::EventKind::ConsumeAsk
+                    } else {
+                        super::hawkes::EventKind::ConsumeBid
+                    };
+                    if *weight != mass
+                        || *channel != sweep.channel
+                        || source.marks != *marks
+                        || source.kind != kind
+                        || context.bounds.iter().any(Option::is_some)
+                    {
                         return Err("sweep quantity law differs from physical row".into());
                     }
-                    let axes = memory_axes.get(*channel).ok_or("missing sweep memory axes")?;
-                    if axes.len() != parameters.beta.len() { return Err("sweep memory basis mismatch".into()); }
+                    let axes = memory_axes
+                        .get(*channel)
+                        .ok_or("missing sweep memory axes")?;
+                    if axes.len() != parameters.beta.len() {
+                        return Err("sweep memory basis mismatch".into());
+                    }
                     for (&axis, &beta) in axes.iter().zip(&parameters.beta) {
-                        let shift = *mark.reset.shift.get(axis).ok_or("missing sweep memory reset")?;
+                        let shift = *mark
+                            .reset
+                            .shift
+                            .get(axis)
+                            .ok_or("missing sweep memory reset")?;
                         if mark.reset.scale.get(axis) != Some(&1.0)
-                            || mark.reset.couplings.get(axis).is_some_and(|row| row.iter().any(|x| *x != 0.0))
-                            || source.excitation_error(sweep.lower, sweep.upper, beta, shift)? > self.maximum_sweep_jump_error {
-                            return Err("compiled physical sweep exceeds its memory increment error bound".into());
+                            || mark
+                                .reset
+                                .couplings
+                                .get(axis)
+                                .is_some_and(|row| row.iter().any(|x| *x != 0.0))
+                            || source.excitation_error(sweep.lower, sweep.upper, beta, shift)?
+                                > self.maximum_sweep_jump_error
+                        {
+                            return Err(
+                                "compiled physical sweep exceeds its memory increment error bound"
+                                    .into(),
+                            );
                         }
                     }
                     supported = true;
                 }
-                if !supported { return Err("sweep receipt has no physical source".into()); }
+                if !supported {
+                    return Err("sweep receipt has no physical source".into());
+                }
             }
             transport(e.mode, mark.reset.mode, &e.destination_slots)?;
             self.command_transport(e.mode, mark.reset.mode, &e.destination_commands)?;
@@ -2940,9 +2983,6 @@ impl Model {
             b.validate_unnotified(law)?;
             if let Some(covariance) = &b.covariance {
                 covariance.validate(self.hidden_states - 1, self.dimension)?;
-                if law.path_risk.is_some() {
-                    return Err("Gaussian joint branch under a path-risk contract".into());
-                }
             }
             if b.pending.len() > law.maximum_pending {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
@@ -2984,11 +3024,12 @@ impl Model {
                     || !pending.occurred_at.is_finite()
                     || pending.occurred_at > p.time
                     || pending.public_received && pending.public_lost
-                    || pending
-                        .public_range
-                        .is_some_and(|(first, last)| !pending.public_received || first > last
+                    || pending.public_range.is_some_and(|(first, last)| {
+                        !pending.public_received
+                            || first > last
                             || !print_endpoints.insert(first)
-                            || last != first && !print_endpoints.insert(last))
+                            || last != first && !print_endpoints.insert(last)
+                    })
                     || pending.fills.iter().any(|f| {
                         f.quantity_atoms <= 0
                             || f.delivered_atoms < 0
@@ -3098,7 +3139,12 @@ impl Model {
                         validate_fill_record(record)?;
                         if fill.order.key != JointOrderIdentity::Canonical(record.order.clone())
                             || pending_fill_price(fill)? != Some(record.price_atoms)
-                            || !b.possible_fill_owner(law, index, record.trade_id, b.print_owner(record.trade_id))
+                            || !b.possible_fill_owner(
+                                law,
+                                index,
+                                record.trade_id,
+                                b.print_owner(record.trade_id),
+                            )
                             || !branch_records.insert((record.order.clone(), record.trade_id))
                         {
                             return Err("conflicting joint pending fill identity".into());
@@ -3434,7 +3480,12 @@ impl Model {
     fn joint_hazard(&self, law: &JointLaw, b: &JointBranch, flow: &str, i: usize) -> Result<f64> {
         // Mesh selection can pass a mixture; the row being bounded is the
         // one actually propagated at delta-i, not its mean diagnostic prefix.
-        if b.theta.masses.iter().enumerate().any(|(j, m)| j != i && *m > 0.0) {
+        if b.theta
+            .masses
+            .iter()
+            .enumerate()
+            .any(|(j, m)| j != i && *m > 0.0)
+        {
             let point = self.joint_point(b, i, b.mass)?;
             return self.joint_hazard(law, &point, flow, i);
         }
@@ -3851,7 +3902,7 @@ fn nonnegative_joint(value: f64) -> Result<f64> {
         Ok(value)
     }
 }
-fn joint_wealth(p: &JointPosterior) -> f64 {
+pub(super) fn joint_wealth(p: &JointPosterior) -> f64 {
     p.branches.iter().map(|b| b.mass * b.accrued_wealth).sum()
 }
 fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
@@ -3913,14 +3964,7 @@ impl Model {
         dt: f64,
         end: f64,
     ) -> Result<JointPosterior> {
-        self.joint_silent_step_with(
-            law,
-            prior,
-            flow,
-            dt,
-            end,
-            ContinuousLeg::Advance,
-        )
+        self.joint_silent_step_with(law, prior, flow, dt, end, ContinuousLeg::Advance)
     }
     pub(super) fn joint_silent_step_with(
         &self,
@@ -3931,8 +3975,7 @@ impl Model {
         end: f64,
         leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches)
-            .at_stage("silence", end);
+        let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("silence", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, true, leg, &mut measure)?;
         let mut result = prior.with_branches(measure.into_branches());
         result.time = end;
@@ -4046,7 +4089,9 @@ impl Model {
                         bounded,
                     )?
                 };
-                let mut emit = |next: JointBranch, birth: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
+                let mut emit = |next: JointBranch,
+                                birth: Option<(&str, Option<SweepQuantity>)>|
+                 -> Result<()> {
                     if next.pending.len() > law.maximum_pending {
                         return measure.escape(qvi::cell_enclosure::Interval::point(next.mass));
                     }
@@ -4193,7 +4238,10 @@ impl Model {
                     }
                 }
                 for mark in &f.observations {
-                    if law.events_of(source.state.mode).any(|(_, e)| e.flow == flow && e.label == mark.label) {
+                    if law
+                        .events_of(source.state.mode)
+                        .any(|(_, e)| e.flow == flow && e.label == mark.label)
+                    {
                         continue;
                     }
                     self.immediate_mark_row(law, flow, &source, &advanced, i, mark, dt, |next| {
@@ -4288,7 +4336,7 @@ impl Model {
             posterior,
             log_likelihood,
             expected_wealth,
-            error: None,
+            operator_error: JointOperatorError::from_projection(None),
             support_projection: None,
         })
     }
@@ -4305,17 +4353,24 @@ fn is_print_endpoint(id: u64, (first, last): (u64, u64)) -> bool {
 impl JointBranch {
     fn print_owner(&self, id: u64) -> Option<usize> {
         self.pending.iter().position(|p| {
-            p.public_range.is_some_and(|range| is_print_endpoint(id, range))
+            p.public_range
+                .is_some_and(|range| is_print_endpoint(id, range))
         })
     }
 
     fn possible_fill_owner(
-        &self, law: &JointLaw, index: usize, id: u64, owner: Option<usize>,
+        &self,
+        law: &JointLaw,
+        index: usize,
+        id: u64,
+        owner: Option<usize>,
     ) -> bool {
         let pending = &self.pending[index];
         law.events[pending.event].public_label.is_none()
             || (owner.is_none_or(|k| k == index)
-                && pending.public_range.is_none_or(|(first, last)| first <= id && id <= last))
+                && pending
+                    .public_range
+                    .is_none_or(|(first, last)| first <= id && id <= last))
     }
 }
 
@@ -4336,9 +4391,11 @@ impl Model {
                     continue;
                 }
                 let mut owners = branch.pending.iter().enumerate().filter(|(_, p)| {
-                    law.events[p.event].public_label.is_some() && p.fills.iter()
-                        .flat_map(|f| f.deliveries.iter().chain(&f.reconciliations))
-                        .any(|leg| is_print_endpoint(leg.trade_id, range))
+                    law.events[p.event].public_label.is_some()
+                        && p.fills
+                            .iter()
+                            .flat_map(|f| f.deliveries.iter().chain(&f.reconciliations))
+                            .any(|leg| is_print_endpoint(leg.trade_id, range))
                 });
                 let required = owners.next().map(|(k, _)| k);
                 if owners.next().is_some() {
@@ -4349,14 +4406,20 @@ impl Model {
                 required
             };
             // Receipt decrements the count and size-biases the joint atoms.
-            let start = branch.unnotified.partition_point(|item| item.label.as_str() < label);
+            let start = branch
+                .unnotified
+                .partition_point(|item| item.label.as_str() < label);
             for (index, item) in branch.unnotified.iter().enumerate().skip(start) {
-                if required.is_some() || item.label != label { break; }
+                if required.is_some() || item.label != label {
+                    break;
+                }
                 let likelihood = match item.sweep {
                     Some(sweep) => sweep.likelihood(law, trade)?,
                     None => return Err("exact aggregate quantity lacks anonymous mark law".into()),
                 };
-                if likelihood == 0.0 { continue; }
+                if likelihood == 0.0 {
+                    continue;
+                }
                 let mut arrived = branch.clone();
                 let count = arrived.remove_public_receipt(index);
                 let weights: Vec<_> = law
@@ -4364,7 +4427,10 @@ impl Model {
                     .hypotheses
                     .iter()
                     .map(|p| {
-                        positive_product(positive_product(p.public_rates[0], f64::from(count))?, likelihood)
+                        positive_product(
+                            positive_product(p.public_rates[0], f64::from(count))?,
+                            likelihood,
+                        )
                     })
                     .collect::<Result<_>>()?;
                 if let Some(next) = self.joint_reweight(&arrived, &weights)? {
@@ -4383,7 +4449,9 @@ impl Model {
                 // are a subset of that print, not independent market volume.
                 let mut remaining = trade.quantity;
                 let mut compatible = true;
-                let taker = law.events[pending.event].completion.as_ref()
+                let taker = law.events[pending.event]
+                    .completion
+                    .as_ref()
                     .is_some_and(|c| matches!(c.kind, CommandCompletionKind::Reduce));
                 let mut unknown_price = false;
                 for fill in &pending.fills {
@@ -4392,29 +4460,51 @@ impl Model {
                     if fill.order.side != (if taker { trade.side } else { -trade.side })
                         || fill.quantity_atoms > remaining
                         || price.is_some_and(|price| price != trade.price)
-                        || fill.deliveries.iter().chain(&fill.reconciliations)
-                            .any(|d| d.trade_id < range.0 || d.trade_id > range.1 || d.price_atoms != trade.price)
+                        || fill
+                            .deliveries
+                            .iter()
+                            .chain(&fill.reconciliations)
+                            .any(|d| {
+                                d.trade_id < range.0
+                                    || d.trade_id > range.1
+                                    || d.price_atoms != trade.price
+                            })
                     {
                         compatible = false;
                         break;
                     }
                     remaining -= fill.quantity_atoms;
                 }
-                if !compatible { continue; }
-                if !law.delivery.hypotheses.iter().zip(&branch.theta.masses)
-                    .any(|(p, mass)| *mass > 0.0 && p.public_rates[pending.phase] > 0.0) { continue; }
+                if !compatible {
+                    continue;
+                }
+                if !law
+                    .delivery
+                    .hypotheses
+                    .iter()
+                    .zip(&branch.theta.masses)
+                    .any(|(p, mass)| *mass > 0.0 && p.public_rates[pending.phase] > 0.0)
+                {
+                    continue;
+                }
                 let likelihood = match law.events[pending.event].sweep {
                     Some(sweep) => sweep.likelihood(law, trade)?,
                     None => return Err("exact aggregate quantity lacks execution mark law".into()),
                 };
-                if likelihood == 0.0 { continue; }
+                if likelihood == 0.0 {
+                    continue;
+                }
                 // A planned order has no canonical limit. Do not discard its mass or
                 // silently score a real payload whose price cannot be conditioned.
                 if unknown_price {
                     return Err("public trade likelihood requires a bound execution price".into());
                 }
-                let weights = law.delivery.hypotheses.iter().map(|p|
-                    positive_product(p.public_rates[pending.phase], likelihood)).collect::<Result<Vec<_>>>()?;
+                let weights = law
+                    .delivery
+                    .hypotheses
+                    .iter()
+                    .map(|p| positive_product(p.public_rates[pending.phase], likelihood))
+                    .collect::<Result<Vec<_>>>()?;
                 if let Some(mut next) = self.joint_reweight(branch, &weights)? {
                     next.pending[k].public_received = true;
                     next.pending[k].public_range = Some(range);
@@ -4442,7 +4532,9 @@ impl Model {
         for branch in &prior.branches {
             let owner = branch.print_owner(leg.trade_id);
             for (k, pending) in branch.pending.iter().enumerate() {
-                if !branch.possible_fill_owner(law, k, leg.trade_id, owner) || pending.fills.is_empty() {
+                if !branch.possible_fill_owner(law, k, leg.trade_id, owner)
+                    || pending.fills.is_empty()
+                {
                     continue;
                 }
                 if pending.public_received
@@ -4730,7 +4822,7 @@ impl Model {
                     posterior: prior.clone(),
                     log_likelihood: 0.0,
                     expected_wealth: joint_wealth(prior),
-                    error: None,
+                    operator_error: JointOperatorError::from_projection(None),
                     support_projection: None,
                 });
             }
@@ -4770,7 +4862,7 @@ impl Model {
                 expected_wealth: joint_wealth(&posterior),
                 posterior,
                 log_likelihood: 0.0,
-                error: None,
+                operator_error: JointOperatorError::from_projection(None),
                 support_projection: None,
             });
         }
@@ -4803,20 +4895,35 @@ impl Model {
             }
             JointObservation::Public { .. } | JointObservation::Other { .. } => {
                 let bounded = matches!(projection_mode, projection::ProjectionMode::Bounded(_));
-                let mut measure = bounded.then(|| JointBranchMeasure::new(law.maximum_branches).retain_bounded());
+                let mut measure =
+                    bounded.then(|| JointBranchMeasure::new(law.maximum_branches).retain_bounded());
                 let mut branches = Vec::new();
                 let mut emit = |branch| match &mut measure {
                     Some(measure) => measure.insert(branch),
-                    None => { branches.push(branch); Ok(()) }
+                    None => {
+                        branches.push(branch);
+                        Ok(())
+                    }
                 };
-                if let JointObservation::Public { identity, label, trade } = observation {
+                if let JointObservation::Public {
+                    identity,
+                    label,
+                    trade,
+                } = observation
+                {
                     if identity.receive_ns != trade.receive_ns {
                         return Err("aggregate trade and receipt clock differ".into());
                     }
                     self.joint_public_emission(law, posterior, label, trade, emit)?;
                 } else if let JointObservation::Other { label, .. } = observation {
                     for branch in &posterior.branches {
-                        self.immediate_emissions(law, branch, flow, Some((label, reset_payload)), |_, next| emit(next))?;
+                        self.immediate_emissions(
+                            law,
+                            branch,
+                            flow,
+                            Some((label, reset_payload)),
+                            |_, next| emit(next),
+                        )?;
                     }
                 }
                 if let Some(measure) = measure {
@@ -4829,10 +4936,16 @@ impl Model {
                         if branches.is_empty() {
                             return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
                         }
-                        let upper = if projection.is_complete() { None } else {
+                        let upper = if projection.is_complete() {
+                            None
+                        } else {
                             projection.observation_upper(self, law, flow, observation)?
                         };
-                        projection.reweight(upper, escaped, evolution::represented_mass(&branches)?)?;
+                        projection.reweight(
+                            upper,
+                            escaped,
+                            evolution::represented_mass(&branches)?,
+                        )?;
                     }
                 }
                 posterior.branches = branches;
@@ -4965,6 +5078,8 @@ impl Model {
         let mut transition = finish(transition)?;
         self.validate_joint(law, &transition.posterior)?;
         transition.expected_wealth = joint_wealth(&transition.posterior);
+        transition.operator_error =
+            JointOperatorError::from_projection(transition.support_projection);
         Ok(transition)
     }
 }
@@ -5463,7 +5578,8 @@ impl JointMarkWealth {
     }
 }
 
-type QuantityCells = std::collections::BTreeMap<(String, i8), (usize, std::collections::BTreeSet<i64>)>;
+type QuantityCells =
+    std::collections::BTreeMap<(String, i8), (usize, std::collections::BTreeSet<i64>)>;
 
 /// Dynamic programming on the observable joint posterior. Hidden physical
 /// paths with the same observation are summed BEFORE the next maximization.
@@ -5567,6 +5683,12 @@ impl JointGeneratorOnPotential for JointKernel<'_> {
             residual_rate: potential_rate.add(reward_rate)?,
         }))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffusionMode {
+    Gaussian,
+    Cubature,
 }
 
 impl JointKernel<'_> {
@@ -5717,7 +5839,7 @@ impl JointKernel<'_> {
                 Err(reason) if reason == AMBIGUOUS_OTHER_PROJECTION => return Ok(None),
                 Err(reason) => return Err(reason),
             }
-            self.refresh_known_quote_edges(state, &mut next)?;
+            self.refresh_known_quote_edges(&mut next)?;
             let physical = &next.branches[0];
             if next.known_coordinates != physical.state.coordinates
                 || next.known_mode != physical.state.mode
@@ -5749,8 +5871,7 @@ impl JointKernel<'_> {
         // The discrete physical row excludes anonymous delivery clocks.
         // Check coverage before appending those receipt edges.
         if !total_rate.is_finite()
-            || total_rate
-                != self.model.joint_hazard(self.law, branch, flow, 0)?
+            || total_rate != self.model.joint_hazard(self.law, branch, flow, 0)?
         {
             return Ok(None);
         }
@@ -5760,18 +5881,23 @@ impl JointKernel<'_> {
                 // A receipt identifies the removed count only if competing
                 // rows have disjoint observable support. Otherwise the post-
                 // receipt state is a mixture, outside this point CTMC row.
-                let Some(mark) = receipt.sweep else { return Ok(None) };
+                let Some(mark) = receipt.sweep else {
+                    return Ok(None);
+                };
                 if branch.unnotified[..index].iter().any(|other| {
-                    other.label == receipt.label && other.sweep.is_none_or(|r| {
-                        r.side == mark.side && r.upper.is_none_or(|hi| hi >= mark.lower)
-                            && mark.upper.is_none_or(|hi| hi >= r.lower)
-                    })
-                }) { return Ok(None); }
+                    other.label == receipt.label
+                        && other.sweep.is_none_or(|r| {
+                            r.side == mark.side
+                                && r.upper.is_none_or(|hi| hi >= mark.lower)
+                                && mark.upper.is_none_or(|hi| hi >= r.lower)
+                        })
+                }) {
+                    return Ok(None);
+                }
                 let mut next = state.clone();
                 let count = next.branches[0].remove_public_receipt(index);
-                let rate = Interval::point(public_rate)
-                    .mul(Interval::point(f64::from(count)))?;
-                self.refresh_known_quote_edges(state, &mut next)?;
+                let rate = Interval::point(public_rate).mul(Interval::point(f64::from(count)))?;
+                self.refresh_known_quote_edges(&mut next)?;
                 if next.known_coordinates != next.branches[0].state.coordinates {
                     return Ok(None);
                 }
@@ -5809,19 +5935,11 @@ impl JointKernel<'_> {
         serde_json::to_string(&value).map_err(|e| e.to_string())
     }
 
-    /// Refresh only the known projection, using observed market prices and
-    /// the prior known submitted price. A hidden fill cannot change this anchor.
-    fn refresh_known_quote_edges(
-        &self,
-        before: &JointPosterior,
-        after: &mut JointPosterior,
-    ) -> Result<()> {
+    /// Refresh the known edge from observed market prices and the frozen
+    /// submitted price carried by the known catalog transport. A hidden fill
+    /// cannot change this anchor.
+    pub(super) fn refresh_known_quote_edges(&self, after: &mut JointPosterior) -> Result<()> {
         use super::parametric::SideState;
-        let previous = self
-            .law
-            .catalog
-            .get(before.known_mode)
-            .ok_or("known quote source absent")?;
         let current = self
             .law
             .catalog
@@ -5845,31 +5963,12 @@ impl JointKernel<'_> {
                 if let Some(price) = order.price_atoms {
                     price as f64 / map.price_atoms_per_tick as f64
                 } else {
-                    let previous_live: Vec<_> = previous
-                        .sides
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (side, state))| {
-                            *side == map.side && matches!(state, SideState::Order { .. })
-                        })
-                        .collect();
-                    let rank = previous_live
-                        .iter()
-                        .position(|(slot, _)| {
-                            before
-                                .known_order_keys
-                                .get(*slot)
-                                .and_then(|key| key.as_ref())
-                                .is_some_and(|key| key.key == order.key)
-                        })
-                        .ok_or("planned quote lacks a prior known price anchor")?;
-                    let previous_slot = previous_live[rank].0;
                     self.law
                         .order_price_fields
-                        .get(before.known_mode)
-                        .and_then(|row| row.get(previous_slot))
-                        .ok_or("planned quote lacks absolute submitted price field")?
-                        .at(&before.known_coordinates)?
+                        .get(after.known_mode)
+                        .and_then(|row| row.get(*slot))
+                        .ok_or("planned quote lacks a frozen destination price field")?
+                        .at(&after.known_coordinates)?
                 }
             } else {
                 after.known_coordinates[map.best_price_axis]
@@ -5911,22 +6010,34 @@ impl JointKernel<'_> {
         let mut cells = QuantityCells::default();
         let mut register = |label: &str, sweep: Option<SweepQuantity>| -> Result<()> {
             let Some(sweep) = sweep else { return Ok(()) };
-            let (channel, cuts) = cells.entry((label.to_owned(), sweep.side))
+            let (channel, cuts) = cells
+                .entry((label.to_owned(), sweep.side))
                 .or_insert_with(|| (sweep.channel, std::collections::BTreeSet::new()));
-            if *channel != sweep.channel { return Err("public quantity partition mixes mark laws".into()); }
+            if *channel != sweep.channel {
+                return Err("public quantity partition mixes mark laws".into());
+            }
             cuts.insert(sweep.lower);
-            if let Some(hi) = sweep.upper { cuts.insert(hi.checked_add(1).ok_or("quantity partition endpoint overflow")?); }
+            if let Some(hi) = sweep.upper {
+                cuts.insert(
+                    hi.checked_add(1)
+                        .ok_or("quantity partition endpoint overflow")?,
+                );
+            }
             if cuts.len().saturating_sub(1) > self.law.maximum_observations {
                 return Err(qvi::COMPUTE_DEADLINE.into());
             }
             Ok(())
         };
         for branch in &state.branches {
-            for item in &branch.unnotified { register(&item.label, item.sweep)?; }
+            for item in &branch.unnotified {
+                register(&item.label, item.sweep)?;
+            }
             for pending in &branch.pending {
                 if !pending.public_received && !pending.public_lost {
                     let event = &self.law.events[pending.event];
-                    if let Some(label) = &event.public_label { register(label, event.sweep)?; }
+                    if let Some(label) = &event.public_label {
+                        register(label, event.sweep)?;
+                    }
                 }
             }
         }
@@ -5945,28 +6056,50 @@ impl JointKernel<'_> {
             std::collections::BTreeMap::new();
         let cells = self.predictive_quantity_cells(state)?;
         let public = |groups: &mut std::collections::BTreeMap<String, Vec<JointBranch>>,
-                      label: &str, sweep: Option<SweepQuantity>, next: JointBranch| -> Result<()> {
+                      label: &str,
+                      sweep: Option<SweepQuantity>,
+                      next: JointBranch|
+         -> Result<()> {
             let sweep = sweep.ok_or("predicted public quantity lacks a physical mark law")?;
-            let (_, cuts) = cells.get(&(label.to_owned(), sweep.side)).ok_or("public quantity partition absent")?;
-            let key = |lo, hi| serde_json::to_string(&("public-quantity", label, sweep.side, lo, hi))
-                .map_err(|e| e.to_string());
+            let (_, cuts) = cells
+                .get(&(label.to_owned(), sweep.side))
+                .ok_or("public quantity partition absent")?;
+            let key = |lo, hi| {
+                serde_json::to_string(&("public-quantity", label, sweep.side, lo, hi))
+                    .map_err(|e| e.to_string())
+            };
             let mut bounds = cuts.range(sweep.lower..).copied().peekable();
             // No competing boundary inside I: the quantity contributes no
             // additional discrimination. Move the sole successor unchanged.
-            if bounds.clone().nth(1).is_none_or(|b| sweep.upper.is_some_and(|hi| b > hi)) {
-                groups.entry(key(sweep.lower, sweep.upper)?).or_default().push(next);
-                if groups.len() > self.law.maximum_observations { return Err(qvi::COMPUTE_DEADLINE.into()); }
+            if bounds
+                .clone()
+                .nth(1)
+                .is_none_or(|b| sweep.upper.is_some_and(|hi| b > hi))
+            {
+                groups
+                    .entry(key(sweep.lower, sweep.upper)?)
+                    .or_default()
+                    .push(next);
+                if groups.len() > self.law.maximum_observations {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
                 return Ok(());
             }
             while let Some(lo) = bounds.next() {
-                if sweep.upper.is_some_and(|hi| hi < lo) { break; }
+                if sweep.upper.is_some_and(|hi| hi < lo) {
+                    break;
+                }
                 let hi = bounds.peek().map(|b| *b - 1).or(sweep.upper);
                 let prob = sweep.conditional_mass(self.law, lo, hi)?;
-                if prob == 0.0 { continue; }
+                if prob == 0.0 {
+                    continue;
+                }
                 let mut row = next.clone();
                 row.mass = positive_product(row.mass, prob)?;
                 groups.entry(key(lo, hi)?).or_default().push(row);
-                if groups.len() > self.law.maximum_observations { return Err(qvi::COMPUTE_DEADLINE.into()); }
+                if groups.len() > self.law.maximum_observations {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
             }
             Ok(())
         };
@@ -6034,7 +6167,15 @@ impl JointKernel<'_> {
                         next.pending[k].public_received = true;
                         next.pending.retain(pending_notification_unresolved);
                         let event = &self.law.events[pending.event];
-                        public(&mut groups, event.public_label.as_deref().ok_or("public channel absent")?, event.sweep, next)?;
+                        public(
+                            &mut groups,
+                            event
+                                .public_label
+                                .as_deref()
+                                .ok_or("public channel absent")?,
+                            event.sweep,
+                            next,
+                        )?;
                     }
                 }
                 for arrival in private_arrivals(self.law, pending)? {
@@ -6107,10 +6248,14 @@ impl JointKernel<'_> {
                     groups.entry(key).or_default().push(next);
                 }
             }
-            self.model.immediate_emissions(self.law, branch, flow, None, |label, next| {
-                groups.entry(format!("other:{label}")).or_default().push(next);
-                Ok(())
-            })?;
+            self.model
+                .immediate_emissions(self.law, branch, flow, None, |label, next| {
+                    groups
+                        .entry(format!("other:{label}"))
+                        .or_default()
+                        .push(next);
+                    Ok(())
+                })?;
         }
         Ok(groups.into_iter().collect())
     }
@@ -6127,20 +6272,11 @@ impl JointKernel<'_> {
         if time != state.time || !remaining.is_finite() || remaining < 0.0 {
             return Err("joint selected action clock mismatch".into());
         }
-        let known = self
-            .model
-            .modes
-            .get(state.known_mode)
-            .ok_or(qvi::OUTSIDE_SUPPORT)?;
+        if !self.supports_action(state, id)? {
+            return Err(qvi::OUTSIDE_SUPPORT.into());
+        }
+        let known = &self.model.modes[state.known_mode];
         if known.flows.iter().any(|flow| flow.id == id) {
-            if !state.branches.iter().all(|branch| {
-                self.model.modes[branch.state.mode]
-                    .flows
-                    .iter()
-                    .any(|flow| flow.id == id)
-            }) {
-                return Err(qvi::OUTSIDE_SUPPORT.into());
-            }
             return self.wait_action(state, id, self.review_duration(state, remaining)?);
         }
         let impulse = known
@@ -6148,21 +6284,21 @@ impl JointKernel<'_> {
             .iter()
             .find(|impulse| impulse.id == id)
             .ok_or(qvi::OUTSIDE_SUPPORT)?;
-        if !self.law.command_intervention(state.known_mode, id)
-            && !state.branches.iter().all(|branch| {
-                self.model.modes[branch.state.mode]
-                    .interventions
-                    .iter()
-                    .any(|impulse| impulse.id == id)
-            })
-        {
-            return Err(qvi::OUTSIDE_SUPPORT.into());
-        }
-        let next = self
+        let mut next = self
             .model
             .joint_apply_intervention(self.law, state, id, impulse.reset.mode)?;
+        self.refresh_known_quote_edges(&mut next)?;
+        Ok(Self::intervention_action(state, id, next))
+    }
+    /// Package the one observable command-reset outcome. A live root may
+    /// already have bound this successor to the exact prepared Core plan.
+    pub(super) fn intervention_action(
+        state: &JointPosterior,
+        id: &str,
+        next: JointPosterior,
+    ) -> qvi::SparseAction<JointPosterior> {
         let reward = joint_wealth(&next) - joint_wealth(state);
-        Ok(qvi::SparseAction {
+        qvi::SparseAction {
             id: id.into(),
             outcomes: vec![qvi::SparseOutcome {
                 probability: 1.0,
@@ -6171,7 +6307,27 @@ impl JointKernel<'_> {
                 reward,
             }],
             local_error: None,
-        })
+        }
+    }
+    /// Check availability in the current observable mode and its physical
+    /// support before running an expensive transition. Command interventions
+    /// transport one common bundle even across distinct hidden modes.
+    pub(super) fn supports_action(&self, state: &JointPosterior, id: &str) -> Result<bool> {
+        let known = self.model.modes.get(state.known_mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+        if known.flows.iter().any(|flow| flow.id == id) {
+            return Ok(state.branches.iter().all(|branch| {
+                self.model.modes.get(branch.state.mode).is_some_and(|mode| {
+                    mode.flows.iter().any(|candidate| candidate.id == id)
+                })
+            }));
+        }
+        Ok(known.interventions.iter().any(|action| action.id == id)
+            && (self.law.command_intervention(state.known_mode, id)
+                || state.branches.iter().all(|branch| {
+                    self.model.modes.get(branch.state.mode).is_some_and(|mode| {
+                        mode.interventions.iter().any(|candidate| candidate.id == id)
+                    })
+                })))
     }
     /// The same flow with the controller's own review plan δ (final design
     /// §8.1: a = (u, δ)): the next decision is at the first observation, δ,
@@ -6389,15 +6545,14 @@ impl JointKernel<'_> {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
             let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
-            let mut silent =
-                self.model.joint_silent_step_with(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    step,
-                    endpoint.time,
-                    ContinuousLeg::AtEndpoint,
-                )?;
+            let mut silent = self.model.joint_silent_step_with(
+                self.law,
+                &endpoint,
+                flow,
+                step,
+                endpoint.time,
+                ContinuousLeg::AtEndpoint,
+            )?;
             let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
             let emitted_mass: f64 = emissions
                 .iter()
@@ -6497,7 +6652,9 @@ impl JointKernel<'_> {
                 if let Err(original) =
                     update_known_other(self.model, self.law, &mut destination, flow, label, &[])
                 {
-                    if original != AMBIGUOUS_OTHER_PROJECTION { return Err(original); }
+                    if original != AMBIGUOUS_OTHER_PROJECTION {
+                        return Err(original);
+                    }
                     // A label alone can be ambiguous. Split only on the actual
                     // source's direct atomic payload, not on latent mark IDs.
                     let source = self
@@ -6546,16 +6703,19 @@ impl JointKernel<'_> {
                 let (_, label, _, _, _): (String, String, i8, i64, Option<i64>) =
                     serde_json::from_str(&observation).map_err(|e| e.to_string())?;
                 format!("public:{label}")
-            } else { observation.clone() };
+            } else {
+                observation.clone()
+            };
             for mut destination in std::iter::once(destination).chain(alternatives) {
-                self.refresh_known_quote_edges(state, &mut destination)?;
+                self.refresh_known_quote_edges(&mut destination)?;
                 // Apply the posterior cap after disintegration. A collection of
                 // different possible observations is not one conditional posterior.
-                let axes =
-                    self.observation
-                        .axes_for_source(self.model, &destination, &source)?;
-                for (coordinates, mut posterior) in
-                    self.diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?.0
+                let axes = self
+                    .observation
+                    .axes_for_source(self.model, &destination, &source)?;
+                for (coordinates, mut posterior) in self
+                    .diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?
+                    .0
                 {
                     // Receipt time belongs to the observable sigma-field. Keep
                     // different first-arrival times distinct in the observable successor law.
@@ -6662,7 +6822,7 @@ impl JointKernel<'_> {
         for (axis, value) in observed {
             next.known_coordinates[*axis] = *value;
         }
-        self.refresh_known_quote_edges(state, &mut next)?;
+        self.refresh_known_quote_edges(&mut next)?;
         self.model.validate_joint(self.law, &next)?;
         Ok(JointTransition {
             expected_wealth: joint_wealth(&next),
@@ -6671,7 +6831,7 @@ impl JointKernel<'_> {
                 Some(scale) => mass.ln() + scale,
                 None => mass.min(1.0).ln(),
             },
-            error: None,
+            operator_error: JointOperatorError::from_projection(None),
             support_projection: None,
         })
     }
@@ -6713,7 +6873,28 @@ impl JointKernel<'_> {
         dt: f64,
         axes: &[usize],
         receipt: &[(usize, f64)],
+        escaped: Option<&mut qvi::cell_enclosure::Interval>,
+    ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<(Vec<usize>, f64)>)> {
+        self.diffusion_raw_with_mode(
+            state,
+            flow,
+            dt,
+            axes,
+            receipt,
+            escaped,
+            DiffusionMode::Gaussian,
+        )
+    }
+
+    fn diffusion_raw_with_mode(
+        &self,
+        state: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        axes: &[usize],
+        receipt: &[(usize, f64)],
         mut escaped: Option<&mut qvi::cell_enclosure::Interval>,
+        mode: DiffusionMode,
     ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<(Vec<usize>, f64)>)> {
         let bounded = escaped.is_some();
         if bounded && (!axes.is_empty() || !receipt.is_empty()) {
@@ -6743,12 +6924,19 @@ impl JointKernel<'_> {
             groups
                 .entry(key)
                 .or_insert_with(|| {
-                    let measure = JointBranchMeasure::new(self.law.maximum_branches)
-                    .at_stage(
-                        if receipt.is_empty() { "diffusion" } else { "receipt" },
+                    let measure = JointBranchMeasure::new(self.law.maximum_branches).at_stage(
+                        if receipt.is_empty() {
+                            "diffusion"
+                        } else {
+                            "receipt"
+                        },
                         state.time,
                     );
-                    if bounded { measure.retain_bounded() } else { measure }
+                    if bounded {
+                        measure.retain_bounded()
+                    } else {
+                        measure
+                    }
                 })
                 .insert(branch)?;
             if groups.len() > self.law.maximum_observations {
@@ -6758,9 +6946,14 @@ impl JointKernel<'_> {
         };
         // Branches conditioned on a real receipt, with the predictive
         // log-density of their Gaussian coordinates (0 for a point match).
-        let mixed_prediction = receipt.is_empty() && !axes.is_empty() && (dt > 0.0 ||
-            state.branches.iter().any(|b| b.covariance.as_ref().is_some_and(|c|
-                axes.iter().any(|&axis| c.variance(axis) > 0.0))));
+        let mixed_prediction = receipt.is_empty()
+            && !axes.is_empty()
+            && (dt > 0.0
+                || state.branches.iter().any(|b| {
+                    b.covariance
+                        .as_ref()
+                        .is_some_and(|c| axes.iter().any(|&axis| c.variance(axis) > 0.0))
+                }));
         let mut predictive = Vec::new();
         let mut scored: Vec<(JointBranch, Vec<usize>, f64)> = Vec::new();
         let mut accept = |mut branch: JointBranch,
@@ -6891,8 +7084,7 @@ impl JointKernel<'_> {
                 // Linear-Gaussian coordinates advance by their exact moment
                 // equations and stay one branch (`gaussian`); a path-risk
                 // contract needs the per-atom enclosure of the cubature.
-                if self.law.path_risk.is_none()
-                    && source.path_risk.is_none()
+                if matches!(mode, DiffusionMode::Gaussian)
                     && let Some((moved, covariance)) = gaussian::step(f, &source, prefix, n, dt)?
                 {
                     for (axis, value) in moved {
@@ -6974,20 +7166,34 @@ impl JointKernel<'_> {
         }
         if !predictive.is_empty() {
             if predictive.iter().all(|branch| branch.covariance.is_none()) {
-                for branch in predictive { place(branch)?; }
+                for branch in predictive {
+                    place(branch)?;
+                }
             } else {
                 // Quadrature integrates the marginal receipt law. At each
                 // node Bayes must see *all* compatible hidden branches.
                 let mut nodes = std::collections::BTreeMap::<Vec<u64>, (Vec<usize>, f64)>::new();
                 for branch in &predictive {
-                    let stratum: Vec<_> = axes.iter().copied().filter(|&a| {
-                        branch.covariance.as_ref().is_some_and(|p| p.variance(a) > 0.0)
-                    }).collect();
+                    let stratum: Vec<_> = axes
+                        .iter()
+                        .copied()
+                        .filter(|&a| {
+                            branch
+                                .covariance
+                                .as_ref()
+                                .is_some_and(|p| p.variance(a) > 0.0)
+                        })
+                        .collect();
                     for (point, weight) in branch.observation_nodes(axes)? {
-                        let key = point.iter().map(|x| if *x == 0.0 { 0 } else { x.to_bits() }).collect();
+                        let key = point
+                            .iter()
+                            .map(|x| if *x == 0.0 { 0 } else { x.to_bits() })
+                            .collect();
                         let entry = nodes.entry(key).or_insert_with(|| (stratum.clone(), 0.0));
                         if entry.0 != stratum {
-                            return Err("cubature node collides with a different receipt stratum".into());
+                            return Err(
+                                "cubature node collides with a different receipt stratum".into()
+                            );
                         }
                         entry.1 += weight;
                         if nodes.len() > self.law.maximum_observations {
@@ -6998,15 +7204,27 @@ impl JointKernel<'_> {
                 let mixture = state.with_branches(predictive);
                 let mut outcomes = Vec::with_capacity(nodes.len());
                 for (key, (stratum, weight)) in nodes {
-                    let received: Vec<_> = axes.iter().zip(&key)
-                        .map(|(&axis, &bits)| (axis, f64::from_bits(bits))).collect();
-                    let (mut groups, density) = self.diffusion_raw_for_axes(&mixture, flow, 0.0, axes, &received)?;
-                    if density.as_ref().map_or(&[][..], |(axes, _)| axes.as_slice()) != stratum {
-                        return Err("cubature node lies on a lower-dimensional receipt stratum".into());
+                    let received: Vec<_> = axes
+                        .iter()
+                        .zip(&key)
+                        .map(|(&axis, &bits)| (axis, f64::from_bits(bits)))
+                        .collect();
+                    let (mut groups, density) =
+                        self.diffusion_raw_for_axes(&mixture, flow, 0.0, axes, &received)?;
+                    if density
+                        .as_ref()
+                        .map_or(&[][..], |(axes, _)| axes.as_slice())
+                        != stratum
+                    {
+                        return Err(
+                            "cubature node lies on a lower-dimensional receipt stratum".into()
+                        );
                     }
                     let (observed_key, mut posterior) = groups.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
                     if observed_key != key || !groups.is_empty() {
-                        return Err("predictive node has inconsistent observable coordinates".into());
+                        return Err(
+                            "predictive node has inconsistent observable coordinates".into()
+                        );
                     }
                     normalize_joint(&mut posterior)?;
                     for branch in &mut posterior.branches {
@@ -7025,7 +7243,10 @@ impl JointKernel<'_> {
             // conditional mass there. Densities on a containing plane have
             // different units. Refuse crossings with no common smallest plane.
             let selected = axes.clone();
-            if scored.iter().any(|(_, axes, _)| !selected.iter().all(|a| axes.contains(a))) {
+            if scored
+                .iter()
+                .any(|(_, axes, _)| !selected.iter().all(|a| axes.contains(a)))
+            {
                 return Err("exact receipt lies on incomparable observation strata".into());
             }
             scored.retain(|(_, axes, _)| *axes == selected);
@@ -7045,7 +7266,9 @@ impl JointKernel<'_> {
                 for (mut branch, _, log_weight) in scored {
                     branch.mass = (log_weight - scale).exp();
                     if branch.mass == 0.0 {
-                        return Err("Gaussian receipt weight cannot preserve positive support".into());
+                        return Err(
+                            "Gaussian receipt weight cannot preserve positive support".into()
+                        );
                     }
                     place(branch)?;
                 }
@@ -7061,7 +7284,7 @@ impl JointKernel<'_> {
             for (axis, bits) in axes.iter().zip(&key) {
                 posterior.known_coordinates[*axis] = f64::from_bits(*bits);
             }
-            self.refresh_known_quote_edges(state, &mut posterior)?;
+            self.refresh_known_quote_edges(&mut posterior)?;
             result.push((key, posterior));
         }
         Ok((result, density_scale))
@@ -7141,26 +7364,11 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             .get(state.known_mode)
             .ok_or("unknown canonical control mode")?;
         let mut actions = Vec::new();
-        for flow in &known.flows {
-            if state.branches.iter().all(|branch| {
-                self.model.modes[branch.state.mode]
-                    .flows
-                    .iter()
-                    .any(|candidate| candidate.id == flow.id)
-            }) {
-                actions.push(self.selected_action(time, remaining, state, &flow.id)?);
-            }
-        }
-        for impulse in &known.interventions {
-            if self.law.command_intervention(state.known_mode, &impulse.id)
-                || state.branches.iter().all(|branch| {
-                    self.model.modes[branch.state.mode]
-                        .interventions
-                        .iter()
-                        .any(|candidate| candidate.id == impulse.id)
-                })
-            {
-                actions.push(self.selected_action(time, remaining, state, &impulse.id)?);
+        for id in known.flows.iter().map(|flow| &flow.id)
+            .chain(known.interventions.iter().map(|action| &action.id))
+        {
+            if self.supports_action(state, id)? {
+                actions.push(self.selected_action(time, remaining, state, id)?);
             }
         }
         Ok(actions)
@@ -7323,7 +7531,8 @@ fn matches_reset_payload(mark: &MarkedObservation, payload: &[(usize, f64)]) -> 
         .all(|&(axis, value)| mark.reset.shift.get(axis) == Some(&value))
 }
 
-const AMBIGUOUS_OTHER_PROJECTION: &str = "observed command does not determine a unique canonical projection";
+const AMBIGUOUS_OTHER_PROJECTION: &str =
+    "observed command does not determine a unique canonical projection";
 
 fn update_known_other(
     model: &Model,
@@ -7794,6 +8003,7 @@ fn next_planned_sequence(prior: &JointPosterior) -> Result<u64> {
 
 #[cfg(test)]
 mod joint_notification_invariants {
+    use super::super::hawkes::{Channel, EventKind, MarkBin, MarkLaw, Parameters};
     use super::super::parametric::{CatalogMode, OrderPending, SideState};
     use super::*;
 
@@ -7805,13 +8015,68 @@ mod joint_notification_invariants {
         }
     }
     pub(super) fn fixture() -> (Model, JointLaw, JointPosterior, Propagation) {
+        // Keep the fixture's Hawkes memory numerically stationary over the
+        // short test horizons while still exercising the real QR-Hawkes
+        // memory/reset contract used by a physical sweep.
+        let beta = 1e-16;
+        let memory_drift = Affine {
+            intercept: 0.0,
+            coefficients: vec![-beta],
+            nonlinear: vec![],
+        };
+        let mark_law = MarkLaw {
+            bins: vec![MarkBin {
+                lower: 2,
+                upper: 2,
+                offset: 0,
+                probability: 1.0,
+            }],
+            tail_start: 3,
+            tail_probability: 0.0,
+            tail_success: 0.5,
+            tail_offset: 0,
+        };
+        let physical_parameters = Parameters {
+            beta: vec![beta],
+            excitation: vec![vec![vec![0.0]]],
+            channels: vec![Channel {
+                kind: EventKind::ConsumeAsk,
+                cap: 4.0,
+                weights: vec![0.0],
+                mark_scale: 1.0,
+                marks: mark_law.clone(),
+            }],
+        };
+        let physical_rate = Affine {
+            intercept: 0.0,
+            coefficients: vec![0.0],
+            nonlinear: vec![Nonlinear::HawkesMark {
+                weight: 1.0,
+                parameters: Box::new(physical_parameters),
+                features: vec![scalar(1.0)],
+                memory_axes: vec![vec![0]],
+                channel: 0,
+                mark: None,
+                context: super::super::hawkes::MarkContext { bounds: vec![None] },
+            }],
+        };
+        let physical_observation = MarkedObservation {
+            label: "physical_fill".into(),
+            kernel: vec![vec![physical_rate]],
+            wealth: vec![vec![scalar(7.0)]],
+            reset: Reset {
+                mode: 2,
+                scale: vec![1.0],
+                shift: vec![-3.0],
+                couplings: vec![],
+            },
+        };
         let flow = FlowSpec {
             scheduled: None,
             id: "wait".into(),
-            plan: Plan::default(),
             hidden_rates: vec![vec![scalar(0.0)]],
             hidden_wealth: vec![vec![scalar(0.0)]],
-            drift: vec![scalar(0.0)],
+            drift: vec![memory_drift],
             variance: vec![scalar(0.0)],
             factors: vec![],
             wealth_rate: vec![scalar(0.0)],
@@ -7826,17 +8091,7 @@ mod joint_notification_invariants {
                 resolved_boundary: None,
             })
             .collect();
-        modes[0].flows[0].observations.push(MarkedObservation {
-            label: "physical_fill".into(),
-            kernel: vec![vec![scalar(2.0)]],
-            wealth: vec![vec![scalar(7.0)]],
-            reset: Reset {
-                mode: 2,
-                scale: vec![1.0],
-                shift: vec![-3.0],
-                couplings: vec![],
-            },
-        });
+        modes[0].flows[0].observations.push(physical_observation);
         let model = Model {
             execution_hash: None,
             identity: Identity {
@@ -7881,7 +8136,7 @@ mod joint_notification_invariants {
             .collect();
         let law = JointLaw {
             maximum_sweep_jump_error: 0.01,
-            sweep_marks: vec![],
+            sweep_marks: vec![mark_law],
             path_risk: None,
             command_activations: vec![],
             local_execution: vec![],
@@ -7892,7 +8147,8 @@ mod joint_notification_invariants {
             catalog,
             other_events: vec![],
             interventions: vec![],
-            schema: 6,
+            request_headroom_axis: None,
+            schema: JOINT_LAW_SCHEMA,
             maximum_branches: 1000,
             maximum_pending: 10,
             maximum_observations: 100,
@@ -7965,6 +8221,27 @@ mod joint_notification_invariants {
         };
         (model, law, prior, propagation)
     }
+
+    fn public_sweep_fixture() -> (Model, JointLaw, JointPosterior, Propagation) {
+        let (mut model, mut law, prior, propagation) = fixture();
+        law.events[0].sweep = Some(SweepQuantity {
+            channel: 0,
+            side: -1,
+            lower: 2,
+            upper: Some(2),
+        });
+        let row = &mut model.modes[0].flows[0].observations[0].kernel[0][0];
+        let [Nonlinear::HawkesMark { parameters, .. }] = row.nonlinear.as_mut_slice() else {
+            panic!("public sweep fixture physical row is not Hawkes");
+        };
+        parameters.channels[0].kind = EventKind::ConsumeBid;
+        // This fixture intentionally uses a large physical reset shift to make
+        // duplicate-delivery wealth tests observable. Its local sweep bound
+        // must cover that exact compiled reset residual.
+        law.maximum_sweep_jump_error = 4.0;
+        (model, law, prior, propagation)
+    }
+
     #[test]
     fn common_cancel_resolves_stable_identity_after_hidden_rank_compression() {
         use super::super::parametric::{CatalogCommand, CatalogCommandAction, CatalogOrderRef};
@@ -8018,7 +8295,6 @@ mod joint_notification_invariants {
         }
         model.modes[0].interventions.push(InterventionSpec {
             id: "cancel-second".into(),
-            plan: Plan::default(),
             reset: Reset {
                 mode: 2,
                 scale: vec![1.0; 2],
@@ -8657,7 +8933,8 @@ mod joint_notification_invariants {
                 .iter()
                 .any(|b| b.state.coordinates[0] > 8.0)
         );
-        assert!(result.error.is_none());
+        assert!(!result.operator_error.certified);
+        assert!(result.operator_error.validate().is_ok());
         // A duplicate source packet must neither advance physical motion nor
         // invoke the authoritative binding callback or select new coordinates.
         let duplicate = kernel
@@ -8748,12 +9025,6 @@ mod joint_notification_invariants {
         assert!((gap.expected_wealth - 7.04).abs() < 1e-12);
     }
 
-
-
-
-
-
-
     fn identity(sequence: u64) -> ObservationIdentity {
         ObservationIdentity {
             source: "fixed-input".into(),
@@ -8774,8 +9045,14 @@ mod joint_notification_invariants {
         JointObservation::Public {
             identity: identity(sequence),
             label: "trade".into(),
-            trade: crate::facts::PublicTrade { trade_id: 1, side: 1, price: 100, quantity: 2,
-                receive_ns: identity(sequence).receive_ns, trade_ids: Some((11, 12)) },
+            trade: crate::facts::PublicTrade {
+                trade_id: 1,
+                side: -1,
+                price: 100,
+                quantity: 2,
+                receive_ns: identity(sequence).receive_ns,
+                trade_ids: Some((11, 12)),
+            },
         }
     }
     fn private(sequence: u64, trade_id: u64) -> JointObservation {
@@ -10233,7 +10510,7 @@ mod joint_notification_invariants {
         terminal.known_mode = 2;
         terminal.known_order_keys[0] = None;
         kernel
-            .refresh_known_quote_edges(&prior, &mut terminal)
+            .refresh_known_quote_edges(&mut terminal)
             .unwrap();
         assert_eq!(terminal.known_coordinates[0], 7.0);
     }
@@ -10248,7 +10525,7 @@ mod joint_notification_invariants {
     }
     #[test]
     fn physical_and_observation_step_conserve_total_probability() {
-        let (model, law, prior, propagation) = fixture();
+        let (model, law, prior, propagation) = public_sweep_fixture();
         let initial = pending(&model, &law, &prior);
         let dt = 0.01;
         let silent = model.joint_silent_step(&law, &initial, "wait", dt).unwrap();
@@ -10298,7 +10575,7 @@ mod joint_notification_invariants {
     }
     #[test]
     fn partial_reverse_and_duplicate_delivery_never_repeat_physical_wealth() {
-        let (model, law, prior, propagation) = fixture();
+        let (model, law, prior, propagation) = public_sweep_fixture();
         let initial = pending(&model, &law, &prior);
         for reverse in [false, true] {
             let observations = if reverse {
@@ -10518,7 +10795,7 @@ mod joint_notification_invariants {
     }
     #[test]
     fn predicted_confirmed_arrival_does_not_increment_known_inventory() {
-        let (model, law, prior, propagation) = fixture();
+        let (model, law, prior, propagation) = public_sweep_fixture();
         let initial = pending(&model, &law, &prior);
         let arrived = model
             .condition_joint(&law, &initial, "wait", &private(1, 11), 0, 1, &propagation)
@@ -10630,7 +10907,10 @@ mod joint_notification_invariants {
             let received = kernel
                 .condition_continuous(&prior, "wait", 0.25, &[(0, value)])
                 .unwrap();
-            assert!((received.log_likelihood.exp() - probability).abs() < 1e-12);
+            let gaussian_log_density = -0.5 * (2.0 * std::f64::consts::PI).ln() - 0.5;
+            assert!(
+                (received.log_likelihood - (probability.ln() + gaussian_log_density)).abs() < 1e-12
+            );
             let mut predicted_endpoint = predicted.clone();
             predicted_endpoint.time = prior.time + 0.25;
             assert_eq!(
@@ -11137,7 +11417,7 @@ impl Model {
             posterior,
             log_likelihood: 0.0,
             expected_wealth,
-            error: None,
+            operator_error: JointOperatorError::from_projection(None),
             support_projection: None,
         })
     }
@@ -11149,14 +11429,8 @@ impl Model {
         dt: f64,
         end: f64,
     ) -> Result<JointPosterior> {
-        let mut next = self.joint_unobserved_step_with(
-            law,
-            prior,
-            flow,
-            dt,
-            end,
-            ContinuousLeg::Advance,
-        )?;
+        let mut next =
+            self.joint_unobserved_step_with(law, prior, flow, dt, end, ContinuousLeg::Advance)?;
         let mass = evolution::represented_mass(&next.branches)?;
         if mass.lower < 1.0 - 1e-10 || mass.upper > 1.0 + 1e-10 {
             return Err("unobserved joint generator lost probability mass".into());
@@ -11173,8 +11447,7 @@ impl Model {
         end: f64,
         leg: ContinuousLeg,
     ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches)
-            .at_stage("gap", end);
+        let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("gap", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, false, leg, &mut measure)?;
         let mut next = prior.with_branches(measure.into_branches());
         next.time = end;

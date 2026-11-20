@@ -3,6 +3,7 @@
 //! including their Hawkes coordinates and execution state.
 use super::*;
 use qvi::cell_enclosure::Interval;
+use std::collections::BinaryHeap;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,10 +21,15 @@ impl JointBranch {
         let labels = law.cache.anonymous_public_labels.get_or_init(|| {
             law.events
                 .iter()
-                .filter_map(|event| anonymous_label(law, event).map(|(label, sweep)| (label.to_owned(), sweep)))
+                .filter_map(|event| {
+                    anonymous_label(law, event).map(|(label, sweep)| (label.to_owned(), sweep))
+                })
                 .collect()
         });
-        if self.unnotified.windows(2).any(|w| (&w[0].label, w[0].sweep) >= (&w[1].label, w[1].sweep))
+        if self
+            .unnotified
+            .windows(2)
+            .any(|w| (&w[0].label, w[0].sweep) >= (&w[1].label, w[1].sweep))
             || self
                 .unnotified
                 .iter()
@@ -79,7 +85,10 @@ pub(super) fn anonymous_label<'a>(
     }
 }
 
-pub(super) fn add_count(counts: &mut Vec<UnnotifiedPublic>, (label, sweep): (&str, Option<SweepQuantity>)) -> Result<()> {
+pub(super) fn add_count(
+    counts: &mut Vec<UnnotifiedPublic>,
+    (label, sweep): (&str, Option<SweepQuantity>),
+) -> Result<()> {
     match counts.binary_search_by(|u| (u.label.as_str(), u.sweep).cmp(&(label, sweep))) {
         Ok(index) => {
             counts[index].count = counts[index]
@@ -230,6 +239,53 @@ impl CountWindow {
     }
 }
 
+// Merge monotone rows of the conditional product. A new row can enter
+// only after the previous row's head was visited, so the frontier is bounded
+// by the number of retained outcomes even when the product is much larger.
+fn retain_count_product(
+    prefixes: &[(Vec<UnnotifiedPublic>, f64)],
+    counts: &[(u32, f64)],
+    item: &UnnotifiedPublic,
+    maximum: usize,
+) -> Result<Vec<(Vec<UnnotifiedPublic>, f64)>> {
+    let mut frontier = BinaryHeap::new();
+    let candidate = |row: usize, column: usize| -> Result<_> {
+        let mass = lower_product(prefixes[row].1, counts[column].1)?;
+        // Nonnegative finite f64 bits sort in numerical order.
+        Ok((mass.to_bits(), std::cmp::Reverse((row, column))))
+    };
+    if !prefixes.is_empty() && !counts.is_empty() {
+        frontier.push(candidate(0, 0)?);
+    }
+    let mut retained = Vec::new();
+    while retained.len() < maximum {
+        let Some((bits, std::cmp::Reverse((row, column)))) = frontier.pop() else {
+            break;
+        };
+        let mass = f64::from_bits(bits);
+        if mass == 0.0 {
+            break;
+        }
+        let mut prefix = prefixes[row].0.clone();
+        let count = counts[column].0;
+        if count != 0 {
+            prefix.push(UnnotifiedPublic {
+                label: item.label.clone(),
+                sweep: item.sweep,
+                count,
+            });
+        }
+        retained.push((prefix, mass));
+        if column + 1 < counts.len() {
+            frontier.push(candidate(row, column + 1)?);
+        }
+        if column == 0 && row + 1 < prefixes.len() {
+            frontier.push(candidate(row + 1, 0)?);
+        }
+    }
+    Ok(retained)
+}
+
 fn projected_gap_counts(
     source: &[UnnotifiedPublic],
     rate: f64,
@@ -240,37 +296,22 @@ fn projected_gap_counts(
     let delivery = lower_product(rate, holding.lower.max(0.0))?;
     let mut outcomes = vec![(Vec::new(), 1.0)];
     for item in source {
-        // Allocate a contiguous window per label. These are conditional laws
-        // on this very atom/theta; never mix counts across physical paths.
-        let marginal = CountWindow::binomial(
-            item.count,
-            survival.lower.max(0.0),
-            delivery,
-            maximum / outcomes.len(),
-        )?;
-        let mut next = Vec::with_capacity(outcomes.len() * marginal.mass.len());
-        for (prefix, weight) in outcomes {
-            for (index, &probability) in marginal.mass.iter().enumerate() {
-                let mass = lower_product(weight, probability)?;
-                if mass == 0.0 {
-                    continue;
-                }
+        let marginal =
+            CountWindow::binomial(item.count, survival.lower.max(0.0), delivery, maximum)?;
+        let mut counts = marginal
+            .mass
+            .into_iter()
+            .enumerate()
+            .map(|(index, mass)| {
                 let count = marginal
                     .first
                     .checked_add(u32::try_from(index).map_err(|_| "public count overflow")?)
                     .ok_or("public count overflow")?;
-                let mut counts = prefix.clone();
-                if count != 0 {
-                    counts.push(UnnotifiedPublic {
-                        label: item.label.clone(),
-                        sweep: item.sweep,
-                        count,
-                    });
-                }
-                next.push((counts, mass));
-            }
-        }
-        outcomes = next;
+                Ok((count, mass))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        counts.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        outcomes = retain_count_product(&outcomes, &counts, item, maximum)?;
         if outcomes.is_empty() {
             break;
         }
@@ -384,4 +425,36 @@ pub(super) fn gap_counts(
         outcomes,
         projected: false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_gap_keeps_joint_modes_across_labels() {
+        let counts = vec![
+            UnnotifiedPublic {
+                label: "a".into(),
+                sweep: None,
+                count: 1,
+            },
+            UnnotifiedPublic {
+                label: "b".into(),
+                sweep: None,
+                count: 1,
+            },
+        ];
+        let row = gap_counts(&counts, 1.0, 0.5, 2, true).unwrap().unwrap();
+        assert!(row.projected);
+        assert_eq!(row.outcomes.len(), 2);
+        assert_eq!(row.outcomes[0].0, counts);
+        assert_eq!(row.outcomes[1].0.len(), 1);
+        let survival = (-0.5_f64).exp();
+        let retained: f64 = row.outcomes.iter().map(|(_, mass)| mass).sum();
+        // The largest two cells retain P(one particular source survives).
+        // The previous per-label division retained only one joint cell.
+        assert!(retained <= survival);
+        assert!(retained > survival - 1e-12);
+    }
 }

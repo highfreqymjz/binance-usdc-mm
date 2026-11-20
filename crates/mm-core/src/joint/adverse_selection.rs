@@ -258,8 +258,7 @@ pub struct CellEstimate {
     pub blocks: usize,
     pub horizons: Vec<HorizonEstimate>,
 }
-impl CellEstimate {
-}
+impl CellEstimate {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HorizonCalibration {
@@ -575,8 +574,6 @@ mod tests {
         assert!((se - 1.0).abs() < 1e-12);
         assert!(block_standard_error(&values, &[0; 6]).is_none());
     }
-
-
 
     #[test]
     fn calibration_reports_held_out_interval_coverage_and_bound_validity() {

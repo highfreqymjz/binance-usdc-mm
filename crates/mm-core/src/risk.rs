@@ -1202,7 +1202,6 @@ mod path_risk_tests {
         FlowSpec {
             scheduled: None,
             id: "fixed deterministic coefficient invariant".into(),
-            plan: Default::default(),
             hidden_rates: vec![vec![zero.clone()]],
             hidden_wealth: vec![vec![zero.clone()]],
             drift: vec![zero.clone()],

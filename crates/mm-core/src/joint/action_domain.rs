@@ -124,7 +124,7 @@ impl Domain {
             let post = Action::Post {
                 key: OrderKey {
                     id: s.replacement_id,
-                    generation: 0,
+                    generation: 1,
                 },
                 side: s.side,
                 price,

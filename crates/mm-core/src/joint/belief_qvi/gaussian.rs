@@ -96,8 +96,10 @@ impl BranchCovariance {
             }
             // A negative variance has no Gaussian law. Do not convert it to
             // a point observation using an absolute jitter tolerance.
-            if values[i * k + i] < 0.0 || (values[i * k + i] == 0.0
-                && (0..k).any(|j| values[i * k + j] != 0.0 || values[j * k + i] != 0.0)) {
+            if values[i * k + i] < 0.0
+                || (values[i * k + i] == 0.0
+                    && (0..k).any(|j| values[i * k + j] != 0.0 || values[j * k + i] != 0.0))
+            {
                 return Err("joint branch covariance lost positivity".into());
             }
         }
@@ -146,7 +148,11 @@ impl JointBranch {
                 jacobian[i * k + j] = diagonal + reset.couplings.get(a).map_or(0.0, |r| r[b]);
             }
         }
-        let prior = if axes == cov.axes { cov.values } else { cov.on(&axes) };
+        let prior = if axes == cov.axes {
+            cov.values
+        } else {
+            cov.on(&axes)
+        };
         let jp = multiply(&jacobian, &prior, k);
         let values = multiply(&jp, &transpose(&jacobian, k), k);
         self.covariance = BranchCovariance::finish(axes, values)?;
@@ -205,7 +211,11 @@ impl JointBranch {
         let w = backward(&lower, n, &z);
         let before_mark = mark.map(|(axis, _)| self.state.coordinates[axis]);
         for (i, axis) in cov.axes.iter().enumerate() {
-            let shift: f64 = s.iter().zip(&w).map(|(b, w)| cov.values[i * k + b] * w).sum();
+            let shift: f64 = s
+                .iter()
+                .zip(&w)
+                .map(|(b, w)| cov.values[i * k + b] * w)
+                .sum();
             self.state.coordinates[*axis] += shift;
         }
         let mut x = vec![0.0; n * k];
@@ -242,23 +252,42 @@ impl JointBranch {
             }
         }
         self.covariance = BranchCovariance::finish(cov.axes, values)?;
-        Ok(Some((gaussian.into_iter().map(|(axis, _)| axis).collect(), log_density)))
+        Ok(Some((
+            gaussian.into_iter().map(|(axis, _)| axis).collect(),
+            log_density,
+        )))
     }
 
     /// Quadrature of the observed marginal. A node carries an integration
     /// weight only. It does not reveal the branch that generated it.
     pub(super) fn observation_nodes(&self, axes: &[usize]) -> Result<Vec<(Vec<f64>, f64)>> {
-        let mean: Vec<_> = axes.iter().map(|&axis| self.state.coordinates[axis]).collect();
-        let Some(cov) = &self.covariance else { return Ok(vec![(mean, self.mass)]); };
-        let positions: Vec<_> = axes.iter().enumerate().filter_map(|(slot, axis)| {
-            cov.axes.binary_search(axis).ok().filter(|&i| cov.values[i * cov.k() + i] > 0.0)
-                .map(|i| (slot, i))
-        }).collect();
+        let mean: Vec<_> = axes
+            .iter()
+            .map(|&axis| self.state.coordinates[axis])
+            .collect();
+        let Some(cov) = &self.covariance else {
+            return Ok(vec![(mean, self.mass)]);
+        };
+        let positions: Vec<_> = axes
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, axis)| {
+                cov.axes
+                    .binary_search(axis)
+                    .ok()
+                    .filter(|&i| cov.values[i * cov.k() + i] > 0.0)
+                    .map(|i| (slot, i))
+            })
+            .collect();
         let n = positions.len();
-        if n == 0 { return Ok(vec![(mean, self.mass)]); }
+        if n == 0 {
+            return Ok(vec![(mean, self.mass)]);
+        }
         let mut marginal = Vec::with_capacity(n * n);
         for &(_, i) in &positions {
-            for &(_, j) in &positions { marginal.push(cov.values[i * cov.k() + j]); }
+            for &(_, j) in &positions {
+                marginal.push(cov.values[i * cov.k() + j]);
+            }
         }
         let lower = cholesky(&marginal, n)?;
         let weight = positive_product(self.mass, 1.0 / (2 * n) as f64)?;
@@ -274,7 +303,6 @@ impl JointBranch {
         }
         Ok(nodes)
     }
-
 }
 
 /// Find the closed physical drift block containing the Brownian drivers and
@@ -283,34 +311,59 @@ impl JointBranch {
 /// input must be integrated, not frozen at its start value. Theta's prefix is
 /// fixed on the source branch during the continuous leg.
 fn affine_noise_block(
-    f: &FlowSpec, prefix: usize, dimension: usize, incoming: Option<&BranchCovariance>,
+    f: &FlowSpec,
+    prefix: usize,
+    dimension: usize,
+    incoming: Option<&BranchCovariance>,
 ) -> Option<Vec<usize>> {
-    let constant_variance = |v: &Affine| v.nonlinear.is_empty()
-        && v.coefficients.len() == dimension && v.coefficients.iter().all(|c| *c == 0.0)
-        && v.intercept.is_finite() && v.intercept >= 0.0;
-    if f.drift.len() != dimension || f.variance.len() != dimension
+    let constant_variance = |v: &Affine| {
+        v.nonlinear.is_empty()
+            && v.coefficients.len() == dimension
+            && v.coefficients.iter().all(|c| *c == 0.0)
+            && v.intercept.is_finite()
+            && v.intercept >= 0.0
+    };
+    if f.drift.len() != dimension
+        || f.variance.len() != dimension
         || !f.variance.iter().all(constant_variance)
-        || f.factors.iter().any(|v| v.loadings.len() != dimension || !constant_variance(&v.variance)) {
+        || f.factors
+            .iter()
+            .any(|v| v.loadings.len() != dimension || !constant_variance(&v.variance))
+    {
         return None;
     }
-    let mut axes: Vec<_> = (0..dimension).filter(|&axis| {
-        f.variance[axis].intercept > 0.0
-            || f.factors.iter().any(|v| v.variance.intercept > 0.0 && v.loadings[axis] != 0.0)
-            || incoming.is_some_and(|p| p.axes.contains(&axis))
-    }).collect();
-    if axes.iter().any(|&a| a < prefix) { return None; }
+    let mut axes: Vec<_> = (0..dimension)
+        .filter(|&axis| {
+            f.variance[axis].intercept > 0.0
+                || f.factors
+                    .iter()
+                    .any(|v| v.variance.intercept > 0.0 && v.loadings[axis] != 0.0)
+                || incoming.is_some_and(|p| p.axes.contains(&axis))
+        })
+        .collect();
+    if axes.iter().any(|&a| a < prefix) {
+        return None;
+    }
     loop {
         let old = axes.len();
         for (axis, field) in f.drift.iter().enumerate().skip(prefix) {
             if axes.contains(&axis) || depends(field, &axes) {
-                if !field.nonlinear.is_empty() || field.coefficients.len() != dimension { return None; }
-                if !axes.contains(&axis) { axes.push(axis); }
+                if !field.nonlinear.is_empty() || field.coefficients.len() != dimension {
+                    return None;
+                }
+                if !axes.contains(&axis) {
+                    axes.push(axis);
+                }
                 for (input, &c) in field.coefficients.iter().enumerate().skip(prefix) {
-                    if c != 0.0 && !axes.contains(&input) { axes.push(input); }
+                    if c != 0.0 && !axes.contains(&input) {
+                        axes.push(input);
+                    }
                 }
             }
         }
-        if old == axes.len() { break; }
+        if old == axes.len() {
+            break;
+        }
     }
     axes.sort_unstable();
     Some(axes)
@@ -326,12 +379,17 @@ pub(super) fn step(
     let x = &source.state.coordinates;
     let Some(axes) = affine_noise_block(f, prefix, dimension, source.covariance.as_ref()) else {
         return if source.covariance.is_some() {
-            Err("Gaussian joint branch entered a flow outside the affine additive-noise class".into())
+            Err(
+                "Gaussian joint branch entered a flow outside the affine additive-noise class"
+                    .into(),
+            )
         } else {
             Ok(None)
         };
     };
-    if axes.is_empty() { return Ok(None); }
+    if axes.is_empty() {
+        return Ok(None);
+    }
     let k = axes.len();
     let mut a = vec![0.0; k * k];
     let mut rate = vec![0.0; k];
@@ -363,7 +421,9 @@ pub(super) fn step(
     // Scale the generator before evaluating the exponential. The covariance
     // generator has infinity norm at most 2||A||∞ on max-entry boxes. Direct
     // Taylor iteration at a stiff negative eigenvalue suffers cancellation.
-    let norm = a.chunks_exact(k).map(|row| row.iter().map(|c| c.abs()).sum::<f64>())
+    let norm = a
+        .chunks_exact(k)
+        .map(|row| row.iter().map(|c| c.abs()).sum::<f64>())
         .fold(0.0_f64, f64::max);
     if !norm.is_finite() || !dt.is_finite() || dt < 0.0 {
         return Err("invalid Gaussian moment generator scale".into());
@@ -395,10 +455,18 @@ pub(super) fn step(
             integral[i] += d[i];
         }
         if term.iter().chain(&power).chain(&d).all(|v| *v == 0.0)
-            || n >= k.saturating_mul(2) && term.iter().zip(&increment)
-            .chain(power.iter().zip(&phi)).chain(d.iter().zip(&integral))
-            .all(|(delta, sum)| delta.is_finite() && sum.is_finite()
-                && delta.abs() <= f64::EPSILON * sum.abs()) {
+            || n >= k.saturating_mul(2)
+                && term
+                    .iter()
+                    .zip(&increment)
+                    .chain(power.iter().zip(&phi))
+                    .chain(d.iter().zip(&integral))
+                    .all(|(delta, sum)| {
+                        delta.is_finite()
+                            && sum.is_finite()
+                            && delta.abs() <= f64::EPSILON * sum.abs()
+                    })
+        {
             converged = true;
             break;
         }
@@ -424,15 +492,25 @@ pub(super) fn step(
     // Compose identical half-steps, including correlated process noise:
     // (F,u,C)² = (FF, u+Fu, C+FCFᵀ). u is relative to the original mean.
     for _ in 0..doublings {
-        let offsets: Vec<_> = phi.chunks_exact(k)
-            .map(|row| row.iter().zip(&increment).map(|(a,b)| a*b).sum::<f64>())
+        let offsets: Vec<_> = phi
+            .chunks_exact(k)
+            .map(|row| row.iter().zip(&increment).map(|(a, b)| a * b).sum::<f64>())
             .collect();
         let spread = multiply(&multiply(&phi, &integral, k), &transpose(&phi, k), k);
-        for (x, dx) in increment.iter_mut().zip(offsets) { *x += dx; }
-        for (c, dc) in integral.iter_mut().zip(spread) { *c += dc; }
+        for (x, dx) in increment.iter_mut().zip(offsets) {
+            *x += dx;
+        }
+        for (c, dc) in integral.iter_mut().zip(spread) {
+            *c += dc;
+        }
         phi = multiply(&phi, &phi, k);
     }
-    if phi.iter().chain(&increment).chain(&integral).any(|x| !x.is_finite()) {
+    if phi
+        .iter()
+        .chain(&increment)
+        .chain(&integral)
+        .any(|x| !x.is_finite())
+    {
         return Err("nonfinite composed Gaussian transition".into());
     }
     let pp = multiply(&phi, &prior, k);

@@ -5,9 +5,116 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v4-directed-merge";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v5-count-frontier";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior has escaped support; complete-kernel error is unknown";
+
+/// Structured error state for the joint filtering/operator path.
+///
+/// `None` means that the corresponding bound is unknown. It is deliberately
+/// preserved through serialization and control decisions instead of being
+/// converted to zero. `escaped_tail` is a posterior probability-mass bound,
+/// derived from the projection's omitted/retained odds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointOperatorError {
+    #[serde(default)]
+    pub observation_likelihood: Option<f64>,
+    #[serde(default)]
+    pub transition: Option<f64>,
+    #[serde(default)]
+    pub escaped_tail: Option<f64>,
+    #[serde(default)]
+    pub kernel_version: Option<String>,
+    #[serde(default)]
+    pub certified: bool,
+}
+
+impl Default for JointOperatorError {
+    fn default() -> Self {
+        Self {
+            observation_likelihood: None,
+            transition: None,
+            escaped_tail: None,
+            kernel_version: None,
+            certified: false,
+        }
+    }
+}
+
+impl JointOperatorError {
+    pub(crate) fn from_projection(projection: Option<JointSupportProjection>) -> Self {
+        let escaped_tail =
+            projection.and_then(|projection| projection.upper_odds.map(|odds| odds / (1.0 + odds)));
+        Self {
+            // A missing support projection does not prove that the observation
+            // likelihood error is zero. The current observation paths expose a
+            // point estimate unless a separate likelihood certificate exists.
+            observation_likelihood: None,
+            // The current hybrid propagation has no certified transition
+            // enclosure. Keep this unknown until a same-kernel bound exists.
+            transition: None,
+            escaped_tail,
+            kernel_version: Some(VERSION.to_owned()),
+            certified: false,
+        }
+    }
+
+    pub(crate) fn with_kernel_version(mut self, kernel_version: String) -> Self {
+        self.kernel_version = Some(kernel_version);
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("observation likelihood", self.observation_likelihood),
+            ("transition", self.transition),
+            ("escaped tail", self.escaped_tail),
+        ] {
+            if value.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
+                return Err(format!("invalid joint operator {name} error"));
+            }
+        }
+        if self
+            .kernel_version
+            .as_ref()
+            .is_some_and(|version| version.is_empty())
+        {
+            return Err("empty joint operator kernel version".into());
+        }
+        if self.certified
+            && (self.observation_likelihood.is_none()
+                || self.transition.is_none()
+                || self.escaped_tail.is_none()
+                || self.kernel_version.is_none())
+        {
+            return Err("certified joint operator error has unknown components".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preserves(&self, previous: &Self) -> bool {
+        fn bound_preserved(current: Option<f64>, previous: Option<f64>) -> bool {
+            match previous {
+                Some(previous) => current.is_some_and(|current| current <= previous),
+                None => true,
+            }
+        }
+        bound_preserved(self.observation_likelihood, previous.observation_likelihood)
+            && bound_preserved(self.transition, previous.transition)
+            && bound_preserved(self.escaped_tail, previous.escaped_tail)
+            && (previous.kernel_version.is_none() || self.kernel_version == previous.kernel_version)
+            && (!previous.certified || self.certified)
+    }
+
+    pub(crate) fn qualifies_for_control(&self, kernel_version: &str) -> bool {
+        self.certified
+            && self.kernel_version.as_deref() == Some(kernel_version)
+            && self.observation_likelihood == Some(0.0)
+            && self.transition == Some(0.0)
+            && self.escaped_tail == Some(0.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +161,7 @@ impl JointSupportProjection {
     pub(crate) fn validate(self) -> Result<()> {
         if self
             .upper_odds
-            .is_some_and(|odds| !odds.is_finite() || odds <= 0.0)
+            .is_some_and(|odds| !odds.is_finite() || odds < 0.0)
         {
             return Err("invalid escaped-support odds".into());
         }
@@ -80,7 +187,9 @@ impl JointSupportProjection {
             (Some(0.0), _) if escaped.upper == 0.0 => {}
             (Some(0.0), _) if retained.lower > 0.0 => {
                 self.upper_odds = Interval::point(escaped.upper)
-                    .div_positive(Interval::point(retained.lower)).ok().map(|odds| odds.upper);
+                    .div_positive(Interval::point(retained.lower))
+                    .ok()
+                    .map(|odds| odds.upper);
             }
             (Some(old), Some(bound)) if bound > 0.0 && retained.lower > 0.0 => {
                 self.upper_odds = Interval::point(old)

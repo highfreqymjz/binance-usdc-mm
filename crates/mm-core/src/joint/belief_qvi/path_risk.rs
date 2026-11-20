@@ -147,17 +147,34 @@ impl JointBranch {
         // trade size. Replace that coordinate *from the pre-jump tube* with
         // the range of actual excitation on this same physical row.
         if let Some((sweep, row)) = sweep_row {
-            let [Nonlinear::HawkesMark { parameters, channel, memory_axes, .. }] = row.nonlinear.as_slice() else {
+            let [
+                Nonlinear::HawkesMark {
+                    parameters,
+                    channel,
+                    memory_axes,
+                    ..
+                },
+            ] = row.nonlinear.as_slice()
+            else {
                 return Err("missing sweep memory source for path transport".into());
             };
-            let c = parameters.channels.get(*channel).ok_or("missing path sweep channel")?;
+            let c = parameters
+                .channels
+                .get(*channel)
+                .ok_or("missing path sweep channel")?;
             let axes = memory_axes.get(*channel).ok_or("missing path sweep axes")?;
             if sweep.channel != *channel || axes.len() != parameters.beta.len() {
                 return Err("path reset differs from physical sweep basis".into());
             }
             for (&axis, &beta) in axes.iter().zip(&parameters.beta) {
-                if axis < prefix || axis >= dimension { return Err("invalid physical memory axis".into()); }
-                image.coordinates[axis] = coordinates[axis].add(c.excitation_interval(sweep.lower, sweep.upper, beta)?)?;
+                if axis < prefix || axis >= dimension {
+                    return Err("invalid physical memory axis".into());
+                }
+                image.coordinates[axis] = coordinates[axis].add(c.excitation_interval(
+                    sweep.lower,
+                    sweep.upper,
+                    beta,
+                )?)?;
             }
         }
         for (axis, interval) in image.coordinates[..prefix].iter_mut().enumerate() {

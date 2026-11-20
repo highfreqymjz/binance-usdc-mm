@@ -157,8 +157,10 @@ fn verify_core_history(
                         && live_frame_binding(before, frame)?
                         && let Some(mark) = after.official_mark.as_ref()
                         && mark.receive_ns == frame.receive_ns
-                        && frame.facts.iter().any(|fact| matches!(fact,
-                            Fact::OfficialMark(candidate) if same_mark(candidate, mark)))
+                        && frame.facts.iter().any(|fact| {
+                            matches!(fact,
+                            Fact::OfficialMark(candidate) if same_mark(candidate, mark))
+                        })
                     {
                         official_mark = Some(mark);
                         sources.valuation = Some(ValuationMark {
@@ -711,8 +713,7 @@ impl PredictionReport {
                     .as_ref()
                     .ok_or("frozen predictor lacks prior archived model")?;
                 let (identity, version) = artifact.identity()?;
-                let joint = &artifact
-                    .joint;
+                let joint = &artifact.joint;
                 if predictor.artifact_sha256 != identity
                     || predictor.model_version != version
                     || predictor.value_sha256 != artifact.value_hash().ok()
@@ -1148,7 +1149,20 @@ mod tests {
                 coverage_complete: true,
             },
             flow_id: "wait".into(),
-            support: mm_core::contracts::SupportDomain::default(),
+            support: mm_core::contracts::SupportDomain {
+                minimum_spread_ticks: 1,
+                maximum_spread_ticks: 1_000,
+                maximum_order_lots: 100,
+                maximum_inventory_lots: 1_000,
+                minimum_reference: 1,
+                maximum_reference: 1_000_000_000,
+                minimum_official_mark: 1,
+                maximum_official_mark: 1_000_000_000,
+                max_step_seconds: 0.01,
+                max_steps: 100,
+                tolerance: 1e-6,
+                maximum_money_projection_error: 1e-9,
+            },
             maximum_market_age_ns: 1,
         };
         json!({"kind":"prediction_scored","schema":1,"seq":2,"before_sequence":1,

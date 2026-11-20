@@ -155,15 +155,20 @@ pub struct SparseActionValue {
     /// while certification of the recorded policy uses only its own edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_error: Option<f64>,
+    /// This action followed by the same graph's no-new-risk policy.
+    /// A model-domain value, not an executable lower or an all-safe upper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted: Option<SparseRestricted>,
     /// Upper bound on expected reviews under the worst subsequent legal policy,
     /// using the exact normalization of the supplied floating weights.
     pub maximum_expected_reviews: f64,
     pub successors: Vec<usize>,
 }
-// Not consumed by any production decision path yet: the online gate still
-// refuses new risk (`OnlineContinuationUnbound`). Built for its checks only.
-#[cfg(test)]
 impl SparseActionValue {
+    /// Conservative lower bound for the executable policy represented by this
+    /// action's recorded successor policy. It is available to the live gate
+    /// only after the caller has independently validated the action domain,
+    /// path-risk contract and replay identity.
     pub(crate) fn executable_policy_lower(&self) -> Option<f64> {
         let error = sparse_error(self.policy_error).ok()??;
         finite((self.value - error).next_down()).ok()
@@ -403,6 +408,7 @@ pub fn validate_sparse<M: SparseInformationModel>(
                     && sparse_same_bound(a.lower, b.lower)
                     && sparse_same_bound(a.upper, b.upper)
                     && sparse_same_bound(a.policy_error, b.policy_error)
+                    && a.restricted.is_none()
                     && a.maximum_expected_reviews.to_bits() == b.maximum_expected_reviews.to_bits()
                     && a.successors == b.successors
             })
@@ -651,6 +657,7 @@ impl SparseActionAccumulator {
             lower,
             upper,
             policy_error: self.policy_error,
+            restricted: None,
             maximum_expected_reviews: self.reviews,
             successors: self.successors,
         })
@@ -705,8 +712,6 @@ struct SparseFrame<S> {
     remaining: std::vec::IntoIter<SparseAction<S>>,
     current: Option<SparseEvaluation<S>>,
     values: Vec<SparseActionValue>,
-    /// Restricted value of each evaluated action, parallel to `values`.
-    restricted_values: Vec<Option<SparseRestricted>>,
     tracks_restricted: bool,
 }
 struct SparseEvaluation<S> {
@@ -805,7 +810,6 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 depth,
                 rank,
                 values: Vec::with_capacity(actions.len()),
-                restricted_values: Vec::with_capacity(actions.len()),
                 tracks_restricted: false,
                 remaining: actions.into_iter(),
                 current: None,
@@ -842,10 +846,9 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let current = frame.current.as_mut().ok_or("missing sparse action")?;
             let Some(outcome) = current.action.outcomes.get(current.outcome) else {
                 let evaluated = frame.current.take().ok_or("missing sparse action")?;
-                frame.restricted_values.push(evaluated.restricted);
-                frame
-                    .values
-                    .push(evaluated.accumulation.finish(evaluated.action.id)?);
+                let mut value = evaluated.accumulation.finish(evaluated.action.id)?;
+                value.restricted = evaluated.restricted;
+                frame.values.push(value);
                 stack.push(frame);
                 continue;
             };
@@ -932,7 +935,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         self.depths[frame.index] = remaining_depth;
         let restricted = if frame.tracks_restricted {
             let admitted: Vec<&SparseRestricted> =
-                frame.restricted_values.iter().flatten().collect();
+                frame.values.iter().filter_map(|action| action.restricted.as_ref()).collect();
             admitted
                 .iter()
                 .max_by(|a, b| a.value.total_cmp(&b.value))
@@ -997,8 +1000,7 @@ pub struct Flow {
     /// rounding of −Σ b_i.
     pub implicit_drift: Option<f64>,
 }
-impl Flow {
-}
+impl Flow {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Options {
     pub start: f64,
@@ -1898,12 +1900,8 @@ impl ExitBound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionContinuation {
-    JointGated,
     /// Fixed-T Bellman window solved from the live joint posterior.
     JointRootedWindow,
-    DenseUnconstrained,
-    DenseRestricted,
-    DenseGated,
     Boundary,
 }
 
@@ -2102,18 +2100,12 @@ pub struct Decision {
     pub unidentified: bool,
 }
 
-
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Refinement {
     pub maximum_rounds: usize,
     pub maximum_cells_per_axis: usize,
     pub value_tolerance: f64,
 }
-
-
-
 
 #[cfg(test)]
 mod tests {
@@ -2135,7 +2127,7 @@ mod tests {
         ];
         let report = |rows, chosen, lower| {
             super::DecisionErrorReport::from_bounds(
-                super::DecisionContinuation::JointGated,
+                super::DecisionContinuation::JointRootedWindow,
                 rows,
                 chosen,
                 lower,
@@ -2359,15 +2351,6 @@ mod tests {
         );
     }
 
-
-
-
-
-
-
-
-
-
     /// Off the lattice the stencil is a probability law on simplex vertices
     /// whose mean is the posterior (dependent rounding).
     #[test]
@@ -2540,14 +2523,11 @@ mod tests {
         });
         assert!(!budget.covers(0.0, &state));
     }
-
-
 }
 
 #[cfg(test)]
 mod sparse_bellman_invariants {
     use super::*;
-
 
     #[test]
     fn sparse_error_intervals_reject_overflow_and_preserve_unknown() {

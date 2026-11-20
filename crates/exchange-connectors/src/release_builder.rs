@@ -24,8 +24,7 @@
 use crate::{
     Result,
     release_calibration::{
-        HawkesChannelPlan, HawkesPlan, Plan, Report, hawkes_request,
-        split_time,
+        HawkesChannelPlan, HawkesPlan, Plan, Report, hawkes_request, split_time,
     },
     training_export::{Dataset, Spec},
 };
@@ -41,7 +40,6 @@ use mm_core::{
             AdverseSelection, AdverseSelectionReset, EdgeAccounting, ErrorEstimation, Estimate,
             JointWealthAttachment, LocalPath, MemoryAttachment, ModeSpec, Program,
         },
-        control::Plan as CommandPlan,
         fitting::{self, DiffusionRequest},
         hawkes::{EventKind, Mark, MarkContext, Parameters},
         numeric::FitOptions,
@@ -1035,10 +1033,8 @@ impl Generator {
     fn mark_axis(&self) -> usize {
         self.buy_memory() + 4
     }
-    /// Remaining new/amended-order headroom of the actual request ledger: a
-    /// Core resource, set to the ledger's admissible count at every
-    /// decision; each new or amended order consumes one; no refill is
-    /// assumed inside the window (conservative).
+    /// Conservative headroom of the actual request ledger. Each command
+    /// consumes one unit; no refill is credited inside the window.
     fn request_axis(&self) -> usize {
         self.buy_memory() + 7
     }
@@ -1768,6 +1764,9 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                             price,
                             lots: *lots,
                         });
+                        if live(mode, -side).len() < g.levels {
+                            choices.push(vec![opposite.clone(), cancel.clone()]);
+                        }
                         opposite.after_ack = vec![0];
                         choices.push(vec![cancel.clone(), opposite]);
                     }
@@ -2364,18 +2363,32 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
 /// Largest contiguous cell satisfying the declared error at the compiled
 /// lower-end jump. Try the unbounded remainder first; finite cuts use
 /// monotonicity, not iteration over every possible exchange quantity.
-fn sweep_cell_end(channel: &mm_core::joint::hawkes::Channel, beta: f64, lo: i64,
-    hi: Option<i64>, tolerance: f64) -> Result<Option<i64>> {
+fn sweep_cell_end(
+    channel: &mm_core::joint::hawkes::Channel,
+    beta: f64,
+    lo: i64,
+    hi: Option<i64>,
+    tolerance: f64,
+) -> Result<Option<i64>> {
     let shift = beta * channel.excitation_strength(lo)?;
-    let fits = |end| -> Result<bool> { Ok(channel.excitation_error(lo, end, beta, shift)? <= tolerance) };
-    if fits(hi)? { return Ok(hi); }
-    if !fits(Some(lo))? { return Err("sweep jump tolerance below singleton floating point enclosure".into()); }
+    let fits =
+        |end| -> Result<bool> { Ok(channel.excitation_error(lo, end, beta, shift)? <= tolerance) };
+    if fits(hi)? {
+        return Ok(hi);
+    }
+    if !fits(Some(lo))? {
+        return Err("sweep jump tolerance below singleton floating point enclosure".into());
+    }
     let mut left = lo;
     let mut right = hi.unwrap_or(i64::MAX);
     while left < right {
         let width = right - left;
         let mid = left + width / 2 + width % 2;
-        if fits(Some(mid))? { left = mid; } else { right = mid - 1; }
+        if fits(Some(mid))? {
+            left = mid;
+        } else {
+            right = mid - 1;
+        }
     }
     Ok(Some(left))
 }
@@ -2426,7 +2439,8 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                 .collect();
             for priority in permutations(&eligible, limit)? {
                 for bin in 0..=g.schema.trade_lots.len() {
-                    let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>), Vec<f64>> = BTreeMap::new();
+                    let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>), Vec<f64>> =
+                        BTreeMap::new();
                     for theta in 0..g.hidden() {
                         let under = g.under(&g.hypotheses[theta]);
                         let mut ahead = 0i64;
@@ -2461,17 +2475,25 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                         // lot bin has just one sweep, however large the resting order is.
                         let mut breaks = vec![bin_lo];
                         for &(ahead, quantity) in &starts {
-                            if quantity == 0 { continue; }
-                            let last = ahead.checked_add(quantity).ok_or("sweep threshold overflow")?;
+                            if quantity == 0 {
+                                continue;
+                            }
+                            let last = ahead
+                                .checked_add(quantity)
+                                .ok_or("sweep threshold overflow")?;
                             let hi = bin_hi.map_or(last, |v| v.min(last));
                             let first = ahead + 1; // quantity > 0 and last was checked
                             // bin_lo is already present; fill ranges follow FIFO and do
                             // not overlap. Enforce construction capacity before allocating.
                             let lo = first.max(bin_lo.saturating_add(1));
                             if lo <= hi {
-                                let count = usize::try_from(hi - lo + 1).map_err(|_| "sweep region count overflow")?;
+                                let count = usize::try_from(hi - lo + 1)
+                                    .map_err(|_| "sweep region count overflow")?;
                                 if breaks.len().checked_add(count).is_none_or(|n| n > limit) {
-                                    return Err("physical sweep regions exceed construction capacity".into());
+                                    return Err(
+                                        "physical sweep regions exceed construction capacity"
+                                            .into(),
+                                    );
                                 }
                                 breaks.extend(lo..=hi);
                             }
@@ -2482,15 +2504,40 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                             let hi = breaks.get(i + 1).map(|next| next - 1).or(bin_hi);
                             let mut lo = *from;
                             loop {
-                                let end = sweep_cell_end(&p.channels[channel], p.beta[0], lo, hi, joint.maximum_sweep_jump_error)?;
-                                let probability = p.channels[channel].marks.quantity_interval_mass(0, lo, end)?;
+                                let end = sweep_cell_end(
+                                    &p.channels[channel],
+                                    p.beta[0],
+                                    lo,
+                                    hi,
+                                    joint.maximum_sweep_jump_error,
+                                )?;
+                                let probability = p.channels[channel]
+                                    .marks
+                                    .quantity_interval_mass(0, lo, end)?;
                                 if probability > 0.0 {
-                                    let fills = starts.iter().map(|(ahead, quantity)| (*from - *ahead).clamp(0, *quantity)).collect();
-                                    merged.entry((fills, lo, end)).or_insert_with(|| vec![0.0; g.hidden()])[theta] = probability;
-                                    if merged.len() > limit { return Err("sweep memory resolution exceeds physical row capacity".into()); }
+                                    let fills = starts
+                                        .iter()
+                                        .map(|(ahead, quantity)| {
+                                            (*from - *ahead).clamp(0, *quantity)
+                                        })
+                                        .collect();
+                                    merged
+                                        .entry((fills, lo, end))
+                                        .or_insert_with(|| vec![0.0; g.hidden()])[theta] =
+                                        probability;
+                                    if merged.len() > limit {
+                                        return Err(
+                                            "sweep memory resolution exceeds physical row capacity"
+                                                .into(),
+                                        );
+                                    }
                                 }
-                                if end == hi { break; }
-                                lo = end.and_then(|q| q.checked_add(1)).ok_or("cannot represent tail excitation partition")?;
+                                if end == hi {
+                                    break;
+                                }
+                                lo = end
+                                    .and_then(|q| q.checked_add(1))
+                                    .ok_or("cannot represent tail excitation partition")?;
                             }
                         }
                     }
@@ -2533,7 +2580,12 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                                 label,
                                 base,
                                 channel,
-                                sweep: Some(mm_core::joint::belief_qvi::SweepQuantity { channel, side: -side, lower, upper }),
+                                sweep: Some(mm_core::joint::belief_qvi::SweepQuantity {
+                                    channel,
+                                    side: -side,
+                                    lower,
+                                    upper,
+                                }),
                                 transition,
                                 destination: 0,
                                 guard: guard.clone(),
@@ -2624,16 +2676,30 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         .joint
         .as_ref()
         .ok_or("joint generation contract missing")?;
-    let p = joint.physical_hawkes.as_ref().ok_or("physical-time Hawkes missing")?;
-    if !joint.maximum_sweep_jump_error.is_finite() || joint.maximum_sweep_jump_error <= 0.0 { return Err("invalid sweep jump tolerance".into()); }
-    if p.channels.len() != 2 || p.beta.len() != 1
-        || p.channels[0].kind != EventKind::ConsumeAsk || p.channels[1].kind != EventKind::ConsumeBid {
-        return Err("physical sweep requires buy/sell aggressor channels and one decay basis".into());
+    let p = joint
+        .physical_hawkes
+        .as_ref()
+        .ok_or("physical-time Hawkes missing")?;
+    if !joint.maximum_sweep_jump_error.is_finite() || joint.maximum_sweep_jump_error <= 0.0 {
+        return Err("invalid sweep jump tolerance".into());
+    }
+    if p.channels.len() != 2
+        || p.beta.len() != 1
+        || p.channels[0].kind != EventKind::ConsumeAsk
+        || p.channels[1].kind != EventKind::ConsumeBid
+    {
+        return Err(
+            "physical sweep requires buy/sell aggressor channels and one decay basis".into(),
+        );
     }
     for c in &p.channels {
         c.marks.validate()?;
-        if c.marks.bins.iter().any(|b| b.offset != 0 && b.probability > 0.0)
-            || c.marks.tail_offset != 0 && c.marks.tail_probability > 0.0 {
+        if c.marks
+            .bins
+            .iter()
+            .any(|b| b.offset != 0 && b.probability > 0.0)
+            || c.marks.tail_offset != 0 && c.marks.tail_probability > 0.0
+        {
             return Err("physical sweep lacks released nonzero-offset marks".into());
         }
     }
@@ -3168,7 +3234,6 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             });
             impulses.push(InterventionSpec {
                 id: action.id.clone(),
-                plan: CommandPlan::default(),
                 reset,
                 wealth: constant(0.0, d),
             });
@@ -3190,7 +3255,6 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             flows: vec![FlowSpec {
                 scheduled: None,
                 id: FLOW.into(),
-                plan: CommandPlan::default(),
                 hidden_rates: zeros(h, d),
                 hidden_wealth: zeros(h, d),
                 drift,
@@ -3319,13 +3383,18 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             source_axes,
             law: mm_core::joint::belief_qvi::JointLaw {
                 maximum_sweep_jump_error: joint.maximum_sweep_jump_error,
-                sweep_marks: physical_hawkes.channels.iter().map(|ch| ch.marks.clone()).collect(),
+                sweep_marks: physical_hawkes
+                    .channels
+                    .iter()
+                    .map(|ch| ch.marks.clone())
+                    .collect(),
                 path_risk: joint.path_risk.clone(),
                 lot_atoms: lot,
+                request_headroom_axis: Some(g.request_axis()),
                 catalog: modes.clone(),
                 other_events: others,
                 interventions,
-                schema: 6,
+                schema: mm_core::joint::belief_qvi::JOINT_LAW_SCHEMA,
                 maximum_branches: joint.maximum_branches,
                 maximum_pending: joint.maximum_pending,
                 maximum_observations: joint.maximum_observations,
@@ -3394,7 +3463,6 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 seconds: g.window_seconds,
                 options: joint.options.clone(),
                 seed,
-                value_rate_upper: None,
                 minimum_review_seconds: g.minimum_review_seconds,
             },
         }),

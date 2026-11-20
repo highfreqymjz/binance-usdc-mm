@@ -54,27 +54,15 @@ pub(super) struct ContinuationBound {
     displacement: f64,
 }
 
-#[expect(
-    dead_code,
-    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
-)]
 fn constant_field(field: &Affine) -> Option<f64> {
     (field.nonlinear.is_empty() && field.coefficients.iter().all(|v| *v == 0.0))
         .then_some(field.intercept)
 }
-#[expect(
-    dead_code,
-    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
-)]
 fn depends_on(field: &Affine, axes: &[usize]) -> bool {
     axes.iter()
         .any(|a| field.coefficients.get(*a).is_some_and(|v| *v != 0.0))
         || field.nonlinear.iter().any(|t| nonlinear_depends(t, axes))
 }
-#[expect(
-    dead_code,
-    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
-)]
 fn nonlinear_depends(term: &Nonlinear, axes: &[usize]) -> bool {
     match term {
         Nonlinear::Product { left, right } => depends_on(left, axes) || depends_on(right, axes),
@@ -97,10 +85,6 @@ fn nonlinear_depends(term: &Nonlinear, axes: &[usize]) -> bool {
         Nonlinear::Queue { .. } => true,
     }
 }
-#[expect(
-    dead_code,
-    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
-)]
 /// The single Hawkes term of an event rate, or None when the rate has none.
 fn hawkes_term(
     field: &Affine,
@@ -131,19 +115,11 @@ fn hawkes_term(
         _ => Ok(None),
     }
 }
-#[expect(
-    dead_code,
-    reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
-)]
 fn zero(field: &Affine) -> bool {
     constant_field(field) == Some(0.0)
 }
 
 impl ContinuationBound {
-    #[expect(
-        dead_code,
-        reason = "the bound is rejected as unverified (58aa3bb8); kept for its re-qualification"
-    )]
     /// Verify the preconditions on the actual release and extract the
     /// constants. Err(reason) means the bound is not available (Unknown).
     pub(super) fn derive(artifact: &Artifact, runtime: &JointRuntime) -> Result<Self> {

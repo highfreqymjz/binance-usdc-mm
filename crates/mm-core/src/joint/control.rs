@@ -210,8 +210,7 @@ pub struct Delivered {
     pub terminal_orders: BTreeSet<OrderKey>,
     pub market_source_time: f64,
 }
-impl Delivered {
-}
+impl Delivered {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegerAxis {

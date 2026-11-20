@@ -128,7 +128,6 @@ fn assessment_current(
             ))?)
 }
 
-
 fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
     if now_ns < state.clock_ns || state.halted.contains(crate::engine::SHUTDOWN_HALT) {
         return StatusSemantic::ProcessAlive;
@@ -545,7 +544,4 @@ mod safety_invariants {
             );
         }
     }
-
-
-
 }

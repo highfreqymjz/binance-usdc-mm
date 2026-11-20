@@ -23,7 +23,7 @@ struct PhysicalKey {
 /// Borrow the ordered execution/risk context, excluding only diagnostics.
 /// The context is interned within a measure, so distinct physical atoms with
 /// the same pending/order/risk context share its key allocation. The emitted
-/// posterior still owns its original branch data and has the same wire schema.
+/// posterior has the same wire schema.
 #[derive(Serialize)]
 struct ExecutionKey<'a> {
     path_risk: &'a Option<crate::risk::PathRiskState>,
@@ -116,15 +116,65 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
+// Store the exact execution resources once per conditional mixture.
+// Occurrence times remain atom-local diagnostics, as in the existing key.
+struct ConditionalGroup {
+    execution: ExecutionContext,
+    atoms: BTreeMap<PhysicalKey, (PhysicalAtom, f64)>,
+}
+
+struct ExecutionContext {
+    path_risk: Option<crate::risk::PathRiskState>,
+    pending: Vec<PendingNotification>,
+    order_keys: Vec<Option<JointOrderBinding>>,
+    commands: Vec<JointCommandBinding>,
+    command_effects: Vec<CommandEffect>,
+    order_priority: Vec<Option<u64>>,
+    next_priority: u64,
+}
+
+struct PhysicalAtom {
+    mass: f64,
+    theta: ThetaMeasure,
+    state: State,
+    occurrence_times: Vec<f64>,
+    accrued_wealth: f64,
+    covariance: Option<BranchCovariance>,
+    unnotified: Vec<UnnotifiedPublic>,
+}
+
+impl PhysicalAtom {
+    fn into_branch(self, execution: &ExecutionContext, correction: f64) -> JointBranch {
+        let mut pending = execution.pending.clone();
+        for (message, time) in pending.iter_mut().zip(self.occurrence_times) {
+            message.occurred_at = time;
+        }
+        JointBranch {
+            mass: self.mass + correction,
+            theta: self.theta,
+            path_risk: execution.path_risk.clone(),
+            state: self.state,
+            pending,
+            order_keys: execution.order_keys.clone(),
+            commands: execution.commands.clone(),
+            command_effects: execution.command_effects.clone(),
+            order_priority: execution.order_priority.clone(),
+            next_priority: execution.next_priority,
+            accrued_wealth: self.accrued_wealth,
+            covariance: self.covariance,
+            unnotified: self.unnotified,
+        }
+    }
+}
+
 pub(super) struct JointBranchMeasure {
-    contexts: BTreeMap<Vec<u8>, BTreeMap<PhysicalKey, (JointBranch, f64)>>,
+    contexts: BTreeMap<Vec<u8>, ConditionalGroup>,
     context_key: Vec<u8>,
     physical_key: PhysicalKey,
     len: usize,
     maximum: usize,
     projection: Option<ProjectionAccumulator>,
     stage: Option<(&'static str, f64)>,
-
 }
 struct ProjectionAccumulator {
     escaped: Interval,
@@ -154,7 +204,9 @@ impl JointBranchMeasure {
     }
 
     pub(super) fn escaped(&self) -> Interval {
-        self.projection.as_ref().map_or(Interval::point(0.0), |p| p.escaped)
+        self.projection
+            .as_ref()
+            .map_or(Interval::point(0.0), |p| p.escaped)
     }
 
     pub(super) fn is_bounded(&self) -> bool {
@@ -163,31 +215,45 @@ impl JointBranchMeasure {
 
     pub(super) fn escape(&mut self, mass: Interval) -> Result<()> {
         let projection = self.projection.as_mut().ok_or_else(|| {
-            format!("{}: joint row exceeds retained notification support", qvi::COMPUTE_DEADLINE)
+            format!(
+                "{}: joint row exceeds retained notification support",
+                qvi::COMPUTE_DEADLINE
+            )
         })?;
         projection.escaped = projection.escaped.add(mass)?;
         Ok(())
     }
 
     fn make_projection_room(&mut self, incoming: f64) -> Result<bool> {
-        let projection = self.projection.as_mut().ok_or("missing support projection")?;
+        let projection = self
+            .projection
+            .as_mut()
+            .ok_or("missing support projection")?;
         if incoming > projection.floor {
-            let (context, key, weight) = self.contexts.iter()
-                .flat_map(|(context, group)| group.iter().map(move |(key, (atom, correction))| {
-                    (context, key, atom.mass + correction)
-                }))
+            let (context, key, weight) = self
+                .contexts
+                .iter()
+                .flat_map(|(context, group)| {
+                    group.atoms.iter().map(move |(key, (atom, correction))| {
+                        (context, key, atom.mass + correction)
+                    })
+                })
                 .min_by(|a, b| a.2.total_cmp(&b.2))
                 .ok_or("zero retained atom capacity")?;
             projection.floor = weight;
             if incoming > weight {
                 let context = context.clone();
                 let key = key.clone();
-                let group = self.contexts.get_mut(&context).ok_or("missing projection context")?;
-                let (evicted, correction) = group.remove(&key).ok_or("missing evicted atom")?;
-                projection.escaped = projection.escaped.add(
-                    Interval::point(evicted.mass).add(Interval::point(correction))?,
-                )?;
-                if group.is_empty() {
+                let group = self
+                    .contexts
+                    .get_mut(&context)
+                    .ok_or("missing projection context")?;
+                let (evicted, correction) =
+                    group.atoms.remove(&key).ok_or("missing evicted atom")?;
+                projection.escaped = projection
+                    .escaped
+                    .add(Interval::point(evicted.mass).add(Interval::point(correction))?)?;
+                if group.atoms.is_empty() {
                     self.contexts.remove(&context);
                 }
                 self.len -= 1;
@@ -216,19 +282,24 @@ impl JointBranchMeasure {
         let mut pending_max = 0;
         let mut public_labels: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
         let has_context = self.contexts.contains_key(&self.context_key);
-        let entries = self
-            .contexts
-            .values()
-            .flat_map(|group| group.iter().map(|(key, (branch, _))| (key, branch)));
-        for (key, branch) in entries.chain(std::iter::once((&self.physical_key, incoming))) {
+        let entries = self.contexts.values().flat_map(|group| {
+            group
+                .atoms
+                .keys()
+                .map(|key| (key, group.execution.pending.len()))
+        });
+        for (key, pending) in entries.chain(std::iter::once((
+            &self.physical_key,
+            incoming.pending.len(),
+        ))) {
             modes.insert(key.mode);
             coordinates.insert(key.coordinates.as_slice());
             thetas.insert(key.theta.as_slice());
             covariances.insert(key.covariance.as_slice());
             wealth.insert(key.wealth);
             public_measures.insert(key.unnotified.as_slice());
-            pending_max = pending_max.max(branch.pending.len());
-            for item in &branch.unnotified {
+            pending_max = pending_max.max(pending);
+            for item in &key.unnotified {
                 let (atoms, maximum) = public_labels.entry(&item.label).or_default();
                 *atoms += 1;
                 *maximum = (*maximum).max(item.count);
@@ -327,68 +398,69 @@ impl JointBranchMeasure {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Some((existing, correction)) = self
-            .contexts
-            .get_mut(&self.context_key)
-            .and_then(|group| group.get_mut(&self.physical_key))
-        {
+        if let Some(group) = self.contexts.get_mut(&self.context_key) {
             // The key is lossless on validated path resources. JSON maps
             // nonfinite numbers to null; fail closed on any invalid collision
             // instead of merging it with a different or absent risk resource.
-            if existing.path_risk != branch.path_risk {
+            if group.execution.path_risk != branch.path_risk {
                 return Err("ambiguous path risk identity in posterior key".into());
             }
-            let mass = existing.mass + branch.mass;
-            if !mass.is_finite() {
-                return Err("joint branch mass overflow".into());
-            }
-            // Compensate low-order terms lost while combining equivalent histories.
-            // This is not an enclosure of the full propagation error.
-            let lost = if existing.mass >= branch.mass {
-                (existing.mass - mass) + branch.mass
-            } else {
-                (branch.mass - mass) + existing.mass
-            };
-            if let Some(projection) = &mut self.projection {
-                // FastTwoSum above gives the exact signed residual of the
-                // two incoming binary weights. Keep a submeasure and charge
-                // only its actual deficit, including upward-rounded sums.
-                let (lower, deficit) = if lost < 0.0 {
-                    let lower = mass.next_down();
-                    (lower, Interval::point(mass - lower).add(Interval::point(lost))?)
-                } else {
-                    (mass, Interval::point(lost))
-                };
-                existing.mass = lower;
-                projection.escaped = projection.escaped.add(deficit)?;
-            } else {
-                let next_correction = *correction + lost;
-                if !next_correction.is_finite() || !(mass + next_correction).is_finite() {
+            if let Some((existing, correction)) = group.atoms.get_mut(&self.physical_key) {
+                let mass = existing.mass + branch.mass;
+                if !mass.is_finite() {
                     return Err("joint branch mass overflow".into());
                 }
-                existing.mass = mass;
-                *correction = next_correction;
-            }
-            // Do not synthesize/round a new theta vector. Either representative
-            // has the same ratios and exact guard signs. Choose deterministically.
-            if branch
-                .theta
-                .masses
-                .iter()
-                .map(|x| x.to_bits())
-                .cmp(existing.theta.masses.iter().map(|x| x.to_bits()))
-                .is_lt()
-            {
-                existing.theta = branch.theta;
-            }
-            // Phase is the released age state. The timestamp is not read by
-            // the delivery operator, but retained for diagnostic serialization.
-            for (old, new) in existing.pending.iter_mut().zip(branch.pending) {
-                if new.occurred_at.total_cmp(&old.occurred_at).is_lt() {
-                    old.occurred_at = new.occurred_at;
+                // Compensate low-order terms lost while combining equivalent histories.
+                // This is not an enclosure of the full propagation error.
+                let lost = if existing.mass >= branch.mass {
+                    (existing.mass - mass) + branch.mass
+                } else {
+                    (branch.mass - mass) + existing.mass
+                };
+                if let Some(projection) = &mut self.projection {
+                    // FastTwoSum above gives the exact signed residual of the
+                    // two incoming binary weights. Keep a submeasure and charge
+                    // only its actual deficit, including upward-rounded sums.
+                    let (lower, deficit) = if lost < 0.0 {
+                        let lower = mass.next_down();
+                        (
+                            lower,
+                            Interval::point(mass - lower).add(Interval::point(lost))?,
+                        )
+                    } else {
+                        (mass, Interval::point(lost))
+                    };
+                    existing.mass = lower;
+                    projection.escaped = projection.escaped.add(deficit)?;
+                } else {
+                    let next_correction = *correction + lost;
+                    if !next_correction.is_finite() || !(mass + next_correction).is_finite() {
+                        return Err("joint branch mass overflow".into());
+                    }
+                    existing.mass = mass;
+                    *correction = next_correction;
                 }
+                // Do not synthesize/round a new theta vector. Either representative
+                // has the same ratios and exact guard signs. Choose deterministically.
+                if branch
+                    .theta
+                    .masses
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .cmp(existing.theta.masses.iter().map(|x| x.to_bits()))
+                    .is_lt()
+                {
+                    existing.theta = branch.theta;
+                }
+                // Phase is the released age state. The timestamp is not read by
+                // the delivery operator, but retained for diagnostic serialization.
+                for (old, new) in existing.occurrence_times.iter_mut().zip(branch.pending) {
+                    if new.occurred_at.total_cmp(old).is_lt() {
+                        *old = new.occurred_at;
+                    }
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         if self.len == self.maximum {
             if self.projection.is_some() {
@@ -399,12 +471,31 @@ impl JointBranchMeasure {
                 return Err(self.capacity_error(&branch));
             }
         }
-        let group = if let Some(group) = self.contexts.get_mut(&self.context_key) {
-            group
-        } else {
-            self.contexts.entry(self.context_key.clone()).or_default()
+        let atom = PhysicalAtom {
+            mass: branch.mass,
+            theta: branch.theta,
+            state: branch.state,
+            occurrence_times: branch.pending.iter().map(|p| p.occurred_at).collect(),
+            accrued_wealth: branch.accrued_wealth,
+            covariance: branch.covariance,
+            unnotified: branch.unnotified,
         };
-        group.insert(self.physical_key.clone(), (branch, 0.0));
+        let group = self
+            .contexts
+            .entry(self.context_key.clone())
+            .or_insert_with(|| ConditionalGroup {
+                execution: ExecutionContext {
+                    path_risk: branch.path_risk,
+                    pending: branch.pending,
+                    order_keys: branch.order_keys,
+                    commands: branch.commands,
+                    command_effects: branch.command_effects,
+                    order_priority: branch.order_priority,
+                    next_priority: branch.next_priority,
+                },
+                atoms: BTreeMap::new(),
+            });
+        group.atoms.insert(self.physical_key.clone(), (atom, 0.0));
         self.len += 1;
         Ok(())
     }
@@ -412,10 +503,12 @@ impl JointBranchMeasure {
     pub(super) fn into_branches(self) -> Vec<JointBranch> {
         let mut branches = Vec::with_capacity(self.len);
         for group in self.contexts.into_values() {
-            branches.extend(group.into_values().map(|(mut branch, correction)| {
-                branch.mass += correction;
-                branch
-            }));
+            branches.extend(
+                group
+                    .atoms
+                    .into_values()
+                    .map(|(atom, correction)| atom.into_branch(&group.execution, correction)),
+            );
         }
         branches
     }
@@ -489,6 +582,25 @@ mod tests {
         assert_eq!(b.pending[0].phase, 1);
         assert_eq!(b.pending[0].occurred_at, 1.0);
         assert_eq!(b.mass * b.accrued_wealth, -7.0);
+    }
+
+    #[test]
+    fn shared_execution_context_preserves_distinct_physical_atoms() {
+        let first = branch(vec![3.0, 5.0]);
+        let mut second = first.clone();
+        second.state.coordinates[1] = 1.0;
+        second.pending[0].occurred_at = 2.0;
+
+        let mut measure = JointBranchMeasure::new(2);
+        measure.insert(first).unwrap();
+        measure.insert(second).unwrap();
+        assert_eq!(measure.contexts.len(), 1);
+        let atoms = measure.into_branches();
+        assert_eq!(atoms.len(), 2);
+        assert_eq!(atoms[0].state.coordinates[1], 0.0);
+        assert_eq!(atoms[0].pending[0].occurred_at, 1.0);
+        assert_eq!(atoms[1].state.coordinates[1], 1.0);
+        assert_eq!(atoms[1].pending[0].occurred_at, 2.0);
     }
 
     #[test]

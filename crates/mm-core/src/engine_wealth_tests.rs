@@ -415,10 +415,17 @@ fn reconciled(s: &mut State, position_equity: Option<i128>) {
         bid: true,
         ask: true,
     });
-    std::sync::Arc::make_mut(&mut s.config).mandate.max_gross_quantity_atoms = Some(s.config.mandate.max_absolute_quantity_atoms);
-    std::sync::Arc::make_mut(&mut s.config).mandate.max_holding_ns = Some(10);
-    std::sync::Arc::make_mut(&mut s.config).mandate.max_exposure_atom_ns = Some(1_000_000);
-    std::sync::Arc::make_mut(&mut s.config).mandate.exit_policy = Some("fixed-input-safety-check".into());
+    std::sync::Arc::make_mut(&mut s.config)
+        .mandate
+        .max_gross_quantity_atoms = Some(s.config.mandate.max_absolute_quantity_atoms);
+    std::sync::Arc::make_mut(&mut s.config)
+        .mandate
+        .max_holding_ns = Some(10);
+    std::sync::Arc::make_mut(&mut s.config)
+        .mandate
+        .max_exposure_atom_ns = Some(1_000_000);
+    std::sync::Arc::make_mut(&mut s.config).mandate.exit_policy =
+        Some("fixed-input-safety-check".into());
     s.funding_forecast = Some(crate::facts::FundingForecast {
         rate_atoms: 0,
         rate_scale: 8,
@@ -631,7 +638,9 @@ fn admission_judges_an_isolated_position_on_its_own_equity() {
 #[test]
 fn exposure_time_and_holding_clock_are_derived_during_event_application() {
     let mut s = state();
-    std::sync::Arc::make_mut(&mut s.config).mandate.max_exposure_atom_ns = Some(20);
+    std::sync::Arc::make_mut(&mut s.config)
+        .mandate
+        .max_exposure_atom_ns = Some(20);
     s.ledger.position = 2;
     mark(&mut s, 5);
     assert_eq!(s.position_since_ns, Some(5));

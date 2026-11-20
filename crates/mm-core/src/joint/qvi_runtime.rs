@@ -12,8 +12,8 @@ use crate::{
     Result,
     engine::{CommandStatus, State as EngineState},
 };
-use serde::{Deserialize, Serialize};
 use qvi::cell_enclosure::Interval;
+use serde::{Deserialize, Serialize};
 mod continuation_bound;
 pub mod residual;
 mod window;
@@ -508,11 +508,6 @@ pub struct RootedWindowContract {
     /// The actual causal posterior the release was built from; activation
     /// refilters recorded history from it, it is never a fresh prior.
     pub seed: JointPosterior,
-    /// Legacy release metadata in money per second. Retained for wire
-    /// compatibility; a rate cannot certify early disposal or replace a
-    /// continuation bound through the fixed T and g.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_rate_upper: Option<f64>,
     /// Shortest review plan δ the controller may choose (seconds, at least
     /// the deployed receive-to-decision loop): wait flows are offered with
     /// δ = D / 2^k >= this, D the release's maximum review.
@@ -560,6 +555,50 @@ fn required_exit<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<JointExitContract>, D::Error> {
     Option::<JointExitContract>::deserialize(deserializer)
 }
+#[derive(Debug, Serialize)]
+struct RuntimeActionBinding {
+    plan: Plan,
+    /// Exact same-K reset with concrete prices and canonical identities bound
+    /// to the side-effect-free Core preview. The root expansion reuses it.
+    #[serde(skip)]
+    successor: Option<JointPosterior>,
+}
+
+/// The intersection of released transition laws and plans actually accepted
+/// by Core at this decision snapshot. It is not a full legal-action cover.
+#[derive(Debug)]
+struct ActionScope {
+    source_mode: usize,
+    bindings: std::collections::BTreeMap<String, RuntimeActionBinding>,
+    omissions: Vec<String>,
+}
+impl ActionScope {
+    fn supports(&self, mode: usize, action_id: &str) -> bool {
+        mode == self.source_mode && self.bindings.contains_key(action_id)
+    }
+
+    fn binding(&self, mode: usize, action_id: &str) -> Result<&RuntimeActionBinding> {
+        if mode != self.source_mode {
+            return Err("runtime action binding belongs to another control mode".into());
+        }
+        self.bindings
+            .get(action_id)
+            .ok_or_else(|| format!("runtime action binding is unavailable for {mode}/{action_id}").into())
+    }
+
+    fn plan(&self, mode: usize, action_id: &str) -> Result<&Plan> {
+        Ok(&self.binding(mode, action_id)?.plan)
+    }
+
+    fn evidence(&self) -> String {
+        format!(
+            "{} calibrated root actions have exact Core bindings; uncalibrated legal actions and their value gap are unknown; rejected release actions: {}",
+            self.bindings.len(),
+            self.omissions.join(" | ")
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactData {
@@ -648,6 +687,10 @@ impl Artifact {
     }
     /// Version of `joint_kernel(runtime)`, cached when `runtime` is this
     /// artifact's own joint runtime (the only kernel the hot path uses).
+    pub(crate) fn current_joint_kernel_version(&self) -> Result<String> {
+        self.joint_kernel_version(&self.joint)
+    }
+
     pub(crate) fn joint_kernel_version(&self, runtime: &JointRuntime) -> Result<String> {
         if std::ptr::eq(&self.joint, runtime) {
             if let Some(version) = self.kernel_version_cache.get() {
@@ -663,7 +706,13 @@ impl Artifact {
     fn continuation_bound(
         &self,
     ) -> std::result::Result<&continuation_bound::ContinuationBound, &str> {
-        Err("continuation bound is unverified: price provenance, Hawkes memory and inventory transitions are not enclosed")
+        self.continuation_bound_cache
+            .get_or_init(|| {
+                continuation_bound::ContinuationBound::derive(self, &self.joint)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(String::as_str)
     }
 }
 impl std::ops::Deref for Artifact {
@@ -721,6 +770,36 @@ pub struct ActionSupportManifest {
     /// within it; otherwise the state is outside the domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ticks: Option<f64>,
+}
+impl ActionSupportManifest {
+    fn validate(&self) -> Result<()> {
+        if self.maximum_order_lots <= 0
+            || !self.maximum_level_share.is_finite()
+            || self.maximum_level_share <= 0.0
+            || self.maximum_level_share > 1.0
+            || self.evidence_sha256.len() != 64
+            || !self
+                .evidence_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || self
+                .exit_ticks
+                .is_some_and(|ticks| !ticks.is_finite() || ticks <= 0.0)
+        {
+            return Err("invalid action support manifest".into());
+        }
+        let allowed = ["post", "amend", "cancel", "reduce"];
+        let mut kinds = std::collections::BTreeSet::new();
+        if self.kinds.is_empty()
+            || self
+                .kinds
+                .iter()
+                .any(|kind| !allowed.contains(&kind.as_str()) || !kinds.insert(kind.as_str()))
+        {
+            return Err("action support kinds must be unique supported command kinds".into());
+        }
+        Ok(())
+    }
 }
 /// The session's charged Bellman residuals (final design §7.4; review of
 /// 2026-11-15): Σ ρ_k^+ over every applied review under the authorization
@@ -860,7 +939,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 29;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 32;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -885,6 +964,9 @@ pub struct Proposal {
     pub account_version: u64,
     pub now_ns: u64,
     pub expires_ns: u64,
+    /// Replay identity of the evaluated posterior, exact plans and root
+    /// decision; distinct from the immutable send-gate value contract.
+    pub joint_solution_hash: String,
     pub decision: qvi::Decision,
     pub plan: Plan,
     #[serde(default)]
@@ -1065,10 +1147,7 @@ impl JointExitPolicy<'_> {
             .modes
             .get(state.known_mode)
             .ok_or(qvi::OUTSIDE_SUPPORT)?;
-        if let Some(flow) = known.flows.iter().find(|f| f.id == action) {
-            if !flow.plan.commands.is_empty() {
-                return Err("exit waiting flow carries commands".into());
-            }
+        if known.flows.iter().any(|flow| flow.id == action) {
             return Ok(());
         }
         let template = self
@@ -1879,14 +1958,14 @@ impl Artifact {
         }
         Ok(contract)
     }
-    /// The old hash/50-50/past-loss qualification has been removed. Until a
-    /// substantive common-domain future-economics verifier exists, a release
-    /// containing any ordinary new-risk action cannot be execution-qualified.
+    /// Static qualification for a risk action domain. Dynamic book depth,
+    /// level share, request budget and Core FSM admission are checked at the
+    /// live decision root.
     pub fn risk_actions_qualified(&self) -> Result<bool> {
         if let Some(qualified) = self.qualified_cache.get() {
             return Ok(*qualified);
         }
-        let qualified = !self.can_add_risk()?;
+        let qualified = self.validate_action_support().is_ok();
         Ok(*self.qualified_cache.get_or_init(|| qualified))
     }
     /// The artifact's identity hash (without the ephemeral caches) and its
@@ -1897,10 +1976,7 @@ impl Artifact {
         }
         // All caches are serde-skipped, so hashing the immutable artifact
         // directly preserves its wire identity without cloning its values.
-        let computed = (
-            controller::fingerprint(self)?,
-            self.model.version()?,
-        );
+        let computed = (controller::fingerprint(self)?, self.model.version()?);
         Ok(self.identity_cache.get_or_init(|| computed).clone())
     }
     /// Initialize only from a causally reconstructed state; this is not a
@@ -1911,8 +1987,7 @@ impl Artifact {
         information: &qvi::State,
         time: f64,
     ) -> Result<JointPosterior> {
-        let runtime = &self
-            .joint;
+        let runtime = &self.joint;
         if self.binding.mode_signatures.get(information.mode)
             != Some(&self.execution_signature(state)?)
         {
@@ -2019,9 +2094,6 @@ impl Artifact {
             || window.options.maximum_actions == 0
             || window.options.maximum_outcomes == 0
             || window.options.maximum_depth == 0
-            || window
-                .value_rate_upper
-                .is_some_and(|u| !u.is_finite() || u < 0.0)
             || !window.minimum_review_seconds.is_finite()
             || window.minimum_review_seconds <= 0.0
             || window.minimum_review_seconds > self.maximum_review_seconds
@@ -2059,8 +2131,7 @@ impl Artifact {
         posterior: &mut JointPosterior,
     ) -> Result<()> {
         use super::belief_qvi::JointCommandIdentity;
-        let runtime = &self
-            .joint;
+        let runtime = &self.joint;
         let initial_count = posterior.known_commands.len();
         for _ in 0..=initial_count {
             let catalog = runtime
@@ -2166,8 +2237,7 @@ impl Artifact {
         known_mode: usize,
         observed: &[(usize, f64)],
     ) -> Result<super::belief_qvi::JointTransition> {
-        let runtime = &self
-            .joint;
+        let runtime = &self.joint;
         self.joint_kernel(runtime)
             .condition_canonical_received_with_projection(
                 prior,
@@ -2300,8 +2370,7 @@ impl Artifact {
         posterior: &JointPosterior,
         delivered: &Delivered,
     ) -> Result<qvi::State> {
-        let runtime = &self
-            .joint;
+        let runtime = &self.joint;
         self.model.validate_joint(&runtime.law, posterior)?;
         if posterior.time != delivered.time {
             return Err("joint posterior has not consumed current evidence".into());
@@ -2439,6 +2508,177 @@ impl Artifact {
         }
         Ok(())
     }
+    /// Bind the observed request resource from the same Core ledger for
+    /// both valuation and durable decision replay. No refill is credited
+    /// inside a QVI trajectory; each dimension uses the maximum unit cost.
+    fn rooted_execution_posterior(
+        &self,
+        state: &EngineState,
+        posterior: &JointPosterior,
+        time: Option<crate::request_budget::TimeRange>,
+    ) -> Result<(JointPosterior, u64)> {
+        let mut rooted = posterior.clone();
+        let Some(axis) = self.joint.law.request_headroom_axis else {
+            return Ok((rooted, 0));
+        };
+        let kinds = ["place", "amend", "cancel", "reduce"];
+        let mut cost = crate::request_budget::Costs::new();
+        for kind in kinds {
+            if let Some(costs) = state.requests.command_costs.get(kind) {
+                for (dimension, amount) in costs {
+                    let unit = cost.entry(dimension.clone()).or_insert(0);
+                    *unit = (*unit).max(*amount);
+                }
+            }
+        }
+        let headroom = if let Some(time) = time
+            && ["place", "amend", "cancel"].iter()
+                .all(|kind| state.requests.command_costs.contains_key(*kind))
+        {
+            state.requests.budget.admissible_count(&cost, time).unwrap_or(0)
+                .min(9_007_199_254_740_991)
+        } else {
+            0
+        };
+        *rooted.known_coordinates.get_mut(axis)
+            .ok_or("missing observed request headroom")? = headroom as f64;
+        for branch in &mut rooted.branches {
+            *branch.state.coordinates.get_mut(axis)
+                .ok_or("missing physical request headroom")? = headroom as f64;
+        }
+        Ok((rooted, headroom))
+    }
+
+    pub(crate) fn apply_prepared_choice(
+        &self,
+        state: &EngineState,
+        posterior: &JointPosterior,
+        choice: &qvi::Choice,
+    ) -> Result<JointPosterior> {
+        let time = window::server_accounting_time_range(state, state.clock_ns);
+        let (rooted, _) = self.rooted_execution_posterior(state, posterior, time)?;
+        match choice {
+            qvi::Choice::Intervene(id) => self.bind_prepared_intervention(state, &rooted, id),
+            qvi::Choice::Wait(_) => Ok(rooted),
+            _ => Err("resolved action cannot leave a live joint posterior".into()),
+        }
+    }
+
+    fn build_action_scope(
+        &self,
+        state: &EngineState,
+        information: &qvi::State,
+        prior: &JointPosterior,
+        now_ns: u64,
+    ) -> Result<ActionScope> {
+        let source_mode = information.mode;
+        if source_mode != prior.known_mode {
+            return Err("root action binding mode differs from joint posterior".into());
+        }
+        let mode = self.model.modes.get(source_mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+        let mut scope = ActionScope {
+            source_mode,
+            bindings: std::collections::BTreeMap::new(),
+            omissions: Vec::new(),
+        };
+        // Do not enumerate a second passive grammar before calling the FSM.
+        // It cannot decide legality of a Reduce, a replace across sides, or
+        // a general command DAG. Core checks the exact bundle, and K must
+        // accept that same prepared execution (including frozen prices).
+        for (action_id, is_command) in mode
+            .flows
+            .iter()
+            .map(|flow| (flow.id.as_str(), false))
+            .chain(mode.interventions.iter().map(|action| (action.id.as_str(), true)))
+        {
+            let bind = || -> Result<RuntimeActionBinding> {
+                let plan = self.compile_action_plan(source_mode, action_id, information, state)?;
+                let prepared = state.preview_plan(&plan, now_ns, self.expires_ns)?;
+                if !self.joint_kernel(&self.joint).supports_action(prior, action_id)? {
+                    return Err(qvi::OUTSIDE_SUPPORT.into());
+                }
+                let successor = if is_command {
+                    if plan.commands.is_empty() {
+                        return Err("command intervention has no concrete commands".into());
+                    }
+                    Some(self.bind_prepared_intervention(&prepared, prior, action_id)?)
+                } else {
+                    None
+                };
+                Ok(RuntimeActionBinding { plan, successor })
+            };
+            match bind() {
+                Ok(binding) => {
+                    scope.bindings.insert(action_id.to_owned(), binding);
+                }
+                Err(reason) => scope.omissions.push(format!("{source_mode}/{action_id}: {reason}")),
+            }
+        }
+        Ok(scope)
+    }
+
+    /// Replay exactly the common intervention and bind its new command/order
+    /// identities to the prepared FSM. Used both before valuation and after
+    /// durable decision replay. The catalog signature includes quantities,
+    /// command statuses and dependency topology; the binding checks prices.
+    fn bind_prepared_intervention(
+        &self,
+        prepared: &EngineState,
+        prior: &JointPosterior,
+        id: &str,
+    ) -> Result<JointPosterior> {
+        let target_mode = self.model.modes.get(prior.known_mode)
+            .and_then(|mode| mode.interventions.iter().find(|action| action.id == id))
+            .ok_or("prepared intervention absent from joint mode")?.reset.mode;
+        if self.binding.mode_signatures.get(target_mode)
+            != Some(&self.execution_signature(prepared)?)
+        {
+            return Err("joint intervention destination differs from prepared Core execution".into());
+        }
+        let mut posterior = self.model.joint_apply_intervention(
+            &self.joint.law, prior, id, target_mode,
+        )?;
+        let execution = self.execution.as_ref().ok_or("joint action lacks execution catalog")?;
+        let law = &self.joint.law;
+        let units = prepared.config.contract.units();
+        if !execution.catalog.as_ref().is_some_and(|catalog| law.catalog_is(catalog, units.lot)) {
+            return Err("Core action cannot bind to a different execution catalog".into());
+        }
+        execution.bind_joint_execution_with(
+            prepared,
+            &self.binding.features,
+            &mut posterior,
+            Some(law.catalog.as_slice()),
+        )?;
+        // Validate the actual fields consumed by the transition and wealth
+        // laws, not just their separately declared Feature::CommandPrice refs.
+        let check_price = |field: &super::belief_qvi::Affine, atoms: i64| -> Result<()> {
+            const MAX_EXACT: i64 = 9_007_199_254_740_991;
+            if atoms <= 0 || atoms % units.tick != 0 || atoms / units.tick > MAX_EXACT
+                || field.at(&posterior.known_coordinates)? != (atoms / units.tick) as f64
+            {
+                return Err("joint price law differs from the exact prepared order price".into());
+            }
+            Ok(())
+        };
+        for (field, binding) in law.order_price_fields[target_mode].iter().zip(&posterior.known_order_keys) {
+            if let Some(binding) = binding {
+                check_price(field, binding.price_atoms.ok_or("prepared order price absent")?)?;
+            }
+        }
+        for (field, command) in law.command_price_fields[target_mode].iter().zip(&posterior.known_commands) {
+            let atoms = command.result.as_ref().and_then(|result| result.price_atoms);
+            match (field, atoms) {
+                (Some(field), Some(atoms)) => check_price(field, atoms)?,
+                (None, None) => {},
+                _ => return Err("joint price law does not cover the prepared command type".into()),
+            }
+        }
+        self.joint_kernel(&self.joint).refresh_known_quote_edges(&mut posterior)?;
+        self.model.validate_live_joint(&self.joint.law, &posterior)?;
+        Ok(posterior)
+    }
+
     pub fn propose(
         &self,
         state: &EngineState,
@@ -2480,9 +2720,9 @@ impl Artifact {
         enforce_readiness: bool,
     ) -> Result<Proposal> {
         state.check_model_available()?;
-        state.check_joint_support_for_control().map_err(|reason| {
-            format!("{}: {reason}", qvi::COMPUTE_DEADLINE)
-        })?;
+        state
+            .check_joint_support_for_control()
+            .map_err(|reason| format!("{}: {reason}", qvi::COMPUTE_DEADLINE))?;
         if now_ns >= self.expires_ns
             || delivered.received_ns != now_ns
             || self.model_time(now_ns)? != delivered.time
@@ -2490,35 +2730,15 @@ impl Artifact {
             return Err("expired continuous policy or clock mismatch".into());
         }
         let information = self.information_state(state, delivered)?;
-        // Artifact identity excludes ephemeral identity and propagation
-        // memoization; model semantics remain immutable.
+        let posterior = state
+            .continuous_joint
+            .as_ref()
+            .ok_or("joint posterior is not initialized from causal evidence")?;
+        // The artifact and root-local Core binding are committed separately
+        // in the proposal identity; the released model remains immutable.
         let (artifact_hash, _) = self.identity()?;
-        let joint = &self.joint;
-        let (decision, joint_solution_hash) = {
-            let posterior = state
-                .continuous_joint
-                .as_ref()
-                .ok_or("joint posterior is not initialized from causal evidence")?;
-            let (decision, hash) = self.joint_decision(
-                state,
-                &information,
-                posterior,
-                joint,
-                delivered.time,
-                now_ns,
-            )?;
-            (decision, hash)
-        };
-        // Rebuild the selected plan and apply the same final admission checks
-        // for every decision.
-        let plan = match &decision.choice {
-            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => {
-                self.plan_for(information.mode, id, &information, state)?
-            }
-            qvi::Choice::Boundary | qvi::Choice::Terminal => {
-                return Err("resolved boundary requires session exit lifecycle".into());
-            }
-        };
+        let (decision, plan, joint_solution_hash) =
+            window::decision(self, state, &information, posterior, delivered.time, now_ns)?;
         // Admission is identical whatever the decision path.
         let increases_risk = Self::adds_risk(&plan);
         if increases_risk
@@ -2553,20 +2773,10 @@ impl Artifact {
             observation_only,
         )?;
         {
-            readiness.value_hash = joint_solution_hash;
-            readiness.posterior_hash = controller::fingerprint(
-                state
-                    .continuous_joint
-                    .as_ref()
-                    .ok_or("joint posterior disappeared")?,
-            )?;
-            if decision.unidentified {
+            readiness.posterior_hash = controller::fingerprint(posterior)?;
+            if decision.unidentified && readiness.value.ready() {
                 readiness.value = ReadinessConclusion::Unknown {
-                    reason: format!(
-                        "joint value qualification is unknown: {}",
-                        self.decision_value_errors(&decision.error_report)
-                            .join(", ")
-                    ),
+                    reason: "the evaluated graph does not bind the continuation executed after this decision".into(),
                 };
             }
         }
@@ -2585,85 +2795,167 @@ impl Artifact {
             account_version,
             now_ns,
             expires_ns: self.expires_ns,
+            joint_solution_hash,
             decision,
             plan,
             readiness,
         })
     }
-    /// Both evaluations maximize once per observable joint posterior. The
-    /// restricted continuation obeys the same no-new-risk constraint at every
-    /// future node, not merely at the root or independently in hidden modes.
-    fn joint_decision(
-        &self,
-        state: &EngineState,
-        information: &qvi::State,
-        posterior: &JointPosterior,
-        runtime: &JointRuntime,
-        time: f64,
-        now_ns: u64,
-    ) -> Result<(qvi::Decision, String)> {
-        if runtime.options.end != self.model_time(self.expires_ns)?
-            || time >= runtime.options.end
-            || posterior.time != time
-        {
-            return Err("joint Bellman state violates fixed absolute T".into());
-        }
-        window::decision(
-            self,
-            state,
-            information,
-            posterior,
-            runtime,
-            &runtime.rooted_window,
-            time,
-            now_ns,
-        )
-    }
     /// The plan the named action would send now.
-    fn plan_for(
+    pub(crate) fn compile_action_plan(
         &self,
         mode: usize,
         id: &str,
         information: &qvi::State,
         state: &EngineState,
     ) -> Result<Plan> {
-        match &self.execution {
-            Some(execution) => match execution.instantiate(
+        let mode_spec = self.model.modes.get(mode).ok_or("unknown control mode")?;
+        if mode_spec.flows.iter().any(|flow| flow.id == id) {
+            return Ok(Plan::default());
+        }
+        self.execution
+            .as_ref()
+            .ok_or("intervention requires an authoritative execution model")?
+            .instantiate_commands(
                 mode,
                 id,
                 information,
                 state,
                 &self.binding.features,
                 self.model.hidden_states - 1,
-            )? {
-                Some(plan) => Ok(plan),
-                None => self.model.plan(mode, id),
-            },
-            None => self.model.plan(mode, id),
-        }
+            )?
+            .ok_or_else(|| {
+                format!("action {mode}/{id} has no authoritative execution template").into()
+            })
     }
     /// Whether action `id` of `mode` adds risk, decided from the release
-    /// alone (no engine state): the commands of its execution template when
-    /// one exists (what `plan_for` instantiates: a template Post or Amend
-    /// instantiates to a Post or Amend, Cancel and Reduce to themselves),
-    /// otherwise of the model's plan. Same rule as `adds_risk` on the
-    /// instantiated plan, so the restricted problem drops exactly the
-    /// actions the online gate treats as risk-increasing.
+    /// alone (no engine state) using only the authoritative execution
+    /// template. Flow actions are pure waiting operators and therefore have
+    /// no command risk. Interventions without an execution template are
+    /// rejected instead of falling back to the model's embedded plan.
     pub fn adds_risk_offline(&self, mode: usize, id: &str) -> Result<bool> {
-        if let Some(template) = self.execution.as_ref().and_then(|e| {
-            e.templates
-                .iter()
-                .find(|t| t.mode == mode && t.action_id == id)
-        }) {
-            return Ok(template.commands.iter().any(|c| {
-                matches!(
-                    c.action,
-                    super::parametric::TemplateAction::Post { .. }
-                        | super::parametric::TemplateAction::Amend { .. }
-                )
-            }));
+        Ok(self.action_command_counts(mode, id)?.0 != 0)
+    }
+    /// (Risk-adding commands, all commands) for one released action.
+    fn action_command_counts(&self, mode: usize, id: &str) -> Result<(usize, usize)> {
+        let mode_spec = self.model.modes.get(mode).ok_or("unknown control mode")?;
+        if mode_spec.flows.iter().any(|flow| flow.id == id) {
+            return Ok((0, 0));
         }
-        Ok(Self::adds_risk(&self.model.plan(mode, id)?))
+        let template = self
+            .execution
+            .as_ref()
+            .ok_or("intervention requires an authoritative execution model")?
+            .templates
+            .iter()
+            .find(|template| template.mode == mode && template.action_id == id)
+            .ok_or_else(|| format!("action {mode}/{id} has no authoritative execution template"))?;
+        let risk = template.commands.iter().filter(|command| {
+            matches!(
+                command.action,
+                super::parametric::TemplateAction::Post { .. }
+                    | super::parametric::TemplateAction::Amend { .. }
+            )
+        }).count();
+        Ok((risk, template.commands.len()))
+    }
+    fn validate_action_support(&self) -> Result<()> {
+        let mut risk_actions = Vec::new();
+        for (mode, actions) in self.model.modes.iter().enumerate() {
+            for id in actions
+                .flows
+                .iter()
+                .map(|flow| &flow.id)
+                .chain(actions.interventions.iter().map(|action| &action.id))
+            {
+                if self.adds_risk_offline(mode, id)? {
+                    risk_actions.push((mode, id.clone()));
+                }
+            }
+        }
+        if risk_actions.is_empty() {
+            return Ok(());
+        }
+        let support = self
+            .action_support
+            .as_ref()
+            .ok_or("risk actions require an action support manifest")?;
+        support.validate()?;
+        let execution = self
+            .execution
+            .as_ref()
+            .ok_or("risk actions require execution templates")?;
+        let catalog = execution
+            .catalog
+            .as_ref()
+            .ok_or("risk actions require a structured execution catalog")?;
+        if !catalog.structured() {
+            return Err("risk actions require a non-empty structured execution catalog".into());
+        }
+        let value_start_ns = self.model_deadline_ns(self.value_start()?)?;
+        let mut summaries = std::collections::BTreeMap::new();
+        for summary in &self.action_evidence_summaries {
+            summary.validate()?;
+            if summary.valid_from_ns > value_start_ns || summary.valid_until_ns < self.expires_ns {
+                return Err("action evidence summary does not cover the fixed value window".into());
+            }
+            if summaries
+                .insert((summary.mode, summary.action_id.as_str()), summary)
+                .is_some()
+            {
+                return Err("duplicate action evidence summary".into());
+            }
+        }
+        for (mode, id) in risk_actions {
+            let template = execution
+                .templates
+                .iter()
+                .find(|template| template.mode == mode && template.action_id == id)
+                .ok_or("risk action lacks an execution template")?;
+            template.validate_dependencies()?;
+            let mut has_risk_command = false;
+            for command in &template.commands {
+                let (kind, lots) = match &command.action {
+                    super::parametric::TemplateAction::Post { side, lots, .. } => {
+                        if ![-1, 1].contains(side) || *lots <= 0 {
+                            return Err("invalid post action support template".into());
+                        }
+                        has_risk_command = true;
+                        ("post", *lots)
+                    }
+                    super::parametric::TemplateAction::Amend { total_lots, .. } => {
+                        if *total_lots <= 0 {
+                            return Err("invalid amend action support template".into());
+                        }
+                        has_risk_command = true;
+                        ("amend", *total_lots)
+                    }
+                    super::parametric::TemplateAction::Cancel { .. } => ("cancel", 0),
+                    super::parametric::TemplateAction::Reduce { lots, .. } => {
+                        if *lots <= 0 {
+                            return Err("invalid reduce action support template".into());
+                        }
+                        ("reduce", *lots)
+                    }
+                };
+                if !support.kinds.iter().any(|supported| supported == kind) {
+                    return Err("execution template uses an unsupported action kind".into());
+                }
+                if lots > support.maximum_order_lots {
+                    return Err("execution template exceeds maximum order lots".into());
+                }
+            }
+            if !has_risk_command {
+                return Err("risk action template has no post or amend command".into());
+            }
+            let summary = summaries
+                .get(&(mode, id.as_str()))
+                .ok_or("risk action lacks real own-order evidence summary")?;
+            if controller::fingerprint(template)? != summary.template_sha256 {
+                return Err("action evidence summary names another execution template".into());
+            }
+        }
+        Ok(())
     }
     /// Whether any action of any mode adds risk.
     pub fn can_add_risk(&self) -> Result<bool> {
@@ -2758,6 +3050,10 @@ impl Artifact {
             ReadinessConclusion::Unknown {
                 reason: "released terminal T and authorization expiry are not identical".into(),
             }
+        } else if risk_increasing && decision.error_report.safe_policy_advantage.is_none() {
+            ReadinessConclusion::Unknown {
+                reason: "actual policy has no certified advantage over all lawful no-new-risk policies".into(),
+            }
         } else if !unknown_value_errors.is_empty() {
             ReadinessConclusion::Unknown {
                 reason: format!(
@@ -2781,16 +3077,11 @@ impl Artifact {
                     template.mode == information.mode && template.action_id == selected
                 })
         });
-        let action = if risk_increasing {
-            // Independent of the window's candidate ranking and the release's
-            // statistical qualification: the plan reconstructed for commit
-            // cannot add risk under an unbound online continuation.
+        let action = if risk_increasing && !self.risk_actions_qualified()? {
             ReadinessConclusion::Blocked {
-                reason: window::UNBOUND_ONLINE_CONTINUATION.into(),
-            }
-        } else if risk_increasing && !self.risk_actions_qualified()? {
-            ReadinessConclusion::Blocked {
-                reason: "diagnostic release: its continuation value counts risk actions without real own-order qualification, so it admits no new risk".into(),
+                reason:
+                    "risk action lacks a validated execution domain and real own-order evidence"
+                        .into(),
             }
         } else if risk_increasing && !structured {
             ReadinessConclusion::Unknown {
@@ -2869,35 +3160,71 @@ impl Artifact {
         })
     }
     pub fn unknown_value_errors(&self) -> Vec<&'static str> {
+        let joint = &self.joint;
+        let mut missing = Vec::new();
+        let posterior_prefix = self.model.hidden_states.checked_sub(1);
+        let observation_contract_valid = posterior_prefix.is_some_and(|_| {
+            self.binding.features.len() == self.model.dimension.saturating_sub(1)
+                && self.binding.observation.len() == self.binding.features.len()
+                && self.binding.mode_signatures.len() == self.model.modes.len()
+        });
+        let hypothesis_memory_valid = posterior_prefix.is_some_and(|prefix| {
+            self.model.hypotheses.iter().all(|hypothesis| {
+                hypothesis.memory_axes.iter().all(|axis| {
+                    axis.checked_sub(prefix)
+                        .and_then(|feature| self.binding.features.get(feature))
+                        .is_some_and(|feature| matches!(feature, Feature::ObservedMemory { .. }))
+                })
+            })
+        });
+        let rooted_window_valid = self
+            .validate_rooted_window(joint, &joint.rooted_window)
+            .is_ok();
+        if !self.model.joint_parameter_belief_ready()
+            || !observation_contract_valid
+            || !hypothesis_memory_valid
+            || !rooted_window_valid
         {
-            {
-                let joint = &self.joint;
-                let window = &joint.rooted_window;
-                // The window is solved from the live state, so arbitrary
-                // t/X/b/r is in scope; what remains open is listed here.
-                // This concerns the candidate and its continuation's
-                // statistical support. Global action optimality is reported
-                // independently and is not an admission requirement.
-                let mut missing = vec!["joint_statistical_scope"];
-                // With a path contract every branch carries its physical
-                // resources and the window gate checks them; liquidation
-                // after a margin crossing, ADL and the delayed, failed and
-                // unnotified exit branches after T are not yet closed.
-                if joint.law.path_risk.is_none() {
-                    missing.push("joint_path_risk");
-                }
-                missing.push("joint_adl_and_exit_branches");
-                if window.value_rate_upper.is_none() && self.continuation_bound().is_err() {
-                    missing.push("joint_window_continuation_rate");
-                }
-                // The coarsest certified cover (§15) bounds every root action
-                // whenever the continuation bound is certified.
-                if self.continuation_bound().is_err() {
-                    missing.push("joint_finite_operator_error");
-                }
-                missing
-            }
+            missing.push("joint_statistical_scope");
         }
+        if joint
+            .law
+            .path_risk
+            .as_ref()
+            .is_none_or(|risk| risk.validate().is_err())
+        {
+            missing.push("joint_path_risk");
+        }
+        let requires_mark_wealth = self
+            .binding
+            .features
+            .iter()
+            .any(|feature| matches!(feature, Feature::MarkPrice))
+            || joint
+                .law
+                .catalog
+                .iter()
+                .any(|mode| mode.inventory_lots != 0);
+        if requires_mark_wealth
+            && joint
+                .mark_wealth
+                .as_ref()
+                .is_none_or(|mark| mark.validate(&self.model).is_err())
+        {
+            missing.push("joint_mark_wealth");
+        }
+        if self.validate_joint_exit_contract(joint).is_err()
+            || joint.exit.as_ref().is_some_and(|exit| exit.tail.is_none())
+        {
+            missing.push("joint_adl_and_exit_branches");
+        }
+        if self.continuation_bound().is_err() {
+            missing.push("joint_finite_operator_error");
+        }
+        if self.can_add_risk().unwrap_or(false) && self.validate_action_support().is_err() {
+            missing.push("joint_action_support");
+        }
+        missing
     }
     fn decision_value_errors(&self, report: &qvi::DecisionErrorReport) -> Vec<&'static str> {
         self.value_errors_for_policy(report.safe_policy_advantage.is_some())
@@ -2955,6 +3282,13 @@ impl Artifact {
                 );
             }
             joint.law.validate(&self.model)?;
+            let mut request_axes = self.binding.features.iter().enumerate()
+                .filter(|(_, feature)| matches!(feature, Feature::RemainingRequests));
+            let request_axis = request_axes.next()
+                .map(|(index, _)| index + self.model.hidden_states - 1);
+            if request_axes.next().is_some() || request_axis != joint.law.request_headroom_axis {
+                return Err("joint request headroom axis differs from the unique Core feature binding".into());
+            }
             if let Some(risk) = &joint.law.path_risk {
                 risk.validate()?;
                 if risk.time_origin_ns != self.time_origin_ns
@@ -3043,6 +3377,7 @@ impl Artifact {
                 return Err("action qualification names another execution template".into());
             }
         }
+        self.validate_action_support()?;
         if self.model.execution_hash
             != self
                 .execution
@@ -3060,11 +3395,7 @@ impl Artifact {
             return Err("invalid artifact money-contract identity".into());
         }
         for mode in &self.model.modes {
-            if !mode
-                .flows
-                .iter()
-                .any(|f| f.id == self.baseline_action && f.plan.commands.is_empty())
-            {
+            if !mode.flows.iter().any(|f| f.id == self.baseline_action) {
                 return Err(
                     "released baseline action is not a command-free flow in every mode".into(),
                 );
@@ -3122,16 +3453,6 @@ pub(crate) mod runtime_invariants {
         joint::belief_qvi::{Affine, Mode},
         orders::{Order, Pending},
     };
-
-
-
-
-
-
-
-
-
-
 
     #[test]
     fn observation_contract_is_required_complete_and_finite_before_conditioning() {
@@ -3264,5 +3585,4 @@ pub(crate) mod runtime_invariants {
         state.book.bids.insert(99, -1);
         assert!(depth_imbalance(&state, 1).is_err());
     }
-
 }

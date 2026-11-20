@@ -2119,6 +2119,9 @@ impl Execution {
                 .iter()
                 .position(|f| matches!(f, Feature::RemainingRequests))
                 .map(|index| offset + index);
+            if joint.law.request_headroom_axis != request_axis {
+                return Err("joint request headroom axis differs from the Core feature binding".into());
+            }
             if joint.law.catalog.len() != program.modes.len() {
                 return Err("joint catalog/model mode count mismatch".into());
             }
@@ -2129,9 +2132,7 @@ impl Execution {
                     .checked_sub(commands)
                     .ok_or("joint command capacity exceeded")? as u64;
                 if mode.resource_rank != rank {
-                    return Err(
-                        "joint resource rank must equal remaining command capacity".into(),
-                    );
+                    return Err("joint resource rank must equal remaining command capacity".into());
                 }
                 for action in &mode.interventions {
                     if action.wealth.intercept != 0.0
@@ -2213,20 +2214,16 @@ impl Execution {
                 .modes
                 .get(template.mode)
                 .ok_or("template mode missing")?;
-            let plan = mode
-                .flows
+            let is_flow = mode.flows.iter().any(|f| f.id == template.action_id);
+            let is_intervention = mode
+                .interventions
                 .iter()
-                .find(|f| f.id == template.action_id)
-                .map(|f| &f.plan)
-                .or_else(|| {
-                    mode.interventions
-                        .iter()
-                        .find(|i| i.id == template.action_id)
-                        .map(|i| &i.plan)
-                })
-                .ok_or("template action absent from joint model")?;
-            if !plan.commands.is_empty() {
-                return Err("template action must not retain a second absolute plan".into());
+                .any(|intervention| intervention.id == template.action_id);
+            if !is_flow && !is_intervention {
+                return Err("template action absent from joint model".into());
+            }
+            if is_flow {
+                return Err("flow action cannot carry an execution template".into());
             }
             for (command_index, command) in template.commands.iter().enumerate() {
                 let economic = match &command.action {
@@ -2730,7 +2727,8 @@ impl Execution {
     /// The plan of action `id` in `mode`. A price on an axis bound to
     /// `Feature::QuoteEdge` (`features[axis - hidden_offset]`) is the
     /// authoritative best price of its side plus the template offset.
-    pub fn instantiate(
+    #[cfg(test)]
+    fn instantiate(
         &self,
         mode: usize,
         id: &str,
@@ -2739,6 +2737,58 @@ impl Execution {
         features: &[Feature],
         hidden_offset: usize,
     ) -> Result<Option<Plan>> {
+        let Some(plan) = self.instantiate_commands(mode, id, information, state, features, hidden_offset)? else {
+            return Ok(None);
+        };
+        let template = self.templates.iter()
+            .find(|template| template.mode == mode && template.action_id == id)
+            .ok_or("instantiated execution template absent")?;
+        if let Some(catalog) = &self.catalog {
+            let modes = catalog.modes_shared(state.config.contract.units().lot)?;
+            let source = modes
+                .get(mode)
+                .ok_or("template source catalog mode absent")?;
+            if source.signature != self.signature(state, features)? {
+                return Err("template source differs from authoritative execution state".into());
+            }
+            let destination = catalog.after(source, &template.commands)?;
+            let expected = catalog.signature(
+                state.config.contract.units().lot,
+                destination.inventory_lots,
+                &destination.sides,
+                &destination.commands,
+            )?;
+            if !modes.iter().any(|mode| mode.signature == expected) {
+                return Err("template prepared destination outside execution catalog".into());
+            }
+            let expires = state
+                .clock_ns
+                .checked_add(1)
+                .ok_or("template preview clock exhausted")?;
+            let prepared = state.preview_plan(&plan, state.clock_ns, expires)?;
+            if self.signature(&prepared, features)? != expected {
+                return Err(
+                    "template catalog transition differs from authoritative Core preview".into(),
+                );
+            }
+        }
+        Ok(Some(plan))
+    }
+    /// Materialize one command bundle without peeking at an artificial
+    /// preparation deadline. The online caller runs the real Core prefix
+    /// and checks its resulting execution state against the joint kernel.
+    pub(super) fn instantiate_commands(
+        &self,
+        mode: usize,
+        id: &str,
+        information: &qvi::State,
+        state: &State,
+        features: &[Feature],
+        hidden_offset: usize,
+    ) -> Result<Option<Plan>> {
+        if information.mode != mode {
+            return Err("execution template uses another information mode".into());
+        }
         let book = |price: &Price| -> Option<(i8, &State)> {
             match price
                 .axis
@@ -2859,35 +2909,6 @@ impl Execution {
                 .ok_or("template command identity exhausted")?;
         }
         plan.validate()?;
-        if let Some(catalog) = &self.catalog {
-            let modes = catalog.modes_shared(state.config.contract.units().lot)?;
-            let source = modes
-                .get(mode)
-                .ok_or("template source catalog mode absent")?;
-            if source.signature != self.signature(state, features)? {
-                return Err("template source differs from authoritative execution state".into());
-            }
-            let destination = catalog.after(source, &template.commands)?;
-            let expected = catalog.signature(
-                state.config.contract.units().lot,
-                destination.inventory_lots,
-                &destination.sides,
-                &destination.commands,
-            )?;
-            if !modes.iter().any(|mode| mode.signature == expected) {
-                return Err("template prepared destination outside execution catalog".into());
-            }
-            let expires = state
-                .clock_ns
-                .checked_add(1)
-                .ok_or("template preview clock exhausted")?;
-            let prepared = state.preview_plan(&plan, state.clock_ns, expires)?;
-            if self.signature(&prepared, features)? != expected {
-                return Err(
-                    "template catalog transition differs from authoritative Core preview".into(),
-                );
-            }
-        }
         Ok(Some(plan))
     }
 }
@@ -2969,7 +2990,6 @@ mod tests {
         }
     }
 
-
     /// Exercise the real Core preview: the second command is only an intent,
     /// while the first cancel prepares an order. No ACK or fill is invented.
     #[test]
@@ -2978,7 +2998,10 @@ mod tests {
         let mut core = state();
         // This fixed-input FSM invariant explicitly exercises cancel support;
         // the deployment fixture deliberately starts with no venue capability.
-        std::sync::Arc::make_mut(&mut core.config).contract.capabilities.cancel = true;
+        std::sync::Arc::make_mut(&mut core.config)
+            .contract
+            .capabilities
+            .cancel = true;
         core.orders.insert(10, order(1, 2, 0, Pending::None));
         core.orders.insert(20, order(1, 2, 0, Pending::None));
         let source = CatalogState {

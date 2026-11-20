@@ -106,13 +106,9 @@ impl CoreBatch {
         }
         let mut previous = self.from.as_ref().map_or(0, |head| head.sequence);
         for record in &self.records {
-            if record["kind"]
-                .as_str()
-                .is_some_and(|kind| {
-                    kind.starts_with("prediction_")
-                        || kind.starts_with("selected_action_prediction_")
-                })
-            {
+            if record["kind"].as_str().is_some_and(|kind| {
+                kind.starts_with("prediction_") || kind.starts_with("selected_action_prediction_")
+            }) {
                 // The canonical WAL sequence of the record's event, not the
                 // Core state sequence in `seq` (several steps per WAL record).
                 let seq = record["wal_seq"]

@@ -183,8 +183,11 @@ impl JointKernel<'_> {
         // contract for a rounded Binance wire price or derived L2 coordinate.
         // Only explicit exact-endpoint callers may request a Lebesgue score.
         let atomic = !observed.is_empty()
-            && self.validate_canonical_point_reset(flow, observation, observed).is_ok();
-        let uncertain = !observed.is_empty() && prior.branches.iter().any(|b| b.covariance.is_some());
+            && self
+                .validate_canonical_point_reset(flow, observation, observed)
+                .is_ok();
+        let uncertain =
+            !observed.is_empty() && prior.branches.iter().any(|b| b.covariance.is_some());
         let coordinate_law = if atomic || has_potential_diffusion || uncertain {
             super::evolution::ReceivedCoordinateLaw::PointReset
         } else {
@@ -327,7 +330,8 @@ impl JointKernel<'_> {
     /// The conditional law has a closed form on this subdomain; the returned
     /// binary64 log likelihood is a point estimate of the joint density with
     /// respect to receive-time seconds, mark counting measure and Lebesgue
-    /// measure on the measured axes. `error: None` is not a certificate.
+    /// measure on the measured axes. A point estimate is not an operator
+    /// certificate.
     #[allow(clippy::too_many_arguments)]
     fn condition_exact_continuous_endpoints(
         &self,
@@ -441,9 +445,7 @@ impl JointKernel<'_> {
             }
             let mode = branch.state.mode;
             let f = self.model.joint_flow(&branch.state, flow)?;
-            if f.scheduled.is_some()
-                || !f.plan.commands.is_empty()
-                || self.law.command_activations.iter().any(|a| a.mode == mode)
+            if f.scheduled.is_some() || self.law.command_activations.iter().any(|a| a.mode == mode)
             {
                 return Err(unsupported());
             }
@@ -552,7 +554,7 @@ impl JointKernel<'_> {
             expected_wealth: joint_wealth(&posterior),
             posterior,
             log_likelihood,
-            error: None,
+            operator_error: JointOperatorError::from_projection(None),
             support_projection: None,
         })
     }
