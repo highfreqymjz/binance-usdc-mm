@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v9-closed-silence";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v10-public-score-submeasure";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
@@ -233,7 +233,7 @@ impl JointSupportProjection {
                     .ok()
                     .map(|odds| odds.upper);
             }
-            (Some(old), Some(bound)) if bound > 0.0 && retained.lower > 0.0 => {
+            (Some(old), Some(bound)) if retained.lower > 0.0 => {
                 self.upper_odds = Interval::point(old)
                     .mul(Interval::point(bound))
                     .and_then(|omitted| omitted.add(Interval::point(escaped.upper)))
@@ -254,7 +254,7 @@ impl JointSupportProjection {
         observation: &JointObservation,
     ) -> Result<Option<f64>> {
         match observation {
-            JointObservation::Public { .. } => {
+            JointObservation::Public { label, trade, .. } => {
                 // Cast only integers exactly representable by binary64.
                 if self.public_count_ceiling > 1 << 53 {
                     return Ok(None);
@@ -266,8 +266,32 @@ impl JointSupportProjection {
                     .flat_map(|p| &p.public_rates)
                     .copied()
                     .fold(0.0, f64::max);
+                let cells = law.cache.public_quantity_cells.get_or_init(|| {
+                    let mut cells =
+                        std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+                    for event in &law.events {
+                        if let Some(label) = &event.public_label {
+                            cells.entry(label.clone()).or_default().insert(event.sweep);
+                        }
+                    }
+                    cells
+                });
+                let mut quantity_upper = 0.0_f64;
+                if let Some(cells) = cells.get(label) {
+                    for &cell in cells {
+                        let Some(sweep) = cell else {
+                            // This binding lacks a quantity restriction with
+                            // a verified score, so keep the unit upper bound.
+                            quantity_upper = 1.0;
+                            break;
+                        };
+                        quantity_upper =
+                            quantity_upper.max(sweep.likelihood_enclosure(law, trade)?.upper);
+                    }
+                }
                 Ok(Some(
                     Interval::point(rate)
+                        .mul(Interval::point(quantity_upper))?
                         .mul(Interval::point(self.public_count_ceiling as f64))?
                         .upper,
                 ))

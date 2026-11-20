@@ -9,6 +9,7 @@ use super::*;
 use posterior::ConditionalStateKey;
 use qvi::cell_enclosure::{Interval, MassBox};
 use std::collections::BTreeMap;
+use theta::theta_weights;
 
 pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v8-stopped-escape";
 const ZERO: Interval = Interval {
@@ -644,24 +645,6 @@ fn exact_cash_jump(source: &JointBranch, wealth: &Affine) -> Result<bool> {
         return Err("conditional CME cash accumulation overflow".into());
     }
     Ok(first_arrival::exact_sum(source.accrued_wealth, delta.lower).is_some())
-}
-
-fn theta_weights(atom: &JointBranch) -> Result<Vec<Interval>> {
-    let scale = Interval::point(atom.theta.masses.iter().copied().fold(0.0, f64::max));
-    let weights = atom
-        .theta
-        .masses
-        .iter()
-        .map(|&m| Interval::point(m).div_positive(scale).map(nonnegative))
-        .collect::<Result<Vec<_>>>()?;
-    let total = weights.iter().try_fold(ZERO, |s, m| s.add(*m))?;
-    weights
-        .into_iter()
-        .map(|m| {
-            let weight = m.div_positive(total)?.mul(Interval::point(atom.mass))?;
-            Ok(nonnegative(weight))
-        })
-        .collect()
 }
 
 fn nonnegative(mut interval: Interval) -> Interval {

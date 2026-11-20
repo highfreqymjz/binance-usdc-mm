@@ -131,6 +131,53 @@ fn geometric(success: f64, mut count: u64) -> Result<(Interval, Interval)> {
     Ok((result_power, result_cdf))
 }
 
+/// Enclose the same finite bins and geometric tail as `MarkLaw::quantity_interval_mass`.
+/// Accumulate the interval directly, without subtracting rounded CDF values.
+pub(super) fn quantity_interval_mass(
+    law: &super::super::hawkes::MarkLaw,
+    offset: i64,
+    lower: i64,
+    upper: Option<i64>,
+) -> Result<Interval> {
+    if lower < 1 || upper.is_some_and(|hi| hi < lower) {
+        return Err("invalid physical quantity interval".into());
+    }
+    let mut mass = Interval::point(0.0);
+    for bin in law
+        .bins
+        .iter()
+        .filter(|b| b.offset == offset && b.probability > 0.0)
+    {
+        let lo = lower.max(bin.lower);
+        let hi = upper.map_or(bin.upper, |hi| bin.upper.min(hi));
+        if hi >= lo {
+            let fraction = if lo == bin.lower && hi == bin.upper {
+                Interval::point(1.0)
+            } else {
+                integer(hi - lo + 1)?.div_positive(integer(bin.upper - bin.lower + 1)?)?
+            };
+            mass = mass.add(Interval::point(bin.probability).mul(fraction)?)?;
+        }
+    }
+    let lo = lower.max(law.tail_start);
+    if law.tail_offset == offset && law.tail_probability > 0.0 && upper.is_none_or(|hi| lo <= hi) {
+        let power = geometric(law.tail_success, (lo - law.tail_start) as u64)?.0;
+        let retained = match upper {
+            Some(hi) => geometric(law.tail_success, (hi - lo + 1) as u64)?.1,
+            None => Interval::point(1.0),
+        };
+        mass = mass.add(
+            Interval::point(law.tail_probability)
+                .mul(power)?
+                .mul(retained)?,
+        )?;
+    }
+    Ok(Interval {
+        lower: mass.lower.max(0.0),
+        upper: mass.upper,
+    })
+}
+
 fn mark_probability(
     law: &super::super::hawkes::MarkLaw,
     kind: super::super::hawkes::EventKind,
@@ -156,22 +203,11 @@ fn mark_probability(
             return Err("negative mark support".into());
         }
         denominator = Interval::point(0.0);
-        for bin in &law.bins {
-            let hi = bin.upper.min(bounds.get(&bin.offset).copied().unwrap_or(0));
-            if hi >= bin.lower {
-                denominator = denominator.add(
-                    Interval::point(bin.probability)
-                        .mul(integer(hi - bin.lower + 1)?)?
-                        .div_positive(integer(bin.upper - bin.lower + 1)?)?,
-                )?;
+        for (&offset, &maximum) in bounds {
+            if maximum > 0 {
+                denominator =
+                    denominator.add(quantity_interval_mass(law, offset, 1, Some(maximum))?)?;
             }
-        }
-        let maximum = bounds.get(&law.tail_offset).copied().unwrap_or(0);
-        if maximum >= law.tail_start {
-            denominator = denominator
-                .add(Interval::point(law.tail_probability).mul(
-                    geometric(law.tail_success, (maximum - law.tail_start + 1) as u64)?.1,
-                )?)?;
         }
     }
     if denominator.upper == 0.0 {
@@ -190,18 +226,7 @@ fn mark_probability(
     {
         return Ok(FieldEnclosure::Known(Interval::point(0.0)));
     }
-    let numerator =
-        if mark.quantity >= law.tail_start && mark.offset == law.tail_offset {
-            Interval::point(law.tail_probability)
-                .mul(Interval::point(law.tail_success))?
-                .mul(geometric(law.tail_success, (mark.quantity - law.tail_start) as u64)?.0)?
-        } else if let Some(bin) = law.bins.iter().find(|b| {
-            b.offset == mark.offset && b.lower <= mark.quantity && mark.quantity <= b.upper
-        }) {
-            Interval::point(bin.probability).div_positive(integer(bin.upper - bin.lower + 1)?)?
-        } else {
-            Interval::point(0.0)
-        };
+    let numerator = quantity_interval_mass(law, mark.offset, mark.quantity, Some(mark.quantity))?;
     // Do not clip this value to one: MarkLaw::validate currently accepts a
     // normalization tolerance, so an unbounded stored binary mass can exceed
     // one slightly. Enclose the stored law faithfully; certification of exact

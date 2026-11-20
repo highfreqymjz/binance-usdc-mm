@@ -1942,16 +1942,52 @@ pub struct SweepQuantity {
     pub upper: Option<i64>,
 }
 impl SweepQuantity {
-    fn likelihood(self, law: &JointLaw, trade: &crate::facts::PublicTrade) -> Result<f64> {
+    fn likelihood_enclosure(
+        self,
+        law: &JointLaw,
+        trade: &crate::facts::PublicTrade,
+    ) -> Result<qvi::cell_enclosure::Interval> {
+        use qvi::cell_enclosure::Interval;
+
         if trade.side != self.side || trade.quantity % law.lot_atoms != 0 {
-            return Ok(0.0);
+            return Ok(Interval::point(0.0));
         }
         let q = trade.quantity / law.lot_atoms;
         if q < self.lower || self.upper.is_some_and(|hi| q > hi) {
-            return Ok(0.0);
+            return Ok(Interval::point(0.0));
         }
-        self.conditional_mass(law, q, Some(q))
+        if q == self.lower && self.upper == Some(q) {
+            return Ok(Interval::point(1.0));
+        }
+        let marks = law
+            .sweep_marks
+            .get(self.channel)
+            .ok_or("missing physical sweep law")?;
+        let point = enclosure::quantity_interval_mass(marks, 0, q, Some(q))?;
+        let total = enclosure::quantity_interval_mass(marks, 0, self.lower, self.upper)?;
+        if total.upper <= 0.0 {
+            return Err("empty released sweep interval".into());
+        }
+        if point.upper == 0.0 {
+            return Ok(Interval::point(0.0));
+        }
+        // The numerator is a subset of the denominator. Clip its upper
+        // endpoint before dividing, even when the tail is subnormal.
+        let lower = Interval::point(point.lower.min(total.upper))
+            .div_positive(Interval::point(total.upper))?
+            .lower
+            .max(0.0);
+        let upper = if point.upper >= total.lower {
+            1.0
+        } else {
+            Interval::point(point.upper)
+                .div_positive(Interval::point(total.lower))?
+                .upper
+                .min(1.0)
+        };
+        Ok(Interval { lower, upper })
     }
+
     fn conditional_mass(self, law: &JointLaw, lo: i64, hi: Option<i64>) -> Result<f64> {
         if lo == self.lower && hi == self.upper {
             return Ok(1.0);
@@ -2030,6 +2066,10 @@ pub struct JointLawCache {
     /// Anonymous public labels in the immutable receipt contract.
     anonymous_public_labels:
         std::sync::OnceLock<std::collections::BTreeSet<(String, Option<SweepQuantity>)>>,
+    /// All released quantity cells, including those of nonretained branches.
+    public_quantity_cells: std::sync::OnceLock<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<Option<SweepQuantity>>>,
+    >,
     /// Whether `catalog` equals the execution catalog's own modes at `lot`.
     catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
 }
@@ -3964,19 +4004,11 @@ fn normalize_joint(p: &mut JointPosterior) -> Result<f64> {
     Ok(normalize_joint_with_roundoff(p, None)?.0)
 }
 
-/// Normalize the actual stored atom masses. If supplied with an enclosure of
-/// their sum, also bound half the L1 distance to exact normalization, including
-/// division and normalizer rounding. The theta rays are unchanged.
-fn normalize_joint_with_roundoff(
-    p: &mut JointPosterior,
-    enclosed_total: Option<qvi::cell_enclosure::Interval>,
-) -> Result<(f64, Option<qvi::cell_enclosure::Interval>)> {
-    use qvi::cell_enclosure::Interval;
-
+fn joint_normalizer(branches: &[JointBranch]) -> Result<f64> {
     // Preserve small positive components in a highly imbalanced posterior.
     let mut sum = 0.0_f64;
     let mut correction = 0.0_f64;
-    for branch in &p.branches {
+    for branch in branches {
         if !branch.mass.is_finite() || branch.mass < 0.0 {
             return Err("invalid joint branch mass during normalization".into());
         }
@@ -3992,6 +4024,54 @@ fn normalize_joint_with_roundoff(
     if !total.is_finite() || total <= 0.0 {
         return Err("joint observation has no supported physical path".into());
     }
+    Ok(total)
+}
+
+/// Scale the public submeasure while rounding its stored atom weights down.
+/// Return the scale, retained mass and new deficit in the receipt's original
+/// likelihood units. The scale is used for the represented log likelihood,
+/// which is not a certificate for the full model's observation probability.
+fn normalize_public_submeasure(
+    branches: &mut Vec<JointBranch>,
+) -> Result<(
+    f64,
+    qvi::cell_enclosure::Interval,
+    qvi::cell_enclosure::Interval,
+)> {
+    use qvi::cell_enclosure::Interval;
+
+    let scale = Interval::point(evolution::represented_mass(branches)?.upper);
+    let mut retained = Interval::point(0.0);
+    let mut lost = Interval::point(0.0);
+    for branch in branches.iter_mut() {
+        let raw = Interval::point(branch.mass);
+        let weight = raw.div_positive(scale)?.lower.max(0.0);
+        let kept = Interval::point(weight).mul(scale)?;
+        let deficit = raw.sub(kept)?;
+        retained = retained.add(kept)?;
+        lost = lost.add(Interval {
+            lower: deficit.lower.max(0.0),
+            upper: deficit.upper.max(0.0),
+        })?;
+        branch.mass = weight;
+    }
+    branches.retain(|branch| branch.mass > 0.0);
+    if branches.is_empty() {
+        return Err(qvi::OUTSIDE_SUPPORT.into());
+    }
+    Ok((scale.upper, retained, lost))
+}
+
+/// Normalize the actual stored atom masses. If supplied with an enclosure of
+/// their sum, also bound half the L1 distance to exact normalization, including
+/// division and normalizer rounding. The theta rays are unchanged.
+fn normalize_joint_with_roundoff(
+    p: &mut JointPosterior,
+    enclosed_total: Option<qvi::cell_enclosure::Interval>,
+) -> Result<(f64, Option<qvi::cell_enclosure::Interval>)> {
+    use qvi::cell_enclosure::Interval;
+
+    let total = joint_normalizer(&p.branches)?;
     let mut roundoff = enclosed_total.map(|_| Interval::point(0.0));
     for b in &mut p.branches {
         let mass = b.mass / total;
@@ -4314,6 +4394,44 @@ impl JointBranch {
     }
 }
 
+/// Materialize a lower submeasure under the actual receipt rate and size law.
+/// If l_i bounds each theta weight from below, a ray with masses l_i and
+/// total at most sum(l_i) is dominated componentwise by the exact receipt.
+fn public_receipt_submeasure(
+    source: &JointBranch,
+    law: &JointLaw,
+    phase: usize,
+    count: u32,
+    likelihood: qvi::cell_enclosure::Interval,
+) -> Result<(Option<JointBranch>, qvi::cell_enclosure::Interval)> {
+    use qvi::cell_enclosure::Interval;
+
+    let mut total = Interval::point(0.0);
+    let mut retained = Interval::point(0.0);
+    let mut masses = theta::theta_weights(source)?;
+    let multiplicity = Interval::point(f64::from(count));
+    for (weight, delivery) in masses.iter_mut().zip(&law.delivery.hypotheses) {
+        let intensity = Interval::point(delivery.public_rates[phase]).mul(multiplicity)?;
+        let scored = weight.mul(intensity)?.mul(likelihood)?;
+        total = total.add(scored)?;
+        *weight = Interval::point(scored.lower.max(0.0));
+        retained = retained.add(*weight)?;
+    }
+    let stored = retained.lower.max(0.0);
+    let mut deficit = total.sub(Interval::point(stored))?;
+    deficit.lower = deficit.lower.max(0.0);
+    deficit.upper = deficit.upper.max(0.0);
+    if stored == 0.0 {
+        return Ok((None, deficit));
+    }
+    let mut next = source.clone();
+    next.mass = stored;
+    next.set_theta(ThetaMeasure::new(
+        masses.into_iter().map(|mass| mass.lower).collect(),
+    )?)?;
+    Ok((Some(next), deficit))
+}
+
 impl Model {
     fn joint_public_emission(
         &self,
@@ -4322,8 +4440,21 @@ impl Model {
         label: &str,
         trade: &crate::facts::PublicTrade,
         mut emit: impl FnMut(JointBranch) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<qvi::cell_enclosure::Interval> {
+        use qvi::cell_enclosure::Interval;
+        use std::collections::BTreeMap;
+
         let range = trade.native_range()?;
+        let mut likelihoods = BTreeMap::<SweepQuantity, Interval>::new();
+        let mut lost = Interval::point(0.0);
+        let mut score = |sweep| -> Result<Interval> {
+            if let Some(&likelihood) = likelihoods.get(&sweep) {
+                return Ok(likelihood);
+            }
+            let likelihood = sweep.likelihood_enclosure(law, trade)?;
+            likelihoods.insert(sweep, likelihood);
+            Ok(likelihood)
+        };
         for branch in &prior.branches {
             let required = {
                 // A distinct fresh aggregate cannot reuse a known endpoint.
@@ -4353,27 +4484,18 @@ impl Model {
                 if required.is_some() || item.label != label {
                     break;
                 }
-                let likelihood = match item.sweep {
-                    Some(sweep) => sweep.likelihood(law, trade)?,
-                    None => return Err("exact aggregate quantity lacks anonymous mark law".into()),
-                };
-                if likelihood == 0.0 {
+                let likelihood = score(
+                    item.sweep
+                        .ok_or("exact aggregate quantity lacks anonymous mark law")?,
+                )?;
+                if likelihood.upper == 0.0 {
                     continue;
                 }
-                let mut arrived = branch.clone();
-                let count = arrived.remove_public_receipt(index);
-                let weights: Vec<_> = law
-                    .delivery
-                    .hypotheses
-                    .iter()
-                    .map(|p| {
-                        positive_product(
-                            positive_product(p.public_rates[0], f64::from(count))?,
-                            likelihood,
-                        )
-                    })
-                    .collect::<Result<_>>()?;
-                if let Some(next) = self.joint_reweight(&arrived, &weights)? {
+                let (next, deficit) =
+                    public_receipt_submeasure(branch, law, 0, item.count, likelihood)?;
+                lost = lost.add(deficit)?;
+                if let Some(mut next) = next {
+                    next.remove_public_receipt(index);
                     emit(next)?;
                 }
             }
@@ -4427,25 +4549,23 @@ impl Model {
                 {
                     continue;
                 }
-                let likelihood = match law.events[pending.event].sweep {
-                    Some(sweep) => sweep.likelihood(law, trade)?,
-                    None => return Err("exact aggregate quantity lacks execution mark law".into()),
-                };
-                if likelihood == 0.0 {
+                let likelihood = score(
+                    law.events[pending.event]
+                        .sweep
+                        .ok_or("exact aggregate quantity lacks execution mark law")?,
+                )?;
+                if likelihood.upper == 0.0 {
                     continue;
                 }
-                // A planned order has no canonical limit. Do not discard its mass or
-                // silently score a real payload whose price cannot be conditioned.
+                // A planned order has no canonical limit. A receipt with no
+                // identifiable price condition cannot update this path.
                 if unknown_price {
                     return Err("public trade likelihood requires a bound execution price".into());
                 }
-                let weights = law
-                    .delivery
-                    .hypotheses
-                    .iter()
-                    .map(|p| positive_product(p.public_rates[pending.phase], likelihood))
-                    .collect::<Result<Vec<_>>>()?;
-                if let Some(mut next) = self.joint_reweight(branch, &weights)? {
+                let (next, deficit) =
+                    public_receipt_submeasure(branch, law, pending.phase, 1, likelihood)?;
+                lost = lost.add(deficit)?;
+                if let Some(mut next) = next {
                     next.pending[k].public_received = true;
                     next.pending[k].public_range = Some(range);
                     next.pending.retain(pending_notification_unresolved);
@@ -4453,7 +4573,7 @@ impl Model {
                 }
             }
         }
-        Ok(())
+        Ok(lost)
     }
     fn joint_private_emission(
         &self,
@@ -4823,6 +4943,7 @@ impl Model {
                         Ok(())
                     }
                 };
+                let mut score_deficit = qvi::cell_enclosure::Interval::point(0.0);
                 if let JointObservation::Public {
                     identity,
                     label,
@@ -4832,7 +4953,8 @@ impl Model {
                     if identity.receive_ns != trade.receive_ns {
                         return Err("aggregate trade and receipt clock differ".into());
                     }
-                    self.joint_public_emission(law, posterior, label, trade, emit)?;
+                    score_deficit =
+                        self.joint_public_emission(law, posterior, label, trade, emit)?;
                 } else if let JointObservation::Other { label, .. } = observation {
                     for branch in &posterior.branches {
                         self.immediate_emissions(
@@ -4851,32 +4973,41 @@ impl Model {
                 } else {
                     qvi::cell_enclosure::Interval::point(0.0)
                 };
+                if branches.is_empty() {
+                    return Err(qvi::OUTSIDE_SUPPORT.into());
+                }
+                let (mark_mass, retained, rounding_deficit) =
+                    if matches!(observation, JointObservation::Public { .. }) {
+                        let (mass, retained, lost) = normalize_public_submeasure(&mut branches)?;
+                        (Some(mass), retained, lost)
+                    } else {
+                        (
+                            None,
+                            evolution::represented_mass(&branches)?,
+                            qvi::cell_enclosure::Interval::point(0.0),
+                        )
+                    };
+                let escaped = escaped.add(score_deficit)?.add(rounding_deficit)?;
                 if support.is_none() && escaped.upper > 0.0 {
                     *support = Some(JointSupportProjection::start(posterior)?);
                 }
-                // A strict-capacity propagation can also carry a finite CME
-                // tail. Every fresh mark must reweight its omitted/retained
-                // odds, even when this mark did not project any new support.
+                // Old omitted support is reweighted by an upper likelihood.
+                // New projection losses and public score deficits are already
+                // in this receipt's unnormalized likelihood units.
                 if let Some(projection) = support {
-                    if branches.is_empty() {
-                        return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
-                    }
                     let upper = if projection.is_complete() {
                         None
                     } else {
                         projection.observation_upper(self, law, flow, observation)?
                     };
-                    projection.reweight(
-                        upper,
-                        escaped,
-                        evolution::represented_mass(&branches)?,
-                    )?;
+                    projection.reweight(upper, escaped, retained)?;
                 }
                 posterior.branches = branches;
-                if !reset_payload.is_empty() && posterior.branches.is_empty() {
-                    return Err(qvi::OUTSIDE_SUPPORT.into());
-                }
-                transition.log_likelihood += normalize_joint(posterior)?.ln();
+                let mark_mass = match mark_mass {
+                    Some(mass) => mass,
+                    None => normalize_joint(posterior)?,
+                };
+                transition.log_likelihood += mark_mass.ln();
                 if let JointObservation::Other { label, .. } = observation {
                     update_known_other(self, law, posterior, flow, label, reset_payload)?;
                 }

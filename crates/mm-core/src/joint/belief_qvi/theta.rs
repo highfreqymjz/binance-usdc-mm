@@ -253,3 +253,31 @@ mod invariants {
         assert!(positive_product(tiny, tiny).is_err());
     }
 }
+
+/// Enclose the physical atom's complete binary theta ray in probability units.
+pub(super) fn theta_weights(
+    atom: &super::JointBranch,
+) -> Result<Vec<super::qvi::cell_enclosure::Interval>> {
+    use super::qvi::cell_enclosure::Interval;
+
+    let zero = Interval::point(0.0);
+    let nonnegative = |mut interval: Interval| {
+        interval.lower = interval.lower.max(0.0);
+        interval
+    };
+    let scale = Interval::point(atom.theta.masses.iter().copied().fold(0.0, f64::max));
+    let weights = atom
+        .theta
+        .masses
+        .iter()
+        .map(|&m| Interval::point(m).div_positive(scale).map(nonnegative))
+        .collect::<Result<Vec<_>>>()?;
+    let total = weights.iter().try_fold(zero, |s, m| s.add(*m))?;
+    weights
+        .into_iter()
+        .map(|m| {
+            let weight = m.div_positive(total)?.mul(Interval::point(atom.mass))?;
+            Ok(nonnegative(weight))
+        })
+        .collect()
+}
