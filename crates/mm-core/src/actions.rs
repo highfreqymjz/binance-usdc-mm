@@ -278,7 +278,7 @@ pub struct DomainReport {
     pub core_sequence: u64,
     pub rules_version: u64,
     pub candidates: Vec<Candidate>,
-    /// Canonical integer points actually compiled after exact venue filtering.
+    /// Canonical integer points compiled after exact venue and pending-command filtering.
     /// Keep/Cancel each count once, independent of irrelevant price/lot axes.
     pub visited_integer_points: usize,
     pub rejected: Vec<(String, String)>,
@@ -300,7 +300,9 @@ pub fn compile(
     {
         return Err("candidate domain uses stale or foreign contract rules".into());
     }
-    let candidates = super::joint::controller::compile_candidates(domain, maximum_points)?;
+    let candidates = super::joint::controller::compile_candidates_with_commands(
+        domain, maximum_points, state.pending_command_headroom()?,
+    )?;
     let mut result = DomainReport {
         core_sequence: state.sequence,
         rules_version: domain.rules.version,

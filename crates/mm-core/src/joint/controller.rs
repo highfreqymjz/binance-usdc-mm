@@ -55,6 +55,23 @@ pub fn compile_candidates(
     domain: &super::action_domain::Domain,
     maximum_points: usize,
 ) -> Result<Vec<Candidate>> {
+    compile_candidates_with_commands(domain, maximum_points, usize::MAX)
+}
+
+/// When a prefix uses more pending records than Core has room for, no
+/// descendant in the group is admissible. All remaining slot costs are
+/// nonnegative. Keep costs zero, Cancel/Post/Amend cost one and either form
+/// of replacement costs two, including the command waiting for an ack.
+pub(crate) fn compile_candidates_with_commands(
+    domain: &super::action_domain::Domain,
+    maximum_points: usize,
+    command_headroom: usize,
+) -> Result<Vec<Candidate>> {
+    let cost = |mode| match mode {
+        0 => 0,
+        3 | 4 => 2,
+        _ => 1,
+    };
     domain.axes()?;
     if maximum_points == 0 {
         return Err("missing candidate compilation capacity".into());
@@ -67,12 +84,11 @@ pub fn compile_candidates(
     choices
         .try_reserve_exact(domain.slots.len())
         .map_err(|_| "action choices allocation failed")?;
-    let mut count = 1usize;
     for slot in &domain.slots {
         // Keep and Cancel do not depend on price or quantity. Enumerate each
         // once, retaining every legal tick/lot for the other command kinds.
         let mut points = vec![[0, slot.minimum_price_tick, 0]];
-        if slot.existing.is_some() {
+        if slot.existing.is_some() && command_headroom >= 1 {
             points.push([1, slot.minimum_price_tick, 0]);
         }
         if points.len() > maximum_points {
@@ -80,7 +96,7 @@ pub fn compile_candidates(
         }
         let maximum_lots = slot.maximum_lots.min(rules.max_quantity / rules.units.lot);
         let minimum_lots = ceil(i128::from(rules.min_quantity), lot);
-        if maximum_lots > 0 && i128::from(maximum_lots) >= minimum_lots {
+        if command_headroom >= 1 && maximum_lots > 0 && i128::from(maximum_lots) >= minimum_lots {
             let maximum_quantity = lot * i128::from(maximum_lots);
             // Below this exact notional threshold no quantity in the slot
             // can pass the venue rules. Avoid scanning arbitrarily many
@@ -101,10 +117,10 @@ pub fn compile_candidates(
             if minimum_price <= maximum_price {
                 let first = i64::try_from(minimum_price).map_err(|_| "price tick overflow")?;
                 let last = i64::try_from(maximum_price).map_err(|_| "price tick overflow")?;
-                let modes: &[i64] = if slot.existing.is_some() {
-                    &[2, 3, 4]
-                } else {
-                    &[1]
+                let modes: &[i64] = match (slot.existing.is_some(), command_headroom >= 2) {
+                    (true, true) => &[2, 3, 4],
+                    (true, false) => &[2],
+                    (false, _) => &[1],
                 };
                 for price in first..=last {
                     let atoms = price
@@ -140,29 +156,49 @@ pub fn compile_candidates(
         // Preserve the prior mixed-radix first-occurrence order, with the
         // irrelevant Keep/Cancel aliases removed.
         points.sort_by_key(|point| (point[2], point[1], point[0]));
-        count = count
-            .checked_mul(points.len())
-            .ok_or("integer action cardinality overflow")?;
-        if count > maximum_points {
-            return Err("candidate compilation capacity exceeded".into());
-        }
         choices.push(points);
     }
+    // Group canonical points by the slots already fixed. Iterate with a heap
+    // stack so the number of slots does not use the call stack. Visit the
+    // slowest mixed-radix axis first to preserve candidate ordering.
+    let count = choices.len();
+    let mut point = vec![0; count * 3];
+    let mut path = Vec::new();
+    path.try_reserve_exact(
+        count
+            .checked_add(1)
+            .ok_or("action path cardinality overflow")?,
+    )
+    .map_err(|_| "action path allocation failed")?;
     let mut candidates = Vec::new();
-    candidates
-        .try_reserve_exact(count)
-        .map_err(|_| "action candidate allocation failed")?;
     let mut seen = std::collections::BTreeSet::new();
-    for index in 0..count {
-        let mut digits = index;
-        let point = choices
-            .iter()
-            .flat_map(|points| {
-                let point = points[digits % points.len()];
-                digits /= points.len();
-                point
-            })
-            .collect::<Vec<_>>();
+    path.push((0_usize, command_headroom));
+    while let Some((next, available)) = path.pop() {
+        let depth = path.len();
+        if depth < count {
+            let slot = count - depth - 1;
+            // Choices are sorted by (lots, price, mode), so cost is not
+            // necessarily monotone. With no room even the first costly
+            // choice can be skipped together with all later ones.
+            let choice = if available == 0 && next > 0 {
+                None
+            } else {
+                choices[slot]
+                    .iter()
+                    .enumerate()
+                    .skip(next)
+                    .find(|(_, p)| cost(p[0]) <= available)
+            };
+            if let Some((index, selected)) = choice {
+                point[slot * 3..slot * 3 + 3].copy_from_slice(selected);
+                path.push((index + 1, available));
+                path.push((0, available - cost(selected[0])));
+            }
+            continue;
+        }
+        if candidates.len() == maximum_points {
+            return Err("candidate compilation capacity exceeded".into());
+        }
         let plan = domain
             .compile(&point)?
             .ok_or("normalized legal candidate failed compilation")?;
@@ -170,6 +206,9 @@ pub fn compile_candidates(
         if !seen.insert(id.clone()) {
             return Err("normalized action points have duplicate command identities".into());
         }
+        candidates
+            .try_reserve(1)
+            .map_err(|_| "action candidate allocation failed")?;
         candidates.push(Candidate { id, plan });
     }
     Ok(candidates)

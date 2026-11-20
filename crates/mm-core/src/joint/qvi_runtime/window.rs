@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v11";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v12";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -456,7 +456,7 @@ fn finite_decision(
             })
             .collect(),
         Some(key.clone()),
-        feedback_complete.then_some(value.lower),
+        feedback_complete.then_some(root.lower),
         vec![
             format!(
                 "closed finite same-K flow scope through fixed T/g: [{}, {}], selected stopped row [{}, {}]",
@@ -730,7 +730,8 @@ pub(super) fn decision(
         safe_root.map(|safe| safe.value.to_bits()),
         safe_root.and_then(|safe| safe.error.map(f64::to_bits)),
     ))?;
-    let error_report = qvi::DecisionErrorReport::from_bounds(
+    let safe_upper = super::continuation_bound::flat_safe_upper(&policy.exit(), state, &rooted)?;
+    let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointRootedWindow,
         root.actions
             .iter()
@@ -767,6 +768,10 @@ pub(super) fn decision(
         ),
         ],
     )?;
+    if let Some(upper) = safe_upper {
+        error_report = error_report.with_safe_policy_upper(upper)?;
+    }
+    let hash = controller::fingerprint(&(hash, &error_report))?;
     Ok((
         qvi::Decision {
             time,

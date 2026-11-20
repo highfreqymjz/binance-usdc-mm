@@ -922,7 +922,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 37;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 38;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1092,23 +1092,16 @@ struct JointExitPolicy<'a> {
     contract: &'a JointExitContract,
 }
 impl JointExitPolicy<'_> {
-    fn resolved(&self, posterior: &JointPosterior) -> Result<bool> {
+    fn flat_mode(&self, mode: usize) -> Result<bool> {
         use super::parametric::SideState;
-        let flat = |mode: usize| -> Result<bool> {
-            let mode = self
-                .kernel
-                .law
-                .catalog
-                .get(mode)
-                .ok_or(qvi::OUTSIDE_SUPPORT)?;
-            Ok(mode.inventory_lots == 0
-                && mode.commands.is_empty()
-                && mode
-                    .sides
-                    .iter()
-                    .all(|(_, s)| matches!(s, SideState::Empty)))
-        };
-        if !flat(posterior.known_mode)?
+        let mode = self.kernel.law.catalog.get(mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+        Ok(mode.inventory_lots == 0
+            && mode.commands.is_empty()
+            && mode.sides.iter().all(|(_, side)| matches!(side, SideState::Empty)))
+    }
+
+    fn resolved(&self, posterior: &JointPosterior) -> Result<bool> {
+        if !self.flat_mode(posterior.known_mode)?
             || posterior.known_order_keys.iter().any(Option::is_some)
             || !posterior.known_commands.is_empty()
             || !posterior.terminal_claims.is_empty()
@@ -1116,7 +1109,7 @@ impl JointExitPolicy<'_> {
             return Ok(false);
         }
         for branch in &posterior.branches {
-            if !flat(branch.state.mode)?
+            if !self.flat_mode(branch.state.mode)?
                 || branch.order_keys.iter().any(Option::is_some)
                 || !branch.commands.is_empty()
                 || branch.pending.iter().any(|pending| {

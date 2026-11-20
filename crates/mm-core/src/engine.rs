@@ -1819,6 +1819,18 @@ impl State {
     fn prepare(&mut self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
         self.prepare_prefix(plan, now, expires, false)
     }
+    /// Every new command occupies a pending record, including commands that
+    /// will wait for an acknowledgement before activation.
+    pub(crate) fn pending_command_headroom(&self) -> Result<usize> {
+        let pending = self.commands.values().filter(|intent| {
+            matches!(intent.status,
+                CommandStatus::Waiting | CommandStatus::Prepared
+                    | CommandStatus::Attempted | CommandStatus::Unknown)
+        }).count();
+        self.config.maximum_commands.checked_sub(pending)
+            .ok_or_else(|| "pending command capacity exceeded".into())
+    }
+
     fn prepare_prefix(
         &mut self,
         plan: &Plan,
@@ -1839,23 +1851,7 @@ impl State {
             .filter(|id| self.commands.contains_key(id))
             .collect();
         plan.validate_after(&prior)?;
-        if self
-            .commands
-            .values()
-            .filter(|intent| {
-                matches!(
-                    intent.status,
-                    CommandStatus::Waiting
-                        | CommandStatus::Prepared
-                        | CommandStatus::Attempted
-                        | CommandStatus::Unknown
-                )
-            })
-            .count()
-            .checked_add(plan.commands.len())
-            .ok_or("command capacity overflow")?
-            > self.config.maximum_commands
-        {
+        if plan.commands.len() > self.pending_command_headroom()? {
             return Err("pending command capacity exceeded".into());
         }
         for command in &plan.commands {
