@@ -156,6 +156,7 @@ pub fn publish(
             // an unavailable snapshot rather than fabricating health.
             let status = status::Status {
                 model_version: None,
+                joint_frame_coverage: None,
                 calibration_version: None,
                 model_fault: Some(reason.clone()),
                 model_unavailable: Some(reason.clone()),

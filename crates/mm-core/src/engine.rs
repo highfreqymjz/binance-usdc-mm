@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 62;
+pub const STATE_VERSION: u32 = 63;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -791,6 +791,8 @@ pub struct State {
     /// no decision reads it).
     #[serde(deserialize_with = "required_option")]
     pub continuous_likelihood: Option<LikelihoodRecord>,
+    /// Counts committed Canonical frames for the installed artifact.
+    pub joint_frame_coverage: Option<JointFrameCoverage>,
     #[serde(deserialize_with = "required_option")]
     pub continuous_sources: Option<FilteredSources>,
     /// Charged Bellman residuals of this authorization
@@ -856,6 +858,35 @@ pub struct LikelihoodRecord {
     #[serde(default)]
     pub operator_error: crate::joint::belief_qvi::JointOperatorError,
 }
+/// Counters for committed Canonical frames, scoped to one artifact and kernel.
+/// A frame without a joint input cannot be classified as an operator rejection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointFrameCoverage {
+    pub artifact_sha256: String,
+    pub kernel_version: String,
+    pub routes: BTreeMap<crate::joint::belief_qvi::PropagationRoute, u64>,
+    pub completed_without_route: u64,
+    pub no_new_likelihood: u64,
+    pub rejected: u64,
+    pub unavailable: u64,
+    pub without_joint_input: u64,
+}
+
+impl JointFrameCoverage {
+    fn new(artifact: &crate::joint::qvi_runtime::Artifact) -> Result<Self> {
+        Ok(Self {
+            artifact_sha256: artifact.identity()?.0,
+            kernel_version: artifact.current_joint_kernel_version()?,
+            routes: BTreeMap::new(),
+            completed_without_route: 0,
+            no_new_likelihood: 0,
+            rejected: 0,
+            unavailable: 0,
+            without_joint_input: 0,
+        })
+    }
+}
+
 fn joint_evidence_already_consumed(
     prior: &crate::joint::belief_qvi::JointPosterior,
     observation: &crate::joint::belief_qvi::JointObservation,
@@ -1312,6 +1343,7 @@ impl State {
             continuous_batch_time: None,
             retained_continuous: None,
             continuous_likelihood: None,
+            joint_frame_coverage: None,
             continuous_sources: None,
             residual_ledger: None,
             venue_sweep: VenueSweep::default(),
@@ -3389,6 +3421,7 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
                 self.continuous = None;
+                self.joint_frame_coverage = None;
                 self.last_continuous = None;
                 self.continuous_state = None;
                 self.continuous_joint = None;
@@ -3666,7 +3699,14 @@ impl State {
                     .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
                 self.clock_ns = frame.receive_ns;
                 self.apply_scoped(&Event::EvidenceFrame(frame.clone()), joint.is_some())?;
+                if !repeated && joint.is_none() {
+                    if let Some(coverage) = &mut self.joint_frame_coverage {
+                        coverage.without_joint_input = coverage.without_joint_input.saturating_add(1);
+                    }
+                }
                 if !repeated && let Some(input) = joint {
+                    let batches_before = self.continuous_likelihood.as_ref().map(|r| r.batches);
+                    let unavailable = self.model_unavailable.is_some() || self.model_fault.is_some();
                     let checked = (|| -> Result<()> {
                         let identity = input
                             .observation
@@ -3691,6 +3731,24 @@ impl State {
                         }
                         self.apply_joint_evidence(input, frame.receive_ns)
                     })();
+                    if let Some(coverage) = &mut self.joint_frame_coverage {
+                        if checked.is_err() {
+                            coverage.rejected = coverage.rejected.saturating_add(1);
+                        } else if unavailable {
+                            coverage.unavailable = coverage.unavailable.saturating_add(1);
+                        } else if let Some(record) = self.continuous_likelihood.as_ref()
+                            .filter(|record| Some(record.batches) != batches_before)
+                        {
+                            if let Some(route) = record.operator_error.propagation_route {
+                                let count = coverage.routes.entry(route).or_default();
+                                *count = count.saturating_add(1);
+                            } else {
+                                coverage.completed_without_route = coverage.completed_without_route.saturating_add(1);
+                            }
+                        } else {
+                            coverage.no_new_likelihood = coverage.no_new_likelihood.saturating_add(1);
+                        }
+                    }
                     if let Err(reason) = checked {
                         self.model_fault = Some(reason);
                         self.last_continuous = None;
@@ -4266,6 +4324,7 @@ impl State {
                     }
                     None => return Err("model replacement drops the joint state".into()),
                 }
+                self.joint_frame_coverage = Some(JointFrameCoverage::new(artifact)?);
                 self.continuous = Some(Arc::from(artifact.clone()));
                 self.continuous_joint = refiltered.joint.clone();
                 self.continuous_state = Some(refiltered.information.clone());
@@ -4365,6 +4424,7 @@ impl State {
                     return Err("continuous path-risk resource dimension/domain mismatch".into());
                 }
                 self.continuous_resources = risk_resources.clone();
+                self.joint_frame_coverage = Some(JointFrameCoverage::new(artifact)?);
                 self.continuous = Some(Arc::from(artifact.clone()));
                 self.continuous_state = None;
                 self.continuous_joint = None;
@@ -4929,6 +4989,7 @@ impl State {
                 }
                 self.healthy(self.clock_ns)?;
                 self.continuous = None;
+                self.joint_frame_coverage = None;
                 self.last_continuous = None;
             }
             Event::Attempt {

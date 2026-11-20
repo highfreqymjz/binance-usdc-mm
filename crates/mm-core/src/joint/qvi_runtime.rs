@@ -2426,6 +2426,7 @@ impl Artifact {
             };
             transition.support_projection = Some(unknown_support);
             let mut error = super::belief_qvi::JointOperatorError::from_projection(Some(unknown_support));
+            error.propagation_route = transition.operator_error.propagation_route;
             for detail in transition.operator_error.unknown_reasons {
                 error = error.with_unknown_reason(detail);
             }

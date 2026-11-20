@@ -220,6 +220,7 @@ pub struct Status {
     pub model_unavailable: Option<String>,
     #[serde(default)]
     pub model_outages: u64,
+    pub joint_frame_coverage: Option<crate::engine::JointFrameCoverage>,
     pub unknown_model_errors: Vec<String>,
     pub authority_faults: std::collections::BTreeMap<String, String>,
     pub authority_sources: std::collections::BTreeMap<String, crate::input::AuthorityObservation>,
@@ -297,6 +298,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .clone()
             .or_else(|| state.continuous.is_none().then(|| "model_missing".into())),
         model_outages: state.model_outages,
+        joint_frame_coverage: state.joint_frame_coverage.clone(),
         unknown_model_errors: state.continuous.as_ref().map_or_else(
             || vec!["model_missing".into()],
             |a| {
