@@ -39,8 +39,8 @@ pub(super) fn solve(
         }
     }
     let mut exit_mass = vec![zero; live.len()];
-    // First value terminating suffixes. Then eliminate closed two-mode retry
-    // blocks and propagate their full values into their predecessors as well.
+    // First value terminating suffixes. Then solve closed single-successor
+    // retry cycles and propagate their values into their predecessors as well.
     for pass in 0..2 {
         while let Some(j) = queue.pop_front() {
             let value = fixed[j].ok_or("unvalued disposal suffix")?;
@@ -77,38 +77,10 @@ pub(super) fn solve(
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for (i, &partner) in partners.iter().enumerate() {
-                let Some((j, a)) = partner else { continue };
-                if j <= i {
-                    continue;
-                }
-                let Some((k, b)) = partners[j] else {
-                    continue;
-                };
-                if k != i {
-                    continue;
-                }
-                let (e, f) = (exit_mass[i], exit_mass[j]);
-                // After cancelling self retries, the diagonal entries of I-P
-                // are a+e and b+f. Expand the determinant into positive terms
-                // to avoid subtracting nearly equal retry probabilities.
-                let d = e.mul(b.add(f)?)?.add(a.mul(f)?)?;
-                if d.lower <= 0.0 {
-                    continue;
-                }
-                let x = reward[i]
-                    .mul(b.add(f)?)?
-                    .add(a.mul(reward[j])?)?
-                    .div_positive(d)?;
-                let y = reward[j]
-                    .mul(a.add(e)?)?
-                    .add(b.mul(reward[i])?)?
-                    .div_positive(d)?;
-                for (index, value) in [(i, x), (j, y)] {
-                    reward[index] = value;
-                    fixed[index] = Some(value);
-                    queue.push_back(index);
-                }
+            for (index, value) in retry_cycles(&partners, &exit_mass, &reward)? {
+                reward[index] = value;
+                fixed[index] = Some(value);
+                queue.push_back(index);
             }
         }
     }
@@ -241,6 +213,100 @@ fn only_partner(
         mass = mass.add(p)?;
     }
     Ok(partner.map(|j| (j, mass)))
+}
+
+/// Solve every cycle in the unresolved single-successor graph in linear work.
+/// Removing self retries gives x_i = r_i + p_i x_next. The probability of
+/// leaving a full circuit is the positive sum of prefix survival times each
+/// row's exit mass. This avoids subtracting a near-unit circuit probability.
+/// Already valued suffix rewards have been folded into `reward` by the caller.
+fn retry_cycles(
+    partners: &[Option<(usize, Interval)>],
+    exit_mass: &[Interval],
+    reward: &[Interval],
+) -> Result<Vec<(usize, Interval)>> {
+    let mut visited = vec![false; partners.len()];
+    let mut position = vec![usize::MAX; partners.len()];
+    let mut values = Vec::new();
+    for root in 0..partners.len() {
+        if visited[root] {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut at = root;
+        while !visited[at] {
+            visited[at] = true;
+            position[at] = path.len();
+            path.push(at);
+            let Some((next, _)) = partners[at] else { break };
+            at = next;
+        }
+        // Only positions on this traversal remain set. A previously explored
+        // path, including an unsupported or nonabsorbing cycle, ends the walk.
+        if position[at] != usize::MAX && partners[at].is_some() {
+            let cycle = &path[position[at]..];
+            if let Some(bounds) = retry_cycle(cycle, partners, exit_mass, reward)? {
+                values.extend(cycle.iter().copied().zip(bounds));
+            }
+        }
+        for index in path {
+            position[index] = usize::MAX;
+        }
+    }
+    Ok(values)
+}
+
+fn retry_cycle(
+    cycle: &[usize],
+    partners: &[Option<(usize, Interval)>],
+    exit_mass: &[Interval],
+    reward: &[Interval],
+) -> Result<Option<Vec<Interval>>> {
+    let zero = Interval::point(0.0);
+    let mut prefix = Interval::point(1.0);
+    let mut circuit_reward = zero;
+    let mut circuit_exit = zero;
+    let mut rows = Vec::with_capacity(cycle.len());
+    for &index in cycle {
+        let (_, onward) = partners[index].ok_or("missing disposal retry partner")?;
+        let exit = exit_mass[index];
+        let departure = onward.add(exit)?;
+        if departure.lower <= 0.0 {
+            return Ok(None);
+        }
+        // Both ratios are probabilities for the true common row. Intersect
+        // with [0,1] after interval division to retain that known constraint.
+        let probability = |mass: Interval| -> Result<Interval> {
+            let ratio = mass.div_positive(departure)?;
+            let bound = Interval {
+                lower: ratio.lower.max(0.0),
+                upper: ratio.upper.min(1.0),
+            };
+            bound.validate()?;
+            Ok(bound)
+        };
+        let onward = probability(onward)?;
+        let exit = probability(exit)?;
+        let step_reward = reward[index].div_positive(departure)?;
+        circuit_reward = circuit_reward.add(prefix.mul(step_reward)?)?;
+        circuit_exit = circuit_exit.add(prefix.mul(exit)?)?;
+        prefix = prefix.mul(onward)?;
+        rows.push((step_reward, onward));
+    }
+    if circuit_exit.lower <= 0.0 {
+        return Ok(None);
+    }
+    // Positive circuit exit mass proves almost-sure absorption and a finite
+    // mean retry count. All cycle rewards and suffix values are integrable.
+    let first = circuit_reward.div_positive(circuit_exit)?;
+    let mut bounds = vec![first; cycle.len()];
+    let mut next = first;
+    for index in (1..cycle.len()).rev() {
+        let (reward, onward) = rows[index];
+        next = reward.add(onward.mul(next)?)?;
+        bounds[index] = next;
+    }
+    Ok(Some(bounds))
 }
 
 /// Build a positive lower bound on entering an already valued suffix in at
