@@ -642,6 +642,9 @@ pub struct ModelRelease {
     pub errors: crate::joint::compile::ErrorEstimation,
     pub artifact: Artifact,
     pub artifact_hash: String,
+    /// Implementation and released-law identity of the joint observation,
+    /// physical propagation and first-arrival operators.
+    pub joint_kernel_version: String,
     pub initial: qvi::State,
     pub prior_evidence_hash: String,
     pub risk_resources: Vec<f64>,
@@ -690,7 +693,7 @@ pub struct ModelRecovery {
 ///   units, and action evidence summaries that confer no economic permission.
 /// - 7: atomic private completion/Fill, immutable disposal identity and finite
 ///   absorbing tail contracts; explicit current observation and price units.
-pub const RELEASE_SCHEMA_VERSION: u32 = 33;
+pub const RELEASE_SCHEMA_VERSION: u32 = 34;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -913,6 +916,9 @@ impl ModelRelease {
     }
     pub fn validate(&self) -> Result<()> {
         self.artifact.validate()?;
+        if self.joint_kernel_version != self.artifact.current_joint_kernel_version()? {
+            return Err("release joint kernel version differs from the current operators; rebuild the release".into());
+        }
         if self.program.joint_seed.is_none() {
             return Err(
                 "production release requires a joint kernel, causal seed and joint continuation"
@@ -980,11 +986,16 @@ impl ModelRelease {
                 .ok_or("release initial flow missing in a mode")?;
             let law = &self.artifact.joint.law;
             for (signature, label) in &self.batch_labels {
-                let Some(label) = label else { continue };
                 let trade_count = crate::observation::kinds(signature)
                     .split('+')
                     .filter(|kind| *kind == "trade")
                     .count();
+                let Some(label) = label else {
+                    if trade_count != 0 {
+                        return Err(format!("release batch {signature} maps a live aggregate trade to side evidence"));
+                    }
+                    continue;
+                };
                 let physical = |mark: &str| {
                     law.events.iter().any(|event| {
                         event.mode == mode_index && event.flow == flow.id && event.label == mark
@@ -1086,6 +1097,7 @@ impl ReleaseBuild {
             program: self.program,
             errors: self.errors,
             artifact_hash: crate::joint::controller::fingerprint(&artifact)?,
+            joint_kernel_version: artifact.current_joint_kernel_version()?,
             artifact,
             initial: self.initial,
             prior_evidence_hash: self.prior_evidence_hash,

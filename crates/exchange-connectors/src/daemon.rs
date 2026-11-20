@@ -1957,6 +1957,9 @@ pub(crate) fn run_stoppable(
     if let Some(release) = config.model_release.clone() {
         session.configure_model(&mut engine, release)?;
     }
+    let shadow_release = config.model_release.as_ref().filter(|_| decision_shadow);
+    let shadow_exit_identity = shadow_release
+        .and_then(|release| release.artifact.approved_exit_policy_identity().ok());
     let origin = Instant::now();
     // The economic deadline is absolute Unix time. Restart must count the
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
@@ -3299,8 +3302,18 @@ pub(crate) fn run_stoppable(
             watch.observe(&runlog, engine.state(), now);
             if let Some(proposal) = session.take_shadow_proposal() {
                 let choice = format!("{:?}", proposal.decision.choice);
+                let release = shadow_release.filter(|release| release.artifact_hash == proposal.artifact_hash);
+                let kernel_version = release.map(|release| release.joint_kernel_version.as_str());
+                let likelihood = engine.state().continuous_likelihood.as_ref().filter(|record| {
+                    proposal.engine_sequence == engine.state().sequence
+                        && kernel_version.is_some()
+                        && record.operator_error.kernel_version.as_deref() == kernel_version
+                });
                 let diagnostic = serde_json::json!({
                     "artifact_hash": proposal.artifact_hash,
+                    "joint_kernel_version": kernel_version,
+                    "exit_policy_identity": release.and(shadow_exit_identity.as_deref()),
+                    "terminal_model_time": release.and_then(|release| release.artifact.value_terminal_time().ok()),
                     "joint_solution_hash": proposal.joint_solution_hash,
                     "engine_sequence": proposal.engine_sequence,
                     "information_sequence": proposal.information_sequence,
@@ -3317,8 +3330,8 @@ pub(crate) fn run_stoppable(
                     "unidentified": proposal.decision.unidentified,
                     "error_report": proposal.decision.error_report,
                     "readiness": proposal.readiness,
-                    "joint_operator_error": engine.state().continuous_likelihood.as_ref().map(|r| &r.operator_error),
-                    "joint_support_projection": engine.state().continuous_likelihood.as_ref().and_then(|r| r.support_projection),
+                    "joint_operator_error": likelihood.map(|r| &r.operator_error),
+                    "joint_support_projection": likelihood.and_then(|r| r.support_projection),
                     "send_authorized": false,
                 });
                 runlog.emit(
