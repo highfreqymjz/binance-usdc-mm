@@ -62,6 +62,18 @@ pub struct MarkedBoundaryEvidence {
     pub hit_and_receipt_density: Interval,
     pub receipt_density: Interval,
 }
+
+/// Marginal packet density from the represented prior; no assertion about
+/// the distribution of its reset state or a future policy.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkedPacketDensity {
+    pub packet: super::ObservationIdentity,
+    pub label: String,
+    pub origin_seconds: f64,
+    pub duration_seconds: Interval,
+    pub per_second: Interval,
+}
 impl MarkedBoundaryEvidence {
     pub fn conditional_probability(&self) -> Result<Interval> {
         let hit = self.hit_and_receipt_density;
@@ -454,19 +466,14 @@ impl JointKernel<'_> {
         ))
     }
 
-    pub(super) fn boundary_at_receipt(
+    fn receipt_weight<'b>(
         &self,
         prior: &JointPosterior,
         flow: &str,
-        duration: Interval,
-        observation: &super::JointObservation,
-        payload: &[(usize, f64)],
-        query: PathQuery,
-    ) -> Result<MarkedBoundaryEvidence> {
-        let identity = observation
-            .identity()
-            .ok_or("boundary query requires an identified receipt")?;
-        let (label, weight) =
+        observation: &'b super::JointObservation,
+        payload: &'b [(usize, f64)],
+    ) -> Result<(&'b str, ReceiptWeight<'b>)> {
+        Ok(
             if let Some(packet) = super::DeliveryPacket::decode(self.law, prior, observation)? {
                 if !payload.is_empty() {
                     return Err("delivery has no separately certified coordinate payload".into());
@@ -496,8 +503,48 @@ impl JointKernel<'_> {
                     },
                 )
             } else {
-                return Err("no marked boundary clock for this observation".into());
-            };
+                return Err("no marked receipt clock for this observation".into());
+            },
+        )
+    }
+
+    pub(super) fn packet_density(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: Interval,
+        observation: &super::JointObservation,
+        payload: &[(usize, f64)],
+    ) -> Result<MarkedPacketDensity> {
+        let (label, weight) = self.receipt_weight(prior, flow, observation, payload)?;
+        let (_, per_second) =
+            self.pdmp_weighted_path(prior, flow, duration, None, Some(weight), &mut [])?;
+        per_second.validate()?;
+        Ok(MarkedPacketDensity {
+            packet: observation
+                .identity()
+                .ok_or("missing receipt identity")?
+                .clone(),
+            label: label.to_owned(),
+            origin_seconds: prior.time,
+            duration_seconds: duration,
+            per_second,
+        })
+    }
+
+    pub(super) fn boundary_at_receipt(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: Interval,
+        observation: &super::JointObservation,
+        payload: &[(usize, f64)],
+        query: PathQuery,
+    ) -> Result<MarkedBoundaryEvidence> {
+        let identity = observation
+            .identity()
+            .ok_or("boundary query requires an identified receipt")?;
+        let (label, weight) = self.receipt_weight(prior, flow, observation, payload)?;
         if !matches!(
             query,
             PathQuery::Coordinate {

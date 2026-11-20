@@ -261,6 +261,9 @@ pub struct JointOperatorError {
     /// packet density, per receive-time second, not a probability.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marked_density_error_per_second: Option<f64>,
+    /// Hybrid evidence when no stopped boundary query supplies the density.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marked_packet_density: Option<first_arrival::MarkedPacketDensity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filtered_fsp: Option<FilteredFspEnclosure>,
     #[serde(default)]
@@ -339,6 +342,7 @@ impl Default for JointOperatorError {
             propagation_route: None,
             observation_likelihood: None,
             marked_density_error_per_second: None,
+            marked_packet_density: None,
             filtered_fsp: None,
             transition: None,
             escaped_tail: None,
@@ -366,6 +370,18 @@ impl Default for JointOperatorError {
 }
 
 impl JointOperatorError {
+    pub fn marked_density(&self) -> Option<Interval> {
+        if let Some(proof) = &self.filtered_fsp
+            && matches!(proof.evidence, FspEvidence::Mark { .. })
+        {
+            return Some(proof.normalizer);
+        }
+        self.account_limit_at_receipt
+            .as_ref()
+            .or(self.nonpositive_mark_at_receipt.as_ref())
+            .map(|p| p.receipt_density)
+            .or_else(|| self.marked_packet_density.as_ref().map(|p| p.per_second))
+    }
     pub(crate) fn from_projection(projection: Option<JointSupportProjection>) -> Self {
         let escaped_tail = match projection {
             Some(projection) => projection.probability_upper().ok(),
@@ -378,6 +394,7 @@ impl JointOperatorError {
             propagation_route: None,
             observation_likelihood: None,
             marked_density_error_per_second: None,
+            marked_packet_density: None,
             filtered_fsp: None,
             // The current hybrid propagation has no certified transition
             // enclosure. Keep this unknown until a same-kernel bound exists.
@@ -441,14 +458,22 @@ impl JointOperatorError {
             proof.validate()?;
         }
         if let Some(d) = self.marked_density_error_per_second
-            && (!d.is_finite()
-                || d < 0.0
-                || !matches!(
-                    self.filtered_fsp.as_ref().map(|p| &p.evidence),
-                    Some(FspEvidence::Mark { .. })
-                ))
+            && (!d.is_finite() || d < 0.0 || self.marked_density().is_none())
         {
             return Err("invalid marked density error or missing marked measure".into());
+        }
+        if let Some(p) = &self.marked_packet_density {
+            p.duration_seconds.validate()?;
+            p.per_second.validate()?;
+            if !p.origin_seconds.is_finite()
+                || p.duration_seconds.lower < 0.0
+                || p.per_second.lower < 0.0
+                || p.label.is_empty()
+                || self.nonpositive_mark_given_silence.is_some()
+                || self.account_limit_given_silence.is_some()
+            {
+                return Err("invalid hybrid marked packet density".into());
+            }
         }
         if (self.account_limit_given_silence.is_some()
             || self.nonpositive_mark_given_silence.is_some())
@@ -540,6 +565,10 @@ impl JointOperatorError {
             }
         }
         bound_preserved(self.observation_likelihood, previous.observation_likelihood)
+            && previous
+                .marked_packet_density
+                .as_ref()
+                .is_none_or(|old| self.marked_packet_density.as_ref() == Some(old))
             && bound_preserved(
                 self.marked_density_error_per_second,
                 previous.marked_density_error_per_second,
@@ -620,10 +649,8 @@ impl JointOperatorError {
         self.certified
             && self.kernel_version.as_deref() == Some(kernel_version)
             && self.observation_likelihood == Some(0.0)
-            && (!matches!(
-                self.filtered_fsp.as_ref().map(|p| &p.evidence),
-                Some(FspEvidence::Mark { .. })
-            ) || self.marked_density_error_per_second == Some(0.0))
+            && (self.marked_density().is_none()
+                || self.marked_density_error_per_second == Some(0.0))
             && self.transition == Some(0.0)
             && self.escaped_tail == Some(0.0)
             && self.path_risk == Some(0.0)

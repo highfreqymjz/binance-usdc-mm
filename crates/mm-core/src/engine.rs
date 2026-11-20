@@ -1195,6 +1195,36 @@ impl State {
                 prior.known_mode,
                 &[],
             )?;
+            let fee_disclosed = prior.received_fills != transition.posterior.received_fills
+                || prior.confirmed_fills != transition.posterior.confirmed_fills;
+            if let Some(record) = self.continuous_likelihood.as_mut() {
+                if fee_disclosed {
+                    // A first fee disclosure is authoritative metadata, but no
+                    // ancillary measurement law makes it a certified no-op.
+                    let unknown = crate::joint::belief_qvi::JointSupportProjection {
+                        upper_odds: None,
+                        public_count_ceiling: None,
+                    };
+                    record.support_projection = Some(unknown);
+                    record.operator_error = crate::joint::belief_qvi::JointOperatorError::from_projection(Some(unknown))
+                        .with_kernel_version(artifact.current_joint_kernel_version()?)
+                        .with_unknown_reason("private echo disclosed fee metadata without a conditional measurement law");
+                } else if let Some(proof) = &mut record.operator_error.filtered_fsp
+                    && record.time == prior.time
+                    && record.operator_error.kernel_version.as_deref()
+                        == Some(&artifact.current_joint_kernel_version()?)
+                    && proof.continuation_anchor.as_deref()
+                        == Some(&crate::joint::controller::fingerprint(prior)?)
+                {
+                    // The validated replay branch has only recorded the new
+                    // source watermark. Never repair an already stale anchor.
+                    proof.continuation_anchor = Some(crate::joint::controller::fingerprint(
+                        &transition.posterior,
+                    )?);
+                }
+            } else if fee_disclosed {
+                return Err("fee disclosure on a seeded fill lacks a measurement law".into());
+            }
             self.continuous_joint = Some(transition.posterior);
             return Ok(());
         }

@@ -14,7 +14,9 @@ use delivery_evidence::{DeliveryPacket, PublicOwner};
 pub mod enclosure;
 mod evolution;
 mod first_arrival;
-pub use first_arrival::{CoordinateBarrier, FirstHitClock, MarkedBoundaryEvidence};
+pub use first_arrival::{
+    CoordinateBarrier, FirstHitClock, MarkedBoundaryEvidence, MarkedPacketDensity,
+};
 mod gaussian;
 pub use gaussian::BranchCovariance;
 mod blocks;
@@ -3750,6 +3752,7 @@ pub fn private_notification_consumed(
         return Err("private completion batch outside single-order joint arrival support".into());
     }
     validate_completion_records(prior, completions)?;
+    unique_fill_identities(legs)?;
     for leg in legs {
         validate_fill_record(leg)?;
         if prior
@@ -3782,6 +3785,17 @@ pub fn private_notification_consumed(
     Ok(repeated)
 }
 
+fn unique_fill_identities(legs: &[DeliveredFillLeg]) -> Result<()> {
+    let mut identities = std::collections::BTreeSet::new();
+    if legs
+        .iter()
+        .any(|leg| !identities.insert((&leg.order, leg.trade_id)))
+    {
+        return Err("duplicate fill fields inside one private packet".into());
+    }
+    Ok(())
+}
+
 fn private_innovation<'a>(
     law: &JointLaw,
     prior: &JointPosterior,
@@ -3791,13 +3805,7 @@ fn private_innovation<'a>(
     Vec<&'a DeliveredFillLeg>,
     Vec<&'a DeliveredCommandCompletion>,
 )> {
-    let mut identities = std::collections::BTreeSet::new();
-    if legs
-        .iter()
-        .any(|leg| !identities.insert((leg.order.clone(), leg.trade_id)))
-    {
-        return Err("duplicate fill fields inside one private packet".into());
-    }
+    unique_fill_identities(legs)?;
     let fresh_legs: Vec<_> = legs
         .iter()
         .filter(|leg| {
@@ -4877,6 +4885,8 @@ impl Model {
                     | JointObservation::Public { .. }
             ) {
                 receipt_error.filtered_fsp = transition.operator_error.filtered_fsp.take();
+                receipt_error.marked_packet_density =
+                    transition.operator_error.marked_packet_density.take();
                 receipt_error.nonpositive_mark_at_receipt =
                     transition.operator_error.nonpositive_mark_at_receipt.take();
                 receipt_error.account_limit_at_receipt =
@@ -4914,20 +4924,22 @@ impl Model {
             if matches!(proof.evidence, projection::FspEvidence::Mark { .. }) {
                 transition.operator_error.transition =
                     Some(proof.posterior_tv_upper(&transition.posterior)?);
-                // normalizer is the joint density, not the hazard conditional
-                // on having survived. The reported log score includes silence.
-                match enclosure::exp_endpoint(transition.log_likelihood)
-                    .and_then(|reported| proof.normalizer.sub(reported))
-                {
-                    Ok(d) => {
-                        transition.operator_error.marked_density_error_per_second =
-                            Some(d.lower.abs().max(d.upper.abs()))
-                    }
-                    Err(reason) => {
-                        transition.operator_error = transition
-                            .operator_error
-                            .with_unknown_reason(format!("marked density error: {reason}"))
-                    }
+            }
+        }
+        // Compare the full packet density on this leg, not its intensity
+        // conditional on having survived. No endpoint TV is implied.
+        if let Some(density) = transition.operator_error.marked_density() {
+            match enclosure::exp_endpoint(transition.log_likelihood)
+                .and_then(|reported| density.sub(reported))
+            {
+                Ok(d) => {
+                    transition.operator_error.marked_density_error_per_second =
+                        Some(d.lower.abs().max(d.upper.abs()))
+                }
+                Err(reason) => {
+                    transition.operator_error = transition
+                        .operator_error
+                        .with_unknown_reason(format!("marked density error: {reason}"))
                 }
             }
         }
@@ -7222,7 +7234,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v40-marked-posterior-overlap",
+            "joint-source-theta-receipt-law-v41-hybrid-packet-density",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

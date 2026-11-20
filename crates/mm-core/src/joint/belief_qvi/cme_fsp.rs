@@ -513,6 +513,7 @@ impl ConditionalCmeFsp {
                 propagation_route: None,
                 observation_likelihood: Some(likelihood_error),
                 marked_density_error_per_second: None,
+                marked_packet_density: None,
                 filtered_fsp,
                 transition: Some(transition_error),
                 escaped_tail: Some(escaped_posterior.upper),

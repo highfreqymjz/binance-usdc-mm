@@ -247,6 +247,7 @@ impl JointKernel<'_> {
             },
             |mut transition| {
                 let before_projection = if transition.operator_error.transition.is_some()
+                    || transition.operator_error.marked_packet_density.is_some()
                     || transition
                         .operator_error
                         .account_limit_given_silence
@@ -750,6 +751,17 @@ impl JointKernel<'_> {
                     Err(reason) => {
                         operator_error = operator_error
                             .with_unknown_reason(format!("mark positivity boundary: {reason}"));
+                    }
+                }
+            }
+            if let Some((obs, payload)) = receipt
+                && operator_error.marked_density().is_none()
+            {
+                match self.packet_density(prior, flow, receipt_time, obs, payload) {
+                    Ok(evidence) => operator_error.marked_packet_density = Some(evidence),
+                    Err(reason) => {
+                        operator_error = operator_error
+                            .with_unknown_reason(format!("marked packet density: {reason}"))
                     }
                 }
             }
