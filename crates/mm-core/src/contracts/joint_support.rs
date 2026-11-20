@@ -4,8 +4,8 @@ use super::{ModelRelease, SupportDomain};
 use crate::Result;
 use crate::joint::{
     belief_qvi::{
-        Affine, HiddenHypothesis, JointLaw, JointMarkWealth, JointSourceAxes, RiskBudget,
-        enclosure::FieldEnclosure,
+        Affine, FlowSpec, HiddenHypothesis, JointLaw, JointMarkWealth, JointObservationMap,
+        RiskBudget, enclosure::FieldEnclosure,
     },
     controller::fingerprint,
     qvi::cell_enclosure::Interval,
@@ -36,7 +36,70 @@ pub struct ReleasedJointSupport<'a> {
     pub initial_risk_resources: &'a [f64],
     pub observation_schema: &'a crate::observation::Schema,
     pub batch_labels: &'a BTreeMap<String, Option<String>>,
-    pub source_axes: &'a [JointSourceAxes],
+    pub observation_map: JointObservationMap,
+    pub time_origin_ns: u64,
+    pub initial_flow: &'a str,
+}
+
+/// Structural classification of a public batch in a mode/flow. A declared
+/// channel does not prove positive intensity, payload support or a posterior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum ReceiptChannel {
+    ConditioningOnly,
+    PublicDelivery,
+    ImmediateMark,
+    Unsupported,
+}
+
+pub(super) fn receipt_channel(
+    law: &JointLaw,
+    mode: usize,
+    flow: &FlowSpec,
+    signature: &str,
+    label: Option<&str>,
+) -> ReceiptChannel {
+    let kinds = crate::observation::kinds(signature);
+    let Some(label) = label else {
+        return if super::conditioning_only(kinds) {
+            ReceiptChannel::ConditioningOnly
+        } else {
+            ReceiptChannel::Unsupported
+        };
+    };
+    if flow.scheduled.is_some() {
+        return ReceiptChannel::Unsupported;
+    }
+    let events = || {
+        law.events_of(mode)
+            .map(|(_, e)| e)
+            .filter(|e| e.flow == flow.id)
+    };
+    match kinds.split('+').filter(|k| *k == "trade").count() {
+        1 if events().any(|e| e.public_label.as_deref() == Some(label)) => {
+            ReceiptChannel::PublicDelivery
+        }
+        0 => {
+            let mut rows = flow
+                .observations
+                .iter()
+                .filter(|m| crate::joint::belief_qvi::observed_joint_label(&m.label) == label)
+                .peekable();
+            if rows.peek().is_some()
+                && rows.all(|m| {
+                    !events().any(|e| e.label == m.label)
+                        && law
+                            .other_events
+                            .iter()
+                            .any(|e| e.mode == mode && e.flow == flow.id && e.label == m.label)
+                })
+            {
+                ReceiptChannel::ImmediateMark
+            } else {
+                ReceiptChannel::Unsupported
+            }
+        }
+        _ => ReceiptChannel::Unsupported,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -148,7 +211,9 @@ impl ModelRelease {
             initial_risk_resources: &self.risk_resources,
             observation_schema: &self.observation_schema,
             batch_labels: &self.batch_labels,
-            source_axes: &a.joint.source_axes,
+            observation_map: a.joint_kernel(&a.joint).observation,
+            time_origin_ns: a.time_origin_ns,
+            initial_flow: &self.initial_flow,
         })
     }
 }
@@ -156,6 +221,37 @@ impl ModelRelease {
 impl ReleasedJointSupport<'_> {
     pub fn field_box(&self) -> &[Interval] {
         &self.field_box
+    }
+
+    /// Inspect every released batch signature for the chosen generator before
+    /// guards. This includes flows other than the initial one. A public birth
+    /// here is not evidence that a previously pending packet arrived.
+    pub fn visit_receipt_channels(
+        &self,
+        mode: usize,
+        flow: &str,
+        mut visit: impl FnMut(&str, Option<&str>, ReceiptChannel) -> Result<()>,
+    ) -> Result<()> {
+        let f = self.flow(mode, flow)?;
+        for (signature, label) in self.batch_labels {
+            let label = label.as_deref();
+            visit(
+                signature,
+                label,
+                receipt_channel(self.physical_and_delivery_law, mode, f, signature, label),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn flow(&self, mode: usize, flow: &str) -> Result<&FlowSpec> {
+        self.release
+            .artifact
+            .model
+            .modes
+            .get(mode)
+            .and_then(|m| m.flows.iter().find(|f| f.id == flow))
+            .ok_or_else(|| "flow absent from release mode".into())
     }
 
     /// Stream the raw compiled fields for one identified row, before guards
@@ -166,20 +262,33 @@ impl ReleasedJointSupport<'_> {
         flow: &str,
         mut visit: impl FnMut(FlowField<'_>, &Affine, FieldRange) -> Result<()>,
     ) -> Result<()> {
-        let f = self
-            .release
-            .artifact
-            .model
-            .modes
-            .get(mode)
-            .and_then(|m| m.flows.iter().find(|f| f.id == flow))
-            .ok_or("flow absent from release mode")?;
+        let f = self.flow(mode, flow)?;
+        let mut source_box = self.field_box.clone();
+        source_box[..self.simplex_prefix].fill(Interval::point(0.0));
         let mut emit = |key, field: &Affine| {
+            let source = match &key {
+                FlowField::RunningWealth { theta } => Some(*theta),
+                FlowField::HiddenRate { from, .. }
+                | FlowField::HiddenWealth { from, .. }
+                | FlowField::MarkRate { from, .. }
+                | FlowField::BatchWeight { from, .. }
+                | FlowField::MarkWealth { from, .. } => Some(*from),
+                _ => None,
+            };
+            let explicit = source.filter(|i| *i < self.simplex_prefix);
+            if let Some(i) = explicit {
+                source_box[i] = Interval::point(1.0);
+            }
             let range =
                 if field.nonlinear.is_empty() && field.coefficients.iter().all(|&c| c == 0.0) {
                     FieldRange::ExactConstant(field.intercept)
                 } else {
-                    match field.enclose(&self.field_box) {
+                    // The last pure theta is encoded by an all-zero prefix.
+                    match field.enclose(if source.is_some() {
+                        &source_box
+                    } else {
+                        &self.field_box
+                    }) {
                         Ok(FieldEnclosure::Known(v)) => FieldRange::Enclosed(v),
                         Ok(FieldEnclosure::Unknown(reason)) => {
                             FieldRange::Unknown(format!("{reason:?}"))
@@ -187,6 +296,9 @@ impl ReleasedJointSupport<'_> {
                         Err(reason) => FieldRange::Unknown(reason),
                     }
                 };
+            if let Some(i) = explicit {
+                source_box[i] = Interval::point(0.0);
+            }
             visit(key, field, range)
         };
         for (axis, field) in f.drift.iter().enumerate() {

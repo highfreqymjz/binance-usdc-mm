@@ -753,7 +753,8 @@ impl ModelRelease {
         let program = &self.program;
         let model = program.model()?;
         let artifact = &self.artifact;
-        if fingerprint(&model)? != fingerprint(&artifact.model)?
+        if program.time_origin_ns != artifact.time_origin_ns
+            || fingerprint(&model)? != fingerprint(&artifact.model)?
             || fingerprint(&program.binding)? != fingerprint(&artifact.binding)?
             || fingerprint(&program.execution)? != fingerprint(&artifact.execution)?
             || fingerprint(&program.action_support)? != fingerprint(&artifact.action_support)?
@@ -780,21 +781,9 @@ impl ModelRelease {
         match (&program.joint, &program.joint_seed) {
             (Some(expected), Some(seed)) => {
                 let actual = &artifact.joint;
-                if fingerprint(&(
-                    &expected.law,
-                    &expected.propagation,
-                    &expected.options,
-                    &expected.exit,
-                    &expected.mark_wealth,
-                    expected.price_atoms_per_tick,
-                ))? != fingerprint(&(
-                    &actual.law,
-                    &actual.propagation,
-                    &actual.options,
-                    &actual.exit,
-                    &actual.mark_wealth,
-                    actual.price_atoms_per_tick,
-                ))? {
+                // The compiler copies this whole contract, including source
+                // observation axes and the rooted review window and its seed.
+                if fingerprint(expected)? != fingerprint(actual)? {
                     return Err("joint kernel and numerical contract differ from program".into());
                 }
                 let initial = &actual.rooted_window.seed;
@@ -972,13 +961,6 @@ impl ModelRelease {
         // without one the session freezes the posterior and re-filters (gap
         // = unknown), which is the safe reading; an artificial rate would be
         // an unidentified missingness law (review of #132).
-        for (signature, label) in &self.batch_labels {
-            if label.is_none() && !conditioning_only(crate::observation::kinds(signature)) {
-                return Err(
-                    "stochastic market/account batch requires its released likelihood label".into(),
-                );
-            }
-        }
         self.validate_provenance()?;
         for (mode_index, mode) in self.artifact.model.modes.iter().enumerate() {
             let flow = mode
@@ -988,51 +970,17 @@ impl ModelRelease {
                 .ok_or("release initial flow missing in a mode")?;
             let law = &self.artifact.joint.law;
             for (signature, label) in &self.batch_labels {
-                let trade_count = crate::observation::kinds(signature)
-                    .split('+')
-                    .filter(|kind| *kind == "trade")
-                    .count();
-                let Some(label) = label else {
-                    if trade_count != 0 {
-                        return Err(format!(
-                            "release batch {signature} maps a live aggregate trade to side evidence"
-                        ));
-                    }
-                    continue;
-                };
-                let physical = |mark: &str| {
-                    law.events.iter().any(|event| {
-                        event.mode == mode_index && event.flow == flow.id && event.label == mark
-                    })
-                };
-                // The production joint clock propagates event-time rows, not scheduled rows.
-                // A physical jump is not itself an immediate receipt, even with the same name.
-                let supported = flow.scheduled.is_none()
-                    && match trade_count {
-                        1 => law.events.iter().any(|event| {
-                            event.mode == mode_index
-                                && event.flow == flow.id
-                                && event.public_label.as_ref() == Some(label)
-                        }),
-                        0 => {
-                            let mut rows = flow.observations.iter().filter(|mark| {
-                                crate::joint::belief_qvi::observed_joint_label(&mark.label) == label
-                            });
-                            rows.clone().next().is_some()
-                                && rows.all(|mark| {
-                                    !physical(&mark.label)
-                                        && law.other_events.iter().any(|binding| {
-                                            binding.mode == mode_index
-                                                && binding.flow == flow.id
-                                                && binding.label == mark.label
-                                        })
-                                })
-                        }
-                        _ => false,
-                    };
-                if !supported {
+                if joint_support::receipt_channel(
+                    law,
+                    mode_index,
+                    flow,
+                    signature,
+                    label.as_deref(),
+                ) == joint_support::ReceiptChannel::Unsupported
+                {
                     return Err(format!(
-                        "release batch {signature} label {label} lacks its receipt channel in mode {mode_index}"
+                        "release batch {signature} label {label:?} lacks its receipt channel in mode {mode_index} flow {}",
+                        flow.id
                     ));
                 }
             }
