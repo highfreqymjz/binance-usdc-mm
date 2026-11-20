@@ -202,6 +202,9 @@ fn recovery_history_problem(
         }
         let source_problem = match event {
             Event::Restart => Some("process restart leaves an unobserved interval"),
+            Event::SafeExit { exit, .. } if exit.disposal.is_none() => {
+                Some("protective exit has no verified joint intervention")
+            }
             Event::ClockDiscontinuity { .. } => Some("physical observation clock is discontinuous"),
             Event::BookInvalid { .. } => {
                 Some("public observation transport or book was interrupted")
@@ -2140,9 +2143,30 @@ impl Session {
                         observation,
                         now_ns,
                     } => context.apply_joint_evidence(observation, *now_ns)?,
-                    Event::ContinuousDecision { .. } => {
+                    Event::ContinuousDecision { .. } | Event::SafeExit { .. } => {
                         // A same-release recorded command already contains the
-                        // exact bound physical branch transformation.
+                        // exact bound physical branch transformation. For g,
+                        // reuse it only from the identical filtered prefix.
+                        if let Event::SafeExit { exit, .. } = event {
+                            use mm_core::joint::controller::fingerprint;
+                            let recorded_prefix = (
+                                &before.continuous_joint,
+                                &before.continuous_state,
+                                before.continuous_time,
+                                &before.continuous_flow,
+                            );
+                            let rebuilt_prefix = (
+                                &context.continuous_joint,
+                                &context.continuous_state,
+                                context.continuous_time,
+                                &context.continuous_flow,
+                            );
+                            if exit.disposal.is_none()
+                                || fingerprint(&recorded_prefix)? != fingerprint(&rebuilt_prefix)?
+                            {
+                                return Err("retained recovery changes the recorded disposal prefix".into());
+                            }
+                        }
                         context.continuous_joint = after.continuous_joint.clone();
                         context.continuous_state = after.continuous_state.clone();
                         context.continuous_time = after.continuous_time;
