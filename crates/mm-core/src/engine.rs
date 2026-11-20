@@ -20,8 +20,8 @@ use std::{
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
-/// fail closed: v85 binds the feedback review prefix to source progress.
-pub const STATE_VERSION: u32 = 85;
+/// fail closed: v86 persists cancel protection on model outage.
+pub const STATE_VERSION: u32 = 86;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -3776,6 +3776,7 @@ impl State {
                 self.last_continuous = None;
                 self.last_continuous_execution_signature = None;
                 self.last_continuous_dispatch_watermark_hash = None;
+                self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
                 self.model_outages = self
                     .model_outages
                     .checked_add(1)
@@ -7865,14 +7866,18 @@ impl Engine {
             }) {
                 return Ok(Work::Withdraw { command_id: *id });
             }
-            let unresolved = self.state.commands.values().any(|intent| {
-                !matches!(
-                    intent.status,
-                    CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-                )
-            });
-            if !unresolved {
-                let commands = self.state.resting_cancels(next_command_id)?;
+            // Keep cancellation progressing even when a different order
+            // needs reconciliation. Never cancel a target with pending work.
+            if let Some((&command_id, _)) = self.state.commands.iter().find(|(id, intent)| {
+                matches!(intent.command.action, Action::Cancel { .. })
+                    && self.state.safety_sendable(**id, now_ns)
+            }) {
+                return Ok(Work::Submit { command_id });
+            }
+            let headroom = self.state.pending_command_headroom()?;
+            if headroom > 0 {
+                let mut commands = self.state.resting_cancels(next_command_id)?;
+                commands.truncate(headroom);
                 if !commands.is_empty() {
                     return Ok(Work::ProtectiveCancel {
                         plan: Plan { commands },
