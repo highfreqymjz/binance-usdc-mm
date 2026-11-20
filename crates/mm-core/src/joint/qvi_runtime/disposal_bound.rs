@@ -372,12 +372,24 @@ fn eliminate(
     let mut reward = reward.to_vec();
     let mut exits = exit_mass.to_vec();
     let mut eliminated = Vec::new();
+    // Eliminate low-fill rows first. Numbering a high-degree retry hub before
+    // its leaves can create a dense complement even on a sparse exit graph.
+    // Scores affect resource use only. Every accepted pivot still requires
+    // the same positive-departure proof and outward interval arithmetic.
+    let priority =
+        |outgoing: usize, incoming: usize, node: usize| (outgoing.saturating_mul(incoming), node);
+    let mut candidates = BTreeSet::new();
     for pivot in 0..rows.len() {
         if !spend() {
             return None;
         }
-        if fixed[pivot].is_some() {
-            continue;
+        if fixed[pivot].is_none() {
+            candidates.insert(priority(rows[pivot].len(), incoming[pivot].len(), pivot));
+        }
+    }
+    while let Some((_, pivot)) = candidates.pop_first() {
+        if !spend() {
+            return None;
         }
         let departure = rows[pivot].values().try_fold(exits[pivot], |sum, mass| {
             if !spend() {
@@ -393,6 +405,11 @@ fn eliminate(
             if !spend() {
                 return None;
             }
+            candidates.remove(&priority(
+                rows[source].len(),
+                incoming[source].len(),
+                source,
+            ));
             let mass = rows[source].remove(&pivot)?;
             edges -= 1;
             let mut factor = mass.div_positive(departure).ok()?;
@@ -419,17 +436,38 @@ fn eliminate(
                         return None;
                     }
                     edges += 1;
+                    candidates.remove(&priority(
+                        rows[destination].len(),
+                        incoming[destination].len(),
+                        destination,
+                    ));
                     incoming[destination].insert(source);
+                    candidates.insert(priority(
+                        rows[destination].len(),
+                        incoming[destination].len(),
+                        destination,
+                    ));
                 }
                 let previous = rows[source].entry(destination).or_insert(zero);
                 *previous = previous.add(additional).ok()?;
             }
+            candidates.insert(priority(rows[source].len(), incoming[source].len(), source));
         }
         for &destination in outgoing.keys() {
             if !spend() {
                 return None;
             }
+            candidates.remove(&priority(
+                rows[destination].len(),
+                incoming[destination].len(),
+                destination,
+            ));
             incoming[destination].remove(&pivot);
+            candidates.insert(priority(
+                rows[destination].len(),
+                incoming[destination].len(),
+                destination,
+            ));
         }
         eliminated.push((pivot, departure, reward[pivot], outgoing));
     }

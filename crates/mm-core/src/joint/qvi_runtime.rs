@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 46;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 47;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1232,7 +1232,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn version(&self) -> Result<String> {
         let compute = || {
             controller::fingerprint(&(
-                "joint-fixed-exit-v7",
+                "joint-fixed-exit-v8-sparse-fill-order",
                 self.artifact.time_origin_ns,
                 self.kernel.version()?,
                 self.contract,
