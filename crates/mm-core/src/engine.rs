@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 77;
+pub const STATE_VERSION: u32 = 78;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -3236,8 +3236,8 @@ impl State {
             && let (Some(artifact), Some(prior)) =
                 (self.continuous.clone(), self.continuous_joint.as_ref())
         {
-            let update = (|| -> Result<Option<(crate::joint::belief_qvi::JointPosterior, crate::joint::qvi::State)>> {
-                let law = &&artifact.joint.law;
+            let update = (|| -> Result<_> {
+                let law = &artifact.joint.law;
                 let mode = law.catalog.get(prior.known_mode).ok_or("joint lifecycle mode missing")?;
                 let changed = mode.commands.len() != prior.known_commands.len()
                     || mode.commands.iter().zip(&prior.known_commands).any(|(catalog, known)| {
@@ -3256,10 +3256,12 @@ impl State {
                     .bind_joint_execution(self, &artifact.binding.features, &mut posterior)?;
                 artifact.model.validate_live_joint(law, &posterior)?;
                 let information = artifact.model.known_projection(&posterior)?;
-                Ok(Some((posterior, information)))
+                let likelihood = artifact.local_execution_likelihood(self, prior, &posterior)?;
+                Ok(Some((posterior, information, likelihood)))
             })();
             match update {
-                Ok(Some((posterior, information))) => {
+                Ok(Some((posterior, information, likelihood))) => {
+                    self.continuous_likelihood = likelihood;
                     self.continuous_state = Some(information);
                     self.continuous_time = Some(posterior.time);
                     self.continuous_joint = Some(posterior);

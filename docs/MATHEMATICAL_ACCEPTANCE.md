@@ -965,3 +965,14 @@ Core 的 `feedback_cancel_ttl_ns` 在 State 中持久化，初始值由已有安
 此变更交付实际反馈身份与消费路径。实际持仓、挂单、在途及 UNKNOWN 状态下从当前时刻到同一 T/g 的策略价值界、非零核误差消费、同策略全程风险和完整动作组剪枝仍待实现。策略身份 v30，Proposal replay v52，State v77。已执行离线全特性 workspace 编译，未运行测试。
 
 非作者源码复核发现两项仍待完成的本地执行续接。真实发送入口使用新的单调时间，当前本地迁移要求该时间与已过滤 posterior 一致，缺少期间因果演化时会进入 ModelUnavailable。即使时间一致，本地迁移尚未同步推前 filtered_fsp 的 retained 测度及 continuation_anchor，下一次观察会判定前缀不连续。这两项均影响正常发送和后续控制资格，本次编译结果仅证明构建成功。
+
+
+### 2026-11-20 本地生命周期的保留测度推前
+
+Core 本地迁移现在同时计算 posterior、已知投影和 likelihood record，三者全部验证后在同一事件内提交。FSP 的每个正上界 cell 使用相同 common facts 恢复单分支状态，调用原有 `apply_local_execution` 与真实执行身份绑定，并保留原区间权重。财富值、财富界、均值语义、完整 pending 通知内容、unnotified 计数分布与路径风险历史均校验保持。输入端点时间、kernel version 和旧 continuation_anchor 必须一致，成功后才更新端点指纹。
+
+非作者复核指出，仅扫描全 catalog 的 local binding 无法证明 omitted paths 上目标 canonical command identity 存在且处于相同 phase，因此已删除这一不充分判据。目前只有 omitted_weight.upper 为零的完整保留测度能够通过本地续接；正省略质量会明确报告 identity/phase 支持未证明并进入既有模型不可用保护。最终生产目标仍包含非零截断误差与真实多槽目录，该支持不变量及发送前因果时间传播仍待实现。整体反馈合同、价值界和风险资格仍未完成。
+
+此次改变 durable replay 语义，State v78、Proposal replay v53、在线策略身份 v31。已执行 `cargo check --workspace --all-features --locked --offline` 和 `git diff --check`，均成功。按用户要求未运行测试。
+
+非作者 Galileo 对本地推前差异完成只读复核，未发现当前零 omitted 分支新增的可确认错误证书或推前运行错误。复核同时确认正 omitted 支持证明与实际发送时刻的因果演化仍未完成。复核未执行测试或真实发送。

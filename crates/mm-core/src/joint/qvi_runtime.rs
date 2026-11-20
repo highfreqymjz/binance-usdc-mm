@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 52;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 53;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2297,6 +2297,74 @@ impl Artifact {
         }
         Err("local command transport failed to converge".into())
     }
+    /// Push the complete retained endpoint measure through the same local
+    /// lifecycle map as the nominal posterior. No arrival is conditioned here.
+    pub(crate) fn local_execution_likelihood(
+        &self,
+        state: &EngineState,
+        prior: &JointPosterior,
+        posterior: &JointPosterior,
+    ) -> Result<Option<crate::engine::LikelihoodRecord>> {
+        use super::belief_qvi::cme_fsp::ConditionalCmeState;
+        let Some(record) = &state.continuous_likelihood else {
+            return Ok(None);
+        };
+        let mut record = record.clone();
+        if record.time != prior.time
+            || posterior.time != prior.time
+            || record.operator_error.kernel_version.as_deref()
+                != Some(&self.current_joint_kernel_version()?)
+        {
+            return Err("local lifecycle likelihood endpoint identity differs".into());
+        }
+        let Some(proof) = &mut record.operator_error.filtered_fsp else {
+            // An unknown predecessor remains unknown after a local fact.
+            return Ok(Some(record));
+        };
+        if proof.continuation_anchor.as_deref()
+            != Some(&controller::fingerprint(prior)?)
+        {
+            return Err("local lifecycle FSP anchor differs from prior".into());
+        }
+        if proof.omitted_weight.upper > 0.0 {
+            return Err("local lifecycle omitted command identity/phase support is unproved".into());
+        }
+        let execution = self.execution.as_ref().ok_or("joint lifecycle catalog missing")?;
+        let mut single_template = prior.clone();
+        single_template.branches = Vec::new().into();
+        for cell in &mut proof.retained {
+            if cell.mass.upper == 0.0 {
+                continue;
+            }
+            let mut single = single_template.clone();
+            single.branches = vec![cell.clone().into_branch(1.0, prior.time)].into();
+            self.apply_local_execution(state, &mut single)?;
+            execution.bind_joint_execution(state, &self.binding.features, &mut single)?;
+            self.model.validate_live_joint(&self.joint.law, &single)?;
+            if single.known_mode != posterior.known_mode
+                || single.known_coordinates != posterior.known_coordinates
+                || single.known_commands != posterior.known_commands
+                || single.known_order_keys != posterior.known_order_keys
+            {
+                return Err("local lifecycle FSP common facts differ".into());
+            }
+            let next = ConditionalCmeState::from_branch(single.branches[0].clone(), cell.mass);
+            if next.accrued_wealth != cell.accrued_wealth
+                || next.accrued_wealth_bounds != cell.accrued_wealth_bounds
+                || next.wealth_is_mean != cell.wealth_is_mean
+                || next.pending != cell.pending
+                || next.unnotified != cell.unnotified
+                || next.path_risk != cell.path_risk
+            {
+                return Err("local lifecycle changed FSP wealth, delivery law or path history".into());
+            }
+            *cell = next;
+        }
+        proof.continuation_anchor = Some(controller::fingerprint(posterior)?);
+        record.operator_error.validate()?;
+        Ok(Some(record))
+    }
+
     /// A fresh reconciled snapshot can change the account anchor, but
     /// AccountHealth supplies only a conservative equity lower bound.
     /// Subtracting upward-rounded maintenance does not make it an upper
