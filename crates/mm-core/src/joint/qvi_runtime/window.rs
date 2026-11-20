@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v23";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v24";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -443,6 +443,100 @@ fn finite_decision(
     ))
 }
 
+/// Compute-exhaustion policy for reconciled flat states. The structural
+/// envelope covers future live feedback through the absolute T and fixed g,
+/// independently of the unbuilt diagnostic action graph.
+fn structural_wait_decision(
+    policy: &WindowPolicy<'_>,
+    state: &EngineState,
+    information: &qvi::State,
+    posterior: &JointPosterior,
+    rooted: &JointPosterior,
+    now_ns: u64,
+    reason: &str,
+) -> Result<Option<(qvi::Decision, Plan, String)>> {
+    if information.mode != rooted.known_mode
+        || information.coordinates != rooted.known_coordinates
+        || rooted.known_coordinates != posterior.known_coordinates
+    {
+        return Ok(None);
+    }
+    let flow = &policy.artifact.baseline_action;
+    let Some(binding) = policy.scope.bindings.get(flow) else {
+        return Ok(None);
+    };
+    if policy.scope.source_mode != information.mode
+        || !binding.plan.commands.is_empty()
+        || binding.successor.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(bound) =
+        super::continuation_bound::flat_policy_bounds(&policy.exit(), state, rooted, now_ns)?
+            .filter(|bound| bound.covers_live_wait)
+    else {
+        return Ok(None);
+    };
+    let time = rooted.time;
+    let review = policy.kernel().review_duration(rooted, policy.end - time)?;
+    let next_review = (time + review).min(policy.end);
+    if !next_review.is_finite() || next_review <= time {
+        return Err("structural wait review does not advance physical time".into());
+    }
+    let value = 0.5 * bound.value.lower + 0.5 * bound.value.upper;
+    let error_report = qvi::DecisionErrorReport::from_bounds(
+        qvi::DecisionContinuation::JointStructuralPolicy,
+        vec![qvi::DecisionCandidateBound {
+            key: flow.clone(),
+            estimate: Some(value),
+            upper: Some(bound.value.upper),
+            selectable: true,
+        }],
+        Some(flow.clone()),
+        Some(bound.value.lower),
+        vec![
+            format!("diagnostic sparse graph exhausted its capacity before a usable root decision was available ({reason})"),
+            "the compute-exhaustion policy selects the concrete command-free release baseline and reviews on the live scheduler; the structural interval covers future admitted flow switches, flat reconciliation modes and stopped accrual through fixed T/g".into(),
+            "unsearched intervention values, the full lawful-action optimum and same-policy full-horizon path risk remain Unknown".into(),
+            policy.scope.evidence(),
+        ],
+    )?
+    .with_safe_policy_upper(bound.value.upper)?;
+    let plan = binding.plan.clone();
+    let choice = qvi::Choice::Wait(flow.clone());
+    let hash = controller::fingerprint(&(
+        ONLINE_POLICY_VERSION,
+        "structural-compute-exhaustion-wait",
+        policy.artifact.current_joint_kernel_version()?,
+        policy.contract,
+        policy.business_end().to_bits(),
+        state.sequence,
+        now_ns,
+        &policy.root,
+        &choice,
+        &plan,
+        next_review.to_bits(),
+        &error_report,
+    ))?;
+    Ok(Some((
+        qvi::Decision {
+            time,
+            state: information.clone(),
+            choice,
+            value,
+            continuation_value: value,
+            next_review,
+            advantage: None,
+            epsilon_a: None,
+            error_report,
+            residual: None,
+            unidentified: true,
+        },
+        plan,
+        hash,
+    )))
+}
+
 /// Evaluate the live joint posterior with the certified finite residual
 /// operator when in scope, or with the general diagnostic window.
 pub(super) fn decision(
@@ -490,7 +584,14 @@ pub(super) fn decision(
         match residual::FiniteReoptimizationEnvelope::build(artifact, now_ns, &rooted) {
             Ok(Ok(proof)) => {
                 return finite_decision(
-                    artifact, state, information, &rooted, &scope, &proof, end, now_ns,
+                    artifact,
+                    state,
+                    information,
+                    &rooted,
+                    &scope,
+                    &proof,
+                    end,
+                    now_ns,
                 );
             }
             Ok(Err(reason)) => format!("Unknown: {reason:?}"),
@@ -508,18 +609,42 @@ pub(super) fn decision(
         scope: &scope,
         root: artifact.joint_kernel(runtime).state_key(time, &rooted)?,
     };
-    let full = qvi::solve_sparse(&policy, time, &rooted, &options)?;
+    let solution = qvi::solve_sparse(&policy, time, &rooted, &options).and_then(|full| {
+        let root = full
+            .nodes
+            .get(full.root)
+            .ok_or("missing rooted window root")?;
+        if root.choice.is_none() {
+            return Err(format!(
+                "{}: root was cut before selecting an action",
+                qvi::COMPUTE_DEADLINE
+            )
+            .into());
+        }
+        Ok(full)
+    });
+    let full = match solution {
+        Ok(full) => full,
+        Err(error) if qvi::compute_deadline(&error.to_string()) => {
+            if let Some(decision) = structural_wait_decision(
+                &policy,
+                state,
+                information,
+                posterior,
+                &rooted,
+                now_ns,
+                &error.to_string(),
+            )? {
+                return Ok(decision);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let root = full
         .nodes
         .get(full.root)
         .ok_or("missing rooted window root")?;
-    if root.choice.is_none() {
-        return Err(format!(
-            "{}: root was cut before selecting an action",
-            qvi::COMPUTE_DEADLINE
-        )
-        .into());
-    }
     let safe_root = root.restricted.as_ref();
     // No graph-local result qualifies a new Maker action. Protective actions
     // still use the restricted value and the separate authoritative Core FSM.

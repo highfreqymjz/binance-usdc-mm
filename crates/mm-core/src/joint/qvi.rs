@@ -2032,6 +2032,8 @@ pub enum DecisionContinuation {
     JointRootedWindow,
     /// Direct stopped-row comparison on a closed finite model with fixed T/g.
     JointFiniteResidual,
+    /// Structural enclosure for the live command-free policy through fixed T/g.
+    JointStructuralPolicy,
     Boundary,
 }
 

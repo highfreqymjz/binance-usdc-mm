@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 45;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 46;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
