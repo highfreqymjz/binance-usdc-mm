@@ -435,7 +435,10 @@ impl JointKernel<'_> {
         let constant = |field: &Affine| constant_field(field, n).ok_or_else(unsupported);
         let mut weighted = Vec::new();
         for branch in &prior.branches {
-            if !branch.pending.is_empty()
+            // endpoint_log_density integrates process noise from a point. A
+            // prior Gaussian has a distinct predictive and conditional law.
+            if branch.covariance.is_some()
+                || !branch.pending.is_empty()
                 || !branch.unnotified.is_empty()
                 || !branch.commands.is_empty()
                 || branch.order_keys.iter().any(Option::is_some)

@@ -733,7 +733,9 @@ retained 账本使用有限展开的 θ 区间，不用物化端点的中点质�
 
 ### #96 持久条件 PGF、匿名接收闭包与 stationary CME/FSP
 
-2026-11-20，本地实现基线 `cea587289403ff58b4c6481720e055dce9e8a071`。工作目录为 `/Users/jackyzhang/Desktop/high freq/binance-usdc-mm-main-integration`。本节记录工作区实现与手工数值核查，状态为 NumericallyChecked。源码及核查身份以仓库外证据目录 `/Users/jackyzhang/Desktop/high freq/joint-prr-evidence-20261120` 的 SHA256 manifest 为准。当前源码尚未提交。
+2026-11-20 历史数值核查，基线 `cea587289403ff58b4c6481720e055dce9e8a071` 加当时的未提交差异。原始日志、补丁及输入清单现保存在主仓库本地归档 `data/local-archives/joint-prr-evidence-20261120/`，不参与构建，不随 Git 分发。该记录仅为当时工作区的 NumericallyChecked，不是当前 main 的运行证据。
+
+生产过滤器在 `be20fa6` 增加了一个受限连续端点算子：当离散时钟不依赖连续坐标、标记重置保持物理坐标、无路径风险合同，且漂移和对角噪声为常数时，每个保留状态携带自己的条件 Gaussian。只有收件间隔和均值、方差更新均能精确表示，才保留连续 FSP 证据。比如 1 秒可精确表示，1 毫秒不能；时间戳可逆不等于传播时长精确。静默与不含连续坐标负载的合格标记可以续接；区间概率在每个分量内积分并计入遗漏质量。此域不含一般 Hawkes 耦合、路径越界或量化行情的测量似然。
 
 **条件表示与实际调用**
 
