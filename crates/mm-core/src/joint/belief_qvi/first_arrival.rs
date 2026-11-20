@@ -605,35 +605,32 @@ impl JointKernel<'_> {
                 // Direct endpoint enclosures from the same no-jump anchor. Autonomous
                 // nonexpanding scalar flows are monotone, so the endpoint hull is
                 // a whole-panel enclosure. Gaussian axes are never clipped to it.
-                let endpoint = |t: f64| -> Result<Vec<Interval>> {
-                    let mut x: Vec<_> = point
-                        .state
-                        .coordinates
-                        .iter()
-                        .copied()
-                        .map(Interval::point)
-                        .collect();
-                    for (axis, v) in x.iter_mut().enumerate().skip(self.model.hidden_states - 1) {
-                        if gaussian_axes.contains(&axis) {
-                            continue;
-                        }
-                        let drift = &f.drift[axis];
-                        let slope = drift
-                            .own_axis_slope(axis)
-                            .filter(|s| *s <= 0.0)
-                            .ok_or("PDMP silence requires autonomous nonexpanding affine drift")?;
-                        if t == 0.0 || (slope == 0.0 && drift.intercept == 0.0) {
-                            continue;
-                        }
-                        let (decay, elapsed) = stopped_clock(Interval::point(-slope), t)?;
-                        *v = v
-                            .mul(decay)?
-                            .add(Interval::point(drift.intercept).mul(elapsed)?)?;
-                        if point.state.coordinates[axis] >= 0.0 && drift.intercept >= 0.0 {
-                            v.lower = v.lower.max(0.0);
-                        }
+                let axis_endpoint = |axis: usize, t: f64| -> Result<Interval> {
+                    let x = point.state.coordinates[axis];
+                    if axis < self.model.hidden_states - 1 || gaussian_axes.contains(&axis) {
+                        return Ok(Interval::point(x)); // placeholder for unbounded axes in rate queries
                     }
-                    Ok(x)
+                    let drift = &f.drift[axis];
+                    let slope = drift
+                        .own_axis_slope(axis)
+                        .filter(|s| *s <= 0.0)
+                        .ok_or("PDMP silence requires autonomous nonexpanding affine drift")?;
+                    if t == 0.0 || (slope == 0.0 && drift.intercept == 0.0) {
+                        return Ok(Interval::point(x));
+                    }
+                    let (decay, elapsed) = stopped_clock(Interval::point(-slope), t)?;
+                    let mut v = Interval::point(x)
+                        .mul(decay)?
+                        .add(Interval::point(drift.intercept).mul(elapsed)?)?;
+                    if x >= 0.0 && drift.intercept >= 0.0 {
+                        v.lower = v.lower.max(0.0);
+                    }
+                    Ok(v)
+                };
+                let endpoint = |t: f64| -> Result<Vec<Interval>> {
+                    (0..self.model.dimension)
+                        .map(|axis| axis_endpoint(axis, t))
+                        .collect()
                 };
                 let hull = |a: &[Interval], b: &[Interval]| -> Vec<Interval> {
                     a.iter()
@@ -904,6 +901,36 @@ impl JointKernel<'_> {
                     }
                     let x = point.state.coordinates[axis];
                     let already = if upper { x >= level } else { x <= level };
+                    let free_hit = |time: Interval, band: Option<Interval>| -> Result<Interval> {
+                        if gaussian_axes.contains(&axis) {
+                            let (vt, shift) = motion(axis, time)?;
+                            return drift_bounded_hit(x, level, upper, already, band, vt, shift);
+                        }
+                        // On a monotone uninterrupted path starting on the near
+                        // side, crossing and ending in B is exactly ending in
+                        // B intersect the far half-line, including equality.
+                        let a = axis_endpoint(axis, time.lower)?;
+                        let b = if time.upper == time.lower {
+                            a
+                        } else {
+                            axis_endpoint(axis, time.upper)?
+                        };
+                        let lo = a.lower.min(b.lower);
+                        let hi = a.upper.max(b.upper);
+                        let mut left = band.map_or(f64::NEG_INFINITY, |v| v.lower);
+                        let mut right = band.map_or(f64::INFINITY, |v| v.upper);
+                        if !already {
+                            if upper {
+                                left = left.max(level);
+                            } else {
+                                right = right.min(level);
+                            }
+                        }
+                        Ok(Interval {
+                            lower: f64::from(left <= lo && hi <= right),
+                            upper: f64::from(left.max(lo) <= right.min(hi)),
+                        })
+                    };
                     for (cut, joint_density) in earlier.iter_mut() {
                         // Stop the crossing query at cut, but kill paths and
                         // apply the selected intensity at the actual receipt.
@@ -912,8 +939,7 @@ impl JointKernel<'_> {
                         } else if *cut == 0.0 {
                             zero
                         } else {
-                            let (vt, shift) = motion(axis, Interval::point(*cut))?;
-                            let free = drift_bounded_hit(x, level, upper, false, None, vt, shift)?;
+                            let free = free_hit(Interval::point(*cut), None)?;
                             quiet_weight.mul(free)?.add(unresolved)?
                         };
                         *joint_density = joint_density.add(mass.mul(weighted)?)?;
@@ -925,8 +951,7 @@ impl JointKernel<'_> {
                             one
                         }
                     } else {
-                        let (vt, shift) = motion(axis, duration)?;
-                        let free = drift_bounded_hit(x, level, upper, already, band, vt, shift)?;
+                        let free = free_hit(duration, band)?;
                         let lower = quiet_weight.mul(free)?.lower;
                         let upper = if silent_through_horizon {
                             quiet_weight.mul(free)?.upper

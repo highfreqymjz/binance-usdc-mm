@@ -7202,7 +7202,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v37-silence-clock-interval",
+            "joint-source-theta-receipt-law-v38-monotone-stopped-coordinate",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

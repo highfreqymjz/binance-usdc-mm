@@ -14,6 +14,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod joint_support;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub post_only: bool,
@@ -992,7 +994,9 @@ impl ModelRelease {
                     .count();
                 let Some(label) = label else {
                     if trade_count != 0 {
-                        return Err(format!("release batch {signature} maps a live aggregate trade to side evidence"));
+                        return Err(format!(
+                            "release batch {signature} maps a live aggregate trade to side evidence"
+                        ));
                     }
                     continue;
                 };
