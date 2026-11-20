@@ -4050,6 +4050,104 @@ impl Model {
         Ok((result, escaped))
     }
 
+    fn joint_hidden_target(
+        &self,
+        law: &JointLaw,
+        source: &JointBranch,
+        advanced: &JointBranch,
+        wealth: &Affine,
+        destination: usize,
+    ) -> Result<JointBranch> {
+        let mut next = self.joint_point(advanced, destination, advanced.mass)?;
+        let delta = wealth.at(&source.state.coordinates)?;
+        next.accrued_wealth += delta;
+        next.physical_path_jump(law, delta)?;
+        Ok(next)
+    }
+
+    /// Actual command and notification transitions, shared by the point
+    /// propagator and the stationary sparse CME. A covered receipt kills
+    /// silence mass. During a source gap its unresolved facts are retained.
+    fn joint_execution_transitions(
+        &self,
+        law: &JointLaw,
+        source: &JointBranch,
+        advanced: &JointBranch,
+        theta: usize,
+        observed_silence: bool,
+        mut emit: impl FnMut(Option<JointBranch>, f64) -> Result<()>,
+    ) -> Result<()> {
+        for activation in law
+            .command_activations
+            .iter()
+            .filter(|a| a.mode == source.state.mode)
+        {
+            let rate = activation.rates_per_theta[theta];
+            if source.command_effects[activation.command] == CommandEffect::NotEffective
+                && law.price_guards_match(
+                    source.state.mode,
+                    &source.state.coordinates,
+                    &activation.price_guard,
+                )?
+                && rate > 0.0
+            {
+                let mut next = advanced.clone();
+                next.activate_command(law, activation.command)?;
+                emit(Some(next), rate)?;
+            }
+        }
+        for (index, pending) in source.pending.iter().enumerate() {
+            let phases = &law.delivery.hypotheses[theta];
+            for (phase, rate) in phases.transitions[pending.phase].iter().enumerate() {
+                if phase != pending.phase && *rate > 0.0 {
+                    let mut next = advanced.clone();
+                    next.pending[index].phase = phase;
+                    emit(Some(next), *rate)?;
+                }
+            }
+        }
+        for (index, pending) in source.pending.iter().enumerate() {
+            let phases = &law.delivery.hypotheses[theta];
+            if !pending.public_received && !pending.public_lost {
+                let rate = phases.public_rates[pending.phase];
+                if rate > 0.0 {
+                    let next = if observed_silence {
+                        None
+                    } else {
+                        let mut next = advanced.clone();
+                        next.pending[index].public_lost = true;
+                        Some(next)
+                    };
+                    emit(next, rate)?;
+                }
+            }
+            for arrival in private_arrivals(law, pending)? {
+                let rate = arrival.rates[theta];
+                if rate == 0.0 {
+                    continue;
+                }
+                let next = if observed_silence {
+                    None
+                } else {
+                    let mut next = advanced.clone();
+                    if let Some(leg) = arrival.leg {
+                        next.pending[index].fills[leg].lost_atoms += arrival.quantity_atoms;
+                    }
+                    if arrival.completion {
+                        next.pending[index]
+                            .completion
+                            .as_mut()
+                            .ok_or("completion state absent")?
+                            .lost = true;
+                    }
+                    Some(next)
+                };
+                emit(next, rate)?;
+            }
+        }
+        Ok(())
+    }
+
     fn advance_point_source(
         &self,
         law: &JointLaw,
@@ -4167,14 +4265,14 @@ impl Model {
                     let rate =
                         nonnegative_joint(f.hidden_rates[i][j].at(&source.state.coordinates)?)?;
                     if rate > 0.0 {
-                        let mut next = self.joint_point(
+                        let mut next = self.joint_hidden_target(
+                            law,
+                            &source,
                             &advanced,
+                            &f.hidden_wealth[i][j],
                             j,
-                            positive_product(positive_product(source.mass, dt)?, rate)?,
                         )?;
-                        let wealth_delta = f.hidden_wealth[i][j].at(&source.state.coordinates)?;
-                        next.accrued_wealth += wealth_delta;
-                        next.physical_path_jump(law, wealth_delta)?;
+                        next.mass = positive_product(positive_product(source.mass, dt)?, rate)?;
                         emit(next, None)?;
                     }
                 }
@@ -4208,76 +4306,22 @@ impl Model {
                         }
                     }
                 }
-                for activation in law
-                    .command_activations
-                    .iter()
-                    .filter(|a| a.mode == source.state.mode)
-                {
-                    let rate = activation.rates_per_theta[i];
-                    if source.command_effects[activation.command] == CommandEffect::NotEffective
-                        && law.price_guards_match(
-                            source.state.mode,
-                            &source.state.coordinates,
-                            &activation.price_guard,
-                        )?
-                        && rate > 0.0
-                    {
-                        let mut next = advanced.clone();
-                        next.mass = positive_product(positive_product(next.mass, dt)?, rate)?;
-                        next.activate_command(law, activation.command)?;
-                        emit(next, None)?;
-                    }
-                }
-                for (pending_index, pending) in source.pending.iter().enumerate() {
-                    for (phase, rate) in law.delivery.hypotheses[i].transitions[pending.phase]
-                        .iter()
-                        .enumerate()
-                    {
-                        if phase == pending.phase || *rate == 0.0 {
-                            continue;
+                self.joint_execution_transitions(
+                    law,
+                    &source,
+                    &advanced,
+                    i,
+                    observed_silence,
+                    |next, rate| {
+                        if let Some(mut next) = next {
+                            next.mass = positive_product(positive_product(next.mass, dt)?, rate)?;
+                            emit(next, None)?;
                         }
-                        let mut next = advanced.clone();
-                        next.mass = positive_product(positive_product(next.mass, dt)?, *rate)?;
-                        next.pending[pending_index].phase = phase;
-                        emit(next, None)?;
-                    }
-                }
-                // No source coverage: emissions do not kill mass. Use the same
-                // already-advanced physical branch, not a second propagation.
+                        Ok(())
+                    },
+                )?;
                 if observed_silence {
                     continue;
-                }
-                for (k, pending) in source.pending.iter().enumerate() {
-                    let phases = &law.delivery.hypotheses[i];
-                    if !pending.public_received && !pending.public_lost {
-                        let rate = phases.public_rates[pending.phase];
-                        if rate > 0.0 {
-                            let mut emitted = advanced.clone();
-                            emitted.mass =
-                                positive_product(positive_product(emitted.mass, dt)?, rate)?;
-                            emitted.pending[k].public_lost = true;
-                            emit(emitted, None)?;
-                        }
-                    }
-                    for arrival in private_arrivals(law, pending)? {
-                        let rate = arrival.rates[i];
-                        if rate == 0.0 {
-                            continue;
-                        }
-                        let mut emitted = advanced.clone();
-                        emitted.mass = positive_product(positive_product(emitted.mass, dt)?, rate)?;
-                        if let Some(l) = arrival.leg {
-                            emitted.pending[k].fills[l].lost_atoms += arrival.quantity_atoms;
-                        }
-                        if arrival.completion {
-                            emitted.pending[k]
-                                .completion
-                                .as_mut()
-                                .ok_or("completion state absent")?
-                                .lost = true;
-                        }
-                        emit(emitted, None)?;
-                    }
                 }
                 for mark in &f.observations {
                     if law
@@ -4723,21 +4767,35 @@ impl Model {
             if rate == 0.0 {
                 continue;
             }
-            let mut next = advanced.clone();
+            let mut next = self.immediate_mark_target(law, flow, source, advanced, i, j, mark)?;
             next.mass = positive_product(positive_product(source.mass, scale)?, rate)?;
-            next.state = mark.reset.apply(&advanced.state)?;
-            next.transform_covariance(&mark.reset)?;
-            transport_other_orders(law, source.state.mode, flow, &mark.label, &mut next)?;
-            let mut theta = vec![0.0; self.hidden_states];
-            theta[j] = 1.0;
-            next.set_theta(ThetaMeasure::new(theta)?)?;
-            let wealth = &mark.wealth[i][j];
-            let delta = wealth.at(&source.state.coordinates)?;
-            next.accrued_wealth += delta;
-            next.physical_path_reset(law, source, &mark.reset, wealth, delta, None)?;
             emit(next)?;
         }
         Ok(())
+    }
+
+    fn immediate_mark_target(
+        &self,
+        law: &JointLaw,
+        flow: &str,
+        source: &JointBranch,
+        advanced: &JointBranch,
+        i: usize,
+        j: usize,
+        mark: &MarkedObservation,
+    ) -> Result<JointBranch> {
+        let mut next = advanced.clone();
+        next.state = mark.reset.apply(&advanced.state)?;
+        next.transform_covariance(&mark.reset)?;
+        transport_other_orders(law, source.state.mode, flow, &mark.label, &mut next)?;
+        let mut theta = vec![0.0; self.hidden_states];
+        theta[j] = 1.0;
+        next.set_theta(ThetaMeasure::new(theta)?)?;
+        let wealth = &mark.wealth[i][j];
+        let delta = wealth.at(&source.state.coordinates)?;
+        next.accrued_wealth += delta;
+        next.physical_path_reset(law, source, &mark.reset, wealth, delta, None)?;
+        Ok(next)
     }
 
     fn immediate_emissions(

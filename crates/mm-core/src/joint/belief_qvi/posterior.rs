@@ -21,6 +21,80 @@ struct PhysicalKey {
     unnotified: Vec<UnnotifiedPublic>,
 }
 
+impl PhysicalKey {
+    fn update(&mut self, branch: &JointBranch) -> Result<()> {
+        let JointBranch {
+            mass: _,
+            theta,
+            state: State { mode, coordinates },
+            execution: _,
+            accrued_wealth,
+            covariance,
+            unnotified,
+        } = branch;
+        if !accrued_wealth.is_finite() || coordinates.iter().any(|x| !x.is_finite()) {
+            return Err("nonfinite physical coordinate or wealth in posterior key".into());
+        }
+        self.mode = *mode;
+        self.coordinates.clear();
+        self.coordinates
+            .extend(coordinates.iter().map(|x| x.to_bits()));
+        theta_ray(&theta.masses, &mut self.theta)?;
+        self.wealth = accrued_wealth.to_bits();
+        self.unnotified.clone_from(unnotified);
+        self.covariance.clear();
+        if let Some(covariance) = covariance {
+            self.covariance
+                .extend(covariance.axes.iter().map(|axis| *axis as u64));
+            self.covariance
+                .extend(covariance.values.iter().map(|v| v.to_bits()));
+        }
+        Ok(())
+    }
+}
+
+/// Physical/execution context for a conditional theta vector. Only the
+/// diagnostic theta prefix and pending occurrence timestamps are excluded.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ConditionalStateKey {
+    physical: PhysicalKey,
+    execution: Vec<u8>,
+}
+
+pub(super) fn conditional_state_key(
+    branch: &JointBranch,
+    prefix: usize,
+) -> Result<ConditionalStateKey> {
+    let mut physical = PhysicalKey::default();
+    physical.update(branch)?;
+    physical.coordinates.drain(..prefix);
+    physical.theta.clear();
+    let execution = &branch.execution;
+    let execution = serde_json::to_vec(&ExecutionKey::new(execution)).map_err(|e| e.to_string())?;
+    Ok(ConditionalStateKey {
+        physical,
+        execution,
+    })
+}
+
+pub(super) fn canonicalize_pending(branch: &mut JointBranch) -> Result<()> {
+    if branch
+        .pending
+        .iter()
+        .any(|pending| !pending_notification_unresolved(pending))
+    {
+        branch.pending.retain(pending_notification_unresolved);
+    }
+    if branch
+        .pending
+        .iter()
+        .any(|pending| !pending.occurred_at.is_finite())
+    {
+        return Err("nonfinite pending occurrence time in posterior key".into());
+    }
+    Ok(())
+}
+
 /// Borrow the ordered execution/risk context, excluding only diagnostics.
 /// The context is interned within a measure, so distinct physical atoms with
 /// the same pending/order/risk context share its key allocation.
@@ -33,6 +107,20 @@ struct ExecutionKey<'a> {
     command_effects: &'a [CommandEffect],
     order_priority: &'a [Option<u64>],
     next_priority: u64,
+}
+
+impl<'a> ExecutionKey<'a> {
+    fn new(execution: &'a JointExecutionContext) -> Self {
+        Self {
+            path_risk: &execution.path_risk,
+            pending: PendingKey(&execution.pending),
+            order_keys: &execution.order_keys,
+            commands: &execution.commands,
+            command_effects: &execution.command_effects,
+            order_priority: &execution.order_priority,
+            next_priority: execution.next_priority,
+        }
+    }
 }
 
 struct PendingKey<'a>(&'a [PendingNotification]);
@@ -325,64 +413,17 @@ impl JointBranchMeasure {
         }
         // Keep unresolved delivery and reconciliation facts, including source
         // gaps and any still missing private quantities. Order is significant.
-        if branch
-            .pending
-            .iter()
-            .any(|p| !pending_notification_unresolved(p))
-        {
-            branch.pending.retain(pending_notification_unresolved);
-        }
-        if branch.pending.iter().any(|p| !p.occurred_at.is_finite()) {
-            return Err("nonfinite pending occurrence time in posterior key".into());
-        }
+        canonicalize_pending(&mut branch)?;
 
-        let JointBranch {
-            mass: _,
-            theta,
-            state: State { mode, coordinates },
-            execution,
-            accrued_wealth,
-            covariance,
-            unnotified,
-        } = &branch;
-        if !accrued_wealth.is_finite() || coordinates.iter().any(|x| !x.is_finite()) {
-            return Err("nonfinite physical coordinate or wealth in posterior key".into());
-        }
-        self.physical_key.mode = *mode;
-        self.physical_key.coordinates.clear();
-        self.physical_key
-            .coordinates
-            .extend(coordinates.iter().map(|x| x.to_bits()));
-        theta_ray(&theta.masses, &mut self.physical_key.theta)?;
-        self.physical_key.wealth = accrued_wealth.to_bits();
-        self.physical_key.unnotified.clone_from(unnotified);
-        self.physical_key.covariance.clear();
-        if let Some(covariance) = covariance {
-            self.physical_key
-                .covariance
-                .extend(covariance.axes.iter().map(|axis| *axis as u64));
-            self.physical_key
-                .covariance
-                .extend(covariance.values.iter().map(|v| v.to_bits()));
-        }
+        self.physical_key.update(&branch)?;
+        let execution = &branch.execution;
         // Repeated children that leave execution unchanged need neither a
         // deep clone nor re-encoding of the execution key. Weak identity is
         // ABA-safe and prevents in-place mutation of a cached allocation.
         if self.keyed_execution.as_ptr() != Arc::as_ptr(execution) {
             self.context_key.clear();
-            serde_json::to_writer(
-                &mut self.context_key,
-                &ExecutionKey {
-                    path_risk: &execution.path_risk,
-                    pending: PendingKey(&execution.pending),
-                    order_keys: &execution.order_keys,
-                    commands: &execution.commands,
-                    command_effects: &execution.command_effects,
-                    order_priority: &execution.order_priority,
-                    next_priority: execution.next_priority,
-                },
-            )
-            .map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut self.context_key, &ExecutionKey::new(execution))
+                .map_err(|e| e.to_string())?;
             self.keyed_execution = Arc::downgrade(execution);
         }
 

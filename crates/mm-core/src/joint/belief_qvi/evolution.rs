@@ -324,55 +324,62 @@ impl JointKernel<'_> {
                 } else {
                     conditional_cme::Coverage::Observed
                 },
+                bounded,
             )?;
-            let (mut next, point_escape, cme_retained) = if let Some(cme) = finite {
-                conditional_cme_numerical = Some(
-                    Interval::point(conditional_cme_numerical.unwrap_or(0.0))
-                        .add(cme.numerical_error)?
-                        .upper,
-                );
-                (cme.survivor, cme.escaped_tail, Some(cme.retained_mass))
-            } else {
-                let endpoint = self.latent_endpoint(
-                    &posterior,
-                    flow,
-                    next_time,
-                    dt,
-                    bounded.then_some(&mut continuous_escape),
-                )?;
-                if bounded {
-                    let (next, point_escape) = self.model.bounded_joint_point_step(
-                        self.law,
-                        &endpoint,
-                        flow,
-                        dt,
-                        next_time,
-                        !unobserved,
-                    )?;
-                    (next, point_escape, None)
+            let (mut next, point_escape, cme_retained, maximum_new_notifications) =
+                if let Some(cme) = finite {
+                    conditional_cme_numerical = Some(
+                        Interval::point(conditional_cme_numerical.unwrap_or(0.0))
+                            .add(cme.numerical_error)?
+                            .upper,
+                    );
+                    (
+                        cme.survivor,
+                        cme.escaped_tail,
+                        Some(cme.retained_mass),
+                        cme.maximum_new_notifications,
+                    )
                 } else {
-                    let next = if unobserved {
-                        self.model.joint_unobserved_step_with(
+                    let endpoint = self.latent_endpoint(
+                        &posterior,
+                        flow,
+                        next_time,
+                        dt,
+                        bounded.then_some(&mut continuous_escape),
+                    )?;
+                    if bounded {
+                        let (next, point_escape) = self.model.bounded_joint_point_step(
                             self.law,
                             &endpoint,
                             flow,
                             dt,
                             next_time,
-                            ContinuousLeg::AtEndpoint,
-                        )?
+                            !unobserved,
+                        )?;
+                        (next, point_escape, None, Some(1))
                     } else {
-                        self.model.joint_silent_step_with(
-                            self.law,
-                            &endpoint,
-                            flow,
-                            dt,
-                            next_time,
-                            ContinuousLeg::AtEndpoint,
-                        )?
-                    };
-                    (next, Interval::point(0.0), None)
-                }
-            };
+                        let next = if unobserved {
+                            self.model.joint_unobserved_step_with(
+                                self.law,
+                                &endpoint,
+                                flow,
+                                dt,
+                                next_time,
+                                ContinuousLeg::AtEndpoint,
+                            )?
+                        } else {
+                            self.model.joint_silent_step_with(
+                                self.law,
+                                &endpoint,
+                                flow,
+                                dt,
+                                next_time,
+                                ContinuousLeg::AtEndpoint,
+                            )?
+                        };
+                        (next, Interval::point(0.0), None, Some(1))
+                    }
+                };
             let retained = cme_retained.unwrap_or(represented_mass(&next.branches)?);
             // The missing continuous paths see a stochastic or killed point
             // row. For silence, all their mass is an upper bound on survival.
@@ -393,7 +400,7 @@ impl JointKernel<'_> {
                 support = Some(JointSupportProjection::start(&posterior)?);
             }
             if let Some(projection) = &mut support {
-                projection.advance(escaped, retained)?;
+                projection.advance(escaped, retained, maximum_new_notifications)?;
             }
             if unobserved {
                 if mass_interval.lower < 1.0 - 1e-10 || mass_interval.upper > 1.0 + 1e-10 {

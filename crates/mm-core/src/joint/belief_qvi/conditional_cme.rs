@@ -1,13 +1,16 @@
-//! Closed stationary conditional blocks of the joint event-time generator.
+//! Sparse stationary conditional CME/FSP of the actual joint generator.
 //!
-//! Each physical atom keeps its execution context and propagates a theta
-//! vector. The killed survivor semigroup is evaluated by positive
-//! uniformization; no physical histories are materialized.
-//! This is not a projection of moving Hawkes, execution or price coordinates.
+//! Nodes hold a physical/execution context and a theta point. Equal contexts
+//! coalesce into conditional theta vectors on output. Physical births, delayed
+//! notification phases and command effects use the existing joint targets.
+//! Moving continuous coordinates require the hybrid propagator and its error
+//! evidence. This module bounds only its supported stationary substep.
 use super::*;
-use qvi::cell_enclosure::Interval;
+use posterior::ConditionalStateKey;
+use qvi::cell_enclosure::{Interval, MassBox};
+use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-cme-v3-receipt-semantics";
+pub(super) const VERSION: &str = "joint-stationary-conditional-fsp-v4-execution";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -26,15 +29,79 @@ pub(super) enum Coverage {
 
 pub(super) struct ConditionalStep {
     pub survivor: JointPosterior,
-    /// Upper bound for mass omitted by the finite Poisson expansion. This is
-    /// carried into the support ledger instead of being treated as certified
-    /// represented mass.
+    /// FSP first-exit mass plus an upper bound for omitted Poisson powers.
+    /// Covered receipts have their own killed sink and never enter this mass.
     pub escaped_tail: Interval,
     /// Local L1 reconstruction error in the stored survivor vector.
     pub numerical_error: Interval,
-    /// Lower/upper enclosure for the mass retained in the finite Poisson
-    /// expansion. This is the represented mass passed to the support ledger.
+    /// Enclosure of retained finite-expansion mass before materialization.
     pub retained_mass: Interval,
+    /// A continuous-time birth chain may make arbitrarily many public
+    /// notifications in omitted Poisson powers. None preserves that fact.
+    pub maximum_new_notifications: Option<u64>,
+}
+
+struct Point {
+    branch: JointBranch,
+    theta: usize,
+    depth: usize,
+    context: ConditionalStateKey,
+}
+
+struct SparseDomain {
+    points: Vec<Point>,
+    indices: BTreeMap<(ConditionalStateKey, usize), usize>,
+    contexts: BTreeSet<ConditionalStateKey>,
+    maximum: usize,
+    prefix: usize,
+}
+
+impl SparseDomain {
+    fn intern(
+        &mut self,
+        mut branch: JointBranch,
+        theta: usize,
+        depth: usize,
+    ) -> Result<Option<usize>> {
+        posterior::canonicalize_pending(&mut branch)?;
+        let context = posterior::conditional_state_key(&branch, self.prefix)?;
+        let key = (context.clone(), theta);
+        if let Some(index) = self.indices.get(&key) {
+            return Ok(Some(*index));
+        }
+        if depth > MAX_ORDER
+            || (!self.contexts.contains(&context) && self.contexts.len() == self.maximum)
+        {
+            return Ok(None);
+        }
+        branch.mass = 1.0;
+        let index = self.points.len();
+        self.contexts.insert(context.clone());
+        self.indices.insert(key, index);
+        self.points.push(Point {
+            branch,
+            theta,
+            depth,
+            context,
+        });
+        Ok(Some(index))
+    }
+}
+
+struct GeneratorRow {
+    // Actual off-diagonal rates. Covered emissions are in kill; finite-domain
+    // first exits are in escape. Identity hidden self jumps cancel exactly.
+    transitions: BTreeMap<usize, Interval>,
+    kill: Interval,
+    escape: Interval,
+}
+
+impl GeneratorRow {
+    fn exit(&self) -> Result<Interval> {
+        self.transitions
+            .values()
+            .try_fold(self.kill.add(self.escape)?, |sum, rate| sum.add(*rate))
+    }
 }
 
 impl JointKernel<'_> {
@@ -45,79 +112,161 @@ impl JointKernel<'_> {
         end: f64,
         dt: f64,
         coverage: Coverage,
+        bounded: bool,
     ) -> Result<Option<ConditionalStep>> {
         if !dt.is_finite()
             || dt <= 0.0
-            || self.model.hidden_states > MAX_ORDER
             || !self.observation.clock_axes.is_empty()
             || self.law.path_risk.is_some()
             || !self.model.risk_budgets.is_empty()
         {
             return Ok(None);
         }
-        let mut survivor = Vec::with_capacity(prior.branches.len());
-        let mut retained_mass = ZERO;
-        let mut escaped_tail = ZERO;
-        let mut error = ZERO;
+        let n = self.model.hidden_states;
+        let mut domain = SparseDomain {
+            points: Vec::new(),
+            indices: BTreeMap::new(),
+            contexts: BTreeSet::new(),
+            maximum: self.law.maximum_branches,
+            prefix: n - 1,
+        };
+        let mut initial = Vec::new();
         for atom in &prior.branches {
-            let Some(rows) = self.conditional_theta_rows(atom, flow, &coverage)? else {
+            for (theta, weight) in theta_weights(atom)?.into_iter().enumerate() {
+                if weight == ZERO {
+                    continue;
+                }
+                let point = self.model.joint_point(atom, theta, 1.0)?;
+                let Some(index) = domain.intern(point, theta, 0)? else {
+                    return Ok(None);
+                };
+                initial.resize(domain.points.len(), ZERO);
+                initial[index] = initial[index].add(weight)?;
+            }
+        }
+        let mut rows = Vec::new();
+        while rows.len() < domain.points.len() {
+            let index = rows.len();
+            let source = &domain.points[index];
+            let Some(targets) =
+                self.stationary_point_targets(&source.branch, source.theta, flow, end, coverage)?
+            else {
                 return Ok(None);
             };
-            if rows.iter().all(|row| row.exit == ZERO) {
-                let atom_mass = Interval::point(atom.mass);
-                retained_mass = retained_mass.add(atom_mass)?;
-                survivor.push(atom.clone());
+            let depth = source.depth + 1;
+            let mut row = GeneratorRow {
+                transitions: BTreeMap::new(),
+                kill: ZERO,
+                escape: ZERO,
+            };
+            for (target, rate) in targets {
+                rate.validate()?;
+                if rate.lower < 0.0 {
+                    return Err("negative conditional CME transition rate".into());
+                }
+                if rate == ZERO {
+                    continue;
+                }
+                let Some(target) = target else {
+                    row.kill = row.kill.add(rate)?;
+                    continue;
+                };
+                let theta = target
+                    .theta
+                    .masses
+                    .iter()
+                    .position(|mass| *mass > 0.0)
+                    .ok_or("conditional CME target has no theta support")?;
+                let destination = if target.pending.len() <= self.law.maximum_pending {
+                    domain.intern(target, theta, depth)?
+                } else {
+                    None
+                };
+                match destination {
+                    Some(destination) if destination != index => {
+                        let value = row.transitions.entry(destination).or_insert(ZERO);
+                        *value = value.add(rate)?;
+                    }
+                    Some(_) => {}
+                    None if bounded => row.escape = row.escape.add(rate)?,
+                    None => return Ok(None),
+                }
+            }
+            rows.push(row);
+        }
+        initial.resize(rows.len(), ZERO);
+        let (weights, escaped, poisson_tail) =
+            advance(&rows, &initial, dt, self.propagation.maximum_steps)?;
+        let retained_mass = sum_intervals(&weights)?;
+        let mut groups: BTreeMap<ConditionalStateKey, (JointBranch, Vec<Interval>)> =
+            BTreeMap::new();
+        for (point, weight) in domain.points.into_iter().zip(weights) {
+            if weight == ZERO {
                 continue;
             }
-            let initial = theta_weights(atom)?;
-            let (retained, tail) = advance(&rows, &initial, dt)?;
-            escaped_tail = escaped_tail.add(tail)?;
-            let atom_retained_mass = sum_intervals(&retained)?;
-            retained_mass = retained_mass.add(atom_retained_mass)?;
-            let (next, rounding) = materialize(atom, &retained)?;
+            let (_, weights) = groups
+                .entry(point.context)
+                .or_insert_with(|| (point.branch, vec![ZERO; n]));
+            weights[point.theta] = weights[point.theta].add(weight)?;
+        }
+        let mut survivor = Vec::with_capacity(groups.len());
+        let mut error = ZERO;
+        for (_, (atom, weights)) in groups {
+            let (next, rounding) = materialize(&atom, &weights)?;
             error = error.add(rounding)?;
             survivor.push(next);
         }
-        // Local unnormalized vector error only. This is not a bound after
-        // Bayesian normalization, conditioning on a mark, or clock binning.
+        // The FSP exit is separately accounted support loss. Only numerical
+        // reconstruction and Poisson truncation consume this local budget.
         if !self.propagation.tolerance.is_finite()
             || self.propagation.tolerance <= 0.0
-            || error.add(escaped_tail)?.upper > self.propagation.tolerance.min(1e-12)
+            || error.add(poisson_tail)?.upper > self.propagation.tolerance.min(1e-12)
         {
             return Err("conditional CME exceeds its local numerical error budget".into());
         }
-        let at_end = |branches| -> Result<JointPosterior> {
-            let mut endpoint = prior.with_branches(branches);
-            endpoint.time = end;
-            self.refresh_known_quote_edges(&mut endpoint)?;
-            Ok(endpoint)
-        };
+        let mut endpoint = prior.with_branches(survivor);
+        endpoint.time = end;
+        self.refresh_known_quote_edges(&mut endpoint)?;
         Ok(Some(ConditionalStep {
-            survivor: at_end(survivor)?,
-            escaped_tail,
+            survivor: endpoint,
+            // Outside the finite domain a covered emission may kill some
+            // exited paths. During a missing source all first-exit mass is
+            // retained in the unobserved sink, including unresolved receipts.
+            escaped_tail: if matches!(coverage, Coverage::Missing) {
+                escaped.add(poisson_tail)?
+            } else {
+                Interval {
+                    lower: 0.0,
+                    upper: escaped.add(poisson_tail)?.upper,
+                }
+            },
             numerical_error: error,
             retained_mass,
+            maximum_new_notifications: if self
+                .law
+                .events
+                .iter()
+                .any(|event| event.public_label.is_some())
+            {
+                None
+            } else {
+                Some(0)
+            },
         }))
     }
 
-    fn conditional_theta_rows(
+    fn stationary_point_targets(
         &self,
-        atom: &JointBranch,
+        point: &JointBranch,
+        theta: usize,
         flow: &str,
-        coverage: &Coverage,
-    ) -> Result<Option<Vec<GeneratorRow>>> {
-        let f = self.model.joint_flow(&atom.state, flow)?;
-        let n = self.model.hidden_states;
-        let prefix = n - 1;
-        let zero = |field: &Affine| {
-            field.intercept == 0.0
-                && field.coefficients.iter().all(|c| *c == 0.0)
-                && field.nonlinear.is_empty()
-        };
-        if atom.covariance.is_some()
-            || !atom.unnotified.is_empty()
-            || !atom.pending.is_empty()
-            || !atom.commands.is_empty()
+        time: f64,
+        coverage: Coverage,
+    ) -> Result<Option<Vec<(Option<JointBranch>, Interval)>>> {
+        let f = self.model.joint_flow(&point.state, flow)?;
+        let prefix = self.model.hidden_states - 1;
+        if point.covariance.is_some()
+            || point.path_risk.is_some()
             || f.scheduled.is_some()
             || f.drift[prefix..].iter().any(|field| !zero(field))
             || f.variance[prefix..].iter().any(|field| !zero(field))
@@ -129,166 +278,188 @@ impl JointKernel<'_> {
             return Ok(None);
         }
         if let Some(mark) = self.mark_wealth {
-            if atom.state.coordinates[mark.mark_axis] <= 0.0
-                || self.law.catalog[atom.state.mode].inventory_lots != 0
-            {
+            if point.state.coordinates[mark.mark_axis] <= 0.0 {
                 return Ok(None);
             }
         }
-        let mut rows = Vec::with_capacity(n);
-        for i in 0..n {
-            let point = self.model.joint_point(atom, i, atom.mass)?;
-            let coords: Vec<_> = point
-                .state
-                .coordinates
-                .iter()
-                .copied()
-                .map(Interval::point)
-                .collect();
-            let rate = |field: &Affine| -> Result<Option<Interval>> {
-                let nominal = nonnegative_joint(field.at(&point.state.coordinates)?)?;
-                Ok(match field.enclose(&coords)? {
-                    enclosure::FieldEnclosure::Known(x)
-                        if x.lower >= 0.0 && x.lower <= nominal && nominal <= x.upper =>
-                    {
-                        Some(x)
-                    }
-                    _ => None,
-                })
-            };
-            let mut transitions = vec![ZERO; n];
-            let mut kill = ZERO;
-            for (j, field) in f.hidden_rates[i].iter().enumerate() {
-                if i == j {
-                    continue;
+        let coords: Vec<_> = point
+            .state
+            .coordinates
+            .iter()
+            .copied()
+            .map(Interval::point)
+            .collect();
+        let rate = |field: &Affine| -> Result<Option<Interval>> {
+            let nominal = nonnegative_joint(field.at(&point.state.coordinates)?)?;
+            Ok(match field.enclose(&coords)? {
+                enclosure::FieldEnclosure::Known(x)
+                    if x.lower >= 0.0 && x.lower <= nominal && nominal <= x.upper =>
+                {
+                    Some(x)
                 }
+                _ => None,
+            })
+        };
+        let mut targets = Vec::new();
+        for (destination, field) in f.hidden_rates[theta].iter().enumerate() {
+            if destination == theta {
+                continue;
+            }
+            let Some(r) = rate(field)? else {
+                return Ok(None);
+            };
+            if r != ZERO {
+                let wealth = &f.hidden_wealth[theta][destination];
+                if !exact_cash_jump(point, wealth)? {
+                    return Ok(None);
+                }
+                let next =
+                    self.model
+                        .joint_hidden_target(self.law, point, point, wealth, destination)?;
+                targets.push((Some(next), r));
+            }
+        }
+        for mark in &f.observations {
+            if !self
+                .model
+                .joint_mark_enabled(self.law, point, flow, &mark.label)?
+            {
+                continue;
+            }
+            let event = self
+                .law
+                .events_of(point.state.mode)
+                .find(|(_, event)| event.flow == flow && event.label == mark.label);
+            for (destination, field) in mark.kernel[theta].iter().enumerate() {
                 let Some(r) = rate(field)? else {
                     return Ok(None);
                 };
-                if r != ZERO && !zero(&f.hidden_wealth[i][j]) {
-                    return Ok(None);
-                }
-                transitions[j] = r;
-            }
-            for mark in &f.observations {
-                if !self
-                    .model
-                    .joint_mark_enabled(self.law, &point, flow, &mark.label)?
-                {
+                if r == ZERO {
                     continue;
                 }
-                let physical_event = self
-                    .law
-                    .events_of(point.state.mode)
-                    .find(|(_, binding)| binding.flow == flow && binding.label == mark.label);
-                for (j, field) in mark.kernel[i].iter().enumerate() {
-                    let Some(r) = rate(field)? else {
+                if event.is_none() && matches!(coverage, Coverage::Observed) {
+                    targets.push((None, r));
+                    continue;
+                }
+                // Continuous resets require their own propagation/error law.
+                // Discrete mode, order, command and delivery changes are kept.
+                if !exact_cash_jump(point, &mark.wealth[theta][destination])?
+                    || mark.reset.scale[prefix..].iter().any(|x| *x != 1.0)
+                    || mark.reset.shift[prefix..].iter().any(|x| *x != 0.0)
+                    || mark
+                        .reset
+                        .couplings
+                        .iter()
+                        .skip(prefix)
+                        .flatten()
+                        .any(|x| *x != 0.0)
+                {
+                    return Ok(None);
+                }
+                if let Some((event, _)) = event {
+                    let successors = self.model.joint_physical_path(
+                        self.law,
+                        point,
+                        event,
+                        theta,
+                        destination,
+                        time,
+                        1.0,
+                    )?;
+                    // The exact binary phase probabilities must conserve one.
+                    // The broad model validator allows a numerical tolerance;
+                    // that tolerance cannot justify a substochastic proof here.
+                    if (MassBox {
+                        probabilities: successors.iter().map(|s| Interval::point(s.mass)).collect(),
+                    })
+                    .validate()
+                    .is_err()
+                    {
                         return Ok(None);
-                    };
-                    if r == ZERO {
-                        continue;
                     }
-                    if let Some((event_index, event)) = physical_event {
-                        // A physical birth precedes its public receipt. Its
-                        // pending/count coordinate must survive silence until
-                        // delivery, so it cannot be an immediate killed mark.
-                        if event.public_label.is_some() {
-                            return Ok(None);
-                        }
-                        if event.sweep.is_some()
-                            || !event.fill_legs.is_empty()
-                            || event.completion.is_some()
-                        {
-                            return Ok(None);
-                        }
-                        let successors = self.model.joint_physical_path(
-                            self.law,
-                            &point,
-                            event_index,
-                            i,
-                            j,
-                            0.0,
-                            point.mass,
-                        )?;
-                        if successors.len() != 1 {
-                            return Ok(None);
-                        }
-                        let successor = &successors[0];
-                        if successor.state.mode != point.state.mode
-                            || successor.state.coordinates[prefix..]
-                                != point.state.coordinates[prefix..]
-                            || successor.accrued_wealth != point.accrued_wealth
-                            || successor.covariance != point.covariance
-                            || successor.unnotified != point.unnotified
-                            || successor.pending != point.pending
-                            || successor.path_risk != point.path_risk
-                            || successor.commands != point.commands
-                            || successor.command_effects != point.command_effects
-                            || successor.order_keys != point.order_keys
-                            || successor.order_priority != point.order_priority
-                            || successor.next_priority != point.next_priority
-                        {
-                            return Ok(None);
-                        }
-                        if j != i {
-                            transitions[j] = transitions[j].add(r)?;
-                        }
-                        continue;
+                    for mut next in successors {
+                        let weight = Interval::point(next.mass);
+                        next.mass = 1.0;
+                        targets.push((Some(next), nonnegative(r.mul(weight)?)));
                     }
-                    if matches!(coverage, Coverage::Missing) {
-                        // An unobserved mark can re-enter the theta block only
-                        // if its actual reset and execution transport are identity
-                        // on everything except theta, and pay zero jump cash.
-                        if !zero(&mark.wealth[i][j])
-                            || mark.reset.mode != point.state.mode
-                            || mark.reset.scale[prefix..].iter().any(|x| *x != 1.0)
-                            || mark.reset.shift[prefix..].iter().any(|x| *x != 0.0)
-                            || mark
-                                .reset
-                                .couplings
-                                .iter()
-                                .skip(prefix)
-                                .flatten()
-                                .any(|x| *x != 0.0)
-                        {
-                            return Ok(None);
-                        }
-                        let mut transported = point.clone();
-                        transport_other_orders(
-                            self.law,
-                            point.state.mode,
-                            flow,
-                            &mark.label,
-                            &mut transported,
-                        )?;
-                        if transported.order_keys != point.order_keys
-                            || transported.order_priority != point.order_priority
-                            || transported.next_priority != point.next_priority
-                            || transported.commands != point.commands
-                            || transported.command_effects != point.command_effects
-                        {
-                            return Ok(None);
-                        }
-                        if j != i {
-                            transitions[j] = transitions[j].add(r)?;
-                        }
-                    } else {
-                        kill = kill.add(r)?;
-                    }
+                } else {
+                    let next = self.model.immediate_mark_target(
+                        self.law,
+                        flow,
+                        point,
+                        point,
+                        theta,
+                        destination,
+                        mark,
+                    )?;
+                    targets.push((Some(next), r));
                 }
             }
-            let exit = transitions.iter().try_fold(kill, |s, r| s.add(*r))?;
-            rows.push(GeneratorRow { transitions, exit });
         }
-        Ok(Some(rows))
+        let observed = matches!(coverage, Coverage::Observed);
+        self.model.joint_execution_transitions(
+            self.law,
+            point,
+            point,
+            theta,
+            observed,
+            |target, rate| {
+                targets.push((target, Interval::point(rate)));
+                Ok(())
+            },
+        )?;
+        // Exchangeable receipts are a count death chain. Their rate is
+        // count * rate(theta), preserving dependencies through hidden jumps.
+        for (index, count) in point.unnotified.iter().enumerate() {
+            let r = Interval::point(f64::from(count.count)).mul(Interval::point(
+                self.law.delivery.hypotheses[theta].public_rates[0],
+            ))?;
+            if r == ZERO {
+                continue;
+            }
+            let next = if observed {
+                None
+            } else {
+                let mut next = point.clone();
+                next.remove_public_receipt(index);
+                Some(next)
+            };
+            targets.push((next, nonnegative(r)));
+        }
+        Ok(Some(targets))
     }
 }
 
-struct GeneratorRow {
-    // Off-diagonal rates only. Observed marks, including self marks, are in
-    // exit but excluded from transitions (the killed sink).
-    transitions: Vec<Interval>,
-    exit: Interval,
+fn zero(field: &Affine) -> bool {
+    field.intercept == 0.0
+        && field.coefficients.iter().all(|c| *c == 0.0)
+        && field.nonlinear.is_empty()
+}
+
+/// A singleton field enclosure establishes the exact binary cash increment.
+/// TwoSum then checks that the actual stored addition represents it exactly.
+/// Non-singleton cash and rounded accumulation require a wealth enclosure.
+fn exact_cash_jump(source: &JointBranch, wealth: &Affine) -> Result<bool> {
+    let coordinates: Vec<_> = source
+        .state
+        .coordinates
+        .iter()
+        .copied()
+        .map(Interval::point)
+        .collect();
+    let enclosure::FieldEnclosure::Known(delta) = wealth.enclose(&coordinates)? else {
+        return Ok(false);
+    };
+    if delta.lower != delta.upper || wealth.at(&source.state.coordinates)? != delta.lower {
+        return Ok(false);
+    }
+    let sum = source.accrued_wealth + delta.lower;
+    if !sum.is_finite() {
+        return Err("conditional CME cash accumulation overflow".into());
+    }
+    let virtual_delta = sum - source.accrued_wealth;
+    let residual = (source.accrued_wealth - (sum - virtual_delta)) + (delta.lower - virtual_delta);
+    Ok(residual == 0.0)
 }
 
 fn theta_weights(atom: &JointBranch) -> Result<Vec<Interval>> {
@@ -347,101 +518,125 @@ fn advance(
     rows: &[GeneratorRow],
     initial: &[Interval],
     dt: f64,
-) -> Result<(Vec<Interval>, Interval)> {
-    let maximum = rows.iter().map(|row| row.exit.upper).fold(0.0, f64::max);
-    // Positive artificial holding rate keeps the uniformization recurrence
-    // well conditioned when the physical hazard is near zero.
-    // Strict domination prevents an outward-rounded exit/rate from making
-    // the holding probability negative at the maximum-rate row.
+    maximum_steps: usize,
+) -> Result<(Vec<Interval>, Interval, Interval)> {
+    let exits = rows
+        .iter()
+        .map(GeneratorRow::exit)
+        .collect::<Result<Vec<_>>>()?;
+    let maximum = exits.iter().map(|exit| exit.upper).fold(0.0, f64::max);
+    if maximum == 0.0 {
+        return Ok((initial.to_vec(), ZERO, ZERO));
+    }
+    // Strict domination protects the holding probability under rounding.
     let rate = Interval::point(maximum.max(0.25 / dt).next_up());
     rate.validate()?;
-    let z = rate.mul(Interval::point(dt))?;
-    // The geometric Poisson-tail bound below is valid throughout this range.
-    // Leaving room above 1/2 also covers a released mesh whose exact hazard
-    // is 1/2 but whose interval upper endpoint rounds just above it.
+    // Semigroup composition keeps the released observation interval intact.
+    // Scale its rate by the integer piece count, retaining an interval for
+    // the division, so the pieces cover exactly the requested duration.
+    let full_z = rate.mul(Interval::point(dt))?;
+    let pieces = full_z.upper.floor() + 1.0;
+    if !pieces.is_finite()
+        || pieces < 1.0
+        || pieces > (1_u64 << 53) as f64
+        || pieces > maximum_steps as f64
+    {
+        return Err(format!(
+            "{}: conditional CME time subdivision exhausted",
+            qvi::COMPUTE_DEADLINE
+        )
+        .into());
+    }
+    let clock_rate = rate.div_positive(Interval::point(pieces))?;
+    let z = clock_rate.mul(Interval::point(dt))?;
     if z.lower <= 0.0 || z.upper > 1.0 {
-        return Err("conditional CME requires a finer released propagation mesh".into());
+        return Err("conditional CME time subdivision cannot enclose a positive clock".into());
     }
-    let matrix = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            if row.exit.lower < 0.0 || row.exit.upper >= rate.lower {
-                return Err("conditional CME rate does not dominate its generator row".into());
-            }
-            row.transitions
-                .iter()
-                .enumerate()
-                .filter(|(j, value)| *j == i || **value != ZERO)
-                .map(|(j, value)| {
-                    let p = if j == i {
-                        ONE.sub(row.exit.div_positive(rate)?)?
-                    } else {
-                        value.div_positive(rate)?
-                    };
-                    // Each exact entry is in [0,1] because exit is the
-                    // sum of these off-diagonal rates and the killed rate,
-                    // all nonnegative and strictly dominated by rate. The
-                    // diagonal and off-diagonals share that same exit sum.
-                    // Intersect only these proved probability constraints.
-                    let p = Interval {
-                        lower: p.lower.max(0.0),
-                        upper: p.upper.min(1.0),
-                    };
-                    p.validate()?;
-                    Ok((j, p))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let total = initial.iter().try_fold(ZERO, |s, x| s.add(*x))?;
-    let (mut poisson, _) = first_arrival::stopped_clock(rate, dt)?;
-    let mut power = initial.to_vec();
-    let mut retained = power
-        .iter()
-        .map(|x| x.mul(poisson).map(nonnegative))
-        .collect::<Result<Vec<_>>>()?;
-    let mut next = vec![ZERO; rows.len()];
-    for order in 1..=MAX_ORDER {
-        poisson = nonnegative(
-            poisson
-                .mul(z)?
-                .div_positive(Interval::point(order as f64))?,
-        );
-        next.fill(ZERO);
-        for (source, row) in matrix.iter().enumerate() {
-            for &(destination, probability) in row {
-                next[destination] =
-                    nonnegative(next[destination].add(power[source].mul(probability)?)?);
-            }
+    let sink = rows.len();
+    let mut matrix = Vec::with_capacity(sink + 1);
+    let probability = |rate_value: Interval| -> Result<Interval> {
+        let p = rate_value.div_positive(rate)?;
+        let p = Interval {
+            lower: p.lower.max(0.0),
+            upper: p.upper.min(1.0),
+        };
+        p.validate()?;
+        Ok(p)
+    };
+    for (index, (row, exit)) in rows.iter().zip(exits).enumerate() {
+        if exit.lower < 0.0 || exit.upper >= rate.lower {
+            return Err("conditional CME rate does not dominate its generator row".into());
         }
-        std::mem::swap(&mut power, &mut next);
-        for (out, x) in retained.iter_mut().zip(&power) {
-            *out = nonnegative(out.add(x.mul(poisson)?)?);
+        let holding = ONE.sub(exit.div_positive(rate)?)?;
+        let holding = Interval {
+            lower: holding.lower.max(0.0),
+            upper: holding.upper.min(1.0),
+        };
+        holding.validate()?;
+        let mut entries = vec![(index, holding)];
+        for (&destination, &r) in &row.transitions {
+            entries.push((destination, probability(r)?));
         }
-        // Every exact generator row is substochastic, so ||b P^k||_1
-        // is at most ||b||_1. After p_order the first omitted term is
-        // p_(order+1), and all later ratios are at most z/(order+2).
-        // Keep at least |theta| terms to represent reachable theta support.
-        if order >= rows.len() && poisson.upper <= 2e-17 {
-            let first_omitted = poisson
-                .mul(z)?
-                .div_positive(Interval::point((order + 1) as f64))?;
-            let ratio = z.div_positive(Interval::point((order + 2) as f64))?;
-            let tail_upper = total
-                .mul(first_omitted)?
-                .div_positive(ONE.sub(ratio)?)?
-                .upper;
-            // Killing can remove all omitted powers. Only an upper bound
-            // is known, so the omitted-mass lower endpoint must remain zero.
-            return Ok((
-                retained,
-                Interval {
+        if row.escape != ZERO {
+            entries.push((sink, probability(row.escape)?));
+        }
+        matrix.push(entries);
+    }
+    // Absorbing first-exit state. Observed killing is deliberately excluded.
+    matrix.push(vec![(sink, ONE)]);
+    let total = sum_intervals(initial)?;
+    let (first_poisson, _) = first_arrival::stopped_clock(clock_rate, dt)?;
+    let mut weights = initial.to_vec();
+    weights.push(ZERO);
+    let mut omitted = ZERO;
+    for _ in 0..pieces as usize {
+        let mut poisson = first_poisson;
+        let mut power = weights;
+        let mut retained = power
+            .iter()
+            .map(|x| x.mul(poisson).map(nonnegative))
+            .collect::<Result<Vec<_>>>()?;
+        let mut next = vec![ZERO; power.len()];
+        let mut tail = None;
+        for order in 1..=MAX_ORDER {
+            poisson = nonnegative(
+                poisson
+                    .mul(z)?
+                    .div_positive(Interval::point(order as f64))?,
+            );
+            next.fill(ZERO);
+            for (source, row) in matrix.iter().enumerate() {
+                for &(destination, probability) in row {
+                    next[destination] =
+                        nonnegative(next[destination].add(power[source].mul(probability)?)?);
+                }
+            }
+            std::mem::swap(&mut power, &mut next);
+            for (out, x) in retained.iter_mut().zip(&power) {
+                *out = nonnegative(out.add(x.mul(poisson)?)?);
+            }
+            // Substochastic rows bound every omitted power by the original
+            // mass, including the absorbing FSP state. Earlier omissions stay
+            // omitted under subsequent substochastic semigroup pieces.
+            if poisson.upper <= 2e-17 {
+                let first_omitted = poisson
+                    .mul(z)?
+                    .div_positive(Interval::point((order + 1) as f64))?;
+                let ratio = z.div_positive(Interval::point((order + 2) as f64))?;
+                tail = Some(Interval {
                     lower: 0.0,
-                    upper: tail_upper,
-                },
-            ));
+                    upper: total
+                        .mul(first_omitted)?
+                        .div_positive(ONE.sub(ratio)?)?
+                        .upper,
+                });
+                break;
+            }
         }
+        omitted =
+            omitted.add(tail.ok_or("conditional CME Poisson series exhausted its work bound")?)?;
+        weights = retained;
     }
-    Err("conditional CME Poisson series exhausted its work bound".into())
+    let escaped = weights.pop().ok_or("conditional CME escape state absent")?;
+    Ok((weights, escaped, omitted))
 }

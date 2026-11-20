@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v6-cme-tail-ledger";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v7-fsp-count-tail";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
@@ -161,7 +161,8 @@ pub struct JointSupportProjection {
     #[serde(deserialize_with = "required_joint_option")]
     pub upper_odds: Option<f64>,
     /// Upper bound on the number of possible public receipts on any path,
-    /// including paths outside the retained support.
+    /// including paths outside the retained support. `u64::MAX` denotes an
+    /// unbounded count and prevents a finite public likelihood upper bound.
     pub public_count_ceiling: u64,
 }
 
@@ -205,12 +206,18 @@ impl JointSupportProjection {
         Ok(())
     }
 
-    pub(super) fn advance(&mut self, escaped: Interval, retained: Interval) -> Result<()> {
-        // Each finite point row permits at most one new public notification.
-        self.public_count_ceiling = self
-            .public_count_ceiling
-            .checked_add(1)
-            .ok_or("public count ceiling overflow")?;
+    pub(super) fn advance(
+        &mut self,
+        escaped: Interval,
+        retained: Interval,
+        maximum_new_notifications: Option<u64>,
+    ) -> Result<()> {
+        // A finite point row permits one birth. A CME semigroup can contain
+        // arbitrarily many births in its omitted powers. Saturation keeps
+        // this unbounded ceiling through later point steps and checkpoints.
+        self.public_count_ceiling = maximum_new_notifications
+            .map(|increment| self.public_count_ceiling.saturating_add(increment))
+            .unwrap_or(u64::MAX);
         self.reweight(Some(1.0), escaped, retained)
     }
 

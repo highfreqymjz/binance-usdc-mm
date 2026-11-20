@@ -660,3 +660,25 @@ retained 账本使用有限展开的 θ 区间，不用物化端点的中点质�
 已删除条件 CME 首达 occupation 接线。其截断质量尚未获得适用于真实 emission mark kernel 的通用概率界，首达分布由既有首达积分路径计算。条件 CME 当前只承担支持域内的 survivor 传播。一般 CME/FSP、连续首达、完整路径风险、实际反馈策略的 Lπ 和全部合法安全策略的 U_safe 仍未完成。
 
 `JointOperatorError` 增加了带 `serde(default)` 的可选诊断字段 `conditional_cme_numerical`，缺字段读为 Unknown。State v59、Proposal replay v34、ModelRelease v33 保持当前版本，kernel fingerprint 变化会拒绝复用旧条件 CME 计算结果。只执行 `git diff --check` 和离线 `cargo check --workspace --all-features --offline`，两项通过。测试、Shadow、回测、重放、实盘和恢复运行均未执行。
+
+### #96 命令、交付与条件参数的稀疏联合 CME/FSP
+
+实现基线为 `690d869`，于 2026-11-20 确认远端 `main` 为 `cea587289403ff58b4c6481720e055dce9e8a071`，工作分支包含该 main。条件传播指纹更新为 `joint-stationary-conditional-fsp-v4-execution`，支持账本指纹更新为 `joint-grid-support-projection-v7-fsp-count-tail`。
+
+输入为 Canonical 接收入口中的联合后验、flow、传播时长、来源覆盖和已发布的 Strict/Bounded 容量选择。传播将物理及执行上下文作为稀疏域，保留每个上下文与 theta 的联合质量。相同状态按现有后验的物理键、订单、命令、优先级、通知阶段、未通知计数和累计财富合并。输出重新构成条件 theta 向量，消除可合并的事件历史。pending 的诊断发生时间继续使用现有等价约定。
+
+稀疏生成元包括非对角隐藏转移、实际物理事件、命令生效、pending 阶段转移及公共和私有交付。物理事件调用现有 `joint_physical_path`，即时标记和隐藏现金跳转分别与原点传播器共用目标计算。命令和 pending 交付也与原点传播器共用一个转移枚举。来源覆盖期间，实际接收率进入 killed sink。来源缺失期间，公共接收保留 lost 标记，私有接收保留未核账数量及 completion 状态，匿名公共接收按 count × rate(theta) 进入计数死亡链。物理出生先建立 pending 或计数，后续交付率随参数跳转共同演化。
+
+有限域使用发布的上下文容量、pending 容量及最多 64 层可达展开。Bounded 模式将域外首次离开率送入独立吸收态，累计其到当前时刻的质量。Strict 模式遇到无法容纳的域时返回现有混合传播。观察覆盖期间，离开域后的存活质量只有上界，进入 escaped 账本的下界为零。来源缺失期间，首次离开质量保留在缺流吸收态。Poisson 截断余项另行累加，其下界始终为零。
+
+每个有限域使用严格支配 exit 的 uniformization 速率。较大强度时，以整数段数缩放时钟速率，再复合有限半群，所请求观察区间保持原值。分段除法、Poisson 权重、幂递推和余项使用向外区间。每段遗漏的质量在以后次随机段中仍按遗漏保留，上界累加。段数使用发布的 maximum_steps 限制，耗尽返回 ComputeDeadline。保留质量使用区间和，物化为条件向量产生的本地 L1 重建误差继续进入 `LikelihoodRecord.operator_error.conditional_cme_numerical`。
+
+连续时间出生链的未求和 Poisson 幂允许任意多个公共通知。支持账本对含公共物理出生的 CME 将计数 ceiling 标为无界，后续点传播继续保留该状态。公共观察缺少有限 likelihood 上界时将 omitted/retained odds 标为 Unknown。已有点传播的一次出生上界继续按其真实离散行处理。
+
+支持域扩展到活动命令、pending、匿名未通知计数和改变离散物理模式的零连续坐标重置。取消了原先至多 64 个 theta 的限制。theta、模式与财富依赖始终保存在同一联合测度中。隐藏及物理跳转现金仅在字段单点区间与真实字段求值一致、TwoSum 证明累计财富的二进制加法精确时进入该有限域。固定价格上的非零库存可以传播。连续漂移、扩散、协方差、连续现金、路径风险合同和一般连续重置仍由既有混合传播承担。跳转字段的上游构造及 private mark 权重误差仍须单独证明，本地 CME 数值字段只表示该子步的权重重建误差。
+
+实际消费者为 `condition_received` 所调用的 `evolve_hybrid_with_projection`。其 survivor 进入真实接收条件化，retained/FSP/Poisson 质量进入支持账本，误差沿最终接收返回保留。旧的固定物理 atom theta-only CME 行构造及求和已被替换，公共通知出生不会再被误计成即时接收。
+
+本次能力限于上述联合 survivor 传播。动态 Hawkes 和连续价格的认证混合传播、带标记同核首达、连续路径风险、实际反馈策略 Lπ、全部合法安全策略 U_safe，以及可复用继续价值的线上主路径仍未完成。完整观察 likelihood 和 transition error 继续为 Unknown，普通新增风险的资格检查继续生效。
+
+按用户要求只执行源码检查、格式检查和离线编译。运行结果随本提交记录，未取得运行证据的项目保持 NotVerified。
