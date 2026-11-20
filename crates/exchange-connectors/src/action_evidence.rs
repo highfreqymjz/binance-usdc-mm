@@ -15,7 +15,9 @@ use std::{
     path::Path,
 };
 
-pub const FORMAT: &str = "mm-action-evidence-v7";
+pub mod dispatch;
+
+pub const FORMAT: &str = "mm-action-evidence-v8";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateFillSource {
@@ -117,9 +119,10 @@ pub struct Observation {
     /// proposal; this prior is not a forecast of unobserved counterfactual fills.
     #[serde(deserialize_with = "present_predictor")]
     pub pre_action_predictor: Option<mm_core::learning::FrozenPredictor>,
-    /// Recomputed from the committed selected-action state, before outcomes.
-    /// An unavailable computation is explicit and cannot qualify the action.
-    pub selected_action_forecast: ActionForecast,
+    /// Durable attempt boundaries within this maturity episode. Conditional
+    /// forecasts are shared with the independent dispatch evidence.
+    pub attempts: Vec<AttemptEvidence>,
+    pub proposal_wal_sequence: u64,
     pub proposal_sequence: u64,
     pub decision_ns: u64,
     pub expires_ns: u64,
@@ -154,8 +157,17 @@ pub struct Observation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ActionForecast {
-    Available(mm_core::learning::SelectedActionForecast),
+    Available(Box<mm_core::learning::AttemptedActionForecast>),
     Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptEvidence {
+    pub command_id: u64,
+    pub wal_sequence: u64,
+    pub core_sequence: u64,
+    pub attempt_ns: u64,
 }
 
 // A missing predictor field is a schema error; explicit null means the
@@ -188,7 +200,10 @@ pub struct Dataset {
     pub wal_sha256: String,
     pub maturity_ns: u64,
     pub observations: Vec<Observation>,
+    /// Dispatch evidence is emitted independently of markout maturity.
+    pub dispatch: Vec<dispatch::Observation>,
     pub refused: BTreeMap<String, u64>,
+    pub last_wal_sequence: u64,
     pub last_sequence: u64,
     pub last_clock_ns: u64,
     pub caveats: Vec<String>,
@@ -206,7 +221,7 @@ struct Episode {
     decision_state_sha256: String,
     frozen_proposal_sha256: String,
     pre_action_predictor: Option<mm_core::learning::FrozenPredictor>,
-    selected_action_forecast: ActionForecast,
+    proposal_wal_sequence: u64,
     proposal_sequence: u64,
     decision_ns: u64,
     expires_ns: u64,
@@ -214,7 +229,7 @@ struct Episode {
     order_ids: Vec<u64>,
     post_commands: BTreeMap<u64, u64>, // new order id -> command id
     prepare_ns: Option<u64>,
-    attempts: BTreeMap<u64, u64>,
+    attempts: BTreeMap<u64, AttemptEvidence>,
     receipts: BTreeMap<u64, u64>,
     receipt_candidates: BTreeMap<u64, Vec<(Receipt, Option<u64>)>>,
     transport_hashes: BTreeMap<u64, String>,
@@ -338,6 +353,7 @@ pub fn export(
     let cut = next.checked_sub(1).ok_or("invalid Core WAL head")?;
     let ignored_torn_tail = reader.torn().is_some();
     drop(reader);
+    let mut dispatch = dispatch::Replay::default();
     let mut episodes: BTreeMap<u64, Episode> = BTreeMap::new();
     let mut command_episode: BTreeMap<u64, u64> = BTreeMap::new();
     let mut order_episodes: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -353,6 +369,7 @@ pub fn export(
         cut,
         chain_hash,
         |sequence, before, event, after| {
+            dispatch.advance(sequence, before, event, after)?;
             (|| -> Result<()> {
                 if let Event::ContinuousDecision { proposal, .. } = event {
                     let Some(id) = action_id(&proposal.decision.choice) else {
@@ -364,6 +381,9 @@ pub fn export(
                     };
                     if proposal.artifact_hash != artifact.identity()?.0 {
                         return Err("decision artifact identity disagrees with Core state".into());
+                    }
+                    if live_binding && !proposal.plan.commands.is_empty() {
+                        dispatch.register(sequence, proposal, after)?;
                     }
                     if !artifact.adds_risk_offline(proposal.decision.state.mode, id)? {
                         return Ok(());
@@ -456,14 +476,7 @@ pub fn export(
                             )?,
                             frozen_proposal_sha256: controller::fingerprint(proposal)?,
                             pre_action_predictor: mm_core::learning::frozen_predictor(before)?,
-                            selected_action_forecast:
-                                match mm_core::learning::expand_selected_action(after, proposal) {
-                                    Ok(Some(forecast)) => ActionForecast::Available(forecast),
-                                    Ok(None) => ActionForecast::Unavailable {
-                                        reason: "selected joint predictor unavailable".into(),
-                                    },
-                                    Err(reason) => ActionForecast::Unavailable { reason },
-                                },
+                            proposal_wal_sequence: sequence,
                             proposal_sequence: after.sequence,
                             decision_ns: proposal.now_ns,
                             expires_ns: proposal.expires_ns,
@@ -522,7 +535,15 @@ pub fn export(
                         .get(command_id)
                         .and_then(|id| episodes.get_mut(id))
                     {
-                        episode.attempts.entry(*command_id).or_insert(*now_ns);
+                        let attempt = AttemptEvidence {
+                            command_id: *command_id,
+                            wal_sequence: sequence,
+                            core_sequence: after.sequence,
+                            attempt_ns: *now_ns,
+                        };
+                        if episode.attempts.insert(*command_id, attempt).is_some() {
+                            return Err("duplicate durable attempt for one command".into());
+                        }
                         episode.execution_cut_ns = episode.execution_cut_ns.max(*now_ns);
                     }
                     if let Some(order_id) = after
@@ -726,8 +747,8 @@ pub fn export(
                     .get(&receipt.command_id)
                     .and_then(|id| episodes.get_mut(id))
                 {
-                    if let Some(attempted_ns) = episode.attempts.get(&receipt.command_id) {
-                        if frame.is_some_and(|frame| frame.receive_ns < *attempted_ns) {
+                    if let Some(attempt) = episode.attempts.get(&receipt.command_id) {
+                        if frame.is_some_and(|frame| frame.receive_ns < attempt.attempt_ns) {
                             episode.unknown_interval = true;
                             count(&mut refused, "receipt_predates_causal_attempt");
                             continue;
@@ -817,7 +838,7 @@ pub fn export(
                                     .post_commands
                                     .get(&order_id)
                                     .and_then(|command| episode.attempts.get(command))
-                                    .is_some_and(|attempt| *attempt <= frame.receive_ns)
+                                    .is_some_and(|attempt| attempt.attempt_ns <= frame.receive_ns)
                             })
                             .map(|_| *id)
                     })
@@ -945,13 +966,17 @@ pub fn export(
                     } else {
                         Censoring::Closed
                     };
-                    let first_attempt_ns = episode.attempts.values().copied().min();
+                    let first_attempt_ns = episode
+                        .attempts
+                        .values()
+                        .map(|attempt| attempt.attempt_ns)
+                        .min();
                     let last_receipt_ns = episode.receipts.values().copied().max();
                     let notification_latency_ns = if episode.receipts.len()
                         == episode.command_ids.len()
                         && episode.command_ids.iter().all(|id| {
                             match (episode.attempts.get(id), episode.receipts.get(id)) {
-                                (Some(attempt), Some(receipt)) => receipt >= attempt,
+                                (Some(attempt), Some(receipt)) => *receipt >= attempt.attempt_ns,
                                 _ => false,
                             }
                         }) {
@@ -972,7 +997,7 @@ pub fn export(
                         decision_state_sha256: episode.decision_state_sha256,
                         frozen_proposal_sha256: episode.frozen_proposal_sha256,
                         pre_action_predictor: episode.pre_action_predictor,
-                        selected_action_forecast: episode.selected_action_forecast,
+                        proposal_wal_sequence: episode.proposal_wal_sequence,
                         proposal_sequence: episode.proposal_sequence,
                         decision_ns: episode.decision_ns,
                         expires_ns: episode.expires_ns,
@@ -985,6 +1010,7 @@ pub fn export(
                         notification_latency_ns,
                         commands_resolved,
                         attempted_commands: episode.attempts.len() as u64,
+                        attempts: episode.attempts.into_values().collect(),
                         filled_quantity: episode.filled_quantity,
                         fills: episode.fills.into_values().collect(),
                         partial_fill: episode.partial_fill,
@@ -1036,7 +1062,9 @@ pub fn export(
         wal_sha256: mm_core::journal::hex(&chain_hash),
         maturity_ns,
         observations,
+        dispatch: dispatch.finish(cut, &final_state),
         refused,
+        last_wal_sequence: cut,
         last_sequence: final_state.sequence,
         last_clock_ns: final_state.clock_ns,
         caveats: vec![
@@ -1044,7 +1072,8 @@ pub fn export(
             "Only private-sourced booked executions following the original durable Post attempt contribute Fill facts. Query results are reconciliation, not live notification or no-fill evidence; amended/cancelled exposure is not identified.".into(),
             "Maturity requires a committed live public mark in the decision's clock epoch that does not precede any included execution evidence. These local cut checks do not prove a cross-source delivery watermark or a complete survival path; active-at-maturity remains an administrative category.".into(),
             "Account marked wealth is withheld if execution evidence is incomplete or the booked ledger includes an arrival after the chosen mark. This is not action-attributed or terminal liquidatable wealth.".into(),
-            "the selected-action numerical next-observation distribution is reconstructed from its committed decision snapshot before outcomes; full maturity/censoring likelihood, continuous observation matching, terminal-g and future-loss bounds remain Unknown".into(),
+            "Dispatch rows report committed local intent transitions and administrative censoring independently of markout maturity. Aggregate frequencies do not identify a counterfactual dispatch law.".into(),
+            "Each attempt forecast uses its own post-Attempt WAL state and ends at the next observation or review under the held flow. The forecast and maturity labels have different observation horizons.".into(),
         ],
     })
 }
@@ -1400,7 +1429,7 @@ fn component_report(
 /// of success on a marginal endpoint comparison can create action economics.
 /// Each exact causal support is separate; training labels crossing the first
 /// held-out decision are purged, and overlapping held-out intervals reported.
-/// The selected-action next-observation forecast is retained separately from
+/// The post-Attempt next-observation forecasts are retained separately from
 /// these maturity endpoint labels. Their horizons and observation measures are
 /// not interchangeable; a future risk certificate remains a separate contract.
 pub fn score(
@@ -1423,10 +1452,19 @@ pub fn score(
         BTreeMap::new();
     // The input JSON is not a WAL proof. These checks only police its
     // internal diagnostic contract; no supplied record can yield a certificate.
+    let mut dispatch = BTreeMap::new();
+    for row in &dataset.dispatch {
+        row.validate(dataset.last_wal_sequence, dataset.last_sequence)?;
+        if dispatch.insert((row.decision.wal_sequence, row.command.id), row).is_some() {
+            return Err("duplicate dispatch evidence for one command".into());
+        }
+    }
     let mut identities = BTreeSet::new();
     let mut fill_ids = BTreeSet::new();
     for observation in &dataset.observations {
-        if observation.proposal_sequence == 0
+        if observation.proposal_wal_sequence == 0
+            || observation.proposal_wal_sequence > dataset.last_wal_sequence
+            || observation.proposal_sequence == 0
             || observation.proposal_sequence > dataset.last_sequence
             || observation.mature_ns > dataset.last_clock_ns
             || observation
@@ -1446,55 +1484,48 @@ pub fn score(
                 return Err("action evidence predictor differs from decision model or mode".into());
             }
         }
-        match &observation.selected_action_forecast {
-            ActionForecast::Unavailable { reason } if reason.is_empty() => {
-                return Err("action forecast unavailable without reason".into());
+        let min_attempt = observation
+            .attempts
+            .iter()
+            .map(|attempt| attempt.attempt_ns)
+            .min();
+        let mut attempt_commands = BTreeSet::new();
+        let mut attempt_wal_sequences = BTreeSet::new();
+        let mut attempt_core_sequences = BTreeSet::new();
+        if observation.attempts.len() as u64 != observation.attempted_commands
+            || observation.first_attempt_ns != min_attempt
+        {
+            return Err("action evidence attempt summary differs from its command rows".into());
+        }
+        for attempt in &observation.attempts {
+            if !observation.command_ids.contains(&attempt.command_id)
+                || !attempt_commands.insert(attempt.command_id)
+                || !attempt_wal_sequences.insert(attempt.wal_sequence)
+                || !attempt_core_sequences.insert(attempt.core_sequence)
+                || attempt.wal_sequence <= observation.proposal_wal_sequence
+                || attempt.wal_sequence > dataset.last_wal_sequence
+                || attempt.core_sequence <= observation.proposal_sequence
+                || attempt.core_sequence > dataset.last_sequence
+                || attempt.attempt_ns < observation.decision_ns
+                || attempt.attempt_ns >= observation.expires_ns
+                || attempt.attempt_ns > observation.mature_ns
+                || observation.prepare_ns.is_some_and(|time| time > attempt.attempt_ns)
+            {
+                return Err("invalid causal action attempt boundary".into());
             }
-            ActionForecast::Unavailable { .. } => {}
-            ActionForecast::Available(forecast) => {
-                let frozen = &forecast.frozen;
-                frozen.predictor.validate()?;
-                frozen.plan.validate()?;
-                if frozen.schema != 1
-                    || frozen.core_sequence != observation.proposal_sequence
-                    || frozen.proposal_sha256 != observation.frozen_proposal_sha256
-                    || frozen.predictor.artifact_sha256 != observation.source_artifact_sha256
-                    || frozen
-                        .plan
-                        .commands
-                        .iter()
-                        .map(|c| c.id)
-                        .collect::<Vec<_>>()
-                        != observation.command_ids
-                    || !frozen.review_time.is_finite()
-                    || frozen.review_time <= frozen.predictor.posterior.time
-                    || frozen.review_time > frozen.predictor.terminal_time
-                    || forecast.outcomes.is_empty()
-                    || forecast
-                        .local_error
-                        .is_some_and(|e| !e.is_finite() || e < 0.0)
-                {
-                    return Err("selected-action forecast identity or support mismatch".into());
-                }
-                let duration = frozen.review_time - frozen.predictor.posterior.time;
-                let mut total = 0.0;
-                for outcome in &forecast.outcomes {
-                    if !outcome.probability.is_finite()
-                        || outcome.probability <= 0.0
-                        || !outcome.duration.is_finite()
-                        || outcome.duration <= 0.0
-                        || outcome.duration > duration
-                        || !outcome.expected_incremental_wealth.is_finite()
-                        || outcome.posterior.time <= frozen.predictor.posterior.time
-                        || outcome.posterior.time > frozen.review_time
-                    {
-                        return Err("invalid selected-action outcome".into());
-                    }
-                    total += outcome.probability;
-                }
-                if !total.is_finite() || (total - 1.0).abs() > 1e-9 {
-                    return Err("selected-action forecast mass does not sum to one".into());
-                }
+            let dispatch = dispatch.get(&(observation.proposal_wal_sequence, attempt.command_id))
+                .ok_or("mature attempt lacks its dispatch evidence")?;
+            if dispatch.outcome != dispatch::Outcome::DurableAttempt
+                || dispatch.proposal_sha256 != observation.frozen_proposal_sha256
+                || dispatch.artifact_sha256 != observation.source_artifact_sha256
+                || dispatch.decision.core_sequence != observation.proposal_sequence
+                || dispatch.decision.clock_ns != observation.decision_ns
+                || dispatch.expires_ns > observation.expires_ns
+                || dispatch.endpoint.wal_sequence != attempt.wal_sequence
+                || dispatch.endpoint.core_sequence != attempt.core_sequence
+                || dispatch.endpoint.clock_ns != attempt.attempt_ns
+            {
+                return Err("mature attempt disagrees with its causal dispatch record".into());
             }
         }
         let mut outcome_commands = BTreeSet::new();
@@ -1714,9 +1745,13 @@ mod tests {
             decision_state_sha256: "6".repeat(64),
             frozen_proposal_sha256: "7".repeat(64),
             pre_action_predictor: None,
-            selected_action_forecast: ActionForecast::Unavailable {
-                reason: "no selected forecast in test fixture".into(),
-            },
+            attempts: vec![AttemptEvidence {
+                command_id: sequence,
+                wal_sequence: sequence + 1,
+                core_sequence: sequence + 1,
+                attempt_ns: decision_ns,
+            }],
+            proposal_wal_sequence: sequence,
             proposal_sequence: sequence,
             decision_ns,
             expires_ns: decision_ns + 5,
@@ -1745,13 +1780,45 @@ mod tests {
         }
     }
     fn dataset(observations: Vec<Observation>) -> Dataset {
+        let dispatch = observations.iter().flat_map(|row| {
+            row.attempts.iter().map(|attempt| {
+                let decision = dispatch::Boundary {
+                    wal_sequence: row.proposal_wal_sequence,
+                    core_sequence: row.proposal_sequence,
+                    clock_ns: row.decision_ns,
+                };
+                dispatch::Observation {
+                    proposal_sha256: row.frozen_proposal_sha256.clone(),
+                    artifact_sha256: row.source_artifact_sha256.clone(),
+                    command: mm_core::joint::control::Command {
+                        id: attempt.command_id,
+                        after_ack: vec![],
+                        action: Action::Reduce { side: 1, lots: 1, limit: None },
+                    },
+                    decision,
+                    prepared: Some(decision),
+                    expires_ns: row.expires_ns,
+                    endpoint: dispatch::Boundary {
+                        wal_sequence: attempt.wal_sequence,
+                        core_sequence: attempt.core_sequence,
+                        clock_ns: attempt.attempt_ns,
+                    },
+                    outcome: dispatch::Outcome::DurableAttempt,
+                    forecast: Some(ActionForecast::Unavailable {
+                        reason: "no joint attempt forecast in fixture".into(),
+                    }),
+                }
+            })
+        }).collect();
         Dataset {
             format: FORMAT.into(),
             wal_path: "fixed-input-invariant".into(),
             wal_sha256: "8".repeat(64),
             maturity_ns: 2,
             observations,
+            dispatch,
             refused: BTreeMap::new(),
+            last_wal_sequence: 100,
             last_sequence: 100,
             last_clock_ns: 1000,
             caveats: vec![],

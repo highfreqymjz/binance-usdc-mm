@@ -91,8 +91,7 @@ fn verify_core_history(
     let mut checked = 0u64;
     let mut scored = 0u64;
     let mut predictions = 0u64;
-    let mut selected_frozen = 0u64;
-    let mut selected_unavailable = 0u64;
+    let mut archived_prepared_forecasts = 0u64;
     let mut sources = ReplaySources::default();
     let mut attempts = BTreeMap::<u64, OrderAttempt>::new();
     let mut clock_epoch = 0u64;
@@ -178,12 +177,41 @@ fn verify_core_history(
             // apply_joint_evidence -> condition_joint_observation. The scores and
             // posterior below therefore come from executing the installed law
             // again, not from trusting any archived score or posterior hash.
-            for actual in mm_core::learning::records(before, event, after, &mut pending) {
+            let skip_prepared = |archive: &mut crate::learning_store::RecordReader,
+                                 expected: &mut Option<Value>,
+                                 checked: &mut u64,
+                                 archived_prepared_forecasts: &mut u64|
+             -> Result<()> {
+                if matches!(event, Event::ContinuousDecision { .. })
+                    && expected.as_ref().is_some_and(|saved| {
+                        crate::learning_store::is_archived_prepared_forecast(saved)
+                            && saved["seq"].as_u64() == Some(after.sequence)
+                            && saved["wal_seq"].as_u64() == Some(wal_sequence)
+                    })
+                {
+                    *expected = archive.next_record()?;
+                    *checked += 1;
+                    *archived_prepared_forecasts += 1;
+                }
+                Ok(())
+            };
+            let mut can_skip_prepared = true;
+            let records = mm_core::learning::records_at(before, event, after, &mut pending, wal_sequence);
+            for actual in records {
                 let kind = actual["kind"].as_str().unwrap_or("unknown");
                 if kind == "learning_gap" {
                     return Err(format!(
                         "Core recomputation has an evidence gap at WAL record {wal_sequence}"
                     ));
+                }
+                if can_skip_prepared && kind.starts_with("prediction_") {
+                    skip_prepared(
+                        &mut archive,
+                        &mut expected,
+                        &mut checked,
+                        &mut archived_prepared_forecasts,
+                    )?;
+                    can_skip_prepared = false;
                 }
                 let saved = expected.take().ok_or_else(|| {
                     format!("learning archive omits recomputed {kind} at WAL record {wal_sequence}")
@@ -234,9 +262,15 @@ fn verify_core_history(
                 }
                 predictions += u64::from(kind.starts_with("prediction_"));
                 scored += u64::from(kind == "prediction_scored");
-                selected_frozen += u64::from(kind == "selected_action_prediction_frozen");
-                selected_unavailable += u64::from(kind == "selected_action_prediction_unavailable");
                 expected = archive.next_record()?;
+            }
+            if can_skip_prepared {
+                skip_prepared(
+                    &mut archive,
+                    &mut expected,
+                    &mut checked,
+                    &mut archived_prepared_forecasts,
+                )?;
             }
             if wal_sequence == watermark.sequence && expected.is_some() {
                 return Err("learning archive contains records beyond its frozen Core cut".into());
@@ -268,15 +302,14 @@ fn verify_core_history(
             "core_wal":core_wal,
             "through":watermark,
             "canonical_history_verified":true,
-            "recomputed_records":checked,
+            "recomputed_records":checked - archived_prepared_forecasts,
             "recomputed_prediction_records":predictions,
             "recomputed_scored_observations":scored,
-            "recomputed_selected_action_predictions_frozen":selected_frozen,
-            "recomputed_selected_action_predictions_unavailable":selected_unavailable,
+            "archived_prepared_forecasts_excluded":archived_prepared_forecasts,
             "joint_prediction_recomputation_verified":scored > 0,
             "model_qualification":"Unknown",
             "economic_qualification":"Unknown",
-            "scope":"Exact retained Core event application and derived learning-record equality, including the installed joint likelihood and posterior. No new statistical, numerical, action-support or economic certificate is inferred."
+            "scope":"Retained Core event replay verifies the derived records, including the joint likelihood and posterior. The retired Prepared forecast records are excluded from the comparison."
         }),
         sources,
     ))

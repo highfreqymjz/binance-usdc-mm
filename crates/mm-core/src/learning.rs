@@ -215,22 +215,6 @@ fn records_with(
             }));
         }
     }
-    if let Event::ContinuousDecision { proposal, .. } = event {
-        match selected_action_predictor(after, proposal) {
-            Ok(Some(predictor)) => out.push(json!({
-                "kind": "selected_action_prediction_frozen", "schema": 1,
-                "seq": seq, "clock_ns": clock, "predictor": predictor,
-            })),
-            Ok(None) => out.push(json!({
-                "kind": "selected_action_prediction_unavailable", "schema": 1,
-                "seq": seq, "reason": "selected_joint_predictor_unavailable",
-            })),
-            Err(reason) => out.push(json!({
-                "kind": "learning_gap", "seq": seq,
-                "reason": format!("selected_action_prediction_failed: {reason}"),
-            })),
-        }
-    }
     prediction_records(before, event, after, &mut out, memo);
     out
 }
@@ -340,13 +324,17 @@ fn config_sha256(config: &std::sync::Arc<crate::engine::Config>) -> crate::Resul
 /// must obtain the state from the retained Core history before the outcome;
 /// this identity alone does not prove action-conditional component support.
 pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
-    use crate::joint::controller::fingerprint;
     if state.model_unavailable.is_some()
         || state.model_fault.is_some()
         || state.check_joint_support_for_control().is_err()
     {
         return Ok(None);
     }
+    snapshot_predictor(state)
+}
+
+fn snapshot_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
+    use crate::joint::controller::fingerprint;
     let (Some(artifact), Some(posterior), Some(information), Some(flow)) = (
         state.continuous.as_ref(),
         state.continuous_joint.as_ref(),
@@ -452,62 +440,6 @@ pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>>
     Ok(Some(frozen))
 }
 
-/// A probability function frozen after the selected command bundle is prepared,
-/// before any subsequent exchange observation. Preparing an intent is known;
-/// venue effectiveness, fills and notifications remain latent in this posterior.
-/// No integration is performed on the event-processing path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SelectedActionPredictor {
-    pub schema: u32,
-    pub proposal_sha256: String,
-    pub core_sequence: u64,
-    pub plan: crate::joint::control::Plan,
-    pub predictor: FrozenPredictor,
-    pub review_time: f64,
-    pub semantics: String,
-}
-
-pub fn selected_action_predictor(
-    after: &State,
-    proposal: &crate::joint::qvi_runtime::Proposal,
-) -> crate::Result<Option<SelectedActionPredictor>> {
-    use crate::joint::controller::fingerprint;
-    if proposal.engine_sequence.checked_add(1) != Some(after.sequence)
-        || after
-            .last_continuous
-            .as_ref()
-            .map(fingerprint)
-            .transpose()?
-            != Some(fingerprint(proposal)?)
-    {
-        return Err("selected-action predictor requires its committed decision state".into());
-    }
-    let Some(predictor) = frozen_predictor(after)? else {
-        return Ok(None);
-    };
-    if predictor.artifact_sha256 != proposal.artifact_hash
-        || predictor.posterior.time != proposal.decision.time
-        || !proposal.decision.next_review.is_finite()
-        || proposal.decision.next_review <= predictor.posterior.time
-        || proposal.decision.next_review > predictor.terminal_time
-    {
-        return Err("selected-action predictor has inconsistent model, time or review".into());
-    }
-    proposal.plan.validate()?;
-    Ok(Some(SelectedActionPredictor {
-        schema: 1,
-        proposal_sha256: fingerprint(proposal)?,
-        core_sequence: after.sequence,
-        plan: proposal.plan.clone(),
-        predictor,
-        review_time: proposal.decision.next_review,
-        semantics:
-            "selected_prepared_action_until_next_observation_review_or_local_command_change_v1"
-                .into(),
-    }))
-}
-
 /// Numerical joint distribution under the frozen selected action. Physical
 /// order quantities, latent partial fills, receipt/censoring state, prices,
 /// wealth and path risk remain in each posterior branch together; no product
@@ -523,9 +455,15 @@ pub struct ActionForecastOutcome {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SelectedActionForecast {
-    pub frozen: SelectedActionPredictor,
+pub struct AttemptedActionForecast {
+    pub predictor: FrozenPredictor,
+    pub time_origin_ns: u64,
+    pub joint_kernel_version: String,
+    pub input_operator_error: crate::joint::belief_qvi::JointOperatorError,
+    pub input_support_projection: Option<crate::joint::belief_qvi::JointSupportProjection>,
+    pub review_time: f64,
     pub outcomes: Vec<ActionForecastOutcome>,
+    pub first_arrival_numerical_error: Option<f64>,
     /// Conditional QVI error for this selected action and continuation class.
     /// This is separate from the filtering `JointOperatorError` persisted in
     /// `LikelihoodRecord` and remains unknown when no local proof exists.
@@ -533,61 +471,171 @@ pub struct SelectedActionForecast {
     pub coverage: String,
 }
 
-/// Expand only in the non-hot evidence consumer using the exact decision
-/// snapshot reconstructed from committed Core history. The future observations
-/// are not inputs. A fresh artifact or later state cannot be substituted.
-pub fn expand_selected_action(
+impl AttemptedActionForecast {
+    pub fn validate(&self, attempt_ns: u64, command_id: u64) -> crate::Result<()> {
+        use crate::joint::belief_qvi::{JointCommandIdentity, model_time};
+        self.predictor.validate()?;
+        self.input_operator_error.validate()?;
+        if let Some(projection) = self.input_support_projection {
+            projection.validate()?;
+        }
+        let prior = &self.predictor.posterior;
+        if self.coverage.is_empty()
+            || self.joint_kernel_version.is_empty()
+            || self.input_operator_error.kernel_version.as_deref()
+                != Some(self.joint_kernel_version.as_str())
+            || prior.time != model_time(self.time_origin_ns, attempt_ns)?
+            || !prior.known_commands.iter().any(|command| {
+                command.identity == JointCommandIdentity::Canonical(command_id)
+            })
+            || !self.review_time.is_finite()
+            || self.review_time <= prior.time
+            || self.review_time > self.predictor.terminal_time
+            || self.outcomes.is_empty()
+            || [self.local_error, self.first_arrival_numerical_error]
+                .into_iter()
+                .flatten()
+                .any(|error| !error.is_finite() || error < 0.0)
+        {
+            return Err("invalid durable-attempt forecast boundary or error record".into());
+        }
+        let duration = self.review_time - prior.time;
+        let mut probability = 0.0;
+        for outcome in &self.outcomes {
+            if !outcome.probability.is_finite()
+                || outcome.probability <= 0.0
+                || !outcome.duration.is_finite()
+                || outcome.duration <= 0.0
+                || outcome.duration > duration
+                || !outcome.expected_incremental_wealth.is_finite()
+                || !outcome.posterior.time.is_finite()
+                || outcome.posterior.time <= prior.time
+                || outcome.posterior.time > self.review_time
+            {
+                return Err("invalid durable-attempt forecast outcome".into());
+            }
+            probability += outcome.probability;
+        }
+        if !probability.is_finite() || (probability - 1.0).abs() > 1e-9 {
+            return Err("durable-attempt predictive distribution lost probability".into());
+        }
+        Ok(())
+    }
+}
+
+/// Forecast from the exact post-Attempt boundary during offline WAL replay.
+/// A different decision, stale filter watermark, or an attempt at/after the
+/// selected review has no forecast under this conditioning contract.
+pub fn expand_attempted_action(
+    before: &State,
     after: &State,
-    proposal: &crate::joint::qvi_runtime::Proposal,
-) -> crate::Result<Option<SelectedActionForecast>> {
-    use crate::joint::qvi::SparseInformationModel;
-    let Some(frozen) = selected_action_predictor(after, proposal)? else {
+    command_id: u64,
+    attempt_ns: u64,
+    proposal_sha256: &str,
+) -> crate::Result<Option<AttemptedActionForecast>> {
+    use crate::{
+        engine::CommandStatus,
+        joint::{belief_qvi::JointCommandIdentity, qvi::SparseInformationModel},
+    };
+    let (Some(prior_command), Some(attempted), Some(proposal)) = (
+        before.commands.get(&command_id),
+        after.commands.get(&command_id),
+        after.last_continuous.as_ref(),
+    ) else {
         return Ok(None);
     };
-    let artifact = after
-        .continuous
-        .as_ref()
-        .ok_or("selected-action artifact absent")?;
-    let runtime = &artifact.joint;
-    let mut kernel = artifact.joint_kernel(runtime);
-    let prior = &frozen.predictor.posterior;
-    let duration = frozen.review_time - prior.time;
-    kernel.maximum_review_seconds = duration;
-    kernel.validate_state(prior.time, prior)?;
-    let action = kernel.selected_action(prior.time, duration, prior, &frozen.predictor.flow_id)?;
-    if action.outcomes.is_empty() || action.outcomes.len() > runtime.law.maximum_observations {
-        return Err("selected-action forecast lacks bounded exhaustive outcomes".into());
+    if before.sequence.checked_add(1) != Some(after.sequence)
+        || after.clock_ns != attempt_ns
+        || prior_command.status != CommandStatus::Prepared
+        || attempted.status != CommandStatus::Attempted
+        || attempted.attempted_ns != Some(attempt_ns)
+        || !proposal
+            .plan
+            .commands
+            .iter()
+            .any(|command| command.id == command_id)
+        || crate::joint::controller::fingerprint(proposal)? != proposal_sha256
+    {
+        return Ok(None);
     }
-    let mut probability = 0.0;
-    let mut outcomes = Vec::new();
-    outcomes
-        .try_reserve_exact(action.outcomes.len())
-        .map_err(|_| "forecast allocation failed")?;
-    for outcome in action.outcomes {
-        if !outcome.probability.is_finite()
-            || outcome.probability <= 0.0
-            || !outcome.duration.is_finite()
-            || outcome.duration <= 0.0
-            || outcome.duration > duration
-            || !outcome.reward.is_finite()
-        {
-            return Err("invalid selected-action probability, duration or reward".into());
-        }
-        probability += outcome.probability;
-        outcomes.push(ActionForecastOutcome {
+    if after.check_model_available().is_err()
+        || after
+            .continuous_sources
+            .as_ref()
+            .is_none_or(|sources| sources.core_sequence != after.sequence)
+    {
+        return Ok(None);
+    }
+    let (Some(predictor), Some(artifact), Some(likelihood)) = (
+        snapshot_predictor(after)?,
+        after.continuous.as_ref(),
+        after.continuous_likelihood.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let runtime = &artifact.joint;
+    let prior = &predictor.posterior;
+    let review_time = proposal.decision.next_review;
+    let joint_kernel_version = artifact.current_joint_kernel_version()?;
+    if predictor.artifact_sha256 != proposal.artifact_hash
+        || predictor.proposal_sha256.as_deref() != Some(proposal_sha256)
+        || prior.time != artifact.model_time(attempt_ns)?
+        || likelihood.time != prior.time
+        || likelihood.flow_id != predictor.flow_id
+        || likelihood.operator_error.kernel_version.as_deref() != Some(joint_kernel_version.as_str())
+        || !review_time.is_finite()
+        || review_time <= prior.time
+        || review_time > predictor.terminal_time
+    {
+        return Ok(None);
+    }
+    let Some(index) = prior.known_commands.iter().position(|command| {
+        command.identity == JointCommandIdentity::Canonical(command_id)
+    }) else {
+        return Ok(None);
+    };
+    let Some(model_command) = runtime
+        .law
+        .catalog
+        .get(prior.known_mode)
+        .and_then(|mode| mode.commands.get(index))
+    else {
+        return Ok(None);
+    };
+    if model_command.status != CommandStatus::Attempted {
+        return Ok(None);
+    }
+    let kernel = artifact.joint_kernel(runtime);
+    let duration = review_time - prior.time;
+    kernel.validate_state(prior.time, prior)?;
+    let action = kernel.selected_review(prior.time, duration, prior, &predictor.flow_id, duration)?;
+    if action.outcomes.len() > runtime.law.maximum_observations {
+        return Err("durable-attempt forecast exceeds the released observation capacity".into());
+    }
+    let outcomes = action
+        .outcomes
+        .into_iter()
+        .map(|outcome| ActionForecastOutcome {
             probability: outcome.probability,
             duration: outcome.duration,
             expected_incremental_wealth: outcome.reward,
             posterior: outcome.state,
-        });
-    }
-    if !probability.is_finite() || (probability - 1.0).abs() > 1e-9 {
-        return Err("selected-action predictive distribution lost probability".into());
-    }
-    Ok(Some(SelectedActionForecast {
-        frozen, outcomes, local_error: action.local_error,
-        coverage: "Numerical next-observation/review law conditional on no intervening local command transition; any actual Attempt/activation/control change invalidates this forecast. No continuous-observation matching certificate, future policy, terminal-g, statistical or economic qualification".into(),
-    }))
+        })
+        .collect();
+    let forecast = AttemptedActionForecast {
+        predictor,
+        time_origin_ns: artifact.time_origin_ns,
+        joint_kernel_version,
+        input_operator_error: likelihood.operator_error.clone(),
+        input_support_projection: likelihood.support_projection,
+        review_time,
+        outcomes,
+        first_arrival_numerical_error: action.first_arrival_numerical_error,
+        local_error: action.local_error,
+        coverage: "Numerical next-observation/review law from the durable Attempt, conditional on no intervening local command or control change".into(),
+    };
+    forecast.validate(attempt_ns, command_id)?;
+    Ok(Some(forecast))
 }
 
 /// Do not extract another probability model from the outcomes. The only score
