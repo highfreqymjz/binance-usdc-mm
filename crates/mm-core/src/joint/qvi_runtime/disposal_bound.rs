@@ -60,7 +60,6 @@ pub(super) fn solve(
             }
         }
     }
-    drop(incoming);
     if fixed.iter().all(Option::is_some) {
         return Ok(reward);
     }
@@ -76,6 +75,8 @@ pub(super) fn solve(
             row.retain(|(j, p)| fixed[*j].is_none() && p.upper > 0.0);
         }
     }
+    let mut bounds = ranked_tail(&incoming, &fixed, &reward)?;
+    drop(incoming);
     // After n jumps, V = b_n + P^n V. Once ||P^n||∞ < 1, all
     // live states settle a.s. with finite expected jump count and
     // (finite domain and positive holding rates) integrable wealth.
@@ -93,7 +94,6 @@ pub(super) fn solve(
     let zeros = vec![zero; live.len()];
     let mut partial = zeros.clone();
     let mut absorbed = zeros.clone();
-    let mut bounds: Option<Vec<Interval>> = None;
     for _ in 0..tail.maximum_iterations {
         partial = advance(&reward, &partial)?;
         live = advance(&zeros, &live)?;
@@ -124,6 +124,16 @@ pub(super) fn solve(
             upper: 1.0,
         };
         if gap.lower <= 0.0 {
+            // The ranked proof can cover more steps than the iteration
+            // budget. One Bellman inclusion still refines its valid box.
+            if let Some(previous) = &mut bounds {
+                let next = advance(&reward, previous)?;
+                for (old, new) in previous.iter_mut().zip(next) {
+                    old.lower = old.lower.max(new.lower);
+                    old.upper = old.upper.min(new.upper);
+                    old.validate()?;
+                }
+            }
             continue;
         }
         let lo = partial.iter().map(|v| v.lower).fold(0.0, f64::min);
@@ -157,4 +167,80 @@ pub(super) fn solve(
         }
     }
     Ok(bounds)
+}
+
+/// Build a positive lower bound on entering an already valued suffix in at
+/// most D jumps from every remaining state. Shortest decreasing-rank paths
+/// suffice. Distinct edges leaving a state are disjoint marks of its same-K
+/// row, so their lower masses may be added even for a shared destination.
+fn ranked_tail(
+    incoming: &[Vec<(usize, Interval)>],
+    fixed: &[Option<Interval>],
+    reward: &[Interval],
+) -> Result<Option<Vec<Interval>>> {
+    let mut depth = vec![usize::MAX; fixed.len()];
+    let mut mass = vec![0.0; fixed.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for (i, value) in fixed.iter().enumerate() {
+        if value.is_some() {
+            depth[i] = 0;
+            mass[i] = 1.0;
+            queue.push_back(i);
+        }
+    }
+    while let Some(j) = queue.pop_front() {
+        let d = depth[j].checked_add(1).ok_or("disposal rank overflow")?;
+        for &(i, p) in &incoming[j] {
+            if depth[i] < d || p.lower <= 0.0 {
+                continue;
+            }
+            let weight = Interval::point(p.lower)
+                .mul(Interval::point(mass[j]))?
+                .lower;
+            if weight <= 0.0 {
+                continue;
+            }
+            if depth[i] == usize::MAX {
+                depth[i] = d;
+                queue.push_back(i);
+            }
+            mass[i] = Interval::point(mass[i])
+                .add(Interval::point(weight))?
+                .lower
+                .max(mass[i]);
+        }
+    }
+    let d = depth.into_iter().max().unwrap_or(usize::MAX);
+    if d == usize::MAX {
+        return Ok(None);
+    }
+    // Conditional survival contracts by at least p in each D-step block,
+    // hence E[tau] <= D/p. Rewards are signed conditional one-step means;
+    // this bounds their cumulative expectation, not realized path losses.
+    let p = mass.into_iter().fold(1.0, f64::min);
+    let steps = crate::risk::integer_interval(d as i128);
+    let unit = Interval {
+        lower: reward.iter().map(|r| r.lower).fold(0.0, f64::min),
+        upper: reward.iter().map(|r| r.upper).fold(0.0, f64::max),
+    };
+    let Ok(value) = unit
+        .mul(steps)
+        .and_then(|r| r.div_positive(Interval::point(p)))
+    else {
+        // A very small path probability may give no representable bound;
+        // the independent substochastic iteration remains available.
+        return Ok(None);
+    };
+    Ok(Some(
+        fixed
+            .iter()
+            .map(|v| {
+                if v.is_some() {
+                    Interval::point(0.0)
+                } else {
+                    value
+                }
+            })
+            .collect(),
+    ))
 }

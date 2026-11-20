@@ -1232,7 +1232,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn version(&self) -> Result<String> {
         let compute = || {
             controller::fingerprint(&(
-                "joint-fixed-exit-v6",
+                "joint-fixed-exit-v7",
                 self.artifact.time_origin_ns,
                 self.kernel.version()?,
                 self.contract,

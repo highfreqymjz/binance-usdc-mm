@@ -257,7 +257,7 @@ fn flat_flow_envelope(
         covers_live_wait &= spec.interventions.is_empty() && flows(mode) == root_flows;
         for action in &spec.interventions {
             if matches!(class, PolicyClass::All)
-                || !matches!(policy.artifact.action_command_counts(mode, &action.id), Ok((_, n)) if n > 0)
+                || !matches!(policy.artifact.adds_risk_offline(mode, &action.id), Ok(true))
             {
                 return Ok(None);
             }
