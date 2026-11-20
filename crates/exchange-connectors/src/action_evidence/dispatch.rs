@@ -1,7 +1,7 @@
 //! Decision-to-dispatch observations from the same committed Core replay.
 use super::*;
 use mm_core::{
-    engine::CommandStatus,
+    engine::{CommandStatus, Intent},
     joint::{control::Command, qvi_runtime::Proposal},
 };
 
@@ -128,14 +128,43 @@ impl Pending {
     }
 }
 
+/// Return the intent only for its canonical durable Prepared -> Attempted
+/// transition. A receipt or a transport callback cannot create an attempt.
+pub(crate) fn attempted_intent<'a>(
+    event: &Event,
+    before: &State,
+    after: &'a State,
+) -> Option<&'a Intent> {
+    let Event::Attempt {
+        command_id, now_ns, ..
+    } = event
+    else {
+        return None;
+    };
+    let prior = before.commands.get(command_id)?;
+    let intent = after.commands.get(command_id)?;
+    (prior.status == CommandStatus::Prepared
+        && prior.attempted_ns.is_none()
+        && intent.status == CommandStatus::Attempted
+        && intent.attempted_ns == Some(*now_ns)
+        && intent.request_serial.is_some()
+        && *now_ns == after.clock_ns
+        && *now_ns < intent.expires_ns)
+        .then_some(intent)
+}
+
 #[derive(Default)]
-pub(super) struct Replay {
+pub(crate) struct Replay {
     pending: BTreeMap<u64, Pending>,
     complete: Vec<Observation>,
 }
 
 impl Replay {
-    pub(super) fn register(
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len() + self.complete.len()
+    }
+
+    pub(crate) fn register(
         &mut self,
         sequence: u64,
         proposal: &Proposal,
@@ -191,7 +220,7 @@ impl Replay {
         Ok(())
     }
 
-    pub(super) fn advance(
+    pub(crate) fn advance(
         &mut self,
         sequence: u64,
         before: &State,
@@ -209,6 +238,7 @@ impl Replay {
             return Ok(None);
         }
         let boundary = Boundary::new(sequence, after);
+        let attempted_id = attempted_intent(event, before, after).map(|intent| intent.command.id);
         let mut finished = Vec::new();
         for (&id, pending) in &mut self.pending {
             let Some(intent) = after.commands.get(&id) else {
@@ -222,14 +252,7 @@ impl Replay {
                     continue;
                 }
                 CommandStatus::Attempted => {
-                    if !matches!(event, Event::Attempt { command_id, now_ns, .. }
-                        if *command_id == id && Some(*now_ns) == intent.attempted_ns
-                            && *now_ns == boundary.clock_ns && *now_ns < pending.expires_ns)
-                        || pending.prepared.is_none()
-                        || !before.commands.get(&id).is_some_and(|prior| {
-                            prior.status == CommandStatus::Prepared && prior.attempted_ns.is_none()
-                        })
-                    {
+                    if attempted_id != Some(id) || pending.prepared.is_none() {
                         return Err("dispatch attempt lacks its preceding prepared state and durable WAL boundary".into());
                     }
                     Outcome::DurableAttempt
@@ -296,7 +319,7 @@ impl Replay {
         );
     }
 
-    pub(super) fn finish(mut self, sequence: u64, state: &State) -> Vec<Observation> {
+    pub(crate) fn finish(mut self, sequence: u64, state: &State) -> Vec<Observation> {
         self.censor(Boundary::new(sequence, state), Outcome::CensoredAtWalCut);
         self.complete
             .sort_by_key(|row| (row.decision.wal_sequence, row.command.id));
