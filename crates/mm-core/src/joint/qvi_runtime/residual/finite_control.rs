@@ -6,10 +6,15 @@
 //! are enclosed over the whole cell. The comparison principle for finite
 //! conservative generators propagates the residual defect additively in the
 //! sup norm. It covers predictable switching, including switching between
-//! observations. No grid policy or time-discretized policy is certified.
+//! observations. For impulse resets, close both endpoint potentials over
+//! the decreasing-rank transitions. The inequalities then hold throughout
+//! each affine cell, and uniform residual corrections cancel in the reset
+//! difference. Flows can replenish rank because bounded rates preclude an
+//! infinite number of jumps before T. No discrete mesh policy is certified.
 use super::{FiniteResidualDomain, hull};
 use crate::Result;
-use crate::joint::qvi::cell_enclosure::Interval;
+use crate::joint::qvi::{SparseInformationModel, cell_enclosure::Interval};
+use crate::joint::qvi_runtime::FiniteJointProof;
 
 struct Edge {
     destination: usize,
@@ -57,6 +62,27 @@ impl Extremum {
     }
 }
 
+struct ImpulseClosure<'a> {
+    graph: &'a FiniteJointProof,
+    /// Only sources of impulses, with destinations processed first.
+    order: Vec<(u64, usize)>,
+}
+
+impl ImpulseClosure<'_> {
+    fn apply(&self, extremum: Extremum, values: &mut [f64]) -> Result<()> {
+        for &(_, source) in &self.order {
+            for edge in self.graph.impulses[source].values() {
+                let value = edge.reward.add(Interval::point(values[edge.destination]))?;
+                values[source] = match extremum {
+                    Extremum::Minimum => values[source].min(value.lower),
+                    Extremum::Maximum => values[source].max(value.upper),
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Potential {
     values: Vec<f64>,
     error: Interval,
@@ -64,7 +90,26 @@ struct Potential {
 }
 
 impl Potential {
-    fn new(disposal: &[Interval], extremum: Extremum) -> Result<Self> {
+    fn new(
+        disposal: &[Interval],
+        extremum: Extremum,
+        closure: &ImpulseClosure<'_>,
+    ) -> Result<Self> {
+        if !closure.order.is_empty() {
+            let mut values = disposal
+                .iter()
+                .map(|bound| match extremum {
+                    Extremum::Minimum => bound.lower,
+                    Extremum::Maximum => bound.upper,
+                })
+                .collect::<Vec<_>>();
+            closure.apply(extremum, &mut values)?;
+            return Ok(Self {
+                values,
+                error: Interval::point(0.0),
+                extremum,
+            });
+        }
         let values: Vec<_> = disposal
             .iter()
             .map(|g| 0.5 * g.lower + 0.5 * g.upper)
@@ -96,6 +141,7 @@ impl Potential {
     fn advance(
         &mut self,
         rows: &[Vec<Row>],
+        closure: &ImpulseClosure<'_>,
         seconds: Interval,
         take: Interval,
     ) -> Result<Vec<Interval>> {
@@ -103,7 +149,7 @@ impl Potential {
             return Err("invalid finite controlled potential time cell".into());
         }
         let midpoint = |value: Interval| 0.5 * value.lower + 0.5 * value.upper;
-        let next: Vec<_> = rows
+        let mut next: Vec<_> = rows
             .iter()
             .enumerate()
             .map(|(source, actions)| {
@@ -115,6 +161,7 @@ impl Potential {
                 Ok(value)
             })
             .collect::<Result<_>>()?;
+        closure.apply(self.extremum, &mut next)?;
         let mut defect = None;
         for (source, actions) in rows.iter().enumerate() {
             // For each fixed action its row is affine along the potential.
@@ -166,7 +213,8 @@ impl Potential {
 }
 
 /// Enclose both extremal values through the absolute T and the actual fixed g.
-/// The graph already verifies full lawful flow scope and its disposal closure.
+/// The graph encloses the released flows and impulses and their disposal
+/// closure. Live policy scope and risk are certified separately.
 /// The work budget changes potential accuracy only. A coarser potential still
 /// receives the full residual correction over every continuous time cell.
 pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>> {
@@ -208,6 +256,28 @@ pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>
         }
         rows.push(state_rows);
     }
+    let mut order = Vec::new();
+    for (index, impulses) in graph.impulses.iter().enumerate() {
+        if !impulses.is_empty() {
+            order.push((
+                domain
+                    .policy
+                    .kernel
+                    .intervention_rank(&graph.states[index])?,
+                index,
+            ));
+            work = work
+                .checked_add(
+                    impulses
+                        .len()
+                        .checked_mul(2)
+                        .ok_or("finite impulse closure budget overflow")?,
+                )
+                .ok_or("finite impulse closure budget overflow")?;
+        }
+    }
+    order.sort_unstable();
+    let closure = ImpulseClosure { graph, order };
     let runtime = &domain.policy.artifact.joint;
     let steps = (runtime.options.maximum_outcomes / work.max(1))
         .max(1)
@@ -215,8 +285,8 @@ pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>
     if steps == 0 || domain.seconds.lower < 0.0 || domain.seconds.upper <= 0.0 {
         return Err("invalid finite controlled horizon or capacity".into());
     }
-    let mut lower = Potential::new(&graph.disposal, Extremum::Minimum)?;
-    let mut upper = Potential::new(&graph.disposal, Extremum::Maximum)?;
+    let mut lower = Potential::new(&graph.disposal, Extremum::Minimum, &closure)?;
+    let mut upper = Potential::new(&graph.disposal, Extremum::Maximum, &closure)?;
     let mut start = 0.0;
     let mut answer: Option<Vec<Interval>> = None;
     for step in 1..=steps {
@@ -243,8 +313,8 @@ pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>
             lower: take.lower.max(0.0),
             upper: take.upper.min(duration.upper),
         };
-        let lo = lower.advance(&rows, duration, take)?;
-        let hi = upper.advance(&rows, duration, take)?;
+        let lo = lower.advance(&rows, &closure, duration, take)?;
+        let hi = upper.advance(&rows, &closure, duration, take)?;
         if overlaps {
             let values: Vec<_> = lo
                 .iter()

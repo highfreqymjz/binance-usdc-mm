@@ -7,7 +7,8 @@
 //! A constant generator row has a constant residual before its first jump.
 //! Taking that hull over all rows therefore covers even randomized, history-
 //! dependent switching, not just the best policy holding one flow throughout.
-//! A review/switch has no reward or reset on this domain; impulses are excluded.
+//! A review only switches the generator row. For a numerical cut with
+//! impulses, close the terminal potentials over the instantaneous resets.
 //! At T use the signed wealth interval of the fixed disposal jump chain
 //! through absorption, conditional on the actual reachable state.
 
@@ -86,24 +87,6 @@ impl<'a> FiniteResidualDomain<'a> {
         {
             return Ok(Err(Unavailable::UnsupportedDomain));
         }
-        // No caller-supplied subset is allowed. If the release can express a
-        // command or impulse, it is not this scope, even if it seems dominated
-        // or is absent from a candidate list. In-flight exogenous events are
-        // covered only if the same K can extract every reachable row.
-        if artifact
-            .model
-            .modes
-            .iter()
-            .any(|mode| !mode.interventions.is_empty())
-            || artifact
-                .execution
-                .as_ref()
-                .is_some_and(|e| !e.templates.is_empty())
-            || !runtime.law.interventions.is_empty()
-            || !runtime.law.local_execution.is_empty()
-        {
-            return Ok(Err(Unavailable::IncompleteSafePolicyScope));
-        }
         if runtime.exit.is_none() {
             return Ok(Err(Unavailable::MissingDisposalTail));
         }
@@ -180,6 +163,15 @@ impl FiniteReoptimizationEnvelope {
         start_ns: u64,
         root: &JointPosterior,
     ) -> Verification<Self> {
+        // This direct wait comparator needs a complete operational policy
+        // class. A finite continuation with model impulses does not prove
+        // Core's future command choices or request outcomes.
+        if artifact.model.modes.iter().any(|mode| !mode.interventions.is_empty())
+            || artifact.execution.as_ref().is_some_and(|e| !e.templates.is_empty())
+            || !artifact.joint.law.interventions.is_empty()
+        {
+            return Ok(Err(Unavailable::IncompleteSafePolicyScope));
+        }
         let mut domain = match FiniteResidualDomain::build(artifact, start_ns, root)? {
             Ok(domain) => domain,
             Err(reason) => return Ok(Err(reason)),

@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v12";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v13";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -80,7 +80,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v10",
+            "joint-rooted-window-v11",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -297,99 +297,6 @@ fn root_requests_admitted(
     }
     requests.budget.admits_sequence(&commands, time)
 }
-/// Three-valued path-risk screen for the recorded graph policy only
-/// (final design §6.5, roadmap P0-A). This is not live action admission.
-///
-/// Every node the solved policy reaches after it, with every branch of
-/// positive mass, must carry path resources with no boundary hit and no
-/// unknown crossing, margin or continuous-path latch. Without a path-risk
-/// certificate covering the fixed T and g the risk is unknown and the action
-/// is not admitted. Absence of successors/choice is never treated as Clear.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathAdmissibility {
-    /// Every visited positive-mass branch in the recorded graph is Clear,
-    /// and its leaves reach the disposal stopping time. Does not certify
-    /// the graph's support or its equivalence to the online policy.
-    Admissible,
-    /// No path-risk contract, or some reachable branch has unknown path risk
-    /// or no path-risk record: the action must not add risk.
-    Unknown,
-    /// Some reachable branch has a path-risk hit (boundary, margin, ADL,
-    /// crossing, or latch): the action is inadmissible.
-    Inadmissible,
-}
-
-/// Same-kernel path risk of a risk-adding root action (final design §6.5):
-/// every node the solved policy reaches after it, with every branch of
-/// positive mass, must carry path resources with no boundary hit and no
-/// unknown crossing, margin or continuous-path latch. Without a path
-/// contract the risk is unknown and the action is not admitted.
-fn path_admissible(
-    policy: &WindowPolicy<'_>,
-    solution: &qvi::SparseSolution<JointPosterior>,
-    action: &qvi::SparseActionValue,
-) -> PathAdmissibility {
-    if policy.runtime.law.path_risk.is_none() || action.successors.is_empty() {
-        return PathAdmissibility::Unknown;
-    }
-    let mut stack: Vec<usize> = action.successors.clone();
-    stack.push(solution.root);
-    let mut model_only_continuation = false;
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(index) = stack.pop() {
-        if !seen.insert(index) {
-            continue;
-        }
-        let Some(node) = solution.nodes.get(index) else {
-            return PathAdmissibility::Inadmissible;
-        };
-        for branch in &node.state.branches {
-            if branch.mass <= 0.0 {
-                continue;
-            }
-            // The one path-risk status: any hit or any unknown resource,
-            // history, coordinate tube or margin is not admissible.
-            match &branch.path_risk {
-                Some(risk) => match risk.status() {
-                    crate::risk::PathRiskStatus::Clear => {}
-                    crate::risk::PathRiskStatus::Unknown => {
-                        return PathAdmissibility::Unknown;
-                    }
-                    crate::risk::PathRiskStatus::Hit => {
-                        return PathAdmissibility::Inadmissible;
-                    }
-                },
-                None => return PathAdmissibility::Unknown,
-            }
-        }
-        if index == solution.root {
-            continue;
-        }
-        if let Some(choice) = &node.choice {
-            // No executable continuation receipt from Core or proof covering
-            // live reoptimization yet. A model-local action after the root
-            // cannot confer fresh-risk permission even if its graph is Clear.
-            model_only_continuation |= node.time < policy.business_end();
-            let Some(next) = node.actions.iter().find(|a| &a.id == choice) else {
-                return PathAdmissibility::Unknown;
-            };
-            if next.successors.is_empty() {
-                return PathAdmissibility::Unknown;
-            }
-            stack.extend(next.successors.iter().copied());
-        } else if !matches!(policy.stopped(node.time, &node.state), Ok(true)) {
-            // Budget leaves, window tails and unresolved terminal value
-            // lookups have no certificate for the omitted continuation.
-            return PathAdmissibility::Unknown;
-        }
-    }
-    if model_only_continuation {
-        PathAdmissibility::Unknown
-    } else {
-        PathAdmissibility::Admissible
-    }
-}
-
 /// Evaluate the same semi-Markov objective using stopped generator rows on
 /// the closed finite domain. There is no recursive time-window graph here.
 #[allow(clippy::too_many_arguments)]
@@ -601,7 +508,6 @@ pub(super) fn decision(
             }
             continue;
         }
-        let path = path_admissible(&policy, &full, action);
         let requests = now.is_some_and(|time| root_requests_admitted(plan, &state.requests, time));
         let evidence = artifact.action_evidence_summaries.iter().any(|summary| {
             summary.mode == posterior.known_mode
@@ -611,10 +517,9 @@ pub(super) fn decision(
         });
         // Neither the full graph's greedy policy nor its restricted value
         // proves economic dominance over all lawful no-new-risk policies.
-        // Until that proof exists, this action participates in diagnostics
-        // only, even if the local request and recorded path screens pass.
+        // Only the current request and own-action evidence are visible here.
         rejection_reasons.push(format!(
-            "{}: risk=true, path={path:?}, requests={requests}, evidence={evidence}, executable advantage=Unknown",
+            "{}: risk=true, requests={requests}, evidence={evidence}, executable advantage=Unknown, same-policy path risk=Unknown",
             action.id,
         ));
     }
@@ -745,7 +650,7 @@ pub(super) fn decision(
         Some(chosen.id.clone()),
         None,
         vec![
-            format!("root action diagnostics use Core prefixes, request-budget observations, fixed-T continuation and graph-local path screens; selection exclusions: {}", rejection_reasons.join(" | ")),
+            format!("root action diagnostics use Core prefixes, request-budget observations and fixed-T continuation. Selection exclusions: {}", rejection_reasons.join(" | ")),
             "no counterfactual decision-to-durable-attempt law is released; forecast Prepared states do not start venue hazards without an attempt, and their estimates are not evidence of post-send wealth or risk".into(),
             format!("finite reoptimization envelope: {finite_status}"),
             format!(
@@ -760,7 +665,7 @@ pub(super) fn decision(
             scope.evidence(),
             "successor actions are model-local; no-new-risk root actions use the restricted continuation, and neither graph certifies live reoptimization".into(),
             format!(
-                "request headroom: the graph starts with {headroom} conservative command units and credits no refill; model-local risk screens consult the current ledger, while all actual plans remain subject to Core admission"
+                "request headroom: the graph starts with {headroom} conservative command units and credits no refill; root request diagnostics consult the current ledger, while all actual plans remain subject to Core admission"
             ),
             format!(
             "root wait review uses its selected plan (D/2^k >= {} s for shorter reviews); after an intervention the held flow is the release baseline until the live scheduler calls for a new decision, not a recorded successor action",

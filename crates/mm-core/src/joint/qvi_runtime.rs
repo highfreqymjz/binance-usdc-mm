@@ -922,7 +922,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 38;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 39;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1222,7 +1222,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
     fn version(&self) -> Result<String> {
         let compute = || {
             controller::fingerprint(&(
-                "joint-fixed-exit-v4",
+                "joint-fixed-exit-v5",
                 self.artifact.time_origin_ns,
                 self.kernel.version()?,
                 self.contract,
@@ -1336,14 +1336,19 @@ impl JointExitPolicy<'_> {
         Ok(vec![action])
     }
 }
-/// Closed, fully observed, constant finite-generator subdomain. This proof is
-/// rebuilt from K, never accepted from a declared scalar/hash. It bounds a held
-/// flow's numerical operator; arbitrary continuous observations and early event
-/// decisions remain a separate domain/scope qualification.
+struct FiniteImpulse {
+    destination: usize,
+    reward: Interval,
+}
+
+/// A closed, fully observed finite subdomain rebuilt from K. Flows have
+/// stationary generator rows and impulses have exact reset destinations.
+/// The fixed disposal chain is priced over the same closure.
 struct FiniteJointProof {
     states: Vec<JointPosterior>,
     index: std::collections::BTreeMap<ExitKey, usize>,
     rows: Vec<std::collections::BTreeMap<String, super::belief_qvi::FiniteJointGeneratorRow>>,
+    impulses: Vec<std::collections::BTreeMap<String, FiniteImpulse>>,
     disposal: Vec<Interval>,
 }
 impl FiniteJointProof {
@@ -1352,9 +1357,17 @@ impl FiniteJointProof {
         state: &JointPosterior,
     ) -> Result<Option<JointPosterior>> {
         if kernel.law.path_risk.is_some()
+            || kernel.law.request_headroom_axis.is_some()
+            || kernel
+                .law
+                .local_execution
+                .iter()
+                .any(|edge| edge.mode == state.known_mode)
             || kernel.model.hidden_states != 1
             || state.branches.len() != 1
             || state.branches[0].mass != 1.0
+            || state.branches[0].covariance.is_some()
+            || state.known_commands != state.branches[0].commands
             || !state.branches[0].pending.is_empty()
             || !state.confirmed_fills.is_empty()
             || !state.received_fills.is_empty()
@@ -1382,6 +1395,50 @@ impl FiniteJointProof {
         Self::close(policy, seed, true)
     }
 
+    fn impulse(
+        kernel: &JointKernel<'_>,
+        source: &JointPosterior,
+        spec: &super::belief_qvi::InterventionSpec,
+    ) -> Result<Option<(JointPosterior, Interval)>> {
+        use super::belief_qvi::enclosure::FieldEnclosure;
+        if kernel.mark_wealth.is_some() {
+            return Ok(None);
+        }
+        let point: Vec<_> = source
+            .known_coordinates
+            .iter()
+            .copied()
+            .map(Interval::point)
+            .collect();
+        let FieldEnclosure::Known(reward) = spec.wealth.enclose(&point)? else {
+            return Ok(None);
+        };
+        let image = spec.reset.enclose(&point)?;
+        let step = kernel.selected_action(source.time, 0.0, source, &spec.id)?;
+        let mut steps = step.outcomes.into_iter();
+        let Some(outcome) = steps.next() else {
+            return Ok(None);
+        };
+        if steps.next().is_some()
+            || outcome.duration != 0.0
+            || outcome.probability != 1.0
+            || outcome.state.time != source.time
+            || !outcome.reward.is_finite()
+            || outcome.reward < reward.lower
+            || outcome.reward > reward.upper
+            || outcome.state.known_mode != image.mode
+            || image.coordinates.len() != outcome.state.known_coordinates.len()
+            || image.coordinates
+                .iter()
+                .zip(&outcome.state.known_coordinates)
+                .any(|(interval, &coordinate)| *interval != Interval::point(coordinate))
+            || kernel.intervention_rank(&outcome.state)? >= kernel.intervention_rank(source)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((outcome.state, reward)))
+    }
+
     fn close(
         policy: &JointExitPolicy<'_>,
         seed: &JointPosterior,
@@ -1396,12 +1453,7 @@ impl FiniteJointProof {
                     | Feature::MarkReceiptAge
                     | Feature::IntentAge { .. }
             )
-        }) || (!disposal_only
-            && kernel
-                .model
-                .modes
-                .iter()
-                .any(|m| !m.interventions.is_empty()))
+        })
         {
             return Ok(None);
         }
@@ -1413,78 +1465,84 @@ impl FiniteJointProof {
         let mut index = std::collections::BTreeMap::new();
         index.insert(kernel.state_key(0.0, &states[0])?, 0);
         let mut rows = Vec::new();
+        let mut impulses = Vec::new();
+        let limits = if disposal_only {
+            &policy.contract.options
+        } else {
+            &runtime.options
+        };
         let mut position = 0;
         let mut count = 0_usize;
         while position < states.len() {
             let source = states[position].clone();
-            let mut flows: Vec<_> = if disposal_only {
+            let mode = &kernel.model.modes[source.known_mode];
+            let fixed = if disposal_only {
                 if policy.resolved(&source)? {
                     rows.push(std::collections::BTreeMap::new());
+                    impulses.push(std::collections::BTreeMap::new());
                     position += 1;
                     continue;
                 }
-                let Some(rule) = policy
-                    .contract
-                    .rules
-                    .iter()
-                    .find(|r| r.mode == source.known_mode)
-                else {
+                let Some(rule) = policy.contract.rules.iter().find(|r| r.mode == source.known_mode) else {
                     return Ok(None);
                 };
-                if !kernel.model.modes[source.known_mode]
-                    .flows
-                    .iter()
-                    .any(|f| f.id == rule.action_id)
-                {
-                    return Ok(None);
-                }
-                vec![rule.action_id.clone()]
+                Some(rule.action_id.as_str())
             } else {
-                kernel.model.modes[source.known_mode]
-                    .flows
-                    .iter()
-                    .map(|f| f.id.clone())
-                    .collect()
+                None
             };
-            flows.sort();
-            if flows.is_empty() {
-                return Ok(None);
-            }
-            if flows.len() > runtime.options.maximum_actions {
-                return Err(qvi::COMPUTE_DEADLINE.into());
-            }
+            let mut add_successor = |next: &JointPosterior| -> Result<Option<usize>> {
+                let Some(next) = Self::canonical(kernel, next)? else {
+                    return Ok(None);
+                };
+                count = count.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
+                if count > limits.maximum_outcomes {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                let key = kernel.state_key(0.0, &next)?;
+                if let Some(&at) = index.get(&key) {
+                    return Ok(Some(at));
+                }
+                let at = states.len();
+                if at >= limits.maximum_states {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                index.insert(key, at);
+                states.push(next);
+                Ok(Some(at))
+            };
             let mut source_rows = std::collections::BTreeMap::new();
-            for flow in flows {
-                let Some(row) = kernel.finite_generator_row(&source, &flow)? else {
+            let mut source_impulses = std::collections::BTreeMap::new();
+            for flow in mode.flows.iter().filter(|f| fixed.is_none_or(|id| f.id == id)) {
+                if source_rows.len() == limits.maximum_actions {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                let Some(row) = kernel.finite_generator_row(&source, &flow.id)? else {
                     return Ok(None);
                 };
                 for edge in &row.rates {
-                    let Some(next) = Self::canonical(kernel, &edge.state)? else {
+                    if add_successor(&edge.state)?.is_none() {
                         return Ok(None);
-                    };
-                    let key = kernel.state_key(0.0, &next)?;
-                    if !index.contains_key(&key) {
-                        if states.len() >= runtime.options.maximum_states {
-                            return Err(format!(
-                                "{}: qvi_runtime:{}",
-                                qvi::COMPUTE_DEADLINE,
-                                line!()
-                            )
-                            .into());
-                        }
-                        index.insert(key, states.len());
-                        states.push(next);
-                    }
-                    count = count.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
-                    if count > runtime.options.maximum_outcomes {
-                        return Err(
-                            format!("{}: qvi_runtime:{}", qvi::COMPUTE_DEADLINE, line!()).into(),
-                        );
                     }
                 }
-                source_rows.insert(flow, row);
+                source_rows.insert(flow.id.clone(), row);
+            }
+            for spec in mode.interventions.iter().filter(|a| fixed.is_none_or(|id| a.id == id)) {
+                if source_rows.len() + source_impulses.len() == limits.maximum_actions {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                let Some((next, reward)) = Self::impulse(kernel, &source, spec)? else {
+                    return Ok(None);
+                };
+                let Some(destination) = add_successor(&next)? else {
+                    return Ok(None);
+                };
+                source_impulses.insert(spec.id.clone(), FiniteImpulse { destination, reward });
+            }
+            if source_rows.is_empty() && (source_impulses.is_empty() || !disposal_only) {
+                return Ok(None);
             }
             rows.push(source_rows);
+            impulses.push(source_impulses);
             position += 1;
         }
         // Embedded jump chain of the actual fixed g. Resolved states have
@@ -1494,7 +1552,7 @@ impl FiniteJointProof {
         let mut reward = Vec::with_capacity(states.len());
         let mut live = Vec::with_capacity(states.len());
         let mut tail_edges = 0usize;
-        for (state, rows) in states.iter().zip(&rows) {
+        for ((state, rows), impulses) in states.iter().zip(&rows).zip(&impulses) {
             if policy.resolved(state)? {
                 transition.push(Vec::new());
                 reward.push(zero);
@@ -1515,10 +1573,20 @@ impl FiniteJointProof {
             else {
                 return Ok(None);
             };
+            policy.check_action(state, &rule.action_id)?;
+            if let Some(impulse) = impulses.get(&rule.action_id) {
+                tail_edges = tail_edges.checked_add(1).ok_or(qvi::COMPUTE_DEADLINE)?;
+                if tail_edges > tail.maximum_outcomes {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                transition.push(vec![(impulse.destination, Interval::point(1.0))]);
+                reward.push(impulse.reward);
+                live.push(Interval::point(1.0));
+                continue;
+            }
             let Some(row) = rows.get(&rule.action_id) else {
                 return Ok(None);
             };
-            policy.check_action(state, &rule.action_id)?;
             tail_edges = tail_edges
                 .checked_add(row.rates.len())
                 .ok_or(qvi::COMPUTE_DEADLINE)?;
@@ -1614,6 +1682,7 @@ impl FiniteJointProof {
             states,
             index,
             rows,
+            impulses,
             disposal,
         }))
     }
