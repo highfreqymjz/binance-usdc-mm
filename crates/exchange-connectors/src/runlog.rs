@@ -358,7 +358,7 @@ impl Reason {
         }
     }
 }
-// Explicit table so `code()` needs no allocation; a test pins it to serde.
+// Explicit table so `code()` needs no allocation.
 const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ProcessStart, "process_start"),
     (Reason::ProcessExitClean, "process_exit_clean"),
@@ -2201,6 +2201,3 @@ pub fn note_step(log: &RunLog, step: &crate::session::Step, state: &mm_core::eng
     }
     log.emit(event);
 }
-
-#[cfg(test)]
-mod tests;

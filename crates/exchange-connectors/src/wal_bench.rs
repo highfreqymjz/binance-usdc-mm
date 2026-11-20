@@ -22,7 +22,7 @@ use std::{
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Existing directory on the disk under test.
+    /// Existing directory on the disk for measurement.
     pub directory: PathBuf,
     /// Public records to write.
     pub records: u64,

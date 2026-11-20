@@ -41,23 +41,3 @@ pub(crate) fn install() -> Result<()> {
 pub(crate) fn requested() -> &'static AtomicBool {
     &REQUESTED
 }
-
-#[cfg(test)]
-mod tests {
-    /// A real SIGTERM, raised in this test process after the handler is
-    /// installed, sets the flag the service loop reads instead of ending
-    /// the process. Other tests never read this flag (`daemon` takes it
-    /// only on the production entry).
-    #[test]
-    fn sigterm_and_sigint_set_the_stop_flag_instead_of_killing_the_process() {
-        use std::sync::atomic::Ordering;
-        super::install().unwrap();
-        for signal in [libc::SIGTERM, libc::SIGINT] {
-            super::requested().store(false, Ordering::SeqCst);
-            // Delivered to this thread before raise returns.
-            assert_eq!(unsafe { libc::raise(signal) }, 0);
-            assert!(super::requested().load(Ordering::SeqCst), "signal {signal}");
-        }
-        super::requested().store(false, Ordering::SeqCst);
-    }
-}

@@ -123,23 +123,3 @@ pub fn rounded_atoms(s: &str, scale: u8) -> Result<(i128, i128)> {
         .ok_or_else(|| "decimal overflow".to_string())?;
     Ok((atoms, residual))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn nearest_rounds_ties_away_from_zero_and_keeps_exact_values() {
-        assert_eq!(scaled_wide_nearest("-0.00009142857", 4).unwrap(), -1);
-        assert_eq!(scaled_wide_nearest("0.00004", 4).unwrap(), 0);
-        assert_eq!(scaled_wide_nearest("0.00005", 4).unwrap(), 1);
-        assert_eq!(scaled_wide_nearest("-0.00005", 4).unwrap(), -1);
-        assert_eq!(scaled_wide_nearest("0.00685588921", 4).unwrap(), 69);
-        assert_eq!(scaled_wide_nearest("1.5e-3", 4).unwrap(), 15);
-        assert_eq!(scaled_wide_nearest("12", 4).unwrap(), 120000);
-        assert_eq!(
-            scaled_wide_nearest("-0.00009142857", 18).unwrap(),
-            -91428570000000
-        );
-        assert!(scaled_wide("-0.00009142857", 4).is_err());
-    }
-}

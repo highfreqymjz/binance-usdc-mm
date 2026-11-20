@@ -181,8 +181,10 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
         .and_then(|value| value.checked_add(1))
         .ok_or("sizing quantity domain overflow")?;
     let mut lots = Vec::new();
-    lots.try_reserve_exact(usize::try_from(span).map_err(|_| "sizing quantity domain exceeds memory")?)
-        .map_err(|_| "sizing quantity domain allocation failed")?;
+    lots.try_reserve_exact(
+        usize::try_from(span).map_err(|_| "sizing quantity domain exceeds memory")?,
+    )
+    .map_err(|_| "sizing quantity domain allocation failed")?;
     for q in minimum..=maximum {
         lots.push(q);
     }
@@ -3784,7 +3786,7 @@ pub fn joint_seed_from_state(
     Vec<CatalogState>,
 )> {
     use mm_core::joint::belief_qvi::{
-        JointBranch, JointExecutionInitial, JointPosterior, ThetaMeasure,
+        JointBranch, JointPosterior, ThetaMeasure,
     };
     if state.orders.values().any(|o| !o.order.terminal)
         || state.commands.values().any(|c| {
@@ -3880,28 +3882,33 @@ pub fn joint_seed_from_state(
             )
         })
         .transpose()?;
-    let branch = JointBranch::from_initial(
-        State {
+    let branch = JointBranch {
+        mass: 1.0,
+        theta: ThetaMeasure::new(priors)?,
+        path_risk,
+        state: State {
             mode: 0,
             coordinates: coordinates.clone(),
         },
-        ThetaMeasure::new(priors)?,
-        path_risk,
-        JointExecutionInitial {
-            order_keys: vec![None; slots],
-            commands: vec![],
-            command_effects: vec![],
-            order_priority: vec![None; slots],
-            next_priority: 0,
-        },
-    );
+        pending: vec![],
+        order_keys: vec![None; slots],
+        commands: vec![],
+        command_effects: vec![],
+        order_priority: vec![None; slots],
+        next_priority: 0,
+        accrued_wealth: 0.0,
+        wealth_is_mean: false,
+        accrued_wealth_bounds: mm_core::joint::qvi::cell_enclosure::Interval::point(0.0),
+        covariance: None,
+        unnotified: vec![],
+    };
     let seed = JointPosterior {
         known_mode: 0,
         known_order_keys: vec![None; slots],
         known_commands: vec![],
         known_coordinates: coordinates,
         time,
-        branches: vec![branch],
+        branches: vec![branch].into(),
         consumed: vec![],
         confirmed_fills: vec![],
         received_fills: vec![],

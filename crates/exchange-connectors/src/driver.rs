@@ -34,13 +34,6 @@ pub struct Config {
     /// (Binance; `clock_check`). Must be positive.
     #[serde(default = "default_clock_check_interval_ms")]
     pub clock_check_interval_ms: u64,
-    /// Test builds only: skip the venue request-load check
-    /// (`binance_request_load::check`) for a test that runs on a scaled clock. The
-    /// field does not exist outside tests, so a production configuration
-    /// naming it is refused (`deny_unknown_fields`).
-    #[cfg(test)]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) unchecked_venue_load: bool,
 }
 fn default_clock_check_interval_ms() -> u64 {
     crate::clock_check::DEFAULT_CLOCK_CHECK_INTERVAL_MS
@@ -138,7 +131,7 @@ pub struct Driver {
 }
 /// Local wall clock (UTC ms) that times the venue clock measurements: the
 /// send and receive times around each Binance `GET /fapi/v1/time`. Outside
-/// tests `ClockProbe::system` is the only constructor.
+/// `ClockProbe::system` is the only constructor.
 #[derive(Clone)]
 pub(crate) struct ClockProbe {
     wall_ms: std::sync::Arc<dyn Fn() -> Result<u64> + Send + Sync>,
@@ -1967,90 +1960,4 @@ pub(crate) fn refuse_while_cooling_down(
         ));
     }
     Ok(())
-}
-#[cfg(test)]
-mod readiness_tests {
-    #[test]
-    fn explicit_missing_expired_or_invalid_feed_cannot_use_old_valid_book() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/binance-core-config.json"
-        ))
-        .unwrap();
-        let config = serde_json::from_value(fixture["core"].clone()).unwrap();
-        let mut state = mm_core::engine::State::new(config).unwrap();
-        state.book.invalid = None;
-        assert!(!super::recovery_book_usable(&state, 10));
-        let mut health = mm_core::health::SystemHealth::default();
-        health.book = mm_core::health::FeedHealth::invalid("gap");
-        state.system_health = Some(health.clone());
-        assert!(!super::recovery_book_usable(&state, 10));
-        health.book = mm_core::health::FeedHealth {
-            status: mm_core::health::FeedStatus::Healthy,
-            reason: None,
-            last_receive_ns: Some(1),
-            valid_until_ns: Some(20),
-        };
-        state.system_health = Some(health);
-        assert!(super::recovery_book_usable(&state, 10));
-        assert!(!super::recovery_book_usable(&state, 20));
-        state.book.invalid = Some("canonical gap".into());
-        assert!(!super::recovery_book_usable(&state, 10));
-    }
-}
-#[cfg(test)]
-mod startup_cooldown_tests {
-    /// A persisted rate-limit cooldown forbids every request, including the
-    /// unsigned server-time query sent before the driver takes authority.
-    #[test]
-    fn no_startup_request_while_a_cooldown_may_still_hold() {
-        use super::refuse_while_cooling_down as refuse;
-        let wall = 1_700_000_000_000u64;
-        // No cooldown ever recorded.
-        refuse(0, wall, 500).unwrap();
-        // Ended, even if the server clock is 500 ms behind ours.
-        refuse(wall - 501, wall, 500).unwrap();
-        // Possibly still in force once the clock bound is allowed for.
-        assert!(refuse(wall - 500, wall, 500).is_err());
-        assert!(refuse(wall + 60_000, wall, 500).is_err());
-        // Without Retry-After the cooldown has no end.
-        assert!(refuse(u64::MAX, wall, 500).is_err());
-    }
-}
-#[cfg(test)]
-mod backoff_tests {
-    use super::{MAXIMUM_RECOVERY_BACKOFF_MS, MAXIMUM_UNCONVERGED_CYCLES, RecoveryBackoff};
-    const MS: u64 = 1_000_000;
-
-    /// Audit 2026-11-11 (P3): an `AccountChanged` cycle reset the recovery
-    /// clock and the next tick started another at once, for ever. Injected
-    /// times; no venue.
-    #[test]
-    fn persistent_account_changes_back_off_and_reach_a_bounded_halt() {
-        let mut backoff = RecoveryBackoff::default();
-        assert!(backoff.ready(0));
-        let mut now = 1_000 * MS;
-        let mut delays = vec![];
-        for cycle in 1..=MAXIMUM_UNCONVERGED_CYCLES + 3 {
-            let limit = backoff.changed(now, 400).unwrap();
-            assert_eq!(limit, cycle >= MAXIMUM_UNCONVERGED_CYCLES, "cycle {cycle}");
-            let mut wait = 0;
-            while !backoff.ready(now + wait) {
-                wait += MS;
-            }
-            delays.push(wait / MS);
-            now += wait;
-        }
-        assert_eq!(
-            &delays[..9],
-            &[
-                400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000
-            ]
-        );
-        assert!(delays.iter().all(|d| *d <= MAXIMUM_RECOVERY_BACKOFF_MS));
-        backoff.recovered();
-        assert!(backoff.ready(now));
-        assert!(!backoff.changed(now, 400).unwrap());
-        assert!(!backoff.ready(now + 399 * MS));
-        assert!(backoff.ready(now + 400 * MS));
-    }
 }

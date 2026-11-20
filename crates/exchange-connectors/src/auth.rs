@@ -5,12 +5,6 @@ pub struct Credentials {
     pub(crate) key: String,
     pub(crate) secret: Vec<u8>,
 }
-#[cfg(test)]
-thread_local! {
-    /// `Credentials::from_env` calls on this thread (test builds only), so a
-    /// test can assert it never reached the environment.
-    pub(crate) static FROM_ENV_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
 impl Credentials {
     pub fn new(key: String, secret: Vec<u8>) -> Result<Self> {
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) || secret.is_empty() {
@@ -19,8 +13,6 @@ impl Credentials {
         Ok(Self { key, secret })
     }
     pub fn from_env(venue: crate::Venue) -> Result<Self> {
-        #[cfg(test)]
-        FROM_ENV_CALLS.with(|calls| calls.set(calls.get() + 1));
         let prefix = venue.name().to_uppercase();
         let key = std::env::var(format!("{prefix}_API_KEY"))
             .map_err(|_| "API key environment variable missing")?;

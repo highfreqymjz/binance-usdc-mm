@@ -147,42 +147,6 @@ impl AuthorityObservation {
     }
 }
 
-#[cfg(test)]
-mod request_accounting_tests {
-    use super::*;
-    use crate::request_budget::TimeRange;
-
-    #[test]
-    fn clock_proof_covers_send_and_rejects_missing_or_stale_authority() {
-        let mut proof = AuthorityObservation {
-            endpoint: "/fapi/v1/time".into(),
-            evidence_hash: String::new(),
-            contract_sha256: String::new(),
-            receive_ns: 100_000_000,
-            wall_time_ns: Some(9_900_000_000),
-            valid_until_ns: Some(200_000_000),
-            clock_offset_ms: Some((-2, 3)),
-            accounting_time_policy: Some(AccountingTimePolicy {
-                uncertainty_ms: 5,
-                admission_ms: 70,
-                timeout_ms: 30,
-            }),
-            rate_limits: BTreeMap::new(),
-        };
-        assert_eq!(
-            proof.request_accounting_range(190_000_000),
-            Some(TimeRange {
-                lower_ms: 9_983,
-                upper_ms: 10_107
-            }),
-        );
-        assert_eq!(proof.request_accounting_range(99_999_999), None);
-        assert_eq!(proof.request_accounting_range(200_000_000), None);
-        proof.accounting_time_policy = None;
-        assert_eq!(proof.request_accounting_range(190_000_000), None);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicGap {

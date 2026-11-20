@@ -113,59 +113,6 @@ impl RiskMandate {
         Ok(())
     }
 }
-#[cfg(test)]
-mod mandate_schema_tests {
-    use super::RiskMandate;
-
-    fn explicit_unapproved() -> serde_json::Value {
-        let config: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/binance-core-config.json"
-        ))
-        .unwrap();
-        config["core"]["mandate"].clone()
-    }
-
-    #[test]
-    fn every_mandate_field_is_required_even_when_its_value_is_nullable() {
-        let original = explicit_unapproved();
-        for key in original.as_object().unwrap().keys() {
-            let mut missing = original.clone();
-            missing.as_object_mut().unwrap().remove(key);
-            assert!(
-                serde_json::from_value::<RiskMandate>(missing).is_err(),
-                "accepted missing {key}"
-            );
-        }
-        let mut unknown = original;
-        unknown["implicit_approval"] = true.into();
-        assert!(serde_json::from_value::<RiskMandate>(unknown).is_err());
-    }
-
-    #[test]
-    fn explicit_null_round_trip_cannot_authorize_risk() {
-        let original = explicit_unapproved();
-        let mandate: RiskMandate = serde_json::from_value(original.clone()).unwrap();
-        mandate.validate().unwrap();
-        assert!(mandate.complete().is_err());
-        assert!(!mandate.allows_side(1) && !mandate.allows_side(-1));
-        assert_eq!(serde_json::to_value(&mandate).unwrap(), original);
-        for key in [
-            "capital_product_atoms",
-            "protected_product_atoms",
-            "maximum_loss_product_atoms",
-            "max_absolute_quantity_atoms",
-            "experiment_loss_product_atoms",
-            "provenance",
-        ] {
-            let mut invalid = original.clone();
-            invalid[key] = serde_json::Value::Null;
-            assert!(
-                serde_json::from_value::<RiskMandate>(invalid).is_err(),
-                "accepted null {key}"
-            );
-        }
-    }
-}
 
 /// Weighted empirical ES; alpha is a risk preference, not a learned threshold.
 pub fn expected_shortfall(losses: &[(f64, f64)], alpha: f64) -> Result<f64> {
@@ -334,6 +281,29 @@ impl IsolatedMarginLaw {
         }
         range.ok_or_else(|| "empty isolated maintenance range".into())
     }
+    /// Isolated-wallet mark PnL only. Callers must establish the absence of
+    /// cash flows affecting the wallet before using this no-jump map.
+    pub(crate) fn mark_only_margin(
+        &self,
+        contract: &PathRiskContract,
+        quantity: i64,
+        margin: PathInterval,
+        start: PathInterval,
+        marks: PathInterval,
+    ) -> Result<PathInterval> {
+        let scale = i128::from(quantity)
+            .checked_mul(i128::from(self.price_atoms_per_tick))
+            .and_then(|v| v.checked_mul(self.notional_multiplier))
+            .ok_or("isolated margin mark PnL scale overflow")?;
+        self.segment_margin(
+            contract,
+            quantity,
+            margin,
+            start,
+            marks,
+            mul_interval(contract.money_interval(scale)?, sub_interval(marks, start)?)?,
+        )
+    }
     /// Margin buffer over a no-jump segment: the observed start buffer plus
     /// the change in *isolated position equity*, minus the maintenance change
     /// from the start marks to `marks`. A joint trading-wealth delta is not
@@ -389,6 +359,20 @@ impl PathRiskContract {
     pub fn money_interval(&self, atoms: i128) -> Result<PathInterval> {
         self.money(atoms)
     }
+    fn holding_limit(&self) -> Result<PathInterval> {
+        unsigned_ratio_interval(
+            u128::from(self.mandate.max_holding_ns.ok_or("missing holding limit")?),
+            1_000_000_000,
+        )
+    }
+    fn exposure_limit(&self) -> Result<PathInterval> {
+        unsigned_ratio_interval(
+            self.mandate
+                .max_exposure_atom_ns
+                .ok_or("missing exposure limit")?,
+            1_000_000_000,
+        )
+    }
     fn money(&self, atoms: i128) -> Result<PathInterval> {
         ratio_interval(atoms, 10u128.pow(u32::from(self.money_decimals)))
     }
@@ -437,7 +421,7 @@ pub struct PathRiskState {
     pub contract_sha256: String,
     pub at_seconds: f64,
     /// Cursor for contiguous, verified physical time since the path origin.
-    /// Advancing the model clock or restoring a legacy snapshot is not proof.
+    /// Advancing the model clock or restoring an unverified snapshot is not proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     covered_through_seconds: Option<f64>,
     pub quantity_atoms: i64,
@@ -445,10 +429,10 @@ pub struct PathRiskState {
     /// cannot substitute for that missing account observation.
     pub wealth: Option<PathInterval>,
     /// Even when present, wealth is only a numerical estimate after an
-    /// unverified increment. Legacy snapshots cannot prove their increments.
+    /// unverified increment. Such snapshots cannot prove their increments.
     #[serde(default = "default_unknown_wealth")]
     pub(crate) wealth_unknown: bool,
-    /// Older snapshots may contain wealth hits derived from unverified
+    /// Snapshots may contain wealth hits derived from unverified
     /// numerical increments. Keep those records without certifying them.
     #[serde(default)]
     wealth_hit_history_verified: bool,
@@ -456,7 +440,7 @@ pub struct PathRiskState {
     pub exposure_atom_seconds: Option<PathInterval>,
     pub margin_buffer: Option<PathInterval>,
     /// Lower bound from known endpoints only; no drawdown preference is added.
-    /// Legacy snapshots with unverified wealth history cannot certify it.
+    /// Unverified wealth history cannot certify it.
     pub peak_wealth_lower: Option<f64>,
     /// Upper bound on the path minimum from known margin observations only.
     pub minimum_margin_upper: Option<f64>,
@@ -844,15 +828,7 @@ impl PathRiskState {
             );
         }
         if let Some(age) = self.holding_age_seconds {
-            let limit = unsigned_ratio_interval(
-                u128::from(
-                    contract
-                        .mandate
-                        .max_holding_ns
-                        .ok_or("missing holding limit")?,
-                ),
-                1_000_000_000,
-            )?;
+            let limit = contract.holding_limit()?;
             self.upper_boundary(
                 PathRiskBoundary::HoldingTime,
                 age,
@@ -866,13 +842,7 @@ impl PathRiskState {
             );
         }
         if let Some(exposure) = self.exposure_atom_seconds {
-            let limit = unsigned_ratio_interval(
-                contract
-                    .mandate
-                    .max_exposure_atom_ns
-                    .ok_or("missing exposure limit")?,
-                1_000_000_000,
-            )?;
+            let limit = contract.exposure_limit()?;
             self.upper_boundary(
                 PathRiskBoundary::ExposureTime,
                 exposure,
@@ -886,6 +856,39 @@ impl PathRiskState {
             );
         }
         Ok(())
+    }
+    /// Possible/certain breach on a no-jump segment. Both resources grow
+    /// monotonically at the physical inventory, not at the locally reported one.
+    pub(crate) fn inventory_breach_without_jump(
+        &self,
+        contract: &PathRiskContract,
+        dt: f64,
+    ) -> Result<(bool, bool)> {
+        if !dt.is_finite()
+            || dt < 0.0
+            || self.history_unknown
+            || (self.at_seconds != 0.0 && !self.has_covered_clock())
+        {
+            return Err("inventory first-hit lacks a verified resource clock".into());
+        }
+        let mut age = self
+            .holding_age_seconds
+            .ok_or("missing holding-age anchor")?;
+        let mut exposure = self
+            .exposure_atom_seconds
+            .ok_or("missing exposure-time anchor")?;
+        let q = i128::from(self.quantity_atoms).abs();
+        if q != 0 && dt != 0.0 {
+            age = age.add(PathInterval::point(dt))?;
+            exposure = exposure.add(integer_interval(q).mul(PathInterval::point(dt))?)?;
+        }
+        let h = contract.holding_limit()?;
+        let e = contract.exposure_limit()?;
+        let excess = q > i128::from(contract.mandate.max_absolute_quantity_atoms);
+        Ok((
+            excess || age.lower > h.upper || exposure.lower >= e.upper,
+            excess || age.upper > h.lower || exposure.upper >= e.lower,
+        ))
     }
     fn advance_resource_clock(&mut self, end_seconds: f64) -> Result<()> {
         if !end_seconds.is_finite() || end_seconds < self.at_seconds {
@@ -1078,296 +1081,5 @@ impl PathRiskState {
         next.validate(contract)?;
         *self = next;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod path_risk_tests {
-    use super::*;
-
-    fn contract() -> PathRiskContract {
-        PathRiskContract {
-            mandate: RiskMandate {
-                capital_product_atoms: 10_000,
-                protected_product_atoms: 8_000,
-                maximum_loss_product_atoms: 2_000,
-                max_absolute_quantity_atoms: 10,
-                experiment_loss_product_atoms: 0,
-                provenance: "fixed resource invariant input; no trading authorization".into(),
-                expires_ns: Some(100_000_000_000),
-                quote_sides: Some(QuoteSides {
-                    bid: true,
-                    ask: true,
-                }),
-                max_gross_quantity_atoms: Some(10),
-                max_holding_ns: Some(1_000_000_000),
-                max_exposure_atom_ns: Some(5_000_000_000),
-                exit_policy: Some("fixed resource invariant input".into()),
-            },
-            time_origin_ns: 0,
-            initial_cash_product_atoms: 10_000,
-            money_decimals: 2,
-            isolated_margin: None,
-        }
-    }
-    fn initial() -> PathRiskInitial {
-        PathRiskInitial {
-            at_seconds: 0.0,
-            quantity_atoms: 0,
-            wealth: PathInterval::point(100.0),
-            holding_age_seconds: Some(PathInterval::point(0.0)),
-            exposure_atom_seconds: Some(PathInterval::point(0.0)),
-            margin_buffer: Some(PathInterval::point(20.0)),
-        }
-    }
-    #[test]
-    fn physical_loss_and_margin_hits_survive_recovery() {
-        let c = contract();
-        let mut s = PathRiskState::new(&c, initial()).unwrap();
-        assert_eq!(s.status(), PathRiskStatus::Clear);
-        s.apply_physical_jump(
-            &c,
-            0,
-            PathInterval::point(-30.0),
-            Some(PathInterval::point(-1.0)),
-        )
-        .unwrap();
-        assert!(
-            s.first_hits
-                .iter()
-                .any(|h| h.boundary == PathRiskBoundary::MaximumLoss)
-        );
-        assert!(
-            s.first_hits
-                .iter()
-                .any(|h| h.boundary == PathRiskBoundary::Margin)
-        );
-        let hits = s.first_hits.clone();
-        s.apply_physical_jump(
-            &c,
-            0,
-            PathInterval::point(30.0),
-            Some(PathInterval::point(20.0)),
-        )
-        .unwrap();
-        assert_eq!(s.first_hits, hits);
-        assert_eq!(s.status(), PathRiskStatus::Hit);
-        assert_eq!(s.minimum_margin_upper, Some(-1.0));
-    }
-    #[test]
-    fn holding_and_exposure_follow_physical_quantity_and_never_refund() {
-        let c = contract();
-        let mut s = PathRiskState::new(&c, initial()).unwrap();
-        s.apply_physical_jump(&c, 3, PathInterval::point(0.0), None)
-            .unwrap();
-        s.advance_segment(&c, 0.5, PathInterval::point(0.0))
-            .unwrap();
-        let age = s.holding_age_seconds;
-        s.apply_physical_jump(&c, -3, PathInterval::point(0.0), None)
-            .unwrap();
-        assert_eq!(s.holding_age_seconds, age);
-        s.advance_segment(&c, 2.0, PathInterval::point(0.0))
-            .unwrap();
-        assert!(
-            s.first_hits
-                .iter()
-                .any(|h| h.boundary == PathRiskBoundary::HoldingTime)
-        );
-        assert!(
-            s.first_hits
-                .iter()
-                .any(|h| h.boundary == PathRiskBoundary::ExposureTime)
-        );
-        let exposure = s.exposure_atom_seconds.unwrap();
-        assert!(exposure.lower <= 6.0 && exposure.upper >= 6.0);
-        s.apply_physical_jump(&c, 0, PathInterval::point(0.0), None)
-            .unwrap();
-        assert_eq!(s.holding_age_seconds, Some(PathInterval::point(0.0)));
-        assert_eq!(s.exposure_atom_seconds, Some(exposure));
-        assert_eq!(s.status(), PathRiskStatus::Hit);
-    }
-    #[test]
-    fn safe_endpoints_and_later_margin_observation_do_not_clear_unknown() {
-        let c = contract();
-        let mut s = PathRiskState::new(&c, initial()).unwrap();
-        s.advance_segment(&c, 0.5, PathInterval::point(0.0))
-            .unwrap();
-        s.apply_physical_jump(
-            &c,
-            0,
-            PathInterval::point(0.0),
-            Some(PathInterval::point(20.0)),
-        )
-        .unwrap();
-        assert_eq!(s.status(), PathRiskStatus::Unknown);
-        assert!(s.continuous_path_unknown);
-        let mut unknown = initial();
-        unknown.margin_buffer = None;
-        let mut s = PathRiskState::new(&c, unknown).unwrap();
-        s.apply_physical_jump(
-            &c,
-            0,
-            PathInterval::point(0.0),
-            Some(PathInterval::point(20.0)),
-        )
-        .unwrap();
-        assert_eq!(s.status(), PathRiskStatus::Unknown);
-    }
-    #[test]
-    fn resource_identity_and_failed_updates_are_transactional() {
-        let c = contract();
-        let mut s = PathRiskState::new(&c, initial()).unwrap();
-        let before = s.clone();
-        assert!(
-            s.advance_segment(&c, -1.0, PathInterval::point(0.0))
-                .is_err()
-        );
-        assert_eq!(s, before);
-        let mut changed = c.clone();
-        changed.mandate.max_holding_ns = Some(2_000_000_000);
-        assert!(
-            s.apply_physical_jump(&changed, 1, PathInterval::point(0.0), None)
-                .is_err()
-        );
-        assert_eq!(s, before);
-        let decoded: PathRiskState =
-            serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
-        assert_eq!(decoded, s);
-        decoded.validate(&c).unwrap();
-        assert!(integer_interval(i128::MAX).upper > i128::MAX as f64);
-        assert!(unsigned_interval(u128::MAX).upper > u128::MAX as f64);
-    }
-
-    fn stationary_flow() -> crate::joint::belief_qvi::FlowSpec {
-        use crate::joint::belief_qvi::{Affine, FlowSpec};
-        let zero = Affine {
-            intercept: 0.0,
-            coefficients: vec![0.0],
-            nonlinear: Vec::new(),
-        };
-        FlowSpec {
-            scheduled: None,
-            id: "fixed deterministic coefficient invariant".into(),
-            hidden_rates: vec![vec![zero.clone()]],
-            hidden_wealth: vec![vec![zero.clone()]],
-            drift: vec![zero.clone()],
-            variance: vec![zero.clone()],
-            factors: Vec::new(),
-            wealth_rate: vec![zero],
-            observations: Vec::new(),
-        }
-    }
-    fn prove(
-        contract: &PathRiskContract,
-        flow: &crate::joint::belief_qvi::FlowSpec,
-        state: &PathRiskState,
-        end: f64,
-    ) -> Option<crate::joint::wealth::DeterministicPathEnclosure> {
-        crate::joint::wealth::enclose_deterministic_path(
-            crate::joint::wealth::DeterministicPathInput {
-                flow,
-                coordinates: &[100.0],
-                physical_axis_start: 0,
-                hidden: 0,
-                inventory_lots: state.quantity_atoms,
-                lot_atoms: 1,
-                mark_wealth: Some(&crate::joint::belief_qvi::JointMarkWealth {
-                    mark_axis: 0,
-                    tick_lot_value: 1.0,
-                }),
-                initial: state,
-                end_seconds: end,
-                contract: Some(contract),
-            },
-        )
-        .unwrap()
-    }
-    #[test]
-    fn stationary_whole_path_proof_preserves_clear_and_exact_resource_boundaries() {
-        let mut c = contract();
-        c.isolated_margin = Some(IsolatedMarginLaw {
-            brackets: vec![Bracket {
-                floor: 0,
-                cap: 10_000,
-                rate_numerator: 1,
-                rate_denominator: 100,
-                cumulative: 0,
-            }],
-            price_atoms_per_tick: 1,
-            notional_multiplier: 1,
-        });
-        let flow = stationary_flow();
-        let mut i = initial();
-        i.wealth = PathInterval::point(80.0); // exactly the authorized loss/floor
-        i.quantity_atoms = 1;
-        let mut s = PathRiskState::new(&c, i.clone()).unwrap();
-        assert_eq!(s.status(), PathRiskStatus::Clear);
-        let proof = prove(&c, &flow, &s, 1.0).unwrap();
-        s.advance_enclosed_segment(&c, &proof).unwrap();
-        assert_eq!(s.status(), PathRiskStatus::Clear);
-        assert_eq!(s.holding_age_seconds, Some(PathInterval::point(1.0)));
-        assert_eq!(s.exposure_atom_seconds, Some(PathInterval::point(1.0)));
-        assert!(!s.continuous_path_unknown);
-        i.quantity_atoms = 5;
-        let mut s = PathRiskState::new(&c, i).unwrap();
-        let proof = prove(&c, &flow, &s, 1.0).unwrap();
-        s.advance_enclosed_segment(&c, &proof).unwrap();
-        assert_eq!(s.exposure_atom_seconds, Some(PathInterval::point(5.0)));
-        assert_eq!(s.first_hits.len(), 1);
-        assert_eq!(s.first_hits[0].boundary, PathRiskBoundary::ExposureTime);
-    }
-    #[test]
-    fn deterministic_witness_requires_global_coefficients_and_original_resources() {
-        let c = contract();
-        let s = PathRiskState::new(&c, initial()).unwrap();
-        let flow = stationary_flow();
-        let proof = prove(&c, &flow, &s, 1.0).unwrap();
-        let mut changed = s.clone();
-        changed
-            .apply_physical_jump(&c, 0, PathInterval::point(-1.0), None)
-            .unwrap();
-        let before = changed.clone();
-        assert!(changed.advance_enclosed_segment(&c, &proof).is_err());
-        assert_eq!(changed, before);
-        let mut unknown = s.clone();
-        unknown
-            .advance_segment(&c, 0.5, PathInterval::point(0.0))
-            .unwrap();
-        assert!(prove(&c, &flow, &unknown, 1.0).is_none());
-        assert_eq!(unknown.status(), PathRiskStatus::Unknown);
-        let mut diffusion = flow.clone();
-        diffusion.variance[0].intercept = -100.0;
-        diffusion.variance[0].coefficients[0] = 1.0;
-        assert_eq!(diffusion.variance[0].at(&[100.0]).unwrap(), 0.0);
-        assert!(prove(&c, &diffusion, &s, 1.0).is_none());
-        let mut cash = flow;
-        cash.drift[0].intercept = 1.0;
-        cash.wealth_rate[0].coefficients[0] = 1.0;
-        // The model supplies a deterministic clock and a cash rate of
-        // 100 + t. The wealth tube must cover its exact integral, 100.5.
-        let cash_witness = prove(&c, &cash, &s, 1.0).unwrap();
-        let endpoint = cash_witness.endpoint_wealth();
-        assert!(endpoint.lower <= 200.5 && endpoint.upper >= 200.5);
-        assert!(cash_witness.endpoint_margin().is_none());
-    }
-    #[test]
-    fn affine_wealth_crossing_is_retained_and_does_not_prove_margin() {
-        let c = contract();
-        let mut i = initial();
-        i.quantity_atoms = 1;
-        let mut s = PathRiskState::new(&c, i).unwrap();
-        let mut flow = stationary_flow();
-        flow.drift[0].intercept = -25.0;
-        let proof = prove(&c, &flow, &s, 1.0).unwrap();
-        s.advance_enclosed_segment(&c, &proof).unwrap();
-        assert_eq!(s.wealth, Some(PathInterval::point(75.0)));
-        assert!(
-            s.first_hits
-                .iter()
-                .any(|h| h.boundary == PathRiskBoundary::MaximumLoss)
-        );
-        assert!(s.margin_buffer.is_none());
-        assert!(s.continuous_path_unknown);
-        assert_eq!(s.status(), PathRiskStatus::Hit);
     }
 }

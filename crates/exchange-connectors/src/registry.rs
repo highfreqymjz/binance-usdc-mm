@@ -37,7 +37,7 @@ impl AdapterRegistry {
         self.adapters.get(key).map(|a| a.as_ref())
     }
 
-    /// Shared worker entry for live and fixture implementations. A configured
+    /// Shared worker entry for live implementations. A configured
     /// key must resolve exactly; unknown keys never fall back to a default.
     pub fn run_stream(
         &self,

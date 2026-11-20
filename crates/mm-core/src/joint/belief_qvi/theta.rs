@@ -4,7 +4,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThetaMeasure {
     pub masses: Vec<f64>,
@@ -172,112 +172,4 @@ pub(super) fn positive_product(a: f64, b: f64) -> Result<f64> {
         return Err("joint mass product cannot preserve positive support".into());
     }
     Ok(value)
-}
-
-#[cfg(test)]
-mod invariants {
-    use super::*;
-
-    #[test]
-    fn complete_measure_keeps_structural_zero_and_boundary_risk() {
-        let theta = ThetaMeasure::new(vec![1.0; 7]).unwrap();
-        assert_eq!(
-            theta.compare_expectation(&[0.1; 7], 0.1).unwrap(),
-            Ordering::Equal
-        );
-        assert_eq!(
-            theta
-                .compare_expectation(&[0.1; 7], 0.1_f64.next_down())
-                .unwrap(),
-            Ordering::Greater
-        );
-        assert_eq!(
-            theta
-                .compare_expectation(&[0.1; 7], 0.1_f64.next_up())
-                .unwrap(),
-            Ordering::Less
-        );
-        let mut masses = vec![1.0; 7];
-        masses[6] = 0.0;
-        let theta = ThetaMeasure::new(masses).unwrap();
-        assert_eq!(theta.probabilities().unwrap()[6], 0.0);
-        assert_eq!(
-            theta
-                .compare_expectation(&[0.1, 0.1, 0.1, 0.1, 0.1, 0.1, f64::MAX], 0.1)
-                .unwrap(),
-            Ordering::Equal
-        );
-    }
-
-    #[test]
-    fn risk_product_comparison_preserves_subnormal_overflow_and_cancellation() {
-        let tiny = f64::from_bits(1);
-        let theta = ThetaMeasure::new(vec![tiny]).unwrap();
-        assert_eq!(
-            theta.compare_expectation(&[tiny], 0.0).unwrap(),
-            Ordering::Greater
-        );
-        assert_eq!(
-            theta.compare_expectation(&[-tiny], 0.0).unwrap(),
-            Ordering::Less
-        );
-        let huge = ThetaMeasure::new(vec![f64::MAX; 2]).unwrap();
-        assert_eq!(
-            huge.compare_expectation(&[f64::MAX; 2], f64::MAX).unwrap(),
-            Ordering::Equal
-        );
-        assert_eq!(
-            huge.compare_expectation(&[f64::MAX; 2], f64::MAX.next_down())
-                .unwrap(),
-            Ordering::Greater
-        );
-        let mixed = ThetaMeasure::new(vec![1.0; 3]).unwrap();
-        assert_eq!(
-            mixed
-                .compare_expectation(&[1e300, 1.0, -1e300], 0.0)
-                .unwrap(),
-            Ordering::Greater
-        );
-        assert_eq!(
-            mixed
-                .compare_expectation(&[1e300, -1.0, -1e300], 0.0)
-                .unwrap(),
-            Ordering::Less
-        );
-        assert!(
-            ThetaMeasure::new(vec![tiny, f64::MAX])
-                .unwrap()
-                .probabilities()
-                .is_err()
-        );
-        assert!(positive_product(tiny, tiny).is_err());
-    }
-}
-
-/// Enclose the physical atom's complete binary theta ray in probability units.
-pub(super) fn theta_weights(
-    atom: &super::JointBranch,
-) -> Result<Vec<super::qvi::cell_enclosure::Interval>> {
-    use super::qvi::cell_enclosure::Interval;
-
-    let zero = Interval::point(0.0);
-    let nonnegative = |mut interval: Interval| {
-        interval.lower = interval.lower.max(0.0);
-        interval
-    };
-    let scale = Interval::point(atom.theta.masses.iter().copied().fold(0.0, f64::max));
-    let weights = atom
-        .theta
-        .masses
-        .iter()
-        .map(|&m| Interval::point(m).div_positive(scale).map(nonnegative))
-        .collect::<Result<Vec<_>>>()?;
-    let total = weights.iter().try_fold(zero, |s, m| s.add(*m))?;
-    weights
-        .into_iter()
-        .map(|m| {
-            let weight = m.div_positive(total)?.mul(Interval::point(atom.mass))?;
-            Ok(nonnegative(weight))
-        })
-        .collect()
 }

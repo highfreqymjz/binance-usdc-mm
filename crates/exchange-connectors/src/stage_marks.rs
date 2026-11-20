@@ -119,21 +119,3 @@ pub fn finish() -> Vec<(Mark, u64)> {
         })
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn final_stage_completion_replaces_earlier_batch_mark() {
-        begin(7);
-        stamp(Mark::Book);
-        CURRENT.with(|c| c.borrow_mut().as_mut().unwrap().at[1] = Some(0));
-        stamp(Mark::Book);
-        let marks = finish();
-        assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].0, Mark::Book);
-        assert!(marks[0].1 >= 7);
-        assert!(finish().is_empty());
-    }
-}

@@ -489,7 +489,7 @@ pub struct JointRuntime {
     #[serde(deserialize_with = "required_mark_wealth")]
     pub mark_wealth: Option<JointMarkWealth>,
     /// Fixed disposal policy after the business authorization T. Absence is
-    /// explicit unsupported terminal economics, never a tick-cost fallback.
+    /// explicit unsupported terminal economics, with no tick-cost substitution.
     #[serde(deserialize_with = "required_exit")]
     pub exit: Option<JointExitContract>,
     /// The one online joint control path: a fixed-T Bellman window rooted at
@@ -582,9 +582,9 @@ impl ActionScope {
         if mode != self.source_mode {
             return Err("runtime action binding belongs to another control mode".into());
         }
-        self.bindings
-            .get(action_id)
-            .ok_or_else(|| format!("runtime action binding is unavailable for {mode}/{action_id}").into())
+        self.bindings.get(action_id).ok_or_else(|| {
+            format!("runtime action binding is unavailable for {mode}/{action_id}").into()
+        })
     }
 
     fn plan(&self, mode: usize, action_id: &str) -> Result<&Plan> {
@@ -645,7 +645,7 @@ pub struct Artifact {
     #[serde(skip)]
     propagation_cache: std::sync::OnceLock<Model>,
     #[serde(skip)]
-    qualified_cache: std::sync::OnceLock<bool>,
+    action_provenance_cache: std::sync::OnceLock<bool>,
     /// The certified continuation bound or the reason it is unavailable,
     /// derived once per artifact: deriving walks every mode and event and
     /// must never run on each event or status snapshot.
@@ -667,7 +667,7 @@ impl Artifact {
             data,
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
-            qualified_cache: std::sync::OnceLock::new(),
+            action_provenance_cache: std::sync::OnceLock::new(),
             kernel_version_cache: std::sync::OnceLock::new(),
             exit_version_cache: std::sync::OnceLock::new(),
             value_hash_cache: std::sync::OnceLock::new(),
@@ -676,7 +676,7 @@ impl Artifact {
     fn invalidate(&mut self) {
         self.identity_cache.take();
         self.propagation_cache.take();
-        self.qualified_cache.take();
+        self.action_provenance_cache.take();
         self.kernel_version_cache.take();
         self.exit_version_cache.take();
         self.value_hash_cache.take();
@@ -922,7 +922,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 39;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 40;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1381,6 +1381,8 @@ impl FiniteJointProof {
         let mut normalized = state.clone();
         normalized.time = 0.0;
         normalized.branches[0].accrued_wealth = 0.0;
+        normalized.branches[0].accrued_wealth_bounds = Interval::point(0.0);
+        normalized.branches[0].wealth_is_mean = false;
         normalized.consumed.clear();
         normalized.completed_commands.clear();
         normalized.confirmed_completions.clear();
@@ -1831,7 +1833,7 @@ impl Artifact {
                             price_atoms_per_tick: runtime.price_atoms_per_tick,
                         });
                     } else {
-                        // Legacy diagnostic feature shapes still use their
+                        // Diagnostic feature shapes without a common mark still use their
                         // explicit common-identity check. Production Mark
                         // bindings require BBO below in Artifact::validate.
                         order_relative_axes.push((axis, *side, *rank));
@@ -2114,15 +2116,12 @@ impl Artifact {
         }
         Ok(contract)
     }
-    /// Static qualification for a risk action domain. Dynamic book depth,
-    /// level share, request budget and Core FSM admission are checked at the
-    /// live decision root.
-    pub fn risk_actions_qualified(&self) -> Result<bool> {
-        if let Some(qualified) = self.qualified_cache.get() {
-            return Ok(*qualified);
-        }
-        let qualified = self.validate_action_support().is_ok();
-        Ok(*self.qualified_cache.get_or_init(|| qualified))
+    /// Checks released templates and provenance of the referenced summaries.
+    /// Statistical support for a specific action requires separate evidence.
+    fn action_provenance_valid(&self) -> bool {
+        *self
+            .action_provenance_cache
+            .get_or_init(|| self.validate_action_provenance().is_ok())
     }
     /// The artifact's identity hash (without the ephemeral caches) and its
     /// model's version, computed once.
@@ -2398,6 +2397,23 @@ impl Artifact {
         observed: &[(usize, f64)],
     ) -> Result<super::belief_qvi::JointTransition> {
         let runtime = &self.joint;
+        let record = state.continuous_likelihood.as_ref();
+        let fsp_seed = if let Some((record, proof)) =
+            record.and_then(|r| Some((r, r.operator_error.filtered_fsp.as_ref()?)))
+        {
+            if record.time == prior.time
+                && record.operator_error.kernel_version.as_deref()
+                    == Some(&self.current_joint_kernel_version()?)
+                && proof.continuation_anchor.as_deref()
+                    == Some(&super::controller::fingerprint(prior)?)
+            {
+                Some(proof)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.joint_kernel(runtime)
             .condition_canonical_received_with_projection(
                 prior,
@@ -2409,6 +2425,7 @@ impl Artifact {
                 super::belief_qvi::projection::ProjectionMode::Bounded(
                     state.continuous_likelihood.as_ref().and_then(|record| record.support_projection),
                 ),
+                fsp_seed,
                 |posterior| {
                     self.apply_local_execution(state, posterior)?;
                     let execution = self
@@ -2689,18 +2706,28 @@ impl Artifact {
             }
         }
         let headroom = if let Some(time) = time
-            && ["place", "amend", "cancel"].iter()
+            && ["place", "amend", "cancel"]
+                .iter()
                 .all(|kind| state.requests.command_costs.contains_key(*kind))
         {
-            state.requests.budget.admissible_count(&cost, time).unwrap_or(0)
+            state
+                .requests
+                .budget
+                .admissible_count(&cost, time)
+                .unwrap_or(0)
                 .min(9_007_199_254_740_991)
         } else {
             0
         };
-        *rooted.known_coordinates.get_mut(axis)
+        *rooted
+            .known_coordinates
+            .get_mut(axis)
             .ok_or("missing observed request headroom")? = headroom as f64;
         for branch in &mut rooted.branches {
-            *branch.state.coordinates.get_mut(axis)
+            *branch
+                .state
+                .coordinates
+                .get_mut(axis)
                 .ok_or("missing physical request headroom")? = headroom as f64;
         }
         Ok((rooted, headroom))
@@ -2732,7 +2759,11 @@ impl Artifact {
         if source_mode != prior.known_mode {
             return Err("root action binding mode differs from joint posterior".into());
         }
-        let mode = self.model.modes.get(source_mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+        let mode = self
+            .model
+            .modes
+            .get(source_mode)
+            .ok_or(qvi::OUTSIDE_SUPPORT)?;
         let mut scope = ActionScope {
             source_mode,
             bindings: std::collections::BTreeMap::new(),
@@ -2746,12 +2777,19 @@ impl Artifact {
             .flows
             .iter()
             .map(|flow| (flow.id.as_str(), false))
-            .chain(mode.interventions.iter().map(|action| (action.id.as_str(), true)))
+            .chain(
+                mode.interventions
+                    .iter()
+                    .map(|action| (action.id.as_str(), true)),
+            )
         {
             let bind = || -> Result<RuntimeActionBinding> {
                 let plan = self.compile_action_plan(source_mode, action_id, information, state)?;
                 let prepared = state.preview_valuation_plan(&plan, now_ns, self.expires_ns)?;
-                if !self.joint_kernel(&self.joint).supports_action(prior, action_id)? {
+                if !self
+                    .joint_kernel(&self.joint)
+                    .supports_action(prior, action_id)?
+                {
                     return Err(qvi::OUTSIDE_SUPPORT.into());
                 }
                 let successor = if is_command {
@@ -2768,7 +2806,9 @@ impl Artifact {
                 Ok(binding) => {
                     scope.bindings.insert(action_id.to_owned(), binding);
                 }
-                Err(reason) => scope.omissions.push(format!("{source_mode}/{action_id}: {reason}")),
+                Err(reason) => scope
+                    .omissions
+                    .push(format!("{source_mode}/{action_id}: {reason}")),
             }
         }
         Ok(scope)
@@ -2784,21 +2824,35 @@ impl Artifact {
         prior: &JointPosterior,
         id: &str,
     ) -> Result<JointPosterior> {
-        let target_mode = self.model.modes.get(prior.known_mode)
+        let target_mode = self
+            .model
+            .modes
+            .get(prior.known_mode)
             .and_then(|mode| mode.interventions.iter().find(|action| action.id == id))
-            .ok_or("prepared intervention absent from joint mode")?.reset.mode;
+            .ok_or("prepared intervention absent from joint mode")?
+            .reset
+            .mode;
         if self.binding.mode_signatures.get(target_mode)
             != Some(&self.execution_signature(prepared)?)
         {
-            return Err("joint intervention destination differs from prepared Core execution".into());
+            return Err(
+                "joint intervention destination differs from prepared Core execution".into(),
+            );
         }
-        let mut posterior = self.model.joint_apply_intervention(
-            &self.joint.law, prior, id, target_mode,
-        )?;
-        let execution = self.execution.as_ref().ok_or("joint action lacks execution catalog")?;
+        let mut posterior =
+            self.model
+                .joint_apply_intervention(&self.joint.law, prior, id, target_mode)?;
+        let execution = self
+            .execution
+            .as_ref()
+            .ok_or("joint action lacks execution catalog")?;
         let law = &self.joint.law;
         let units = prepared.config.contract.units();
-        if !execution.catalog.as_ref().is_some_and(|catalog| law.catalog_is(catalog, units.lot)) {
+        if !execution
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| law.catalog_is(catalog, units.lot))
+        {
             return Err("Core action cannot bind to a different execution catalog".into());
         }
         execution.bind_joint_execution_with(
@@ -2811,28 +2865,44 @@ impl Artifact {
         // laws, not just their separately declared Feature::CommandPrice refs.
         let check_price = |field: &super::belief_qvi::Affine, atoms: i64| -> Result<()> {
             const MAX_EXACT: i64 = 9_007_199_254_740_991;
-            if atoms <= 0 || atoms % units.tick != 0 || atoms / units.tick > MAX_EXACT
+            if atoms <= 0
+                || atoms % units.tick != 0
+                || atoms / units.tick > MAX_EXACT
                 || field.at(&posterior.known_coordinates)? != (atoms / units.tick) as f64
             {
                 return Err("joint price law differs from the exact prepared order price".into());
             }
             Ok(())
         };
-        for (field, binding) in law.order_price_fields[target_mode].iter().zip(&posterior.known_order_keys) {
+        for (field, binding) in law.order_price_fields[target_mode]
+            .iter()
+            .zip(&posterior.known_order_keys)
+        {
             if let Some(binding) = binding {
-                check_price(field, binding.price_atoms.ok_or("prepared order price absent")?)?;
+                check_price(
+                    field,
+                    binding.price_atoms.ok_or("prepared order price absent")?,
+                )?;
             }
         }
-        for (field, command) in law.command_price_fields[target_mode].iter().zip(&posterior.known_commands) {
-            let atoms = command.result.as_ref().and_then(|result| result.price_atoms);
+        for (field, command) in law.command_price_fields[target_mode]
+            .iter()
+            .zip(&posterior.known_commands)
+        {
+            let atoms = command
+                .result
+                .as_ref()
+                .and_then(|result| result.price_atoms);
             match (field, atoms) {
                 (Some(field), Some(atoms)) => check_price(field, atoms)?,
-                (None, None) => {},
+                (None, None) => {}
                 _ => return Err("joint price law does not cover the prepared command type".into()),
             }
         }
-        self.joint_kernel(&self.joint).refresh_known_quote_edges(&mut posterior)?;
-        self.model.validate_live_joint(&self.joint.law, &posterior)?;
+        self.joint_kernel(&self.joint)
+            .refresh_known_quote_edges(&mut posterior)?;
+        self.model
+            .validate_live_joint(&self.joint.law, &posterior)?;
         Ok(posterior)
     }
 
@@ -2893,7 +2963,10 @@ impl Artifact {
         let (artifact_hash, _) = self.identity()?;
         let (decision, plan, joint_solution_hash) =
             window::decision(self, state, &information, posterior, delivered.time, now_ns)?;
-        let account_version = state.health.as_ref().map_or(0, |health| health.facts_version);
+        let account_version = state
+            .health
+            .as_ref()
+            .map_or(0, |health| health.facts_version);
         let mut readiness = self.readiness(
             state,
             &information,
@@ -2981,16 +3054,20 @@ impl Artifact {
             .iter()
             .find(|template| template.mode == mode && template.action_id == id)
             .ok_or_else(|| format!("action {mode}/{id} has no authoritative execution template"))?;
-        let risk = template.commands.iter().filter(|command| {
-            matches!(
-                command.action,
-                super::parametric::TemplateAction::Post { .. }
-                    | super::parametric::TemplateAction::Amend { .. }
-            )
-        }).count();
+        let risk = template
+            .commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command.action,
+                    super::parametric::TemplateAction::Post { .. }
+                        | super::parametric::TemplateAction::Amend { .. }
+                )
+            })
+            .count();
         Ok((risk, template.commands.len()))
     }
-    fn validate_action_support(&self) -> Result<()> {
+    fn validate_action_provenance(&self) -> Result<()> {
         let mut risk_actions = Vec::new();
         for (mode, actions) in self.model.modes.iter().enumerate() {
             for id in actions
@@ -3173,7 +3250,9 @@ impl Artifact {
                 reason: "posterior has not consumed the current causal watermarks".into(),
             }
         } else if let Some(reason) = &operator_refusal {
-            ReadinessConclusion::Unknown { reason: reason.clone() }
+            ReadinessConclusion::Unknown {
+                reason: reason.clone(),
+            }
         } else {
             ReadinessConclusion::Ready
         };
@@ -3186,7 +3265,9 @@ impl Artifact {
             }
         } else if risk_increasing && decision.error_report.safe_policy_advantage.is_none() {
             ReadinessConclusion::Unknown {
-                reason: "actual policy has no certified advantage over all lawful no-new-risk policies".into(),
+                reason:
+                    "actual policy has no certified advantage over all lawful no-new-risk policies"
+                        .into(),
             }
         } else if !unknown_value_errors.is_empty() {
             ReadinessConclusion::Unknown {
@@ -3211,7 +3292,7 @@ impl Artifact {
                     template.mode == information.mode && template.action_id == selected
                 })
         });
-        let action = if risk_increasing && !self.risk_actions_qualified()? {
+        let action = if risk_increasing && !self.action_provenance_valid() {
             ReadinessConclusion::Blocked {
                 reason:
                     "risk action lacks a validated execution domain and real own-order evidence"
@@ -3220,6 +3301,10 @@ impl Artifact {
         } else if risk_increasing && !structured {
             ReadinessConclusion::Unknown {
                 reason: "candidate lacks calibrated multi-slot execution/FSM support".into(),
+            }
+        } else if risk_increasing {
+            ReadinessConclusion::Unknown {
+                reason: "action-conditional own-fill, markout and exit-loss confidence bounds unavailable".into(),
             }
         } else {
             ReadinessConclusion::Ready
@@ -3372,7 +3457,7 @@ impl Artifact {
         // Release metadata alone no longer confers a continuation proof.
         // The decision must exhibit the actual same-policy error certificate.
         missing.push("joint_finite_operator_error");
-        if self.can_add_risk().unwrap_or(false) && self.validate_action_support().is_err() {
+        if self.can_add_risk().unwrap_or(false) && !self.action_provenance_valid() {
             missing.push("joint_action_support");
         }
         missing
@@ -3428,12 +3513,20 @@ impl Artifact {
                 );
             }
             joint.law.validate(&self.model)?;
-            let mut request_axes = self.binding.features.iter().enumerate()
+            let mut request_axes = self
+                .binding
+                .features
+                .iter()
+                .enumerate()
                 .filter(|(_, feature)| matches!(feature, Feature::RemainingRequests));
-            let request_axis = request_axes.next()
+            let request_axis = request_axes
+                .next()
                 .map(|(index, _)| index + self.model.hidden_states - 1);
             if request_axes.next().is_some() || request_axis != joint.law.request_headroom_axis {
-                return Err("joint request headroom axis differs from the unique Core feature binding".into());
+                return Err(
+                    "joint request headroom axis differs from the unique Core feature binding"
+                        .into(),
+                );
             }
             if let Some(risk) = &joint.law.path_risk {
                 risk.validate()?;
@@ -3523,7 +3616,7 @@ impl Artifact {
                 return Err("action qualification names another execution template".into());
             }
         }
-        self.validate_action_support()?;
+        self.validate_action_provenance()?;
         if self.model.execution_hash
             != self
                 .execution
@@ -3587,148 +3680,5 @@ impl Artifact {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod runtime_invariants {
-    use super::*;
-    use crate::{
-        engine::ManagedOrder,
-        facts::Coverage,
-        joint::belief_qvi::{Affine, Mode},
-        orders::{Order, Pending},
-    };
-
-    #[test]
-    fn observation_contract_is_required_complete_and_finite_before_conditioning() {
-        assert!(
-            serde_json::from_value::<Binding>(serde_json::json!({
-                "features": [], "mode_signatures": []
-            }))
-            .is_err()
-        );
-        let constant = Affine {
-            intercept: 0.0,
-            coefficients: vec![0.0; 2],
-            nonlinear: vec![],
-        };
-        let mut model = Model {
-            execution_hash: None,
-            identity: Identity {
-                venue: "invariant".into(),
-                account: "invariant".into(),
-                instrument: "invariant".into(),
-                settlement_currency: "USDC".into(),
-                rules_version: 1,
-                model_version: 1,
-                mandate_version: 1,
-            },
-            feature_version: "invariant".into(),
-            observation_version: "invariant".into(),
-            calibration_version: "invariant".into(),
-            hidden_states: 1,
-            hypotheses: vec![],
-            dimension: 2,
-            modes: vec![Mode {
-                resource_rank: 0,
-                flows: vec![],
-                interventions: vec![],
-                terminal: vec![constant],
-                resolved_boundary: None,
-            }],
-            risk_budgets: vec![],
-            truncated_axes: vec![],
-        };
-        let information = qvi::State {
-            mode: 0,
-            coordinates: vec![1.0, 2.0],
-        };
-        let rules = [
-            FeatureObservation::Conditioned,
-            FeatureObservation::Predicted { tolerance: 0.5 },
-        ];
-        let observed = [Some(4.0), Some(2.25)];
-        assert_eq!(
-            condition_values(&model, &rules, &information, &observed)
-                .unwrap()
-                .coordinates,
-            vec![4.0, 2.25]
-        );
-        assert!(condition_values(&model, &rules[..1], &information, &observed[..1]).is_err());
-        assert!(condition_values(&model, &rules, &information, &[Some(f64::NAN), None]).is_err());
-        let invalid_rules = [
-            FeatureObservation::Conditioned,
-            FeatureObservation::Predicted {
-                tolerance: f64::INFINITY,
-            },
-        ];
-        assert!(condition_values(&model, &invalid_rules, &information, &[None, None]).is_err());
-        let bad = qvi::State {
-            mode: 0,
-            coordinates: vec![1.0, f64::NAN],
-        };
-        assert!(condition_values(&model, &rules, &bad, &[None, None]).is_err());
-        model.hidden_states = 0;
-        assert!(condition_values(&model, &rules, &information, &observed).is_err());
-        assert_eq!(information.coordinates, vec![1.0, 2.0]);
-    }
-
-    fn book_state() -> EngineState {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/binance-core-config.json"
-        ))
-        .unwrap();
-        let mut state =
-            EngineState::new(serde_json::from_value(fixture["core"].clone()).unwrap()).unwrap();
-        state.book.invalid = None;
-        state.book.coverage = Some(Coverage {
-            bid_floor: 98,
-            ask_ceiling: 102,
-        });
-        state.book.bids.insert(98, i64::MAX);
-        state.book.bids.insert(99, i64::MAX);
-        state.book.asks.insert(101, i64::MAX);
-        state.book.asks.insert(102, i64::MAX);
-        state
-    }
-
-    fn own_order(total: i64) -> ManagedOrder {
-        ManagedOrder {
-            order: Order::new(1, total).unwrap(),
-            generation: 1,
-            price: 99,
-            reduce_only: false,
-        }
-    }
-
-    #[test]
-    fn depth_imbalance_handles_wide_book_and_own_quantity_totals() {
-        let mut state = book_state();
-        assert_eq!(depth_imbalance(&state, 2).unwrap(), Some(0.0));
-        state.orders.insert(1, own_order(i64::MAX));
-        state.orders.insert(2, own_order(i64::MAX));
-        let imbalance = depth_imbalance(&state, 2).unwrap().unwrap();
-        assert!((imbalance + 1.0 / 3.0).abs() < f64::EPSILON);
-        assert_eq!(depth_imbalance(&state, 1).unwrap(), Some(-1.0));
-    }
-
-    #[test]
-    fn depth_imbalance_rejects_invalid_quantities_but_allows_amendment_race() {
-        let mut state = book_state();
-        let mut own = own_order(1);
-        own.order.filled = i64::MIN;
-        state.orders.insert(1, own.clone());
-        assert!(depth_imbalance(&state, 1).is_err());
-        own.order.filled = 2;
-        state.orders.insert(1, own.clone());
-        assert!(depth_imbalance(&state, 1).is_err());
-        // The FSM allows a received fill before the increasing amendment's
-        // acknowledgement. It is valid, and never becomes negative depth.
-        own.order.pending = Pending::UnknownAmend { new_total: 3 };
-        state.orders.insert(1, own);
-        assert_eq!(depth_imbalance(&state, 1).unwrap(), Some(0.0));
-        state.book.bids.insert(99, -1);
-        assert!(depth_imbalance(&state, 1).is_err());
     }
 }

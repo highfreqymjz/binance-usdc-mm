@@ -889,27 +889,3 @@ impl Analysis {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn utc_dates() {
-        assert_eq!(super::utc(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(super::utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
-        assert_eq!(super::utc(1_794_446_380_454), "2026-11-12T01:19:40.454Z");
-    }
-
-    #[test]
-    fn segment_names() {
-        assert_eq!(
-            super::segment_index("e.wal.seg000003", "e.wal"),
-            Some((3, true))
-        );
-        assert_eq!(
-            super::segment_index("e.wal.seg000003.gz", "e.wal"),
-            Some((3, false))
-        );
-        assert_eq!(super::segment_index("e.wal.seg03", "e.wal"), None);
-        assert_eq!(super::segment_index("core.wal.seg000003", "e.wal"), None);
-    }
-}

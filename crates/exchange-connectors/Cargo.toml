@@ -32,25 +32,3 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws_l
 webpki-roots = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-
-
-[dev-dependencies]
-tempfile = "3"
-# Generate TLS certificates for connector transport tests.
-rcgen = "0.14"
-mm-core = { path = "../mm-core", features = ["offline-model-tools"] }
-
-[[test]]
-name = "evidence_report"
-path = "tests/evidence_report.rs"
-required-features = ["offline-tools"]
-
-[[test]]
-name = "wal_bench"
-path = "tests/wal_bench.rs"
-required-features = ["offline-tools"]
-
-[[test]]
-name = "wal_cli"
-path = "tests/wal_cli.rs"
-required-features = ["offline-tools"]

@@ -57,7 +57,7 @@ pub struct Header {
     /// The field is never deserialized (a configuration cannot claim
     /// readiness), so the checkpoint carries it beside the state.
     pub requests_ready: [bool; 2],
-    /// Required current state schema; no absent-field legacy decoding.
+    /// Required current state schema; no absent-field historical decoding.
     pub state_version: u32,
 }
 /// Why a checkpoint cannot be used.

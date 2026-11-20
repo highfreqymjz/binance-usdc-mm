@@ -17,7 +17,7 @@ pub struct BranchCovariance {
     pub values: Vec<f64>,
 }
 
-fn depends(field: &Affine, axes: &[usize]) -> bool {
+pub(super) fn depends(field: &Affine, axes: &[usize]) -> bool {
     axes.iter()
         .any(|a| field.coefficients.get(*a).is_some_and(|v| *v != 0.0))
         || field.nonlinear.iter().any(|term| match term {
@@ -246,7 +246,7 @@ impl JointBranch {
         // Marked wealth is q·ℓ·mark plus terms independent of the mark path,
         // so its conditional mean moves with the mark's conditional mean.
         if let (Some((axis, sensitivity)), Some(before)) = (mark, before_mark) {
-            self.accrued_wealth += sensitivity * (self.state.coordinates[axis] - before);
+            self.add_accrued_wealth(sensitivity * (self.state.coordinates[axis] - before))?;
             if !self.accrued_wealth.is_finite() {
                 return Err("nonfinite conditioned joint wealth".into());
             }
@@ -310,11 +310,33 @@ impl JointBranch {
 /// through its drift (e.g. an integrated price). Conversely a moving affine
 /// input must be integrated, not frozen at its start value. Theta's prefix is
 /// fixed on the source branch during the continuous leg.
-fn affine_noise_block(
+pub(super) fn affine_noise_block(
     f: &FlowSpec,
     prefix: usize,
     dimension: usize,
     incoming: Option<&BranchCovariance>,
+) -> Option<Vec<usize>> {
+    affine_axes(f, prefix, dimension, incoming, true)
+}
+
+/// For a path enclosure, propagate uncertainty only *downstream* of noise.
+/// A deterministic Hawkes coordinate can drive the Gaussian price drift
+/// without itself acquiring random support. The matrix propagator still
+/// includes such forcing coordinates to integrate their mean dynamics.
+pub(super) fn affine_uncertain_axes(
+    f: &FlowSpec,
+    prefix: usize,
+    dimension: usize,
+    incoming: Option<&BranchCovariance>,
+) -> Option<Vec<usize>> {
+    affine_axes(f, prefix, dimension, incoming, false)
+}
+fn affine_axes(
+    f: &FlowSpec,
+    prefix: usize,
+    dimension: usize,
+    incoming: Option<&BranchCovariance>,
+    include_inputs: bool,
 ) -> Option<Vec<usize>> {
     let constant_variance = |v: &Affine| {
         v.nonlinear.is_empty()
@@ -355,7 +377,7 @@ fn affine_noise_block(
                     axes.push(axis);
                 }
                 for (input, &c) in field.coefficients.iter().enumerate().skip(prefix) {
-                    if c != 0.0 && !axes.contains(&input) {
+                    if include_inputs && c != 0.0 && !axes.contains(&input) {
                         axes.push(input);
                     }
                 }

@@ -1,6 +1,7 @@
 # 数学验收：已证条件性结果、历史核验与当前开放证明（审查基线 f81fff3d）
 
 > **阅读规则：** §1–§15 包含 2026-11-16/17 带来源的数学与数值核验快照，其中的“当时已实现/最新编译”仅对其记录 SHA 有效。§16 命题 Z/C 是严格依赖前提的局部结果，命题 C 的当前生产适用性仍是 Unknown；§17 列的是**开放证明义务**。当前代码/运行状态请以 [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md) 和 [路线图](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md) 为准，不能拿历史编译日志充当最新实现的 Pass。
+> 本仓库当前不包含自动化测试目标、测试夹具或测试命令入口。本文及 `docs/evidence/` 中出现的历史测试命令和通过数字仅保留为当时版本的审计记录，不能作为当前源码的可执行接口。
 
 本轮复核的对象是线上实际执行的 π：策略/回退身份、Lπ、完整 U_safe、同策略风险到固定 T/g 必须对齐。以下点证书或条件定理不能单独关闭一轮。
 
@@ -728,3 +729,71 @@ retained 账本使用有限展开的 θ 区间，不用物化端点的中点质�
 ### #96 首达 FSP 保留有限节点并计入逃逸质量
 
 有限 CME 对静默与带标记首达联合传播。超出深度、节点或在途通知容量的路径进入 FSP 首次出界状态。该状态在时间窗末端的质量上界与数值误差合并，覆盖遗漏路径贡献。只在上界落入按进入质量缩放的局部预算时接收该行。输出中的标记和后继均来自实际保留路径。超预算时，现有混合诊断行的误差仍为 Unknown。离线 `cargo check` 和 `git diff --check` 通过。
+
+
+### #96 持久条件 PGF、匿名接收闭包与 stationary CME/FSP
+
+2026-11-20，本地实现基线 `cea587289403ff58b4c6481720e055dce9e8a071`。工作目录为 `/Users/jackyzhang/Desktop/high freq/binance-usdc-mm-main-integration`。本节记录工作区实现与手工数值核查，状态为 NumericallyChecked。源码及核查身份以仓库外证据目录 `/Users/jackyzhang/Desktop/high freq/joint-prr-evidence-20261120` 的 SHA256 manifest 为准。当前源码尚未提交。
+
+**条件表示与实际调用**
+
+后验持久保存 `JointBelief` blocks。匿名消息 cohort 保存 `(label, sweep, count, presence_bits)`，条件 PGF 为
+
+\[
+ G(z)=\prod_j(1-p_j+p_jz)^{n_j}.
+\]
+
+条件包括物理原子、执行状态和 θ。共同物理原因与未知参数通过原子混合保留。给定 θ，当前 law 中匿名公共消息使用相同的单阶段交付率 `public_rates[0]`。不同 θ 可对应不同交付率。包含私有 Fill、命令 completion 或不同可观察标记的负载继续保留其身份。`JointBelief` 中每个原子仍持有完整执行上下文，物理原子数仍受支持域和计算预算约束。
+
+缺流使用独立 thinning，静默使用 PGF tilt 和 log evidence，接收使用 `G'(z)/G'(1)`。同一可观察组的导数重新因式分解为 Bernoulli product。原因子保留 `n_j-1` 重数，每两个相邻不同 `p_j` 间加入一个参数 q，满足
+
+\[
+ \sum_j\frac{n_jp_j}{q-p_j}=0.
+\]
+
+实现采用缩放有理和、补偿求和和二分。根使用 binary64 点参数。舍入到 1 会抹去正概率零计数事件的输入显式拒绝，超出表示或求解预算的输入也显式失败。当前没有导数根的严格区间包络。
+
+公共消息 conditioning 与 `predicted_emissions` 都消费这一持久表示。首达采用正 Gauss–Legendre measure 求积，在共同交付率时以 `x=exp(-νt)` 积分，后验本身随求积混合保留。对 N 个 Bernoulli trials，阶数为 `ceil(N/2)`，多项式精确性成立于精确算术。浮点节点、权重和导数根没有获得严格累计误差认证。总 count 极大时仍可能返回 ComputeDeadline。已删除 `CountWindow`、`retain_count_product` 和 `into_branches()` 路径。
+
+**同核 CME/FSP 支持域**
+
+`conditional_cme_fsp` 使用共享 JointKernel 的隐藏跳转，matrix-free uniformization 和稀疏可达支持。支持外的首次流出进入 absorbing escape，首次消息进入独立 killed 质量。大 λT 使用 stationary semigroup 二分合成并累计 Poisson tail。`evolve_hybrid_with_projection` 的无消息入口在适用域直接消费该算子。输出携带 likelihood、posterior TV 和逃逸误差，`certified=false` 保留给消费者。
+
+`conditional_cme_first_hit` 将支持的 Markov 边界设为吸收态，给出首次消息或 horizon 前的命中质量。条件概率、期望与价值包络要求消费者提供有限 payoff 或尾部支持界。无有限匿名计数上界时使用 `public_count_ceiling=None`，下游保留 Unknown。
+
+当前 stationary 算子对连续漂移、扩散、Gaussian covariance、Sweep、completion、非零财富速率或跳增、非点匿名 presence 以及一般 `law.path_risk` 返回域外。其局部数值界不自动认证上游模型、累计滤波、实际反馈策略或连续路径风险。
+
+**已执行的手工核查**
+
+一次性 Rust 核查程序及原始 Debug、Release 输出保存在上述仓库外目录。核查通过真实 `selected_action`、`condition_received` 与持久化恢复入口。独立对照使用系数卷积、逐计数闭式概率和小型 CTMC 解析式。没有重现此前转述的 300 组 / `4.44e-16` 结果。
+
+|因子数|输入物理原子|首达输出种类|后继峰值原子|Release 单次耗时 µs|首达最大绝对差|完整剩余计数后验最大绝对差|
+|---|---|---|---|---|---|---|
+|2|1|2|1|196|4.510e-17|1.110e-16|
+|4|1|2|2|79|4.163e-17|5.551e-17|
+|8|1|2|4|132|8.327e-17|5.551e-17|
+|16|1|2|8|341|4.996e-16|8.327e-17|
+
+四组总质量偏差均为零，接收后剩余计数质量的最大相对差依次为 `1.283e-16`、`1.637e-16`、`4.366e-16`、`8.511e-16`。这是本地一次 Release 核查的计时，包含冷暖差异。Linux 生产负载分位数、RSS 和长期稳定性仍为 NotVerified。
+
+- 16 个不同 presence 的匿名 cohorts 连续接收 16 条公共消息，全程保持一个物理原子，最终为空计数分布。
+- 共同隐藏物理原因的混合 PGF 与逐计数参考一致。θ 混合分别使用 ν=3 和 ν=7，首达、静默和公共消息后的 θ posterior 与解析参考一致。
+- 计数 1、100、10^9，稀有和近确定 presence，极短区间静默，subnormal、unit 和相邻 binary64 参数均有定向核查。10^9 计数的首达求积在当前预算下明确拒绝，Release 单次拒绝耗时 14 µs。
+- stationary no-message 生产入口、移民-死亡逃逸包络、stiff uniformization、条件价值界和真正 first-hit 边界已核查。first-hit 与终点命中使用不同解析参考。
+- 容量为二的奖励循环、加性财富均值合并、财富区间、非线性 payoff 的适用性拒绝及序列化恢复已核查。Gaussian、多 θ 和 path risk 情况保留财富历史。
+- `cargo check --locked --offline --workspace --all-features` 与 `cargo check --locked --offline --workspace --no-default-features` 的最终原始输出随证据保存。本轮源码差异通过 `git diff --check`。无默认特性的编译保留 connector `main.rs` 中 `create` 未使用警告。
+
+**格式身份与剩余工作**
+
+State v59、ModelRelease v33，posterior key 为 `joint-posterior-key-v7-pgf-derivative-products-cme`，projection 为 `joint-grid-support-projection-v5-conditional-pgf`。旧格式缺少新条件分布和财富区间语义，当前版本拒绝旧格式。
+
+一般非线性 Hawkes/Gaussian 联合后验的有证测度、完整真实批次消息 likelihood、累计 posterior 误差、连续 hybrid 首达与 continuation 误差、同 π/T/g 的 Value 与完整保证金路径风险仍未闭合。不同匿名因子在同 θ 下使用不同交付率也超出当前 law。上述局部核查未授予新增 Maker 风险、Real 账户资金资格或 5 ms 延迟资格。
+
+### 2026-11-20 审计修正
+
+针对同日 `cea5872` 静态审计，本轮补充两项安全语义。
+
+- `conditional_cme_fsp_from_transition` 现在要求输入 `JointOperatorError` 已被同一 kernel 认证，并将 incoming posterior TV、escaped tail 和已有 support omission 作为未匹配概率质量传播到每个保留结果、首达质量和逃逸账本。支持集内的转移误差不再被隐含当作零。当前生产记录仍为 `certified=false`，因此未经认证的输入显式返回 `None`。
+- 动作模板校验改名为 action provenance 校验。它只验证发布模板、执行依赖、Catalog 和 evidence summary 的身份与覆盖期，不再被命名为完整 risk qualification。新增风险动作在缺少 action-conditional Own Fill、markout、退出损失与参数不确定性区间时继续返回 `Unknown`。
+
+本修正没有设置 `JointOperatorError::certified=true`，没有把 `unidentified` 改成已识别，也没有放宽 Post/Amend 的控制门禁。普通新增风险 Maker 动作仍需同一 \(K,\pi,T,g\) 下的反馈策略下界、全部合法安全策略上界、完整路径风险及真实行动条件统计证据。

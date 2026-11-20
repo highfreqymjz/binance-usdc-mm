@@ -157,6 +157,7 @@ impl JointKernel<'_> {
         known_mode: usize,
         observed: &[(usize, f64)],
         projection_mode: super::projection::ProjectionMode,
+        fsp_seed: Option<&projection::FilteredFspEnclosure>,
         project: F,
     ) -> Result<JointTransition>
     where
@@ -202,6 +203,7 @@ impl JointKernel<'_> {
             observed,
             coordinate_law,
             projection_mode,
+            fsp_seed,
             project,
         )
     }
@@ -523,7 +525,7 @@ impl JointKernel<'_> {
                     return Err(qvi::COMPUTE_DEADLINE.into());
                 }
                 let mut next = self.model.joint_point(&advanced, i, 1.0)?;
-                next.accrued_wealth += dt * constant(&f.wealth_rate[i])?;
+                next.add_accrued_wealth(dt * constant(&f.wealth_rate[i])?)?;
                 weighted.push((log_mass, next));
             }
         }

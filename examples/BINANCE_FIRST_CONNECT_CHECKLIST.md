@@ -18,7 +18,6 @@ $BIN --venue binance --environment live --symbol BTCUSDC query server-time --sta
 $BIN --venue binance --environment live --symbol BTCUSDC query instruments --state-dir /tmp/mm-check
 $BIN --venue binance --environment live --symbol BTCUSDC query book --state-dir /tmp/mm-check
 $BIN --venue binance --environment live --symbol BTCUSDC query mark --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol BTCUSDC capture --seconds 60 --output /tmp/mm-check.ndjson --state-dir /tmp/mm-check
 ```
 
 对实际输出逐项记录：

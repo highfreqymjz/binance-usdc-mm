@@ -57,7 +57,7 @@ sudo systemctl enable --now mm-shadow@binance-SOLUSDC
 
 运行配置生成命令前，明确设置 `RULES_REFRESH_MS` 与 `RULES_VALID_FOR_MS`；生成器要求这两个参数，不从模板自动接受规则年龄。`official_rules` 是运维明确选择的本地刷新周期与最大接受年龄，**不是 Binance 承诺的有效期**；刷新周期须至少为 HTTP timeout，最大年龄须严格大于刷新周期加四倍 HTTP timeout。JSON 示例中的 60 秒刷新、120 秒接受年龄仅演示配置形状，使用前按运行风险确认。缺失策略不产生当前规则资格，失败或到期禁止受影响新增风险。规则与服务器时间由独立 worker 经同一 canonical 请求预算获取，原始响应及请求开始时间进入证据。
 
-`capture`/Recorder 只记录原始 WS 证据；它不提供官方规则、服务器时间或模型/决策资格。需要完整实时规则和时间证据时使用带 canonical 请求账的 Shadow/Real 服务。
+历史独立原始 Recorder 入口已移除。公开行情、官方规则与服务器时间通过带 canonical 请求账的 Shadow/Real 服务采集，离线训练导出从 Evidence WAL 回放。
 
 公共服务同样必须设置 `public_requests`。生成器要求显式 `TRANSPORT_DRAIN_MS`（已发送请求排空时间上界）、`SERVER_UNCERTAINTY_MS`（本机与服务器时钟不确定度，运行时核验）以及 `--exclusive-request-scopes` 确认全部配置请求范围由该实例独占；共享 IP/账户范围时不得作此确认，应先隔离实际范围。生成器从真实 `rateLimits` 严格重建全部 SECOND/MINUTE/HOUR/DAY 维度、容量与命令成本，并同步 bootstrap 范围，不保留旧模板容量。重复、未知、缺失、零值或溢出限额直接拒绝。示例中的 1000ms 是配置形状示例，不是实测网络或时钟保证；生产必须按主机证据选择输入。
 

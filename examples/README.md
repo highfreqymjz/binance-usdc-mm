@@ -10,7 +10,7 @@
 | `control-status-request.json` | 唯一运维入口的只读控制请求 |
 | `binance-real.env.example` | 凭据环境变量名称说明，不包含授权或密钥 |
 
-旧 service、demo-execution 和 connection 配置入口已删除，不保留旧路径兼容。必要固定输入移到 `tests/fixtures/`，只供现有协议、账务、WAL 和恢复不变量检查，不得作为运行配置。
+旧 service、demo-execution 和 connection 配置入口已删除，不保留旧路径兼容。运行时所需配置必须由 `deploy/bin/mm-mkconfig.py` 根据官方响应和操作者显式政策生成，不得使用测试夹具或合成账户数据。
 
 `observed-local-model.json`、`fit-observed-local.json`、`finite-belief.json`、`observable-smdp.json`、`account-economics-synthetic.json` 已删除；上表其余行是现存文件及后续清理目标。真实市场模型须使用 Shadow 的真实可观测来源、实际证据与支持域；只有获授权发送的 Real 订单能产生自身 Fill/删失/后续价格证据。**同一模型合同 M 下的 b(Z,Θ) 随真实观察即时更新，不逐笔重发已认证 V^M(t,X,b,r)**；非热模型语义/覆盖域变更才需要相容价值/旧单后验迁移与受控原子发布。不能从模板取虚拟费率、延迟或自有 Fill。
 

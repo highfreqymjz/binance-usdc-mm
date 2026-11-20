@@ -10,6 +10,7 @@ use crate::{Result, joint::qvi::cell_enclosure::Interval};
 pub enum UnknownField {
     ConditionalDenominator,
     ExponentialRange,
+    UnboundedCoordinate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,51 +132,52 @@ fn geometric(success: f64, mut count: u64) -> Result<(Interval, Interval)> {
     Ok((result_power, result_cdf))
 }
 
-/// Enclose the same finite bins and geometric tail as `MarkLaw::quantity_interval_mass`.
-/// Accumulate the interval directly, without subtracting rounded CDF values.
-pub(super) fn quantity_interval_mass(
-    law: &super::super::hawkes::MarkLaw,
-    offset: i64,
-    lower: i64,
-    upper: Option<i64>,
-) -> Result<Interval> {
-    if lower < 1 || upper.is_some_and(|hi| hi < lower) {
-        return Err("invalid physical quantity interval".into());
-    }
-    let mut mass = Interval::point(0.0);
-    for bin in law
-        .bins
-        .iter()
-        .filter(|b| b.offset == offset && b.probability > 0.0)
-    {
-        let lo = lower.max(bin.lower);
-        let hi = upper.map_or(bin.upper, |hi| bin.upper.min(hi));
-        if hi >= lo {
-            let fraction = if lo == bin.lower && hi == bin.upper {
-                Interval::point(1.0)
-            } else {
-                integer(hi - lo + 1)?.div_positive(integer(bin.upper - bin.lower + 1)?)?
-            };
-            mass = mass.add(Interval::point(bin.probability).mul(fraction)?)?;
+impl super::super::hawkes::MarkLaw {
+    /// Enclose bin mass plus the open geometric tail, without a tail cutoff.
+    pub(super) fn quantity_mass_enclosure(
+        &self,
+        offset: i64,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> Result<Interval> {
+        if lower < 1 || upper.is_some_and(|hi| hi < lower) {
+            return Err("invalid mark quantity interval".into());
         }
+        let mut mass = Interval::point(0.0);
+        for bin in self
+            .bins
+            .iter()
+            .filter(|b| b.offset == offset && b.probability > 0.0)
+        {
+            let lo = lower.max(bin.lower);
+            let hi = upper.unwrap_or(bin.upper).min(bin.upper);
+            if hi >= lo {
+                mass = mass.add(
+                    Interval::point(bin.probability)
+                        .mul(integer(hi - lo + 1)?)?
+                        .div_positive(integer(bin.upper - bin.lower + 1)?)?,
+                )?;
+            }
+        }
+        let lo = lower.max(self.tail_start);
+        if self.tail_offset == offset
+            && self.tail_probability > 0.0
+            && upper.is_none_or(|hi| hi >= lo)
+        {
+            let width = match upper {
+                Some(hi) => geometric(self.tail_success, (hi - lo + 1) as u64)?.1,
+                None => Interval::point(1.0),
+            };
+            mass = mass.add(
+                Interval::point(self.tail_probability)
+                    .mul(geometric(self.tail_success, (lo - self.tail_start) as u64)?.0)?
+                    .mul(width)?,
+            )?;
+        }
+        mass.lower = mass.lower.max(0.0);
+        mass.validate()?;
+        Ok(mass)
     }
-    let lo = lower.max(law.tail_start);
-    if law.tail_offset == offset && law.tail_probability > 0.0 && upper.is_none_or(|hi| lo <= hi) {
-        let power = geometric(law.tail_success, (lo - law.tail_start) as u64)?.0;
-        let retained = match upper {
-            Some(hi) => geometric(law.tail_success, (hi - lo + 1) as u64)?.1,
-            None => Interval::point(1.0),
-        };
-        mass = mass.add(
-            Interval::point(law.tail_probability)
-                .mul(power)?
-                .mul(retained)?,
-        )?;
-    }
-    Ok(Interval {
-        lower: mass.lower.max(0.0),
-        upper: mass.upper,
-    })
 }
 
 fn mark_probability(
@@ -203,11 +205,22 @@ fn mark_probability(
             return Err("negative mark support".into());
         }
         denominator = Interval::point(0.0);
-        for (&offset, &maximum) in bounds {
-            if maximum > 0 {
-                denominator =
-                    denominator.add(quantity_interval_mass(law, offset, 1, Some(maximum))?)?;
+        for bin in &law.bins {
+            let hi = bin.upper.min(bounds.get(&bin.offset).copied().unwrap_or(0));
+            if hi >= bin.lower {
+                denominator = denominator.add(
+                    Interval::point(bin.probability)
+                        .mul(integer(hi - bin.lower + 1)?)?
+                        .div_positive(integer(bin.upper - bin.lower + 1)?)?,
+                )?;
             }
+        }
+        let maximum = bounds.get(&law.tail_offset).copied().unwrap_or(0);
+        if maximum >= law.tail_start {
+            denominator = denominator
+                .add(Interval::point(law.tail_probability).mul(
+                    geometric(law.tail_success, (maximum - law.tail_start + 1) as u64)?.1,
+                )?)?;
         }
     }
     if denominator.upper == 0.0 {
@@ -226,7 +239,7 @@ fn mark_probability(
     {
         return Ok(FieldEnclosure::Known(Interval::point(0.0)));
     }
-    let numerator = quantity_interval_mass(law, mark.offset, mark.quantity, Some(mark.quantity))?;
+    let numerator = law.quantity_mass_enclosure(mark.offset, mark.quantity, Some(mark.quantity))?;
     // Do not clip this value to one: MarkLaw::validate currently accepts a
     // normalization tolerance, so an unbounded stored binary mass can exceed
     // one slightly. Enclose the stored law faithfully; certification of exact
@@ -529,6 +542,28 @@ impl Affine {
     /// stored binary coefficients; this includes every nested nonlinear term.
     /// Unknown is contagious and must not be converted to a point or zero.
     pub fn enclose(&self, coordinates: &[Interval]) -> Result<FieldEnclosure> {
+        self.enclose_with_unbounded_axes(coordinates, &[])
+    }
+
+    /// The placeholder coordinates on these axes have no finite support. A
+    /// capped Hawkes baseline may read them through globally defined affine
+    /// features. Its sigmoid remains in [0,1] on *every* diffusion path.
+    pub(super) fn enclose_with_unbounded_axes(
+        &self,
+        coordinates: &[Interval],
+        axes: &[usize],
+    ) -> Result<FieldEnclosure> {
+        use super::gaussian::depends;
+        let depends_on_unbounded = !axes.is_empty() && depends(self, axes);
+        if depends_on_unbounded
+            && (axes.iter().any(|&a| self.coefficients.get(a) != Some(&0.0))
+                || self
+                    .nonlinear
+                    .iter()
+                    .any(|term| !matches!(term, Nonlinear::HawkesMark { .. })))
+        {
+            return Ok(FieldEnclosure::Unknown(UnknownField::UnboundedCoordinate));
+        }
         if self.coefficients.len() != coordinates.len() {
             return Err("affine enclosure dimension mismatch".into());
         }
@@ -650,23 +685,43 @@ impl Affine {
                     {
                         return Err("Hawkes enclosure schema".into());
                     }
-                    let mut eta = Interval::point(0.0);
-                    for (feature, coefficient) in features.iter().zip(&c.weights) {
-                        match feature.enclose(coordinates)? {
-                            FieldEnclosure::Known(value) => {
-                                eta = eta.add(value.mul(Interval::point(*coefficient))?)?
-                            }
-                            unknown => return Ok(unknown),
-                        }
-                    }
                     if !c.cap.is_finite() || c.cap <= 0.0 {
                         return Err("invalid Hawkes cap".into());
                     }
-                    let mut rate = Interval {
-                        lower: sigmoid_endpoint(eta.lower)?.lower.max(0.0),
-                        upper: sigmoid_endpoint(eta.upper)?.upper.min(1.0),
+                    if memory_axes.iter().flatten().any(|m| axes.contains(m)) {
+                        return Ok(FieldEnclosure::Unknown(UnknownField::UnboundedCoordinate));
                     }
-                    .mul(Interval::point(c.cap))?;
+                    let mut unbounded_eta = false;
+                    let mut eta = Interval::point(0.0);
+                    for (feature, coefficient) in features.iter().zip(&c.weights) {
+                        if depends_on_unbounded && depends(feature, axes) {
+                            if !feature.nonlinear.is_empty() {
+                                return Ok(FieldEnclosure::Unknown(
+                                    UnknownField::UnboundedCoordinate,
+                                ));
+                            }
+                            unbounded_eta |= *coefficient != 0.0;
+                        } else {
+                            match feature.enclose(coordinates)? {
+                                FieldEnclosure::Known(value) => {
+                                    eta = eta.add(value.mul(Interval::point(*coefficient))?)?
+                                }
+                                unknown => return Ok(unknown),
+                            }
+                        }
+                    }
+                    let mut rate = if unbounded_eta {
+                        Interval {
+                            lower: 0.0,
+                            upper: c.cap,
+                        }
+                    } else {
+                        Interval {
+                            lower: sigmoid_endpoint(eta.lower)?.lower.max(0.0),
+                            upper: sigmoid_endpoint(eta.upper)?.upper.min(1.0),
+                        }
+                        .mul(Interval::point(c.cap))?
+                    };
                     let row = parameters
                         .excitation
                         .get(*channel)

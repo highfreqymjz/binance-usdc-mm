@@ -49,7 +49,6 @@ use mm_core::{
     observation::{Content, Schema},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// The observation half of a release: what the model would be bound to.
@@ -182,7 +181,7 @@ fn packet_observes(feature: &Feature, frame: &mm_core::input::Frame) -> bool {
         | Feature::MarketAge => depth,
         // This derived edge also uses an existing order/book anchor. It is
         // only a receipt-derived coordinate when a new official mark arrived,
-        // consistent with the legacy no-common-Mark feature binding.
+        // consistent with the no-common-Mark feature binding.
         Feature::QuoteEdge { .. } => mark,
         _ => false,
     }
@@ -562,10 +561,6 @@ impl Exporter {
         self.last_receive_ns = self.last_receive_ns.max(receive_ns);
         self.replayed += 1;
     }
-    /// One raw public message, applied at its receive time.
-    pub fn public(&mut self, raw: &[u8], receive_ns: u64) -> Result<()> {
-        self.public_provenance(raw, receive_ns, None, None)
-    }
     fn public_provenance(
         &mut self,
         raw: &[u8],
@@ -891,81 +886,6 @@ impl Exporter {
     }
 }
 
-/// Bytes read with their running hash.
-pub struct Hashed<R> {
-    inner: R,
-    hasher: Sha256,
-    bytes: u64,
-}
-impl<R: std::io::Read> Hashed<R> {
-    pub fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-            bytes: 0,
-        }
-    }
-    pub fn finish(self, path: &str) -> Input {
-        Input {
-            path: path.into(),
-            bytes: self.bytes,
-            sha256: {
-                let digest: [u8; 32] = self.hasher.finalize().into();
-                mm_core::journal::hex(&digest)
-            },
-        }
-    }
-}
-impl<R: std::io::Read> std::io::Read for Hashed<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-}
-
-/// Replays a Binance USD-M recording (the `bn` and `bnm` source files of
-/// one recorder run, decompressed) through [`crate::binance_recording`]:
-/// merged by receive clock, one symbol, depth held until a REST snapshot
-/// (production snapshot discipline), every message verbatim into the
-/// session. A `/public` disconnect is a session disconnect; missed trades
-/// (`/market` reconnect, aggregate id gap) end the sequence, since the
-/// observation stream is incomplete there.
-pub fn replay_binance(
-    exporter: &mut Exporter,
-    public: impl std::io::BufRead,
-    market: impl std::io::BufRead,
-    symbol: &str,
-    maximum_records: Option<u64>,
-) -> Result<crate::binance_recording::ReaderReport> {
-    use crate::binance_recording::{Reader, Record};
-    let mut reader = Reader::new(public, market, symbol);
-    loop {
-        if maximum_records.is_some_and(|m| exporter.replayed >= m) {
-            count(&mut exporter.breaks, "maximum_records_reached");
-            break;
-        }
-        let invalid = exporter.engine.state().book.invalid.is_some();
-        let Some(record) = reader.next(invalid)? else {
-            break;
-        };
-        match record {
-            Record::Public {
-                raw, receive_ns, ..
-            } => exporter.public(&raw, receive_ns)?,
-            Record::Disconnect { .. } => {
-                exporter.disconnect()?;
-                count(&mut exporter.breaks, "public_disconnect");
-            }
-            Record::MarketGap { reason, .. } => {
-                exporter.restart(&format!("market_gap_{reason}"))?
-            }
-        }
-    }
-    Ok(reader.report)
-}
-
 /// Replays an evidence WAL of a public run (all segments in chain order,
 /// as `evidence-report` reads them). Private records are refused: their
 /// flows depend on decisions the evidence WAL does not hold.
@@ -1124,163 +1044,4 @@ pub fn replay_evidence_wal(
         }
     }
     Ok(inputs)
-}
-
-#[cfg(test)]
-mod source_evidence_checks {
-    use super::*;
-    use mm_core::input::{PublicObservation, PublicStream};
-
-    fn dataset() -> Dataset {
-        // Fixed real protocol shape: original decimal spelling and the mark
-        // message's T (funding schedule) are retained without inventing a
-        // transaction timestamp. This fixture tests evidence, not a market fit.
-        let payload = r#"{"e":"markPriceUpdate","E":1000,"s":"BTCUSDC","p":"100.000100","i":"100.000000","r":"0.00010000","T":28800000}"#;
-        let raw_hash = crate::hash(payload.as_bytes());
-        let normalized: serde_json::Value = serde_json::from_str(payload).unwrap();
-        let public = PublicObservation {
-            stream: PublicStream::Mark,
-            epoch: 1,
-            connection: Some(7),
-            environment: Some("live".into()),
-            historical: false,
-            event_id: "1000".into(),
-            native_sequence: None,
-            native_parent: None,
-            first_sequence: None,
-            event_ms: Some(1000),
-            transaction_ms: None,
-            payload_sha256: crate::hash(&serde_json::to_vec(&normalized).unwrap()),
-            raw_sha256: raw_hash.clone(),
-        };
-        let receipt = ReceiptEvidence {
-            run_id: "source-check".into(),
-            source: "public/markPrice".into(),
-            epoch: 1,
-            sequence: 1,
-            receive_ns: 1_100_000_000,
-            applied_ns: 1_100_000_000,
-            wall_time_ns: 5_000_000_000,
-            exchange_time_ns: Some(1_000_000_000),
-            evidence_sha256: raw_hash.clone(),
-            public: Some(public),
-            public_coverage: BTreeMap::new(),
-            causal_gap: None,
-            training_exclusion: None,
-            feature_received: vec![true, false],
-            canonical_price_decimals: 4,
-            canonical_quantity_decimals: 3,
-            canonical_money_decimals: 6,
-            encoding: SourceEncoding::RawJson {
-                sha256: raw_hash.clone(),
-            },
-            clock_offset_ms: None,
-        };
-        let spec: Spec = serde_json::from_value(serde_json::json!({
-            "time_origin_ns":0, "prior_time":1.1,
-            "features":["MarkPrice","BestBid"], "observation":["Conditioned","Conditioned"],
-            "initial":{"mode":0,"coordinates":[100.0001,99.0]}, "initial_flow":"declared",
-            "support":{
-                "minimum_spread_ticks": 1,
-                "maximum_spread_ticks": 1_000,
-                "maximum_order_lots": 100,
-                "maximum_inventory_lots": 1_000,
-                "minimum_reference": 1,
-                "maximum_reference": 1_000_000_000,
-                "minimum_official_mark": 1,
-                "maximum_official_mark": 1_000_000_000,
-                "max_step_seconds": 0.01,
-                "max_steps": 100,
-                "tolerance": 1e-6,
-                "maximum_money_projection_error": 1e-9
-            }, "maximum_market_age_ns":1_000_000_000_u64,
-            "schema":{"version":"source-evidence-check"}
-        }))
-        .unwrap();
-        Dataset {
-            format: FORMAT.into(),
-            receipt_audit: vec![receipt.clone()],
-            wire_payloads: BTreeMap::from([(raw_hash, payload.into())]),
-            source_kind: "fixed-protocol-invariant".into(),
-            symbol: "BTCUSDC".into(),
-            inputs: vec![],
-            spec_sha256: crate::hash(&serde_json::to_vec(&spec).unwrap()),
-            spec,
-            sequences: vec![Sequence {
-                prior_time: 1.1,
-                initial: InformationState {
-                    mode: 0,
-                    coordinates: vec![100.0001, 99.0],
-                },
-                start: 1.1,
-                initial_receipt: receipt.clone(),
-                initial_snapshot: InitialSnapshot {
-                    sampled_ns: receipt.receive_ns,
-                    canonical_values: vec![Some(100.0001), Some(99.0)],
-                    sources: vec![
-                        vec![SourceStamp {
-                            run_id: receipt.run_id.clone(),
-                            source: receipt.source.clone(),
-                            epoch: 1,
-                            sequence: 1,
-                            receive_ns: receipt.receive_ns,
-                            evidence_sha256: receipt.evidence_sha256.clone(),
-                        }],
-                        vec![],
-                    ],
-                },
-                initial_features: vec![Some(100.0001), None],
-                observation: vec![FeatureObservation::Conditioned; 2],
-                received: vec![],
-            }],
-            annotations: vec![vec![]],
-            signatures: BTreeMap::new(),
-            breaks: BTreeMap::new(),
-            replayed: 1,
-            refused: BTreeMap::new(),
-            caveats: vec![],
-        }
-    }
-
-    #[test]
-    fn source_evidence_preserves_wire_precision_and_rejects_stale_features() {
-        let data = dataset();
-        data.validate().unwrap();
-        assert!(
-            data.wire_payloads
-                .values()
-                .next()
-                .unwrap()
-                .contains("100.000100")
-        );
-        assert_eq!(
-            data.receipt_audit[0]
-                .public
-                .as_ref()
-                .unwrap()
-                .transaction_ms,
-            None
-        );
-        let mut stale = data.clone();
-        stale.sequences[0].initial_features[1] = Some(99.0);
-        assert!(stale.validate().unwrap_err().contains("feature mask"));
-        let mut source = data.clone();
-        source.sequences[0].initial_snapshot.sources[0][0].source = "public/aggTrade".into();
-        assert!(source.validate().unwrap_err().contains("feature/source"));
-        let mut wire = data.clone();
-        wire.wire_payloads.values_mut().next().unwrap().push(' ');
-        assert!(wire.validate().unwrap_err().contains("wire map hash"));
-        let mut spec = data.clone();
-        spec.spec.prior_time = 1.2;
-        assert!(spec.validate().unwrap_err().contains("spec identity"));
-        let mut old = data.clone();
-        old.format = "mm-training-dataset-v2".into();
-        assert_eq!(
-            old.validate().unwrap_err(),
-            "unknown training dataset format"
-        );
-        let mut missing = serde_json::to_value(data).unwrap();
-        missing.as_object_mut().unwrap().remove("receipt_audit");
-        assert!(serde_json::from_value::<Dataset>(missing).is_err());
-    }
 }

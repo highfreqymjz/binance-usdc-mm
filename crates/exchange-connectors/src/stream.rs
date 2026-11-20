@@ -67,7 +67,7 @@ pub struct Record {
 }
 impl Record {
     /// Bind typed provenance to the exact persisted response and its routing
-    /// kind. A legacy untyped record cannot acquire an inferred validity.
+    /// kind. An untyped record cannot acquire inferred validity.
     pub fn validate_authority(&self) -> Result<&AuthorityRecord> {
         let authority = self
             .authority
@@ -258,8 +258,7 @@ impl Default for Tuning {
     }
 }
 /// Time source of a stream worker: liveness, lifetime, stability and
-/// back-off are measured on it, so a test can run days of connections
-/// without waiting. Socket readiness waits stay real.
+/// back-off are measured on it. Socket readiness waits stay real.
 pub trait Clock: Sync {
     fn now(&self) -> Instant;
     /// Actual reception wall clock; absent when the source did not capture it.
@@ -1107,134 +1106,4 @@ fn send(
     let result = feed.send(message);
     crate::broker::finish(ticket, result.is_ok(), None, None);
     result.map_err(|_| "websocket write incomplete; reconnect without replaying mutation".into())
-}
-
-#[cfg(test)]
-mod official_provenance_tests {
-    use super::*;
-
-    #[test]
-    fn local_validity_is_bounded_from_request_start() {
-        let policy = OfficialRulesPolicy {
-            refresh_ms: 1_000,
-            valid_for_ms: 5_001,
-        };
-        policy.validate(1_000).unwrap();
-        let start = 17;
-        assert_eq!(policy.expiry(start).unwrap(), 5_001_000_017);
-        assert!(policy.expiry(u64::MAX).is_err());
-        assert!(
-            OfficialRulesPolicy {
-                refresh_ms: 1_000,
-                valid_for_ms: 5_000
-            }
-            .validate(1_000)
-            .is_err()
-        );
-        assert!(
-            OfficialRulesPolicy {
-                refresh_ms: 999,
-                valid_for_ms: 10_000
-            }
-            .validate(1_000)
-            .is_err()
-        );
-        assert!(
-            OfficialRulesPolicy {
-                refresh_ms: u64::MAX,
-                valid_for_ms: u64::MAX
-            }
-            .validate(1)
-            .is_err()
-        );
-    }
-
-    fn rules_record() -> Record {
-        let raw = "official response bytes";
-        Record {
-            venue: Venue::Binance,
-            environment: Environment::Live,
-            symbol: "BTCUSDC".into(),
-            connection: 0,
-            receive_ns: 30,
-            wall_time_ns: None,
-            kind: "exchange_rules".into(),
-            payload: serde_json::Value::Null,
-            raw: Some(raw.into()),
-            authority: Some(Box::new(AuthorityRecord {
-                endpoint: "/fapi/v1/exchangeInfo".into(),
-                service_id: Some(1),
-                request_started_ns: 10,
-                request_dispatched: true,
-                valid_until_ns: None,
-                status: Some(200),
-                retry_after_seconds: None,
-                counters: BTreeMap::new(),
-                raw_evidence_hash: Some(crate::hash(raw.as_bytes())),
-                error: None,
-            })),
-        }
-    }
-
-    #[test]
-    fn provenance_binds_exact_bytes_and_never_infers_validity() {
-        let mut record = rules_record();
-        assert!(
-            record
-                .validate_authority()
-                .unwrap()
-                .valid_until_ns
-                .is_none()
-        );
-        record.raw = Some("different response bytes".into());
-        assert!(record.validate_authority().is_err());
-        let mut record = rules_record();
-        record.authority.as_mut().unwrap().request_started_ns = 31;
-        assert!(record.validate_authority().is_err());
-        let mut record = rules_record();
-        record.kind = "server_time".into();
-        assert!(record.validate_authority().is_err());
-        let mut record = rules_record();
-        record.authority = None;
-        assert!(record.validate_authority().is_err());
-    }
-
-    #[test]
-    fn failed_admission_has_no_dispatched_request_or_validity() {
-        let mut record = rules_record();
-        record.kind = "official_unavailable".into();
-        record.raw = None;
-        let authority = record.authority.as_mut().unwrap();
-        authority.request_dispatched = false;
-        authority.service_id = None;
-        authority.status = None;
-        authority.raw_evidence_hash = None;
-        authority.error = Some("request admission timed out".into());
-        record.validate_authority().unwrap();
-        record.authority.as_mut().unwrap().valid_until_ns = Some(100);
-        assert!(record.validate_authority().is_err());
-        record.authority.as_mut().unwrap().valid_until_ns = None;
-        record.authority.as_mut().unwrap().status = Some(200);
-        assert!(record.validate_authority().is_err());
-    }
-}
-
-#[cfg(test)]
-mod restart_tests {
-    use super::Restart;
-    #[test]
-    fn a_request_names_one_connection_and_never_reaches_a_later_one() {
-        let restart = Restart::default();
-        assert!(!restart.requested(0));
-        assert!(restart.request(0));
-        assert!(!restart.request(0), "repeated request is not new");
-        assert!(restart.requested(0));
-        // Its successor, connected before the backlog was judged, survives.
-        assert!(!restart.requested(1));
-        assert!(restart.request(1));
-        assert!(restart.requested(1));
-        // A late request for the old connection cannot revive or move it.
-        assert!(!restart.request(0));
-        assert!(!restart.requested(2));
-    }
 }

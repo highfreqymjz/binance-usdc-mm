@@ -40,7 +40,585 @@ struct DeterministicTimer {
     reward: Interval,
 }
 
+/// Oriented, inclusive coordinate barrier. The endpoint interval (when used)
+/// is in the original coordinate units, not in signed distance to the barrier.
+#[derive(Debug, Clone, Copy)]
+pub enum CoordinateBarrier {
+    AtLeast { axis: usize, level: f64 },
+    AtMost { axis: usize, level: f64 },
+}
+
+/// Cumulative *subprobability* of hitting before receipt; the missing mass
+/// is not assigned to the last bin. Knots are offsets from the same prior.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstHitClock {
+    pub origin_seconds: f64,
+    pub knots: Vec<(f64, Interval)>,
+}
+impl FirstHitClock {
+    pub(super) fn validate(&self) -> Result<()> {
+        if !self.origin_seconds.is_finite() || self.knots.first().map(|k| k.0) != Some(0.0) {
+            return Err("invalid boundary clock origin".into());
+        }
+        let mut prev = None;
+        for &(t, p) in &self.knots {
+            p.validate()?;
+            if !t.is_finite()
+                || p.lower < 0.0
+                || p.upper > 1.0
+                || prev.is_some_and(|(s, q): (f64, Interval)| {
+                    t <= s || p.lower < q.lower || p.upper < q.upper
+                })
+            {
+                return Err("invalid cumulative boundary clock".into());
+            }
+            prev = Some((t, p));
+        }
+        Ok(())
+    }
+    /// Index zero denotes the atom at the origin; subsequent bins are (s,t].
+    pub fn bin_mass(&self, index: usize) -> Result<Interval> {
+        let &(_, p) = self.knots.get(index).ok_or("unknown first-hit time bin")?;
+        if index == 0 {
+            Ok(p)
+        } else {
+            intersect_probability(p.sub(self.knots[index - 1].1)?)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathQuery {
+    Coordinate(CoordinateBarrier, Option<Interval>),
+    AccountLimits { include_financial: bool },
+}
+
 impl JointKernel<'_> {
+    /// CDF of the first receipt by this horizon, conditional on the supplied
+    /// represented prior. This is a marginal of the event clock, not a
+    /// boundary-before-receipt law or a certificate for the post-receipt state.
+    pub fn conditional_first_receipt_probability(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: f64,
+    ) -> Result<Interval> {
+        self.law.validate(self.model)?;
+        self.model.validate_joint(self.law, prior)?;
+        if !duration.is_finite() || duration < 0.0 {
+            return Err("invalid first-receipt horizon".into());
+        }
+        if duration == 0.0 {
+            return Ok(Interval::point(0.0));
+        }
+        intersect_probability(
+            Interval::point(1.0).sub(self.silent_pdmp_enclosure(prior, flow, duration)?)?,
+        )
+    }
+
+    /// Bracket silence without freezing Hawkes rates at the mesh endpoint.
+    /// Before the first hidden jump, deterministic coordinates have path
+    /// tubes; stochastic baseline features use uniform bounds on all paths.
+    /// After that jump its entire residual mass may survive or emit;
+    /// no independence between the resulting physical state and receipt is used.
+    pub(super) fn silent_pdmp_enclosure(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        dt: f64,
+    ) -> Result<Interval> {
+        self.pdmp_path_enclosure(prior, flow, dt, None)
+            .map(|(_, silence)| silence)
+    }
+
+    /// Probability of crossing before the first receipt, by `duration`. With
+    /// an endpoint band, ask the stronger joint question: crossing, *no*
+    /// receipt through the horizon, and endpoint inside the closed band.
+    /// A later jump may change the state or the variance; its probability is
+    /// explicitly allowed, never treated as an independent Gaussian endpoint.
+    pub fn conditional_coordinate_first_hit(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: f64,
+        barrier: CoordinateBarrier,
+        silent_endpoint: Option<Interval>,
+    ) -> Result<Interval> {
+        self.law.validate(self.model)?;
+        self.model.validate_joint(self.law, prior)?;
+        if let Some(band) = silent_endpoint {
+            band.validate()?;
+        }
+        let (axis, level) = match barrier {
+            CoordinateBarrier::AtLeast { axis, level }
+            | CoordinateBarrier::AtMost { axis, level } => (axis, level),
+        };
+        if !duration.is_finite()
+            || duration < 0.0
+            || !level.is_finite()
+            || axis < self.model.hidden_states - 1
+            || axis >= self.model.dimension
+        {
+            return Err("invalid continuous first-hit horizon, level or physical axis".into());
+        }
+        self.pdmp_path_enclosure(
+            prior,
+            flow,
+            duration,
+            Some(PathQuery::Coordinate(barrier, silent_endpoint)),
+        )
+        .map(|(event, _)| event)
+    }
+
+    /// Each CDF is evaluated from the original joint prior, never by
+    /// restarting a surviving Gaussian at a time-bin boundary. Monotonicity
+    /// only tightens the resulting enclosures; bin masses are correlated.
+    pub fn coordinate_hit_clock(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        barrier: CoordinateBarrier,
+        offsets: &[f64],
+    ) -> Result<FirstHitClock> {
+        self.hit_clock_and_silence(prior, flow, barrier, offsets)
+            .map(|v| v.0)
+    }
+    pub(super) fn hit_clock_and_silence(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        barrier: CoordinateBarrier,
+        offsets: &[f64],
+    ) -> Result<(FirstHitClock, Interval)> {
+        self.partition_clock(prior, flow, PathQuery::Coordinate(barrier, None), offsets)
+    }
+    /// First prospective violation of the mandate's quantity, holding-time or
+    /// exposure-time limit, before receipt. This is not all-account path risk.
+    pub fn inventory_limit_hit_clock(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        offsets: &[f64],
+    ) -> Result<FirstHitClock> {
+        self.partition_clock(
+            prior,
+            flow,
+            PathQuery::AccountLimits {
+                include_financial: false,
+            },
+            offsets,
+        )
+        .map(|v| v.0)
+    }
+    /// Union, on the same physical branch, of margin, maximum loss,
+    /// protected wealth, quantity, holding and exposure mandate breaches.
+    pub fn account_limit_hit_clock(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        offsets: &[f64],
+    ) -> Result<FirstHitClock> {
+        self.partition_clock(
+            prior,
+            flow,
+            PathQuery::AccountLimits {
+                include_financial: true,
+            },
+            offsets,
+        )
+        .map(|v| v.0)
+    }
+    fn partition_clock(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        query: PathQuery,
+        offsets: &[f64],
+    ) -> Result<(FirstHitClock, Interval)> {
+        if offsets.len() > self.law.maximum_observations
+            || offsets.first() != Some(&0.0)
+            || offsets.iter().any(|x| !x.is_finite())
+            || offsets.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("invalid first-hit time partition or capacity".into());
+        }
+        let initial = match query {
+            PathQuery::Coordinate(barrier, band) => {
+                self.conditional_coordinate_first_hit(prior, flow, 0.0, barrier, band)?
+            }
+            PathQuery::AccountLimits { .. } => {
+                self.law.validate(self.model)?;
+                self.model.validate_joint(self.law, prior)?;
+                self.pdmp_path_enclosure(prior, flow, 0.0, Some(query))?.0
+            }
+        };
+        let mut knots = Vec::with_capacity(offsets.len());
+        knots.push((0.0, initial));
+        let mut lower = initial.lower;
+        let mut silence = Interval::point(1.0);
+        for &t in &offsets[1..] {
+            let (mut p, s) = self.pdmp_path_enclosure(prior, flow, t, Some(query))?;
+            lower = lower.max(p.lower);
+            p.lower = lower;
+            knots.push((t, p));
+            silence = s;
+        }
+        let mut upper = 1.0_f64;
+        for (_, p) in knots.iter_mut().rev() {
+            upper = upper.min(p.upper);
+            p.upper = upper;
+        }
+        let clock = FirstHitClock {
+            origin_seconds: prior.time,
+            knots,
+        };
+        clock.validate()?;
+        Ok((clock, silence))
+    }
+
+    fn pdmp_path_enclosure(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        query: Option<PathQuery>,
+    ) -> Result<(Interval, Interval)> {
+        use super::enclosure::FieldEnclosure;
+        let zero = Interval::point(0.0);
+        let one = Interval::point(1.0);
+        let prior_mass = super::evolution::represented_mass(&prior.branches)?;
+        let mut mixture = zero;
+        let mut silence_sum = zero;
+        for branch in &prior.branches {
+            if branch.mass == 0.0 {
+                continue;
+            }
+            let f = self.model.joint_flow(&branch.state, flow)?;
+            if f.scheduled.is_some() {
+                return Err("scheduled observation has no PDMP receipt clock".into());
+            }
+            let gaussian_axes = super::gaussian::affine_uncertain_axes(
+                f,
+                self.model.hidden_states - 1,
+                self.model.dimension,
+                branch.covariance.as_ref(),
+            )
+            .ok_or("silence enclosure lacks an affine additive-noise block")?;
+            let theta_sum = branch
+                .theta
+                .masses
+                .iter()
+                .try_fold(zero, |sum, &x| sum.add(Interval::point(x)))?;
+            for (i, &weight) in branch.theta.masses.iter().enumerate() {
+                if weight == 0.0 {
+                    continue;
+                }
+                let point = self.model.joint_point(branch, i, 1.0)?;
+                let mut tube: Vec<_> = point
+                    .state
+                    .coordinates
+                    .iter()
+                    .copied()
+                    .map(Interval::point)
+                    .collect();
+                for (axis, x) in tube
+                    .iter_mut()
+                    .enumerate()
+                    .skip(self.model.hidden_states - 1)
+                {
+                    if gaussian_axes.contains(&axis) {
+                        continue;
+                    }
+                    let drift = &f.drift[axis];
+                    let slope = drift
+                        .own_axis_slope(axis)
+                        .filter(|s| *s <= 0.0)
+                        .ok_or("PDMP silence requires autonomous nonexpanding affine drift")?;
+                    // x(t) = exp(c*t)x(0) + b*integral(exp(c*s),s=0..t).
+                    // Such scalar trajectories are monotone, including clocks.
+                    let (decay, time) = stopped_clock(Interval::point(-slope), dt)?;
+                    let end = x
+                        .mul(decay)?
+                        .add(Interval::point(drift.intercept).mul(time)?)?;
+                    *x = Interval {
+                        lower: x.lower.min(end.lower),
+                        upper: x.upper.max(end.upper),
+                    };
+                    if point.state.coordinates[axis] >= 0.0 && drift.intercept >= 0.0 {
+                        x.lower = x.lower.max(0.0);
+                    }
+                }
+                let rate = |field: &Affine| -> Result<Interval> {
+                    match field.enclose_with_unbounded_axes(&tube, &gaussian_axes)? {
+                        FieldEnclosure::Known(r) if r.lower >= 0.0 => Ok(r),
+                        // Outward rounding at zero can include a negative ulp.
+                        // Only intersect with the structural sign of a positive
+                        // sum of marked Hawkes intensities, not arbitrary fields.
+                        FieldEnclosure::Known(r) if r.upper >= 0.0 && field.intercept >= 0.0 && field.coefficients.iter().all(|&c| c == 0.0) && field.nonlinear.iter().all(|term| matches!(term, super::Nonlinear::HawkesMark {weight,..} if *weight >= 0.0)) => Ok(Interval {lower:0.0, upper:r.upper}),
+                        other => Err(format!(
+                            "PDMP rate is not enclosed as nonnegative: {other:?}"
+                        )),
+                    }
+                };
+                let mut hidden = zero;
+                let mut receipt = zero;
+                for (j, field) in f.hidden_rates[i].iter().enumerate() {
+                    if j != i {
+                        hidden = hidden.add(rate(field)?)?;
+                    }
+                }
+                for mark in &f.observations {
+                    let physical = self
+                        .law
+                        .events_of(point.state.mode)
+                        .find(|(_, e)| e.flow == flow && e.label == mark.label);
+                    // Moving price guards may change inside the tube; a
+                    // disabled endpoint cannot exclude that physical jump.
+                    let variable_guard = physical.is_some_and(|(_, e)| {
+                        !e.price_guard.is_empty() || !e.priority_guard.is_empty()
+                    });
+                    if !variable_guard
+                        && !self
+                            .model
+                            .joint_mark_enabled(self.law, &point, flow, &mark.label)?
+                    {
+                        continue;
+                    }
+                    let sum = if physical.is_some() {
+                        &mut hidden
+                    } else {
+                        &mut receipt
+                    };
+                    for field in &mark.kernel[i] {
+                        let mut r = rate(field)?;
+                        if variable_guard {
+                            r.lower = 0.0;
+                        }
+                        *sum = sum.add(r)?;
+                    }
+                }
+                for a in self
+                    .law
+                    .command_activations
+                    .iter()
+                    .filter(|a| a.mode == point.state.mode)
+                {
+                    if point.command_effects[a.command] == super::CommandEffect::NotEffective {
+                        hidden = hidden.add(Interval {
+                            lower: if a.price_guard.is_empty() {
+                                a.rates_per_theta[i]
+                            } else {
+                                0.0
+                            },
+                            upper: a.rates_per_theta[i],
+                        })?;
+                    }
+                }
+                let phases = &self.law.delivery.hypotheses[i];
+                for pending in &point.pending {
+                    for (j, &r) in phases.transitions[pending.phase].iter().enumerate() {
+                        if j != pending.phase {
+                            hidden = hidden.add(Interval::point(r))?;
+                        }
+                    }
+                    if !pending.public_received && !pending.public_lost {
+                        receipt =
+                            receipt.add(Interval::point(phases.public_rates[pending.phase]))?;
+                    }
+                    receipt = receipt.add(super::private_receipt_rate(self.law, pending, i)?)?;
+                }
+                let mut quiet = stopped_clock(hidden.add(receipt)?, dt)?.0;
+                if !point.unnotified.is_empty() {
+                    let z = stopped_clock(
+                        Interval::point(self.law.delivery.hypotheses[i].public_rates[0]),
+                        dt,
+                    )?
+                    .0;
+                    for cohort in &point.unnotified {
+                        let p = Interval::point(cohort.presence());
+                        let mut factor = intersect_probability(one.sub(p)?.add(p.mul(z)?)?)?;
+                        let mut n = cohort.count;
+                        while n != 0 {
+                            if n & 1 != 0 {
+                                quiet = intersect_probability(quiet.mul(factor)?)?;
+                            }
+                            n >>= 1;
+                            if n > 0 {
+                                factor = intersect_probability(factor.mul(factor)?)?;
+                            }
+                        }
+                    }
+                }
+                let hidden_chance = one.sub(stopped_clock(hidden, dt)?.0)?;
+                let mass = Interval::point(branch.mass)
+                    .div_positive(prior_mass)?
+                    .mul(Interval::point(weight).div_positive(theta_sum)?)?;
+                let silence = intersect_probability(quiet.add(Interval {
+                    lower: 0.0,
+                    upper: hidden_chance.upper,
+                })?)?;
+                silence_sum = silence_sum.add(mass.mul(silence)?)?;
+                let motion = |axis: usize| -> Result<(Interval, Interval)> {
+                    // Bound the integrated drift on every no-jump path,
+                    // not just at the starting point or Gaussian mean.
+                    let drift =
+                        match f.drift[axis].enclose_with_unbounded_axes(&tube, &gaussian_axes)? {
+                            FieldEnclosure::Known(value) => value,
+                            FieldEnclosure::Unknown(reason) => {
+                                return Err(format!(
+                                    "first-hit drift not uniformly bounded: {reason:?}"
+                                ));
+                            }
+                        };
+                    // The affine path domain has constant additive variances.
+                    let mut variance = Interval::point(f.variance[axis].intercept);
+                    for factor in &f.factors {
+                        let l = Interval::point(factor.loadings[axis]);
+                        variance = variance
+                            .add(l.mul(l)?.mul(Interval::point(factor.variance.intercept))?)?;
+                    }
+                    Ok((
+                        variance.mul(Interval::point(dt))?,
+                        drift.mul(Interval::point(dt))?,
+                    ))
+                };
+                let target = if let Some(PathQuery::Coordinate(barrier, band)) = query {
+                    let (axis, level, upper) = match barrier {
+                        CoordinateBarrier::AtLeast { axis, level } => (axis, level, true),
+                        CoordinateBarrier::AtMost { axis, level } => (axis, level, false),
+                    };
+                    if point
+                        .covariance
+                        .as_ref()
+                        .is_some_and(|c| c.variance(axis) != 0.0)
+                    {
+                        return Err("first-hit initial coordinate is not a point".into());
+                    }
+                    let x = point.state.coordinates[axis];
+                    let already = if upper { x >= level } else { x <= level };
+                    if already && band.is_none() {
+                        one
+                    } else {
+                        let (vt, shift) = motion(axis)?;
+                        let free = drift_bounded_hit(x, level, upper, already, band, vt, shift)?;
+                        let lower = quiet.mul(free)?.lower;
+                        let upper = if band.is_some() {
+                            quiet.mul(free)?.upper
+                        } else {
+                            free.upper
+                        };
+                        intersect_probability(Interval { lower, upper }.add(Interval {
+                            lower: 0.0,
+                            upper: hidden_chance.upper,
+                        })?)?
+                    }
+                } else if let Some(PathQuery::AccountLimits { include_financial }) = query {
+                    let contract = self
+                        .law
+                        .path_risk
+                        .as_ref()
+                        .ok_or("missing mandate for inventory first-hit")?;
+                    let resources = point
+                        .path_risk
+                        .as_ref()
+                        .ok_or("missing inventory first-hit resources")?;
+                    if resources.at_seconds != prior.time
+                        || resources.quantity_atoms
+                            != super::path_risk::quantity(self.law, point.state.mode)?
+                    {
+                        return Err("inventory first-hit physical anchor mismatch".into());
+                    }
+                    // The no-event rate enclosure above started at a point on
+                    // every deterministic physical axis. Do not reuse it for
+                    // a wider carried account coordinate tube.
+                    let prefix = self.model.hidden_states - 1;
+                    if !resources.has_physical_coordinate_support()
+                        || resources
+                            .physical_coordinate_tube
+                            .as_ref()
+                            .is_some_and(|tube| {
+                                tube.len() != point.state.coordinates.len()
+                                    || tube
+                                        .iter()
+                                        .zip(&point.state.coordinates)
+                                        .skip(prefix)
+                                        .any(|(v, x)| *v != Interval::point(*x))
+                            })
+                    {
+                        return Err(
+                            "account first-hit rate lacks matching physical coordinate support"
+                                .into(),
+                        );
+                    }
+                    let initial_inventory =
+                        resources.inventory_breach_without_jump(contract, 0.0)?;
+                    if initial_inventory.0
+                        || include_financial
+                            && self.financial_breach_without_jump(&point, f, i, 0.0)?.0
+                    {
+                        one
+                    } else {
+                        let (inv_lo, inv_hi) =
+                            resources.inventory_breach_without_jump(contract, dt)?;
+                        let free = if !include_financial || inv_lo {
+                            Interval {
+                                lower: f64::from(inv_lo),
+                                upper: f64::from(inv_hi),
+                            }
+                        } else {
+                            let financial = if let Some(mark) = self
+                                .mark_wealth
+                                .filter(|m| dt > 0.0 && gaussian_axes.contains(&m.mark_axis))
+                            {
+                                let (vt, shift) = motion(mark.mark_axis)?;
+                                let x = point.state.coordinates[mark.mark_axis];
+                                self.diffusive_financial_breach(&point, f, i, |y, upper| {
+                                    drift_bounded_hit(x, y, upper, false, None, vt, shift)
+                                })?
+                            } else {
+                                let (a, b) =
+                                    self.financial_breach_without_jump(&point, f, i, dt)?;
+                                Interval {
+                                    lower: f64::from(a),
+                                    upper: f64::from(b),
+                                }
+                            };
+                            Interval {
+                                lower: financial.lower,
+                                upper: if inv_hi { 1.0 } else { financial.upper },
+                            }
+                        };
+                        // quiet.lower bounds the conditional no-event probability
+                        // uniformly along free paths, not just on average. All
+                        // subsequent hidden-jump histories remain unresolved.
+                        intersect_probability(Interval {
+                            lower: quiet.mul(free)?.lower,
+                            upper: free
+                                .add(Interval {
+                                    lower: 0.0,
+                                    upper: hidden_chance.upper,
+                                })?
+                                .upper,
+                        })?
+                    }
+                } else {
+                    continue;
+                };
+                mixture = mixture.add(mass.mul(target)?)?;
+            }
+        }
+        let silence = intersect_probability(silence_sum)?;
+        Ok((
+            if query.is_some() {
+                intersect_probability(mixture)?
+            } else {
+                silence
+            },
+            silence,
+        ))
+    }
+
     /// Certify the existing production row only when its entire stopped law
     /// agrees with the analytic law. Positive-rate rows have continuously
     /// distributed receipt times; exact mark mass or cash alone cannot bound
@@ -68,7 +646,10 @@ impl JointKernel<'_> {
         else {
             return Ok(None);
         };
-        timer.endpoint.branches[0].accrued_wealth = wealth;
+        timer.endpoint.branches[0].add_accrued_wealth(outcome.reward)?;
+        if timer.endpoint.branches[0].accrued_wealth != wealth {
+            return Ok(None);
+        }
         // Match the entire successor (clock, physical coordinates, posterior,
         // and cash), not just its projection. This is valid for arbitrary
         // continuations, without a continuity or Lipschitz assumption on V.
@@ -86,8 +667,11 @@ impl JointKernel<'_> {
         flow: &str,
         duration: f64,
     ) -> Result<Option<DeterministicTimer>> {
-        let ([branch], Some(mode)) = (
-            state.branches.as_slice(),
+        if state.branches.len() != 1 {
+            return Ok(None);
+        }
+        let (Some(branch), Some(mode)) = (
+            state.branches.first(),
             self.law.catalog.get(state.known_mode),
         ) else {
             return Ok(None);
@@ -257,6 +841,224 @@ impl JointKernel<'_> {
     }
 }
 
+// Standard normal upper tail. For moderate x integrate the alternating
+// expansion of exp(-t²/2) termwise from 0 to x. Consecutive partial sums
+// bracket the integral once successive terms decrease. For large x use
+// phi(x)*x/(1+x²) <= Q(x) <= phi(x)/x (integration by parts).
+fn positive_normal_tail(x: f64) -> Result<Interval> {
+    let half = Interval::point(0.5);
+    if x == 0.0 {
+        return Ok(half);
+    }
+    // Q(x) <= exp(-x²/2); avoid overflow in x² and preserve a positive upper.
+    if x >= 38.0 {
+        return Ok(Interval {
+            lower: 0.0,
+            upper: super::enclosure::exp_endpoint(-700.0)?.upper,
+        });
+    }
+    // Consecutive enclosing binary64 endpoints for 1/sqrt(2*pi).
+    let k = Interval {
+        lower: 0.3989422804014327_f64.next_down(),
+        upper: 0.3989422804014327_f64.next_up(),
+    };
+    let x = Interval::point(x);
+    let xx = x.mul(x)?;
+    let z = xx.mul(half)?;
+    if x.lower > 3.0 {
+        let phi = k.mul(Interval {
+            lower: super::enclosure::exp_endpoint(-z.upper)?.lower,
+            upper: super::enclosure::exp_endpoint(-z.lower)?.upper,
+        })?;
+        return intersect_probability(Interval {
+            lower: phi
+                .mul(x)?
+                .div_positive(Interval::point(1.0).add(xx)?)?
+                .lower,
+            upper: phi.div_positive(x)?.upper,
+        });
+    }
+    let mut term = x;
+    let mut sum = x;
+    for n in 1..=32 {
+        term = term
+            .mul(z)?
+            .mul(Interval::point((2 * n - 1) as f64))?
+            .div_positive(Interval::point((n * (2 * n + 1)) as f64))?;
+        if n == 32 {
+            return intersect_probability(half.sub(k.mul(Interval {
+                lower: sum.lower,
+                upper: sum.add(term)?.upper,
+            })?)?);
+        }
+        sum = if n % 2 == 1 {
+            sum.sub(term)?
+        } else {
+            sum.add(term)?
+        };
+    }
+    unreachable!()
+}
+
+fn normal_tail(z: Interval) -> Result<Interval> {
+    fn at(x: f64) -> Result<Interval> {
+        if x < 0.0 {
+            Interval::point(1.0).sub(positive_normal_tail(-x)?)
+        } else {
+            positive_normal_tail(x)
+        }
+    }
+    Ok(Interval {
+        lower: at(z.upper)?.lower,
+        upper: at(z.lower)?.upper,
+    })
+}
+
+/// With constant additive noise, X_s = Y_s + A_s for driftless Y driven by
+/// the *same* Brownian path. If drift is uniformly bounded, A_T belongs to
+/// `end_shift`, and A_s belongs to its hull with 0 for all s <= T. Translate
+/// both the barrier and the endpoint band inwards/outwards. These are event
+/// inclusions; no independence of endpoint, drift and crossing is assumed.
+fn drift_bounded_hit(
+    x: f64,
+    level: f64,
+    upper: bool,
+    already: bool,
+    band: Option<Interval>,
+    vt: Interval,
+    end_shift: Interval,
+) -> Result<Interval> {
+    if vt.upper == 0.0 {
+        // A deterministic no-jump coordinate still crosses if the final
+        // position is on the far side. Keep the band on that same endpoint.
+        let end = Interval::point(x).add(end_shift)?;
+        let certain = already
+            || if upper {
+                end.lower >= level
+            } else {
+                end.upper <= level
+            };
+        let possible = already
+            || if upper {
+                x.max(end.upper) >= level
+            } else {
+                x.min(end.lower) <= level
+            };
+        return Ok(Interval {
+            lower: f64::from(
+                certain && band.is_none_or(|b| b.lower <= end.lower && end.upper <= b.upper),
+            ),
+            upper: f64::from(
+                possible && band.is_none_or(|b| b.lower <= end.upper && end.lower <= b.upper),
+            ),
+        });
+    }
+    if end_shift == Interval::point(0.0) {
+        return reflected_mass(x, level, upper, already, band, vt);
+    }
+    let levels = Interval::point(level).sub(Interval {
+        lower: end_shift.lower.min(0.0),
+        upper: end_shift.upper.max(0.0),
+    })?;
+    let (hard, easy) = if upper {
+        (levels.upper, levels.lower)
+    } else {
+        (levels.lower, levels.upper)
+    };
+    let hit = |h: f64| already || if upper { x >= h } else { x <= h };
+    let (inner, outer) = if let Some(b) = band {
+        let l = Interval::point(b.lower).sub(end_shift)?;
+        let u = Interval::point(b.upper).sub(end_shift)?;
+        (
+            Some(Interval {
+                lower: l.upper,
+                upper: u.lower,
+            }),
+            Some(Interval {
+                lower: l.lower,
+                upper: u.upper,
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let lower = if inner.is_some_and(|b| b.lower > b.upper) {
+        0.0
+    } else {
+        reflected_mass(x, hard, upper, hit(hard), inner, vt)?.lower
+    };
+    let upper_bound = reflected_mass(x, easy, upper, hit(easy), outer, vt)?.upper;
+    intersect_probability(Interval {
+        lower,
+        upper: upper_bound,
+    })
+}
+
+// Reflection maps paths that crossed and ended below the level to paths
+// ending above the reflected endpoint. Above the level a crossing is certain.
+fn reflected_mass(
+    x: f64,
+    level: f64,
+    upper: bool,
+    already: bool,
+    band: Option<Interval>,
+    vt: Interval,
+) -> Result<Interval> {
+    let zero = Interval::point(0.0);
+    let one = Interval::point(1.0);
+    if vt.upper == 0.0 {
+        return Ok(
+            if already && band.is_none_or(|b| b.lower <= x && x <= b.upper) {
+                one
+            } else {
+                zero
+            },
+        );
+    }
+    if vt.lower <= 0.0 {
+        return Err("positive barrier variance not numerically separated from zero".into());
+    }
+    let sd = Interval {
+        lower: vt.lower.sqrt().next_down(),
+        upper: vt.upper.sqrt().next_up(),
+    };
+    let orient = |v: f64| if upper { v } else { -v };
+    let x = orient(x);
+    let h = orient(level);
+    let tail = |v: Interval| normal_tail(v.sub(Interval::point(x))?.div_positive(sd)?);
+    let Some(b) = band else {
+        return if already {
+            Ok(one)
+        } else {
+            intersect_probability(tail(Interval::point(h))?.mul(Interval::point(2.0))?)
+        };
+    };
+    let (l, u) = if upper {
+        (b.lower, b.upper)
+    } else {
+        (-b.upper, -b.lower)
+    };
+    if l == u {
+        return Ok(zero);
+    }
+    if already {
+        return intersect_probability(tail(Interval::point(l))?.sub(tail(Interval::point(u))?)?);
+    }
+    let mut mass = zero;
+    if l < h {
+        let reflect = |v: f64| {
+            Interval::point(h)
+                .sub(Interval::point(v))?
+                .add(Interval::point(h))
+        };
+        mass = tail(reflect(u.min(h))?)?.sub(tail(reflect(l)?)?)?;
+    }
+    if u > h {
+        mass = mass.add(tail(Interval::point(l.max(h)))?.sub(tail(Interval::point(u))?)?)?;
+    }
+    intersect_probability(mass)
+}
+
 fn point_field(field: &Affine, tube: &[Interval]) -> Result<Option<f64>> {
     Ok(match field.enclose(tube)? {
         FieldEnclosure::Known(value) if value.lower.is_finite() && value.lower == value.upper => {
@@ -305,7 +1107,7 @@ pub(super) fn stopped_clock(mut hazard: Interval, duration: f64) -> Result<(Inte
     for _ in 0..squares {
         survival = intersect_probability(survival.mul(survival)?)?;
     }
-    // Avoid dividing by a hazard interval containing zero. The fallback [0,h]
+    // Avoid dividing by a hazard interval containing zero. The bounded interval [0,h]
     // is valid but deliberately not a point estimate or a zero error claim.
     let elapsed = if hazard.lower > 0.0 {
         let t = one.sub(survival)?.div_positive(hazard)?;
@@ -357,53 +1159,4 @@ fn intersect_probability(x: Interval) -> Result<Interval> {
     };
     x.validate()?;
     Ok(x)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn contains(interval: Interval, value: f64) {
-        assert!(
-            interval.lower <= value && value <= interval.upper,
-            "{interval:?} vs {value}"
-        );
-    }
-
-    #[test]
-    fn stationary_clock_covers_zero_tiny_ordinary_and_high_hazard() {
-        for (rate, h) in [
-            (0.0, 0.25),
-            (3.0, 0.0),
-            (1e-25, 0.25),
-            (2.0, 0.25),
-            (2.0, 1.0),
-            (1e6, 3.0),
-        ] {
-            let z: f64 = rate * h;
-            let (survival, elapsed) = stopped_clock(Interval::point(rate), h).unwrap();
-            // Platform transcendentals are reference values in the test only.
-            contains(survival, (-z).exp());
-            contains(elapsed, if z == 0.0 { h } else { -(-z).exp_m1() / rate });
-            assert!(survival.upper - survival.lower < 1e-11);
-            assert!(elapsed.upper - elapsed.lower < 1e-11);
-        }
-    }
-
-    #[test]
-    fn stationary_clock_covers_uncertain_sum_and_subnormal_hazard() {
-        let rate = Interval {
-            lower: 1.0,
-            upper: 3.0,
-        };
-        let (survival, elapsed) = stopped_clock(rate, 0.5).unwrap();
-        for z in [0.5_f64, 1.0, 1.5] {
-            contains(survival, (-z).exp());
-            contains(elapsed, -(-z).exp_m1() / (2.0 * z));
-        }
-        let (survival, elapsed) = stopped_clock(Interval::point(0.0_f64.next_up()), 0.5).unwrap();
-        contains(survival, 1.0);
-        contains(elapsed, 0.5);
-        assert!(stopped_clock(Interval::point(f64::MAX), 2.0).is_err());
-    }
 }

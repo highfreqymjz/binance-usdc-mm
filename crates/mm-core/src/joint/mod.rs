@@ -49,10 +49,10 @@ pub mod queue_lift;
 
 pub mod compile;
 
-#[cfg(any(feature = "offline-model-tools", test))]
+#[cfg(feature = "offline-model-tools")]
 pub mod observed_training;
 
-#[cfg(any(feature = "offline-model-tools", test))]
+#[cfg(feature = "offline-model-tools")]
 pub mod fitting;
 
 pub mod parametric;

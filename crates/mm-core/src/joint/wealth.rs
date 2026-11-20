@@ -482,20 +482,13 @@ pub fn enclose_deterministic_path(
             if initial.contract_sha256 != contract.fingerprint()? {
                 return Err("deterministic path contract does not match initial resources".into());
             }
-            let signed_atoms_per_tick = i128::from(initial.quantity_atoms)
-                .checked_mul(i128::from(law.price_atoms_per_tick))
-                .and_then(|v| v.checked_mul(law.notional_multiplier))
-                .ok_or("isolated margin mark PnL scale overflow")?;
-            let signed_value_per_tick = contract.money_interval(signed_atoms_per_tick)?;
-            let start_mark = start[mark.mark_axis];
             let buffer = |marks| {
-                law.segment_margin(
+                law.mark_only_margin(
                     contract,
                     initial.quantity_atoms,
                     margin,
-                    start_mark,
+                    start[mark.mark_axis],
                     marks,
-                    mul_interval(signed_value_per_tick, sub_interval(marks, start_mark)?)?,
                 )
             };
             (

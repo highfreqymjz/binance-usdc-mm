@@ -9,9 +9,6 @@ serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtri
 sha2 = "0.10"
 imbl = { version = "7", features = ["serde"] }
 
-[dev-dependencies]
-tempfile = "3"
-
 [features]
 default = ["offline-model-tools"]
 offline-model-tools = []

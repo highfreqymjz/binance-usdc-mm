@@ -179,8 +179,6 @@ pub mod wal_bench;
 #[cfg(feature = "offline-tools")]
 pub mod action_evidence;
 #[cfg(feature = "offline-tools")]
-pub mod binance_recording;
-#[cfg(feature = "offline-tools")]
 pub mod evidence_report;
 /// Out-of-time prequential diagnostic comparison of two model lineages on the
 /// same real observations.

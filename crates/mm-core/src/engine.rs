@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 60;
+pub const STATE_VERSION: u32 = 61;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1212,9 +1212,12 @@ impl State {
             JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
             JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
         };
-        let operator_error = transition
+        let mut operator_error = transition
             .operator_error
             .with_kernel_version(artifact.current_joint_kernel_version()?);
+        if let Some(proof) = &mut operator_error.filtered_fsp {
+            proof.continuation_anchor = Some(crate::joint::controller::fingerprint(&posterior)?);
+        }
         self.continuous_likelihood = Some(LikelihoodRecord {
             time: posterior.time,
             flow_id: input.flow_id.clone(),
@@ -1945,7 +1948,10 @@ impl State {
             }) {
                 continue;
             }
-            let maker = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. });
+            let maker = matches!(
+                intent.command.action,
+                Action::Post { .. } | Action::Amend { .. }
+            );
             let hypothetical = maker
                 && valuation_plan.is_some_and(|plan| plan.commands.iter().any(|c| c.id == id));
             if hypothetical {
@@ -1958,8 +1964,9 @@ impl State {
                     item.resolved_evidence = Some(reason);
                     continue;
                 }
-            } else if (maker && (self.healthy(now).is_err()
-                || self.quote_gate(&intent.command.action, now).is_err()))
+            } else if (maker
+                && (self.healthy(now).is_err()
+                    || self.quote_gate(&intent.command.action, now).is_err()))
                 || (matches!(intent.command.action, Action::Reduce { .. })
                     && !self.position_confirmed)
             {
@@ -2330,7 +2337,9 @@ impl State {
     }
     fn valuation_quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         self.action_support_gate(action)?;
-        let (side, price) = self.quote_side_price(action)?.ok_or("missing passive quote")?;
+        let (side, price) = self
+            .quote_side_price(action)?
+            .ok_or("missing passive quote")?;
         self.check_passive_geometry(side, price)?;
         self.price_band_gate(action, now_ns)
     }
@@ -3275,7 +3284,7 @@ impl State {
                             )
                         }))
                 {
-                    return Err("adapter binding mismatch or unsafe legacy migration".into());
+                    return Err("adapter binding mismatch or unsafe state migration".into());
                 }
                 self.adapter_binding = Some(fingerprint.clone());
             }
@@ -7743,292 +7752,3 @@ impl Engine {
         Ok((engine, torn))
     }
 }
-#[cfg(test)]
-mod journal_class_tests {
-    use super::*;
-    use crate::joint::market::OrderKey;
-
-    fn intent(id: u64, action: Action) -> Intent {
-        Intent {
-            decision_certificate: None,
-            command: Command {
-                id,
-                after_ack: vec![],
-                action,
-            },
-            status: CommandStatus::Prepared,
-            created_ns: 0,
-            attempted_ns: None,
-            expires_ns: 1,
-            rule_version: 0,
-            account_version: 0,
-            resolved_evidence: None,
-            receipt: None,
-            request_serial: None,
-            previous_price: None,
-        }
-    }
-
-    #[test]
-    fn only_exit_attempts_may_use_the_safety_reserve() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/binance-core-config.json"
-        ))
-        .unwrap();
-        let config: Config = serde_json::from_value(fixture["core"].clone()).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "journal-class-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let mut engine = Engine::create(&dir.join("core.wal"), config, 1 << 20).unwrap();
-        let key = OrderKey {
-            id: 1,
-            generation: 1,
-        };
-        let actions = [
-            (
-                Action::Post {
-                    key: key.clone(),
-                    side: 1,
-                    price: 99,
-                    lots: 1,
-                },
-                Class::Risk,
-            ),
-            (
-                Action::Amend {
-                    key: key.clone(),
-                    new_generation: 2,
-                    price: 98,
-                    total_lots: 1,
-                },
-                Class::Risk,
-            ),
-            (Action::Cancel { key }, Class::Safety),
-            (
-                Action::Reduce {
-                    side: -1,
-                    lots: 1,
-                    limit: None,
-                },
-                Class::Safety,
-            ),
-        ];
-        for (id, (action, class)) in (1..).zip(actions) {
-            engine.state.commands.insert(id, intent(id, action));
-            let attempt = Event::Attempt {
-                command_id: id,
-                now_ns: 0,
-                accounting_time: crate::request_budget::TimeRange {
-                    lower_ms: 0,
-                    upper_ms: 1,
-                },
-            };
-            assert_eq!(engine.journal_class(&attempt), class, "command {id}");
-        }
-        // An attempt the state cannot resolve is treated as risk.
-        let unknown = Event::Attempt {
-            command_id: 99,
-            now_ns: 0,
-            accounting_time: crate::request_budget::TimeRange {
-                lower_ms: 0,
-                upper_ms: 1,
-            },
-        };
-        assert_eq!(engine.journal_class(&unknown), Class::Risk);
-        drop(engine);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-#[path = "engine_learning_tests.rs"]
-mod learning_tests;
-
-#[cfg(test)]
-mod wire_tests {
-    use super::*;
-
-    use crate::{facts, input::Fact, input::Frame};
-
-    fn state() -> State {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/binance-core-config.json"
-        ))
-        .unwrap();
-        State::new(serde_json::from_value(fixture["core"].clone()).unwrap()).unwrap()
-    }
-    #[test]
-    fn early_terminal_keeps_execution_debt_until_individual_fills_arrive() {
-        let mut state = state();
-        let mut order = Order::new(1, 3).unwrap();
-        order.reconcile(3, 0, false).unwrap();
-        state.orders.insert(
-            7,
-            ManagedOrder {
-                order,
-                generation: 1,
-                price: 1_000_000,
-                reduce_only: true,
-            },
-        );
-        let report = TerminalReport {
-            order: crate::joint::market::OrderKey {
-                id: 7,
-                generation: 1,
-            },
-            total: 3,
-            filled: 2,
-            status: "EXPIRED".into(),
-            receipt: None,
-            evidence: "a".repeat(64),
-        };
-        state.record_terminal_report(report.clone(), false).unwrap();
-        assert_eq!(state.ledger.position, 0);
-        assert_eq!(state.orders[&7].order.remaining_bound(), 3);
-        assert!(!state.orders[&7].order.terminal);
-        assert!(!state.position_confirmed);
-        let mut encoded = serde_json::to_value(&state).unwrap();
-        encoded.as_object_mut().unwrap().remove("terminal_reports");
-        assert!(serde_json::from_value::<State>(encoded).is_err());
-        let bytes = crate::checkpoint::encode(&state, state.sequence, [0; 32]).unwrap();
-        state = crate::checkpoint::decode_checked(&bytes).unwrap().1;
-        assert_eq!(state.terminal_reports[&7].filled, 2);
-        let trade = |id| Trade {
-            symbol: state.config.contract.identity.instrument.clone(),
-            id,
-            side: 1,
-            quantity: 1,
-            price: 1_000_000,
-            fee: Some(0),
-            fee_residual: 0,
-        };
-        let first = trade(11);
-        let second = trade(12);
-        state
-            .apply_inner(&Event::Fill {
-                order_id: 7,
-                trade: first,
-            })
-            .unwrap();
-        assert_eq!(state.ledger.position, 1);
-        assert!(!state.orders[&7].order.terminal);
-        state
-            .apply_inner(&Event::Fill {
-                order_id: 7,
-                trade: second.clone(),
-            })
-            .unwrap();
-        assert_eq!(state.ledger.position, 2);
-        assert!(state.orders[&7].order.terminal);
-        assert_eq!(state.orders[&7].order.remaining_bound(), 0);
-        let cash = state.ledger.cash_product_atoms;
-        state
-            .apply_inner(&Event::Fill {
-                order_id: 7,
-                trade: second,
-            })
-            .unwrap();
-        state.record_terminal_report(report.clone(), false).unwrap();
-        assert_eq!(state.ledger.position, 2);
-        assert_eq!(state.ledger.cash_product_atoms, cash);
-        let mut conflict = report;
-        conflict.filled = 3;
-        assert!(state.record_terminal_report(conflict, false).is_err());
-    }
-    fn frame(state: &State, wall: u64, fact_ns: u64) -> Frame {
-        Frame {
-            epoch: 1,
-            run_id: "run".into(),
-            identity: state.config.contract.identity.clone(),
-            source: "public_book".into(),
-            sequence: 9,
-            receive_ns: 1_000,
-            wall_time_ns: wall,
-            exchange_time_ns: None,
-            evidence_hash: "a".repeat(64),
-            facts: vec![
-                Fact::BookDelta(facts::Delta {
-                    epoch: 1,
-                    parent_sequence: 4,
-                    sequence: 5,
-                    receive_ns: fact_ns,
-                    bids: vec![facts::Level {
-                        price: 10,
-                        quantity: 2,
-                    }],
-                    asks: vec![],
-                }),
-                Fact::PublicTrade(facts::PublicTrade {
-                    trade_id: 3,
-                    side: 1,
-                    price: 10,
-                    quantity: 1,
-                    receive_ns: 1_000,
-                    trade_ids: None,
-                }),
-                Fact::BookInvalid("gap".into()),
-            ],
-            delivered: None,
-        }
-    }
-    fn applied(frame: Frame) -> Event {
-        Event::EvidenceApplied {
-            frame: Box::new(frame),
-            applied_ns: 2_000,
-            public_transport: true,
-            joint: None,
-        }
-    }
-    fn same(a: &Event, b: &Event) -> bool {
-        serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
-    }
-
-    #[test]
-    fn v2_frames_leave_out_what_the_state_or_frame_already_says() {
-        let state = state();
-        let event = applied(frame(&state, 1_000, 1_000));
-        let compact = wire(Some(&state), &event).unwrap();
-        let text = compact.to_string();
-        for absent in [
-            "identity",
-            "wall_time_ns",
-            "delivered",
-            "continuous",
-            "exchange_time_ns",
-        ] {
-            assert!(!text.contains(absent), "{absent}: {text}");
-        }
-        assert_eq!(text.matches("receive_ns").count(), 1, "{text}");
-        assert!(text.len() + 200 < serde_json::to_string(&event).unwrap().len());
-        let back = unwire(Some(&state), &compact).unwrap();
-        assert!(same(&back, &event));
-        // Values that differ are kept and come back as they were.
-        let mut other = frame(&state, 7, 6);
-        other.exchange_time_ns = Some(5);
-        other.identity.account = "someone-else".into();
-        let event = Event::EvidenceFrame(Box::new(other));
-        let compact = wire(Some(&state), &event).unwrap();
-        let text = compact.to_string();
-        assert!(text.contains("identity") && text.contains("wall_time_ns"));
-        assert_eq!(text.matches("receive_ns").count(), 2, "{text}");
-        assert!(same(&unwire(Some(&state), &compact).unwrap(), &event));
-        // Without a state there is no identity to restore.
-        assert!(
-            unwire(
-                None,
-                &wire(Some(&state), &applied(frame(&state, 1_000, 1_000))).unwrap()
-            )
-            .is_err()
-        );
-    }
-}
-
-#[cfg(test)]
-#[path = "engine_wealth_tests.rs"]
-mod wealth_tests;

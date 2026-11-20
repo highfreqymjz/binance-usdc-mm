@@ -5,7 +5,7 @@
 同一冻结版本记录 Proposal 样本、ComputeDeadline、P99.9、Peak RSS 与 backlog。区分域内缺证、域外拒绝和有证经济等待。无发送 Shadow 不授予 Real 权限，也不能替代真实自身成交统计。见[验收合同](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。
 
 - 冻结源码 SHA、目标 Linux ELF/manifest、Release/Model/K/Value/T/g、Raw→Canonical source、真实账户规则/fee/request 间隔及硬无发送 Shadow 配置；在独立目录部署，绝不直接拿旧 State/WAL schema 当已迁移。
-- Shadow 必须真正使用完整市场/联合后验/QVI/错误资格路径，保留 Shadow 无发送硬约束；没有 Release 的只读 Recorder 数据不能填完整 Receive→Proposal。
+- Shadow 必须真正使用完整市场/联合后验/QVI/错误资格路径，保留 Shadow 无发送硬约束；Receive→Proposal 证据必须来自完整 Shadow。
 - 每次运行记录真实 Binance 源覆盖/有效期、Hawkes/过滤数、QVI 决策数/秒、Proposal 数、真实 Send/Fill 数（在 Shadow 应为零）、ComputeDeadline、根部 g 处置求解次数、P99.9/RSS/backlog、Unknown 分类和保护状态。目标 300Hz 是轻量决策研究目标；不得用 300 次发送代替该指标。
 - 当启用/改变服务器时间或请求额度相关代码，至少核实 source-clock uncertainty 与 driver/RequestBudget 使用一致的保守窗口，所有 Safety 预算/权限和实时重核仍有效；未知只使增加风险失败，不使保护性核账/撤单被禁止。
 - 所有普通 Real 必须先具备数值/统计/同策略路径风险/完整 g/真实账户许可和独立用户授权；普通新风险诊断 gate 不得修改为硬编码放行。未执行/无目标机时明确 `NotVerified`；不启动 CI/模拟 PnL/未获准真实发送。
@@ -17,11 +17,10 @@ cargo build --locked --release -p exchange-connectors
 BIN=target/release/exchange-connectors
 
 $BIN --venue binance --environment live --symbol BTCUSDC query instruments --state-dir /tmp/mm-public
-$BIN --venue binance --environment live --symbol BTCUSDC capture --seconds 5 --output /tmp/mm-public.ndjson --state-dir /tmp/mm-public
 $BIN --venue binance --environment live --symbol BTCUSDC shadow --config /absolute/config.json
 ~~~
 
-BTCUSDC 仅示例；实际地区、账户和产品权限分别确认，451/403 不绕过。capture 只保存原始公开证据，不赋予规则/账户/模型资格。完整 Shadow 通过 canonical 请求账获取真实规则、时间、市场来源和运行状态。
+BTCUSDC 仅示例；实际地区、账户和产品权限分别确认，451/403 不绕过。完整 Shadow 通过 canonical 请求账获取真实规则、时间、市场来源和运行状态。
 
 Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送能力。没有 model_release_file 时只做真实公开采集，报告 ModelUnavailable，没有 Proposal；不会自动启用简化报价策略。有文件与 SHA 也必须通过 ModelRelease::admit，不能用“诊断”绕过风险模型准入。公共样本和 Shadow 候选不是自身 Fill 或动作因果训练证据。
 
@@ -95,7 +94,7 @@ JointExitContract 在同 K 下选择固定可观察 g。dispose_until=Tg 是有�
 - ReplaceObservedModel 从保留因果历史以新模型亲自重滤，再验证当前状态及原 T/g 后原子替换。待发普通风险命令必须先按原决策完成或撤回；现有订单/UNKNOWN、已用资源及观察身份必须迁移相容。无法相容则拒绝，保护职责继续。
 - 不能改 checkpoint/release 的版本号、删 WAL、清 prior 或等待固定 warmup 来获得资格。旧 schema 原始证据保留；完整历史重过滤或严格有界迁移有依据后才处理升级。
 
-源码审查基线 4c17feb 中，`engine.rs::STATE_VERSION=27`、Joint law schema 检查为 4、builder 标识为 v13；其余 Release/Action Evidence schema 必须在部署前从同一版本的源码及不可变 Release 核对，不能仅依靠历史 Markdown 数字，同版本 fixture 由当前 State 真实编码/解码及摘要核验；最终操作前须确认二进制/fixture/制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
+源码审查基线 4c17feb 中，`engine.rs::STATE_VERSION=27`、Joint law schema 检查为 4、builder 标识为 v13；其余 Release/Action Evidence schema 必须在部署前从同一版本的源码及不可变 Release 核对，不能仅依靠历史 Markdown 数字，同版本 State 由当前源码真实编码/解码并核对摘要；最终操作前须确认二进制、源码合同和制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。
 
 模型故障、源缺口、未知历史、OutOfDomain、ComputeDeadline、AuthorizationDenied、EconomicWait 和 ProtectiveActionRequired 分别记录；不能把零新单统称无机会。更换文件、配置或重连不会自动清除 ModelFault。
 

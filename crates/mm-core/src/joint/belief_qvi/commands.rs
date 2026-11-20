@@ -984,7 +984,10 @@ impl JointBranch {
                     || known_action.reset.shift[axis] != -(count as f64)
                     || coupled
                 {
-                    return Err("common command reset must debit exactly one request unit per command".into());
+                    return Err(
+                        "common command reset must debit exactly one request unit per command"
+                            .into(),
+                    );
                 }
             } else if !price_axes.contains(&axis)
                 && (known_action.reset.scale[axis] != 1.0

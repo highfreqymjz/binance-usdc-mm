@@ -152,7 +152,7 @@ enum Mode {
         #[arg(long, value_enum, default_value = "strict")]
         tail_policy: TailPolicy,
     },
-    /// Offline: run a real evidence WAL or a Binance recording through the
+    /// Offline: run a real evidence WAL through the
     /// production Session and export observed feature sequences.
     #[cfg(feature = "offline-tools")]
     ExportTraining {
@@ -160,12 +160,8 @@ enum Mode {
         service: PathBuf,
         #[arg(long)]
         spec: PathBuf,
-        #[arg(long, conflicts_with = "l2", required_unless_present = "l2")]
-        evidence_wal: Option<PathBuf>,
         #[arg(long)]
-        l2: Option<PathBuf>,
-        #[arg(long, requires = "l2")]
-        market: Option<PathBuf>,
+        evidence_wal: PathBuf,
         #[arg(long)]
         output: PathBuf,
         #[arg(long)]
@@ -305,22 +301,6 @@ enum Mode {
         confirm_halt: String,
         #[arg(long)]
         note: String,
-    },
-    /// Collect bounded raw public or private WebSocket evidence, with bounded reconnects.
-    /// This recorder provides no official rules/time authority or decision qualification;
-    /// use Shadow/Real with its canonical request broker for those official reads.
-    Capture {
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value_t = 60)]
-        seconds: u64,
-        #[arg(long, default_value_t = 3)]
-        reconnects: u32,
-        #[arg(long)]
-        private: bool,
-        /// Directory checked for, and receiving, compliance_halt.json.
-        #[arg(long, default_value = ".")]
-        state_dir: PathBuf,
     },
     /// Offline and read-only: verify a core WAL's hash chain and every
     /// checkpoint beside it, and print a JSON report. Exits non-zero when the
@@ -753,8 +733,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             service,
             spec,
             evidence_wal,
-            l2,
-            market,
             output,
             scratch,
             maximum_records,
@@ -762,9 +740,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             &cli,
             service,
             spec,
-            evidence_wal.as_ref(),
-            l2.as_ref(),
-            market.as_ref(),
+            evidence_wal,
             output,
             scratch,
             *maximum_records,
@@ -1104,16 +1080,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Mode::Capture {
-            output,
-            seconds,
-            reconnects,
-            private,
-            state_dir,
-        } => {
-            exchange_connectors::network::arm(state_dir)?;
-            capture(&cli, output, *seconds, *reconnects, *private)
-        }
         Mode::ClearComplianceHalt { state_dir, sha256 } => {
             let archive = exchange_connectors::network::clear_halt(state_dir, sha256)?;
             write_json(
@@ -1295,18 +1261,12 @@ fn export_training(
     cli: &Cli,
     service_path: &PathBuf,
     spec: &PathBuf,
-    evidence_wal: Option<&PathBuf>,
-    l2: Option<&PathBuf>,
-    market: Option<&PathBuf>,
+    evidence_wal: &PathBuf,
     output: &PathBuf,
     scratch: &PathBuf,
     maximum_records: Option<u64>,
 ) -> Result<()> {
-    use exchange_connectors::{
-        execution::Binding,
-        training_export::{self, Hashed},
-    };
-    use std::io::{BufReader, Read};
+    use exchange_connectors::{execution::Binding, training_export};
     let value: serde_json::Value =
         serde_json::from_slice(&read_bounded(service_path, cli.maximum_bytes)?)
             .map_err(|e| format!("{}: {e}", service_path.display()))?;
@@ -1322,46 +1282,13 @@ fn export_training(
         serde_json::from_slice(&read_bounded(spec, cli.maximum_bytes)?)
             .map_err(|e| format!("{}: {e}", spec.display()))?;
     let mut exporter = training_export::Exporter::new(binding, core, spec, scratch)?;
-    let (kind, inputs) = if let Some(wal) = evidence_wal {
-        let inputs = training_export::replay_evidence_wal(
-            &mut exporter,
-            wal,
-            cli.maximum_bytes,
-            maximum_records,
-        )?;
-        ("evidence_wal", inputs)
-    } else {
-        let l2 = l2.ok_or("--l2 or --evidence-wal required")?;
-        let market = market.ok_or("a Binance recording needs --market")?;
-        let public_input: Box<dyn Read> = if l2.as_os_str() == "-" {
-            Box::new(std::io::stdin())
-        } else {
-            Box::new(std::fs::File::open(l2).map_err(|e| format!("{}: {e}", l2.display()))?)
-        };
-        let mut public = Hashed::new(public_input);
-        let mut other = Hashed::new(
-            std::fs::File::open(market).map_err(|e| format!("{}: {e}", market.display()))?,
-        );
-        let replay = training_export::replay_binance(
-            &mut exporter,
-            BufReader::with_capacity(1 << 20, &mut public),
-            BufReader::with_capacity(1 << 20, &mut other),
-            &symbol,
-            maximum_records,
-        )?;
-        eprintln!(
-            "{}",
-            serde_json::to_string(&replay).map_err(|e| e.to_string())?
-        );
-        (
-            "binance_l2_recording",
-            vec![
-                public.finish(&l2.display().to_string()),
-                other.finish(&market.display().to_string()),
-            ],
-        )
-    };
-    let dataset = exporter.finish(kind, &symbol, inputs)?;
+    let inputs = training_export::replay_evidence_wal(
+        &mut exporter,
+        evidence_wal,
+        cli.maximum_bytes,
+        maximum_records,
+    )?;
+    let dataset = exporter.finish("evidence_wal", &symbol, inputs)?;
     let bytes = serde_json::to_vec(&dataset).map_err(|e| e.to_string())?;
     let mut file = create(output)?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -1439,36 +1366,4 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
         status.snapshot_ns, status.stale_ms
     );
     println!("------------------------------------------------------------");
-}
-
-fn capture(cli: &Cli, path: &PathBuf, seconds: u64, reconnects: u32, private: bool) -> Result<()> {
-    if seconds == 0 {
-        return Err("capture duration must be positive".into());
-    }
-    let mut out = create(path)?;
-    // Raw capture has no canonical request ledger. Official rules/time reads
-    // belong to the daemon's separate budgeted worker, never a brokerless REST
-    // fallback here. Capture output alone cannot qualify a trading decision.
-    exchange_connectors::stream::run(
-        exchange_connectors::stream::Options {
-            broker: None,
-            gate: None,
-            venue: cli.venue,
-            environment: cli.environment,
-            symbol: cli.symbol.clone(),
-            timeout_ms: cli.timeout_ms,
-            maximum_bytes: cli.maximum_bytes,
-            duration: Some(Duration::from_secs(seconds)),
-            reconnects,
-            private,
-            origin: Instant::now(),
-            base_ns: 0,
-            restart: Default::default(),
-            overload: Default::default(),
-            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            tuning: Default::default(),
-            inflight: None,
-        },
-        |record| write_json(&mut out, &record),
-    )
 }

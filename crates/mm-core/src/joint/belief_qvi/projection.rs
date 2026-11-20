@@ -5,9 +5,120 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v12-cme-transition-error";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v5-conditional-pgf";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
+
+/// The evidence reference measure determines the units of every weight.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum FspEvidence {
+    Silence,
+    Mark {
+        label: String,
+        conditional_intensity: Interval,
+    },
+}
+
+/// Unnormalized joint endpoint weights for the surviving FSP paths, relative
+/// to this leg's input. Silence weights are masses; marked weights are time
+/// densities. Escaped paths can return to a listed state and are counted once.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilteredFspEnclosure {
+    pub evidence: FspEvidence,
+    /// Set by the engine after committing the matching canonical projection.
+    pub(crate) continuation_anchor: Option<String>,
+    pub normalizer: Interval,
+    /// Unnormalized absolute wealth and delivery-slot moments on omitted paths.
+    pub omitted_abs_wealth: Option<f64>,
+    pub omitted_delivery_slots: Option<f64>,
+    pub retained: Vec<cme_fsp::ConditionalCmeState>,
+    pub omitted_weight: Interval,
+}
+impl FilteredFspEnclosure {
+    /// Conditional probability of a measurable set of Markov sufficient states.
+    /// Unknown destinations of omitted paths contribute at most once.
+    pub fn probability_of(
+        &self,
+        mut contains: impl FnMut(&cme_fsp::ConditionalCmeState) -> bool,
+    ) -> Result<Interval> {
+        let mut selected = Interval {
+            lower: 0.0,
+            upper: self.omitted_weight.upper,
+        };
+        for atom in &self.retained {
+            if contains(atom) {
+                selected = selected.add(atom.mass)?;
+            }
+        }
+        let mut p = selected.div_positive(self.normalizer)?;
+        p.upper = p.upper.min(1.0);
+        p.lower = p.lower.max(0.0);
+        p.validate()?;
+        Ok(p)
+    }
+    /// First moment of accrued wealth for this very same filtered law. This
+    /// does not bound a quantile, an exit payoff or a future feedback policy.
+    pub fn accrued_wealth_interval(&self) -> Result<Option<Interval>> {
+        let Some(tail) = self.omitted_abs_wealth else {
+            return Ok(None);
+        };
+        let value = self.retained.iter().try_fold(
+            Interval {
+                lower: -tail,
+                upper: tail,
+            },
+            |sum, atom| sum.add(atom.mass.mul(atom.accrued_wealth_bounds)?),
+        )?;
+        Ok(Some(value.div_positive(self.normalizer)?))
+    }
+    pub(super) fn validate(&self) -> Result<()> {
+        self.normalizer.validate()?;
+        match &self.evidence {
+            FspEvidence::Mark {
+                label,
+                conditional_intensity,
+            } => {
+                conditional_intensity.validate()?;
+                if label.is_empty() || conditional_intensity.lower <= 0.0 {
+                    return Err("invalid marked FSP intensity".into());
+                }
+            }
+            FspEvidence::Silence
+                if self.normalizer.upper > 1.0 || self.omitted_weight.upper > 1.0 =>
+            {
+                return Err("invalid FSP survival mass".into());
+            }
+            FspEvidence::Silence => (),
+        }
+        if [self.omitted_abs_wealth, self.omitted_delivery_slots]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err("invalid omitted FSP moment".into());
+        }
+        self.omitted_weight.validate()?;
+        if self.normalizer.lower <= 0.0
+            || self.omitted_weight.lower != 0.0
+            || self.retained.is_empty()
+        {
+            return Err("invalid marked posterior enclosure".into());
+        }
+        for atom in &self.retained {
+            atom.mass.validate()?;
+            if atom.mass.lower < 0.0 {
+                return Err("negative marked state density".into());
+            }
+        }
+        let total = self.probability_of(|_| true)?;
+        if total.lower > 1.0 || total.upper < 1.0 {
+            return Err("marked posterior does not enclose unit mass".into());
+        }
+        Ok(())
+    }
+}
 
 /// Structured error state for the joint filtering/operator path.
 ///
@@ -18,93 +129,133 @@ pub(crate) const UNQUALIFIED: &str =
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointOperatorError {
-    /// Absolute probability error for an unmarked, fully covered silence,
-    /// conditional on the represented prior. FSP first exits contribute only
-    /// an upper bound on survival after leaving the finite domain.
     #[serde(default)]
     pub observation_likelihood: Option<f64>,
-    /// Half-L1 error after normalization on the traversed finite CME support,
-    /// conditional on the represented input belief. Upstream uncertainty and
-    /// omitted support are outside this bound. Cleared by unenclosed receipt
-    /// conditioning, which can amplify a finite pre-receipt bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filtered_fsp: Option<FilteredFspEnclosure>,
     #[serde(default)]
     pub transition: Option<f64>,
     #[serde(default)]
     pub escaped_tail: Option<f64>,
-    /// Outward-rounded half-L1 error bound for the stored CME survivor after
-    /// normalization, relative to the traversed finite conditional substeps.
-    /// This is the pre-receipt diagnostic for the same error as `transition`,
-    /// not an independent contribution. Poisson truncation is also retained
-    /// in the support ledger so subsequent receipt reweighting sees it.
+    /// Upper bound on unqualified continuous path-risk mass. `None` means
+    /// the path enclosure is unavailable for at least one represented branch.
     #[serde(default)]
-    pub conditional_cme_numerical: Option<f64>,
+    pub path_risk: Option<f64>,
+    /// Upper bound on unqualified first-arrival numerical mass. `None` means
+    /// the stopped first-arrival law was not certified by this kernel.
+    #[serde(default)]
+    pub first_arrival: Option<f64>,
+    /// Continuous spatial enclosure error for the represented kernel.
+    #[serde(default)]
+    pub continuous_spatial: Option<f64>,
+    /// Error from finite time subdivision or endpoint stepping.
+    #[serde(default)]
+    pub time_discretization: Option<f64>,
+    /// Error introduced by splitting continuous and discrete generators.
+    #[serde(default)]
+    pub operator_splitting: Option<f64>,
+    /// Probability mass that can cross a declared continuous boundary.
+    #[serde(default)]
+    pub boundary_crossing: Option<f64>,
+    /// Forward interval probability of mark <= 0 before first receipt, from
+    /// the represented prior on this propagation leg. Not conditional on
+    /// silence, nor a margin/wealth boundary or account safety certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonpositive_mark_before_receipt: Option<FirstHitClock>,
+    /// Prospective holding/exposure/quantity limit union, not margin or loss.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory_limit_before_receipt: Option<FirstHitClock>,
+    /// Full mandate union forward from this leg, not a full policy risk bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_limit_before_receipt: Option<FirstHitClock>,
+    /// Width of the omitted contribution to conditional *accrued wealth*, in
+    /// money atoms. Not a bound on liquidation, continuation or path loss.
+    #[serde(default)]
+    pub wealth_tail: Option<f64>,
+    /// Absolute error of the reported conditional expected accrued wealth, in
+    /// money atoms. Includes retained mass and numerical normalization.
+    #[serde(default)]
+    pub expected_wealth_error: Option<f64>,
+    /// Floating-point roundoff enclosure.
+    #[serde(default)]
+    pub roundoff: Option<f64>,
     #[serde(default)]
     pub kernel_version: Option<String>,
     #[serde(default)]
     pub certified: bool,
+    /// Concrete reasons for every unavailable component. A non-empty list is
+    /// diagnostic state, never an implicit zero error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_reasons: Vec<String>,
 }
 
 impl Default for JointOperatorError {
     fn default() -> Self {
         Self {
             observation_likelihood: None,
+            filtered_fsp: None,
             transition: None,
             escaped_tail: None,
-            conditional_cme_numerical: None,
+            path_risk: None,
+            first_arrival: None,
+            continuous_spatial: None,
+            time_discretization: None,
+            operator_splitting: None,
+            boundary_crossing: None,
+            nonpositive_mark_before_receipt: None,
+            inventory_limit_before_receipt: None,
+            account_limit_before_receipt: None,
+            wealth_tail: None,
+            expected_wealth_error: None,
+            roundoff: None,
             kernel_version: None,
             certified: false,
+            unknown_reasons: vec!["operator certificate not established".into()],
         }
     }
 }
 
 impl JointOperatorError {
-    fn escaped_tail(projection: Option<JointSupportProjection>) -> Option<f64> {
-        projection.and_then(|projection| {
-            let odds = Interval::point(projection.upper_odds?);
-            let one = Interval::point(1.0);
-            // Both forms are monotone in odds. Invert large odds to keep
-            // the denominator finite, and round the probability outwards.
-            let probability = if odds.upper <= 1.0 {
-                odds.div_positive(one.add(odds).ok()?).ok()?
-            } else {
-                one.div_positive(one.add(one.div_positive(odds).ok()?).ok()?)
-                    .ok()?
-            };
-            Some(probability.upper.min(1.0))
-        })
-    }
-
     pub(crate) fn from_projection(projection: Option<JointSupportProjection>) -> Self {
+        let escaped_tail = match projection {
+            Some(projection) => projection.probability_upper().ok(),
+            None => Some(0.0),
+        };
         Self {
             // A missing support projection does not prove that the observation
             // likelihood error is zero. The current observation paths expose a
             // point estimate unless a separate likelihood certificate exists.
             observation_likelihood: None,
+            filtered_fsp: None,
             // The current hybrid propagation has no certified transition
             // enclosure. Keep this unknown until a same-kernel bound exists.
             transition: None,
-            escaped_tail: Self::escaped_tail(projection),
-            conditional_cme_numerical: None,
+            escaped_tail,
+            path_risk: None,
+            first_arrival: None,
+            continuous_spatial: None,
+            time_discretization: None,
+            operator_splitting: None,
+            boundary_crossing: None,
+            nonpositive_mark_before_receipt: None,
+            inventory_limit_before_receipt: None,
+            account_limit_before_receipt: None,
+            wealth_tail: None,
+            expected_wealth_error: None,
+            roundoff: None,
             kernel_version: Some(VERSION.to_owned()),
             certified: false,
+            unknown_reasons: vec![
+                "continuous transition likelihood and upstream rounding are not certified".into(),
+            ],
         }
     }
 
-    /// Refresh the omitted-support bound without changing the identity or
-    /// the other components of the current operator error.
-    pub(crate) fn with_projection(mut self, projection: Option<JointSupportProjection>) -> Self {
-        let escaped_tail = Self::escaped_tail(projection);
-        if self.escaped_tail != escaped_tail {
-            self.certified = false;
+    pub(crate) fn with_unknown_reason(mut self, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        if !self.unknown_reasons.iter().any(|old| old == &reason) {
+            self.unknown_reasons.push(reason);
         }
-        self.escaped_tail = escaped_tail;
-        self
-    }
-
-    pub(super) fn after_unenclosed_conditioning(mut self) -> Self {
-        self.observation_likelihood = None;
-        self.transition = None;
-        self.certified = false;
         self
     }
 
@@ -118,11 +269,37 @@ impl JointOperatorError {
             ("observation likelihood", self.observation_likelihood),
             ("transition", self.transition),
             ("escaped tail", self.escaped_tail),
-            ("conditional CME numerical", self.conditional_cme_numerical),
+            ("path risk", self.path_risk),
+            ("first arrival", self.first_arrival),
+            ("continuous spatial", self.continuous_spatial),
+            ("time discretization", self.time_discretization),
+            ("operator splitting", self.operator_splitting),
+            ("boundary crossing", self.boundary_crossing),
+            ("roundoff", self.roundoff),
         ] {
             if value.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
                 return Err(format!("invalid joint operator {name} error"));
             }
+        }
+        if let Some(proof) = &self.filtered_fsp {
+            proof.validate()?;
+        }
+        for clock in [
+            &self.nonpositive_mark_before_receipt,
+            &self.inventory_limit_before_receipt,
+            &self.account_limit_before_receipt,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            clock.validate()?;
+        }
+        if [self.wealth_tail, self.expected_wealth_error]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err("invalid joint operator wealth-tail enclosure".into());
         }
         if self
             .kernel_version
@@ -135,6 +312,15 @@ impl JointOperatorError {
             && (self.observation_likelihood.is_none()
                 || self.transition.is_none()
                 || self.escaped_tail.is_none()
+                || self.path_risk.is_none()
+                || self.first_arrival.is_none()
+                || self.continuous_spatial.is_none()
+                || self.time_discretization.is_none()
+                || self.operator_splitting.is_none()
+                || self.boundary_crossing.is_none()
+                || self.wealth_tail.is_none()
+                || self.expected_wealth_error.is_none()
+                || self.roundoff.is_none()
                 || self.kernel_version.is_none())
         {
             return Err("certified joint operator error has unknown components".into());
@@ -150,14 +336,60 @@ impl JointOperatorError {
             }
         }
         bound_preserved(self.observation_likelihood, previous.observation_likelihood)
+            && previous
+                .filtered_fsp
+                .as_ref()
+                .is_none_or(|old| self.filtered_fsp.as_ref() == Some(old))
             && bound_preserved(self.transition, previous.transition)
             && bound_preserved(self.escaped_tail, previous.escaped_tail)
-            && bound_preserved(
-                self.conditional_cme_numerical,
-                previous.conditional_cme_numerical,
-            )
+            && bound_preserved(self.path_risk, previous.path_risk)
+            && bound_preserved(self.first_arrival, previous.first_arrival)
+            && bound_preserved(self.continuous_spatial, previous.continuous_spatial)
+            && bound_preserved(self.time_discretization, previous.time_discretization)
+            && bound_preserved(self.operator_splitting, previous.operator_splitting)
+            && bound_preserved(self.boundary_crossing, previous.boundary_crossing)
+            && previous
+                .nonpositive_mark_before_receipt
+                .as_ref()
+                .is_none_or(|old| self.nonpositive_mark_before_receipt.as_ref() == Some(old))
+            && previous
+                .inventory_limit_before_receipt
+                .as_ref()
+                .is_none_or(|old| self.inventory_limit_before_receipt.as_ref() == Some(old))
+            && previous
+                .account_limit_before_receipt
+                .as_ref()
+                .is_none_or(|old| self.account_limit_before_receipt.as_ref() == Some(old))
+            && bound_preserved(self.wealth_tail, previous.wealth_tail)
+            && bound_preserved(self.expected_wealth_error, previous.expected_wealth_error)
+            && bound_preserved(self.roundoff, previous.roundoff)
             && (previous.kernel_version.is_none() || self.kernel_version == previous.kernel_version)
             && (!previous.certified || self.certified)
+    }
+
+    /// Attach the posterior-side qualification that can be established from
+    /// the represented branch resources. A branch with an unresolved path
+    /// latch keeps this component unknown, so a numerical transition cannot
+    /// silently authorize control.
+    pub(crate) fn qualify_posterior_paths(mut self, posterior: &JointPosterior) -> Self {
+        let mut path_unknown = false;
+        for branch in &posterior.branches {
+            if let Some(path) = &branch.path_risk {
+                path_unknown |= path.continuous_path_unknown
+                    || path.boundary_unknown
+                    || path.history_unknown
+                    || path.physical_coordinate_tube_unknown;
+            }
+        }
+        // Clear latches on the retained atoms cannot qualify omitted paths or
+        // establish a missing upstream crossing bound.
+        if path_unknown {
+            self.path_risk = None;
+            self.certified = false;
+            self = self
+                .with_unknown_reason("retained posterior contains an unresolved path-risk latch");
+        }
+        self
     }
 
     pub(crate) fn qualifies_for_control(&self, kernel_version: &str) -> bool {
@@ -166,6 +398,16 @@ impl JointOperatorError {
             && self.observation_likelihood == Some(0.0)
             && self.transition == Some(0.0)
             && self.escaped_tail == Some(0.0)
+            && self.path_risk == Some(0.0)
+            && self.first_arrival == Some(0.0)
+            && self.continuous_spatial == Some(0.0)
+            && self.time_discretization == Some(0.0)
+            && self.operator_splitting == Some(0.0)
+            && self.boundary_crossing == Some(0.0)
+            && self.wealth_tail == Some(0.0)
+            && self.expected_wealth_error == Some(0.0)
+            && self.roundoff == Some(0.0)
+            && self.unknown_reasons.is_empty()
     }
 }
 
@@ -177,9 +419,10 @@ pub struct JointSupportProjection {
     #[serde(deserialize_with = "required_joint_option")]
     pub upper_odds: Option<f64>,
     /// Upper bound on the number of possible public receipts on any path,
-    /// including paths outside the retained support. `u64::MAX` denotes an
-    /// unbounded count and prevents a finite public likelihood upper bound.
-    pub public_count_ceiling: u64,
+    /// including paths outside the retained support. None denotes an unbounded
+    /// count, as can arise after continuous-time births outside an FSP domain.
+    #[serde(deserialize_with = "required_joint_option")]
+    pub public_count_ceiling: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -204,7 +447,7 @@ impl JointSupportProjection {
         }
         Ok(Self {
             upper_odds: Some(0.0),
-            public_count_ceiling: ceiling,
+            public_count_ceiling: Some(ceiling),
         })
     }
 
@@ -222,18 +465,34 @@ impl JointSupportProjection {
         Ok(())
     }
 
-    pub(super) fn advance(
-        &mut self,
-        escaped: Interval,
-        retained: Interval,
-        maximum_new_notifications: Option<u64>,
-    ) -> Result<()> {
-        // A finite point row permits one birth. A CME semigroup can contain
-        // arbitrarily many births in its omitted powers. Saturation keeps
-        // this unbounded ceiling through later point steps and checkpoints.
-        self.public_count_ceiling = maximum_new_notifications
-            .map(|increment| self.public_count_ceiling.saturating_add(increment))
-            .unwrap_or(u64::MAX);
+    /// Posterior omitted probability from omitted/retained odds. The
+    /// reciprocal branch avoids overflow at the largest finite odds.
+    pub fn probability_upper(self) -> Result<f64> {
+        self.validate()?;
+        let Some(odds) = self.upper_odds else {
+            return Ok(1.0);
+        };
+        if odds == 0.0 {
+            return Ok(0.0);
+        }
+        let one = Interval::point(1.0);
+        let upper = if odds <= 1.0 {
+            Interval::point(odds)
+                .div_positive(one.add(Interval::point(odds))?)?
+                .upper
+        } else {
+            let reciprocal = one.div_positive(Interval::point(odds))?;
+            let retained = reciprocal.div_positive(one.add(reciprocal)?)?;
+            one.sub(retained)?.upper
+        };
+        Ok(upper.clamp(0.0, 1.0))
+    }
+
+    pub(super) fn advance(&mut self, escaped: Interval, retained: Interval) -> Result<()> {
+        // Each finite point row permits at most one new public notification.
+        self.public_count_ceiling = self
+            .public_count_ceiling
+            .and_then(|count| count.checked_add(1));
         self.reweight(Some(1.0), escaped, retained)
     }
 
@@ -243,71 +502,33 @@ impl JointSupportProjection {
         escaped: Interval,
         retained: Interval,
     ) -> Result<()> {
-        match (self.upper_odds, likelihood_upper) {
-            (Some(0.0), _) if escaped.upper == 0.0 => {}
-            (Some(0.0), _) if retained.lower > 0.0 => {
-                self.upper_odds = Interval::point(escaped.upper)
-                    .div_positive(Interval::point(retained.lower))
-                    .ok()
-                    .map(|odds| odds.upper);
-            }
-            (Some(old), Some(bound)) if retained.lower > 0.0 => {
-                self.upper_odds = Interval::point(old)
-                    .mul(Interval::point(bound))
-                    .and_then(|omitted| omitted.add(Interval::point(escaped.upper)))
-                    .and_then(|omitted| omitted.div_positive(Interval::point(retained.lower)))
-                    .ok()
-                    .map(|odds| odds.upper);
-            }
-            _ => self.upper_odds = None,
+        self.validate()?;
+        escaped.validate()?;
+        retained.validate()?;
+        if escaped.lower < 0.0
+            || retained.lower < 0.0
+            || likelihood_upper.is_some_and(|bound| !bound.is_finite() || bound < 0.0)
+        {
+            return Err("invalid projection mass or likelihood bound".into());
         }
-        Ok(())
-    }
-
-    pub(super) fn private_receipt_upper(self, law: &JointLaw, includes_fill: bool) -> Option<f64> {
-        // The ceiling counts pending physical events and anonymous public
-        // notifications, so it bounds the pending private event count too.
-        if self.public_count_ceiling > 1 << 53 {
-            return None;
-        }
-        let &(fill_rate, maximum_legs, completion_rate) =
-            law.cache.private_receipt_ceiling.get_or_init(|| {
-                let fill_rate = law
-                    .delivery
-                    .hypotheses
-                    .iter()
-                    .flat_map(|hypothesis| &hypothesis.private_rates)
-                    .copied()
-                    .fold(0.0, f64::max);
-                let maximum_legs = law
-                    .events
-                    .iter()
-                    .map(|event| event.fill_legs.len())
-                    .max()
-                    .unwrap_or(0);
-                let completion_rate = law
-                    .events
-                    .iter()
-                    .filter_map(|event| event.completion.as_ref())
-                    .flat_map(|completion| completion.rates_per_second.iter().flatten())
-                    .copied()
-                    .fold(0.0, f64::max);
-                (fill_rate, maximum_legs, completion_rate)
-            });
-        let per_event = if includes_fill {
-            // A specified quantity and completion flag have factors in [0,1].
-            // Allow all released legs to match on an omitted physical atom.
-            let legs = u64::try_from(maximum_legs).ok().filter(|&n| n <= 1 << 53)?;
-            Interval::point(fill_rate)
-                .mul(Interval::point(legs as f64))
-                .ok()?
-        } else {
-            Interval::point(completion_rate)
+        let omitted = match (self.upper_odds, likelihood_upper) {
+            (Some(0.0), _) | (_, Some(0.0)) => Some(escaped),
+            (Some(old), Some(bound)) => Some(
+                Interval::point(old)
+                    .mul(Interval::point(bound))?
+                    .add(escaped)?,
+            ),
+            _ => None,
         };
-        per_event
-            .mul(Interval::point(self.public_count_ceiling as f64))
-            .ok()
-            .map(|bound| bound.upper)
+        self.upper_odds = match omitted {
+            Some(omitted) if omitted.upper == 0.0 => Some(0.0),
+            Some(omitted) if retained.lower > 0.0 => omitted
+                .div_positive(Interval::point(retained.lower))
+                .ok()
+                .map(|odds| odds.upper),
+            _ => None,
+        };
+        Ok(())
     }
 
     pub(super) fn observation_upper(
@@ -318,11 +539,12 @@ impl JointSupportProjection {
         observation: &JointObservation,
     ) -> Result<Option<f64>> {
         match observation {
-            JointObservation::Public { label, trade, .. } => {
+            JointObservation::Public { .. } => {
                 // Cast only integers exactly representable by binary64.
-                if self.public_count_ceiling > 1 << 53 {
+                let Some(ceiling) = self.public_count_ceiling.filter(|&count| count <= 1 << 53)
+                else {
                     return Ok(None);
-                }
+                };
                 let rate = law
                     .delivery
                     .hypotheses
@@ -330,33 +552,9 @@ impl JointSupportProjection {
                     .flat_map(|p| &p.public_rates)
                     .copied()
                     .fold(0.0, f64::max);
-                let cells = law.cache.public_quantity_cells.get_or_init(|| {
-                    let mut cells =
-                        std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
-                    for event in &law.events {
-                        if let Some(label) = &event.public_label {
-                            cells.entry(label.clone()).or_default().insert(event.sweep);
-                        }
-                    }
-                    cells
-                });
-                let mut quantity_upper = 0.0_f64;
-                if let Some(cells) = cells.get(label) {
-                    for &cell in cells {
-                        let Some(sweep) = cell else {
-                            // This binding lacks a quantity restriction with
-                            // a verified score, so keep the unit upper bound.
-                            quantity_upper = 1.0;
-                            break;
-                        };
-                        quantity_upper =
-                            quantity_upper.max(sweep.likelihood_enclosure(law, trade)?.upper);
-                    }
-                }
                 Ok(Some(
                     Interval::point(rate)
-                        .mul(Interval::point(quantity_upper))?
-                        .mul(Interval::point(self.public_count_ceiling as f64))?
+                        .mul(Interval::point(ceiling as f64))?
                         .upper,
                 ))
             }

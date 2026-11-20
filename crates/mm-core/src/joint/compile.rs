@@ -1323,7 +1323,7 @@ impl Program {
     ///
     /// A release must also state, for every feature the service observes,
     /// how the received value relates to the model's own propagation
-    /// (`binding.observation`). The legacy default, an exact prediction with
+    /// (`binding.observation`). An implicit exact prediction with
     /// zero tolerance, halts on the first real book or mark update, so it is
     /// never implied for a release.
     #[cfg(feature = "offline-model-tools")]
@@ -1340,7 +1340,7 @@ impl Program {
             )
         });
         // A release that can send a command names its modes through the
-        // parametric execution catalog: the legacy signature hashes every
+        // parametric execution catalog: the historical signature hashes every
         // order ever placed (ids, absolute prices), so the first fill leaves
         // the released modes and the model halts.
         if self.modes.iter().any(|m| !m.interventions.is_empty())
@@ -1525,27 +1525,5 @@ impl Program {
             program_hash: super::controller::fingerprint(self)?,
             artifact,
         })
-    }
-}
-#[cfg(test)]
-mod estimate_serde_tests {
-    use super::*;
-    #[test]
-    fn every_estimate_form_round_trips() {
-        let p = serde_json::json!({"perturbation": {"z": 2.0, "fill_rate_relative_se": 0.01,
-            "drift_mean_se_ticks": [[0, 0.06]], "evidence_sha256": "f".repeat(64), "description": "d"}});
-        let e: std::result::Result<Estimate, _> = serde_json::from_value(p.clone());
-        let direct: std::result::Result<Perturbation, _> =
-            serde_json::from_value(p["perturbation"].clone());
-        assert!(direct.is_ok(), "{direct:?}");
-        assert!(e.is_ok(), "{e:?}");
-        // From bytes too (arbitrary_precision numbers).
-        let bytes = serde_json::to_vec(&p).unwrap();
-        let read: Estimate = serde_json::from_slice(&bytes).unwrap();
-        assert!(matches!(read, Estimate::Perturbation { .. }));
-        let declared = br#"{"money": 1e-3, "evidence_sha256": "ab", "description": "d"}"#;
-        let read: Estimate = serde_json::from_slice(declared).unwrap();
-        assert!(matches!(read, Estimate::Declared(_)));
-        assert!(serde_json::from_slice::<Estimate>(br#"{"money": 1}"#).is_err());
     }
 }

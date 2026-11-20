@@ -693,7 +693,7 @@ pub struct ModelRecovery {
 ///   units, and action evidence summaries that confer no economic permission.
 /// - 7: atomic private completion/Fill, immutable disposal identity and finite
 ///   absorbing tail contracts; explicit current observation and price units.
-pub const RELEASE_SCHEMA_VERSION: u32 = 34;
+pub const RELEASE_SCHEMA_VERSION: u32 = 35;
 impl ModelRelease {
     /// The build request this release says it came from.
     pub fn build_request(&self) -> ReleaseBuild {
@@ -1054,7 +1054,7 @@ pub struct ReleaseBuild {
     pub recovery: Option<ModelRecovery>,
     /// Error budget inputs; every term of the released budget must be known.
     pub errors: crate::joint::compile::ErrorEstimation,
-    /// Required observation quantization; no legacy default.
+    /// Required observation quantization; no implicit default.
     pub observation_schema: crate::observation::Schema,
     /// Component qualifications written by the calibration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

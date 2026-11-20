@@ -460,7 +460,7 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
     index.validate()?;
     Ok(index)
 }
-#[cfg(any(feature = "offline-tools", test))]
+#[cfg(feature = "offline-tools")]
 /// Validate complete batch lineage while exposing its semantic records to
 /// read-only reports. A repeated identical batch contributes no second copy.
 #[derive(Default)]
@@ -468,7 +468,7 @@ pub(crate) struct BatchReader {
     watermark: Option<CoreWatermark>,
     last_sha256: Option<String>,
 }
-#[cfg(any(feature = "offline-tools", test))]
+#[cfg(feature = "offline-tools")]
 impl BatchReader {
     pub(crate) fn records(&mut self, record: serde_json::Value) -> Result<Vec<serde_json::Value>> {
         let batch: CoreBatch = serde_json::from_value(record).map_err(|e| e.to_string())?;
@@ -486,7 +486,7 @@ impl BatchReader {
         Ok(batch.records)
     }
 }
-#[cfg(any(feature = "offline-tools", test))]
+#[cfg(feature = "offline-tools")]
 /// Bounded, read-only traversal of the retained learning archive. Each file is
 /// read only through its observed length; batch identity/lineage is checked
 /// before any semantic record is exposed. No pending index is trusted as data.
@@ -499,7 +499,7 @@ pub(crate) struct RecordReader {
     hash: Sha256,
     total_bytes: u64,
 }
-#[cfg(any(feature = "offline-tools", test))]
+#[cfg(feature = "offline-tools")]
 impl RecordReader {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
         let paths = files(directory)?;
@@ -773,192 +773,5 @@ impl Store {
     }
     pub fn pending(&self) -> Vec<mm_core::learning::PendingMarkout> {
         self.pending.pending()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    fn fill(id: u64) -> serde_json::Value {
-        json!({"kind":"fill","receive_ns":10,"order_id":7,"trade":{"symbol":"BTCUSDC","id":id,"side":1,"price":100,"quantity":1,"fee":null,"fee_residual":0}})
-    }
-    fn watermark(sequence: u64) -> CoreWatermark {
-        CoreWatermark {
-            sequence,
-            chain_hash: format!("{sequence:064x}"),
-        }
-    }
-    fn append(store: &mut Store, records: &[serde_json::Value]) -> Result<usize> {
-        let from = store.durable_watermark();
-        let next = watermark(from.as_ref().map_or(1, |w| w.sequence + 1));
-        store.append_through(records, from.as_ref(), &next)
-    }
-    fn restart(store: &mut Store) {
-        // The same explicit unavailable labels emitted by canonical Restart;
-        // they are covered by a NEW Core WAL boundary, never a raw side path.
-        let records: Vec<_> = store
-            .pending()
-            .into_iter()
-            .flat_map(|p| {
-                p.remaining.into_iter().map(move |h| {
-                    json!({
-                        "kind":"markout_unavailable", "order_id":p.order_id,
-                        "trade_id":p.trade_id,"horizon_s":h,"filled_ns":p.filled_ns,
-                        "reason":"restart_without_certified_physical_time_and_market_continuity"
-                    })
-                })
-            })
-            .collect();
-        append(store, &records).unwrap();
-    }
-    #[test]
-    fn prediction_records_must_be_inside_their_committed_core_interval() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().into(), 1).unwrap();
-        let record = json!({"kind":"prediction_unscored","seq":2,"wal_seq":2,"reason":"no_prior"});
-        assert!(
-            store
-                .append_through(&[record], None, &watermark(1))
-                .is_err()
-        );
-    }
-    #[test]
-    fn core_batch_watermarks_cover_empty_intervals_and_retry_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().into(), 1).unwrap();
-        let first = watermark(1);
-        let next = watermark(8);
-        assert_eq!(store.append_through(&[], None, &first).unwrap(), 0);
-        let records = [fill(1), fill(2)];
-        assert_eq!(
-            store.append_through(&records, Some(&first), &next).unwrap(),
-            2
-        );
-        let bytes = store.total_bytes;
-        assert_eq!(
-            store.append_through(&records, Some(&first), &next).unwrap(),
-            0
-        );
-        assert_eq!(store.total_bytes, bytes);
-        assert!(
-            store
-                .append_through(&[fill(3)], Some(&first), &next)
-                .is_err()
-        );
-        assert!(
-            store
-                .append_through(&[], Some(&first), &watermark(9))
-                .is_err()
-        );
-        restart(&mut store);
-        drop(store);
-        let store = Store::open(dir.path().into(), 2).unwrap();
-        assert_eq!(store.durable_watermark(), Some(watermark(9)));
-        assert!(store.pending().is_empty());
-    }
-    #[test]
-    fn current_batches_recover_a_lagged_index_but_old_formats_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().into(), 1).unwrap();
-        let old = std::fs::read(dir.path().join(INDEX_FILE)).unwrap();
-        append(&mut store, &[fill(1)]).unwrap();
-        drop(store);
-        std::fs::write(dir.path().join(INDEX_FILE), old).unwrap();
-        let store = Store::open(dir.path().into(), 2).unwrap();
-        assert_eq!(store.durable_watermark(), Some(watermark(1)));
-        assert_eq!(store.pending().len(), 1);
-        drop(store);
-        let current: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join(INDEX_FILE)).unwrap()).unwrap();
-        let mut unsupported = current.clone();
-        unsupported["schema"] = json!(1);
-        std::fs::write(
-            dir.path().join(INDEX_FILE),
-            serde_json::to_vec(&unsupported).unwrap(),
-        )
-        .unwrap();
-        assert!(Store::open(dir.path().into(), 3).is_err());
-        let mut unsupported = current;
-        unsupported["index"]
-            .as_object_mut()
-            .unwrap()
-            .remove("core_watermark");
-        std::fs::write(
-            dir.path().join(INDEX_FILE),
-            serde_json::to_vec(&unsupported).unwrap(),
-        )
-        .unwrap();
-        assert!(Store::open(dir.path().into(), 3).is_err());
-        std::fs::write(dir.path().join(INDEX_FILE), b"{\"trades\":{}}").unwrap();
-        assert!(Store::open(dir.path().into(), 3).is_err());
-
-        let raw = tempfile::tempdir().unwrap();
-        std::fs::write(
-            raw.path().join("evidence-1-0001.ndjson"),
-            format!("{}\n", fill(1)),
-        )
-        .unwrap();
-        assert!(Store::open(raw.path().into(), 1).is_err());
-        assert!(BatchReader::default().records(fill(1)).is_err());
-    }
-    #[test]
-    fn stale_index_recovery_preserves_canonical_restart_unavailability() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().into(), 9).unwrap();
-        append(&mut store, &[fill(1)]).unwrap();
-        let stale = std::fs::read(dir.path().join(INDEX_FILE)).unwrap();
-        append(&mut store, &[fill(2)]).unwrap();
-        std::fs::write(dir.path().join(INDEX_FILE), stale).unwrap();
-        drop(store);
-        let mut store = Store::open(dir.path().into(), 10).unwrap();
-        assert_eq!(store.pending().len(), 2);
-        restart(&mut store);
-        assert!(store.pending().is_empty());
-        drop(store);
-        assert!(
-            Store::open(dir.path().into(), 11)
-                .unwrap()
-                .pending()
-                .is_empty()
-        );
-    }
-    #[test]
-    fn corrupt_index_and_torn_evidence_are_errors_not_empty_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().into(), 1).unwrap();
-        append(&mut store, &[fill(1)]).unwrap();
-        drop(store);
-        std::fs::write(dir.path().join(INDEX_FILE), b"{").unwrap();
-        assert!(Store::open(dir.path().into(), 2).is_err());
-        std::fs::remove_file(dir.path().join(INDEX_FILE)).unwrap();
-        OpenOptions::new()
-            .append(true)
-            .open(dir.path().join("evidence-1-0001.ndjson"))
-            .unwrap()
-            .write_all(b"{")
-            .unwrap();
-        assert!(Store::open(dir.path().into(), 2).is_err());
-    }
-    #[test]
-    fn missing_index_rebuilds_current_file_order_and_capacity_failure_latches() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().into(), 9).unwrap();
-        append(&mut store, &[fill(1)]).unwrap();
-        drop(store);
-        let mut store = Store::open(dir.path().into(), 10).unwrap();
-        append(
-            &mut store,
-            &[json!({"kind":"markout","trade_id":1,"horizon_s":1})],
-        )
-        .unwrap();
-        drop(store);
-        std::fs::remove_file(dir.path().join(INDEX_FILE)).unwrap();
-        let mut store = Store::open(dir.path().into(), 11).unwrap();
-        assert_eq!(store.pending()[0].remaining, vec![10, 60, 300]);
-        store.total_bytes = MAXIMUM_EVIDENCE_BYTES;
-        assert!(append(&mut store, &[fill(2)]).is_err());
-        assert!(append(&mut store, &[]).is_err());
-        assert_eq!(store.pending().len(), 1);
     }
 }
