@@ -1616,6 +1616,14 @@ impl Driver {
                 }
                 Ok(crate::session::Step::Progress)
             }
+            mm_core::engine::Work::ProtectiveCancel { plan, expires_ns } => {
+                engine.apply(mm_core::engine::Event::Prepare {
+                    plan,
+                    now_ns: now,
+                    expires_ns,
+                })?;
+                Ok(crate::session::Step::Progress)
+            }
             mm_core::engine::Work::ExpireUnsent { at_ns } => {
                 engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(crate::session::Step::Progress)

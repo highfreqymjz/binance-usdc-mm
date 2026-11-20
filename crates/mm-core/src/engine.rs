@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 72;
+pub const STATE_VERSION: u32 = 73;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -429,6 +429,16 @@ pub enum Event {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
         delivered: Delivered,
     },
+    /// A live feedback computation exhausted its budget. Replay revokes the
+    /// previous dispatch certificate and review timer before protection runs.
+    ContinuousComputeDeadline {
+        delivered: Delivered,
+        now_ns: u64,
+    },
+    ProtectiveCancelRequested {
+        cancel_ttl_ns: u64,
+        now_ns: u64,
+    },
     DeadmanRequested {
         now_ns: u64,
     },
@@ -764,6 +774,9 @@ pub struct State {
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
     #[serde(deserialize_with = "required_option")]
     pub last_action_assessment: Option<crate::joint::qvi_runtime::Proposal>,
+    /// Durable cancel obligation retained across receipts and process restart.
+    #[serde(deserialize_with = "required_option")]
+    pub protective_cancel_ttl_ns: Option<u64>,
     pub continuous_resources: Vec<f64>,
     #[serde(deserialize_with = "required_option")]
     pub continuous_state: Option<crate::joint::qvi::State>,
@@ -1365,6 +1378,7 @@ impl State {
             continuous: None,
             last_continuous: None,
             last_action_assessment: None,
+            protective_cancel_ttl_ns: None,
             continuous_resources: Vec::new(),
             continuous_state: None,
             continuous_joint: None,
@@ -4733,6 +4747,7 @@ impl State {
                 });
                 self.last_continuous = Some((**proposal).clone());
                 self.last_action_assessment = Some((**proposal).clone());
+                self.protective_cancel_ttl_ns = None;
             }
             Event::ContinuousAssessment {
                 proposal,
@@ -4760,6 +4775,41 @@ impl State {
                 }
                 self.check_delivered(delivered, proposal.now_ns)?;
                 self.last_action_assessment = Some((**proposal).clone());
+                self.last_continuous = None;
+                self.protective_cancel_ttl_ns = Some(
+                    self.config
+                        .safety_policy
+                        .health_ttl_ms
+                        .checked_mul(1_000_000)
+                        .ok_or("protective cancel lifetime overflow")?,
+                );
+            }
+            Event::ContinuousComputeDeadline { delivered, now_ns } => {
+                self.check_delivered(delivered, *now_ns)?;
+                self.clock(*now_ns)?;
+                self.last_action_assessment = None;
+                self.last_continuous = None;
+                self.protective_cancel_ttl_ns = Some(
+                    self.config
+                        .safety_policy
+                        .health_ttl_ms
+                        .checked_mul(1_000_000)
+                        .ok_or("protective cancel lifetime overflow")?,
+                );
+            }
+            Event::ProtectiveCancelRequested {
+                cancel_ttl_ns,
+                now_ns,
+            } => {
+                if *cancel_ttl_ns == 0 {
+                    return Err("zero protective cancel lifetime".into());
+                }
+                now_ns
+                    .checked_add(*cancel_ttl_ns)
+                    .ok_or("cancel deadline overflow")?;
+                self.clock(*now_ns)?;
+                self.last_continuous = None;
+                self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
             }
             Event::DeadmanRequested { now_ns } => {
                 self.clock(*now_ns)?;
@@ -4876,10 +4926,13 @@ impl State {
                 {
                     return Err("safe-exit plan differs from the kernel derivation".into());
                 }
-                let deadline = exit.disposal.as_ref()
-                    .map_or(*expires_ns, |binding| (*expires_ns).min(binding.deadline_ns));
+                let deadline = exit.disposal.as_ref().map_or(*expires_ns, |binding| {
+                    (*expires_ns).min(binding.deadline_ns)
+                });
                 if exit.disposal.is_none() {
-                    self.interrupt_observation("protective exit has no verified joint intervention")?;
+                    self.interrupt_observation(
+                        "protective exit has no verified joint intervention",
+                    )?;
                 }
                 self.prepare(plan, *now_ns, deadline)?;
                 if let Some(binding) = &exit.disposal {
@@ -7124,7 +7177,6 @@ impl Engine {
             | Event::ReactivateContinuous { .. }
             | Event::ReplaceObservedModel { .. }
             | Event::ObservedPrior { .. } => Class::Risk,
-            Event::ContinuousAssessment { .. } => Class::Routine,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
@@ -7223,22 +7275,30 @@ impl Engine {
         delivered: Delivered,
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
-        let state = self.state.clone();
-        let artifact = self
-            .state
-            .continuous
-            .as_ref()
-            .ok_or("continuous value artifact missing")?;
-        let proposal = artifact.propose(&state, &delivered, now_ns)?;
-        self.apply(Event::ContinuousDecision {
-            proposal: Box::new(proposal.clone()),
-            delivered,
-        })?;
-        Ok(proposal)
+        let result = (|| -> Result<crate::joint::qvi_runtime::Proposal> {
+            let state = self.state.clone();
+            let artifact = self
+                .state
+                .continuous
+                .as_ref()
+                .ok_or("continuous value artifact missing")?;
+            let proposal = artifact.propose(&state, &delivered, now_ns)?;
+            self.apply(Event::ContinuousDecision {
+                proposal: Box::new(proposal.clone()),
+                delivered: delivered.clone(),
+            })?;
+            Ok(proposal)
+        })();
+        if let Err(reason) = &result
+            && crate::joint::qvi::compute_deadline(reason)
+        {
+            self.apply(Event::ContinuousComputeDeadline { delivered, now_ns })?;
+        }
+        result
     }
-    /// Evaluate the exact live-account candidate and action certificate
-    /// without applying it. A refused result can be journaled with
-    /// [`Engine::record_continuous_assessment`].
+    /// Evaluate the live-account candidate. Budget exhaustion durably revokes
+    /// dispatch authorization and requests protective cancellation. A computed
+    /// refusal is recorded with [`Engine::record_continuous_assessment`].
     pub fn assess_continuous(
         &mut self,
         delivered: &Delivered,
@@ -7246,21 +7306,67 @@ impl Engine {
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         self.state.check_delivered(delivered, now_ns)?;
         let state = self.state.clone();
-        self.state
+        let result = self
+            .state
             .continuous
             .as_ref()
             .ok_or("continuous value artifact missing")?
-            .assess(&state, delivered, now_ns)
+            .assess(&state, delivered, now_ns);
+        if let Err(reason) = &result
+            && crate::joint::qvi::compute_deadline(reason)
+        {
+            self.apply(Event::ContinuousComputeDeadline {
+                delivered: delivered.clone(),
+                now_ns,
+            })?;
+        }
+        result
+    }
+    /// Persist protection before preparing cancellations. The scheduler retains
+    /// this obligation while unresolved commands are awaiting venue evidence.
+    pub fn prepare_protective_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
+        if self.state.protective_cancel_ttl_ns != Some(cancel_ttl_ns)
+            || self.state.last_continuous.is_some()
+        {
+            self.apply(Event::ProtectiveCancelRequested {
+                cancel_ttl_ns,
+                now_ns,
+            })?;
+        }
+        let id = self
+            .state
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        if let Work::ProtectiveCancel { plan, expires_ns } = self.next_work(now_ns, id)? {
+            self.apply(Event::Prepare {
+                plan,
+                now_ns,
+                expires_ns,
+            })?;
+        }
+        Ok(())
     }
     pub fn record_continuous_assessment(
         &mut self,
         proposal: crate::joint::qvi_runtime::Proposal,
         delivered: Delivered,
     ) -> Result<u64> {
-        self.apply(Event::ContinuousAssessment {
+        let now_ns = proposal.now_ns;
+        let result = self.apply(Event::ContinuousAssessment {
             proposal: Box::new(proposal),
-            delivered,
-        })
+            delivered: delivered.clone(),
+        });
+        if let Err(reason) = &result
+            && crate::joint::qvi::compute_deadline(reason)
+        {
+            self.apply(Event::ContinuousComputeDeadline { delivered, now_ns })?;
+        }
+        result
     }
     /// Compute a released-policy proposal from the current public information
     /// state without applying an action or touching command/order state.
@@ -7581,6 +7687,11 @@ pub enum Work {
         #[serde(default)]
         exit: SafeExit,
     },
+    /// Durable protection resumed after pending commands have resolved.
+    ProtectiveCancel {
+        plan: Plan,
+        expires_ns: u64,
+    },
     FinishSession,
     WaitUntil {
         at_ns: u64,
@@ -7633,6 +7744,38 @@ impl Engine {
             },
             exit: exit.unwrap_or_default(),
         };
+        if let Some(cancel_ttl_ns) = self.state.protective_cancel_ttl_ns {
+            // Withdraw dependent unsent Maker children even when their parent
+            // still awaits reconciliation. Venue obligations remain live.
+            if let Some((id, _)) = self.state.commands.iter().find(|(_, intent)| {
+                matches!(
+                    intent.status,
+                    CommandStatus::Waiting | CommandStatus::Prepared
+                ) && matches!(
+                    intent.command.action,
+                    Action::Post { .. } | Action::Amend { .. }
+                )
+            }) {
+                return Ok(Work::Withdraw { command_id: *id });
+            }
+            let unresolved = self.state.commands.values().any(|intent| {
+                !matches!(
+                    intent.status,
+                    CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
+                )
+            });
+            if !unresolved {
+                let commands = self.state.resting_cancels(next_command_id)?;
+                if !commands.is_empty() {
+                    return Ok(Work::ProtectiveCancel {
+                        plan: Plan { commands },
+                        expires_ns: now_ns
+                            .checked_add(cancel_ttl_ns)
+                            .ok_or("cancel deadline overflow")?,
+                    });
+                }
+            }
+        }
         if self
             .state
             .commands

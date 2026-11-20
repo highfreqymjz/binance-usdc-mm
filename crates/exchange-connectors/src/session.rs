@@ -535,7 +535,7 @@ impl Session {
         if engine.state().model_fault.is_some() {
             *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
             }
             return Ok(());
         }
@@ -581,7 +581,7 @@ impl Session {
                 return if self.decision_shadow {
                     Ok(())
                 } else {
-                    Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+                    engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)
                 };
             }
         }
@@ -590,7 +590,7 @@ impl Session {
             return if self.decision_shadow {
                 Ok(())
             } else {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)
             };
         }
         if engine.state().continuous_state.is_some()
@@ -622,7 +622,7 @@ impl Session {
                 return if self.decision_shadow {
                     Ok(())
                 } else {
-                    Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+                    engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)
                 };
             }
         }
@@ -646,7 +646,7 @@ impl Session {
             return if self.decision_shadow {
                 Ok(())
             } else {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)
+                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)
             };
         }
         let result = (|| -> Result<()> {
@@ -794,8 +794,7 @@ impl Session {
                         Ok(assessment) => assessment,
                         Err(reason) if mm_core::joint::qvi::compute_deadline(&reason) => {
                             self.compute_deadlines.set(self.compute_deadlines.get() + 1);
-                            Self::cancel_resting(
-                                engine,
+                            engine.prepare_protective_cancels(
                                 Self::cancel_ttl_ns(engine, config)?,
                                 now_ns,
                             )?;
@@ -811,7 +810,10 @@ impl Session {
                         stamp(Mark::Admit);
                     } else {
                         engine.record_continuous_assessment(assessment, received)?;
-                        Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                        engine.prepare_protective_cancels(
+                            Self::cancel_ttl_ns(engine, config)?,
+                            now_ns,
+                        )?;
                     }
                 }
             }
@@ -820,22 +822,20 @@ impl Session {
         if !engine.state().authority_faults.is_empty() {
             *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
             }
         }
         if let Err(reason) = result {
-            // Unsupported observations must retain the conditional state and
-            // stop decisions; never replace it with an unconditional prior.
             *self.shadow_proposal.borrow_mut() = None;
-            if mm_core::joint::qvi::compute_deadline(&reason)
-                || mm_core::joint::qvi::outside_value_support(&reason)
-            {
+            if mm_core::joint::qvi::compute_deadline(&reason) {
+                self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+            } else if mm_core::joint::qvi::outside_value_support(&reason) {
                 engine.apply(Event::ModelUnavailable { reason, now_ns })?;
             } else {
                 engine.apply(Event::ModelFault { reason })?;
             }
             if !self.decision_shadow {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
             }
         }
         Ok(())
@@ -859,71 +859,6 @@ impl Session {
                 .checked_mul(1_000_000)
                 .ok_or_else(|| "health ttl overflow".into()),
         }
-    }
-    /// While the model cannot decide, or cannot be confirmed usable, resting
-    /// quotes are withdrawn through the cancel lane: cancels only, never a
-    /// reduce, and never while any command is unresolved, so one withdrawal is
-    /// outstanding at a time. Not when the scheduler has an emergency (it
-    /// cancels itself), unsent commands to expire or an UNKNOWN to reconcile.
-    /// A stale book, stale account health, an unarmed deadman or a pending
-    /// model review does not hold a cancel back.
-    fn cancel_resting(engine: &mut Engine, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
-        use mm_core::engine::CommandStatus;
-        let state = engine.state();
-        if state.commands.values().any(|c| {
-            !matches!(
-                c.status,
-                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-            )
-        }) || state.orders.values().all(|o| o.order.terminal)
-        {
-            return Ok(());
-        }
-        let id = state
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
-        let work = engine
-            .next_work(now_ns, id)
-            .map_err(|reason| format!("protective cancel work selection failed: {reason}"))?;
-        if !matches!(
-            work,
-            Work::DecideContinuous { .. }
-                | Work::WaitUntil { .. }
-                | Work::RefreshPublicBook
-                | Work::RefreshHealth
-                | Work::RenewDeadman
-        ) {
-            return Ok(());
-        }
-        // The outage is not a halt, so the latched emergency plan is empty
-        // here; ask the kernel for the cancels directly. Orders with pending
-        // commands are skipped (and excluded above) until reconciled.
-        let commands = state
-            .resting_cancels(id)
-            .map_err(|reason| format!("protective cancel construction failed: {reason}"))?;
-        if commands.is_empty() {
-            return Ok(());
-        }
-        let expires_ns = now_ns
-            .checked_add(cancel_ttl_ns)
-            .ok_or("cancel deadline overflow")?;
-        // A refused Prepare is NOT a harmless no-op: with live resting
-        // exposure, swallowing it can leave quotes uncancelled indefinitely.
-        // Propagate the failure so the existing daemon shutdown/independent
-        // protection boundary takes over, retaining WAL/UNKNOWN semantics.
-        engine
-            .apply(Event::Prepare {
-                plan: mm_core::joint::control::Plan { commands },
-                now_ns,
-                expires_ns,
-            })
-            .map_err(|reason| format!("protective cancel WAL Prepare failed: {reason}"))?;
-        Ok(())
     }
     /// Starts (Some) or stops recording committed batches; returns the
     /// previous recorder with what it collected.
@@ -2053,7 +1988,7 @@ impl Session {
         if recovery_history_problem(engine, base_state_sequence, true)?.is_some() {
             *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
-                Self::cancel_resting(engine, Self::cancel_ttl_ns(engine, &config)?, now_ns)?;
+                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, &config)?, now_ns)?;
             }
             return Ok(false);
         }
@@ -2164,7 +2099,9 @@ impl Session {
                             if exit.disposal.is_none()
                                 || fingerprint(&recorded_prefix)? != fingerprint(&rebuilt_prefix)?
                             {
-                                return Err("retained recovery changes the recorded disposal prefix".into());
+                                return Err(
+                                    "retained recovery changes the recorded disposal prefix".into(),
+                                );
                             }
                         }
                         context.continuous_joint = after.continuous_joint.clone();
@@ -2525,6 +2462,14 @@ impl Session {
                     options,
                     clock,
                 )?;
+                Ok(Step::Progress)
+            }
+            Work::ProtectiveCancel { plan, expires_ns } => {
+                engine.apply(Event::Prepare {
+                    plan,
+                    now_ns: now,
+                    expires_ns,
+                })?;
                 Ok(Step::Progress)
             }
             Work::ExpireUnsent { at_ns } => {

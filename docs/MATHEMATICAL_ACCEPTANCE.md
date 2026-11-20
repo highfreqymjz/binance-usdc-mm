@@ -901,3 +901,25 @@ State v59、ModelRelease v33，posterior key 为 `joint-posterior-key-v7-pgf-der
 财富场允许仿射坐标项加全局有界的已有非线性表达式。它们的系数绝对值之和给出 |f| ≤ W(1+|x|) 及 |f| ≤ WV。普通跳财富的绝对补偿率由 2LWV 控制，running 财富由 WV 控制，均使用向外舍入区间。总系数 d 给出固定剩余时长 h 下的增量财富界 [-B,B]，其中 B=d(m₀+ah)h exp(ch)。计算使用既有认证指数区间，指数超出实现支持范围时返回未知。没有把 Gaussian 均值当作点路径，也没有使用发布 box 截去路径。停止累积和未来合法流切换均被该界覆盖，终端仍使用同一绝对 T 与空仓 g。
 
 这扩展了具有无界连续财富依赖的空仓 BudgetLeaf 和线上等待价值界。包含实际持仓、未确认撤单和在途订单的完整安全策略类，以及实际新增风险反馈策略的全程风险仍待交付。在线策略身份更新到 v27，Proposal replay v49，State v72。
+
+
+### 2026-11-20 预算耗尽后的持久化反馈与撤单
+
+实际入口 `Engine::assess_continuous`、`decide_continuous` 和 `record_continuous_assessment` 在计算预算耗尽时提交 `ContinuousComputeDeadline`。Core 校验同一已交付信息和模型时钟，撤销上一轮发送资格及 Review 定时，并在 State 中保留保护撤单义务。该事件使用 WAL Safety 预算。条件后验与实际持仓、在途命令继续由原观察及订单生命周期更新。
+
+拒绝的 `ContinuousAssessment` 同样持久化撤单义务，记录使用 Safety 预算。配置的恢复撤单寿命通过 `ProtectiveCancelRequested` 持久化。Core 默认寿命取已有安全合同的 `health_ttl_ms`。新入场策略的证书仍需覆盖实际使用的寿命和后续政策。获得完整资格并提交新的 `ContinuousDecision` 才可用新策略替代这项义务。
+
+`next_work` 优先撤回尚未发送的 Post、Amend 及 Replace 子命令，保留已发送父命令的核账义务。等待中的命令解除后，调度器直接生成 `ProtectiveCancel`，并由同步 Session 与异步 Driver 提交原 `Prepare`。订单收到终态证据之前仍有敞口。过期撤单可以经原 ExpireUnsent 路径释放，再由保留的义务生成下一次合法撤单。Restart 保留该义务，原恢复路径继续将已尝试命令置为 UNKNOWN，并核账后继续保护。
+
+Connector 中原 `cancel_resting` 构造与重复调度判断已删除，调用统一进入 Core。外层计算预算耗尽保持可继续接收条件观察。此阶段提供实际可执行回退链，完整 Post/Keep/Cancel/Amend/Replace/Review 的同策略价值和风险证明仍待交付。策略身份 v28，Proposal replay v50，State v73。已执行离线全特性 workspace 编译及 diff 空白检查，未运行测试。
+
+### 2026-11-20 非作者静态经济证明复核
+
+由独立子 Agent Einstein 只读复核本节之前的非爆发与二阶矩续值推导，复核基线 HEAD 为 `f89fd9544faada66a725fcde102c97a4684421b6`。复核使用同一工作区，覆盖以下源码内容。
+
+- `crates/mm-core/src/joint/belief_qvi/slot_growth.rs`，SHA-256 `ee55a40d16c28be1649bba8277a09ced02785465b51d3c40fe98160edd5bd102`。
+- `crates/mm-core/src/joint/qvi_runtime/continuation_bound.rs`，SHA-256 `222735d0727b706bac4f124ad50e65dec97ec019fa6e9a41c5e7c2c1ed35fe2a`。
+
+复核结论为受限空仓、仅流切换域内的 ProvenUnderAssumptions。审查者逐项复核了记忆驱动的有限期望跳数、初始与观测目标模式闭包、Gaussian 初始二阶矩、共同扩散方差、收缩仿射重置的增长系数，以及强度乘跳跃财富的绝对补偿界。上述前提支持 `E[V(X_s)] ≤ (m₀+as)exp(cs)` 和固定剩余时长的 `|E[ΔW_h]| ≤ d(m₀+ah)h exp(ch)`，当前消费端保持相同绝对 T 与已解决空仓的终端增量约定。
+
+复核依赖上游有限模型校验、归一化后验、合法协方差、诊断 simplex 坐标及物理 sweep 增量误差合同。上游证明、非零算子误差传播、实际持仓、挂单、在途命令及新增风险反馈策略的全程风险仍有待复核。该复核未运行测试或真实执行。#56 保持未完成。
