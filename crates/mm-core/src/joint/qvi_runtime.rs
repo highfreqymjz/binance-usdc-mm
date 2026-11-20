@@ -920,7 +920,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 58;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 59;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1069,11 +1069,14 @@ fn account_path_risk(
     )
 }
 
-/// Includes the known execution mode and authoritative order/command facts.
+/// Review prefix: execution facts and committed source progress. A timer
+/// that only filters covered silence does not advance a source watermark.
 pub fn feedback_execution_signature(state: &EngineState) -> Result<String> {
     controller::fingerprint(&(
         mode_signature(state)?,
         state.continuous_state.as_ref().map(|information| information.mode),
+        &state.source_sequences,
+        &state.public_sources,
     ))
 }
 pub fn mode_signature(state: &EngineState) -> Result<String> {

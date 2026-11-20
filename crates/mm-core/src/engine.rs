@@ -20,8 +20,8 @@ use std::{
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
-/// fail closed: v84 changes the replayed value bound for a flat wait.
-pub const STATE_VERSION: u32 = 84;
+/// fail closed: v85 binds the feedback review prefix to source progress.
+pub const STATE_VERSION: u32 = 85;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -776,7 +776,7 @@ pub struct State {
     pub continuous: Option<Arc<crate::joint::qvi_runtime::Artifact>>,
     #[serde(deserialize_with = "required_option")]
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
-    /// Actual post-decision execution facts, retained with the WAL decision.
+    /// Post-decision execution facts and source progress, retained with the WAL decision.
     #[serde(deserialize_with = "required_option")]
     pub last_continuous_execution_signature: Option<String>,
     /// Causal boundary after the root decision or its validated local attempts.
@@ -3314,6 +3314,7 @@ impl State {
         // advances that same policy prefix before the socket recheck. A venue
         // observation, timeout or dependency release cannot advance this right.
         if let Event::Attempt { command_id, .. } = event
+            && local_transported
             && self.last_continuous.is_some()
             && self.check_model_available().is_ok()
             && self.commands.get(command_id).is_some_and(|intent| matches!(
@@ -7967,8 +7968,8 @@ impl Engine {
             return renewal_work(&safety);
         }
         if let Some(artifact) = &self.state.continuous {
-            // Receipts, quantity changes, timeout and dependency release require
-            // a fresh decision even when the model's mode number is unchanged.
+            // Committed source progress and execution changes can end a
+            // hold before its timer. Covered silence alone cannot.
             let at_ns = match &self.state.last_continuous {
                 Some(last)
                     if self.state.last_continuous_execution_signature.as_ref()
@@ -7978,6 +7979,9 @@ impl Engine {
                 {
                     artifact.model_deadline_ns(last.decision.next_review)?
                 }
+                Some(last) if last.now_ns == now_ns => now_ns
+                    .checked_add(1)
+                    .ok_or("feedback review clock exhausted")?,
                 _ => now_ns,
             };
             return Ok(if now_ns >= at_ns {
