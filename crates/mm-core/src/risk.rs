@@ -441,9 +441,11 @@ pub struct PathRiskState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     covered_through_seconds: Option<f64>,
     pub quantity_atoms: i64,
-    pub wealth: PathInterval,
-    /// The stored wealth is only a numerical estimate after an unverified
-    /// increment. Legacy snapshots cannot prove the increments they contain.
+    /// Absent if no starting wealth was observed. A model reward increment
+    /// cannot substitute for that missing account observation.
+    pub wealth: Option<PathInterval>,
+    /// Even when present, wealth is only a numerical estimate after an
+    /// unverified increment. Legacy snapshots cannot prove their increments.
     #[serde(default = "default_unknown_wealth")]
     pub(crate) wealth_unknown: bool,
     /// Older snapshots may contain wealth hits derived from unverified
@@ -455,7 +457,7 @@ pub struct PathRiskState {
     pub margin_buffer: Option<PathInterval>,
     /// Lower bound from known endpoints only; no drawdown preference is added.
     /// Legacy snapshots with unverified wealth history cannot certify it.
-    pub peak_wealth_lower: f64,
+    pub peak_wealth_lower: Option<f64>,
     /// Upper bound on the path minimum from known margin observations only.
     pub minimum_margin_upper: Option<f64>,
     pub first_hits: Vec<PathRiskHit>,
@@ -598,13 +600,13 @@ impl PathRiskState {
             at_seconds: initial.at_seconds,
             covered_through_seconds: (initial.at_seconds == 0.0).then_some(0.0),
             quantity_atoms: initial.quantity_atoms,
-            wealth: initial.wealth,
+            wealth: Some(initial.wealth),
             wealth_unknown: false,
             wealth_hit_history_verified: true,
             holding_age_seconds: initial.holding_age_seconds,
             exposure_atom_seconds: initial.exposure_atom_seconds,
             margin_buffer: initial.margin_buffer,
-            peak_wealth_lower: initial.wealth.lower,
+            peak_wealth_lower: Some(initial.wealth.lower),
             minimum_margin_upper: initial.margin_buffer.map(|m| m.upper),
             first_hits: Vec::new(),
             continuous_path_unknown: false,
@@ -620,6 +622,37 @@ impl PathRiskState {
         state.check_boundaries(contract, 0.0)?;
         Ok(state)
     }
+    /// Seed a branch from its modeled position, without claiming any account
+    /// resources or covered history. This is not an account observation.
+    pub(crate) fn without_account(
+        contract: &PathRiskContract,
+        at_seconds: f64,
+        quantity_atoms: i64,
+    ) -> Result<Self> {
+        let state = Self {
+            contract_sha256: contract.fingerprint()?,
+            at_seconds,
+            covered_through_seconds: None,
+            quantity_atoms,
+            wealth: None,
+            wealth_unknown: true,
+            wealth_hit_history_verified: false,
+            holding_age_seconds: None,
+            exposure_atom_seconds: None,
+            margin_buffer: None,
+            peak_wealth_lower: None,
+            minimum_margin_upper: None,
+            first_hits: Vec::new(),
+            continuous_path_unknown: true,
+            boundary_unknown: true,
+            history_unknown: true,
+            physical_coordinate_tube: None,
+            physical_coordinate_reference: None,
+            physical_coordinate_tube_unknown: true,
+        };
+        state.validate(contract)?;
+        Ok(state)
+    }
     pub fn validate(&self, contract: &PathRiskContract) -> Result<()> {
         if self.contract_sha256 != contract.fingerprint()?
             || !self.at_seconds.is_finite()
@@ -627,13 +660,18 @@ impl PathRiskState {
             || self
                 .covered_through_seconds
                 .is_some_and(|end| !end.is_finite() || end < 0.0 || end > self.at_seconds)
-            || !self.peak_wealth_lower.is_finite()
-            || (!self.wealth_unknown && self.peak_wealth_lower < self.wealth.lower)
+            || self.peak_wealth_lower.is_some_and(|peak| !peak.is_finite())
+            || self.wealth.is_some() != self.peak_wealth_lower.is_some()
+            || (!self.wealth_unknown
+                && !matches!((self.wealth, self.peak_wealth_lower),
+                    (Some(wealth), Some(peak)) if peak >= wealth.lower))
             || self.minimum_margin_upper.is_some_and(|m| !m.is_finite())
         {
             return Err("physical path risk state/contract mismatch".into());
         }
-        self.wealth.validate()?;
+        if let Some(wealth) = self.wealth {
+            wealth.validate()?;
+        }
         if let Some(tube) = &self.physical_coordinate_tube {
             if tube.is_empty() || self.physical_coordinate_tube_unknown {
                 return Err("invalid carried physical coordinate tube".into());
@@ -663,7 +701,12 @@ impl PathRiskState {
         {
             nonnegative_interval(value)?;
         }
-        if self.quantity_atoms == 0 && self.holding_age_seconds != Some(PathInterval::point(0.0)) {
+        if self.quantity_atoms == 0
+            && self.holding_age_seconds != Some(PathInterval::point(0.0))
+            && !(self.holding_age_seconds.is_none()
+                && self.wealth.is_none()
+                && self.history_unknown)
+        {
             return Err("flat physical position has nonzero/unknown holding age".into());
         }
         for (index, hit) in self.first_hits.iter().enumerate() {
@@ -695,6 +738,8 @@ impl PathRiskState {
             && !self.continuous_path_unknown
             && !self.boundary_unknown
             && !self.wealth_unknown
+            && self.wealth.is_some()
+            && self.peak_wealth_lower.is_some()
             && !self.history_unknown
             && self.has_physical_coordinate_support()
             && self.holding_age_seconds.is_some()
@@ -758,11 +803,8 @@ impl PathRiskState {
             } else {
                 resource_start
             };
-        if !self.wealth_unknown {
-            let loss = sub_interval(
-                contract.money(contract.initial_cash_product_atoms)?,
-                self.wealth,
-            )?;
+        if let Some(wealth) = self.wealth.filter(|_| !self.wealth_unknown) {
+            let loss = sub_interval(contract.money(contract.initial_cash_product_atoms)?, wealth)?;
             self.upper_boundary(
                 PathRiskBoundary::MaximumLoss,
                 loss,
@@ -772,7 +814,7 @@ impl PathRiskState {
             );
             let shortfall = sub_interval(
                 contract.money(contract.mandate.protected_product_atoms)?,
-                self.wealth,
+                wealth,
             )?;
             self.upper_boundary(
                 PathRiskBoundary::ProtectedWealth,
@@ -877,19 +919,16 @@ impl PathRiskState {
         enclosure: &crate::joint::wealth::DeterministicPathEnclosure,
     ) -> Result<()> {
         self.validate(contract)?;
-        if !enclosure.matches(self) {
+        if self.wealth.is_none() || !enclosure.matches(self) {
             return Err("deterministic path proof does not bind the initial resources".into());
         }
         let start = self.at_seconds;
         let mut next = self.clone();
         next.continuous_path_unknown |= !self.has_covered_clock();
         next.advance_resource_clock(enclosure.end_seconds())?;
-        next.wealth = enclosure.endpoint_wealth();
+        next.set_wealth(enclosure.endpoint_wealth());
         next.physical_coordinate_tube = Some(enclosure.endpoint_coordinates().to_vec());
         next.physical_coordinate_reference = Some(enclosure.numerical_endpoint().to_vec());
-        if !next.wealth_unknown {
-            next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
-        }
         next.margin_buffer = enclosure.endpoint_margin();
         if let Some(path) = enclosure.whole_path_margin() {
             // A definite hit on this segment does not rule out an earlier
@@ -959,9 +998,8 @@ impl PathRiskState {
         let start = self.at_seconds;
         let mut next = self.clone();
         next.advance_resource_clock(end_seconds)?;
-        next.wealth = add_interval(next.wealth, wealth_delta)?;
-        if !next.wealth_unknown {
-            next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
+        if let Some(wealth) = next.wealth {
+            next.set_wealth(add_interval(wealth, wealth_delta)?);
         }
         next.continuous_path_unknown |= !self.has_covered_clock();
         if end_seconds > start {
@@ -980,6 +1018,15 @@ impl PathRiskState {
         next.validate(contract)?;
         *self = next;
         Ok(())
+    }
+    fn set_wealth(&mut self, wealth: PathInterval) {
+        self.wealth = Some(wealth);
+        if !self.wealth_unknown {
+            self.peak_wealth_lower = Some(
+                self.peak_wealth_lower
+                    .map_or(wealth.lower, |peak| peak.max(wealth.lower)),
+            );
+        }
     }
     /// A numerical increment without a verified enclosure cannot support
     /// later wealth-boundary conclusions, even after a new coordinate tube.
@@ -1014,9 +1061,8 @@ impl PathRiskState {
         }
         next.quantity_atoms = new_quantity_atoms;
         next.invalidate_physical_coordinates();
-        next.wealth = add_interval(next.wealth, wealth_delta)?;
-        if !next.wealth_unknown {
-            next.peak_wealth_lower = next.peak_wealth_lower.max(next.wealth.lower);
+        if let Some(wealth) = next.wealth {
+            next.set_wealth(add_interval(wealth, wealth_delta)?);
         }
         next.margin_buffer = margin_buffer;
         if margin_buffer.is_none() {
@@ -1314,7 +1360,7 @@ mod path_risk_tests {
         flow.drift[0].intercept = -25.0;
         let proof = prove(&c, &flow, &s, 1.0).unwrap();
         s.advance_enclosed_segment(&c, &proof).unwrap();
-        assert_eq!(s.wealth, PathInterval::point(75.0));
+        assert_eq!(s.wealth, Some(PathInterval::point(75.0)));
         assert!(
             s.first_hits
                 .iter()

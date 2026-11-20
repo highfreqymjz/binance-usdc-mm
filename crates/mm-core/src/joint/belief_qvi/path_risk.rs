@@ -25,7 +25,7 @@ fn contract_state<'a>(
     }
 }
 
-pub(super) fn quantity(law: &JointLaw, mode: usize) -> Result<i64> {
+pub(in crate::joint) fn quantity(law: &JointLaw, mode: usize) -> Result<i64> {
     law.catalog
         .get(mode)
         .ok_or("joint risk physical mode absent")?

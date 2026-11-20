@@ -3398,10 +3398,6 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 path_risk: joint.path_risk.clone(),
                 lot_atoms: lot,
                 request_headroom_axis: Some(g.request_axis()),
-                // The released Core loop dispatches durable prepared commands
-                // on this deterministic cadence. QVI inserts the boundary in
-                // its first-arrival mesh before activation/receipt hazards run.
-                local_dispatch_seconds: g.time_step_seconds,
                 catalog: modes.clone(),
                 other_events: others,
                 interventions,
@@ -3885,7 +3881,14 @@ pub fn joint_seed_from_state(
             .joint
             .as_ref()
             .and_then(|j| j.path_risk.as_ref())
-            .map(|contract| mm_core::joint::qvi_runtime::account_path_risk(contract, state, time))
+            .map(|contract| {
+                mm_core::joint::qvi_runtime::root_path_risk(
+                    contract,
+                    state,
+                    time,
+                    state.ledger.position,
+                )
+            })
             .transpose()?,
         state: State {
             mode: 0,

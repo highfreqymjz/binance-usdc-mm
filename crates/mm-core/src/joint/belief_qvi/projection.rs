@@ -7,7 +7,7 @@ use qvi::cell_enclosure::Interval;
 
 pub(super) const VERSION: &str = "joint-grid-support-projection-v5-count-frontier";
 pub(crate) const UNQUALIFIED: &str =
-    "joint posterior has escaped support; complete-kernel error is unknown";
+    "joint posterior observation/transition/tail error is not qualified for control";
 
 /// Structured error state for the joint filtering/operator path.
 ///

@@ -12,7 +12,7 @@ mod evolution;
 mod first_arrival;
 mod gaussian;
 pub use gaussian::BranchCovariance;
-mod path_risk;
+pub(super) mod path_risk;
 mod posterior;
 use posterior::{JointBranchMeasure, compact_joint_branches};
 pub(crate) mod projection;
@@ -1987,7 +1987,7 @@ pub struct PhysicalEventBinding {
     pub priority_guard: Vec<usize>,
     pub price_guard: Vec<JointPriceGuard>,
 }
-pub const JOINT_LAW_SCHEMA: u32 = 7;
+pub const JOINT_LAW_SCHEMA: u32 = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2002,11 +2002,6 @@ pub struct JointLaw {
     /// consumes a unit in both the known state and the hidden branches.
     #[serde(deserialize_with = "required_joint_option")]
     pub request_headroom_axis: Option<usize>,
-    /// Released deterministic Core dispatch delay from a prepared command to
-    /// its durable attempt. The delay is part of the same causal law used by
-    /// filtering and valuation. A prepared command remains non-physical until
-    /// this transition occurs.
-    pub local_dispatch_seconds: f64,
     pub catalog: Vec<super::parametric::CatalogMode>,
     pub other_events: Vec<JointOtherBinding>,
     pub interventions: Vec<JointInterventionBinding>,
@@ -2340,8 +2335,6 @@ impl JointLaw {
             })
             || !self.maximum_sweep_jump_error.is_finite()
             || self.maximum_sweep_jump_error <= 0.0
-            || !self.local_dispatch_seconds.is_finite()
-            || self.local_dispatch_seconds <= 0.0
             || model.hidden_states == 0
             || self.lot_atoms <= 0
             || self.catalog.len() != model.modes.len()
@@ -6441,23 +6434,9 @@ impl JointKernel<'_> {
     /// posterior weights. Failed positivity requires a finer maximum_step;
     /// it cannot silently create source-dependent receipt times.
     fn first_arrival_mesh(&self, state: &JointPosterior, _flow: &str, dt: f64) -> Result<Vec<f64>> {
-        let dispatch_boundary = state
-            .known_commands
-            .iter()
-            .any(|command| command.status == crate::engine::CommandStatus::Prepared)
-            .then_some(state.time + self.law.local_dispatch_seconds);
-        self.propagation_mesh_with_boundary(state.time, state.time + dt, dt, dispatch_boundary)
+        self.propagation_mesh(state.time, state.time + dt, dt)
     }
     fn propagation_mesh(&self, start: f64, end: f64, duration: f64) -> Result<Vec<f64>> {
-        self.propagation_mesh_with_boundary(start, end, duration, None)
-    }
-    fn propagation_mesh_with_boundary(
-        &self,
-        start: f64,
-        end: f64,
-        duration: f64,
-        boundary_after_start: Option<f64>,
-    ) -> Result<Vec<f64>> {
         let step = self.propagation.maximum_step;
         if !start.is_finite()
             || !end.is_finite()
@@ -6477,13 +6456,7 @@ impl JointKernel<'_> {
             if elapsed == duration {
                 return Ok(mesh);
             }
-            let mut dt = step.min(duration - elapsed);
-            if let Some(boundary) = boundary_after_start {
-                let boundary_elapsed = boundary - start;
-                if boundary_elapsed > elapsed && boundary_elapsed < duration {
-                    dt = dt.min(boundary_elapsed - elapsed);
-                }
-            }
+            let dt = step.min(duration - elapsed);
             // The last step lands on `duration` exactly: elapsed + (duration
             // - elapsed) can round one ulp short, and at model times of 1e5 s
             // start + that sum already rounds to `end`, which the check below
@@ -6550,14 +6523,11 @@ impl JointKernel<'_> {
         if mesh.is_empty() || mesh.len() > self.propagation.maximum_steps {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
+        // Prepared commands are not physical. There is no release law for
+        // the Core scheduler's decision-to-durable-attempt delay. The online
+        // filter transports attempts at their recorded times; an autonomous
+        // prediction must not manufacture one from the propagation mesh.
         let mut survivor = state.clone();
-        let dispatch_identities = state
-            .known_commands
-            .iter()
-            .filter(|command| command.status == crate::engine::CommandStatus::Prepared)
-            .map(|command| command.identity.clone())
-            .collect::<Vec<_>>();
-        let mut dispatched = false;
         let mut survival_mass = 1.0;
         let mut elapsed = 0.0;
         let mut outcomes = Vec::new();
@@ -6606,7 +6576,7 @@ impl JointKernel<'_> {
                         positive_product(branch.mass, positive_product(step, survival_mass)?)?;
                 }
             }
-            outcomes.extend(self.project_first_arrival(&survivor, &endpoint, flow, emissions)?);
+            outcomes.extend(self.project_first_arrival(&endpoint, flow, emissions)?);
             if outcomes.len() > self.law.maximum_observations {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
@@ -6614,24 +6584,6 @@ impl JointKernel<'_> {
             self.model.validate_joint(self.law, &silent)?;
             survivor = silent;
             elapsed = next_elapsed;
-            if !dispatched && elapsed + f64::EPSILON >= self.law.local_dispatch_seconds {
-                for identity in &dispatch_identities {
-                    if survivor
-                        .known_commands
-                        .iter()
-                        .any(|command| &command.identity == identity
-                            && command.status == crate::engine::CommandStatus::Prepared)
-                    {
-                        survivor = self.model.joint_local_execution(
-                            self.law,
-                            &survivor,
-                            identity,
-                            crate::engine::CommandStatus::Attempted,
-                        )?;
-                    }
-                }
-                dispatched = true;
-            }
         }
         if elapsed != dt || survivor.time != end {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
@@ -6640,7 +6592,7 @@ impl JointKernel<'_> {
             branch.mass = positive_product(branch.mass, survival_mass)?;
         }
         let silent = vec![("silent".to_string(), std::mem::take(&mut survivor.branches))];
-        outcomes.extend(self.project_first_arrival(state, &survivor, flow, silent)?);
+        outcomes.extend(self.project_first_arrival(&survivor, flow, silent)?);
         if outcomes.len() > self.law.maximum_observations {
             return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
         }
@@ -6648,7 +6600,6 @@ impl JointKernel<'_> {
     }
     fn project_first_arrival(
         &self,
-        state: &JointPosterior,
         endpoint: &JointPosterior,
         flow: &str,
         raw: Vec<(String, Vec<JointBranch>)>,
@@ -8200,7 +8151,6 @@ mod joint_notification_invariants {
             other_events: vec![],
             interventions: vec![],
             request_headroom_axis: None,
-            local_dispatch_seconds: 0.01,
             schema: JOINT_LAW_SCHEMA,
             maximum_branches: 1000,
             maximum_pending: 10,
@@ -9226,7 +9176,8 @@ mod joint_notification_invariants {
         let physically_filled = pending(&model, &law, &prior);
         let risk = physically_filled.branches[0].path_risk.as_ref().unwrap();
         assert_eq!(risk.quantity_atoms, 2);
-        assert!(risk.wealth.lower <= 107.0 && risk.wealth.upper >= 107.0);
+        let wealth = risk.wealth.unwrap();
+        assert!(wealth.lower <= 107.0 && wealth.upper >= 107.0);
         let received = model
             .condition_joint(
                 &law,
@@ -9256,8 +9207,9 @@ mod joint_notification_invariants {
                 law.catalog[branch.state.mode].inventory_lots
             );
             assert!(risk.continuous_path_unknown);
-            assert!(risk.wealth.lower <= 100.0 + branch.accrued_wealth);
-            assert!(risk.wealth.upper >= 100.0 + branch.accrued_wealth);
+            let wealth = risk.wealth.unwrap();
+            assert!(wealth.lower <= 100.0 + branch.accrued_wealth);
+            assert!(wealth.upper >= 100.0 + branch.accrued_wealth);
         }
         let mut old_wire = serde_json::to_value(&prior).unwrap();
         old_wire["branches"][0]
@@ -11159,7 +11111,6 @@ mod joint_notification_invariants {
         b.state.coordinates[0] += 1.0;
         let outcomes = kernel
             .project_first_arrival(
-                &prior,
                 &prior,
                 "wait",
                 vec![("public:trade".into(), vec![a, b])],

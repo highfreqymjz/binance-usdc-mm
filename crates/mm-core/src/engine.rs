@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed because path-wealth and proposal semantics changed.
-pub const STATE_VERSION: u32 = 57;
+pub const STATE_VERSION: u32 = 58;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1801,7 +1801,31 @@ impl State {
         next.prepare(plan, now_ns, expires_ns)?;
         Ok(next)
     }
+    /// Build a hypothetical execution prefix for QVI diagnostics. Only new
+    /// Maker commands in this plan skip live authorization/account gates;
+    /// existing intents and protective commands keep their normal gates. The
+    /// clone is used only for binding a numerical successor, not for replay or
+    /// dispatch, and no originating decision certificate is created here.
+    pub(crate) fn preview_valuation_plan(
+        &self,
+        plan: &Plan,
+        now_ns: u64,
+        expires_ns: u64,
+    ) -> Result<Self> {
+        let mut next = self.clone();
+        next.prepare_prefix(plan, now_ns, expires_ns, true)?;
+        Ok(next)
+    }
     fn prepare(&mut self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
+        self.prepare_prefix(plan, now, expires, false)
+    }
+    fn prepare_prefix(
+        &mut self,
+        plan: &Plan,
+        now: u64,
+        expires: u64,
+        valuation_only: bool,
+    ) -> Result<()> {
         self.clock(now)?;
         if expires <= now {
             return Err("expired core intent".into());
@@ -1848,6 +1872,8 @@ impl State {
                     return Err("reduce requires a reconciled position".into());
                 }
                 self.health.as_ref().map_or(0, |h| h.facts_version)
+            } else if valuation_only {
+                self.health.as_ref().map_or(0, |h| h.facts_version)
             } else {
                 self.healthy(now)?.facts_version
             };
@@ -1876,7 +1902,7 @@ impl State {
                 },
             );
         }
-        self.activate_ready(now)?;
+        self.activate_ready_prefix(now, valuation_only.then_some(plan))?;
         if plan.commands.iter().any(|c| {
             self.commands
                 .get(&c.id)
@@ -1887,6 +1913,9 @@ impl State {
         Ok(())
     }
     fn activate_ready(&mut self, now: u64) -> Result<()> {
+        self.activate_ready_prefix(now, None)
+    }
+    fn activate_ready_prefix(&mut self, now: u64, valuation_plan: Option<&Plan>) -> Result<()> {
         let ids: Vec<_> = self.commands.keys().copied().collect();
         for id in ids {
             let intent = self.commands[&id].clone();
@@ -1909,10 +1938,20 @@ impl State {
             }) {
                 continue;
             }
-            if (matches!(
-                intent.command.action,
-                Action::Post { .. } | Action::Amend { .. }
-            ) && (self.healthy(now).is_err()
+            let maker = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. });
+            let hypothetical = maker
+                && valuation_plan.is_some_and(|plan| plan.commands.iter().any(|c| c.id == id));
+            if hypothetical {
+                // Require real market geometry, venue filters and modeled
+                // action support. No assertion about private account health,
+                // permissions or statistical/economic qualification follows.
+                if let Err(reason) = self.valuation_quote_gate(&intent.command.action, now) {
+                    let item = self.commands.get_mut(&id).ok_or("missing intent")?;
+                    item.status = CommandStatus::Abandoned;
+                    item.resolved_evidence = Some(reason);
+                    continue;
+                }
+            } else if (maker && (self.healthy(now).is_err()
                 || self.quote_gate(&intent.command.action, now).is_err()))
                 || (matches!(intent.command.action, Action::Reduce { .. })
                     && !self.position_confirmed)
@@ -1922,7 +1961,7 @@ impl State {
             // A fact event must never be rejected because a subsequent command
             // is now illegal. Activation failures abandon only the unsent child.
             let mut trial = self.clone();
-            match trial.activate(&intent, now) {
+            match trial.activate(&intent, now, hypothetical) {
                 Ok(()) => {
                     trial.commands.get_mut(&id).ok_or("missing intent")?.status =
                         CommandStatus::Prepared;
@@ -2033,9 +2072,13 @@ impl State {
             .as_ref()
             .ok_or("joint operator error lacks installed artifact")?;
         let kernel_version = artifact.current_joint_kernel_version()?;
-        if record.support_projection.is_some()
-            || !record.operator_error.qualifies_for_control(&kernel_version)
-        {
+        if record.support_projection.is_some() {
+            return Err("joint posterior has omitted support; its complete-kernel error is not qualified for control".into());
+        }
+        // This admission gate has no consumer for a nonzero numerical
+        // allowance yet. Accepting a bound requires propagating it through
+        // the value comparison and risk of the actual executed policy.
+        if !record.operator_error.qualifies_for_control(&kernel_version) {
             return Err(crate::joint::belief_qvi::projection::UNQUALIFIED.into());
         }
         Ok(())
@@ -2276,6 +2319,15 @@ impl State {
             .as_ref()
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
             .ok_or("no eligible official fee schedule: new quotes withheld")?;
+        self.check_passive_geometry(side, price_ticks)
+    }
+    fn valuation_quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+        self.action_support_gate(action)?;
+        let (side, price) = self.quote_side_price(action)?.ok_or("missing passive quote")?;
+        self.check_passive_geometry(side, price)?;
+        self.price_band_gate(action, now_ns)
+    }
+    fn check_passive_geometry(&self, side: i64, price_ticks: i64) -> Result<()> {
         let price = price_ticks
             .checked_mul(self.config.contract.units().tick)
             .ok_or("quote price overflow")?;
@@ -2299,7 +2351,7 @@ impl State {
         }
         Ok(())
     }
-    fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
+    fn activate(&mut self, intent: &Intent, now: u64, hypothetical: bool) -> Result<()> {
         if now >= intent.expires_ns {
             return Err("unsent command expired".into());
         }
@@ -2344,7 +2396,9 @@ impl State {
                         reduce_only: false,
                     },
                 );
-                self.check_risk(now)?;
+                if !hypothetical {
+                    self.check_risk(now)?;
+                }
             }
             Action::Cancel { key } => {
                 if !caps.cancel {
@@ -2380,7 +2434,9 @@ impl State {
                 })?;
                 // Reserve both old and prospective price until definitive outcome.
                 order.price = order.price.max(price);
-                self.check_risk(now)?;
+                if !hypothetical {
+                    self.check_risk(now)?;
+                }
             }
             Action::Reduce { side, lots, limit } => {
                 if self.orders.contains_key(&intent.command.id) {
@@ -4392,6 +4448,9 @@ impl State {
             } => {
                 if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION {
                     return Err("unsupported continuous proposal replay version".into());
+                }
+                if !proposal.readiness.admits_send() {
+                    return Err("diagnostic or refused proposal cannot prepare a live plan".into());
                 }
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale continuous proposal".into());

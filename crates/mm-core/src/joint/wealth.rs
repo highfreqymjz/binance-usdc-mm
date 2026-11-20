@@ -265,7 +265,10 @@ pub fn enclose_deterministic_path(
     if !initial.has_physical_coordinate_support() {
         return Ok(None);
     }
-    initial.wealth.validate()?;
+    let Some(initial_wealth) = initial.wealth else {
+        return Ok(None);
+    };
+    initial_wealth.validate()?;
     if let Some(margin) = initial.margin_buffer {
         margin.validate()?;
     }
@@ -460,8 +463,8 @@ pub fn enclose_deterministic_path(
     } else if inventory_lots != 0 {
         return Ok(None);
     }
-    let endpoint_wealth = add_interval(initial.wealth, endpoint_delta)?;
-    let whole_path_wealth = add_interval(initial.wealth, path_delta)?;
+    let endpoint_wealth = add_interval(initial_wealth, endpoint_delta)?;
+    let whole_path_wealth = add_interval(initial_wealth, path_delta)?;
     // Only the isolated position's mark PnL is identified on a no-jump
     // segment with no modeled cash flow. Trading cash rates (including a
     // credit) cannot be assigned to the isolated wallet by this witness.

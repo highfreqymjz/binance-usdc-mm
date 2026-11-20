@@ -564,8 +564,9 @@ struct RuntimeActionBinding {
     successor: Option<JointPosterior>,
 }
 
-/// The intersection of released transition laws and plans actually accepted
-/// by Core at this decision snapshot. It is not a full legal-action cover.
+/// Released transition laws with concrete Core FSM prefixes. Maker prefixes
+/// are hypothetical and not admitted by this binding. It is not a complete
+/// cover of the lawful action domain.
 #[derive(Debug)]
 struct ActionScope {
     source_mode: usize,
@@ -592,7 +593,7 @@ impl ActionScope {
 
     fn evidence(&self) -> String {
         format!(
-            "{} calibrated root actions have exact Core bindings; uncalibrated legal actions and their value gap are unknown; rejected release actions: {}",
+            "{} released root actions have Core FSM bindings for valuation, not send authorization; uncalibrated legal actions and their value gap are unknown; omitted release actions: {}",
             self.bindings.len(),
             self.omissions.join(" | ")
         )
@@ -938,8 +939,8 @@ impl ReadinessCertificate {
         .join("; ")
     }
 }
-/// Binds durable decisions to the atomic receipt and stopped-wait value semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 32;
+/// Binds durable decisions to the readiness and joint valuation semantics.
+pub const PROPOSAL_REPLAY_VERSION: u32 = 33;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1004,27 +1005,39 @@ impl Proposal {
         }
     }
 }
+/// Root path resources. The quantity is the modeled branch coordinate, not
+/// an inferred account position. Public-only input supplies no other account
+/// resources. If a snapshot is present it must reconcile, not fall back.
+pub fn root_path_risk(
+    contract: &crate::risk::PathRiskContract,
+    state: &EngineState,
+    at_seconds: f64,
+    quantity_atoms: i64,
+) -> Result<crate::risk::PathRiskState> {
+    if contract.money_decimals != state.config.contract.money_decimals {
+        return Err("path risk: account and model money units differ".into());
+    }
+    let Some(health) = state.health.as_ref() else {
+        return crate::risk::PathRiskState::without_account(contract, at_seconds, quantity_atoms);
+    };
+    if quantity_atoms != health.reconciled_position || quantity_atoms != state.ledger.position {
+        return Err("path risk: branch, account and ledger positions do not reconcile".into());
+    }
+    account_path_risk(contract, state, health, at_seconds)
+}
+
 /// Physical path resources of the actual reconciled account (design §6.5).
 /// A snapshot supplies a position and an enclosure of trading wealth. Its
 /// one-sided isolated equity is not a two-sided margin observation. Holding
 /// age and exposure before this state are unknown, never zero.
-pub fn account_path_risk(
+fn account_path_risk(
     contract: &crate::risk::PathRiskContract,
     state: &EngineState,
+    health: &crate::engine::AccountHealth,
     at_seconds: f64,
 ) -> Result<crate::risk::PathRiskState> {
-    let health = state
-        .health
-        .as_ref()
-        .ok_or("path risk requires reconciled account health")?;
-    if health.reconciled_position != state.ledger.position {
-        return Err("path risk: account position not reconciled with the ledger".into());
-    }
     if contract.isolated_margin.is_some() && health.position_equity.is_none() {
         return Err("isolated margin law on a cross-margined account".into());
-    }
-    if contract.money_decimals != state.config.contract.money_decimals {
-        return Err("path risk: account and model money units differ".into());
     }
     // The ledger floors at most once after exact residual cash accounting.
     // Unlike AccountHealth::position_equity, its upper rounding allowance is
@@ -2032,7 +2045,7 @@ impl Artifact {
             && controller::fingerprint(&self.model.known_projection(seed)?)?
                 == controller::fingerprint(information)?
             && seed.known_order_keys == order_keys;
-        let posterior = if exact {
+        let mut posterior = if exact {
             seed.clone()
         } else {
             let hidden_execution = seed.known_order_keys.iter().any(Option::is_some)
@@ -2064,19 +2077,23 @@ impl Artifact {
                 branch.state.coordinates = coordinates;
                 let theta = branch.theta.clone();
                 branch.set_theta(theta)?;
-                // Physical resources come from the account now, never the
-                // seed's: wealth, position and margin may all have moved.
-                branch.path_risk = runtime
-                    .law
-                    .path_risk
-                    .as_ref()
-                    .map(|contract| account_path_risk(contract, state, time))
-                    .transpose()?;
             }
             let known = self.model.known_projection(&p)?;
             self.model.set_known_projection(&mut p, &known)?;
             p
         };
+        if let Some(contract) = &runtime.law.path_risk
+            && (!exact || state.health.is_none())
+        {
+            // A shifted seed cannot supply current account resources. Public
+            // only consumers cannot inherit a release seed's private wealth
+            // either, even if the public projection and clock happen to match.
+            for branch in &mut posterior.branches {
+                let quantity =
+                    super::belief_qvi::path_risk::quantity(&runtime.law, branch.state.mode)?;
+                branch.path_risk = Some(root_path_risk(contract, state, time, quantity)?);
+            }
+        }
         self.model.validate_live_joint(&runtime.law, &posterior)?;
         self.check_joint_value_support(&posterior)?;
         Ok(posterior)
@@ -2593,7 +2610,7 @@ impl Artifact {
         {
             let bind = || -> Result<RuntimeActionBinding> {
                 let plan = self.compile_action_plan(source_mode, action_id, information, state)?;
-                let prepared = state.preview_plan(&plan, now_ns, self.expires_ns)?;
+                let prepared = state.preview_valuation_plan(&plan, now_ns, self.expires_ns)?;
                 if !self.joint_kernel(&self.joint).supports_action(prior, action_id)? {
                     return Err(qvi::OUTSIDE_SUPPORT.into());
                 }
@@ -2701,8 +2718,8 @@ impl Artifact {
     }
     /// Evaluate the same released QVI policy for public-data observation.
     /// This yields a diagnostic proposal only; callers must not prepare or
-    /// apply its plan. Account synchronization is absent by design in this
-    /// mode, while model error and risk-budget admission remain in force.
+    /// apply its plan. Missing numerical qualification is reported, not
+    /// used to abort the diagnostic. No missing account fact is invented.
     pub fn propose_observation(
         &self,
         state: &EngineState,
@@ -2720,9 +2737,6 @@ impl Artifact {
         enforce_readiness: bool,
     ) -> Result<Proposal> {
         state.check_model_available()?;
-        state
-            .check_joint_support_for_control()
-            .map_err(|reason| format!("{}: {reason}", qvi::COMPUTE_DEADLINE))?;
         if now_ns >= self.expires_ns
             || delivered.received_ns != now_ns
             || self.model_time(now_ns)? != delivered.time
@@ -2739,30 +2753,7 @@ impl Artifact {
         let (artifact_hash, _) = self.identity()?;
         let (decision, plan, joint_solution_hash) =
             window::decision(self, state, &information, posterior, delivered.time, now_ns)?;
-        // Admission is identical whatever the decision path.
-        let increases_risk = Self::adds_risk(&plan);
-        if increases_risk
-            && !observation_only
-            && !state
-                .official_mark
-                .as_ref()
-                .zip(state.health.as_ref())
-                .is_some_and(|(m, h)| m.price_atoms == h.mark_price)
-        {
-            return Err("model mark and account risk valuation are not synchronized".into());
-        }
-        let account_version = if observation_only {
-            state
-                .health
-                .as_ref()
-                .map_or(0, |health| health.facts_version)
-        } else {
-            state
-                .health
-                .as_ref()
-                .ok_or("account reconciliation missing")?
-                .facts_version
-        };
+        let account_version = state.health.as_ref().map_or(0, |health| health.facts_version);
         let mut readiness = self.readiness(
             state,
             &information,
@@ -3027,6 +3018,7 @@ impl Artifact {
             filtered.source_sequences == state.source_sequences
                 && filtered.public_sources == state.public_sources
         });
+        let operator_refusal = state.check_joint_support_for_control().err();
         let belief = if state.model_fault.is_some() || state.model_unavailable.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "model is faulted or unavailable".into(),
@@ -3040,6 +3032,8 @@ impl Artifact {
             ReadinessConclusion::Unknown {
                 reason: "posterior has not consumed the current causal watermarks".into(),
             }
+        } else if let Some(reason) = &operator_refusal {
+            ReadinessConclusion::Unknown { reason: reason.clone() }
         } else {
             ReadinessConclusion::Ready
         };
@@ -3093,6 +3087,23 @@ impl Artifact {
         let authorized = if observation_only {
             ReadinessConclusion::Unknown {
                 reason: "observation-only evaluation has no send authorization".into(),
+            }
+        } else if (risk_increasing || plan.commands.is_empty()) && operator_refusal.is_some() {
+            // An unidentified posterior neither qualifies new risk nor
+            // replaces the existing fail-closed protective handling with a
+            // production Wait. Cancel/Reduce keep their independent gates.
+            ReadinessConclusion::Blocked {
+                reason: operator_refusal.unwrap_or_default(),
+            }
+        } else if risk_increasing
+            && !state
+                .official_mark
+                .as_ref()
+                .zip(state.health.as_ref())
+                .is_some_and(|(mark, health)| mark.price_atoms == health.mark_price)
+        {
+            ReadinessConclusion::Blocked {
+                reason: "model mark and account risk valuation are not synchronized".into(),
             }
         } else if risk_increasing
             && state

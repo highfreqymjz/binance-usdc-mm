@@ -164,16 +164,6 @@ pub struct SparseActionValue {
     pub maximum_expected_reviews: f64,
     pub successors: Vec<usize>,
 }
-impl SparseActionValue {
-    /// Conservative lower bound for the executable policy represented by this
-    /// action's recorded successor policy. It is available to the live gate
-    /// only after the caller has independently validated the action domain,
-    /// path-risk contract and replay identity.
-    pub(crate) fn executable_policy_lower(&self) -> Option<f64> {
-        let error = sparse_error(self.policy_error).ok()??;
-        finite((self.value - error).next_down()).ok()
-    }
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SparseNode<S> {
     pub time: f64,
@@ -2231,14 +2221,18 @@ mod tests {
         assert!(validate_sparse(&Graph, &forged, &options).is_err());
         let candidate = &solution.nodes[solution.root].actions[0];
         assert!(candidate.lower.is_none(), "the optimum error is unknown");
-        let lower = candidate.executable_policy_lower();
+        // This is only the lower for the choices recorded in this graph.
+        // It does not prove the policy the online controller will execute.
+        let lower = candidate
+            .policy_error
+            .map(|error| (candidate.value - error).next_down());
         assert!(lower.is_some_and(|lower| lower > 2.9 && lower <= 3.0));
 
         options.maximum_depth = 1;
         let truncated = solve_sparse(&Graph, 0.0, &0, &options).unwrap();
         let candidate = &truncated.nodes[truncated.root].actions[0];
         assert!(candidate.lower.is_some(), "the value leaf has an enclosure");
-        assert!(candidate.executable_policy_lower().is_none());
+        assert!(candidate.policy_error.is_none());
     }
 
     #[test]

@@ -22,7 +22,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-core-bound-root-v7";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-rooted-window-core-bound-root-v8";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -587,9 +587,8 @@ pub(super) fn decision(
     let certified_upper =
         |action: &qvi::SparseActionValue| certified_q.get(&action.id).copied().flatten();
 
-    // The flat safe upper is not an unrestricted candidate Q upper.
-    // Every root action enters the same selection set only after its concrete
-    // plan, Core preview, request budget and path-risk certificate pass.
+    // No graph-local result qualifies a new Maker action. Protective actions
+    // still use the restricted value and the separate authoritative Core FSM.
     let mut eligible = Vec::new();
     let mut rejection_reasons = Vec::new();
     for action in &root.actions {
@@ -737,7 +736,8 @@ pub(super) fn decision(
         Some(chosen.id.clone()),
         None,
         vec![
-            format!("root action admission used concrete Core preview, request-budget admission, action evidence, fixed-T continuation and path-risk checks; rejected candidates: {}", rejection_reasons.join(" | ")),
+            format!("root action diagnostics use Core prefixes, request-budget observations, fixed-T continuation and graph-local path screens; selection exclusions: {}", rejection_reasons.join(" | ")),
+            "no counterfactual decision-to-durable-attempt law is released; forecast Prepared states do not start venue hazards without an attempt, and their estimates are not evidence of post-send wealth or risk".into(),
             format!("finite reoptimization envelope: {finite_status}"),
             format!(
                 "fixed-T Bellman solved from the live joint posterior over [t, min(t + {} s, T)]; same K, same disposal g after T",
