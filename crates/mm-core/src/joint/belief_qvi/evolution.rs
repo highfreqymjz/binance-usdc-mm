@@ -668,7 +668,7 @@ impl JointKernel<'_> {
         operator_error = operator_error.with_unknown_reason(if unobserved {
             "first-arrival competing risks are not certified for this survival leg"
         } else {
-            "received transition has no stopped first-arrival time enclosure"
+            "pre-receipt boundary clocks do not enclose the joint marked endpoint and stopping time"
         });
         Ok(JointTransition {
             expected_wealth: joint_wealth(&posterior),

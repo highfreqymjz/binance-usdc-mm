@@ -2398,23 +2398,22 @@ impl Artifact {
     ) -> Result<super::belief_qvi::JointTransition> {
         let runtime = &self.joint;
         let record = state.continuous_likelihood.as_ref();
-        let fsp_seed = if let Some((record, proof)) =
-            record.and_then(|r| Some((r, r.operator_error.filtered_fsp.as_ref()?)))
-        {
-            if record.time == prior.time
-                && record.operator_error.kernel_version.as_deref()
-                    == Some(&self.current_joint_kernel_version()?)
-                && proof.continuation_anchor.as_deref()
-                    == Some(&super::controller::fingerprint(prior)?)
-            {
-                Some(proof)
-            } else {
-                None
-            }
-        } else {
-            None
+        // A support-odds ledger is not a posterior: it cannot reconstruct
+        // hidden destinations, wealth, or the continuous state after a receipt.
+        // Only reuse the enclosure paired with this actual canonical prior.
+        let continuation = match record {
+            None => Ok(None), // first update from the initialized model prior
+            Some(record) => match record.operator_error.filtered_fsp.as_ref() {
+                None => Err("previous posterior has no continuable joint measure"),
+                Some(_) if record.time != prior.time => Err("prior time differs from FSP endpoint"),
+                Some(_) if record.operator_error.kernel_version.as_deref()
+                    != Some(&self.current_joint_kernel_version()?) => Err("prior FSP kernel version differs"),
+                Some(proof) if proof.continuation_anchor.as_deref()
+                    != Some(&super::controller::fingerprint(prior)?) => Err("prior state differs from FSP endpoint"),
+                Some(proof) => Ok(Some(proof)),
+            },
         };
-        self.joint_kernel(runtime)
+        let mut transition = self.joint_kernel(runtime)
             .condition_canonical_received_with_projection(
                 prior,
                 flow,
@@ -2423,9 +2422,9 @@ impl Artifact {
                 known_mode,
                 observed,
                 super::belief_qvi::projection::ProjectionMode::Bounded(
-                    state.continuous_likelihood.as_ref().and_then(|record| record.support_projection),
+                    record.and_then(|record| record.support_projection),
                 ),
-                fsp_seed,
+                continuation.ok().flatten(),
                 |posterior| {
                     self.apply_local_execution(state, posterior)?;
                     let execution = self
@@ -2465,7 +2464,22 @@ impl Artifact {
                     }
                     Ok(())
                 },
-            )
+            )?;
+        if let Err(reason) = continuation {
+            // Keep the diagnostic posterior and its score, not a freshly
+            // normalized full-prefix certificate for an approximate prior.
+            let unknown_support = super::belief_qvi::JointSupportProjection {
+                upper_odds: None,
+                public_count_ceiling: None,
+            };
+            transition.support_projection = Some(unknown_support);
+            let mut error = super::belief_qvi::JointOperatorError::from_projection(Some(unknown_support));
+            for detail in transition.operator_error.unknown_reasons {
+                error = error.with_unknown_reason(detail);
+            }
+            transition.operator_error = error.with_unknown_reason(format!("canonical prefix discontinuity: {reason}"));
+        }
+        Ok(transition)
     }
     /// Extract only coordinates made available by this source receipt. This
     /// function reads canonical facts without modifying the joint posterior;
