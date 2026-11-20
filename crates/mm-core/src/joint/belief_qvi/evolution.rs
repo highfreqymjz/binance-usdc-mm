@@ -193,8 +193,9 @@ impl JointKernel<'_> {
                     }
                     projection
                 });
-                conditioned.operator_error =
-                    JointOperatorError::from_projection(support_projection);
+                conditioned.operator_error = transition
+                    .operator_error
+                    .with_projection(support_projection);
                 conditioned.support_projection = support_projection;
                 Ok(conditioned)
             },
@@ -284,6 +285,7 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint hybrid propagation interval or capacity".into());
         }
+        let bounded = matches!(projection_mode, ProjectionMode::Bounded(_));
         let mut support = match projection_mode {
             ProjectionMode::Strict => None,
             ProjectionMode::Bounded(Some(support)) => Some(support),
@@ -293,6 +295,7 @@ impl JointKernel<'_> {
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
         let mut likelihood_correction: f64 = 0.0;
+        let mut conditional_cme_numerical: Option<f64> = None;
         // Same released clock as first-arrival control, independent of support.
         for dt in self.propagation_mesh(prior.time, end, duration)? {
             let next_elapsed = if dt >= duration - elapsed {
@@ -306,40 +309,47 @@ impl JointKernel<'_> {
                 prior.time + next_elapsed
             };
             let mut continuous_escape = Interval::point(0.0);
-            let finite = if support.is_none_or(|projection| projection.is_complete()) {
-                self.conditional_cme_step(
-                    &posterior,
-                    flow,
-                    next_time,
-                    dt,
-                    if unobserved {
-                        conditional_cme::Coverage::Missing
-                    } else {
-                        conditional_cme::Coverage::Observed
-                    },
-                )?
-            } else {
-                None
-            };
-            let (mut next, point_escape) = if let Some(cme) = finite {
-                (cme.survivor, Interval::point(0.0))
+            // The conditional CME is valid for the represented atoms even
+            // when the projection ledger already contains omitted support.
+            // Its interval survivor mass is kept separate from the midpoint
+            // endpoint masses so the ledger never treats a point estimate as
+            // a retained-mass lower bound.
+            let finite = self.conditional_cme_step(
+                &posterior,
+                flow,
+                next_time,
+                dt,
+                if unobserved {
+                    conditional_cme::Coverage::Missing
+                } else {
+                    conditional_cme::Coverage::Observed
+                },
+            )?;
+            let (mut next, point_escape, cme_retained) = if let Some(cme) = finite {
+                conditional_cme_numerical = Some(
+                    Interval::point(conditional_cme_numerical.unwrap_or(0.0))
+                        .add(cme.numerical_error)?
+                        .upper,
+                );
+                (cme.survivor, cme.escaped_tail, Some(cme.retained_mass))
             } else {
                 let endpoint = self.latent_endpoint(
                     &posterior,
                     flow,
                     next_time,
                     dt,
-                    support.is_some().then_some(&mut continuous_escape),
+                    bounded.then_some(&mut continuous_escape),
                 )?;
-                if support.is_some() {
-                    self.model.bounded_joint_point_step(
+                if bounded {
+                    let (next, point_escape) = self.model.bounded_joint_point_step(
                         self.law,
                         &endpoint,
                         flow,
                         dt,
                         next_time,
                         !unobserved,
-                    )?
+                    )?;
+                    (next, point_escape, None)
                 } else {
                     let next = if unobserved {
                         self.model.joint_unobserved_step_with(
@@ -360,10 +370,10 @@ impl JointKernel<'_> {
                             ContinuousLeg::AtEndpoint,
                         )?
                     };
-                    (next, Interval::point(0.0))
+                    (next, Interval::point(0.0), None)
                 }
             };
-            let retained = represented_mass(&next.branches)?;
+            let retained = cme_retained.unwrap_or(represented_mass(&next.branches)?);
             // The missing continuous paths see a stochastic or killed point
             // row. For silence, all their mass is an upper bound on survival.
             let continuous_escape = if unobserved {
@@ -376,6 +386,12 @@ impl JointKernel<'_> {
             };
             let escaped = point_escape.add(continuous_escape)?;
             let mass_interval = retained.add(escaped)?;
+            // Strict capacity handling also has a finite Poisson tail.
+            // Create its ledger before normalization, without changing the
+            // released strict/bounded policy for later physical point rows.
+            if support.is_none() && escaped.upper > 0.0 {
+                support = Some(JointSupportProjection::start(&posterior)?);
+            }
             if let Some(projection) = &mut support {
                 projection.advance(escaped, retained)?;
             }
@@ -409,13 +425,18 @@ impl JointKernel<'_> {
         if elapsed != duration || posterior.time != end {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
+        let operator_error = JointOperatorError::from_projection(
+            support.filter(|projection| !projection.is_complete()),
+        );
+        let operator_error = conditional_cme_numerical
+            .map(|error| operator_error.clone().with_conditional_cme_numerical(error))
+            .unwrap_or(operator_error);
+        operator_error.validate()?;
         Ok(JointTransition {
             expected_wealth: joint_wealth(&posterior),
             posterior,
             log_likelihood: log_likelihood + likelihood_correction,
-            operator_error: JointOperatorError::from_projection(
-                support.filter(|projection| !projection.is_complete()),
-            ),
+            operator_error,
             support_projection: support.filter(|projection| !projection.is_complete()),
         })
     }

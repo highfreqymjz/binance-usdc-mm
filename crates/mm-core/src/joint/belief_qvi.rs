@@ -4968,27 +4968,33 @@ impl Model {
                         )?;
                     }
                 }
-                if let Some(measure) = measure {
+                let escaped = if let Some(measure) = measure {
                     let escaped = measure.escaped();
-                    if support.is_none() && escaped.upper > 0.0 {
-                        *support = Some(JointSupportProjection::start(posterior)?);
-                    }
                     branches = measure.into_support();
-                    if let Some(projection) = support {
-                        if branches.is_empty() {
-                            return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
-                        }
-                        let upper = if projection.is_complete() {
-                            None
-                        } else {
-                            projection.observation_upper(self, law, flow, observation)?
-                        };
-                        projection.reweight(
-                            upper,
-                            escaped,
-                            evolution::represented_mass(&branches)?,
-                        )?;
+                    escaped
+                } else {
+                    qvi::cell_enclosure::Interval::point(0.0)
+                };
+                if support.is_none() && escaped.upper > 0.0 {
+                    *support = Some(JointSupportProjection::start(posterior)?);
+                }
+                // A strict-capacity propagation can also carry a finite CME
+                // tail. Every fresh mark must reweight its omitted/retained
+                // odds, even when this mark did not project any new support.
+                if let Some(projection) = support {
+                    if branches.is_empty() {
+                        return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
                     }
+                    let upper = if projection.is_complete() {
+                        None
+                    } else {
+                        projection.observation_upper(self, law, flow, observation)?
+                    };
+                    projection.reweight(
+                        upper,
+                        escaped,
+                        evolution::represented_mass(&branches)?,
+                    )?;
                 }
                 posterior.branches = branches;
                 if !reset_payload.is_empty() && posterior.branches.is_empty() {
@@ -5120,8 +5126,9 @@ impl Model {
         let mut transition = finish(transition)?;
         self.validate_joint(law, &transition.posterior)?;
         transition.expected_wealth = joint_wealth(&transition.posterior);
-        transition.operator_error =
-            JointOperatorError::from_projection(transition.support_projection);
+        transition.operator_error = transition
+            .operator_error
+            .with_projection(transition.support_projection);
         Ok(transition)
     }
 }
@@ -6590,40 +6597,27 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            let (endpoint, mut silent, mut emissions) = if let Some(cme) = self.conditional_cme_step(
-                &survivor,
+            let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
+            let mut silent = self.model.joint_silent_step_with(
+                self.law,
+                &endpoint,
                 flow,
-                next_time,
                 step,
-                conditional_cme::Coverage::FirstArrival,
-            )? {
-                let occupation = cme
-                    .occupation
-                    .ok_or("conditional CME has no first-arrival occupation")?;
-                let emissions = self.predicted_emissions(&occupation, flow, None)?;
-                (occupation, cme.survivor, emissions)
-            } else {
-                let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
-                let silent = self.model.joint_silent_step_with(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    step,
-                    endpoint.time,
-                    ContinuousLeg::AtEndpoint,
-                )?;
-                let emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
-                (endpoint, silent, emissions)
-            };
+                endpoint.time,
+                ContinuousLeg::AtEndpoint,
+            )?;
+            let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
             let emitted_mass: f64 = emissions
                 .iter()
                 .flat_map(|(_, branches)| branches)
                 .map(|branch| branch.mass * step)
                 .sum();
             let silent_mass = normalize_joint(&mut silent)?;
+            let split_residual = (silent_mass + emitted_mass - 1.0).abs();
             if !emitted_mass.is_finite()
                 || emitted_mass < 0.0
-                || (silent_mass + emitted_mass - 1.0).abs() > 1e-9
+                || !split_residual.is_finite()
+                || split_residual > 1e-9
             {
                 return Err("first-arrival split does not conserve probability".into());
             }

@@ -5,7 +5,7 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-grid-support-projection-v5-count-frontier";
+pub(super) const VERSION: &str = "joint-grid-support-projection-v6-cme-tail-ledger";
 pub(crate) const UNQUALIFIED: &str =
     "joint posterior observation/transition/tail error is not qualified for control";
 
@@ -24,6 +24,12 @@ pub struct JointOperatorError {
     pub transition: Option<f64>,
     #[serde(default)]
     pub escaped_tail: Option<f64>,
+    /// Outward-rounded sum of local unnormalized L1 reconstruction errors
+    /// from conditional CME substeps in this receipt. Bayesian normalization
+    /// and subsequent mark likelihoods can amplify those errors, so this
+    /// diagnostic alone does not certify transition or likelihood error.
+    #[serde(default)]
+    pub conditional_cme_numerical: Option<f64>,
     #[serde(default)]
     pub kernel_version: Option<String>,
     #[serde(default)]
@@ -36,6 +42,7 @@ impl Default for JointOperatorError {
             observation_likelihood: None,
             transition: None,
             escaped_tail: None,
+            conditional_cme_numerical: None,
             kernel_version: None,
             certified: false,
         }
@@ -44,8 +51,19 @@ impl Default for JointOperatorError {
 
 impl JointOperatorError {
     pub(crate) fn from_projection(projection: Option<JointSupportProjection>) -> Self {
-        let escaped_tail =
-            projection.and_then(|projection| projection.upper_odds.map(|odds| odds / (1.0 + odds)));
+        let escaped_tail = projection.and_then(|projection| {
+            let odds = Interval::point(projection.upper_odds?);
+            let one = Interval::point(1.0);
+            // Both forms are monotone in odds. Invert large odds to keep
+            // the denominator finite, and round the probability outwards.
+            let probability = if odds.upper <= 1.0 {
+                odds.div_positive(one.add(odds).ok()?).ok()?
+            } else {
+                one.div_positive(one.add(one.div_positive(odds).ok()?).ok()?)
+                    .ok()?
+            };
+            Some(probability.upper.min(1.0))
+        });
         Self {
             // A missing support projection does not prove that the observation
             // likelihood error is zero. The current observation paths expose a
@@ -55,13 +73,27 @@ impl JointOperatorError {
             // enclosure. Keep this unknown until a same-kernel bound exists.
             transition: None,
             escaped_tail,
+            conditional_cme_numerical: None,
             kernel_version: Some(VERSION.to_owned()),
             certified: false,
         }
     }
 
+    /// Refresh support after conditioning while preserving the local
+    /// numerical diagnostics already produced during propagation.
+    pub(crate) fn with_projection(self, projection: Option<JointSupportProjection>) -> Self {
+        let mut error = Self::from_projection(projection);
+        error.conditional_cme_numerical = self.conditional_cme_numerical;
+        error
+    }
+
     pub(crate) fn with_kernel_version(mut self, kernel_version: String) -> Self {
         self.kernel_version = Some(kernel_version);
+        self
+    }
+
+    pub(crate) fn with_conditional_cme_numerical(mut self, error: f64) -> Self {
+        self.conditional_cme_numerical = Some(error);
         self
     }
 
@@ -70,6 +102,7 @@ impl JointOperatorError {
             ("observation likelihood", self.observation_likelihood),
             ("transition", self.transition),
             ("escaped tail", self.escaped_tail),
+            ("conditional CME numerical", self.conditional_cme_numerical),
         ] {
             if value.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
                 return Err(format!("invalid joint operator {name} error"));
@@ -103,6 +136,10 @@ impl JointOperatorError {
         bound_preserved(self.observation_likelihood, previous.observation_likelihood)
             && bound_preserved(self.transition, previous.transition)
             && bound_preserved(self.escaped_tail, previous.escaped_tail)
+            && bound_preserved(
+                self.conditional_cme_numerical,
+                previous.conditional_cme_numerical,
+            )
             && (previous.kernel_version.is_none() || self.kernel_version == previous.kernel_version)
             && (!previous.certified || self.certified)
     }

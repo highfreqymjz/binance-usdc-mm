@@ -1,13 +1,13 @@
 //! Closed stationary conditional blocks of the joint event-time generator.
 //!
 //! Each physical atom keeps its execution context and propagates a theta
-//! vector. The killed semigroup and pre-receipt occupation are evaluated by
-//! the same positive uniformization; no physical histories are materialized.
+//! vector. The killed survivor semigroup is evaluated by positive
+//! uniformization; no physical histories are materialized.
 //! This is not a projection of moving Hawkes, execution or price coordinates.
 use super::*;
 use qvi::cell_enclosure::Interval;
 
-pub(super) const VERSION: &str = "joint-stationary-conditional-cme-v1";
+pub(super) const VERSION: &str = "joint-stationary-conditional-cme-v3-receipt-semantics";
 const ZERO: Interval = Interval {
     lower: 0.0,
     upper: 0.0,
@@ -18,17 +18,23 @@ const ONE: Interval = Interval {
 };
 const MAX_ORDER: usize = 64;
 
+#[derive(Clone, Copy)]
 pub(super) enum Coverage {
     Observed,
     Missing,
-    FirstArrival,
 }
 
 pub(super) struct ConditionalStep {
     pub survivor: JointPosterior,
-    // Occupation divided by bin duration. Apply the real mark kernel to this
-    // measure and multiply by duration to get the per-bin arrival flux.
-    pub occupation: Option<JointPosterior>,
+    /// Upper bound for mass omitted by the finite Poisson expansion. This is
+    /// carried into the support ledger instead of being treated as certified
+    /// represented mass.
+    pub escaped_tail: Interval,
+    /// Local L1 reconstruction error in the stored survivor vector.
+    pub numerical_error: Interval,
+    /// Lower/upper enclosure for the mass retained in the finite Poisson
+    /// expansion. This is the represented mass passed to the support ledger.
+    pub retained_mass: Interval,
 }
 
 impl JointKernel<'_> {
@@ -49,37 +55,34 @@ impl JointKernel<'_> {
         {
             return Ok(None);
         }
-        let want_occupation = matches!(coverage, Coverage::FirstArrival);
         let mut survivor = Vec::with_capacity(prior.branches.len());
-        let mut occupation = want_occupation.then(|| Vec::with_capacity(prior.branches.len()));
+        let mut retained_mass = ZERO;
+        let mut escaped_tail = ZERO;
         let mut error = ZERO;
         for atom in &prior.branches {
             let Some(rows) = self.conditional_theta_rows(atom, flow, &coverage)? else {
                 return Ok(None);
             };
             if rows.iter().all(|row| row.exit == ZERO) {
+                let atom_mass = Interval::point(atom.mass);
+                retained_mass = retained_mass.add(atom_mass)?;
                 survivor.push(atom.clone());
-                if let Some(out) = &mut occupation {
-                    out.push(atom.clone());
-                }
                 continue;
             }
             let initial = theta_weights(atom)?;
-            let (retained, average, tail) = advance(&rows, &initial, dt, want_occupation)?;
+            let (retained, tail) = advance(&rows, &initial, dt)?;
+            escaped_tail = escaped_tail.add(tail)?;
+            let atom_retained_mass = sum_intervals(&retained)?;
+            retained_mass = retained_mass.add(atom_retained_mass)?;
             let (next, rounding) = materialize(atom, &retained)?;
-            error = error.add(tail)?.add(rounding)?;
+            error = error.add(rounding)?;
             survivor.push(next);
-            if let Some(out) = &mut occupation {
-                let (average, rounding) = materialize(atom, &average)?;
-                error = error.add(tail)?.add(rounding)?;
-                out.push(average);
-            }
         }
         // Local unnormalized vector error only. This is not a bound after
         // Bayesian normalization, conditioning on a mark, or clock binning.
         if !self.propagation.tolerance.is_finite()
             || self.propagation.tolerance <= 0.0
-            || error.upper > self.propagation.tolerance.min(1e-12)
+            || error.add(escaped_tail)?.upper > self.propagation.tolerance.min(1e-12)
         {
             return Err("conditional CME exceeds its local numerical error budget".into());
         }
@@ -91,7 +94,9 @@ impl JointKernel<'_> {
         };
         Ok(Some(ConditionalStep {
             survivor: at_end(survivor)?,
-            occupation: occupation.map(at_end).transpose()?,
+            escaped_tail,
+            numerical_error: error,
+            retained_mass,
         }))
     }
 
@@ -152,7 +157,6 @@ impl JointKernel<'_> {
                 })
             };
             let mut transitions = vec![ZERO; n];
-            let mut hidden_self = ZERO;
             let mut kill = ZERO;
             for (j, field) in f.hidden_rates[i].iter().enumerate() {
                 if i == j {
@@ -185,11 +189,10 @@ impl JointKernel<'_> {
                         continue;
                     }
                     if let Some((event_index, event)) = physical_event {
+                        // A physical birth precedes its public receipt. Its
+                        // pending/count coordinate must survive silence until
+                        // delivery, so it cannot be an immediate killed mark.
                         if event.public_label.is_some() {
-                            if !matches!(coverage, Coverage::Missing) {
-                                kill = kill.add(r)?;
-                                continue;
-                            }
                             return Ok(None);
                         }
                         if event.sweep.is_some()
@@ -229,8 +232,6 @@ impl JointKernel<'_> {
                         }
                         if j != i {
                             transitions[j] = transitions[j].add(r)?;
-                        } else {
-                            hidden_self = hidden_self.add(r)?;
                         }
                         continue;
                     }
@@ -270,17 +271,13 @@ impl JointKernel<'_> {
                         }
                         if j != i {
                             transitions[j] = transitions[j].add(r)?;
-                        } else {
-                            hidden_self = hidden_self.add(r)?;
                         }
                     } else {
                         kill = kill.add(r)?;
                     }
                 }
             }
-            let exit = transitions
-                .iter()
-                .try_fold(kill.add(hidden_self)?, |s, r| s.add(*r))?;
+            let exit = transitions.iter().try_fold(kill, |s, r| s.add(*r))?;
             rows.push(GeneratorRow { transitions, exit });
         }
         Ok(Some(rows))
@@ -317,6 +314,10 @@ fn nonnegative(mut interval: Interval) -> Interval {
     interval
 }
 
+fn sum_intervals(values: &[Interval]) -> Result<Interval> {
+    values.iter().try_fold(ZERO, |sum, value| sum.add(*value))
+}
+
 fn materialize(atom: &JointBranch, weights: &[Interval]) -> Result<(JointBranch, Interval)> {
     let masses: Vec<_> = weights
         .iter()
@@ -346,20 +347,28 @@ fn advance(
     rows: &[GeneratorRow],
     initial: &[Interval],
     dt: f64,
-    occupation: bool,
-) -> Result<(Vec<Interval>, Vec<Interval>, Interval)> {
+) -> Result<(Vec<Interval>, Interval)> {
     let maximum = rows.iter().map(|row| row.exit.upper).fold(0.0, f64::max);
-    // Positive artificial holding rate also keeps the occupation recurrence
+    // Positive artificial holding rate keeps the uniformization recurrence
     // well conditioned when the physical hazard is near zero.
-    let rate = Interval::point(maximum.max(0.25 / dt));
+    // Strict domination prevents an outward-rounded exit/rate from making
+    // the holding probability negative at the maximum-rate row.
+    let rate = Interval::point(maximum.max(0.25 / dt).next_up());
+    rate.validate()?;
     let z = rate.mul(Interval::point(dt))?;
-    if z.lower <= 0.0 || z.upper > 0.5 {
+    // The geometric Poisson-tail bound below is valid throughout this range.
+    // Leaving room above 1/2 also covers a released mesh whose exact hazard
+    // is 1/2 but whose interval upper endpoint rounds just above it.
+    if z.lower <= 0.0 || z.upper > 1.0 {
         return Err("conditional CME requires a finer released propagation mesh".into());
     }
     let matrix = rows
         .iter()
         .enumerate()
         .map(|(i, row)| {
+            if row.exit.lower < 0.0 || row.exit.upper >= rate.lower {
+                return Err("conditional CME rate does not dominate its generator row".into());
+            }
             row.transitions
                 .iter()
                 .enumerate()
@@ -370,7 +379,17 @@ fn advance(
                     } else {
                         value.div_positive(rate)?
                     };
-                    Ok((j, nonnegative(p)))
+                    // Each exact entry is in [0,1] because exit is the
+                    // sum of these off-diagonal rates and the killed rate,
+                    // all nonnegative and strictly dominated by rate. The
+                    // diagonal and off-diagonals share that same exit sum.
+                    // Intersect only these proved probability constraints.
+                    let p = Interval {
+                        lower: p.lower.max(0.0),
+                        upper: p.upper.min(1.0),
+                    };
+                    p.validate()?;
+                    Ok((j, p))
                 })
                 .collect::<Result<Vec<_>>>()
         })
@@ -382,12 +401,6 @@ fn advance(
         .iter()
         .map(|x| x.mul(poisson).map(nonnegative))
         .collect::<Result<Vec<_>>>()?;
-    let mut prefix = if occupation {
-        vec![ZERO; rows.len()]
-    } else {
-        Vec::new()
-    };
-    let mut average = prefix.clone();
     let mut next = vec![ZERO; rows.len()];
     for order in 1..=MAX_ORDER {
         poisson = nonnegative(
@@ -395,13 +408,6 @@ fn advance(
                 .mul(z)?
                 .div_positive(Interval::point(order as f64))?,
         );
-        if occupation {
-            let weight = poisson.div_positive(z)?;
-            for (i, &x) in power.iter().enumerate() {
-                prefix[i] = nonnegative(prefix[i].add(x)?);
-                average[i] = nonnegative(average[i].add(prefix[i].mul(weight)?)?);
-            }
-        }
         next.fill(ZERO);
         for (source, row) in matrix.iter().enumerate() {
             for &(destination, probability) in row {
@@ -413,14 +419,28 @@ fn advance(
         for (out, x) in retained.iter_mut().zip(&power) {
             *out = nonnegative(out.add(x.mul(poisson)?)?);
         }
-        // Tail of both series <= 2 P(N=order) times initial mass for z<=1/2;
-        // for the occupation series use k p_k / z = p_{k-1}. Keep at least
-        // |theta| terms so positive reachable theta support is represented.
+        // Every exact generator row is substochastic, so ||b P^k||_1
+        // is at most ||b||_1. After p_order the first omitted term is
+        // p_(order+1), and all later ratios are at most z/(order+2).
+        // Keep at least |theta| terms to represent reachable theta support.
         if order >= rows.len() && poisson.upper <= 2e-17 {
-            let tail = total
-                .mul(Interval::point(poisson.upper))?
-                .mul(Interval::point(2.0))?;
-            return Ok((retained, average, tail));
+            let first_omitted = poisson
+                .mul(z)?
+                .div_positive(Interval::point((order + 1) as f64))?;
+            let ratio = z.div_positive(Interval::point((order + 2) as f64))?;
+            let tail_upper = total
+                .mul(first_omitted)?
+                .div_positive(ONE.sub(ratio)?)?
+                .upper;
+            // Killing can remove all omitted powers. Only an upper bound
+            // is known, so the omitted-mass lower endpoint must remain zero.
+            return Ok((
+                retained,
+                Interval {
+                    lower: 0.0,
+                    upper: tail_upper,
+                },
+            ));
         }
     }
     Err("conditional CME Poisson series exhausted its work bound".into())
