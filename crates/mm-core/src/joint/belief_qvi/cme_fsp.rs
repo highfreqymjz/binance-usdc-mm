@@ -526,6 +526,8 @@ impl ConditionalCmeFsp {
                 nonpositive_mark_at_receipt: None,
                 inventory_limit_before_receipt: None,
                 account_limit_before_receipt: None,
+                account_limit_given_silence: None,
+                account_limit_at_receipt: None,
                 expected_wealth_error,
                 wealth_tail: self.escaped_silent_wealth_abs.and_then(|v| {
                     Interval::point(v)

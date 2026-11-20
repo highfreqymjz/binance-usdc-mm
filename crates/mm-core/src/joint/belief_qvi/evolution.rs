@@ -247,6 +247,11 @@ impl JointKernel<'_> {
             },
             |mut transition| {
                 let before_projection = if transition.operator_error.transition.is_some()
+                    || transition
+                        .operator_error
+                        .account_limit_given_silence
+                        .is_some()
+                    || transition.operator_error.account_limit_at_receipt.is_some()
                     || transition.operator_error.filtered_fsp.is_some()
                     || transition
                         .operator_error
@@ -650,7 +655,38 @@ impl JointKernel<'_> {
                 } else {
                     &[0.0, duration]
                 };
+            let mut silence = None;
             if self.law.path_risk.is_some() {
+                if retain_silence {
+                    match self.account_hit_given_silence(prior, flow, receipt_time) {
+                        Ok((p, evidence)) => {
+                            operator_error.account_limit_given_silence = Some(p);
+                            silence = Some(evidence);
+                        }
+                        Err(reason) => {
+                            operator_error = operator_error
+                                .with_unknown_reason(format!("silent account boundary: {reason}"))
+                        }
+                    }
+                } else if let Some((obs, payload)) = receipt {
+                    match self.boundary_at_receipt(
+                        prior,
+                        flow,
+                        receipt_time,
+                        obs,
+                        payload,
+                        first_arrival::PathQuery::AccountLimits {
+                            include_financial: true,
+                            silent_through_horizon: true,
+                        },
+                    ) {
+                        Ok(proof) => operator_error.account_limit_at_receipt = Some(proof),
+                        Err(reason) => {
+                            operator_error = operator_error
+                                .with_unknown_reason(format!("marked account boundary: {reason}"))
+                        }
+                    }
+                }
                 match self.account_limit_hit_clock(prior, flow, offsets) {
                     Ok(clock) => operator_error.account_limit_before_receipt = Some(clock),
                     Err(reason) => {
@@ -666,7 +702,6 @@ impl JointKernel<'_> {
                     }
                 }
             }
-            let mut silence = None;
             if let Some(mark) = self.mark_wealth {
                 let barrier = CoordinateBarrier::AtMost {
                     axis: mark.mark_axis,
@@ -684,8 +719,18 @@ impl JointKernel<'_> {
                         }
                     }
                 } else if let Some((obs, payload)) = receipt {
-                    match self.nonpositive_mark_at_receipt(prior, flow, receipt_time, obs, payload)
-                    {
+                    match self.boundary_at_receipt(
+                        prior,
+                        flow,
+                        receipt_time,
+                        obs,
+                        payload,
+                        first_arrival::PathQuery::Coordinate {
+                            barrier,
+                            endpoint: None,
+                            silent_through_horizon: true,
+                        },
+                    ) {
                         Ok(proof) => operator_error.nonpositive_mark_at_receipt = Some(proof),
                         Err(reason) => {
                             operator_error = operator_error

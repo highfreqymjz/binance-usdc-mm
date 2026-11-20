@@ -243,7 +243,13 @@ fn flat_flow_envelope(
         // The only other intervention kinds are Post and Amend. Their plans
         // add risk and are outside this policy class. Reject any released
         // intervention lacking this classification or its concrete commands.
-        covers_live_wait &= spec.interventions.is_empty() && flows(mode) == root_flows;
+        // The current rooted selector rejects every risk-adding candidate;
+        // its finite fast path admits command-free flows only. All modeled
+        // interventions on this component must be concrete risk-adding plans
+        // (checked below), so future admitted reoptimizations stay in this
+        // safe flow closure even when the release also contains Maker menus.
+        // The online policy version binds this selection rule to the bound.
+        covers_live_wait &= flows(mode) == root_flows;
         for action in &spec.interventions {
             if matches!(class, PolicyClass::All)
                 || !matches!(

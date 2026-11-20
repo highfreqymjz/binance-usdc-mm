@@ -4879,6 +4879,8 @@ impl Model {
                 receipt_error.filtered_fsp = transition.operator_error.filtered_fsp.take();
                 receipt_error.nonpositive_mark_at_receipt =
                     transition.operator_error.nonpositive_mark_at_receipt.take();
+                receipt_error.account_limit_at_receipt =
+                    transition.operator_error.account_limit_at_receipt.take();
                 if receipt_error.filtered_fsp.is_none() {
                     for reason in transition.operator_error.unknown_reasons {
                         receipt_error = receipt_error.with_unknown_reason(reason);
@@ -7202,7 +7204,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v38-monotone-stopped-coordinate",
+            "joint-source-theta-receipt-law-v39-conditional-account-boundary",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,

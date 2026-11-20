@@ -211,35 +211,51 @@ impl JointKernel<'_> {
                 possible(initial_w, initial_m),
             ));
         }
-        let end = first_arrival::exact_sum(initial.at_seconds, dt)
-            .ok_or("account first-hit time addition not exactly representable")?;
+        let end = match first_arrival::exact_sum(initial.at_seconds, dt) {
+            Some(exact) => PathInterval::point(exact),
+            None => PathInterval::point(initial.at_seconds).add(PathInterval::point(dt))?,
+        };
         // Even a zero-noise flow can start with an uncertain Gaussian coordinate.
         if point.covariance.is_some() {
             return Err("account first-hit lacks point initial coordinates".into());
         }
-        let witness = enclose_deterministic_path(DeterministicPathInput {
-            flow,
-            coordinates: &point.state.coordinates,
-            physical_axis_start: self.model.hidden_states - 1,
-            hidden: theta,
-            inventory_lots: self.law.catalog[point.state.mode].inventory_lots,
-            lot_atoms: self.law.lot_atoms,
-            mark_wealth: self.mark_wealth,
-            initial,
-            end_seconds: end,
-            contract: Some(contract),
-        })?
-        .ok_or("no whole-path financial enclosure for this diffusion, drift or anchor")?;
+        let witness = |end_seconds| {
+            enclose_deterministic_path(DeterministicPathInput {
+                flow,
+                coordinates: &point.state.coordinates,
+                physical_axis_start: self.model.hidden_states - 1,
+                hidden: theta,
+                inventory_lots: self.law.catalog[point.state.mode].inventory_lots,
+                lot_atoms: self.law.lot_atoms,
+                mark_wealth: self.mark_wealth,
+                initial,
+                end_seconds,
+                contract: Some(contract),
+            })?
+            .ok_or_else(|| {
+                "no whole-path financial enclosure for this diffusion, drift or anchor".to_string()
+            })
+        };
+        // Exceeding a limit at an earlier endpoint proves a hit by the true
+        // horizon. Only an entire tube through the later endpoint proves no hit.
+        let outer = witness(end.upper)?;
+        let inner;
+        let early = if end.lower == end.upper {
+            &outer
+        } else {
+            inner = witness(end.lower.max(initial.at_seconds))?;
+            &inner
+        };
         Ok((
             certain(
-                witness.endpoint_wealth(),
-                witness
+                early.endpoint_wealth(),
+                early
                     .endpoint_margin()
                     .ok_or("unbounded endpoint isolated margin")?,
             ),
             possible(
-                witness.whole_path_wealth(),
-                witness
+                outer.whole_path_wealth(),
+                outer
                     .whole_path_margin()
                     .ok_or("unbounded whole-path isolated margin")?,
             ),

@@ -252,6 +252,12 @@ pub struct JointOperatorError {
     /// Full mandate union forward from this leg, not a full policy risk bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_limit_before_receipt: Option<FirstHitClock>,
+    /// Conditional mandate union on this leg, before any receipt reset.
+    /// These measures are not risks of continuing a feedback policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_limit_given_silence: Option<Interval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_limit_at_receipt: Option<MarkedBoundaryEvidence>,
     /// Width of the omitted contribution to conditional *accrued wealth*, in
     /// money atoms. Not a bound on liquidation, continuation or path loss.
     #[serde(default)]
@@ -292,6 +298,8 @@ impl Default for JointOperatorError {
             nonpositive_mark_at_receipt: None,
             inventory_limit_before_receipt: None,
             account_limit_before_receipt: None,
+            account_limit_given_silence: None,
+            account_limit_at_receipt: None,
             wealth_tail: None,
             expected_wealth_error: None,
             roundoff: None,
@@ -330,6 +338,8 @@ impl JointOperatorError {
             nonpositive_mark_at_receipt: None,
             inventory_limit_before_receipt: None,
             account_limit_before_receipt: None,
+            account_limit_given_silence: None,
+            account_limit_at_receipt: None,
             wealth_tail: None,
             expected_wealth_error: None,
             roundoff: None,
@@ -374,10 +384,39 @@ impl JointOperatorError {
         if let Some(proof) = &self.filtered_fsp {
             proof.validate()?;
         }
-        if let Some(evidence) = &self.nonpositive_mark_at_receipt {
+        if (self.account_limit_given_silence.is_some()
+            || self.nonpositive_mark_given_silence.is_some())
+            && (self.account_limit_at_receipt.is_some()
+                || self.nonpositive_mark_at_receipt.is_some())
+        {
+            return Err("boundary posterior mixes complete silence and a marked receipt".into());
+        }
+        if let (Some(a), Some(b)) = (
+            &self.account_limit_at_receipt,
+            &self.nonpositive_mark_at_receipt,
+        ) && (a.packet != b.packet
+            || a.label != b.label
+            || a.duration_seconds != b.duration_seconds
+            || a.hit_by_given_receipt.origin_seconds != b.hit_by_given_receipt.origin_seconds)
+        {
+            return Err("account and coordinate risk refer to different receipt legs".into());
+        }
+        for evidence in [
+            &self.nonpositive_mark_at_receipt,
+            &self.account_limit_at_receipt,
+        ]
+        .into_iter()
+        .flatten()
+        {
             evidence.conditional_probability()?;
         }
-        if let Some(p) = self.nonpositive_mark_given_silence {
+        for p in [
+            self.nonpositive_mark_given_silence,
+            self.account_limit_given_silence,
+        ]
+        .into_iter()
+        .flatten()
+        {
             p.validate()?;
             if p.lower < 0.0 || p.upper > 1.0 {
                 return Err("invalid silence-conditioned mark risk".into());
@@ -467,6 +506,14 @@ impl JointOperatorError {
                 .account_limit_before_receipt
                 .as_ref()
                 .is_none_or(|old| self.account_limit_before_receipt.as_ref() == Some(old))
+            && previous.account_limit_given_silence.is_none_or(|old| {
+                self.account_limit_given_silence
+                    .is_some_and(|p| p.lower >= old.lower && p.upper <= old.upper)
+            })
+            && previous
+                .account_limit_at_receipt
+                .as_ref()
+                .is_none_or(|old| self.account_limit_at_receipt.as_ref() == Some(old))
             && bound_preserved(self.wealth_tail, previous.wealth_tail)
             && bound_preserved(self.expected_wealth_error, previous.expected_wealth_error)
             && bound_preserved(self.roundoff, previous.roundoff)

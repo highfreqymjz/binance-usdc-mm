@@ -130,7 +130,7 @@ impl FirstHitClock {
 }
 
 #[derive(Clone, Copy)]
-enum PathQuery {
+pub(super) enum PathQuery {
     Coordinate {
         barrier: CoordinateBarrier,
         endpoint: Option<Interval>,
@@ -138,6 +138,7 @@ enum PathQuery {
     },
     AccountLimits {
         include_financial: bool,
+        silent_through_horizon: bool,
     },
 }
 
@@ -335,6 +336,7 @@ impl JointKernel<'_> {
             flow,
             PathQuery::AccountLimits {
                 include_financial: false,
+                silent_through_horizon: false,
             },
             offsets,
         )
@@ -353,6 +355,7 @@ impl JointKernel<'_> {
             flow,
             PathQuery::AccountLimits {
                 include_financial: true,
+                silent_through_horizon: false,
             },
             offsets,
         )
@@ -428,13 +431,37 @@ impl JointKernel<'_> {
         self.pdmp_weighted_path(prior, flow, Interval::point(dt), query, None, &mut [])
     }
 
-    pub(super) fn nonpositive_mark_at_receipt(
+    pub(super) fn account_hit_given_silence(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: Interval,
+    ) -> Result<(Interval, Interval)> {
+        let (joint, evidence) = self.pdmp_weighted_path(
+            prior,
+            flow,
+            duration,
+            Some(PathQuery::AccountLimits {
+                include_financial: true,
+                silent_through_horizon: true,
+            }),
+            None,
+            &mut [],
+        )?;
+        Ok((
+            intersect_probability(joint.div_positive(evidence)?)?,
+            evidence,
+        ))
+    }
+
+    pub(super) fn boundary_at_receipt(
         &self,
         prior: &JointPosterior,
         flow: &str,
         duration: Interval,
         observation: &super::JointObservation,
         payload: &[(usize, f64)],
+        query: PathQuery,
     ) -> Result<MarkedBoundaryEvidence> {
         let identity = observation
             .identity()
@@ -471,27 +498,28 @@ impl JointKernel<'_> {
             } else {
                 return Err("no marked boundary clock for this observation".into());
             };
-        let axis = self
-            .mark_wealth
-            .ok_or("missing physical mark axis")?
-            .mark_axis;
+        if !matches!(
+            query,
+            PathQuery::Coordinate {
+                silent_through_horizon: true,
+                endpoint: None,
+                ..
+            } | PathQuery::AccountLimits {
+                silent_through_horizon: true,
+                ..
+            }
+        ) {
+            return Err(
+                "marked boundary needs a pre-receipt crossing on the complete survival leg".into(),
+            );
+        }
         let mut knots = vec![(0.0, Interval::point(0.0))];
         let mid = duration.lower * 0.5;
         if self.law.maximum_observations >= 3 && mid > 0.0 && mid < duration.lower {
             knots.push((mid, Interval::point(0.0)));
         }
-        let (hit_and_receipt_density, receipt_density) = self.pdmp_weighted_path(
-            prior,
-            flow,
-            duration,
-            Some(PathQuery::Coordinate {
-                barrier: CoordinateBarrier::AtMost { axis, level: 0.0 },
-                endpoint: None,
-                silent_through_horizon: true,
-            }),
-            Some(weight),
-            &mut knots,
-        )?;
+        let (hit_and_receipt_density, receipt_density) =
+            self.pdmp_weighted_path(prior, flow, duration, Some(query), Some(weight), &mut knots)?;
         if receipt_density.lower <= 0.0 {
             return Err("marked boundary lacks a positive evidence density lower bound".into());
         }
@@ -882,6 +910,22 @@ impl JointKernel<'_> {
                     }
                     Ok((variance.mul(elapsed)?, drift.mul(elapsed)?))
                 };
+                // quiet_weight bounds survival (and, for a selected packet,
+                // its endpoint intensity) pathwise. The common hidden-jump
+                // allowance is a mass or a density in the SAME measure.
+                let weigh_hit = |free: Interval, conditioned: bool| -> Result<Interval> {
+                    let joint = quiet_weight.mul(free)?;
+                    let result = Interval {
+                        lower: joint.lower,
+                        upper: if conditioned { joint.upper } else { free.upper },
+                    }
+                    .add(unresolved)?;
+                    if mark_weight.is_some() {
+                        Ok(result)
+                    } else {
+                        intersect_probability(result)
+                    }
+                };
                 let target = if let Some(PathQuery::Coordinate {
                     barrier,
                     endpoint: band,
@@ -952,20 +996,13 @@ impl JointKernel<'_> {
                         }
                     } else {
                         let free = free_hit(duration, band)?;
-                        let lower = quiet_weight.mul(free)?.lower;
-                        let upper = if silent_through_horizon {
-                            quiet_weight.mul(free)?.upper
-                        } else {
-                            free.upper
-                        };
-                        let weighted = Interval { lower, upper }.add(unresolved)?;
-                        if mark_weight.is_some() {
-                            weighted
-                        } else {
-                            intersect_probability(weighted)?
-                        }
+                        weigh_hit(free, silent_through_horizon)?
                     }
-                } else if let Some(PathQuery::AccountLimits { include_financial }) = query {
+                } else if let Some(PathQuery::AccountLimits {
+                    include_financial,
+                    silent_through_horizon,
+                }) = query
+                {
                     let contract = self
                         .law
                         .path_risk
@@ -987,50 +1024,63 @@ impl JointKernel<'_> {
                         || include_financial
                             && self.financial_breach_without_jump(&point, f, i, 0.0)?.0
                     {
-                        one
-                    } else {
-                        let (inv_lo, inv_hi) =
-                            resources.inventory_breach_without_jump(contract, dt)?;
-                        let free = if !include_financial || inv_lo {
-                            Interval {
-                                lower: f64::from(inv_lo),
-                                upper: f64::from(inv_hi),
-                            }
+                        for (_, density) in earlier.iter_mut() {
+                            *density = density.add(mass.mul(evidence)?)?;
+                        }
+                        if silent_through_horizon {
+                            evidence
                         } else {
+                            one
+                        }
+                    } else {
+                        // Hitting by time t is increasing in t, though the
+                        // instantaneous wealth or margin need not be monotone.
+                        let free_at = |time: f64| -> Result<Interval> {
+                            let (inv_lo, inv_hi) =
+                                resources.inventory_breach_without_jump(contract, time)?;
+                            if !include_financial || inv_lo {
+                                return Ok(Interval {
+                                    lower: f64::from(inv_lo),
+                                    upper: f64::from(inv_hi),
+                                });
+                            }
                             let financial = if let Some(mark) = self
                                 .mark_wealth
-                                .filter(|m| dt > 0.0 && gaussian_axes.contains(&m.mark_axis))
+                                .filter(|m| time > 0.0 && gaussian_axes.contains(&m.mark_axis))
                             {
-                                let (vt, shift) = motion(mark.mark_axis, duration)?;
+                                let (vt, shift) = motion(mark.mark_axis, Interval::point(time))?;
                                 let x = point.state.coordinates[mark.mark_axis];
                                 self.diffusive_financial_breach(&point, f, i, |y, upper| {
                                     drift_bounded_hit(x, y, upper, false, None, vt, shift)
                                 })?
                             } else {
                                 let (a, b) =
-                                    self.financial_breach_without_jump(&point, f, i, dt)?;
+                                    self.financial_breach_without_jump(&point, f, i, time)?;
                                 Interval {
                                     lower: f64::from(a),
                                     upper: f64::from(b),
                                 }
                             };
-                            Interval {
+                            Ok(Interval {
                                 lower: financial.lower,
                                 upper: if inv_hi { 1.0 } else { financial.upper },
-                            }
+                            })
                         };
-                        // quiet.lower bounds the conditional no-event probability
-                        // uniformly along free paths, not just on average. All
-                        // subsequent hidden-jump histories remain unresolved.
-                        intersect_probability(Interval {
-                            lower: quiet.mul(free)?.lower,
-                            upper: free
-                                .add(Interval {
-                                    lower: 0.0,
-                                    upper: hidden_chance.upper,
-                                })?
-                                .upper,
-                        })?
+                        for (cut, density) in earlier.iter_mut() {
+                            let free = free_at(*cut)?;
+                            let weighted = if *cut == 0.0 {
+                                evidence.mul(free)?
+                            } else {
+                                weigh_hit(free, true)?
+                            };
+                            *density = density.add(mass.mul(weighted)?)?;
+                        }
+                        let mut free = free_at(duration.upper)?;
+                        if duration.lower < duration.upper {
+                            free.lower = free_at(duration.lower)?.lower;
+                        }
+                        free.validate()?;
+                        weigh_hit(free, silent_through_horizon)?
                     }
                 } else {
                     continue;
