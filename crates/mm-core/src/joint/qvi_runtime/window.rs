@@ -17,8 +17,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 const REVIEW_TAG: &str = "@review:";
-const PAIRED_POLICY_VERSION: &str = "joint-fixed-T-paired-frozen-forecast-v6";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v45";
+const PAIRED_POLICY_VERSION: &str = "joint-fixed-T-paired-frozen-forecast-v7";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v46";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -171,8 +171,8 @@ impl<'a> WindowPolicy<'a> {
         flow: bool, root: bool, review: f64,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
         let kernel = self.kernel();
-        let (next, impulse_reward) = if flow {
-            (state.clone(), 0.0)
+        let next = if flow {
+            state.clone()
         } else {
             let impulse = if root {
                 let bound = self.scope.binding(state.known_mode, id)?.successor.as_ref()
@@ -186,7 +186,7 @@ impl<'a> WindowPolicy<'a> {
             if outcome.duration != 0.0 || outcome.probability != 1.0 {
                 return Err("forecast requires an instantaneous deterministic command reset".into());
             }
-            (outcome.state, outcome.reward)
+            outcome.state
         };
         let exit_policy = self.exit();
         let held = if flow {
@@ -205,16 +205,13 @@ impl<'a> WindowPolicy<'a> {
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
         let mut row = kernel.selected_review(time, remaining, &next, held, review)?;
         row.id = id.into();
-        if impulse_reward != 0.0 {
-            for outcome in &mut row.outcomes {
-                outcome.reward += impulse_reward;
-            }
+        // The successor carries command, fill and mark wealth. Price it once
+        // at the leaves, including its arithmetic enclosure. Zero here refers
+        // only to the represented row's immediate Bellman reward. Mesh and
+        // live feedback discrepancies still need separate calibration.
+        for outcome in &mut row.outcomes {
+            outcome.reward = 0.0;
         }
-        // This row defines the frozen forecast that is scored against the
-        // real executed policy. Its Bellman enclosure covers accumulation and
-        // normalization of the represented row. The held-out calibration
-        // interval must cover the discrepancy from the mesh and the real
-        // decision, attempt, watchdog and disposal behavior.
         row.local_error = Some(0.0);
         Ok(row)
     }
@@ -308,6 +305,26 @@ impl<'a> WindowPolicy<'a> {
         self.runtime.options.end
     }
 
+    fn value_leaf(&self, state: &JointPosterior, suffix: qvi::SparseTerminal) -> Result<qvi::SparseTerminal> {
+        if !self.paired {
+            return Ok(suffix);
+        }
+        let accrued = super::super::wealth::represented_wealth(state.branches.iter())?;
+        let Some(error) = suffix.error else {
+            let value = super::super::belief_qvi::joint_wealth(state) + suffix.value;
+            return if value.is_finite() {
+                Ok(qvi::SparseTerminal { value, error: None })
+            } else {
+                Err("nonfinite represented liquidation wealth".into())
+            };
+        };
+        let final_wealth = Interval::point(suffix.value)
+            .add(Interval { lower: -error, upper: error })?
+            .add(accrued)?;
+        enclosed_leaf(final_wealth.lower, final_wealth.upper)
+            .ok_or_else(|| "nonfinite represented liquidation wealth enclosure".into())
+    }
+
     /// Give one cut a separate solve under the released continuation budget.
     /// Cache its value and risk together across root-row rollback.
     fn continuation_cut(&self, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
@@ -398,11 +415,12 @@ impl qvi::SparseInformationModel for PairedContinuation<'_, '_> {
     }
 
     fn budget_leaf(&self, time: f64, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
-        if time < self.0.business_end() {
-            continuation_bound::paired_flat_leaf(&self.0.exit(), state)
+        let suffix = if time < self.0.business_end() {
+            continuation_bound::paired_flat_leaf(&self.0.exit(), state)?
         } else {
-            continuation_bound::disposal_leaf(&self.0.exit(), time, state)
-        }
+            continuation_bound::disposal_leaf(&self.0.exit(), time, state)?
+        };
+        suffix.map(|leaf| self.0.value_leaf(state, leaf)).transpose()
     }
 
     fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
@@ -454,10 +472,10 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     }
     fn terminal(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
         if self.stopped(time, state)? {
-            return self.exit().terminal(time, state);
+            return self.value_leaf(state, self.exit().terminal(time, state)?);
         }
         if time >= self.contract.dispose_until {
-            return qvi::SparseInformationModel::terminal(&self.exit(), time, state);
+            return self.value_leaf(state, qvi::SparseInformationModel::terminal(&self.exit(), time, state)?);
         }
         if time >= self.business_end() || time != self.end {
             return Err("rooted window terminal off its fixed window end".into());
@@ -678,24 +696,30 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         if self.forced_review.is_some() && time.to_bits() == self.root.0 {
             return Err(format!("{}: forced first-arrival row exceeds graph budget", qvi::COMPUTE_DEADLINE));
         }
-        if self.paired && !self.at_root(time, state)? && time < self.contract.dispose_until {
-            if time < self.business_end() {
-                if let Some(leaf) = continuation_bound::paired_flat_leaf(&self.exit(), state)? {
+        if self.paired {
+            if !self.at_root(time, state)? && time < self.contract.dispose_until {
+                if time < self.business_end() {
+                    if let Some(leaf) = continuation_bound::paired_flat_leaf(&self.exit(), state)? {
+                        return Ok(Some(self.value_leaf(state, leaf)?));
+                    }
+                    return self.continuation_cut(state);
+                }
+                // The subgraph already includes accrued wealth at its leaves.
+                if let Some(leaf) = self.continuation_cut(state)? {
                     return Ok(Some(leaf));
                 }
-                return self.continuation_cut(state);
             }
-            if let Some(leaf) = self.continuation_cut(state)? {
-                return Ok(Some(leaf));
-            }
-            continuation_bound::disposal_leaf(&self.exit(), time, state)
-        } else if self.paired || self.track_inventory {
             // An unresolved inventory suffix before T cannot use g early.
+            return continuation_bound::disposal_leaf(&self.exit(), time, state)?
+                .map(|leaf| self.value_leaf(state, leaf)).transpose();
+        }
+        if self.track_inventory {
             continuation_bound::disposal_leaf(&self.exit(), time, state)
         } else {
             continuation_bound::leaf(&self.exit(), time, state)
         }
     }
+
     /// The no-new-risk policy on the same graph: before T every action that
     /// adds no risk; at and after T the fixed disposal g.
     fn restricted_allows(
@@ -1491,12 +1515,11 @@ pub(super) fn decision(
     let mut paired_omissions = Vec::new();
     // Command valuations do not depend on the availability of a statistical
     // certificate. Both entry points bind and value the same legal prefix.
-    if observation_only || !artifact.model.modes[information.mode].interventions.is_empty() {
+    let mode = artifact.model.modes.get(information.mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+    if observation_only || !mode.interventions.is_empty() {
         let mut incremental = rooted.clone();
-        for branch in &mut incremental.branches {
-            branch.reset_accrued_wealth();
-        }
-        let scope = artifact.build_action_scope(state, information, &incremental, now_ns)?;
+        incremental.branches.reset_accrued_wealth();
+        let scope = artifact.build_action_scope(state, information, &incremental, now_ns, true)?;
         let paired = WindowPolicy {
             artifact,
             runtime,
@@ -1540,7 +1563,7 @@ pub(super) fn decision(
         paired_omissions.extend(paired.root_omissions.into_inner());
         paired_omissions.extend(scope.omissions.iter().cloned());
     }
-    let scope = artifact.build_action_scope(state, information, &rooted, now_ns)?;
+    let scope = artifact.build_action_scope(state, information, &rooted, now_ns, false)?;
     if scope.bindings.is_empty() {
         return Err(format!("{}: no Core-bound joint root action; {}", qvi::OUTSIDE_SUPPORT, scope.evidence()).into());
     }

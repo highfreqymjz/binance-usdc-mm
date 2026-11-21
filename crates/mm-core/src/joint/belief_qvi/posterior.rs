@@ -540,6 +540,6 @@ impl JointBranchMeasure {
                     .collect()
             })
             .collect();
-        JointBelief { blocks }
+        JointBelief::from_blocks(blocks)
     }
 }

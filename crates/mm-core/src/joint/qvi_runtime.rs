@@ -1043,7 +1043,7 @@ fn conditioned_control_measure<'a>(
 }
 
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 66;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 67;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1581,9 +1581,7 @@ impl FiniteJointProof {
         }
         let mut normalized = state.clone();
         normalized.time = 0.0;
-        normalized.branches[0].accrued_wealth = 0.0;
-        normalized.branches[0].accrued_wealth_bounds = Interval::point(0.0);
-        normalized.branches[0].wealth_is_mean = false;
+        normalized.branches[0].reset_accrued_wealth();
         normalized.consumed.clear();
         normalized.completed_commands.clear();
         normalized.confirmed_completions.clear();
@@ -3243,6 +3241,7 @@ impl Artifact {
         information: &qvi::State,
         prior: &JointPosterior,
         now_ns: u64,
+        include_maker: bool,
     ) -> Result<ActionScope> {
         use super::control::Action;
         use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -3264,7 +3263,10 @@ impl Artifact {
             .map(|summary| summary.action_id.as_str()).collect();
         let mut menu: Vec<_> = mode.flows.iter().map(|flow| (false, false, flow.id.as_str())).collect();
         for action in &mode.interventions {
-            menu.push((self.adds_risk_offline(source_mode, &action.id)?, true, action.id.as_str()));
+            let adds_risk = self.adds_risk_offline(source_mode, &action.id)?;
+            if !adds_risk || include_maker {
+                menu.push((adds_risk, true, action.id.as_str()));
+            }
         }
         menu.sort_unstable_by_key(|&(risk, command, id)| (
             risk, command, !available_evidence.contains(id), id != self.baseline_action, id,

@@ -59,8 +59,10 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_marked_wealth: Option<ObservedCash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Frozen prediction in whole settlement currency units.
     pub forecast: Option<Interval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Represented-posterior prediction in whole settlement currency units.
     pub represented_forecast: Option<Interval>,
     /// Cross-arm observed range, in money atoms. This describes the sampled
     /// outcomes only; the unsampled and censored tails are not bounded.
@@ -288,16 +290,19 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
         } else {
             totals.candidate_cash.as_ref().zip(totals.baseline_cash.as_ref())
         };
-        let observed_difference_atoms = if let Some((candidate, baseline)) = arms {
+        let (observed_difference_atoms, observed_forecast_discrepancy_atoms) = if let Some((candidate, baseline)) = arms {
             if candidate.money_decimals != baseline.money_decimals {
                 return Err("paired cycle arms use inconsistent cash units".into());
             }
-            Some(candidate.interval()?.sub(baseline.interval()?)?)
+            let observed = candidate.interval()?.sub(baseline.interval()?)?;
+            let atoms_per_unit = Interval::point(10i128.pow(u32::from(candidate.money_decimals)) as f64);
+            let discrepancy = totals.forecast.map(|forecast| {
+                observed.sub(forecast.mul(atoms_per_unit)?)
+            }).transpose()?;
+            (Some(observed), discrepancy)
         } else {
-            None
+            (None, None)
         };
-        let observed_forecast_discrepancy_atoms = observed_difference_atoms.zip(totals.forecast)
-            .map(|(observed, forecast)| observed.sub(forecast)).transpose()?;
         Ok(Group {
             key,
             coordinates: totals.coordinates,

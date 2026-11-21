@@ -1972,7 +1972,7 @@ pub struct ConditionedBellmanBudget {
 
 impl ConditionedBellmanBudget {
     /// Transport a value enclosure to the enclosed conditional law. The range
-    /// is in money atoms and must bound the conditional expected *remaining*
+    /// is in the model's wealth units and must bound the expected *remaining*
     /// payoff on every physical state of both laws, including escaped states,
     /// for the SAME first action, feedback class and T/g. A range of nominal
     /// candidate estimates is not such a proof. Past wealth is handled apart.
