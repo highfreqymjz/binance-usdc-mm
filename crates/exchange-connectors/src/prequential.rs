@@ -1,10 +1,15 @@
 //! Offline prequential score diagnostics on matched observation sequences.
 //!
-//! The only scores used are the `prediction_scored` records the installed
+//! The lineage comparator uses the `prediction_scored` records the installed
 //! kernel emits (`mm_core::learning`). Matching log records alone does not
 //! verify their Core WAL provenance, prospectively fixed models/split, or a
 //! complete, common observation law. The nominal likelihood-ratio threshold
 //! is descriptive until those conditions can be independently verified.
+/// Frozen public quote forecasts on Binance USD-M daily bookTicker archives.
+pub mod public_book;
+/// Public aggressor-side arrivals, with millisecond-batched Hawkes memory.
+pub mod public_trades;
+
 use crate::Result;
 use mm_core::joint::belief_qvi::JointObservation;
 use serde::Serialize;

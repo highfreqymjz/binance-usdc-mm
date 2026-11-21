@@ -647,7 +647,7 @@ impl Driver {
         self.config.emergency_only = true;
         Ok(())
     }
-    /// Journals the kernel-derived emergency step, if it has commands. A
+    /// Journals the derived protective command or bound disposal flow. A
     /// refused step (e.g. command capacity held by UNKNOWN intents) is left
     /// for recovery to unblock; it must not stop the service mid-exit.
     fn plan_exit(&mut self, engine: &mut Engine, now: u64, bound_only: bool) -> Result<bool> {
@@ -663,7 +663,10 @@ impl Driver {
         let Some((exit, plan)) = engine.state().exit_plan(now, id)? else {
             return Ok(false);
         };
-        if plan.commands.is_empty() || (bound_only && exit.disposal.is_none()) {
+        if (plan.commands.is_empty() || bound_only) && exit.disposal.is_none() {
+            return Ok(false);
+        }
+        if bound_only && !plan.commands.is_empty() && self.mutation_inflight() {
             return Ok(false);
         }
         let admission_ns = self.config.maximum_admission_ms
@@ -671,7 +674,7 @@ impl Driver {
         let expires_ns = now
             .checked_add(admission_ns.checked_mul(3).ok_or("emergency TTL overflow")?)
             .ok_or("emergency deadline overflow")?;
-        if let Some(disposal) = &exit.disposal {
+        if !plan.commands.is_empty() && let Some(disposal) = &exit.disposal {
             let timeout_ns = u64::try_from(self.client.timeout().as_nanos())
                 .map_err(|_| "timeout overflow")?;
             let completion = self.clock.now_ns()?
@@ -700,7 +703,6 @@ impl Driver {
     /// observation timer. Ordinary protection runs on the driver clock.
     pub(crate) fn prepare_timed_disposal(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         if self.bootstrapped()
-            && !self.mutation_inflight()
             && engine.state().continuous.as_ref().is_some_and(|model| now_ns >= model.expires_ns)
         {
             self.plan_exit(engine, now_ns, true)?;
@@ -1637,7 +1639,8 @@ impl Driver {
                 })?;
                 Ok(crate::session::Step::Progress)
             }
-            mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
+            mm_core::engine::Work::Emergency { plan, exit }
+                if !plan.commands.is_empty() || exit.disposal.is_some() => {
                 self.plan_exit(engine, now, false)?;
                 Ok(crate::session::Step::Progress)
             }
@@ -1855,10 +1858,7 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         client_id: Option<&str>,
     ) -> Result<crate::rest::Response> {
         let options = self.options()?;
-        let registry = crate::registry::default_registry();
-        let adapter = registry
-            .get(binding.venue.name())
-            .ok_or("no recovery query adapter for bound venue")?;
+        let adapter = binding.venue.execution_adapter();
         let (wire, private) = adapter.query_request(binding, self.client, query, client_id)?;
         if self
             .reads

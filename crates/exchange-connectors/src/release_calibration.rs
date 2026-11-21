@@ -458,6 +458,22 @@ pub struct Report {
     pub no_data: Vec<String>,
     pub caveats: Vec<String>,
 }
+/// Final report produced by both generated and template release calibration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationReport {
+    #[serde(flatten)]
+    pub fit: Report,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2_evidence: Option<crate::action_evidence::coverage::Report>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_wealth_coverage: Vec<crate::action_evidence::paired_coverage::Group>,
+}
+impl std::ops::Deref for CalibrationReport {
+    type Target = Report;
+    fn deref(&self) -> &Report {
+        &self.fit
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ObservedScoreContract {
     DenseDiagnostic,
@@ -714,9 +730,16 @@ fn summarize_action_evidence(
     build: &mut ReleaseBuild,
     action_evidence_bytes: Option<&[u8]>,
     caveats: &mut Vec<String>,
-) -> Result<(Option<String>, Vec<crate::action_evidence::Score>)> {
+) -> Result<(
+    Option<String>,
+    Vec<crate::action_evidence::Score>,
+    Option<crate::action_evidence::coverage::Report>,
+    Vec<crate::action_evidence::paired_coverage::Group>,
+)> {
     let mut action_evidence_sha256 = None;
     let mut action_scores = Vec::new();
+    let mut p2 = None;
+    let mut paired_wealth_coverage = Vec::new();
     // Discard inherited summaries; evidence identity alone grants no action.
     build.program.action_evidence_summaries.clear();
     match (&plan.qualification, action_evidence_bytes) {
@@ -724,7 +747,13 @@ fn summarize_action_evidence(
             let evidence: crate::action_evidence::Dataset =
                 serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             action_evidence_sha256 = Some(crate::hash(bytes));
-            action_scores = crate::action_evidence::score(
+            if !evidence.settled_cycles.is_empty() {
+                caveats.push(format!(
+                    "{} observed settled wealth cycles lack a qualified causal pairing to a frozen baseline",
+                    evidence.settled_cycles.len(),
+                ));
+            }
+            let (scores, coverage) = crate::action_evidence::score_with_coverage(
                 &evidence,
                 plan.holdout_fraction,
                 qualification_plan,
@@ -736,19 +765,25 @@ fn summarize_action_evidence(
                     .as_ref()
                     .ok_or("release program lacks its contract identity")?,
             )?;
-            let evidence_contracts: std::collections::BTreeSet<_> = evidence
-                .observations
-                .iter()
-                .filter(|row| row.identified)
-                .map(|row| row.contract_sha256.as_str())
-                .collect();
-            if evidence_contracts.len() > 1
-                || evidence_contracts
-                    .first()
-                    .is_some_and(|hash| **hash != contract_sha256)
-            {
+            let paired = crate::action_evidence::paired_coverage::summarize(&evidence)?;
+            if paired.iter().any(|group| group.key.contract_sha256 != contract_sha256) {
+                return Err("paired wealth evidence belongs to another contract identity".into());
+            }
+            if !paired.is_empty() {
+                let overlap = paired.iter().filter(|group| {
+                    group.counts.observed_candidate > 0 && group.counts.observed_baseline > 0
+                }).count();
+                caveats.push(format!(
+                    "frozen paired wealth coverage: {overlap}/{} exact policy cohorts observed both arms; unresolved or overridden cycles are retained separately",
+                    paired.len(),
+                ));
+            }
+            paired_wealth_coverage = paired;
+            action_scores = scores;
+            if coverage.groups.iter().any(|group| group.key.contract_sha256 != contract_sha256) {
                 return Err("own-order evidence belongs to another contract identity".into());
             }
+            p2 = Some(coverage);
             build.program.action_evidence_summaries = action_scores
                 .iter()
                 .filter_map(|score| score.evidence_summary.clone())
@@ -770,14 +805,14 @@ fn summarize_action_evidence(
         (None, None) => {}
     }
 
-    Ok((action_evidence_sha256, action_scores))
+    Ok((action_evidence_sha256, action_scores, p2, paired_wealth_coverage))
 }
 /// Runs the plan on the recorded dataset and returns a ReleaseBuild and report.
 pub fn calibrate(
     plan: &Plan,
     dataset_bytes: &[u8],
     action_evidence_bytes: Option<&[u8]>,
-) -> Result<(ReleaseBuild, Report)> {
+) -> Result<(ReleaseBuild, CalibrationReport)> {
     if plan.observed.is_some()
         && plan.template.as_ref().is_some_and(|build| {
             build.program.joint.is_some() || build.program.joint_seed.is_some()
@@ -811,13 +846,32 @@ pub fn calibrate(
         // Generated and template builds attach the same causal component
         // diagnostics; neither can turn empirical scores into action authority.
         let mut caveats = std::mem::take(&mut report.caveats);
-        let (evidence_sha, scores) =
+        let (evidence_sha, scores, p2_evidence, paired_wealth_coverage) =
             summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
         report.caveats = caveats;
-        let report_sha256 = if evidence_sha.is_some() || !scores.is_empty() {
-            report.action_evidence_sha256 = evidence_sha;
-            report.action_scores = scores;
-            crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?)
+        report.action_evidence_sha256 = evidence_sha;
+        report.action_scores = scores;
+        let mut report = CalibrationReport {
+            fit: report,
+            p2_evidence,
+            paired_wealth_coverage,
+        };
+        let report_sha256 = if report.action_evidence_sha256.is_some() || plan.qualification.is_some() {
+            report.fit.calibration_version.clear();
+            let digest = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+            report.fit.calibration_version = format!(
+                "builder-v17:dataset={}:plan={}:report={}",
+                &report.fit.dataset_sha256[..16],
+                &report.fit.plan_sha256[..16],
+                &digest[..16],
+            );
+            build.program.calibration_version = report.fit.calibration_version.clone();
+            if let Some(support) = &mut build.program.action_support {
+                support.evidence_sha256 = mm_core::joint::controller::fingerprint(
+                    &build.program.calibration_version.as_str(),
+                )?;
+            }
+            digest
         } else {
             report_sha256
         };
@@ -1032,7 +1086,7 @@ pub fn calibrate(
         caveats.push("no delay hazard was declared for fitting".into());
     }
 
-    let (action_evidence_sha256, action_scores) =
+    let (action_evidence_sha256, action_scores, p2_evidence, paired_wealth_coverage) =
         summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
 
     if !no_data.is_empty() {
@@ -1041,7 +1095,7 @@ pub fn calibrate(
             no_data.join(", ")
         ));
     }
-    let mut report = Report {
+    let fit = Report {
         time_origin_ns: dataset.spec.time_origin_ns,
         split_time,
         dataset_sha256: dataset_sha256.clone(),
@@ -1061,6 +1115,7 @@ pub fn calibrate(
         no_data,
         caveats,
     };
+    let mut report = CalibrationReport { fit, p2_evidence, paired_wealth_coverage };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     // fit-v5: Dense observed-program diagnostics cannot fit Joint programs
     // or emit a live market component qualification.
@@ -1073,7 +1128,7 @@ pub fn calibrate(
     // execution latency), impute tied records inside their cells and report
     // it (HawkesPlan.execution_latency_seconds, HawkesFit.tie_imputation).
     // fit-v1 fits had neither.
-    report.calibration_version = format!(
+    report.fit.calibration_version = format!(
         "fit-v5:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],

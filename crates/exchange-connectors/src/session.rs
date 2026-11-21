@@ -39,9 +39,13 @@ pub struct Session {
     /// Set only by the dedicated daemon entry point, never by service JSON.
     #[serde(skip)]
     decision_shadow: bool,
-    /// Latest no-send proposal, consumed by the bounded diagnostic logger.
+    /// Drained by the daemon after each ingress record or timer review.
     #[serde(skip)]
-    shadow_proposal: RefCell<Option<mm_core::joint::qvi_runtime::Proposal>>,
+    shadow_evaluations: RefCell<Vec<ShadowEvaluation>>,
+    /// The next timer review on the local receive clock. New causal frames
+    /// still trigger a decision irrespective of this deadline.
+    #[serde(skip)]
+    shadow_review_ns: std::cell::Cell<Option<u64>>,
     /// Kernel time of the last Shadow attempt to reactivate retained
     /// statistics (`observe_model`).
     reactivation_attempt_ns: std::cell::Cell<u64>,
@@ -76,6 +80,14 @@ pub struct Session {
     #[serde(skip)]
     tap: Option<ObservationTap>,
 }
+#[derive(Clone)]
+pub(crate) struct ShadowEvaluation {
+    pub sequence: u64,
+    pub evaluated_ns: u64,
+    pub decision_elapsed_ns: u64,
+    pub proposal: Result<mm_core::joint::qvi_runtime::Proposal>,
+}
+
 /// Signature and content of each batch the session committed, in order, as
 /// the model would have been handed them (audit A2). The schema is the one
 /// a release declares; a missing schema cannot become a fact-kind signature.
@@ -345,7 +357,8 @@ impl Session {
             fills: FillRegistry::default(),
             model: None,
             decision_shadow: false,
-            shadow_proposal: RefCell::new(None),
+            shadow_evaluations: RefCell::new(Vec::new()),
+            shadow_review_ns: std::cell::Cell::new(None),
             reactivation_attempt_ns: std::cell::Cell::new(0),
             compute_deadlines: std::cell::Cell::new(0),
             decisions: std::cell::Cell::new(0),
@@ -361,9 +374,10 @@ impl Session {
     pub(crate) fn enable_decision_shadow(&mut self) {
         self.decision_shadow = true;
     }
-    pub(crate) fn take_shadow_proposal(&mut self) -> Option<mm_core::joint::qvi_runtime::Proposal> {
-        self.shadow_proposal.borrow_mut().take()
+    pub(crate) fn take_shadow_evaluations(&mut self) -> impl Iterator<Item = ShadowEvaluation> + '_ {
+        self.shadow_evaluations.get_mut().drain(..)
     }
+
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
         // Only daemon::run_shadow can enable decision_shadow, after the
@@ -534,7 +548,6 @@ impl Session {
         };
         engine.configure_feedback_protection(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
         if engine.state().model_fault.is_some() {
-            *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
             }
@@ -608,7 +621,6 @@ impl Session {
             })?;
         }
         if engine.state().model_unavailable.is_some() {
-            *self.shadow_proposal.borrow_mut() = None;
             let recoverable = engine.state().retained_continuous.is_some()
                 && engine.state().authority_faults.is_empty()
                 && !engine
@@ -748,8 +760,12 @@ impl Session {
                     })?;
                 }
             }
+            if self.decision_shadow && signature.is_none()
+                && self.shadow_review_ns.get().is_some_and(|deadline| now_ns < deadline)
+            {
+                return Ok(());
+            }
             if now_ns >= engine.state().risk_send_deadline_ns()? {
-                *self.shadow_proposal.borrow_mut() = None;
                 return Ok(());
             }
             let id = engine
@@ -773,23 +789,39 @@ impl Session {
                 use crate::stage_marks::{Mark, stamp};
                 self.decisions.set(self.decisions.get() + 1);
                 if self.decision_shadow {
-                    // A decision that exceeds its compute budget is
-                    // ComputeDeadline for this decision only (#110): no
-                    // proposal, no new risk; the posterior keeps filtering.
-                    *self.shadow_proposal.borrow_mut() =
-                        match engine.observe_continuous(received, now_ns) {
-                            Ok(proposal) => {
-                                self.proposals.set(self.proposals.get() + 1);
-                                Some(proposal)
-                            }
-                            Err(reason) if mm_core::joint::qvi::compute_deadline(&reason) => {
-                                self.compute_deadlines.set(self.compute_deadlines.get() + 1);
-                                None
-                            }
-                            Err(reason) => return Err(reason),
-                        };
+                    let sequence = engine.state().sequence;
+                    let started = std::time::Instant::now();
+                    let proposal = engine.observe_continuous(received, now_ns);
+                    let decision_elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     stamp(Mark::Qvi);
-                    stamp(Mark::Proposal);
+                    let outcome = match &proposal {
+                        Ok(proposal) => {
+                            let artifact = engine.state().continuous.as_ref()
+                                .ok_or("Shadow proposal lost its model")?;
+                            self.shadow_review_ns.set(Some(
+                                artifact.model_deadline_ns(proposal.decision.next_review)?,
+                            ));
+                            self.proposals.set(self.proposals.get() + 1);
+                            stamp(Mark::Proposal);
+                            Ok(())
+                        }
+                        Err(reason) if mm_core::joint::qvi::compute_deadline(reason) => {
+                            self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                            self.shadow_review_ns.set(None);
+                            Ok(())
+                        }
+                        Err(reason) => {
+                            self.shadow_review_ns.set(None);
+                            Err(reason.clone())
+                        }
+                    };
+                    self.shadow_evaluations.borrow_mut().push(ShadowEvaluation {
+                        sequence,
+                        evaluated_ns: now_ns,
+                        decision_elapsed_ns,
+                        proposal,
+                    });
+                    outcome?;
                 } else {
                     let assessment = match engine.assess_continuous(&received, now_ns) {
                         Ok(assessment) => assessment,
@@ -821,13 +853,11 @@ impl Session {
             Ok(())
         })();
         if !engine.state().authority_faults.is_empty() {
-            *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
             }
         }
         if let Err(reason) = result {
-            *self.shadow_proposal.borrow_mut() = None;
             if mm_core::joint::qvi::compute_deadline(&reason) {
                 self.compute_deadlines.set(self.compute_deadlines.get() + 1);
             } else if mm_core::joint::qvi::outside_value_support(&reason) {
@@ -1987,7 +2017,6 @@ impl Session {
         // This pass must finish before the first receive: otherwise even a
         // later refusal has already treated a missing interval as survival.
         if recovery_history_problem(engine, base_state_sequence, true)?.is_some() {
-            *self.shadow_proposal.borrow_mut() = None;
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, &config)?, now_ns)?;
             }
@@ -2016,7 +2045,7 @@ impl Session {
             filtered.core_sequence,
             |_, before, event, after| {
                 let mut context = after.clone();
-                let (posterior, information, time, flow, likelihood, batch_time) = match &scratch {
+                let (posterior, information, time, flow, likelihood, batch_time, resources) = match &scratch {
                     Some(old) => (
                         old.continuous_joint.clone(),
                         old.continuous_state.clone(),
@@ -2024,6 +2053,7 @@ impl Session {
                         old.continuous_flow.clone(),
                         old.continuous_likelihood.clone(),
                         old.continuous_batch_time,
+                        old.continuous_resources.clone(),
                     ),
                     None => (
                         Some(original.clone()),
@@ -2032,6 +2062,7 @@ impl Session {
                         retained.active_flow.clone(),
                         retained.likelihood.clone(),
                         retained.batch_time,
+                        retained.risk_resources.clone(),
                     ),
                 };
                 context.continuous_joint = posterior;
@@ -2040,6 +2071,7 @@ impl Session {
                 context.continuous_flow = flow;
                 context.continuous_likelihood = likelihood;
                 context.continuous_batch_time = batch_time;
+                context.continuous_resources = resources;
                 context.model_unavailable = None;
                 context.model_fault = None;
                 context.retained_continuous = None;
@@ -2080,35 +2112,42 @@ impl Session {
                         now_ns,
                     } => context.apply_joint_evidence(observation, *now_ns)?,
                     Event::ContinuousDecision { .. } | Event::SafeExit { .. } => {
-                        // A same-release recorded command already contains the
-                        // exact bound physical branch transformation. For g,
-                        // reuse it only from the identical filtered prefix.
-                        if let Event::SafeExit { exit, .. } = event {
-                            use mm_core::joint::controller::fingerprint;
-                            let recorded_prefix = (
-                                &before.continuous_joint,
-                                &before.continuous_state,
-                                before.continuous_time,
-                                &before.continuous_flow,
+                        // A recorded reset includes its conditioned measure,
+                        // wealth and resources. Reuse the complete result only
+                        // from the identical same-release filtering prefix.
+                        use mm_core::joint::controller::fingerprint;
+                        let recorded_prefix = (
+                            &before.continuous_joint,
+                            &before.continuous_state,
+                            before.continuous_time,
+                            &before.continuous_flow,
+                            &before.continuous_likelihood,
+                            &before.continuous_resources,
+                            before.continuous_batch_time,
+                        );
+                        let rebuilt_prefix = (
+                            &context.continuous_joint,
+                            &context.continuous_state,
+                            context.continuous_time,
+                            &context.continuous_flow,
+                            &context.continuous_likelihood,
+                            &context.continuous_resources,
+                            context.continuous_batch_time,
+                        );
+                        if matches!(event, Event::SafeExit { exit, .. } if exit.disposal.is_none())
+                            || fingerprint(&recorded_prefix)? != fingerprint(&rebuilt_prefix)?
+                        {
+                            return Err(
+                                "retained recovery changes the recorded action's filtered measure or resources".into(),
                             );
-                            let rebuilt_prefix = (
-                                &context.continuous_joint,
-                                &context.continuous_state,
-                                context.continuous_time,
-                                &context.continuous_flow,
-                            );
-                            if exit.disposal.is_none()
-                                || fingerprint(&recorded_prefix)? != fingerprint(&rebuilt_prefix)?
-                            {
-                                return Err(
-                                    "retained recovery changes the recorded disposal prefix".into(),
-                                );
-                            }
                         }
                         context.continuous_joint = after.continuous_joint.clone();
                         context.continuous_state = after.continuous_state.clone();
                         context.continuous_time = after.continuous_time;
                         context.continuous_flow = after.continuous_flow.clone();
+                        context.continuous_likelihood = after.continuous_likelihood.clone();
+                        context.continuous_resources = after.continuous_resources.clone();
+                        context.continuous_batch_time = after.continuous_batch_time;
                         if context.continuous_joint.is_none() {
                             return Err("historical action loses joint state".into());
                         }
@@ -2132,11 +2171,15 @@ impl Session {
             context.continuous_flow = filter.continuous_flow;
             context.continuous_likelihood = filter.continuous_likelihood;
             context.continuous_batch_time = filter.continuous_batch_time;
+            context.continuous_resources = filter.continuous_resources;
         } else {
             context.continuous_joint = Some(original);
             context.continuous_state = Some(retained.information.clone());
             context.continuous_time = Some(retained.model_time);
             context.continuous_flow = retained.active_flow.clone();
+            context.continuous_likelihood = retained.likelihood.clone();
+            context.continuous_batch_time = retained.batch_time;
+            context.continuous_resources = retained.risk_resources.clone();
         }
         context.model_unavailable = None;
         context.model_fault = None;
@@ -2484,7 +2527,8 @@ impl Session {
                 })?;
                 Ok(Step::Progress)
             }
-            Work::Emergency { ref plan, ref exit } if !plan.commands.is_empty() => {
+            Work::Emergency { ref plan, ref exit }
+                if !plan.commands.is_empty() || exit.disposal.is_some() => {
                 let lifetime = options
                     .maximum_admission_ns
                     .checked_mul(3)

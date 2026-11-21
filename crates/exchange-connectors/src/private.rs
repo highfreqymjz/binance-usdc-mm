@@ -58,7 +58,7 @@ pub struct PrivateEvidence {
     pub raw: Value,
     pub evidence_hash: String,
 }
-fn text(v: &Value) -> Result<String> {
+pub(crate) fn text(v: &Value) -> Result<String> {
     match v {
         Value::String(s) if !s.is_empty() => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),
@@ -218,14 +218,14 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
 }
 /// Core trade id for a venue execution; stable across stream and history.
 pub fn trade_identity(binding: &Binding, symbol: &str, external_id: &str) -> Result<(u64, String)> {
-    let identity = serde_json::to_string(&(
-        binding.venue,
-        binding.environment,
-        &binding.contract.identity.account,
-        symbol,
-        external_id,
-    ))
-    .map_err(|e| e.to_string())?;
+    scoped_trade_identity(binding.venue, binding.environment, &binding.contract.identity.account, symbol, external_id)
+}
+
+pub(crate) fn scoped_trade_identity(
+    venue: crate::Venue, environment: crate::Environment, account: &str, symbol: &str, external_id: &str,
+) -> Result<(u64, String)> {
+    let identity = serde_json::to_string(&(venue, environment, account, symbol, external_id))
+        .map_err(|e| e.to_string())?;
     let id = u64::from_str_radix(&hash(identity.as_bytes())[..16], 16)
         .map_err(|_| "fill identifier overflow")?;
     Ok((id, identity))

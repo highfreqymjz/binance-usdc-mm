@@ -339,10 +339,7 @@ pub fn query(
     options: DispatchOptions<'_>,
     clock: &mut impl MonotonicClock,
 ) -> Result<Response> {
-    let registry = crate::registry::default_registry();
-    let adapter = registry
-        .get(binding.venue.name())
-        .ok_or("no query adapter for bound venue")?;
+    let adapter = binding.venue.execution_adapter();
     let (wire, private) = adapter.query_request(binding, client, query, client_id)?;
     let response = dispatch_service(
         engine,

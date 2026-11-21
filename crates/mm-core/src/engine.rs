@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed: v86 persists cancel protection on model outage.
-pub const STATE_VERSION: u32 = 88;
+pub const STATE_VERSION: u32 = 90;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -232,13 +232,15 @@ impl ExitTier {
         }
     }
 }
-/// The exact approved g intervention selected for this durable exit prefix.
+/// The exact approved g action and held continuation at this durable prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisposalBinding {
     pub kernel_version: String,
     pub policy_hash: String,
     pub action_id: String,
+    /// Released g flow held after this action, including while commands wait.
+    pub continuation_flow: String,
     pub deadline_ns: u64,
 }
 /// The emergency the kernel derived, with the reasons that selected its tier
@@ -2180,27 +2182,50 @@ impl State {
         }
         Ok(())
     }
+    /// Check the current causal posterior for a consumer that can budget its
+    /// error. Economic and path-risk qualification are separate checks.
     pub(crate) fn check_joint_support_for_control(&self) -> Result<()> {
-        let record = self
-            .continuous_likelihood
-            .as_ref()
+        self.joint_control_budget()?
             .ok_or(crate::joint::belief_qvi::projection::UNQUALIFIED)?;
-        record.operator_error.validate()?;
-        let artifact = self
-            .continuous
-            .as_ref()
-            .ok_or("joint operator error lacks installed artifact")?;
-        let kernel_version = artifact.current_joint_kernel_version()?;
-        if record.support_projection.is_some() {
-            return Err("joint posterior has omitted support; its complete-kernel error is not qualified for control".into());
-        }
-        // Maker admission still requires the exact operator route. The
-        // runtime separately consumes nonzero errors for a command-free
-        // invariant-resource Wait with certified full-horizon value and risk.
-        if !record.operator_error.qualifies_for_control(&kernel_version) {
-            return Err(crate::joint::belief_qvi::projection::UNQUALIFIED.into());
-        }
         Ok(())
+    }
+
+    pub(crate) fn joint_control_budget(
+        &self,
+    ) -> Result<Option<crate::joint::qvi::ConditionedBellmanBudget>> {
+        let (Some(record), Some(artifact), Some(posterior)) = (
+            &self.continuous_likelihood,
+            &self.continuous,
+            &self.continuous_joint,
+        ) else {
+            return Ok(None);
+        };
+        if record.time != posterior.time {
+            return Ok(None);
+        }
+        let kernel_version = artifact.current_joint_kernel_version()?;
+        record.operator_error.control_value_budget(
+            &kernel_version,
+            &crate::joint::controller::fingerprint(posterior)?,
+            posterior,
+            record.support_projection.is_none(),
+        )
+    }
+
+    /// Legacy consumers that do not have an error transport or a support
+    /// enclosure must continue to require the exact operator route.
+    pub(crate) fn check_exact_joint_support(&self) -> Result<()> {
+        let record = self.continuous_likelihood.as_ref()
+            .ok_or(crate::joint::belief_qvi::projection::UNQUALIFIED)?;
+        let artifact = self.continuous.as_ref()
+            .ok_or("joint operator error lacks installed artifact")?;
+        if record.support_projection.is_none()
+            && record.operator_error.exact_for_unbudgeted_control(&artifact.current_joint_kernel_version()?)
+        {
+            Ok(())
+        } else {
+            Err(crate::joint::belief_qvi::projection::UNQUALIFIED.into())
+        }
     }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
@@ -2995,11 +3020,9 @@ impl State {
         let Some((mut exit, fallback)) = self.protective_exit_plan(now_ns, first_command_id)? else {
             return Ok(None);
         };
-        // Use release g at scheduled expiry only. Match the entire fallback
-        // bundle here, including cancel generations, integer quantities and
-        // limits, so model support can never weaken Core's protection.
+        // Match release g to Core's complete scheduled-expiry protection,
+        // including empty plans when g changes the held in-flight flow.
         if exit.reasons.iter().map(String::as_str).eq(["session_expired"])
-            && !fallback.commands.is_empty()
             && self.check_model_available().is_ok()
             && let Some(artifact) = &self.continuous
             && self.check_artifact_contract(artifact).is_ok()
@@ -4819,7 +4842,9 @@ impl State {
                 );
                 self.last_continuous = Some((**proposal).clone());
                 self.last_action_assessment = Some((**proposal).clone());
-                self.protective_cancel_ttl_ns = None;
+                self.protective_cancel_ttl_ns = proposal.decision.error_report.root_comparison.as_ref()
+                    .filter(|pair| pair.protection_due)
+                    .map(|_| self.feedback_cancel_ttl_ns);
             }
             Event::ContinuousAssessment {
                 proposal,
@@ -4996,7 +5021,14 @@ impl State {
                 now_ns,
                 expires_ns,
             } => {
-                let first = plan.commands.first().ok_or("empty safe-exit plan")?.id;
+                if plan.commands.is_empty() && exit.disposal.is_none() {
+                    return Err("empty safe-exit plan lacks a bound g flow".into());
+                }
+                let first = match plan.commands.first() {
+                    Some(command) => command.id,
+                    None => self.commands.keys().next_back().copied().unwrap_or(0)
+                        .checked_add(1).ok_or("command id overflow")?,
+                };
                 let expected_exit = if exit.disposal.is_some() {
                     self.exit_plan(*now_ns, first)?
                 } else {
@@ -5017,9 +5049,20 @@ impl State {
                         "protective exit has no verified joint intervention",
                     )?;
                 }
-                self.prepare(plan, *now_ns, deadline)?;
+                if plan.commands.is_empty() {
+                    self.clock(*now_ns)?;
+                    if deadline <= *now_ns {
+                        return Err("expired disposal flow selection".into());
+                    }
+                } else {
+                    self.prepare(plan, *now_ns, deadline)?;
+                }
                 if let Some(binding) = &exit.disposal {
-                    let choice = crate::joint::qvi::Choice::Intervene(binding.action_id.clone());
+                    let choice = if plan.commands.is_empty() {
+                        crate::joint::qvi::Choice::Wait(binding.action_id.clone())
+                    } else {
+                        crate::joint::qvi::Choice::Intervene(binding.action_id.clone())
+                    };
                     match self.apply_joint_choice(&choice, None) {
                         Ok(()) => {
                             let artifact = self.continuous.as_ref().ok_or("disposal artifact missing")?;
@@ -5028,7 +5071,7 @@ impl State {
                             self.continuous_resources = artifact.model.risk_budgets.iter()
                                 .map(|budget| information.coordinates[budget.axis]).collect();
                             self.continuous_state = Some(information);
-                            self.continuous_flow = Some(artifact.baseline_action.clone());
+                            self.continuous_flow = Some(binding.continuation_flow.clone());
                             self.last_continuous = None;
                             self.last_continuous_execution_signature = None;
                             self.last_continuous_dispatch_watermark_hash = None;
@@ -6898,8 +6941,8 @@ impl Engine {
                     Err("refilter history contains an unframed account/order observation".into())
                 }
                 Event::SafeExit { exit, .. } if exit.disposal.is_some() => {
-                    // Rebind the recorded intervention against the candidate
-                    // posterior and the exact historical Core prefix.
+                    // Rebind the recorded g action and held flow against
+                    // the candidate and exact historical Core prefix.
                     context.apply_inner(event)?;
                     *filter = context;
                     Ok(())
@@ -7480,17 +7523,16 @@ impl Engine {
     /// state without applying an action or touching command/order state.
     /// The returned plan is diagnostic only and is never journaled as a send.
     pub fn observe_continuous(
-        &mut self,
+        &self,
         delivered: Delivered,
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         self.state.check_delivered(&delivered, now_ns)?;
-        let state = self.state.clone();
         self.state
             .continuous
             .as_ref()
             .ok_or("continuous value artifact missing")?
-            .propose_observation(&state, &delivered, now_ns)
+            .propose_observation(&self.state, &delivered, now_ns)
     }
     /// The command part of [`State::exit_plan`] at the kernel clock; empty
     /// when no emergency is latched or nothing can be sent yet.
@@ -7823,7 +7865,7 @@ impl Engine {
         // reconciliation, a public book refresh nor fresh health.
         let exit = self.state.exit_plan(now_ns, next_command_id)?;
         if let Some((exit, plan)) = &exit
-            && !plan.commands.is_empty()
+            && (!plan.commands.is_empty() || exit.disposal.is_some())
         {
             return Ok(Work::Emergency {
                 plan: plan.clone(),

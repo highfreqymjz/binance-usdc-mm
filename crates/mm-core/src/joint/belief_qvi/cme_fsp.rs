@@ -7,7 +7,9 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 mod slot_moment;
+mod coupled_clock;
 mod command_support;
 pub use slot_moment::SlotMoment;
 pub use command_support::CommandSupport;
@@ -26,6 +28,50 @@ pub(super) enum ContinuousLeg {
     Stationary,
     RoundedEndpoint,
     ExactAdditive,
+}
+
+pub(super) fn public_rate_range(law: &JointLaw) -> Option<Interval> {
+    let first = law.delivery.hypotheses.first()?.public_rates[0];
+    Some(law.delivery.hypotheses.iter().fold(Interval::point(first), |range, theta| {
+        let rate = theta.public_rates[0];
+        Interval { lower: range.lower.min(rate), upper: range.upper.max(rate) }
+    }))
+}
+
+fn probability_power(mut base: Interval, mut count: u32) -> Result<Interval> {
+    let mut product = Interval::point(1.0);
+    while count > 0 {
+        if count & 1 != 0 {
+            product = probability(product.mul(base)?)?;
+        }
+        count >>= 1;
+        if count > 0 {
+            base = probability(base.mul(base)?)?;
+        }
+    }
+    Ok(product)
+}
+
+/// The two pointwise masses common to all Bernoulli(p) are l and 1-u.
+/// Choose a representable parameter, then certify the mass ratio again.
+fn common_bernoulli(p: Interval) -> Result<(f64, Interval)> {
+    let one = Interval::point(1.0);
+    if p.lower == p.upper {
+        return Ok((p.lower, one));
+    }
+    let q = if p.upper == 1.0 {
+        1.0
+    } else {
+        p.lower / (p.lower + (1.0 - p.upper))
+    };
+    let absent = || one.sub(Interval::point(p.upper))?.div_positive(one.sub(Interval::point(q))?);
+    let present = || Interval::point(p.lower).div_positive(Interval::point(q));
+    let lower = match q {
+        0.0 => absent()?.lower,
+        1.0 => present()?.lower,
+        _ => present()?.lower.min(absent()?.lower),
+    };
+    Ok((q, Interval::point(lower.clamp(0.0, 1.0))))
 }
 
 /// The notification state used by the Markov generator. Physical occurrence
@@ -233,9 +279,136 @@ pub struct ConditionalCmeFsp {
     pub first_arrival_by_state: Vec<Interval>,
     pub first_arrival_by_source: Vec<ConditionalCmeArrivalMass>,
     pub poisson_tail_upper: f64,
+    public_origins: Vec<Arc<[UnnotifiedPublic]>>,
+    public_rate_ranges: Vec<Interval>,
 }
 
 impl ConditionalCmeFsp {
+    /// Extract a common submeasure of all Bernoulli products in the endpoint
+    /// clock enclosure. The residual remains on the original physical paths.
+    pub(super) fn condition_public_endpoint(&mut self, horizon: Interval, silence: bool) -> Result<()> {
+        if horizon.upper == 0.0 {
+            return Ok(());
+        }
+        let one = Interval::point(1.0);
+        let survive = |h| first_arrival::stopped_clock(Interval::point(h), 1.0).map(|pair| pair.0);
+        if self.public_origins.len() != self.states.len() || self.public_rate_ranges.len() != self.states.len() {
+            return Err("missing anonymous cohort provenance for CME endpoint".into());
+        }
+        let mut clocks = BTreeMap::new();
+        for ((cell, origin), rates) in self.states.iter_mut().zip(self.public_origins.drain(..))
+            .zip(self.public_rate_ranges.drain(..))
+        {
+            if cell.mass.upper == 0.0 || cell.unnotified.is_empty() || rates.upper == 0.0 {
+                continue;
+            }
+            let clock = (rates.lower.to_bits(), rates.upper.to_bits());
+            let survival = match clocks.entry(clock) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let hazard = rates.mul(horizon)?;
+                    *entry.insert(probability(Interval {
+                        lower: survive(hazard.upper)?.lower,
+                        upper: survive(hazard.lower.max(0.0))?.upper,
+                    })?)
+                }
+            };
+            let newborn_survival = Interval { lower: survival.lower, upper: 1.0 };
+            let mut common = one;
+            let mut evidence = one;
+            let slots = cell.unnotified.iter().try_fold(0_usize, |n, g| n.checked_add(g.count as usize))
+                .and_then(|n| cell.pending.iter().try_fold(n, |n, p| {
+                    n.checked_add(p.fills.len())?.checked_add(usize::from(p.completion.is_some()))?
+                        .checked_add(usize::from(!p.public_received && !p.public_lost))
+                }));
+            let mut endpoint = Vec::new();
+            let mut transfer = |mut cohort: UnnotifiedPublic, clock: Interval| -> Result<()> {
+                let initial = Interval::point(cohort.presence());
+                if silence && initial == one {
+                    // The killed row has already integrated this clock.
+                    endpoint.push(cohort);
+                    return Ok(());
+                }
+                let available = probability(initial.mul(clock)?)?;
+                let p = if silence {
+                    let absent = one.sub(initial)?;
+                    let quiet = probability(absent.add(available)?)?;
+                    evidence = probability(evidence.mul(probability_power(quiet, cohort.count)?)?)?;
+                    let tilted = |a| {
+                        let a = Interval::point(a);
+                        a.div_positive(absent.add(a)?)
+                    };
+                    probability(Interval {
+                        lower: tilted(available.lower)?.lower,
+                        upper: tilted(available.upper)?.upper,
+                    })?
+                } else {
+                    available
+                };
+                let (q, factor) = common_bernoulli(p)?;
+                cohort.presence_bits = q.to_bits();
+                common = probability(common.mul(probability_power(factor, cohort.count)?)?)?;
+                if q > 0.0 {
+                    endpoint.push(cohort);
+                }
+                Ok(())
+            };
+            let cohort_key = |cohort: &UnnotifiedPublic| {
+                (cohort.sweep, cohort.presence_bits)
+            };
+            for mut cohort in std::mem::take(&mut cell.unnotified) {
+                if silence {
+                    transfer(cohort, survival)?;
+                    continue;
+                }
+                let inherited = origin.binary_search_by(|original| {
+                    (&original.label, cohort_key(original)).cmp(&(&cohort.label, cohort_key(&cohort)))
+                }).ok().map_or(0, |index| origin[index].count);
+                let born = cohort.count.checked_sub(inherited).ok_or("CME anonymous cohort shrank along a latent row")?;
+                if inherited > 0 {
+                    let mut old = cohort.clone();
+                    old.count = inherited;
+                    transfer(old, survival)?;
+                }
+                if born > 0 {
+                    if cohort.presence() != 1.0 {
+                        return Err("CME anonymous birth was not an initially occupied trial".into());
+                    }
+                    cohort.count = born;
+                    transfer(cohort, newborn_survival)?;
+                }
+            }
+            cell.unnotified = endpoint;
+            // Equal rounded parameters still describe one exchangeable cohort.
+            cell.unnotified.sort_unstable_by(|a, b| {
+                (&a.label, a.sweep, a.presence_bits).cmp(&(&b.label, b.sweep, b.presence_bits))
+            });
+            unnotified::merge_public_cohorts(&mut cell.unnotified)?;
+            cell.mass = probability(cell.mass.mul(evidence)?)?;
+            let keep = Interval::point(common.lower);
+            let omitted = probability(cell.mass.mul(one.sub(keep)?)?)?;
+            cell.mass = probability(cell.mass.mul(keep)?)?;
+            if omitted.upper == 0.0 {
+                continue;
+            }
+            self.escaped = probability(self.escaped.add(omitted)?)?;
+            let abs = (!cell.wealth_is_mean).then(|| {
+                cell.accrued_wealth_bounds.lower.abs().max(cell.accrued_wealth_bounds.upper.abs())
+            });
+            let add = |old: Option<f64>, bound: Option<Interval>| {
+                Some(Interval::point(old?).add(omitted.mul(bound?).ok()?).ok()?.upper)
+            };
+            self.escaped_silent_wealth_abs = add(self.escaped_silent_wealth_abs, abs.map(Interval::point));
+            self.escaped_delivery_slots_upper = add(self.escaped_delivery_slots_upper,
+                slots.and_then(|n| i128::try_from(n).ok()).map(crate::risk::integer_interval));
+            self.escaped_slot_moment = self.escaped_slot_moment.and_then(|old| {
+                let slots = slots?;
+                let exponent = old.exponent.min(1.0 / slots.max(1) as f64);
+                old.plus(SlotMoment::frontier(exponent, slots, abs, omitted)?)
+            });
+        }
+        Ok(())
+    }
     /// Disintegrate the killed masses themselves, before choosing numerical
     /// representatives. Includes states with mass.lower == 0. The joint
     /// density has time units 1/s; only the posterior ratios are probabilities.
@@ -479,11 +652,17 @@ impl ConditionalCmeFsp {
     /// Lower masses provide a positive numerical posterior. Its total-variation
     /// distance from the exact conditional law includes interval widths,
     /// Poisson truncation and every path escaping the reachable support.
-    pub(super) fn into_silent_transition(
+    pub(super) fn into_transition(
         self,
         prior: &JointPosterior,
         end: f64,
         retain_silence: bool,
+        unobserved: bool,
+        factored_public: bool,
+        no_arrival_possible: bool,
+        duration: Interval,
+        prior_fingerprint: String,
+        flow: &str,
     ) -> Result<Option<JointTransition>> {
         let mut survival = Interval::point(0.0);
         for state in &self.states {
@@ -496,7 +675,7 @@ impl ConditionalCmeFsp {
             lower: 0.0,
             upper: self.escaped.upper,
         };
-        let evidence = probability(survival.add(omitted)?)?;
+        let evidence = if unobserved || no_arrival_possible { Interval::point(1.0) } else { probability(survival.add(omitted)?)? };
         let mut branches = Vec::new();
         for state in &self.states {
             if state.mass.lower > 0.0 {
@@ -506,7 +685,7 @@ impl ConditionalCmeFsp {
         let mut posterior = prior.with_branches(branches);
         posterior.time = end;
         let represented = normalize_joint(&mut posterior)?;
-        let log_likelihood = represented.min(1.0).ln();
+        let log_likelihood = if unobserved || no_arrival_possible { 0.0 } else { represented.min(1.0).ln() };
         if !log_likelihood.is_finite() {
             return Ok(None);
         }
@@ -555,23 +734,32 @@ impl ConditionalCmeFsp {
             })
             .transpose()?;
         let expected_wealth = joint_wealth(&posterior);
-        let expected_wealth_error = self
-            .conditional_accrued_wealth()?
-            .map(|range| {
-                range
-                    .sub(Interval::point(expected_wealth))
-                    .map(|d| d.lower.abs().max(d.upper.abs()))
-            })
-            .transpose()?;
-        let first_arrival = Some(
+        let expected_wealth_error = JointOperatorError::accrued_mean_error(
+            self.conditional_accrued_wealth()?, expected_wealth,
+        )?;
+        let first_arrival = if unobserved || factored_public { None } else if no_arrival_possible { Some(0.0) } else { Some(
             self.arrival_probability_bound()?
                 .sub(Interval::point(self.first_arrival.lower))?
                 .upper
                 .min(1.0),
-        );
+        ) };
+        // Once the endpoint PGF has been tilted, its retained and omitted
+        // weights enclose silence under all clocks. The raw absorbing rows
+        // cannot describe the ordering of clocks omitted from those rows.
+        let any_receipt_by_end = if unobserved {
+            None
+        } else {
+            Some(first_arrival::ForwardReceiptProbability {
+                prior_fingerprint,
+                flow: flow.to_owned(),
+                origin_seconds: prior.time,
+                duration_seconds: duration,
+                probability: probability(Interval::point(1.0).sub(evidence)?)?,
+            })
+        };
         let filtered_fsp = if retain_silence {
             let proof = projection::FilteredFspEnclosure {
-                evidence: projection::FspEvidence::Silence,
+                evidence: if unobserved { projection::FspEvidence::Unobserved } else { projection::FspEvidence::Silence },
                 continuation_anchor: None,
                 command_support: self.command_support.clone(),
                 normalizer: evidence,
@@ -600,6 +788,7 @@ impl ConditionalCmeFsp {
                 escaped_tail: Some(escaped_posterior.upper),
                 path_risk: None,
                 first_arrival,
+                any_receipt_by_end,
                 continuous_spatial: Some(0.0),
                 time_discretization: Some(0.0),
                 operator_splitting: Some(0.0),
@@ -612,14 +801,10 @@ impl ConditionalCmeFsp {
                 account_limit_given_silence: None,
                 account_limit_at_receipt: None,
                 expected_wealth_error,
-                wealth_tail: self.escaped_silent_wealth_abs.and_then(|v| {
-                    Interval::point(v)
-                        .div_positive(evidence)
-                        .ok()?
-                        .mul(Interval::point(2.0))
-                        .ok()
-                        .map(|i| i.upper)
-                }),
+                wealth_tail: JointOperatorError::omitted_wealth_width(
+                    self.escaped_silent_wealth_abs,
+                    evidence,
+                )?,
                 roundoff: None,
                 kernel_version: Some(self.kernel_version),
                 // The discrete semigroup is enclosed. Continuous path risk
@@ -773,6 +958,39 @@ struct Row {
     total: Interval,
 }
 
+/// A retained trajectory can only visit ancestors in the retained graph.
+/// Traverse from the extrema first so each pass visits an edge at most once.
+fn ancestral_public_rates(rows: &[Row], rates: &[f64]) -> Vec<Interval> {
+    let mut order: Vec<_> = (0..rates.len()).collect();
+    order.sort_unstable_by(|&a, &b| rates[a].total_cmp(&rates[b]));
+    let mut bounds: Vec<_> = rates.iter().copied().map(Interval::point).collect();
+    let mut seen = vec![false; rows.len()];
+    let mut stack = Vec::new();
+    for lower in [true, false] {
+        seen.fill(false);
+        for &source in &order {
+            if std::mem::replace(&mut seen[source], true) {
+                continue;
+            }
+            stack.push(source);
+            while let Some(node) = stack.pop() {
+                if lower {
+                    bounds[node].lower = rates[source];
+                } else {
+                    bounds[node].upper = rates[source];
+                }
+                for &(target, rate) in &rows[node].edges {
+                    if rate.upper > 0.0 && !std::mem::replace(&mut seen[target], true) {
+                        stack.push(target);
+                    }
+                }
+            }
+        }
+        order.reverse();
+    }
+    bounds
+}
+
 pub(super) fn probability(mut x: Interval) -> Result<Interval> {
     x.lower = x.lower.max(0.0);
     x.upper = x.upper.min(1.0);
@@ -780,11 +998,10 @@ pub(super) fn probability(mut x: Interval) -> Result<Interval> {
     Ok(x)
 }
 
-fn exact_field(field: &Affine, coordinates: &[f64]) -> Result<Option<f64>> {
-    let point: Vec<_> = coordinates.iter().copied().map(Interval::point).collect();
+fn exact_field(field: &Affine, coordinates: &[f64], point: &[Interval]) -> Result<Option<f64>> {
     let value = field.at(coordinates)?;
     Ok(
-        matches!(field.enclose(&point)?, enclosure::FieldEnclosure::Known(i)
+        matches!(field.enclose(point)?, enclosure::FieldEnclosure::Known(i)
         if i == Interval::point(value))
         .then_some(value),
     )
@@ -817,30 +1034,27 @@ impl projection::FilteredFspEnclosure {
             {
                 continue;
             }
-            let w = nominal.entry(key(branch)?).or_insert(zero);
+            let (w, _) = nominal.entry(key(branch)?).or_insert((zero, zero));
             *w = w.add(Interval::point(branch.mass))?;
         }
-        let mut common = zero;
-        for atom in &self.retained {
-            if atom.mass.lower <= 0.0
+        for (atom, weight) in self.retained.iter().zip(self.normalized_partition()?) {
+            if weight.lower <= 0.0
                 || atom.wealth_is_mean
                 || atom.accrued_wealth_bounds != Interval::point(atom.accrued_wealth)
             {
                 continue;
             }
             let id = owned_key(atom.clone().into_branch(1.0, 0.0))?;
-            if let Some(w) = nominal.remove(&id) {
-                let lower = atom
-                    .mass
-                    .div_positive(self.normalizer)?
-                    .lower
-                    .min(w.div_positive(total)?.lower)
-                    .max(0.0);
-                common = common.add(Interval::point(lower))?;
+            if let Some((_, matched)) = nominal.get_mut(&id) {
+                *matched = matched.add(Interval::point(weight.lower))?;
             }
         }
-        // Escapes and unmatched components earn no overlap. A numerical key
-        // can be consumed only once, even for repeated incoming proof cells.
+        // Couple once per complete key, after summing all its disjoint cells.
+        let mut common = zero;
+        for (w, matched) in nominal.into_values() {
+            let lower = matched.lower.min(w.div_positive(total)?.lower).max(0.0);
+            common = common.add(Interval::point(lower))?;
+        }
         Ok(probability(Interval::point(1.0).sub(common)?)?.upper)
     }
 }
@@ -895,6 +1109,10 @@ impl JointKernel<'_> {
     /// and phase transitions have zero reward. Ignoring guards only increases
     /// this bound. The continuous inventory-price integral is separate.
     pub(crate) fn global_abs_reward_rate(&self, flow: &str) -> Option<Interval> {
+        self.global_abs_reward_rate_with_coverage(flow, false)
+    }
+
+    fn global_abs_reward_rate_with_coverage(&self, flow: &str, unobserved: bool) -> Option<Interval> {
         let mut domain = enclosure::GlobalPhysicalDomain::new(self.model);
         let mut bound = 0.0_f64;
         for (mode, spec) in self.model.modes.iter().enumerate() {
@@ -922,8 +1140,9 @@ impl JointKernel<'_> {
                         edge(&f.hidden_rates[i][j], &f.hidden_wealth[i][j])?;
                     }
                 }
-                for (_, event) in self.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
-                    let mark = f.observations.iter().find(|m| m.label == event.label)?;
+                for mark in f.observations.iter().filter(|mark| {
+                    unobserved || self.law.events_of(mode).any(|(_, e)| e.flow == flow && e.label == mark.label)
+                }) {
                     for j in 0..self.model.hidden_states {
                         edge(&mark.kernel[i][j], &mark.wealth[i][j])?;
                     }
@@ -994,6 +1213,8 @@ impl JointKernel<'_> {
             None,
             ContinuousLeg::Stationary,
             None,
+            false,
+            false,
         )
     }
 
@@ -1031,6 +1252,8 @@ impl JointKernel<'_> {
             Some((&predicate, &mut stopped_events)),
             ContinuousLeg::Stationary,
             None,
+            false,
+            false,
         )?
         else {
             return Ok(None);
@@ -1064,12 +1287,20 @@ impl JointKernel<'_> {
         )>,
         leg: ContinuousLeg,
         fsp_seed: Option<&projection::FilteredFspEnclosure>,
+        unobserved: bool,
+        factor_anonymous: bool,
     ) -> Result<Option<ConditionalCmeFsp>> {
         self.law.validate(self.model)?;
         self.model.validate_joint(self.law, prior)?;
         let independent_gaussian = leg != ContinuousLeg::Stationary;
         horizon.validate()?;
         let duration = horizon.upper;
+        if factor_anonymous && (stopped.is_some() || !public_rate_range(self.law).is_some_and(|rates| rates.upper > 0.0)) {
+            return Err("factored public CME requires a live clock envelope and an endpoint query".into());
+        }
+        if unobserved && (stopped.is_some() || independent_gaussian) {
+            return Err("unobserved CME requires the stationary, non-stopped leg".into());
+        }
         if horizon.lower < 0.0 || maximum_states == 0 || maximum_terms == 0 {
             return Err("invalid conditional CME capacity or duration".into());
         }
@@ -1100,33 +1331,29 @@ impl JointKernel<'_> {
             ))
         };
         let command_support = CommandSupport::seed(prior, fsp_seed)?
-            .map(|support| support.hidden(self, flow)).transpose()?;
+            .map(|support| support.hidden(self, flow, unobserved)).transpose()?;
         let mut states = Vec::<JointBranch>::new();
         let mut initial = Vec::<Interval>::new();
-        let mut keys = BTreeMap::<Vec<u8>, usize>::new();
-        let mut initial_escape = if let Some(proof) = fsp_seed {
-            proof.validate()?;
-            probability(proof.omitted_weight.div_positive(proof.normalizer)?)?
-        } else {
-            Interval::point(0.0)
-        };
+        let mut keys = BTreeMap::<(Vec<u8>, Arc<[UnnotifiedPublic]>), usize>::new();
+        let mut public_origins = Vec::<Arc<[UnnotifiedPublic]>>::new();
+        let mut public_rates = Vec::new();
+        let normalized = fsp_seed.map(|proof| proof.normalized_partition()).transpose()?;
+        let mut initial_escape = normalized.as_ref().and_then(|p| p.last()).copied()
+            .unwrap_or(Interval::point(0.0));
         // Already-omitted paths and new exits have different initial resources.
         // Carry a moment only when the predecessor bounded it (a marked density
         // alone is insufficient); future births/rewards use the global rates.
-        let incoming_moment = |bound: Option<f64>| -> Option<f64> {
+        let incoming_moment = |bound: Option<f64>| -> Result<Option<f64>> {
             if initial_escape.upper == 0.0 {
-                Some(0.0)
+                Ok(Some(0.0))
             } else {
-                Some(
-                    Interval::point(bound?)
-                        .div_positive(fsp_seed?.normalizer)
-                        .ok()?
-                        .upper,
-                )
+                let proof = fsp_seed.ok_or("missing predecessor for incoming FSP escape")?;
+                bound.map(|v| Interval::point(v).div_positive(proof.normalizer).map(|r| r.upper))
+                    .transpose()
             }
         };
-        let incoming_abs = incoming_moment(fsp_seed.and_then(|p| p.omitted_abs_wealth));
-        let incoming_slots = incoming_moment(fsp_seed.and_then(|p| p.omitted_delivery_slots));
+        let incoming_abs = incoming_moment(fsp_seed.and_then(|p| p.omitted_abs_wealth))?;
+        let incoming_slots = incoming_moment(fsp_seed.and_then(|p| p.omitted_delivery_slots))?;
         let mut frontier_abs = Some(0.0_f64);
         let mut frontier_slots = Some(0_usize);
         let mut has_frontier = false;
@@ -1146,12 +1373,14 @@ impl JointKernel<'_> {
             if weight.upper == 0.0 {
                 return Ok(());
             }
-            let atom_key = key(&atom)?;
+            let origin = if factor_anonymous && unobserved { Arc::from(atom.unnotified.as_slice()) } else { Arc::default() };
+            let atom_key = (key(&atom)?, Arc::clone(&origin));
             if let Some(&index) = keys.get(&atom_key) {
                 initial[index] = initial[index].add(weight)?;
             } else if states.len() < maximum_states {
                 keys.insert(atom_key, states.len());
                 states.push(atom);
+                public_origins.push(origin);
                 initial.push(weight);
             } else {
                 note_escape(&atom);
@@ -1159,10 +1388,10 @@ impl JointKernel<'_> {
             }
             Ok(())
         };
-        if let Some(proof) = fsp_seed {
+        if let (Some(proof), Some(weights)) = (fsp_seed, &normalized) {
             let mut single = prior.with_branches(Vec::<JointBranch>::new());
-            for cell in &proof.retained {
-                if cell.mass.upper == 0.0 {
+            for (cell, &weight) in proof.retained.iter().zip(weights) {
+                if weight.upper == 0.0 {
                     continue;
                 }
                 if (cell.covariance.is_some() && !independent_gaussian)
@@ -1183,10 +1412,7 @@ impl JointKernel<'_> {
                 let Some(atom) = push_endpoint(atom)? else {
                     return Ok(None);
                 };
-                seed(
-                    atom,
-                    probability(cell.mass.div_positive(proof.normalizer)?)?,
-                )?;
+                seed(atom, weight)?;
             }
         } else {
             if independent_gaussian
@@ -1245,15 +1471,25 @@ impl JointKernel<'_> {
                 index += 1;
                 continue;
             }
-            if source.unnotified.iter().any(|u| u.presence() != 1.0) {
-                return Ok(None);
-            }
             let theta = source
                 .theta
                 .masses
                 .iter()
                 .position(|&m| m > 0.0)
                 .ok_or("missing CME theta")?;
+            let phases = &self.law.delivery.hypotheses[theta];
+            if factor_anonymous {
+                public_rates.push(phases.public_rates[0]);
+            }
+            // A live Bernoulli cohort changes under positive-time silence.
+            // Its mean is an instantaneous intensity, not a constant killing rate.
+            if duration > 0.0
+                && phases.public_rates[0] > 0.0
+                && !factor_anonymous
+                && source.unnotified.iter().any(|u| unobserved || u.presence() != 1.0)
+            {
+                return Ok(None);
+            }
             let spec = self.model.joint_flow(&source.state, flow)?;
             // A quantity-binned Hawkes reset with a nonzero allowed excitation
             // error is not an exact state image, even when its binary reset is exact.
@@ -1274,13 +1510,15 @@ impl JointKernel<'_> {
             if !independent_gaussian && spec.drift.iter().any(|field| !field.nonlinear.is_empty()) {
                 return Ok(None);
             }
+            let point: Vec<_> = source.state.coordinates.iter().copied().map(Interval::point).collect();
+            let exact = |field: &Affine| exact_field(field, &source.state.coordinates, &point);
             for field in spec
                 .drift
                 .iter()
                 .chain(&spec.wealth_rate)
                 .filter(|_| !independent_gaussian)
             {
-                if exact_field(field, &source.state.coordinates)? != Some(0.0) {
+                if exact(field)? != Some(0.0) {
                     return Ok(None);
                 }
             }
@@ -1317,18 +1555,11 @@ impl JointKernel<'_> {
                         .flat_map(|mark| mark.wealth.iter().flatten()),
                 )
             {
-                if exact_field(field, &source.state.coordinates)?.is_none() {
+                if exact(field)?.is_none() {
                     return Ok(None);
                 }
             }
             // Point resets must coincide with their outward interval image.
-            let point: Vec<_> = source
-                .state
-                .coordinates
-                .iter()
-                .copied()
-                .map(Interval::point)
-                .collect();
             for mark in &spec.observations {
                 let image = mark.reset.enclose(&point)?;
                 let reset = mark.reset.apply(&source.state)?;
@@ -1343,17 +1574,10 @@ impl JointKernel<'_> {
             }
             let mut edges = Vec::new();
             let mut escape = Interval::point(0.0);
-            self.model.joint_hidden_jumps(
-                self.law,
-                flow,
-                &source,
-                theta,
-                1.0,
-                prior.time,
-                |mut next, _, rate, phase| {
+            let origin = Arc::clone(&public_origins[index]);
+            let mut add_edge = |mut next: JointBranch, rate: Interval| -> Result<()> {
                     next.mass = 1.0;
                     next.pending.retain(pending_notification_unresolved);
-                    let rate = Interval::point(rate).mul(Interval::point(phase))?;
                     if rate.upper == 0.0 {
                         return Ok(());
                     }
@@ -1367,7 +1591,7 @@ impl JointKernel<'_> {
                         escape = escape.add(rate)?;
                         return Ok(());
                     }
-                    let next_key = key(&next)?;
+                    let next_key = (key(&next)?, Arc::clone(&origin));
                     let target = if let Some(&target) = keys.get(&next_key) {
                         Some(target)
                     } else if states.len() < maximum_states
@@ -1376,6 +1600,7 @@ impl JointKernel<'_> {
                         let target = states.len();
                         keys.insert(next_key, target);
                         states.push(next);
+                        public_origins.push(Arc::clone(&origin));
                         initial.push(Interval::point(0.0));
                         Some(target)
                     } else {
@@ -1388,22 +1613,47 @@ impl JointKernel<'_> {
                         escape = escape.add(rate)?;
                     }
                     Ok(())
-                },
+            };
+            self.model.joint_hidden_jumps(
+                self.law, flow, &source, theta, 1.0, prior.time,
+                |next, _, rate, phase| add_edge(next, Interval::point(rate).mul(Interval::point(phase))?),
             )?;
             let mut arrival = [Interval::point(0.0); 3];
-            let phases = &self.law.delivery.hypotheses[theta];
-            for item in &source.unnotified {
-                arrival[0] = arrival[0].add(
-                    Interval::point(phases.public_rates[0])
-                        .mul(Interval::point(f64::from(item.count)))?,
-                )?;
-            }
-            for pending in &source.pending {
-                if !pending.public_received && !pending.public_lost {
-                    arrival[0] =
-                        arrival[0].add(Interval::point(phases.public_rates[pending.phase]))?;
+            if !unobserved {
+                for item in &source.unnotified {
+                    if factor_anonymous && item.presence() != 1.0 {
+                        continue;
+                    }
+                    arrival[0] = arrival[0].add(
+                        Interval::point(phases.public_rates[0])
+                            .mul(Interval::point(f64::from(item.count)))?
+                            .mul(Interval::point(item.presence()))?,
+                    )?;
                 }
-                arrival[1] = arrival[1].add(private_receipt_rate(self.law, pending, theta)?)?;
+            }
+            for (index, pending) in source.pending.iter().enumerate() {
+                if !pending.public_received && !pending.public_lost {
+                    let rate = Interval::point(phases.public_rates[pending.phase]);
+                    if unobserved && rate.upper > 0.0 {
+                        let mut next = source.clone();
+                        next.pending[index].public_lost = true;
+                        add_edge(next, rate)?;
+                    } else if !unobserved {
+                        arrival[0] = arrival[0].add(rate)?;
+                    }
+                }
+                if unobserved {
+                    delivery_evidence::visit_private_loss_rates(self.law, pending, theta, |leg, quantity, completion, rate| {
+                        if rate.upper > 0.0 {
+                            let mut next = source.clone();
+                            apply_private_loss(&mut next.pending[index], leg, quantity, completion)?;
+                            add_edge(next, Interval { lower: rate.lower.max(0.0), upper: rate.upper })?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    arrival[1] = arrival[1].add(private_receipt_rate(self.law, pending, theta)?)?;
+                }
             }
             for mark in &spec.observations {
                 if self
@@ -1414,6 +1664,13 @@ impl JointKernel<'_> {
                         .model
                         .joint_mark_enabled(self.law, &source, flow, &mark.label)?
                 {
+                    continue;
+                }
+                if unobserved {
+                    self.model.immediate_mark_row(self.law, flow, &source, theta, mark, 1.0, |next, _| {
+                        let rate = Interval::point(next.mass);
+                        add_edge(next, rate)
+                    })?;
                     continue;
                 }
                 for field in &mark.kernel[theta] {
@@ -1436,6 +1693,22 @@ impl JointKernel<'_> {
                 total,
             });
             index += 1;
+        }
+        if (unobserved || factor_anonymous) && duration > 0.0 && (initial_escape.upper > 0.0 || has_frontier) {
+            let modes = (0..self.model.modes.len()).collect();
+            let anchor = if fsp_seed.is_some_and(|seed| seed.omitted_weight.upper > 0.0) {
+                None
+            } else {
+                Some(prior)
+            };
+            // Include zero-lower predecessor cells in the support check.
+            let complete_seed = fsp_seed.filter(|seed| seed.omitted_weight.upper == 0.0).map(|seed| {
+                prior.with_branches(seed.retained.iter().filter(|cell| cell.mass.upper > 0.0)
+                    .cloned().map(|cell| cell.into_branch(1.0, prior.time)).collect::<Vec<_>>())
+            });
+            if !self.nonexplosive_from(complete_seed.as_ref().or(anchor), &modes)? {
+                return Ok(None);
+            }
         }
         // After first exit the retained rows no longer describe the process.
         // Bound future absolute reward by the compensator on the *whole* model,
@@ -1470,7 +1743,7 @@ impl JointKernel<'_> {
             let future = if duration == 0.0 {
                 Interval::point(0.0)
             } else {
-                self.global_abs_reward_rate(flow)?
+                self.global_abs_reward_rate_with_coverage(flow, unobserved)?
                     .mul(Interval::point(duration))
                     .ok()?
             };
@@ -1494,6 +1767,7 @@ impl JointKernel<'_> {
                 fsp_seed,
                 escape,
                 has_frontier.then_some((frontier_slots, frontier_abs)),
+                unobserved,
             )
         };
         let rate = rows
@@ -1501,6 +1775,11 @@ impl JointKernel<'_> {
             .map(|row| row.total.upper)
             .fold(0.0_f64, f64::max);
         let size = states.len();
+        let public_rate_ranges = if factor_anonymous {
+            ancestral_public_rates(&rows, &public_rates)
+        } else {
+            Vec::new()
+        };
         let mut current = initial;
         current.push(initial_escape);
         current.extend(vec![Interval::point(0.0); size * 3]);
@@ -1595,6 +1874,8 @@ impl JointKernel<'_> {
                     size
                 ],
                 poisson_tail_upper: 0.0,
+                public_origins,
+                public_rate_ranges,
             }));
         }
         // Dyadic subdivision preserves the requested binary duration exactly.
@@ -1699,6 +1980,8 @@ impl JointKernel<'_> {
             first_arrival_by_state,
             first_arrival_by_source,
             poisson_tail_upper: tail,
+            public_origins,
+            public_rate_ranges,
         }))
     }
 }

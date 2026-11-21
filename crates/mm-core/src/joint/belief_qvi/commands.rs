@@ -819,6 +819,16 @@ impl JointBranch {
         event: usize,
         order: &JointOrderBinding,
     ) -> Result<()> {
+        self.confirm_completion_command_with_reset(law, event, order, false)
+    }
+
+    pub(super) fn confirm_completion_command_with_reset(
+        &mut self,
+        law: &JointLaw,
+        event: usize,
+        order: &JointOrderBinding,
+        require_exact: bool,
+    ) -> Result<()> {
         let contract = law
             .events
             .get(event)
@@ -866,8 +876,31 @@ impl JointBranch {
             .ok_or("physical completion lifecycle leaves released catalog")?;
         let reset =
             transport.price_reset(law, source.state.mode, mode, source.state.coordinates.len())?;
-        self.state = reset.apply(&source.state)?;
-        self.transform_covariance(&reset)?;
+        let state = reset.apply(&source.state)?;
+        if require_exact {
+            use qvi::cell_enclosure::Interval;
+            let point: Vec<_> = source.state.coordinates.iter().copied().map(Interval::point).collect();
+            let image = reset.enclose(&point)?;
+            if image.coordinates.iter().zip(&state.coordinates)
+                .any(|(a, &b)| *a != Interval::point(b))
+            {
+                return Err("terminal query reset has no exact point image".into());
+            }
+            if let Some(covariance) = &source.covariance {
+                // The random part must be preserved on every output axis.
+                for axis in 0..reset.scale.len() {
+                    for &input in &covariance.axes {
+                        let coupling = reset.couplings.get(axis).map_or(0.0, |r| r[input]);
+                        if coupling != 0.0 || axis == input && reset.scale[axis] != 1.0 {
+                            return Err("terminal query reset lacks an exact Gaussian covariance image".into());
+                        }
+                    }
+                }
+            }
+        } else {
+            self.transform_covariance(&reset)?;
+        }
+        self.state = state;
         self.transport_commands(&source, &transport.destination_commands)?;
         self.transport_priority(&source, &transport.destination_slots)?;
         self.order_keys = transport

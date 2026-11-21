@@ -1,0 +1,140 @@
+{
+    "schema": "um-bookticker-mid-direction-1s-v1",
+    "scope": "historical exchange-event-time public quote baselines",
+    "current_release_qr_hawkes": {
+        "status": "NotVerified: bookTicker CSV has no release binding or marginal receipt law",
+        "compatible_intervals_scored": 0,
+        "mean_nll": null
+    },
+    "symbol": "BTCUSDC",
+    "source": {
+        "archive_url": "https://data.binance.vision/data/futures/um/daily/bookTicker/BTCUSDC/BTCUSDC-bookTicker-2024-01-15.zip",
+        "csv_sha256": "f18033af9f7c633ae34b8aabb82a0b3051cb3318fb494a00ad144b1fe8d43c80",
+        "csv_bytes": 104294879,
+        "first_event_ms": 1705276802764,
+        "last_event_ms": 1705363199791,
+        "first_update_id": 3831604746626,
+        "last_update_id": 3836497700817,
+        "quote_rows": 1109507,
+        "train_quote_rows": 435010,
+        "event_minus_transaction_ms_max": 1367,
+        "event_minus_transaction_ms_mean": 7.355815691113261
+    },
+    "split_ms": 1705320000000,
+    "horizon_ms": 1000,
+    "model_order": [
+        "unconditional",
+        "microprice_minus_mid_sign",
+        "l1_ofi_sign"
+    ],
+    "frozen": {
+        "counts": [
+            [
+                [
+                    4813,
+                    16678,
+                    4676
+                ]
+            ],
+            [
+                [
+                    3271,
+                    8318,
+                    1528
+                ],
+                [
+                    17,
+                    48,
+                    28
+                ],
+                [
+                    1525,
+                    8312,
+                    3120
+                ]
+            ],
+            [
+                [
+                    3321,
+                    7645,
+                    1254
+                ],
+                [
+                    248,
+                    1299,
+                    241
+                ],
+                [
+                    1244,
+                    7734,
+                    3181
+                ]
+            ]
+        ],
+        "absolute_twice_mid_move_q95_atoms": 1450000000
+    },
+    "frozen_sha256": "a43e26eaea0fe06a1e8dbecb7bc690b6c8be8f249fc224b84c91766cf7e5d322",
+    "train_mature_pairs": 26167,
+    "holdout_seconds": 43200,
+    "holdout_missing_origins": 8254,
+    "holdout_origins_without_maturity": 5034,
+    "holdout_mature_pairs": 29912,
+    "scores": [
+        {
+            "mean_nll": 1.032517297115815,
+            "mean_brier": 0.619645703032098,
+            "observed_by_state": [
+                [
+                    7096,
+                    16058,
+                    6758
+                ]
+            ]
+        },
+        {
+            "mean_nll": 1.0149477037069294,
+            "mean_brier": 0.6110030926052324,
+            "observed_by_state": [
+                [
+                    4462,
+                    7852,
+                    2345
+                ],
+                [
+                    51,
+                    71,
+                    41
+                ],
+                [
+                    2583,
+                    8135,
+                    4372
+                ]
+            ]
+        },
+        {
+            "mean_nll": 1.006499379250271,
+            "mean_brier": 0.6055966414396778,
+            "observed_by_state": [
+                [
+                    4638,
+                    7576,
+                    2193
+                ],
+                [
+                    241,
+                    1039,
+                    254
+                ],
+                [
+                    2217,
+                    7443,
+                    4311
+                ]
+            ]
+        }
+    ],
+    "within_training_q95": 27444,
+    "mid_mae": 2.0752373629312526,
+    "microprice_mae": 2.084663611233065
+}

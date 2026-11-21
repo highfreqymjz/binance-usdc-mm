@@ -1,0 +1,230 @@
+//! Cohort coverage from frozen Core decisions, without counterfactual fills.
+use super::{Dataset, FrozenPair, Result, settled_cycle::InitialExposure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Key {
+    pub contract_sha256: String,
+    pub artifact_sha256: String,
+    pub policy_sha256: String,
+    pub disposal_sha256: String,
+    pub mode: usize,
+    pub terminal_ns: u64,
+    pub baseline: String,
+    pub candidate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_exposure: Option<ExposureClass>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureClass {
+    pub position_atoms: i64,
+    pub open_orders: usize,
+    pub unresolved_commands: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Counts {
+    pub observed_candidate: u64,
+    pub observed_baseline: u64,
+    pub selected_candidate_without_complete_attempt: u64,
+    pub selected_baseline_without_complete_attempt: u64,
+    pub selected_other: u64,
+    pub unsettled: u64,
+    pub protection_overrides: u64,
+    #[serde(default)]
+    pub represented_forecasts: u64,
+    #[serde(default)]
+    pub transported_forecasts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub key: Key,
+    pub counts: Counts,
+    pub candidate_cash: Option<ObservedCash>,
+    pub baseline_cash: Option<ObservedCash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_marked_wealth: Option<ObservedCash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_marked_wealth: Option<ObservedCash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedCash {
+    pub money_decimals: u8,
+    pub minimum_atoms: i128,
+    pub maximum_atoms: i128,
+    pub latest_reconciliation_ns: u64,
+}
+
+impl ObservedCash {
+    fn record(slot: &mut Option<Self>, decimals: u8, atoms: i128, mature_ns: u64) -> Result<()> {
+        if let Some(cash) = slot {
+            if cash.money_decimals != decimals {
+                return Err("paired cycle cohort uses inconsistent cash units".into());
+            }
+            cash.minimum_atoms = cash.minimum_atoms.min(atoms);
+            cash.maximum_atoms = cash.maximum_atoms.max(atoms);
+            cash.latest_reconciliation_ns = cash.latest_reconciliation_ns.max(mature_ns);
+        } else {
+            *slot = Some(Self {
+                money_decimals: decimals,
+                minimum_atoms: atoms,
+                maximum_atoms: atoms,
+                latest_reconciliation_ns: mature_ns,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Totals {
+    counts: Counts,
+    candidate_cash: Option<ObservedCash>,
+    baseline_cash: Option<ObservedCash>,
+    candidate_marked_wealth: Option<ObservedCash>,
+    baseline_marked_wealth: Option<ObservedCash>,
+}
+
+pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
+    let mut groups = BTreeMap::<Key, Totals>::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |pair: &FrozenPair,
+                   artifact: &str,
+                   disposal: &str,
+                   decision_sequence: u64,
+                   end_sequence: u64,
+                   decision_ns: u64,
+                   terminal_ns: u64,
+                   initial: Option<&InitialExposure>,
+                   outcome: Option<&super::SettledCycleOutcome>|
+     -> Result<()> {
+        let sha256 = |text: &str| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
+        let candidates: BTreeSet<_> = pair.forecasts.keys().chain(pair.represented_forecasts.keys()).collect();
+        let zero_baseline = [&pair.forecasts, &pair.represented_forecasts].iter().all(|forecasts| {
+            forecasts.is_empty() || forecasts.get(&pair.baseline)
+                .is_some_and(|delta| delta.lower == 0.0 && delta.upper == 0.0)
+        });
+        if decision_sequence == 0
+            || decision_sequence > end_sequence
+            || end_sequence > dataset.last_wal_sequence
+            || decision_ns >= terminal_ns
+            || !seen.insert(decision_sequence)
+            || [artifact, disposal, &pair.contract_sha256, &pair.policy_sha256, &pair.proposal_sha256]
+                .into_iter().any(|hash| !sha256(hash))
+            || pair.coordinates.iter().any(|x| !x.is_finite())
+            || candidates.len() < 2
+            || !candidates.contains(&pair.selected)
+            || !zero_baseline
+            || initial.is_some_and(|initial| initial.mark_atoms <= 0 || initial.mark_receive_ns > decision_ns
+                || initial.money_decimals > mm_core::RESIDUAL_DECIMALS
+                || initial.open_orders.windows(2).any(|ids| ids[0] >= ids[1])
+                || initial.unresolved_commands.windows(2).any(|ids| ids[0] >= ids[1]))
+        {
+            return Err("invalid frozen paired cycle scope".into());
+        }
+        for forecast in pair.forecasts.values().chain(pair.represented_forecasts.values()) {
+            forecast.validate()?;
+        }
+        if let Some(budget) = pair.posterior_budget {
+            budget.normalizer.validate()?;
+            if budget.normalizer.lower <= 0.0
+                || !(0.0..=1.0).contains(&budget.posterior_tv_upper)
+                || !(0.0..=1.0).contains(&budget.omitted_probability_upper)
+            {
+                return Err("invalid frozen paired posterior budget".into());
+            }
+        }
+        for candidate in candidates {
+            if candidate == &pair.baseline {
+                continue;
+            }
+            let totals = groups.entry(Key {
+                contract_sha256: pair.contract_sha256.clone(),
+                artifact_sha256: artifact.to_owned(),
+                policy_sha256: pair.policy_sha256.clone(),
+                disposal_sha256: disposal.to_owned(),
+                mode: pair.mode,
+                terminal_ns,
+                baseline: pair.baseline.clone(),
+                candidate: candidate.clone(),
+                initial_exposure: initial.map(|initial| ExposureClass {
+                    position_atoms: initial.position_atoms,
+                    open_orders: initial.open_orders.len(),
+                    unresolved_commands: initial.unresolved_commands.len(),
+                }),
+            }).or_default();
+            let counts = &mut totals.counts;
+            counts.represented_forecasts += u64::from(pair.represented_forecasts.contains_key(candidate));
+            counts.transported_forecasts += u64::from(pair.forecasts.contains_key(candidate));
+            match outcome {
+                None => counts.unsettled += 1,
+                Some(row) if row.used_unbound_exit => counts.protection_overrides += 1,
+                Some(row) if &pair.selected == candidate => {
+                    if row.root_commands == row.attempted_root_commands {
+                        counts.observed_candidate += 1;
+                        let (label, atoms) = match row.observed_marked_wealth_change_atoms {
+                            Some(atoms) => (&mut totals.candidate_marked_wealth, atoms),
+                            None => (&mut totals.candidate_cash, row.observed_trading_cash_change_atoms),
+                        };
+                        ObservedCash::record(label, row.money_decimals, atoms, row.reconciliation_ns)?;
+                    } else {
+                        counts.selected_candidate_without_complete_attempt += 1;
+                    }
+                }
+                Some(row) if pair.selected == pair.baseline => {
+                    if row.root_commands == row.attempted_root_commands {
+                        counts.observed_baseline += 1;
+                        let (label, atoms) = match row.observed_marked_wealth_change_atoms {
+                            Some(atoms) => (&mut totals.baseline_marked_wealth, atoms),
+                            None => (&mut totals.baseline_cash, row.observed_trading_cash_change_atoms),
+                        };
+                        ObservedCash::record(label, row.money_decimals, atoms, row.reconciliation_ns)?;
+                    } else {
+                        counts.selected_baseline_without_complete_attempt += 1;
+                    }
+                }
+                Some(_) => counts.selected_other += 1,
+            }
+        }
+        Ok(())
+    };
+    for outcome in &dataset.settled_cycles {
+        if let Some(pair) = &outcome.frozen_pair {
+            if outcome.reconciliation_ns < outcome.terminal_ns
+                || outcome.initial_exposure.is_some() != outcome.observed_marked_wealth_change_atoms.is_some()
+                || outcome.initial_exposure.as_ref().is_some_and(|initial| initial.money_decimals != outcome.money_decimals)
+                || outcome.root_commands.windows(2).any(|ids| ids[0] >= ids[1])
+                || outcome.attempted_root_commands.windows(2).any(|ids| ids[0] >= ids[1])
+                || outcome.attempted_root_commands.iter().any(|id| !outcome.root_commands.contains(id))
+            {
+                return Err("invalid reconciled paired cycle outcome".into());
+            }
+            add(pair, &outcome.artifact_sha256, &outcome.exit_policy_sha256,
+                outcome.decision_wal_sequence, outcome.reconciliation_wal_sequence,
+                outcome.decision_ns, outcome.terminal_ns,
+                outcome.initial_exposure.as_ref(), Some(outcome))?;
+        }
+    }
+    for outcome in &dataset.unsettled_pairs {
+        add(&outcome.frozen_pair, &outcome.artifact_sha256, &outcome.exit_policy_sha256,
+            outcome.decision_wal_sequence, outcome.cut_wal_sequence,
+            outcome.decision_ns, outcome.terminal_ns, outcome.initial_exposure.as_ref(), None)?;
+    }
+    Ok(groups.into_iter().map(|(key, totals)| Group {
+        key,
+        counts: totals.counts,
+        candidate_cash: totals.candidate_cash,
+        baseline_cash: totals.baseline_cash,
+        candidate_marked_wealth: totals.candidate_marked_wealth,
+        baseline_marked_wealth: totals.baseline_marked_wealth,
+    }).collect())
+}

@@ -57,7 +57,28 @@ pub fn report(
     core_wal: &Path,
     maximum_record_bytes: usize,
 ) -> Result<Value> {
-    let (verified, sources) = verify_core_history(contract, dir, core_wal, maximum_record_bytes)?;
+    report_with_maturity(
+        contract,
+        dir,
+        core_wal,
+        maximum_record_bytes,
+        mm_core::learning::MARKOUT_HORIZONS_S[0] * 1_000_000_000,
+    )
+}
+
+/// Decision-relative horizon, independent of fill-relative archive markouts.
+pub fn report_with_maturity(
+    contract: &mm_core::contracts::Contract,
+    dir: &Path,
+    core_wal: &Path,
+    maximum_record_bytes: usize,
+    maturity_ns: u64,
+) -> Result<Value> {
+    if maturity_ns == 0 {
+        return Err("action evidence maturity must be positive".into());
+    }
+    let (verified, sources, coverage) =
+        verify_core_history(contract, dir, core_wal, maximum_record_bytes, maturity_ns)?;
     let mut report = summarize(contract, dir, Some(&sources))?;
     if report["archive_sha256"] != verified["archive_sha256"] {
         return Err("learning archive changed between Core recomputation and reporting".into());
@@ -66,6 +87,7 @@ pub fn report(
         "scope": "Per command from a committed decision through the first durable Attempt, unsent disposition or censoring boundary. Durations use only the decision clock epoch and stop at the verified archive cut. Attempt records a durable reservation, not confirmed transport or execution.",
         "records": sources.decision_dispatch,
     });
+    report["p2_evidence"] = serde_json::to_value(coverage).map_err(|e| e.to_string())?;
     report["core_recomputation"] = verified;
     Ok(report)
 }
@@ -75,8 +97,12 @@ fn verify_core_history(
     dir: &Path,
     core_wal: &Path,
     maximum_record_bytes: usize,
-) -> Result<(Value, ReplaySources)> {
-    use mm_core::engine::Engine;
+    maturity_ns: u64,
+) -> Result<(
+    Value,
+    ReplaySources,
+    crate::action_evidence::coverage::Report,
+)> {
     if maximum_record_bytes == 0 {
         return Err("learning verification needs a positive Core record capacity".into());
     }
@@ -99,23 +125,21 @@ fn verify_core_history(
     let mut sources = ReplaySources::default();
     let mut attempts = BTreeMap::<u64, OrderAttempt>::new();
     let mut clock_epoch = 0u64;
-    let mut dispatch_replay = dispatch::Replay::default();
-    let state = Engine::inspect_history_through(
+    let mut bound_decisions = BTreeSet::new();
+    let (frozen, state) = crate::action_evidence::export_through(
         core_wal,
         maximum_record_bytes,
         watermark.sequence,
         mm_core::journal::parse_hex(&watermark.chain_hash)
             .ok_or("invalid learning Core chain hash")?,
+        maturity_ns,
+        MAXIMUM_REPORT_IDENTITIES,
         |wal_sequence, before, event, after| {
-            dispatch_replay.advance(wal_sequence, before, event, after)?;
             if let Event::ContinuousDecision { proposal, .. } = event
                 && before.adapter_binding.is_some()
                 && !proposal.plan.commands.is_empty()
             {
-                dispatch_replay.register(wal_sequence, proposal, after)?;
-                if dispatch_replay.len() > MAXIMUM_REPORT_IDENTITIES {
-                    return Err("learning report decision-to-attempt capacity exceeded".into());
-                }
+                bound_decisions.insert(wal_sequence);
             }
             if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
                 clock_epoch = wal_sequence;
@@ -191,7 +215,8 @@ fn verify_core_history(
             // apply_joint_evidence -> condition_joint_observation. The scores and
             // posterior below therefore come from executing the installed law
             // again, not from trusting any archived score or posterior hash.
-            let records = mm_core::learning::records_at(before, event, after, &mut pending, wal_sequence);
+            let records =
+                mm_core::learning::records_at(before, event, after, &mut pending, wal_sequence);
             for actual in records {
                 let kind = actual["kind"].as_str().unwrap_or("unknown");
                 if kind == "learning_gap" {
@@ -259,7 +284,11 @@ fn verify_core_history(
     if expected.is_some() {
         return Err("learning archive contains records beyond its frozen Core cut".into());
     }
-    sources.decision_dispatch = dispatch_replay.finish(watermark.sequence, &state);
+    sources.decision_dispatch = frozen
+        .dispatch
+        .into_iter()
+        .filter(|d| bound_decisions.contains(&d.decision.wal_sequence))
+        .collect();
     if archive.sha256() != archive_sha256 || archive.watermark() != Some(&watermark) {
         return Err("learning archive changed between cut capture and Core recomputation".into());
     }
@@ -290,6 +319,7 @@ fn verify_core_history(
             "scope":"Core event replay verifies the derived records, including the joint likelihood and posterior."
         }),
         sources,
+        frozen.p2_evidence.ok_or("missing replayed P2 evidence")?,
     ))
 }
 

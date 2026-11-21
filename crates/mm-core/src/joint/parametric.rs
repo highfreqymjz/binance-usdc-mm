@@ -209,8 +209,12 @@ pub struct Catalog {
     /// One entry per logical order slot; 1 buys (bid), -1 sells (ask).
     /// Repeated sides allocate multiple ranked slots to that side.
     pub sides: Vec<i8>,
-    /// Order totals a template may post, in lots.
+    /// Order totals represented by the catalog, including seed and IOC quantities.
     pub order_lots: Vec<i64>,
+    /// Capital-constrained domain at the release reference mark. Live filters
+    /// still apply to each price and to the aggregate Core command prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_maker_lot_range: Option<[i64; 2]>,
     pub minimum_inventory_lots: i64,
     pub maximum_inventory_lots: i64,
     /// Calibrated reachable execution states; avoids materializing the
@@ -221,9 +225,19 @@ pub struct Catalog {
     #[serde(skip)]
     pub derived: DerivedModes,
 }
-/// Memo of `Catalog::modes` for the lot it was first asked for.
+/// Derived only from the released necessary execution states. The signature
+/// index keeps runtime lookups independent of the size of that state table.
 #[derive(Debug, Default)]
-pub struct DerivedModes(std::sync::OnceLock<(i64, [usize; 3], std::sync::Arc<[CatalogMode]>)>);
+pub struct DerivedModes(std::sync::OnceLock<DerivedCatalog>);
+
+#[derive(Debug, Clone)]
+struct DerivedCatalog {
+    lot: i64,
+    shape: [usize; 3],
+    modes: std::sync::Arc<[CatalogMode]>,
+    by_signature: std::collections::BTreeMap<String, usize>,
+}
+
 impl Clone for DerivedModes {
     fn clone(&self) -> Self {
         Self::default()
@@ -1101,6 +1115,8 @@ fn encode(
     super::controller::fingerprint(&(inventory, slots, commands))
 }
 impl Catalog {
+    pub const MAX_SUPPORTED_ORDER_LOTS: i64 = 1_000;
+
     pub fn structured(&self) -> bool {
         !self.structured_modes.is_empty()
     }
@@ -1120,15 +1136,18 @@ impl Catalog {
         }
         canonical
     }
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let mut lots = self.order_lots.clone();
         lots.sort_unstable();
         lots.dedup();
         if self.sides.is_empty()
             || self.sides.iter().any(|s| ![-1, 1].contains(s))
+            || self.reference_maker_lot_range.is_some_and(|[min, max]| {
+                min <= 0 || max < min
+            })
             || self.order_lots.is_empty()
             || lots.len() != self.order_lots.len()
-            || self.order_lots.iter().any(|l| *l <= 0 || *l > 1_000)
+            || self.order_lots.iter().any(|l| *l <= 0 || *l > Self::MAX_SUPPORTED_ORDER_LOTS)
             || self.minimum_inventory_lots > self.maximum_inventory_lots
             || self.minimum_inventory_lots < -1_000_000
             || self.maximum_inventory_lots > 1_000_000
@@ -1400,87 +1419,125 @@ impl Catalog {
     /// keyed by the lot and the catalog's shape, so a catalog still being
     /// assembled is derived afresh.
     pub fn modes_shared(&self, lot: i64) -> Result<std::sync::Arc<[CatalogMode]>> {
-        let shape = [
-            self.sides.len(),
-            self.order_lots.len(),
-            self.structured_modes.len(),
-        ];
-        if let Some((known, known_shape, modes)) = self.derived.0.get()
-            && *known == lot
-            && *known_shape == shape
+        self.derived_catalog(lot).map(|catalog| catalog.modes.clone())
+    }
+
+    fn derived_catalog(&self, lot: i64) -> Result<std::borrow::Cow<'_, DerivedCatalog>> {
+        let shape = [self.sides.len(), self.order_lots.len(), self.structured_modes.len()];
+        if let Some(cached) = self.derived.0.get()
+            && cached.lot == lot && cached.shape == shape
         {
-            return Ok(modes.clone());
+            return Ok(std::borrow::Cow::Borrowed(cached));
         }
         let modes: std::sync::Arc<[CatalogMode]> = self.modes(lot)?.into();
-        let _ = self.derived.0.set((lot, shape, modes.clone()));
-        Ok(modes)
+        let by_signature = modes.iter().enumerate()
+            .map(|(index, mode)| (mode.signature.clone(), index)).collect();
+        let catalog = DerivedCatalog { lot, shape, modes, by_signature };
+        match self.derived.0.set(catalog) {
+            Ok(()) => Ok(std::borrow::Cow::Borrowed(self.derived.0.get().expect("installed catalog"))),
+            Err(catalog) => Ok(std::borrow::Cow::Owned(catalog)),
+        }
     }
+
+    fn signature_mode(&self, lot: i64, signature: &str) -> Result<Option<(usize, String)>> {
+        let catalog = self.derived_catalog(lot)?;
+        Ok(catalog.by_signature.get(signature).map(|&index| (index, catalog.modes[index].name.clone())))
+    }
+
+    /// Integer candidate seeds for a reference lot domain. The endpoints
+    /// are inclusive. Midpoints split the widest remaining hole first, so
+    /// producing k candidates never requires enumerating the domain width.
+    pub fn maker_lot_seeds([minimum, maximum]: [i64; 2], budget: usize) -> Result<Vec<i64>> {
+        if minimum <= 0 || maximum < minimum || budget < 2 {
+            return Err("invalid bounded Maker lot domain".into());
+        }
+        let mut selected = std::collections::BTreeSet::from([minimum, maximum]);
+        let mut holes = std::collections::BinaryHeap::from([(maximum - minimum, minimum, maximum)]);
+        while selected.len() < budget {
+            let Some((span, lo, hi)) = holes.pop() else { break };
+            if span <= 1 { break; }
+            let mid = lo + span / 2;
+            selected.insert(mid);
+            holes.push((mid - lo, lo, mid));
+            holes.push((hi - mid, mid, hi));
+        }
+        Ok(selected.into_iter().collect())
+    }
+
     pub fn modes(&self, lot: i64) -> Result<Vec<CatalogMode>> {
         self.validate()?;
         if lot <= 0 {
             return Err("invalid catalog lot".into());
         }
-        if !self.structured_modes.is_empty() {
-            let mut modes = Vec::with_capacity(self.structured_modes.len());
-            let mut seen = std::collections::BTreeSet::new();
-            for declared in &self.structured_modes {
-                if declared.inventory_lots < self.minimum_inventory_lots
-                    || declared.inventory_lots > self.maximum_inventory_lots
-                    || declared.sides.len() != self.sides.len()
-                    || declared
-                        .sides
-                        .iter()
-                        .zip(&self.sides)
-                        .any(|((side, state), expected)| {
-                            side != expected
-                                || matches!(
-                                    state,
-                                    SideState::Order {
-                                        total_lots,
-                                        filled_lots,
-                                        pending:
-                                            OrderPending::Amend {
-                                                new_total_lots,
-                                                ..
-                                            },
-                                        ..
-                                    } if !self.order_lots.contains(total_lots)
-                                        || *filled_lots < 0
-                                        || *filled_lots >= (*total_lots).max(*new_total_lots)
-                                        || !self.order_lots.contains(new_total_lots)
-                                )
-                                || matches!(
-                                    state,
-                                    SideState::Order {
-                                        total_lots,
-                                        filled_lots,
-                                        pending,
-                                        ..
-                                    } if !matches!(pending, OrderPending::Amend { .. }) && (!self.order_lots.contains(total_lots)
-                                        || *filled_lots < 0
-                                        || *filled_lots >= *total_lots)
-                                )
-                        })
-                {
-                    return Err("invalid structured execution catalog mode".into());
-                }
-                let sides = self.canonical_slots(&declared.sides);
-                let signature =
-                    self.signature(lot, declared.inventory_lots, &sides, &declared.commands)?;
-                if !seen.insert(signature.clone()) {
-                    return Err("duplicate structured execution catalog mode".into());
-                }
-                modes.push(CatalogMode {
-                    name: Self::name(declared.inventory_lots, &sides, &declared.commands)?,
-                    signature,
-                    inventory_lots: declared.inventory_lots,
-                    sides,
-                    commands: declared.commands.clone(),
-                });
-            }
-            return Ok(modes);
+        if self.structured_modes.is_empty() {
+            return Err("execution catalog requires explicit reachable structured_modes".into());
         }
-        Err("execution catalog requires explicit reachable structured_modes".into())
+        let mut modes = Vec::with_capacity(self.structured_modes.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for declared in &self.structured_modes {
+            let mode = self.derive_mode(lot, declared)?;
+            if !seen.insert(mode.signature.clone()) {
+                return Err("duplicate structured execution catalog mode".into());
+            }
+            modes.push(mode);
+        }
+        Ok(modes)
+    }
+
+    /// Derive a single reached successor without rebuilding the catalog.
+    /// The caller validates the fixed catalog metadata before expanding it.
+    pub fn derive_mode(&self, lot: i64, declared: &CatalogState) -> Result<CatalogMode> {
+        if lot <= 0 {
+            return Err("invalid catalog lot".into());
+        }
+        if declared.inventory_lots < self.minimum_inventory_lots
+            || declared.inventory_lots > self.maximum_inventory_lots
+            || declared.sides.len() != self.sides.len()
+            || declared
+                .sides
+                .iter()
+                .zip(&self.sides)
+                .any(|((side, state), expected)| {
+                    side != expected
+                        || matches!(
+                            state,
+                            SideState::Order {
+                                total_lots,
+                                filled_lots,
+                                pending:
+                                    OrderPending::Amend {
+                                        new_total_lots,
+                                        ..
+                                    },
+                                ..
+                            } if !self.order_lots.contains(total_lots)
+                                || *filled_lots < 0
+                                || *filled_lots >= (*total_lots).max(*new_total_lots)
+                                || !self.order_lots.contains(new_total_lots)
+                        )
+                        || matches!(
+                            state,
+                            SideState::Order {
+                                total_lots,
+                                filled_lots,
+                                pending,
+                                ..
+                            } if !matches!(pending, OrderPending::Amend { .. }) && (!self.order_lots.contains(total_lots)
+                                || *filled_lots < 0
+                                || *filled_lots >= *total_lots)
+                        )
+                })
+        {
+            return Err("invalid structured execution catalog mode".into());
+        }
+        let sides = self.canonical_slots(&declared.sides);
+        Ok(CatalogMode {
+            name: Self::name(declared.inventory_lots, &sides, &declared.commands)?,
+            signature: self.signature(lot, declared.inventory_lots, &sides, &declared.commands)?,
+            inventory_lots: declared.inventory_lots,
+            sides,
+            commands: declared.commands.clone(),
+        })
     }
     /// The mode right after `commands` of a template are prepared in
     /// `mode`, or why the template is outside the catalog.
@@ -2718,13 +2775,9 @@ impl Execution {
             return Ok(None);
         };
         let signature = self.signature(state, features)?;
-        let modes = catalog.modes_shared(state.config.contract.units().lot)?;
-        let (index, mode) = modes
-            .iter()
-            .enumerate()
-            .find(|(_, m)| m.signature == signature)
+        let mode = catalog.signature_mode(state.config.contract.units().lot, &signature)?
             .ok_or("authoritative execution state outside the execution catalog")?;
-        Ok(Some((index, mode.name.clone())))
+        Ok(Some(mode))
     }
     /// The plan of action `id` in `mode`. A price on an axis bound to
     /// `Feature::QuoteEdge` (`features[axis - hidden_offset]`) is the

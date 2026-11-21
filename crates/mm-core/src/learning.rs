@@ -326,7 +326,7 @@ fn config_sha256(config: &std::sync::Arc<crate::engine::Config>) -> crate::Resul
 pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
     if state.model_unavailable.is_some()
         || state.model_fault.is_some()
-        || state.check_joint_support_for_control().is_err()
+        || state.check_exact_joint_support().is_err()
     {
         return Ok(None);
     }

@@ -20,6 +20,110 @@ use std::{
     },
     time::{Duration, Instant},
 };
+fn emit_shadow_evaluations(
+    runlog: &crate::runlog::RunLog,
+    session: &mut Session,
+    release: Option<&mm_core::contracts::ModelRelease>,
+    exit_identity: Option<&str>,
+    source: Option<&Record>,
+) {
+    use crate::runlog::{Category, Event as Log, Reason, diagnostic_fits};
+    use serde_json::{Value, json};
+
+    for evaluation in session.take_shadow_evaluations() {
+        let mut diagnostic = json!({
+            "engine_sequence": evaluation.sequence,
+            "evaluated_ns": evaluation.evaluated_ns,
+            "decision_elapsed_ns": evaluation.decision_elapsed_ns,
+            "trigger": source.map_or("timer", |record| record.kind.as_str()),
+            "source_epoch": source.map(|record| record.connection),
+            "source_receive_ns": source.map(|record| record.receive_ns),
+            "send_authorized": false,
+            "artifact_hash": release.map(|release| &release.artifact_hash),
+        });
+        let log = |reason| Log::new(Category::Model, reason).wal_seq(evaluation.sequence);
+        let proposal = match evaluation.proposal {
+            Ok(proposal) => proposal,
+            Err(reason) => {
+                let event = if mm_core::joint::qvi::compute_deadline(&reason) {
+                    Reason::DecisionShadowComputeDeadline
+                } else if mm_core::joint::qvi::outside_value_support(&reason) {
+                    Reason::ActionOutOfDomain
+                } else {
+                    Reason::DecisionShadowFault
+                };
+                runlog.emit(log(event).detail(&reason).diagnostic(diagnostic));
+                continue;
+            }
+        };
+        let release = release.filter(|release| release.artifact_hash == proposal.artifact_hash);
+        let decision = proposal.decision;
+        diagnostic["artifact_hash"] = json!(proposal.artifact_hash);
+        diagnostic["joint_kernel_version"] = json!(release.map(|r| &r.joint_kernel_version));
+        diagnostic["exit_policy_identity"] = json!(release.and(exit_identity));
+        diagnostic["terminal_model_time"] = json!(release.and_then(|r| r.artifact.value_terminal_time().ok()));
+        diagnostic["joint_solution_hash"] = json!(proposal.joint_solution_hash);
+        diagnostic["information_sequence"] = json!(proposal.information_sequence);
+        diagnostic["account_version"] = json!(proposal.account_version);
+        diagnostic["expires_ns"] = json!(proposal.expires_ns);
+        diagnostic["choice"] = json!(format!("{:?}", decision.choice));
+        diagnostic["value"] = json!(decision.value);
+        diagnostic["continuation_value"] = json!(decision.continuation_value);
+        diagnostic["next_review"] = json!(decision.next_review);
+        diagnostic["advantage"] = json!(decision.advantage);
+        diagnostic["epsilon_a"] = json!(decision.epsilon_a);
+        diagnostic["residual"] = json!(decision.residual);
+        diagnostic["candidate_plan"] = json!(proposal.plan);
+        diagnostic["unidentified"] = json!(decision.unidentified);
+        diagnostic["readiness"] = json!(proposal.readiness);
+        diagnostic["error_report"] = json!(decision.error_report);
+
+        let mut details = Vec::new();
+        if !diagnostic_fits(&diagnostic) {
+            let report = &mut diagnostic["error_report"];
+            if let Some(Value::Array(rows)) = report.pointer_mut("/root_comparison/candidates")
+                .map(Value::take)
+            {
+                details.push(("paired_candidate", rows));
+            }
+            for (field, name) in [("candidates", "candidate_bound"), ("omissions", "omission")] {
+                if let Value::Array(rows) = report[field].take() {
+                    details.push((name, rows));
+                }
+            }
+            diagnostic["detail_rows"] = json!(details.iter().map(|(name, rows)| (*name, rows.len()))
+                .collect::<std::collections::BTreeMap<_, _>>());
+        }
+        let header = log(Reason::DecisionShadowEvaluated).hash(&proposal.artifact_hash);
+        if diagnostic_fits(&diagnostic) {
+            runlog.emit(header.detail("no-send QVI candidate").diagnostic(diagnostic));
+        } else {
+            runlog.emit(header.detail("Shadow decision header exceeds the diagnostic limit")
+                .value("evaluated_ns", evaluation.evaluated_ns)
+                .value("diagnostic_oversize", 1));
+        }
+        for (kind, rows) in details {
+            for (index, row) in rows.into_iter().enumerate() {
+                let entry = json!({
+                    "evaluated_ns": evaluation.evaluated_ns,
+                    "joint_solution_hash": proposal.joint_solution_hash,
+                    "kind": kind,
+                    "index": index,
+                    "row": row,
+                    "send_authorized": false,
+                });
+                let detail = log(Reason::DecisionShadowDetail).hash(&proposal.artifact_hash);
+                if diagnostic_fits(&entry) {
+                    runlog.emit(detail.diagnostic(entry));
+                } else {
+                    runlog.emit(detail.detail(kind).value("evaluated_ns", evaluation.evaluated_ns)
+                        .value("index", index as u64).value("diagnostic_oversize", 1));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
@@ -1602,7 +1706,6 @@ pub(crate) fn run_claimed(
         resume,
         duration,
         claimed,
-        Arc::new(crate::registry::default_registry()),
         None,
         &wall_ns,
         Some(crate::signals::requested()),
@@ -1616,7 +1719,7 @@ pub(crate) fn run_claimed(
 /// entry (`run_claimed`) supplies the production dependencies
 /// production client (`Client::new`: public DNS, webpki roots, no proxy),
 /// `Credentials::from_env` and the system wall clock. Stream workers reach
-/// the venue through the adapter registry (`stream::run`).
+/// the configured venue through its stream adapter.
 pub(crate) struct VenueIo {
     link: Box<LinkFactory>,
     public_authorities: bool,
@@ -1668,8 +1771,8 @@ impl StopExit for crate::driver::Driver {
         Ok(self.quiescent() && !exit_work_pending(engine.state(), now_ns)?)
     }
 }
-/// Whether the kernel's emergency exit still has a cancel or reduce to plan
-/// or to send at `now_ns`.
+/// Whether emergency exit has a command to plan/send or an approved held
+/// disposal flow to select at `now_ns`.
 pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<bool> {
     if state
         .commands
@@ -1688,7 +1791,7 @@ pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<
         .ok_or("command id overflow")?;
     Ok(state
         .exit_plan(now_ns, next)?
-        .is_some_and(|(_, plan)| !plan.commands.is_empty()))
+        .is_some_and(|(exit, plan)| !plan.commands.is_empty() || exit.disposal.is_some()))
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StopExitOutcome {
@@ -1732,7 +1835,6 @@ pub(crate) fn run_stoppable(
     resume: bool,
     duration: Option<Duration>,
     claimed: Option<u64>,
-    registry: Arc<crate::registry::AdapterRegistry>,
     mut injected_exit: Option<Box<dyn StopExit>>,
     wall: &dyn Fn() -> u64,
     stop_requested: Option<&AtomicBool>,
@@ -2178,7 +2280,6 @@ pub(crate) fn run_stoppable(
             continue;
         }
         let tx = tx.clone();
-        let registry = registry.clone();
         let options = stream::Options {
             broker: broker.clone(),
             gate: Some(gate.clone()),
@@ -2208,42 +2309,37 @@ pub(crate) fn run_stoppable(
         };
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
-            let result = registry
-                .get(options.venue.name())
-                .ok_or("venue adapter not registered".into())
-                .and_then(|adapter| {
-                    adapter.run_stream(options, &mut |mut r| {
-                        // The service reads public and private frames from
-                        // `raw` and journals them without the parsed copy:
-                        // drop it here, off the service thread, so a queued
-                        // record holds only its raw frame.
-                        if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
-                            r.payload = serde_json::Value::Null;
+            let result = options.venue.execution_adapter().run_stream(options, &mut |mut r| {
+                // The service reads public and private frames from
+                // `raw` and journals them without the parsed copy:
+                // drop it here, off the service thread, so a queued
+                // record holds only its raw frame.
+                if matches!(r.kind.as_str(), "public" | "private") && r.raw.is_some() {
+                    r.payload = serde_json::Value::Null;
+                }
+                let connection = r.connection;
+                let disconnect = r.kind.ends_with("disconnect");
+                match tx.try_send(Ok(r)) {
+                    Ok(()) => Ok(()),
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        // The service learns of the lost records from
+                        // this flag, ahead of the queued backlog.
+                        overload.request(connection);
+                        if private {
+                            Err("private evidence queue full; service stops".into())
+                        } else if disconnect {
+                            // Stood in for by the overload flag.
+                            Ok(())
+                        } else {
+                            Err("public ingress overload; fresh subscription required"
+                                .into())
                         }
-                        let connection = r.connection;
-                        let disconnect = r.kind.ends_with("disconnect");
-                        match tx.try_send(Ok(r)) {
-                            Ok(()) => Ok(()),
-                            Err(mpsc::TrySendError::Full(_)) => {
-                                // The service learns of the lost records from
-                                // this flag, ahead of the queued backlog.
-                                overload.request(connection);
-                                if private {
-                                    Err("private evidence queue full; service stops".into())
-                                } else if disconnect {
-                                    // Stood in for by the overload flag.
-                                    Ok(())
-                                } else {
-                                    Err("public ingress overload; fresh subscription required"
-                                        .into())
-                                }
-                            }
-                            Err(mpsc::TrySendError::Disconnected(_)) => {
-                                Err("evidence consumer closed".into())
-                            }
-                        }
-                    })
-                });
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        Err("evidence consumer closed".into())
+                    }
+                }
+            });
             if let Err(reason) = result {
                 let _ = tx.send(Err((private, reason)));
             }
@@ -2808,7 +2904,9 @@ pub(crate) fn run_stoppable(
                         let ingress_lag = now.saturating_sub(record.receive_ns);
                         maximum_ingress_lag_ns = maximum_ingress_lag_ns.max(ingress_lag);
                         latency.record(Stage::IngressLag, ingress_lag);
-                        crate::stage_marks::begin_if_idle(ingress_lag);
+                        if !decision_shadow {
+                            crate::stage_marks::begin_if_idle(ingress_lag);
+                        }
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
                         if !record.kind.starts_with("private")
@@ -2863,6 +2961,9 @@ pub(crate) fn run_stoppable(
                             driver.reset_recovery(&mut engine)?;
                         }
                         let raw = record.raw.as_deref().map(str::as_bytes);
+                        if decision_shadow {
+                            crate::stage_marks::begin(ingress_lag);
+                        }
                         let applying = Instant::now();
                         let applied = match record.kind.as_str() {
                             "private_ready" | "private_heartbeat" => session
@@ -2927,6 +3028,13 @@ pub(crate) fn run_stoppable(
                             _ => Err("unknown stream record kind".into()),
                         };
                         latency.record_since(Stage::SessionApply, applying);
+                        if decision_shadow {
+                            for (mark, ns) in crate::stage_marks::finish() {
+                                latency.record(Stage::of_mark(mark), ns);
+                            }
+                        }
+                        emit_shadow_evaluations(&runlog, &mut session, shadow_release,
+                            shadow_exit_identity.as_deref(), Some(&record));
                         if matches!(record.kind.as_str(), "public" | "public_heartbeat")
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
@@ -3172,7 +3280,10 @@ pub(crate) fn run_stoppable(
                     buffered = Some(record);
                 }
                 if buffered.is_none() && ceiling >= engine.state().clock_ns {
-                    session.tick_model(&mut engine, ceiling)?;
+                    let reviewed = session.tick_model(&mut engine, ceiling);
+                    emit_shadow_evaluations(&runlog, &mut session, shadow_release,
+                        shadow_exit_identity.as_deref(), None);
+                    reviewed?;
                     if let Some(driver) = &mut driver {
                         driver.prepare_timed_disposal(&mut engine, ceiling)?;
                     }
@@ -3219,48 +3330,6 @@ pub(crate) fn run_stoppable(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
-            if let Some(proposal) = session.take_shadow_proposal() {
-                let choice = format!("{:?}", proposal.decision.choice);
-                let release = shadow_release.filter(|release| release.artifact_hash == proposal.artifact_hash);
-                let kernel_version = release.map(|release| release.joint_kernel_version.as_str());
-                let likelihood = engine.state().continuous_likelihood.as_ref().filter(|record| {
-                    proposal.engine_sequence == engine.state().sequence
-                        && kernel_version.is_some()
-                        && record.operator_error.kernel_version.as_deref() == kernel_version
-                });
-                let diagnostic = serde_json::json!({
-                    "artifact_hash": proposal.artifact_hash,
-                    "joint_kernel_version": kernel_version,
-                    "exit_policy_identity": release.and(shadow_exit_identity.as_deref()),
-                    "terminal_model_time": release.and_then(|release| release.artifact.value_terminal_time().ok()),
-                    "joint_solution_hash": proposal.joint_solution_hash,
-                    "engine_sequence": proposal.engine_sequence,
-                    "information_sequence": proposal.information_sequence,
-                    "account_version": proposal.account_version,
-                    "evaluated_ns": proposal.now_ns,
-                    "expires_ns": proposal.expires_ns,
-                    "choice": choice,
-                    "value": proposal.decision.value,
-                    "continuation_value": proposal.decision.continuation_value,
-                    "advantage": proposal.decision.advantage,
-                    "epsilon_a": proposal.decision.epsilon_a,
-                    "residual": proposal.decision.residual,
-                    "candidate_plan": proposal.plan,
-                    "unidentified": proposal.decision.unidentified,
-                    "error_report": proposal.decision.error_report,
-                    "readiness": proposal.readiness,
-                    "joint_operator_error": likelihood.map(|r| &r.operator_error),
-                    "joint_support_projection": likelihood.and_then(|r| r.support_projection),
-                    "send_authorized": false,
-                });
-                runlog.emit(
-                    Log::new(Category::Model, Reason::DecisionShadowEvaluated)
-                        .wal_seq(engine.state().sequence)
-                        .hash(&proposal.artifact_hash)
-                        .detail("no-send QVI candidate")
-                        .diagnostic(diagnostic),
-                );
-            }
             alert_watch.observe(&alerts, engine.state());
             latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
             latency.flush_if_due(&runlog);

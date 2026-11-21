@@ -14,10 +14,14 @@ use crate::{
 };
 use qvi::cell_enclosure::Interval;
 use serde::{Deserialize, Serialize};
+pub mod action_outcome;
 mod continuation_bound;
 mod disposal_bound;
 pub mod residual;
 mod window;
+
+#[cfg(test)]
+mod bellman_budget_tests;
 
 fn is_first_rank(rank: &usize) -> bool {
     *rank == 0
@@ -536,6 +540,9 @@ pub struct JointExitRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointExitTailContract {
+    /// First settlement outside the generated funding law, on the release clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_unmodeled_funding_ns: Option<u64>,
     pub maximum_states: usize,
     pub maximum_outcomes: usize,
     pub maximum_iterations: usize,
@@ -572,6 +579,7 @@ struct RuntimeActionBinding {
 struct ActionScope {
     source_mode: usize,
     bindings: std::collections::BTreeMap<String, RuntimeActionBinding>,
+    order: Vec<String>,
     omissions: Vec<String>,
 }
 impl ActionScope {
@@ -590,6 +598,13 @@ impl ActionScope {
 
     fn plan(&self, mode: usize, action_id: &str) -> Result<&Plan> {
         Ok(&self.binding(mode, action_id)?.plan)
+    }
+
+    fn paired_scope_summary(&self) -> String {
+        format!(
+            "{} released root actions have Core FSM bindings for valuation; venue lot domains and binding omissions follow",
+            self.bindings.len(),
+        )
     }
 
     fn evidence(&self) -> String {
@@ -795,7 +810,7 @@ pub struct ResidualLedger {
     pub consumed: f64,
     pub reviews: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionEvidenceSummary {
     pub mode: usize,
@@ -804,7 +819,61 @@ pub struct ActionEvidenceSummary {
     pub report_sha256: String,
     pub valid_from_ns: u64,
     pub valid_until_ns: u64,
+    /// Frozen, held-out paired wealth evidence. Coverage alone cannot supply
+    /// a bound on dispatch timing, selection bias or exit losses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<PairedWealthEvidence>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedWealthEvidence {
+    pub policy_sha256: String,
+    pub baseline: String,
+    pub candidate: String,
+    pub coordinates: Vec<Interval>,
+    /// Complete per-state range for the difference, including escaped states.
+    pub payoff_range: Interval,
+    /// Signed interval for actual paired liquidation wealth minus the
+    /// frozen numerical forecast. Includes the mesh, dispatch, population
+    /// and selection effects, live feedback, fees, funding and disposal.
+    pub calibration_error: Interval,
+    /// Reference to an external report for audit. It does not supply the
+    /// verified suffix required by the live path-risk gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_risk: Option<PairedPathRiskEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedPathRiskEvidence {
+    /// Claimed scope of the external report.
+    pub scope_sha256: String,
+    /// Digest for locating the report. The digest cannot certify its contents.
+    pub proof_sha256: String,
+    pub breach_probability: Interval,
+}
+
+impl qvi::RootComparison {
+    fn qualified_improvement(&self, candidate: &qvi::RootActionComparison) -> Option<f64> {
+        if self.protection_due || candidate.prefix_risk_refusal.is_some() {
+            return None;
+        }
+        candidate.qualified_delta
+            .filter(|delta| candidate.statistical_report.is_some() && delta.lower > 0.0)
+            .map(|delta| delta.lower)
+    }
+
+    fn eligible_improvement(&self, candidate: &qvi::RootActionComparison) -> Option<f64> {
+        if Artifact::adds_risk(&candidate.plan)
+            && !candidate.same_policy_path_risk.is_some_and(|risk| risk.upper == 0.0)
+        {
+            return None;
+        }
+        self.qualified_improvement(candidate)
+    }
+}
+
 impl ActionEvidenceSummary {
     fn validate(&self) -> Result<()> {
         if self.action_id.is_empty()
@@ -814,6 +883,31 @@ impl ActionEvidenceSummary {
                 .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
             return Err("invalid action evidence summary".into());
+        }
+        for pair in &self.comparisons {
+            pair.payoff_range.validate()?;
+            pair.calibration_error.validate()?;
+            if let Some(proof) = &pair.path_risk {
+                proof.breach_probability.validate()?;
+                if proof.breach_probability.lower < 0.0 || proof.breach_probability.upper > 1.0
+                    || [&proof.scope_sha256, &proof.proof_sha256].iter().any(|hash| {
+                        hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                {
+                    return Err("invalid paired path risk evidence".into());
+                }
+            }
+            for coordinate in &pair.coordinates {
+                coordinate.validate()?;
+            }
+            if pair.policy_sha256.len() != 64
+                || !pair.policy_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || pair.baseline.is_empty()
+                || pair.candidate.split_once("@review:").map_or(pair.candidate.as_str(), |p| p.0)
+                    != self.action_id
+            {
+                return Err("invalid paired wealth evidence scope".into());
+            }
         }
         Ok(())
     }
@@ -923,8 +1017,33 @@ impl ReadinessCertificate {
         .join("; ")
     }
 }
+/// Only the proof committed at the exact canonical endpoint is transportable
+/// to the value root. In particular, an unproved headroom rebind is not that
+/// endpoint, even if the nominal state remains inside the released domain.
+fn conditioned_control_measure<'a>(
+    core: &'a EngineState,
+    posterior: &JointPosterior,
+    kernel: &JointKernel<'_>,
+) -> Result<
+    Option<(
+        &'a crate::engine::LikelihoodRecord,
+        &'a super::belief_qvi::projection::FilteredFspEnclosure,
+    )>,
+> {
+    let Some(record) = &core.continuous_likelihood else {
+        return Ok(None);
+    };
+    if record.time != posterior.time || record.operator_error.filtered_fsp.is_none() {
+        return Ok(None);
+    }
+    Ok(record
+        .operator_error
+        .conditioned_measure(&kernel.version()?, &controller::fingerprint(posterior)?)?
+        .map(|proof| (record, proof)))
+}
+
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 62;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 65;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1162,6 +1281,21 @@ impl JointExitPolicy<'_> {
         }
         Ok(true)
     }
+    /// The approved flow held after committing a disposal action, before
+    /// and during its attempt, until the next observable decision.
+    fn held_flow(&self, prepared: &JointPosterior) -> Result<&str> {
+        let rule = self.contract.rules.iter()
+            .find(|rule| rule.mode == prepared.known_mode)
+            .ok_or("disposal has no continuation for its prepared mode")?;
+        if !self.kernel.model.modes[prepared.known_mode].flows.iter()
+            .any(|flow| flow.id == rule.action_id)
+            || !self.kernel.supports_action(prepared, &rule.action_id)?
+        {
+            return Err("disposal prepared state has no executable held g flow".into());
+        }
+        Ok(&rule.action_id)
+    }
+
     fn check_action(&self, state: &JointPosterior, action: &str) -> Result<()> {
         use super::parametric::{SideState, TemplateAction};
         let known = self
@@ -1339,12 +1473,44 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
 
 impl JointExitPolicy<'_> {
     fn finite_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
+        if self.kernel.law.path_risk.is_none() {
+            return self.stationary_disposal_value(state);
+        }
+        // The finite calculation prices the fixed g. Its action depends on
+        // the observed mode and its rates/resets/wealth do not read the path
+        // monitor. Strip just that passive label for the incremental value
+        // calculation. Requests, model risk budgets and execution constraints
+        // are still checked by the stationary extractor.
+        if state.branches.len() != 1
+            || self.kernel.law.request_headroom_axis.is_some()
+            || !self.kernel.model.risk_budgets.is_empty()
+        {
+            return Ok(None);
+        }
+        self.validate_state(state.time, state)?;
+        let mut projected_law = self.kernel.law.clone();
+        projected_law.path_risk = None;
+        let projected_kernel = JointKernel {
+            law: &projected_law,
+            observation: self.kernel.observation.clone(),
+            ..self.kernel
+        };
+        let projected_policy = JointExitPolicy {
+            kernel: projected_kernel,
+            artifact: self.artifact,
+            contract: self.contract,
+        };
+        let mut projected = state.clone();
+        projected.branches[0].path_risk = None;
+        projected_policy.stationary_disposal_value(&projected)
+    }
+
+    fn stationary_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
         let Some(proof) = FiniteJointProof::disposal(self, state)? else {
             return Ok(None);
         };
-        Ok(Some(
-            proof.disposal[proof.state_index(&self.kernel, state)?],
-        ))
+        let at = proof.state_index(&self.kernel, state)?;
+        Ok(Some(proof.disposal[at]))
     }
 
     fn exit_action(
@@ -1624,6 +1790,17 @@ impl FiniteJointProof {
             let Some(row) = rows.get(&rule.action_id) else {
                 return Ok(None);
             };
+            // An exponential holding time has positive survival at every finite
+            // settlement date. An absorbing embedded chain proves eventual exit
+            // but cannot price that settlement without its cash-flow law.
+            // Legacy Binance USD-M releases also excluded funding at generation.
+            let has_funding_boundary = tail.first_unmodeled_funding_ns.is_some()
+                || policy.artifact.model.identity.venue.eq_ignore_ascii_case("binance");
+            if has_funding_boundary && state.branches.iter().any(|branch| {
+                kernel.law.catalog[branch.state.mode].inventory_lots != 0
+            }) {
+                return Ok(None);
+            }
             tail_edges = tail_edges
                 .checked_add(row.rates.len())
                 .ok_or(qvi::COMPUTE_DEADLINE)?;
@@ -1939,8 +2116,8 @@ impl Artifact {
         if let Some(risk) = &mut risk_semantics {
             risk.mandate.exit_policy = None;
         }
-        controller::fingerprint(&(
-            "approved-joint-exit-policy-v4",
+        let policy = controller::fingerprint(&(
+            "approved-joint-exit-policy-v5-held-flow",
             self.time_origin_ns,
             self.expires_ns,
             contract.dispose_until,
@@ -1963,7 +2140,11 @@ impl Artifact {
             &self.binding.features,
             &self.model.risk_budgets,
             &self.contract_hash,
-        ))
+        ))?;
+        match contract.tail.as_ref().and_then(|tail| tail.first_unmodeled_funding_ns) {
+            Some(boundary) => controller::fingerprint(&(policy, "first-unmodeled-funding-ns", boundary)),
+            None => Ok(policy),
+        }
     }
     fn joint_contract_hash(&self, runtime: &JointRuntime) -> Result<String> {
         controller::fingerprint(&(
@@ -2030,24 +2211,43 @@ impl Artifact {
             .ok_or("fixed disposal lacks the observed mode")?;
         policy.check_action(prior, &action.action_id)?;
         let plan = self.compile_action_plan(information.mode, &action.action_id, information, state)?;
-        if plan.commands.is_empty() || Self::adds_risk(&plan) {
-            return Err("disposal does not provide an executable protective intervention".into());
+        if Self::adds_risk(&plan) {
+            return Err("disposal requires a protective action".into());
         }
+        let choice = if plan.commands.is_empty() {
+            // Flow changes have no transport request. They still belong to
+            // the fixed g and must be committed at the covered source time.
+            if state.continuous_flow.as_deref() == Some(action.action_id.as_str()) {
+                return Err("disposal flow is already held".into());
+            }
+            qvi::Choice::Wait(action.action_id.clone())
+        } else {
+            qvi::Choice::Intervene(action.action_id.clone())
+        };
         let uses_limit = plan.commands.iter().any(|command| {
             matches!(command.action, Action::Reduce { limit: Some(_), .. })
         });
         if uses_limit && !state.system_health.as_ref().is_some_and(|health| health.book.is_healthy(now_ns)) {
             return Err("model disposal limit requires a fresh authoritative book".into());
         }
-        let prepared = state.preview_plan(&plan, now_ns, deadline_ns)?;
-        let choice = qvi::Choice::Intervene(action.action_id.clone());
+        let prepared = if plan.commands.is_empty() {
+            // An empty prepare would also activate unrelated waiting intents.
+            // Selecting a held flow must leave canonical execution untouched.
+            state.clone()
+        } else {
+            state.preview_plan(&plan, now_ns, deadline_ns)?
+        };
         let posterior = self.apply_prepared_choice(&prepared, prior, &choice)?;
         self.model.known_projection(&posterior)?;
+        // The prepared command may be in flight for positive time. Use the
+        // released g flow for that exact prepared mode throughout the wait.
+        let continuation_flow = policy.held_flow(&posterior)?.to_owned();
         Ok((
             crate::engine::DisposalBinding {
                 kernel_version: self.current_joint_kernel_version()?,
                 policy_hash,
                 action_id: action.action_id.clone(),
+                continuation_flow,
                 deadline_ns,
             },
             plan,
@@ -2073,6 +2273,11 @@ impl Artifact {
             return Err("invalid fixed terminal disposal horizon/capacity".into());
         }
         self.model_deadline_ns(contract.dispose_until)?;
+        if let Some(funding) = contract.tail.as_ref().and_then(|t| t.first_unmodeled_funding_ns)
+            && self.model_deadline_ns(contract.dispose_until)? >= funding
+        {
+            return Err("finite disposal horizon reaches the first unmodeled funding settlement".into());
+        }
         if contract.tail.as_ref().is_some_and(|tail| {
             tail.maximum_states == 0
                 || tail.maximum_outcomes == 0
@@ -2463,7 +2668,15 @@ impl Artifact {
             return Err("execution likelihood endpoint identity differs".into());
         }
         let Some(proof) = &mut error.filtered_fsp else {
-            // Even a nominal fixed point need not fix omitted paths.
+            // Local preparation and attempt are deterministic maps of facts.
+            // An exact point support remains exact if the map preserves its
+            // weights and the tracked economic and physical history.
+            if error.exact_for_unbudgeted_control(&self.current_joint_kernel_version()?)
+                && self.exact_execution_transport(prior, posterior, &mut transport)?
+            {
+                return Ok(error.qualify_posterior_paths(posterior));
+            }
+            // A nominal fixed point with omitted support has no such property.
             error.expected_wealth_error = None;
             error.wealth_tail = None;
             error.transition = None;
@@ -2519,17 +2732,57 @@ impl Artifact {
         // Interventions can pay an immediate reward and change its enclosure.
         // Recompute the accrued-wealth error against the mapped nominal mean.
         let reported = super::belief_qvi::joint_wealth(posterior);
-        error.expected_wealth_error = proof.accrued_wealth_interval()?
-            .map(|range| {
-                range.sub(qvi::cell_enclosure::Interval::point(reported))
-                    .map(|difference| difference.lower.abs().max(difference.upper.abs()))
-            })
-            .transpose()?;
+        error.expected_wealth_error = super::belief_qvi::JointOperatorError::accrued_mean_error(
+            proof.accrued_wealth_interval()?, reported,
+        )?;
         error.transition = Some(proof.posterior_tv_upper(posterior)?);
         proof.continuation_anchor = Some(controller::fingerprint(posterior)?);
         error = error.qualify_posterior_paths(posterior);
         error.validate()?;
         Ok(error)
+    }
+
+    fn exact_execution_transport(
+        &self,
+        prior: &JointPosterior,
+        posterior: &JointPosterior,
+        transport: &mut impl FnMut(&JointPosterior) -> Result<JointPosterior>,
+    ) -> Result<bool> {
+        if prior.branches.len() != posterior.branches.len() {
+            return Ok(false);
+        }
+        let mut single = prior.clone();
+        for (before, after) in prior.branches.iter().zip(&posterior.branches) {
+            if before.mass != after.mass
+                || before.accrued_wealth != after.accrued_wealth
+                || before.accrued_wealth_bounds != after.accrued_wealth_bounds
+                || before.path_risk != after.path_risk
+                || before.pending != after.pending
+                || before.unnotified != after.unnotified
+            {
+                return Ok(false);
+            }
+            let mut point = before.clone();
+            point.mass = 1.0;
+            single.branches = vec![point].into();
+            let next = transport(&single)?;
+            if next.time != posterior.time
+                || next.known_mode != posterior.known_mode
+                || next.known_coordinates != posterior.known_coordinates
+                || next.known_commands != posterior.known_commands
+                || next.known_order_keys != posterior.known_order_keys
+                || next.branches.len() != 1
+                || next.branches[0].mass != 1.0
+            {
+                return Ok(false);
+            }
+            let mut mapped = next.branches[0].clone();
+            mapped.mass = before.mass;
+            if controller::fingerprint(&mapped)? != controller::fingerprint(after)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A fresh reconciled snapshot can change the account anchor, but
@@ -2991,63 +3244,235 @@ impl Artifact {
         prior: &JointPosterior,
         now_ns: u64,
     ) -> Result<ActionScope> {
+        use super::control::Action;
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
         let source_mode = information.mode;
         if source_mode != prior.known_mode {
             return Err("root action binding mode differs from joint posterior".into());
         }
-        let mode = self
-            .model
-            .modes
-            .get(source_mode)
-            .ok_or(qvi::OUTSIDE_SUPPORT)?;
+        let mode = self.model.modes.get(source_mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
         let mut scope = ActionScope {
             source_mode,
-            bindings: std::collections::BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            order: Vec::new(),
             omissions: Vec::new(),
         };
-        // Do not enumerate a second passive grammar before calling the FSM.
-        // It cannot decide legality of a Reduce, a replace across sides, or
-        // a general command DAG. Core checks the exact bundle, and K must
-        // accept that same prepared execution (including frozen prices).
-        for (action_id, is_command) in mode
-            .flows
-            .iter()
-            .map(|flow| (flow.id.as_str(), false))
-            .chain(
-                mode.interventions
-                    .iter()
-                    .map(|action| (action.id.as_str(), true)),
-            )
-        {
-            let bind = || -> Result<RuntimeActionBinding> {
-                let plan = self.compile_action_plan(source_mode, action_id, information, state)?;
-                let prepared = state.preview_valuation_plan(&plan, now_ns, self.expires_ns)?;
-                if !self
-                    .joint_kernel(&self.joint)
-                    .supports_action(prior, action_id)?
-                {
-                    return Err(qvi::OUTSIDE_SUPPORT.into());
-                }
-                let successor = if is_command {
-                    if plan.commands.is_empty() {
-                        return Err("command intervention has no concrete commands".into());
-                    }
-                    Some(self.bind_prepared_intervention(&prepared, prior, action_id)?)
-                } else {
-                    None
-                };
-                Ok(RuntimeActionBinding { plan, successor })
-            };
-            match bind() {
+        let available_evidence: BTreeSet<_> = self.action_evidence_summaries.iter()
+            .filter(|summary| summary.mode == source_mode && summary.valid_from_ns <= now_ns
+                && summary.valid_until_ns >= self.expires_ns && !summary.comparisons.is_empty())
+            .map(|summary| summary.action_id.as_str()).collect();
+        let mut menu: Vec<_> = mode.flows.iter().map(|flow| (false, false, flow.id.as_str())).collect();
+        for action in &mode.interventions {
+            menu.push((self.adds_risk_offline(source_mode, &action.id)?, true, action.id.as_str()));
+        }
+        menu.sort_unstable_by_key(|&(risk, command, id)| (
+            risk, command, !available_evidence.contains(id), id != self.baseline_action, id,
+        ));
+        let mut collect = |id: &str, binding: Result<RuntimeActionBinding>| {
+            match binding {
                 Ok(binding) => {
-                    scope.bindings.insert(action_id.to_owned(), binding);
+                    scope.order.push(id.to_owned());
+                    scope.bindings.insert(id.to_owned(), binding);
                 }
-                Err(reason) => scope
-                    .omissions
-                    .push(format!("{source_mode}/{action_id}: {reason}")),
+                Err(reason) => scope.omissions.push(format!("{source_mode}/{id}: {reason}")),
+            }
+        };
+        // Group by concrete price and the command DAG with only the single
+        // Maker quantity masked. Cancel-before-Post and Post-before-Cancel
+        // remain separate search domains. Multi-Maker plans have no 1-D domain.
+        let mut maker = [BTreeMap::<_, Vec<_>>::new(), BTreeMap::new()];
+        let mut venue_domains = BTreeMap::new();
+        let lot = state.config.contract.units().lot;
+        // Amend specifies total size. The smallest valid lot-aligned total
+        // must strictly exceed actual cumulative fills at this decision.
+        let minimum_total = |target: u64| {
+            let filled = state.orders.get(&target).map_or(0, |order| order.order.filled);
+            filled.checked_div(lot).and_then(|lots| lots.checked_add(1))
+                .ok_or("cumulative fill leaves no representable amend total")
+        };
+        let mut budget = self.joint.rooted_window.options.maximum_actions;
+        for (adds_risk, _, id) in menu {
+            let plan = match self.compile_action_plan(source_mode, id, information, state) {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    collect(id, Err(reason));
+                    continue;
+                }
+            };
+            if !adds_risk {
+                collect(id, self.bind_valuation_plan(state, prior, id, plan, now_ns));
+                continue;
+            }
+            let quantity_check = plan.commands.iter().try_for_each(|command| {
+                let (price, lots, minimum_total) = match &command.action {
+                    Action::Post { price, lots, .. } => (*price, *lots, 1),
+                    Action::Amend { key, price, total_lots, .. } => {
+                        (*price, *total_lots, minimum_total(key.id)?)
+                    }
+                    _ => return Ok(()),
+                };
+                let domain = venue_domains.entry(price).or_insert_with(|| {
+                    state.config.contract.limits.quantity_domain(price, false)
+                });
+                match domain {
+                    Ok(Some((minimum, maximum))) => {
+                        let minimum = (*minimum).max(minimum_total);
+                        if (minimum..=*maximum).contains(&lots) {
+                            Ok(())
+                        } else if minimum > *maximum {
+                            Err(format!("no legal total lots at price {price} after cumulative fills"))
+                        } else {
+                            Err(format!("{lots} lots outside current quantity range [{minimum}, {maximum}] at price {price}"))
+                        }
+                    }
+                    Ok(None) => Err(format!("no legal venue lots at price {price}")),
+                    Err(reason) => Err(reason.to_string()),
+                }
+            });
+            if let Err(reason) = quantity_check {
+                collect(id, Err(reason.into()));
+                continue;
+            }
+            let mut legs = plan.commands.iter().enumerate().filter_map(|(index, command)| {
+                match &command.action {
+                    Action::Post { side, price, lots, .. } => Some((index, *side, 0, *price, *lots)),
+                    Action::Amend { key, price, total_lots, .. } => {
+                        Some((index, 0, key.id, *price, *total_lots))
+                    }
+                    _ => None,
+                }
+            });
+            let (key, lots) = match (legs.next(), legs.next()) {
+                (Some((index, side, target, price, lots)), None) => {
+                    let topology = if plan.commands.len() == 1 {
+                        String::new()
+                    } else {
+                        let mut shape = plan.clone();
+                        match &mut shape.commands[index].action {
+                            Action::Post { lots, .. } => *lots = 1,
+                            Action::Amend { total_lots, .. } => *total_lots = 1,
+                            _ => unreachable!("selected Maker leg"),
+                        }
+                        shape.binding_key().unwrap_or_else(|_| id.to_owned())
+                    };
+                    ((side, target, price, topology), lots)
+                }
+                _ => ((0, 0, 0, id.to_owned()), 0),
+            };
+            maker[usize::from(!available_evidence.contains(id))]
+                .entry(key).or_default().push((lots, id, Some(plan)));
+        }
+        for tier in &mut maker {
+            let mut groups: Vec<_> = tier.iter_mut().collect();
+            let mut intervals = VecDeque::new();
+            for (index, ((side, target, price, _), group)) in groups.iter_mut().enumerate() {
+                group.sort_unstable_by_key(|&(lots, id, _)| (lots, id));
+                let (lower, upper) = match venue_domains.get(price) {
+                    Some(Ok(Some((lower, upper)))) if *side == 0 => {
+                        ((*lower).max(minimum_total(*target)?), *upper)
+                    }
+                    Some(Ok(Some(bounds))) => *bounds,
+                    _ => (group[0].0, group[group.len() - 1].0),
+                };
+                intervals.push_back((index, 0, group.len(), lower, upper));
+            }
+            while let Some((index, lo, hi, lower, upper)) = intervals.pop_front() {
+                let group = &mut groups[index].1;
+                let target = lower + (upper - lower) / 2;
+                let right = lo + group[lo..hi].partition_point(|&(lots, _, _)| lots < target);
+                let mid = if right == hi || (right > lo
+                    && group[right - 1].0.abs_diff(target) <= group[right].0.abs_diff(target))
+                {
+                    right - 1
+                } else {
+                    right
+                };
+                let (lots, id, plan) = &mut group[mid];
+                if budget == 0 {
+                    collect(id, Err("root Maker binding budget".into()));
+                } else {
+                    budget -= 1;
+                    let plan = plan.take().ok_or("Maker binding plan already evaluated")?;
+                    collect(id, self.bind_valuation_plan(state, prior, id, plan, now_ns));
+                }
+                if lo < mid {
+                    intervals.push_back((index, lo, mid, lower, *lots));
+                }
+                if mid + 1 < hi {
+                    intervals.push_back((index, mid + 1, hi, *lots, upper));
+                }
             }
         }
+        // Report the complement of the concrete bound quantities without
+        // enumerating the venue lattice. A bound prefix is only a search
+        // candidate: the window still reports which candidates it valued.
+        drop(collect);
+        let mut coverage = BTreeMap::<_, (BTreeSet<_>, BTreeSet<_>)>::new();
+        for tier in &maker {
+            for (key, group) in tier {
+                if key.2 == 0 {
+                    continue;
+                }
+                let (released, bound) = coverage.entry(key).or_default();
+                for &(lots, id, _) in group {
+                    released.insert(lots);
+                    if scope.bindings.contains_key(id) {
+                        bound.insert(lots);
+                    }
+                }
+            }
+        }
+        for ((side, target, price, topology), (released_lots, bound_lots)) in coverage {
+            let Some(Ok(Some((minimum, maximum)))) = venue_domains.get(price) else {
+                continue;
+            };
+            let minimum = if *side == 0 { (*minimum).max(minimum_total(*target)?) } else { *minimum };
+            let mut missing = Vec::new();
+            let mut next = Some(minimum);
+            for lots in bound_lots.iter().copied() {
+                let Some(start) = next else { break };
+                if lots > start {
+                    missing.push(format!("[{start}, {}]", lots - 1));
+                }
+                next = lots.checked_add(1).filter(|value| value <= maximum);
+            }
+            if let Some(start) = next {
+                missing.push(format!("[{start}, {maximum}]"));
+            }
+            let bound_list = bound_lots.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            let prefix = if topology.is_empty() { "single" } else { topology };
+            scope.omissions.push(format!(
+                "Maker side {side}, target {target}, prefix {prefix}, price {price} atoms: venue and filled-quantity bounds [{minimum}, {maximum}], released {} distinct lots, bound lots [{bound_list}], unbound lot ranges {}",
+                released_lots.len(),
+                if missing.is_empty() { "none".to_owned() } else { missing.join(", ") },
+            ));
+        }
         Ok(scope)
+    }
+
+    fn bind_valuation_plan(
+        &self,
+        state: &EngineState,
+        prior: &JointPosterior,
+        id: &str,
+        plan: Plan,
+        now_ns: u64,
+    ) -> Result<RuntimeActionBinding> {
+        let prepared = state.preview_valuation_plan(&plan, now_ns, self.expires_ns)?;
+        if !self.joint_kernel(&self.joint).supports_action(prior, id)? {
+            return Err(qvi::OUTSIDE_SUPPORT.into());
+        }
+        let is_flow = self.model.modes[prior.known_mode].flows.iter().any(|flow| flow.id == id);
+        let successor = if is_flow {
+            None
+        } else {
+            if plan.commands.is_empty() {
+                return Err("command intervention has no concrete commands".into());
+            }
+            Some(self.bind_prepared_intervention(&prepared, prior, id)?)
+        };
+        Ok(RuntimeActionBinding { plan, successor })
     }
 
     /// Replay exactly the common intervention and bind its new command/order
@@ -3198,7 +3623,9 @@ impl Artifact {
         // in the proposal identity; the released model remains immutable.
         let (artifact_hash, _) = self.identity()?;
         let (decision, plan, joint_solution_hash) =
-            window::decision(self, state, &information, posterior, delivered.time, now_ns)?;
+            window::decision(
+                self, state, &information, posterior, delivered.time, now_ns, observation_only,
+            )?;
         let account_version = state
             .health
             .as_ref()
@@ -3394,10 +3821,9 @@ impl Artifact {
             if !has_risk_command {
                 return Err("risk action template has no post or amend command".into());
             }
-            let summary = summaries
-                .get(&(mode, id.as_str()))
-                .ok_or("risk action lacks real own-order evidence summary")?;
-            if controller::fingerprint(template)? != summary.template_sha256 {
+            if let Some(summary) = summaries.get(&(mode, id.as_str()))
+                && controller::fingerprint(template)? != summary.template_sha256
+            {
                 return Err("action evidence summary names another execution template".into());
             }
         }
@@ -3474,17 +3900,40 @@ impl Artifact {
             filtered.source_sequences == state.source_sequences
                 && filtered.public_sources == state.public_sources
         });
-        // This consumer uses complete physical support and invariant future
-        // resources, so nominal posterior TV/mean errors need not be zero.
-        // The report is produced above from this exact Core-bound root and
-        // committed again in the solution/candidate/replay identity.
-        let constant_flat_wait = plan.commands.is_empty()
-            && matches!(decision.choice, qvi::Choice::Wait(_))
-            && decision.error_report.chosen_executable_lower == Some(0.0)
-            && decision.error_report.all_safe_policies_upper == Some(0.0)
-            && decision.error_report.full_horizon_path_risk == Some(Interval::point(0.0));
-        let operator_refusal = state.check_joint_support_for_control().err()
-            .filter(|_| !constant_flat_wait);
+        // The nonzero lane is specific to the verified command-free feedback
+        // policy. Neither the existence of a scalar error nor zero-valued
+        // outputs constitute a proof. Risk must independently cover T/g.
+        let filtered_wait = if let (qvi::Choice::Wait(_), Some(bounds), Some(record)) = (
+            &decision.choice,
+            &decision.error_report.filtered_bellman,
+            &state.continuous_likelihood,
+        ) {
+            plan.commands.is_empty()
+                && filtered_current
+                && hypothesis_memory_valid
+                && self.model.joint_parameter_belief_ready()
+                && state.continuous_flow.is_some()
+                && observation.ready()
+                && state.model_fault.is_none()
+                && state.model_unavailable.is_none()
+                && record.time == decision.time
+                && bounds.record_hash == controller::fingerprint(record)?
+                && decision.error_report.chosen_executable_lower
+                    == Some(bounds.incremental_value.lower)
+                && decision.error_report.all_safe_policies_upper
+                    == Some(bounds.incremental_value.upper)
+                && decision
+                    .error_report
+                    .full_horizon_path_risk
+                    .is_some_and(|p| p.upper == 0.0)
+        } else {
+            false
+        };
+        let operator_refusal = if risk_increasing {
+            state.check_joint_support_for_control().err()
+        } else {
+            state.check_exact_joint_support().err().filter(|_| !filtered_wait)
+        };
         let belief = if state.model_fault.is_some() || state.model_unavailable.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "model is faulted or unavailable".into(),
@@ -3505,6 +3954,18 @@ impl Artifact {
         } else {
             ReadinessConclusion::Ready
         };
+        let paired_row = decision.error_report.root_comparison.as_ref().and_then(|pair| {
+            decision.error_report.chosen_candidate.as_ref().and_then(|chosen| {
+                pair.candidates.iter().find(|candidate| {
+                    &candidate.action == chosen && &candidate.plan == plan
+                        && candidate.action.split_once("@review:").map_or(candidate.action.as_str(), |p| p.0) == selected
+                        && Artifact::adds_risk(&candidate.plan)
+                }).map(|row| (pair, row))
+            })
+        });
+        let paired_economics = paired_row.is_some_and(|(pair, row)| {
+            pair.qualified_improvement(row).is_some()
+        });
         let terminal_time = self.value_terminal_time()?;
         let terminal_matches_expiry = terminal_time == self.model_time(self.expires_ns)?;
         let unknown_value_errors = self.decision_value_errors(&decision.error_report);
@@ -3512,20 +3973,20 @@ impl Artifact {
             ReadinessConclusion::Unknown {
                 reason: "released terminal T and authorization expiry are not identical".into(),
             }
-        } else if risk_increasing && decision.error_report.safe_policy_advantage.is_none() {
+        } else if risk_increasing && !paired_economics {
             ReadinessConclusion::Unknown {
                 reason:
-                    "actual policy has no certified advantage over all lawful no-new-risk policies"
+                    "actual policy lacks a qualified wealth advantage over an executable baseline"
                         .into(),
             }
-        } else if !unknown_value_errors.is_empty() {
+        } else if unknown_value_errors.iter().any(|error| !paired_economics || *error != "joint_finite_operator_error") {
             ReadinessConclusion::Unknown {
                 reason: format!(
                     "value qualification is unknown: {}",
                     unknown_value_errors.join(", ")
                 ),
             }
-        } else if risk_increasing && self.model.risk_budgets.is_empty() {
+        } else if risk_increasing && self.joint.law.path_risk.is_none() {
             ReadinessConclusion::Unknown {
                 reason: "path-risk resources are absent from the same value problem".into(),
             }
@@ -3551,14 +4012,20 @@ impl Artifact {
             ReadinessConclusion::Unknown {
                 reason: "candidate lacks calibrated multi-slot execution/FSM support".into(),
             }
-        } else if risk_increasing {
+        } else if risk_increasing && !paired_economics {
             ReadinessConclusion::Unknown {
                 reason: "action-conditional own-fill, markout and exit-loss confidence bounds unavailable".into(),
             }
         } else {
             ReadinessConclusion::Ready
         };
-        let path_risk = match decision.error_report.full_horizon_path_risk {
+        let path_risk_interval = if risk_increasing {
+            paired_row.and_then(|(_, row)| row.same_policy_path_risk)
+                .filter(|risk| Some(*risk) == decision.error_report.full_horizon_path_risk)
+        } else {
+            decision.error_report.full_horizon_path_risk
+        };
+        let path_risk = match path_risk_interval {
             Some(probability) => {
                 probability.validate()?;
                 if probability.lower < 0.0 || probability.upper > 1.0 {
@@ -3566,6 +4033,10 @@ impl Artifact {
                 }
                 if probability.upper == 0.0 {
                     ReadinessConclusion::Ready
+                } else if probability.lower > 0.0 {
+                    ReadinessConclusion::Blocked {
+                        reason: format!("physical mandate breach through fixed T/g has positive lower probability {}", probability.lower),
+                    }
                 } else {
                     ReadinessConclusion::Unknown {
                         reason: format!("physical mandate breach through fixed T/g has upper probability {}", probability.upper),
@@ -3614,6 +4085,12 @@ impl Artifact {
             }
         } else if let Err(reason) = state.preview_plan(plan, now_ns, self.expires_ns) {
             ReadinessConclusion::Blocked { reason }
+        } else if plan.commands.is_empty()
+            && decision.error_report.root_comparison.as_ref().is_some_and(|pair| pair.protection_due)
+        {
+            ReadinessConclusion::Blocked {
+                reason: "unresolved Core protection prevents discretionary Keep".into(),
+            }
         } else if plan.commands.is_empty()
             && let Err(reason) = state.check_risk(now_ns)
         {
@@ -3665,7 +4142,9 @@ impl Artifact {
             authorized,
         })
     }
-    pub fn unknown_value_errors(&self) -> Vec<&'static str> {
+    /// Inputs that must be supplied by the release itself. The numerical
+    /// error of a rooted decision is evaluated at its causal posterior.
+    pub(crate) fn release_value_errors(&self) -> Vec<&'static str> {
         let joint = &self.joint;
         let mut missing = Vec::new();
         let posterior_prefix = self.model.hidden_states.checked_sub(1);
@@ -3719,21 +4198,27 @@ impl Artifact {
         {
             missing.push("joint_mark_wealth");
         }
-        if self.validate_joint_exit_contract(joint).is_err()
-            || joint.exit.as_ref().is_some_and(|exit| exit.tail.is_none())
-        {
-            missing.push("joint_adl_and_exit_branches");
+        // A release may use finite disposal only. The rooted solve must then
+        // refuse unpriced inventory at the end instead of assuming it flat.
+        if self.validate_joint_exit_contract(joint).is_err() {
+            missing.push("joint_fixed_disposal_contract");
         }
-        // Release metadata alone no longer confers a continuation proof.
-        // The decision must exhibit the actual same-policy error certificate.
-        missing.push("joint_finite_operator_error");
         if self.can_add_risk().unwrap_or(false) && !self.action_provenance_valid() {
             missing.push("joint_action_support");
         }
         missing
     }
+    pub fn unknown_value_errors(&self) -> Vec<&'static str> {
+        let mut missing = self.release_value_errors();
+        // The release cannot certify a future decision's live operator.
+        missing.push("joint_finite_operator_error");
+        missing
+    }
     fn decision_value_errors(&self, report: &qvi::DecisionErrorReport) -> Vec<&'static str> {
-        self.value_errors_for_policy(report.safe_policy_advantage.is_some())
+        self.value_errors_for_policy(
+            report.safe_policy_advantage.is_some()
+                || report.filtered_bellman.is_some() && report.full_horizon_path_risk.is_some(),
+        )
     }
 
     fn value_errors_for_policy(&self, certified_policy: bool) -> Vec<&'static str> {

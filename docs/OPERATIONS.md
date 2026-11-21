@@ -1,8 +1,12 @@
 # 运行手册：当前入口、发布与验收
 
+## 决策、订单与账户的核查顺序
+
+先按 Release、决策序号和 WAL 水位抽取一个时段的全部决策。统计不挂、Keep、撤改、风险拒绝与超时的分母。仅对真实 dispatch 关联生效区间、ACK、Fill、取消或删失。等待预定 Markout 窗口成熟，再核对 Funding、费用、外部资金与退出后的持仓。按时间外样本比较版本并保存回滚身份。各阶段的现有工具与运行边界见下文。
+
 ## 0. 运行验收与禁止发送边界
 
-同一冻结版本记录 Proposal 样本、ComputeDeadline、P99.9、Peak RSS 与 backlog。区分域内缺证、域外拒绝和有证经济等待。无发送 Shadow 不授予 Real 权限，也不能替代真实自身成交统计。见[验收合同](CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。
+同一冻结版本记录 Proposal 样本、ComputeDeadline、P99.9、Peak RSS 与 backlog。区分域内缺证、域外拒绝和有证经济等待。无发送 Shadow 不授予 Real 权限，也不能替代真实自身成交统计。见[验收合同](IMPLEMENTATION_ROADMAP.md)。
 
 - 冻结源码 SHA、目标 Linux ELF/manifest、Release/Model/K/Value/T/g、Raw→Canonical source、真实账户规则/fee/request 间隔及硬无发送 Shadow 配置；在独立目录部署，绝不直接拿旧 State/WAL schema 当已迁移。
 - Shadow 必须真正使用完整市场/联合后验/QVI/错误资格路径，保留 Shadow 无发送硬约束；Receive→Proposal 证据必须来自完整 Shadow。
@@ -72,15 +76,19 @@ exchange-offline verify-release --diagnostic-only --input diagnostic-release.jso
 
 `--diagnostic-only` 只跳过发布时的生产经济资格断言，**不会**跳过 Joint 结构、来源、支持域、数值构建条件、模型身份或完整重建；输出的 `production_admitted=false` 不能用作资金许可。Shadow 由 `run_shadow` 硬拒绝私有数据、执行及控制 socket 后才允许加载结构有效的诊断 Release；Real 的 Session 仍强制 `ModelRelease::admit()`。诊断过程中碰到 `OutsideSupport`、错误上界 Unknown 或传播失败，应记录真实反例而不是退回 Dense、使用固定报价或者在 Real 放松门禁。
 
-`--core-wal` 从真实 Core WAL 的最终状态生成 `joint.seed`/`seed_catalog`（与在线条件化和训练导出相同的观测特征；有活动订单或未决命令时拒绝，须重过滤）；`--execution-latency-seconds` 是实测部署延迟，写入计划的 Hawkes 方案。`joint.physical_hawkes` 为 null 时，`calibrate-release` 以交易所事件时钟（成交 T、深度 E）拟合物理时间 Hawkes 并绑定通知律的校准身份；单相位公开交付率由实测“接收−交易所时间”得出，私有交付保持 Θ 先验。生成器的 `minimum_review_seconds`（不小于实测的接收到决策回路时间）给出在线可选复核计划 δ = maximum_review_seconds/2^k 的下限，由 Bellman 最大化在其中选。订单数量由资本归一化：mandate 给 `sizing: {capital_product_atoms, protected_product_atoms}` 并留空 `order_lots`，`release-plan --core-wal` 在记录的官方 mark 下推出候选数量：q_min 为交易所最小合法量，q_max = min(交易所最大量, 最大持仓, C_base/初始保证金率可支撑的名义额)，候选为 q_min·2^k ≤ q_max，每个候选的 ρ = 名义额/C_base 记入计划。QVI 在这些候选中选，固定比例不被采用；候选只是优先生成器，其余整数手数未评估，不声称数量最优；q_min > q_max 时报 NoFeasibleOrder。统计资格的前瞻检验用 `exchange-offline compare-prequential --model 发布谱系学习日志 --baseline 基线谱系学习日志 --split-ns 留出起点 --alpha α`：两份日志须对同一批真实观测打分（基线谱系用 `replace_model_refiltered` 在同一段证据上重过滤）。按 Core 序列对齐 `prediction_scored` 记录，报告留出期累计对数似然比的运行最大值是否达到名义阈值 ln(1/α)。日志本身尚未验证 Ville 检验所需假设，因此不会据此拒绝基线。公开行情分数不给任何自身订单分量授予资格。T 后处置 g 用 `joint.generated_exit`（`dispose_seconds`、容量、`tail`）在生成的目录上自动产生：有在途命令时等回报，有报价单时并发全部撤单，之后用已识别的 reduceOnly IOC 平仓；`joint.exit` 与 `generated_exit` 只能给一个，手写模式编号的 `exit` 仅用于审计复现。输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
+`--core-wal` 从真实 Core WAL 的最终状态生成 `joint.seed`/`seed_catalog`（与在线条件化和训练导出相同的观测特征；有活动订单或未决命令时拒绝，须重过滤）；`--execution-latency-seconds` 是实测部署延迟，写入计划的 Hawkes 方案。`joint.physical_hawkes` 为 null 时，`calibrate-release` 以交易所事件时钟（成交 T、深度 E）拟合物理时间 Hawkes 并绑定通知律的校准身份；单相位公开交付率由实测“接收−交易所时间”得出，私有交付保持 Θ 先验。生成器的 `minimum_review_seconds`（不小于实测的接收到决策回路时间）给出在线可选复核计划 δ = maximum_review_seconds/2^k 的下限，由 Bellman 最大化在其中选。订单数量由资本归一化：mandate 给 `sizing: {capital_product_atoms, protected_product_atoms}` 并留空 `order_lots`，`release-plan --core-wal` 在记录的官方 mark 下推出候选数量：q_min 为交易所最小合法量，q_max = min(交易所最大量, 最大持仓, C_base/初始保证金率可支撑的名义额)，当前 `resolve_sizing` 保留闭区间 `[q_min,q_max]` 和有限个 Maker 种子，并记录种子的名义额/C_base。区间为空时返回 NoFeasibleOrder。发布目录另保留实际种子状态及已识别的 Reduce 数量。在线按实际价格过滤并交错评价目录内价量，目录外的整数手数缺发布转移律。
+
+统计资格的前瞻检验用 `exchange-offline compare-prequential --model 发布谱系学习日志 --baseline 基线谱系学习日志 --split-ns 留出起点 --alpha α`：两份日志须对同一批真实观测打分（基线谱系用 `replace_model_refiltered` 在同一段证据上重过滤）。按 Core 序列对齐 `prediction_scored` 记录，报告留出期累计对数似然比的运行最大值是否达到名义阈值 ln(1/α)。日志本身尚未验证 Ville 检验所需假设，因此不会据此拒绝基线。公开行情分数不给任何自身订单分量授予资格。T 后处置 g 用 `joint.generated_exit`（`dispose_seconds`、容量、`tail`）在生成的目录上自动产生：有在途命令时等回报，有报价单时并发全部撤单，之后用已识别的 reduceOnly IOC 平仓；`joint.exit` 与 `generated_exit` 只能给一个，手写模式编号的 `exit` 仅用于审计复现。输入必须符合当前严格 Rust schema；这里的 mandate 是评估/生成合同，不自动成为 Real 资金授权。Generator.joint 要有真实 causal posterior seed、独立的 physical_hawkes、通知 law、传播/容量合同、显式 exit/reduce。公开 receive-time Hawkes 拟合不能替代物理时间模型识别。公开队列/延迟先验不可冒充真实自身订单证据。
 
 训练导出使用 dataset v3：保留逐包 source/epoch/receive/apply/交易所时间语义、覆盖游标、本次真实观测字段，以及有容量限制的原始 JSON 内容表。CanonicalOnly 明确原始字面编码不可得；不能补写默认精度。每段初始 canonical 快照与真实来源时间独立于模型 `prior_time` 和首包新观测。需要模型先验的评分要求初值时刻与序列开始一致，不能把旧 seed 随分段平移。市场拟合只消费实际收到的字段；Mark/BBO 差值是各自最近收到值构成的异步信息坐标，其拟合不证明同步物理价格或连续观测密度已识别。
 
 可配置 order_lots、独立订单价格与层级支持等并不证明全合法动作覆盖；节点/容量不足不得缩成一手或删正概率 outcome。joint.reduce 仅在所声明 scope 下生成受限 IOC 减险 law；参数 provenance 不构成未来经济资格。旧 exit_ticks/failed_exit_probability/failed_exit_ticks 的诊断字段不构成 Joint 的终端 g。
 
-ActionEvidenceSummary 是诊断证据引用，不能授予新风险。真实留出评分、模型 SHA 或 build/verify 成功不能替代连续域、完整 action-conditioned 未来 law、路径风险和退出价值界。当前生成程序明确保留相关 Unknown，不能手工填零或放宽 ModelRelease::admit。
+发布准入核对模型输入、统计来源与固定处置合同；不要求在发布时预先证明将来每次决策的数值误差。在线候选仍须有实际后验误差界、同 `T/g` 续值、真实配对资格和独立路径风险资格。`paired_wealth_coverage` 报告两侧的实际核账现金、未尝试、未结清和保护接管，不签发 `ActionEvidenceSummary`。真实留出评分、模型 SHA 或 build/verify 成功均不授予新风险；禁止把缺失项填零。
 
 ## 5. 绝对 T/g 与资金委托
+
+当前状态版本为 90，连续提案重放版本为 65。含旧版本连续提案的 WAL 需由对应版本重放。跨版本迁移仍待验证。升级前保留原始 WAL 和匹配的二进制，并按对应版本完成未决命令和账户核账。
 
 RiskMandate.expires_ns 是绝对经营终点 T；数值 window/review 不会重新授予时间。普通 Maker 风险只允许在授权内；T 后按固定 g 撤单、核账和处置，资金/费用确认可晚于 T。
 
@@ -149,10 +157,16 @@ status.sock 只有读权限；control.sock 不对 Shadow 开放。status 也可�
 | Incident | 冻结事前/事后窗口、第一处分歧、模型/代码/规则/账户身份和 Unknown，不能虚构唯一因果根因 |
 | 性能目标 | Receive→Proposal P99.9≤5ms，Receive→Admitted Send P99.9≤10ms；当前未取得最新目标机达标证据 |
 
-最终人工验收记录实际 code/model/config/risk/schema SHA、主机/内核/CPU、时间、真实命令与结果、完整阶段 P50/P95/P99/P99.9、peak RSS、WAL/恢复/UNKNOWN 和保护证据。只执行设计 §14.3 所需确定性 Core/账务/协议不变量；不新增 CI、模拟交易所、策略 Backtest 或数值 Oracle。最新测试回报见 IMPLEMENTATION_STATUS；有限输入通过不能代替统计或真实经济结果。
+最终人工验收记录实际 code/model/config/risk/schema SHA、主机/内核/CPU、时间、真实命令与结果、完整阶段 P50/P95/P99/P99.9、peak RSS、WAL/恢复/UNKNOWN 和保护证据。执行与本次发布有关的确定性 Core、账务和协议不变量检查；不新增 CI、模拟交易所、策略 Backtest 或数值 Oracle。最新测试回报见 IMPLEMENTATION_STATUS；有限输入通过不能代替统计或真实经济结果。
 
-剩余部署阻塞必须如实记录：目标机当前没有构建工具链，旧 public Shadow 入站过载且无 ModelRelease；完整连续/统计/路径/一般 g 模型仍未知；真实账户未授权。解除其中一项不自动解除其他项。
+历史部署记录包含目标机缺少工具链、公共 Shadow 入站过载及缺少 ModelRelease。每次部署需重新核实目标机环境、同版模型的支持域及真实账户授权。
 
 ### 唯一的在线联合控制路径
 
 在线只有一条受支持的入口：以实时联合后验为根的 Rooted Sparse Window（`joint.rooted_window`，发布时必须存在）。Alpha continuation、Dense 网格值及其门控已从代码中删除，不再作为发布或运行模式存在。带 `continuation` 或 `value` 字段的旧 release JSON、带 `ContinuousEvidence` 记录的旧 Core WAL 不再能解析，需按当前 schema 重新生成 release、重新建立会话；有未结清的真实订单或 UNKNOWN 命令时不得这样做，必须先完成核账。
+
+## 同一发布的验收记录
+
+保存决策分母，并按经济等待、自身样本不足、模型域外、计算超时、授权拒绝及优先保护分别计数。关联当次可知水位、选中动作和基准、实际发送与核账结果。对于历史运行，使用该次代码、二进制、模型、费用和配置身份解释结果。
+
+上线校准版本时，重新检查当前订单、账本及已消费的风险额度。确认新联合核与 `T/g` 续值匹配，按因果前缀重过滤或验证后验迁移误差，记录激活及回滚身份。协议异常用无发送的真实消息重放复核，覆盖取消在途成交、重复与缺失通知、未知发送结果、快照断层、费用变化和有仓重启。经济报告单列真实订单覆盖、库存周期净财富、资本占用时间、强退成本和回撤。

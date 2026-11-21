@@ -112,31 +112,24 @@ pub struct JointGeneration {
     pub reduce: Option<ReduceGeneration>,
 }
 
-/// Authorized capital of the quantity domain, in money atoms. The base
-/// C_base = capital − protected; candidate sizes are q_min·2^k ≤ q_max with
-/// q_min the venue's legal minimum lots at the mark and q_max the least of
-/// the venue maximum, the mandate's inventory bound and the lots C_base can
-/// margin at the contract's initial-margin rate. The QVI chooses among
-/// them; ρ = notional / C_base is reported, never imposed. These sizes are
-/// a priority candidate generator (#182), not the full integer quantity
-/// domain: lots in [q_min, q_max] outside it (3, 5, 17, ...) are not
-/// evaluated, so quantity optimality is not claimed and their omitted-action
-/// value stays outside every reported bound.
+/// Capital and compact lot domain at the recorded reference mark.
+/// Actual price, inventory and margin are checked by Core at decision time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteSizing {
     pub capital_product_atoms: i128,
     pub protected_product_atoms: i128,
-    /// Filled by `release-plan`: (lots, ρ at the recorded mark) per size.
+    /// Retained release-plan output: (catalog candidate, reference notional / capital).
     #[serde(default)]
     pub resolved: Vec<(i64, f64)>,
-    /// The official mark (price atoms) the sizes were derived at.
     #[serde(default)]
     pub mark_price_atoms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_lot_range: Option<[i64; 2]>,
 }
 
-/// Derive every legal integer lot in the capital-constrained quantity domain
-/// at `mark_price_atoms`.
+/// Seed the finite execution catalog at integer subdivisions of the legal
+/// domain. The catalog is model support, not a claim of quantity optimality.
 pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
     let Some(sizing) = g.sizing.as_mut() else {
         return Ok(());
@@ -150,6 +143,7 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
         .filter(|b| *b > 0)
         .ok_or("NoFeasibleOrder: authorized capital does not exceed the protected amount")?;
     let contract = &g.contract;
+    contract.validate()?;
     let tick = contract.units().tick;
     let price = mark_price_atoms - mark_price_atoms % tick;
     let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? else {
@@ -176,27 +170,54 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
     }
     let maximum = i64::try_from(maximum).map_err(|_| "sizing overflow")?;
     let minimum = i64::try_from(minimum).map_err(|_| "sizing overflow")?;
-    let span = maximum
-        .checked_sub(minimum)
-        .and_then(|value| value.checked_add(1))
-        .ok_or("sizing quantity domain overflow")?;
-    let mut lots = Vec::new();
-    lots.try_reserve_exact(
-        usize::try_from(span).map_err(|_| "sizing quantity domain exceeds memory")?,
-    )
-    .map_err(|_| "sizing quantity domain allocation failed")?;
-    for q in minimum..=maximum {
-        lots.push(q);
+    const MAXIMUM_MAKER_SEEDS: usize = 5;
+    let model_max = maximum.min(Catalog::MAX_SUPPORTED_ORDER_LOTS);
+    let candidates: std::collections::BTreeSet<_> = if minimum <= model_max {
+        Catalog::maker_lot_seeds([minimum, model_max], MAXIMUM_MAKER_SEEDS)?
+            .into_iter().collect()
+    } else {
+        Default::default()
+    };
+
+    let mut catalog_lots = candidates.clone();
+    if let Some(joint) = &g.joint {
+        // The actual seed and independently identified reduce-only laws must
+        // remain representable even when their sizes are not Maker candidates.
+        for state in &joint.seed_catalog {
+            for (_, side) in &state.sides {
+                if let SideState::Order { total_lots, pending, .. } = side {
+                    catalog_lots.insert(*total_lots);
+                    if let OrderPending::Amend { new_total_lots, .. } = pending {
+                        catalog_lots.insert(*new_total_lots);
+                    }
+                }
+            }
+            for command in &state.commands {
+                match command.action {
+                    CatalogCommandAction::Post { lots, .. } | CatalogCommandAction::Reduce { lots, .. } => {
+                        catalog_lots.insert(lots);
+                    }
+                    CatalogCommandAction::Amend { total_lots, .. } => {
+                        catalog_lots.insert(total_lots);
+                    }
+                    CatalogCommandAction::Cancel { .. } => {}
+                }
+            }
+        }
+        if let Some(reduce) = &joint.reduce {
+            catalog_lots.extend(reduce.scopes.iter().map(|scope| scope.order_lots));
+        }
     }
-    sizing.resolved = lots
-        .iter()
-        .map(|q| {
-            let notional = contract.notional(price, q * lot)? as f64;
-            Ok((*q, notional / base as f64))
-        })
-        .collect::<Result<_>>()?;
+    if catalog_lots.is_empty() {
+        return Err("NoFeasibleModelOrder: legal Maker lots exceed released catalog capacity".into());
+    }
+    sizing.resolved = candidates.into_iter().map(|q| {
+        let quantity = q.checked_mul(lot).ok_or("sizing quantity overflow")?;
+        Ok((q, contract.notional(price, quantity)? as f64 / base as f64))
+    }).collect::<Result<_>>()?;
     sizing.mark_price_atoms = Some(price);
-    g.order_lots = lots;
+    sizing.reference_lot_range = Some([minimum, maximum]);
+    g.order_lots = catalog_lots.into_iter().collect();
     Ok(())
 }
 
@@ -925,6 +946,13 @@ pub struct ExecutionHypothesis {
     pub prior: f64,
 }
 impl Generator {
+    fn maker_lots(&self) -> Box<dyn Iterator<Item = &i64> + '_> {
+        match &self.sizing {
+            Some(sizing) => Box::new(sizing.resolved.iter().map(|(lots, _)| lots)),
+            None => Box::new(self.order_lots.iter()),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         let terminal_time =
             mm_core::joint::belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?;
@@ -1363,6 +1391,7 @@ fn seed_catalog(g: &Generator) -> Result<Catalog> {
     let catalog = Catalog {
         sides,
         order_lots: g.order_lots.clone(),
+        reference_maker_lot_range: g.sizing.as_ref().and_then(|sizing| sizing.reference_lot_range),
         minimum_inventory_lots: -g.maximum_inventory_lots,
         maximum_inventory_lots: g.maximum_inventory_lots,
         structured_modes: joint.seed_catalog.clone(),
@@ -1600,93 +1629,6 @@ fn bounded_push<T>(out: &mut Vec<T>, item: T, maximum: usize, kind: &str) -> Res
     out.push(item);
     Ok(())
 }
-/// All topological send orders and acknowledgement DAG extensions of an
-/// already supported command bundle. Required replacement dependencies remain
-/// present. This expands execution semantics, not calibrated price/size scope.
-/// Exhaustion rejects the build rather than returning a truncated action set.
-fn command_schedules(
-    commands: &[TemplateCommand],
-    maximum: usize,
-) -> Result<Vec<Vec<TemplateCommand>>> {
-    if maximum == 0 {
-        return Err("zero command schedule capacity".into());
-    }
-    for (index, command) in commands.iter().enumerate() {
-        if command
-            .after_ack
-            .iter()
-            .any(|dependency| *dependency >= index)
-        {
-            return Err("source command DAG is not topologically ordered".into());
-        }
-        if !command.wealth_links.is_empty() {
-            return Err("command schedule expansion must precede wealth-link compilation".into());
-        }
-    }
-    let mut orders: Vec<Vec<usize>> = vec![vec![]];
-    for _ in 0..commands.len() {
-        let mut next = Vec::new();
-        for order in &orders {
-            for index in 0..commands.len() {
-                if order.contains(&index)
-                    || !commands[index]
-                        .after_ack
-                        .iter()
-                        .all(|dependency| order.contains(dependency))
-                {
-                    continue;
-                }
-                let mut extended = order.clone();
-                extended.push(index);
-                bounded_push(&mut next, extended, maximum, "command permutation")?;
-            }
-        }
-        orders = next;
-    }
-    let mut result = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for order in orders {
-        let mut positions = vec![0; commands.len()];
-        for (position, original) in order.iter().enumerate() {
-            positions[*original] = position;
-        }
-        let mut permuted = Vec::new();
-        for original in &order {
-            let mut command = commands[*original].clone();
-            command.after_ack = command.after_ack.iter().map(|i| positions[*i]).collect();
-            command.after_ack.sort_unstable();
-            permuted.push(command);
-        }
-        let mut dags = vec![permuted];
-        for child in 0..commands.len() {
-            for parent in 0..child {
-                if dags[0][child].after_ack.contains(&parent) {
-                    continue;
-                }
-                let existing = dags.len();
-                if existing.checked_mul(2).is_none_or(|n| n > maximum) {
-                    return Err(
-                        "command dependency capacity exceeded; DAG domain not truncated".into(),
-                    );
-                }
-                for index in 0..existing {
-                    let mut extended = dags[index].clone();
-                    extended[child].after_ack.push(parent);
-                    extended[child].after_ack.sort_unstable();
-                    dags.push(extended);
-                }
-            }
-        }
-        for dag in dags {
-            let identity = fingerprint(&dag)?;
-            if seen.insert(identity) {
-                bounded_push(&mut result, dag, maximum, "command DAG")?;
-            }
-        }
-    }
-    Ok(result)
-}
-
 fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result<Vec<ActionDraft>> {
     let joint = g
         .joint
@@ -1718,7 +1660,9 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             })
             .collect::<Vec<_>>()
     };
-    let mut groups: Vec<Vec<Vec<TemplateCommand>>> = Vec::new();
+    let mut plans = Vec::new();
+    let mut quote_cancels = Vec::new();
+    let mut all_cancels = Vec::new();
     for side in [1, -1] {
         let orders = live(mode, side);
         for (rank, (_, state)) in orders.iter().enumerate() {
@@ -1733,9 +1677,11 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             };
             let slot = Slot { side, index: rank };
             let cancel = cmd(TemplateAction::Cancel { slot: slot.clone() });
-            let mut choices = vec![vec![], vec![cancel.clone()]];
+            all_cancels.push(cancel.clone());
+            let mut choices = vec![vec![cancel.clone()]];
             if !reduce_only {
-                for lots in &g.order_lots {
+                quote_cancels.push(cancel.clone());
+                for lots in g.maker_lots() {
                     for price in prices(side) {
                         if *lots > *filled_lots {
                             choices.push(vec![cmd(TemplateAction::Amend {
@@ -1766,7 +1712,7 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                 // A replacement can change side. The cancellation and new
                 // passive order share a genuine acknowledgement dependency;
                 // the existing catalog transports it as a waiting command.
-                for lots in &g.order_lots {
+                for lots in g.maker_lots() {
                     for price in prices(-side) {
                         let mut opposite = cmd(TemplateAction::Post {
                             side: -side,
@@ -1780,7 +1726,7 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                         choices.push(vec![cancel.clone(), opposite]);
                     }
                 }
-                for lots in &g.order_lots {
+                for lots in g.maker_lots() {
                     if *lots > *filled_lots {
                         choices.push(vec![cmd(TemplateAction::Amend {
                             slot: slot.clone(),
@@ -1814,13 +1760,13 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                     choices.push(vec![cancel.clone(), reduce_command]);
                 }
             }
-            groups.push(choices);
+            plans.extend(choices);
         }
-        for _ in orders.len()..g.levels {
-            let mut choices = vec![vec![]];
-            for lots in &g.order_lots {
+        if orders.len() < g.levels {
+            // One post always takes the next actual rank on its side.
+            for lots in g.maker_lots() {
                 for price in prices(side) {
-                    choices.push(vec![cmd(TemplateAction::Post {
+                    plans.push(vec![cmd(TemplateAction::Post {
                         side,
                         price,
                         lots: *lots,
@@ -1831,7 +1777,7 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                 for scope in reduce.scopes.iter().filter(|scope| {
                     scope.inventory_lots == mode.inventory_lots && scope.side == side
                 }) {
-                    choices.push(vec![cmd(TemplateAction::Reduce {
+                    plans.push(vec![cmd(TemplateAction::Reduce {
                         side,
                         lots: scope.order_lots,
                         price: Price {
@@ -1841,57 +1787,26 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                     })]);
                 }
             }
-            groups.push(choices);
         }
     }
-    let plan_capacity = joint.options.maximum_actions
-        .checked_add(1)
-        .ok_or("action capacity overflow")?;
-    let mut plans = vec![Vec::<TemplateCommand>::new()];
-    for choices in groups {
-        let mut next = Vec::new();
-        let mut seen_prefixes = std::collections::BTreeSet::new();
-        for prefix in &plans {
-            for choice in &choices {
-                if choice.len() > available - prefix.len() {
-                    continue;
-                }
-                let mut plan = prefix.clone();
-                let offset = plan.len();
-                plan.extend(choice.iter().cloned().map(|mut command| {
-                    for dependency in &mut command.after_ack {
-                        *dependency += offset;
-                    }
-                    command
-                }));
-                // Distinct vacant slots can generate the same concrete
-                // prefix. At this group index they have the same remaining
-                // choices, command budget and dependency offsets. Every
-                // continuation of either prefix is the same ordered DAG.
-                if seen_prefixes.insert(serde_json::to_vec(&plan).map_err(|e| e.to_string())?) {
-                    bounded_push(&mut next, plan, plan_capacity, "joint action enumeration")?;
-                }
-            }
-        }
-        plans = next;
-    }
-    let mut scheduled = Vec::new();
-    let mut schedule_ids = std::collections::BTreeSet::new();
-    for commands in plans.into_iter().filter(|commands| !commands.is_empty()) {
-        for commands in command_schedules(&commands, joint.options.maximum_actions)? {
-            if schedule_ids.insert(serde_json::to_vec(&commands).map_err(|e| e.to_string())?) {
-                bounded_push(
-                    &mut scheduled,
-                    commands,
-                    joint.options.maximum_actions,
-                    "joint scheduled action",
-                )?;
-            }
+    // Fixed g uses the largest executable passive cancellation prefix. Also
+    // retain the corresponding prefix including resting reduce-only orders.
+    for mut cancels in [quote_cancels, all_cancels] {
+        cancels.truncate(available);
+        if cancels.len() > 1 {
+            plans.push(cancels);
         }
     }
+    // Each candidate carries its actual dispatch order and explicit ACK
+    // dependencies. Independent command activation and receipt races remain
+    // on the physical graph, including every member of a cancel bundle.
     let mut out = Vec::new();
-    for commands in scheduled {
+    let mut seen = std::collections::BTreeSet::new();
+    for commands in plans.into_iter().filter(|commands| commands.len() <= available) {
         let key = fingerprint(&commands)?;
+        if !seen.insert(key.clone()) {
+            continue;
+        }
         let state = match catalog.after(mode, &commands) {
             Ok(state) => state,
             Err(error)
@@ -2107,8 +2022,7 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
                 continue;
             };
             for total_lots in g
-                .order_lots
-                .iter()
+                .maker_lots()
                 .copied()
                 .filter(|total| *total <= filled_lots)
             {
@@ -2155,7 +2069,7 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
                 after_ack: vec![],
             };
             let mut bundles = vec![vec![cancel.clone()]];
-            for lots in &g.order_lots {
+            for lots in g.maker_lots() {
                 bundles.push(vec![CatalogCommand {
                     action: CatalogCommandAction::Amend {
                         order: order.clone(),
@@ -2704,6 +2618,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         }
     }
     let lot = g.contract.units().lot;
+    seed.validate()?;
     let mut catalog = seed.clone();
     catalog.structured_modes.clear();
     let mut modes = Vec::new();
@@ -2716,15 +2631,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         lot: i64,
         maximum: usize,
     ) -> Result<usize> {
-        let single = Catalog {
-            sides: catalog.sides.clone(),
-            order_lots: catalog.order_lots.clone(),
-            minimum_inventory_lots: catalog.minimum_inventory_lots,
-            maximum_inventory_lots: catalog.maximum_inventory_lots,
-            structured_modes: vec![state.clone()],
-            derived: Default::default(),
-        };
-        let mode = single.modes(lot)?.remove(0);
+        let mode = catalog.derive_mode(lot, &state)?;
         if let Some(id) = ids.get(&mode.signature) {
             return Ok(*id);
         }
@@ -3423,7 +3330,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                     {
                         return Err("disposal g would run past the next funding settlement".into());
                     }
-                    Some(exit.clone())
+                    let mut exit = exit.clone();
+                    if let Some(tail) = &mut exit.tail {
+                        tail.first_unmodeled_funding_ns = Some(g.next_funding_ns);
+                    }
+                    Some(exit)
                 }
                 (None, Some(generated)) => {
                     let dispose_until = end + generated.dispose_seconds;
@@ -3451,7 +3362,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                             end: dispose_until,
                             ..generated.options.clone()
                         },
-                        tail: generated.tail.clone(),
+                        tail: generated.tail.clone().map(|mut tail| {
+                            tail.first_unmodeled_funding_ns = Some(g.next_funding_ns);
+                            tail
+                        }),
                     })
                 }
                 _ => return Err("exactly one of joint.exit and joint.generated_exit".into()),
@@ -3475,12 +3389,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
         feature_version: format!(
-            "builder-v16:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
+            "builder-v17:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
             2 * g.levels,
             g.maximum_commands,
             g.imbalance_levels
         ),
-        observation_version: "builder-v16:source-receipts+command-dag+physical-priority".into(),
+        observation_version: "builder-v17:source-receipts+command-dag+physical-priority".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -4103,7 +4017,7 @@ pub fn calibrate(
         "joint public/private notification law: explicit physical-time calibration, pending physical inventory, notification phases and partial quantities feed one joint posterior and fixed-T value kernel; public/private deliveries condition the same physical event and never repeat its wealth. Source identities and correlation survive WAL. Declared phase parameters are not statistical evidence; finite branch-dependent covariance and received-atom likelihood share the same positive operator; continuous observation density, continuation-domain approximation and certified total errors remain NotVerified".to_string(),
         "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
         "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; every reachable concurrent-order inventory requires an explicit IOC scope, and unidentified private batch laws remain unsupported".to_string(),
-        "funding: the authorization and its disposal after T end before the venue's next funding settlement (next_funding_ns), so no funding cash flow is inside the problem".to_string(),
+        "funding: the finite mandate and disposal window precede next_funding_ns. Stationary disposal waits with exposure at that settlement require a funding continuation".to_string(),
     ];
     // Hawkes of aggressor trades: the generator's one fixed plan, with the
     // deployment latency the release plan declared.
@@ -4554,7 +4468,7 @@ pub fn calibrate(
     };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     report.calibration_version = format!(
-        "builder-v16:dataset={}:plan={}:report={}",
+        "builder-v17:dataset={}:plan={}:report={}",
         &dataset_sha256[..16],
         &report.plan_sha256[..16],
         &report_sha256[..16]

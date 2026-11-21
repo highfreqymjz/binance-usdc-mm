@@ -51,26 +51,57 @@ pub(super) fn leaf(
     let interval = if time < artifact.joint.options.end {
         match residual::operating_continuation(artifact, time, state) {
             Ok(Some(envelope)) => Some(envelope),
-            Ok(None) => flat_flow_envelope(policy, state, PolicyClass::All, None)?.map(|v| v.value),
+            Ok(None) => flat_flow_envelope(policy, state, PolicyClass::All, None, false)?.map(|v| v.value),
             Err(reason) if qvi::compute_deadline(&reason) => {
                 // The structural bound does not enumerate the finite graph.
                 // Preserve the deadline when this independent proof also fails.
                 Some(
-                    flat_flow_envelope(policy, state, PolicyClass::All, None)?
+                    flat_flow_envelope(policy, state, PolicyClass::All, None, false)?
                         .ok_or(reason)?
                         .value,
                 )
             }
             Err(reason) => return Err(reason),
         }
-    } else if policy.resolved(state)? {
-        return Ok(Some(policy.terminal(time, state)?));
-    } else if policy.contract.tail.is_some() {
-        policy.finite_disposal_value(state)?
     } else {
-        None
+        return disposal_leaf(policy, time, state);
     };
     Ok(interval.and_then(|bound| window::enclosed_leaf(bound.lower, bound.upper)))
+}
+
+/// Same fixed disposal law with its current physical inventory, outstanding
+/// generations and latent fills. A pre-T numerical cut cannot claim g early.
+pub(super) fn disposal_leaf(
+    policy: &JointExitPolicy<'_>,
+    time: f64,
+    state: &JointPosterior,
+) -> Result<Option<qvi::SparseTerminal>> {
+    if time < policy.artifact.joint.options.end {
+        return Ok(None);
+    }
+    policy.validate_state(time, state)?;
+    if policy.resolved(state)? {
+        return Ok(Some(policy.terminal(time, state)?));
+    }
+    if policy.contract.tail.is_none() {
+        return Ok(None);
+    }
+    Ok(policy.finite_disposal_value(state)?
+        .and_then(|bound| window::enclosed_leaf(bound.lower, bound.upper)))
+}
+
+/// A flat cut in the frozen no-new-risk continuation can be closed before T
+/// if every reachable flow preserves wealth pathwise and g has no claim to
+/// settle. This bounds the forecast value only, including the represented
+/// transitions, and does not establish risk or account authority.
+pub(super) fn paired_flat_leaf(
+    policy: &JointExitPolicy<'_>,
+    state: &JointPosterior,
+) -> Result<Option<qvi::SparseTerminal>> {
+    let envelope = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None, false)?;
+    Ok(envelope.filter(|bound| bound.wealth_is_pathwise_constant).map(|_| {
+        qvi::SparseTerminal { value: 0.0, error: Some(0.0) }
+    }))
 }
 
 /// Check the authoritative side of a command-free policy closure. A flat
@@ -107,14 +138,14 @@ pub(super) struct FlatFlowEnvelope {
     /// Every reachable mode is command-free and every held flow remains
     /// defined after any observation, even before the scheduler can react.
     pub(super) covers_live_wait: bool,
-    uses_filtered_measure: bool,
+    pub(super) filtered_bellman: Option<qvi::FilteredBellmanBounds>,
     pub(super) wealth_is_pathwise_constant: bool,
 }
 
 pub(super) fn flat_evidence(envelope: Option<&FlatFlowEnvelope>) -> &'static str {
     match envelope {
-        Some(bound) if bound.uses_filtered_measure => {
-            "flat value bound applies uniformly to the complete conditioned FSP support; no nominal posterior weights or historical wealth enter the bound"
+        Some(bound) if bound.filtered_bellman.is_some() => {
+            "flat incremental value covers the complete conditioned FSP support; the separate net wealth bound integrates retained and omitted accrued wealth against the same evidence"
         }
         Some(_) => "flat value bound uses the exact-operator support route",
         None => "flat value bound is unknown",
@@ -131,27 +162,32 @@ pub(super) fn flat_policy_bounds(
         return Ok(None);
     }
     policy.validate_state(state.time, state)?;
-    if core.check_joint_support_for_control().is_ok() {
-        return flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None);
+    if core.check_exact_joint_support().is_ok() {
+        return flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None, false);
     }
-    let Some(record) = &core.continuous_likelihood else {
+    let Some((record, proof)) = super::conditioned_control_measure(core, state, &policy.kernel)?
+    else {
         return Ok(None);
     };
-    let error = &record.operator_error;
-    let Some(proof) = &error.filtered_fsp else {
-        return Ok(None);
-    };
-    // The retained measure, not the nominal mixture, establishes which
-    // physical states must satisfy the continuation inequalities.
-    if record.time != state.time
-        || error.kernel_version.as_deref() != Some(policy.kernel.version()?.as_str())
-        || proof.continuation_anchor.as_deref()
-            != Some(super::controller::fingerprint(state)?.as_str())
-        || proof.omitted_weight.upper != 0.0
-    {
-        return Ok(None);
+    let may_escape = proof.omitted_weight.upper > 0.0;
+    if may_escape {
+        // A moment of *past* wealth is not an exit/continuation bound. Only
+        // allow an omitted continuation here if the complete execution support
+        // is flat and a nonnegative slot moment proves no omitted financial packet.
+        // The all-coordinate existence proof below is also essential.
+        let Some(commands) = &proof.command_support else {
+            return Ok(None);
+        };
+        commands.validate(policy.kernel.law)?;
+        if commands.possible_modes().is_empty() || proof.omitted_delivery_slots != Some(0.0) {
+            return Ok(None);
+        }
+        for &mode in commands.possible_modes() {
+            if !policy.flat_mode(mode)? {
+                return Ok(None);
+            }
+        }
     }
-    error.validate()?;
     let retained = proof
         .retained
         .iter()
@@ -165,7 +201,30 @@ pub(super) fn flat_policy_bounds(
     let mut support = state.clone();
     // Only a support witness. Its dummy masses must not enter a moment.
     support.branches = retained.into();
-    flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, Some(&support))
+    let Some(mut bound) = flat_flow_envelope(
+        policy,
+        state,
+        PolicyClass::NoNewRisk,
+        Some(&support),
+        may_escape,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(final_wealth) = proof
+        .conditional_value_bound(may_escape.then_some(bound.value), |_| Ok(Some(bound.value)))?
+    else {
+        return Ok(None);
+    };
+    bound.filtered_bellman = Some(qvi::FilteredBellmanBounds {
+        record_hash: super::controller::fingerprint(record)?,
+        measure: proof.bellman_budget(state)?,
+        incremental_value: bound.value,
+        final_wealth,
+        modeled_candidates: Default::default(),
+        modeled_baseline_difference: None,
+    });
+    Ok(Some(bound))
 }
 
 /// Compensate only ordinary intensity rows. Enabled-mark guards may thin a
@@ -246,6 +305,7 @@ fn flat_flow_envelope(
     state: &JointPosterior,
     class: PolicyClass,
     filtered_support: Option<&JointPosterior>,
+    require_global_existence: bool,
 ) -> Result<Option<FlatFlowEnvelope>> {
     if !policy.resolved(state)? {
         return Ok(None);
@@ -348,6 +408,9 @@ fn flat_flow_envelope(
     let value = if bounded_rewards {
         // Reward-free events also require global existence. Both value
         // branches check the complete flow closure through the fixed T.
+        if require_global_existence && !kernel.nonexplosive_from(None, &visited)? {
+            return Ok(None);
+        }
         if !kernel.nonexplosive_flow_closure(state, &visited)? {
             return Ok(None);
         }
@@ -372,7 +435,7 @@ fn flat_flow_envelope(
     Ok(Some(FlatFlowEnvelope {
         value,
         covers_live_wait,
-        uses_filtered_measure: filtered_support.is_some(),
+        filtered_bellman: None,
         wealth_is_pathwise_constant,
     }))
 }
@@ -442,8 +505,8 @@ pub(super) fn flat_path_risk_bound(
             PathRiskStatus::Unknown => None,
         })
     };
-    if core.check_joint_support_for_control().is_ok() {
-        let Some(envelope) = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None)?
+    if core.check_exact_joint_support().is_ok() {
+        let Some(envelope) = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None, false)?
         else {
             return Ok(None);
         };
@@ -474,21 +537,9 @@ pub(super) fn flat_path_risk_bound(
         probability.validate()?;
         return Ok(Some(probability));
     }
-    let Some(record) = &core.continuous_likelihood else {
+    let Some((_, proof)) = super::conditioned_control_measure(core, state, &policy.kernel)? else {
         return Ok(None);
     };
-    let error = &record.operator_error;
-    let Some(proof) = &error.filtered_fsp else {
-        return Ok(None);
-    };
-    if record.time != state.time
-        || error.kernel_version.as_deref() != Some(policy.kernel.version()?.as_str())
-        || proof.continuation_anchor.as_deref()
-            != Some(super::controller::fingerprint(state)?.as_str())
-    {
-        return Ok(None);
-    }
-    error.validate()?;
     let mut support = state.clone();
     support.branches = proof
         .retained
@@ -501,7 +552,8 @@ pub(super) fn flat_path_risk_bound(
     if support.branches.is_empty() {
         return Ok(None);
     }
-    let Some(envelope) = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, Some(&support))?
+    let Some(envelope) =
+        flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, Some(&support), false)?
     else {
         return Ok(None);
     };
@@ -512,4 +564,126 @@ pub(super) fn flat_path_risk_bound(
     // conditional integrator charges their entire mass once as possible hits.
     proof
         .conditional_path_risk_bound(|cell| branch_risk(&cell.clone().into_branch(1.0, state.time)))
+}
+
+/// Bound already incurred physical breaches at the causal posterior. A
+/// positive lower bound survives every subsequent policy. A clear prefix
+/// supplies no bound on the future and cannot qualify a Maker action.
+pub(super) fn verified_prefix_path_risk(
+    kernel: &super::JointKernel<'_>,
+    state: &JointPosterior,
+    record: &crate::engine::LikelihoodRecord,
+    kernel_version: &str,
+    endpoint: &str,
+) -> Result<Option<Interval>> {
+    use crate::risk::PathRiskStatus;
+    let Some(contract) = &kernel.law.path_risk else { return Ok(None) };
+    if record.time != state.time {
+        return Ok(None);
+    }
+    if let Some(proof) = record.operator_error.conditioned_measure(kernel_version, endpoint)? {
+        return proof.conditional_path_risk_bound(|cell| {
+            let unknown = Interval { lower: 0.0, upper: 1.0 };
+            let Some(risk) = &cell.path_risk else { return Ok(Some(unknown)) };
+            risk.validate(contract)?;
+            let quantity = super::super::belief_qvi::path_risk::quantity(kernel.law, cell.state.mode)?;
+            if risk.at_seconds != state.time || risk.quantity_atoms != quantity {
+                return Ok(Some(unknown));
+            }
+            Ok(Some(match risk.status() {
+                PathRiskStatus::Clear => Interval::point(0.0),
+                PathRiskStatus::Hit => Interval::point(1.0),
+                PathRiskStatus::Unknown => unknown,
+            }))
+        });
+    }
+    if record.support_projection.is_none()
+        && record.operator_error.exact_for_unbudgeted_control(kernel_version)
+    {
+        return represented_risk(kernel.law, state.time, state.branches.iter(), true);
+    }
+    Ok(None)
+}
+
+/// The absorbing hit indicator on the represented atoms. At an unexpanded
+/// suffix even a clear prefix can still hit. Missing physical history carries
+/// its whole possible mass, without drawing a new risk path or dropping it.
+pub(super) fn inventory_path_risk(
+    law: &super::super::belief_qvi::JointLaw,
+    posterior: &JointPosterior,
+    resolved_after_t: bool,
+) -> Result<Option<Interval>> {
+    represented_risk(
+        law,
+        posterior.time,
+        posterior.branches.iter(),
+        resolved_after_t,
+    )
+}
+
+pub(super) fn represented_risk<'a>(
+    law: &super::super::belief_qvi::JointLaw,
+    time: f64,
+    branches: impl Iterator<Item = &'a super::super::belief_qvi::JointBranch>,
+    prefix_only: bool,
+) -> Result<Option<Interval>> {
+    Ok(represented_boundary_risk(law, time, branches, prefix_only, None)?.0)
+}
+
+/// Project one absorbing indicator without treating other boundaries as hits.
+/// `uncertain` tracks actual unknown path mass separately from interval rounding.
+pub(super) fn represented_boundary_risk<'a>(
+    law: &super::super::belief_qvi::JointLaw,
+    time: f64,
+    branches: impl Iterator<Item = &'a super::super::belief_qvi::JointBranch>,
+    prefix_only: bool,
+    boundary: Option<crate::risk::PathRiskBoundary>,
+) -> Result<(Option<Interval>, bool)> {
+    use crate::risk::PathRiskStatus;
+    let Some(contract) = &law.path_risk else {
+        return Ok((None, true));
+    };
+    let mut mass = Interval::point(0.0);
+    let mut hits = mass;
+    let mut uncertain = false;
+    for branch in branches {
+        let event = if let Some(risk) = &branch.path_risk {
+            risk.validate(contract)?;
+            if risk.at_seconds != time
+                || risk.quantity_atoms
+                    != super::super::belief_qvi::path_risk::quantity(law, branch.state.mode)?
+            {
+                return Ok((None, true));
+            }
+            let status = if let Some(boundary) = boundary {
+                let mut projected = risk.clone();
+                projected.first_hits.retain(|hit| hit.boundary == boundary);
+                projected.status()
+            } else {
+                risk.status()
+            };
+            match status {
+                PathRiskStatus::Hit => Interval::point(1.0),
+                PathRiskStatus::Clear if prefix_only => Interval::point(0.0),
+                _ => Interval {
+                    lower: 0.0,
+                    upper: 1.0,
+                },
+            }
+        } else {
+            Interval {
+                lower: 0.0,
+                upper: 1.0,
+            }
+        };
+        uncertain |= event.lower != event.upper;
+        let weight = Interval::point(branch.mass);
+        mass = mass.add(weight)?;
+        hits = hits.add(weight.mul(event)?)?;
+    }
+    let p = hits.div_positive(mass)?;
+    Ok((Some(Interval {
+        lower: p.lower.max(0.0),
+        upper: p.upper.min(1.0),
+    }), uncertain))
 }

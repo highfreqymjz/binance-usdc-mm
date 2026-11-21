@@ -11,7 +11,8 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v5-counted-receipts";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v6-stopped-mark";
+mod mark_gain;
 
 /// Expected holding time up to the first jump or the requested review,
 /// whichever occurs first. The residual consumer uses the same row for the
@@ -87,6 +88,11 @@ pub struct MarkedPacketDensity {
     /// selected packet reset, in money units times density.
     #[serde(deserialize_with = "crate::joint::qvi::required_report_option")]
     pub accrued_wealth_density: Option<Interval>,
+    /// Same cumulative functional except that the continuous inventory-mark
+    /// integral stops at the first nonpositive mark. All other legs are those
+    /// of K. Not the value of a liquidation policy at that boundary.
+    #[serde(deserialize_with = "crate::joint::qvi::required_report_option")]
+    pub accrued_with_stopped_mark_density: Option<Interval>,
 }
 
 impl MarkedPacketDensity {
@@ -111,8 +117,8 @@ impl MarkedPacketDensity {
             lower: 0.0,
             upper: self.unresolved_upper_per_second,
         };
-        let event = yes.add(tail)?.div_positive(self.per_second)?;
-        let complement = Interval::point(1.0).sub(no.add(tail)?.div_positive(self.per_second)?)?;
+        let event = conditional_subevent(yes.add(tail)?, self.per_second)?;
+        let complement = Interval::point(1.0).sub(conditional_subevent(no.add(tail)?, self.per_second)?)?;
         intersect_probability(Interval {
             lower: event.lower.max(complement.lower),
             upper: event.upper.min(complement.upper),
@@ -126,6 +132,9 @@ impl MarkedPacketDensity {
             moment.validate()?;
         }
         if let Some(moment) = self.accrued_wealth_density {
+            moment.validate()?;
+        }
+        if let Some(moment) = self.accrued_with_stopped_mark_density {
             moment.validate()?;
         }
         if self
@@ -167,6 +176,8 @@ struct PacketPartition {
     unresolved: f64,
     jump_wealth_density: Option<Interval>,
     pre_wealth: Option<Interval>,
+    full_mark: Option<Interval>,
+    stopped_mark: Option<Interval>,
     activity: Option<Interval>,
 }
 impl Default for PacketPartition {
@@ -176,6 +187,8 @@ impl Default for PacketPartition {
             unresolved: 0.0,
             jump_wealth_density: Some(Interval::point(0.0)),
             pre_wealth: Some(Interval::point(0.0)),
+            full_mark: Some(Interval::point(0.0)),
+            stopped_mark: Some(Interval::point(0.0)),
             activity: Some(Interval::point(0.0)),
         }
     }
@@ -211,6 +224,11 @@ impl PacketPartition {
         duration_seconds: Interval,
         per_second: Interval,
     ) -> Result<MarkedPacketDensity> {
+        let base = self
+            .pre_wealth
+            .zip(self.jump_wealth_density)
+            .and_then(|(a, b)| a.add(b).ok());
+        let total = |mark| base.and_then(|v| v.add(mark?).ok());
         let d = MarkedPacketDensity {
             packet: packet.identity().ok_or("missing receipt identity")?.clone(),
             label: label.into(),
@@ -225,15 +243,32 @@ impl PacketPartition {
             unresolved_upper_per_second: self.unresolved,
             jump_wealth_density: self.jump_wealth_density,
             pre_receipt_activity_upper_per_second: self.activity.map(|v| v.upper),
-            accrued_wealth_density: self
-                .pre_wealth
-                .zip(self.jump_wealth_density)
-                .and_then(|(a, b)| a.add(b).ok()),
+            accrued_wealth_density: total(self.full_mark),
+            accrued_with_stopped_mark_density: total(self.stopped_mark),
         };
         d.validate()?;
         Ok(d)
     }
 }
+// A subevent density is at most its evidence density. Apply this constraint
+// before division so an uninformative upper ratio cannot overflow.
+pub(super) fn conditional_subevent(hit: Interval, evidence: Interval) -> Result<Interval> {
+    hit.validate()?;
+    evidence.validate()?;
+    if hit.upper < 0.0 || evidence.lower <= 0.0 || hit.lower > evidence.upper {
+        return Err("inconsistent subevent or evidence interval".into());
+    }
+    let ratio = |a, b| Interval::point(a).div_positive(Interval::point(b));
+    intersect_probability(Interval {
+        lower: ratio(hit.lower.max(0.0), evidence.upper)?.lower,
+        upper: if hit.upper >= evidence.lower {
+            1.0
+        } else {
+            ratio(hit.upper, evidence.lower)?.upper
+        },
+    })
+}
+
 impl MarkedBoundaryEvidence {
     pub fn conditional_probability(&self) -> Result<Interval> {
         let hit = self.hit_and_receipt_density;
@@ -246,18 +281,45 @@ impl MarkedBoundaryEvidence {
                 .knots
                 .last()
                 .is_none_or(|(s, _)| *s >= self.duration_seconds.lower)
-            || hit.lower < 0.0
-            || evidence.lower <= 0.0
-            || hit.lower > evidence.upper
         {
             return Err("marked boundary lacks consistent positive density evidence".into());
         }
-        let mut p = intersect_probability(hit.div_positive(evidence)?)?;
+        let mut p = conditional_subevent(hit, evidence)?;
         if let Some((_, last)) = self.hit_by_given_receipt.knots.last() {
             p.lower = p.lower.max(last.lower);
         }
         p.validate()?;
         Ok(p)
+    }
+}
+
+/// Forward probability of at least one receipt on a single propagation leg.
+/// The duration interval encloses conversion of the canonical elapsed time.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardReceiptProbability {
+    /// Fingerprint of the input posterior and any retained FSP enclosure.
+    pub prior_fingerprint: String,
+    pub flow: String,
+    pub origin_seconds: f64,
+    pub duration_seconds: Interval,
+    pub probability: Interval,
+}
+
+impl ForwardReceiptProbability {
+    pub(super) fn validate(&self) -> Result<()> {
+        self.duration_seconds.validate()?;
+        self.probability.validate()?;
+        if self.prior_fingerprint.is_empty()
+            || self.flow.is_empty()
+            || !self.origin_seconds.is_finite()
+            || self.duration_seconds.lower < 0.0
+            || self.probability.lower < 0.0
+            || self.probability.upper > 1.0
+        {
+            return Err("invalid forward first-receipt probability or time".into());
+        }
+        Ok(())
     }
 }
 
@@ -734,10 +796,9 @@ impl JointKernel<'_> {
         if receipt_density.lower <= 0.0 {
             return Err("marked boundary lacks a positive evidence density lower bound".into());
         }
-        let mut upper =
-            intersect_probability(hit_and_receipt_density.div_positive(receipt_density)?)?.upper;
+        let mut upper = conditional_subevent(hit_and_receipt_density, receipt_density)?.upper;
         for (_, density) in knots.iter_mut().rev() {
-            *density = intersect_probability(density.div_positive(receipt_density)?)?;
+            *density = conditional_subevent(*density, receipt_density)?;
             upper = upper.min(density.upper);
             density.upper = upper;
         }
@@ -796,6 +857,8 @@ impl JointKernel<'_> {
         let slot_birth_rate = std::cell::OnceCell::new();
         let unseen_jump = std::cell::OnceCell::new();
         let global_activity = std::cell::OnceCell::new();
+        let global_mark = std::cell::OnceCell::new();
+        let max_slot_burst = std::cell::OnceCell::new();
         let slot_growth = std::cell::OnceCell::new();
         let mut mixture = zero;
         let mut silence_sum = zero;
@@ -1003,30 +1066,51 @@ impl JointKernel<'_> {
                     }
                     Ok((hidden, receipt, selected_rate))
                 };
-                // Integrate pathwise bounds for the two competing intensities;
-                // the marked density uses an instantaneous rate on the LAST panel,
-                // not the average rate. No independence of price and hazards.
-                let mid = 0.5 * duration.lower;
-                let (hidden_integral, receipt_integral, mut selected_rate) =
-                    if self.propagation.maximum_steps >= 2
-                        && mid > 0.0
-                        && mid < duration.lower
-                        && start != end
-                    {
-                        let middle = endpoint(mid)?;
-                        let (h0, r0, _) = rates(&hull(&start, &middle), None)?;
-                        let (h1, r1, selected) = rates(&hull(&middle, &end), Some(&mut row))?;
-                        let left = Interval::point(mid);
-                        let right = duration.sub(left)?;
-                        (
-                            h0.mul(left)?.add(h1.mul(right)?)?,
-                            r0.mul(left)?.add(r1.mul(right)?)?,
-                            selected,
-                        )
+                // Survival integrates the whole path. The reset and selected
+                // intensity only see endpoints in the receipt's clock interval.
+                let panels = if start == end || duration.lower == 0.0 {
+                    1
+                } else {
+                    ((dt / self.propagation.maximum_step).ceil() as usize)
+                        .max(2)
+                        .min(self.propagation.maximum_steps.max(1))
+                };
+                let mut hidden_integral = zero;
+                let mut receipt_integral = zero;
+                let mut left = 0.0;
+                let mut previous = start.clone();
+                for k in 1..panels {
+                    let right = duration.lower * (k as f64 / panels as f64);
+                    if right <= left || right >= duration.lower {
+                        break;
+                    }
+                    let next = endpoint(right)?;
+                    let (h, r, _) = rates(&hull(&previous, &next), None)?;
+                    let width = Interval::point(right).sub(Interval::point(left))?;
+                    hidden_integral = hidden_integral.add(h.mul(width)?)?;
+                    receipt_integral = receipt_integral.add(r.mul(width)?)?;
+                    previous = next;
+                    left = right;
+                }
+                // The last panel includes the entire receive-clock rounding interval.
+                let (h, r, _) = rates(&hull(&previous, &end), None)?;
+                let remaining = duration.sub(Interval::point(left))?;
+                hidden_integral = hidden_integral.add(h.mul(remaining)?)?;
+                receipt_integral = receipt_integral.add(r.mul(remaining)?)?;
+                let mut selected_rate = if matches!(mark_weight, Some(ReceiptWeight::Immediate { .. })) {
+                    let rounded;
+                    let receipt_tube = if duration.lower == dt {
+                        &end
+                    } else if duration.lower == 0.0 {
+                        &tube
                     } else {
-                        let (h, r, selected) = rates(&tube, Some(&mut row))?;
-                        (h.mul(duration)?, r.mul(duration)?, selected)
+                        rounded = hull(&endpoint(duration.lower)?, &end);
+                        &rounded
                     };
+                    rates(receipt_tube, Some(&mut row))?.2
+                } else {
+                    zero
+                };
                 let mut quiet = stopped_clock(hidden_integral.add(receipt_integral)?, 1.0)?.0;
                 let z = if point.unnotified.is_empty() {
                     one
@@ -1180,21 +1264,37 @@ impl JointKernel<'_> {
                                 .mul(Interval::point(mark.tick_lot_value))
                                 .ok()
                             };
-                            add_weighted_moment(&mut destination.pre_wealth, w, move_wealth());
+                            let full = move_wealth();
+                            add_weighted_moment(&mut destination.full_mark, w, full);
+                            if full.is_some() || w.upper == 0.0 {
+                                add_weighted_moment(&mut destination.stopped_mark, w, full);
+                            } else {
+                                let stopped = mark_gain::Rates::local(
+                                    f,
+                                    mark,
+                                    inventory,
+                                    &tube,
+                                    &gaussian_axes,
+                                )
+                                .and_then(|r| r.weighted(dt, quiet_weight, evidence));
+                                add_weighted_moment(&mut destination.stopped_mark, mass, stopped);
+                            }
                         }
                     } else if packet_mass.upper > 0.0 {
-                        let activity = (|| -> Option<Interval> {
-                            let amount = (*global_activity.get_or_init(|| {
-                                let modes = (0..self.model.modes.len()).collect();
-                                self.nonexplosive_flow_closure(prior, &modes)
-                                    .ok()?
-                                    .then_some(())?;
-                                self.global_abs_reward_rate(flow)?.mul(duration).ok()
-                            }))?;
-                            if amount.upper == 0.0 {
-                                return Some(zero);
-                            }
-                            let cap = match weight {
+                        let (regular, amount) = *global_activity.get_or_init(|| {
+                            let modes = (0..self.model.modes.len()).collect();
+                            let regular = self
+                                .nonexplosive_flow_closure(prior, &modes)
+                                .unwrap_or(false);
+                            (
+                                regular,
+                                regular
+                                    .then(|| self.global_abs_reward_rate(flow)?.mul(duration).ok())
+                                    .flatten(),
+                            )
+                        });
+                        let cap = (|| {
+                            Some(match weight {
                                 ReceiptWeight::Immediate { global_cap, .. } => {
                                     Interval::point((*global_cap)?)
                                 }
@@ -1213,9 +1313,30 @@ impl JointKernel<'_> {
                                     .mul(Interval::point(*slot_cap))
                                     .ok()?
                                 }
-                            };
-                            amount.mul(cap).ok()
+                            })
                         })();
+                        let burst = || *max_slot_burst.get_or_init(|| {
+                            self.law.events.iter().filter(|e| e.flow == flow)
+                                .try_fold(0usize, |n, e| Some(n.max(e.delivery_slot_births()?)))
+                        });
+                        let activity = amount.and_then(|v| {
+                            if v.upper == 0.0 {
+                                Some(zero)
+                            } else if cap.is_none() && let ReceiptWeight::Delivery { slot_cap, .. } = weight {
+                                // A = accumulated absolute cash variation; J = slot births.
+                                // With compensator caps R, B and jump size <= k for J,
+                                // d(JA) = J_- dA + A_- dJ + d[J,A] gives
+                                // E[JA] <= BR t^2 + k R t. No independent-fill assumption.
+                                let births = (*slot_birth_rate.get_or_init(|| self.global_delivery_slot_birth_rate(flow)))?
+                                    .mul(duration).ok()?;
+                                let initial = crate::risk::integer_interval(point.delivery_slot_ceiling()? as i128);
+                                let k = crate::risk::integer_interval(burst()? as i128);
+                                initial.add(k).ok()?.add(births).ok()?.mul(v).ok()?
+                                    .mul(Interval::point(*slot_cap)).ok()
+                            } else {
+                                v.mul(cap?).ok()
+                            }
+                        });
                         add_weighted_moment(&mut destination.activity, mass, activity);
                         // The compensator covers the whole stopped leg; do NOT
                         // multiply it by the chance of a hidden jump again.
@@ -1224,11 +1345,34 @@ impl JointKernel<'_> {
                         add_weighted_moment(
                             &mut destination.pre_wealth,
                             mass,
-                            activity.filter(|_| whole).map(|v| Interval {
+                            activity.map(|v| Interval {
                                 lower: -v.upper,
                                 upper: v.upper,
                             }),
                         );
+                        if !whole {
+                            destination.full_mark = None;
+                            let stopped = (|| {
+                                regular.then_some(())?;
+                                let mark = self.mark_wealth?;
+                                let rates = (*global_mark
+                                    .get_or_init(|| mark_gain::Rates::global(self, flow, mark)))?;
+                                if cap.is_none() && let ReceiptWeight::Delivery { slot_cap, .. } = weight {
+                                    return rates.weighted_delivery(dt, point.delivery_slot_ceiling()?, burst()?,
+                                        (*slot_birth_rate.get_or_init(|| self.global_delivery_slot_birth_rate(flow)))?,
+                                        *slot_cap, evidence);
+                                }
+                                rates.weighted(
+                                    dt,
+                                    Interval {
+                                        lower: 0.0,
+                                        upper: cap?.upper,
+                                    },
+                                    evidence,
+                                )
+                            })();
+                            add_weighted_moment(&mut destination.stopped_mark, mass, stopped);
+                        }
                     }
                     let scale = mass.mul(quiet)?;
                     super::projection::add_weighted_moment(

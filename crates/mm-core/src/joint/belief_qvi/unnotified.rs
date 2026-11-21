@@ -20,6 +20,25 @@ impl UnnotifiedPublic {
     }
 }
 
+pub(super) fn merge_public_cohorts(items: &mut Vec<UnnotifiedPublic>) -> Result<()> {
+    let mut write = 0;
+    for read in 0..items.len() {
+        if write > 0
+            && items[write - 1].label == items[read].label
+            && items[write - 1].sweep == items[read].sweep
+            && items[write - 1].presence_bits == items[read].presence_bits
+        {
+            items[write - 1].count = items[write - 1].count
+                .checked_add(items[read].count).ok_or("public count overflow")?;
+        } else {
+            items.swap(write, read);
+            write += 1;
+        }
+    }
+    items.truncate(write);
+    Ok(())
+}
+
 impl JointBranch {
     /// Apply thinning during an uncovered interval or PGF tilting during
     /// observed silence. Conditional on theta and the physical atom these
@@ -70,24 +89,7 @@ impl JointBranch {
             self.mass = positive_product(self.mass, evidence)?;
         }
         // A common tilt is monotone. Rounded adjacent factors may coincide.
-        let mut write = 0;
-        for read in 0..self.unnotified.len() {
-            if write > 0
-                && self.unnotified[write - 1].label == self.unnotified[read].label
-                && self.unnotified[write - 1].sweep == self.unnotified[read].sweep
-                && self.unnotified[write - 1].presence_bits == self.unnotified[read].presence_bits
-            {
-                self.unnotified[write - 1].count = self.unnotified[write - 1]
-                    .count
-                    .checked_add(self.unnotified[read].count)
-                    .ok_or("public count overflow")?;
-            } else {
-                self.unnotified.swap(write, read);
-                write += 1;
-            }
-        }
-        self.unnotified.truncate(write);
-        Ok(())
+        merge_public_cohorts(&mut self.unnotified)
     }
 
     pub(super) fn validate_unnotified(&self, law: &JointLaw) -> Result<()> {

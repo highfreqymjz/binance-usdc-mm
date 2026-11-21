@@ -235,6 +235,9 @@ pub enum Reason {
     ArchivePruneFailed,
     /// A no-send QVI candidate evaluated from the currently visible evidence.
     DecisionShadowEvaluated,
+    DecisionShadowDetail,
+    DecisionShadowComputeDeadline,
+    DecisionShadowFault,
     ActionEconomicWait,
     ActionModelUnavailable,
     ActionOutOfDomain,
@@ -497,6 +500,9 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ArchivePruned, "archive_pruned"),
     (Reason::ArchivePruneFailed, "archive_prune_failed"),
     (Reason::DecisionShadowEvaluated, "decision_shadow_evaluated"),
+    (Reason::DecisionShadowDetail, "decision_shadow_detail"),
+    (Reason::DecisionShadowComputeDeadline, "decision_shadow_compute_deadline"),
+    (Reason::DecisionShadowFault, "decision_shadow_fault"),
     (Reason::ActionEconomicWait, "action_economic_wait"),
     (Reason::ActionModelUnavailable, "action_model_unavailable"),
     (Reason::ActionOutOfDomain, "action_out_of_domain"),
@@ -747,6 +753,9 @@ impl Event {
             && matches!(
                 self.reason,
                 Reason::DecisionShadowEvaluated
+                    | Reason::DecisionShadowDetail
+                    | Reason::DecisionShadowComputeDeadline
+                    | Reason::DecisionShadowFault
                     | Reason::ActionEconomicWait
                     | Reason::ActionModelUnavailable
                     | Reason::ActionOutOfDomain
@@ -754,14 +763,16 @@ impl Event {
                     | Reason::ActionProtectiveRequired
             )
         {
-            let bounded =
-                serde_json::to_vec(&value).is_ok_and(|encoded| encoded.len() <= 16 * 1024);
-            if bounded {
+            if diagnostic_fits(&value) {
                 self.diagnostic = Some(value);
             }
         }
         self
     }
+}
+
+pub(crate) fn diagnostic_fits(value: &serde_json::Value) -> bool {
+    serde_json::to_vec(value).is_ok_and(|encoded| encoded.len() <= 16 * 1024)
 }
 
 /// Key state copied into an incident file. No secrets or account identifiers.

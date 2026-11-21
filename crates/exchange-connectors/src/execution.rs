@@ -361,10 +361,7 @@ pub(crate) fn dispatch_with_observer(
     if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
         return Err("risk-increasing writes require the watchdog-bound asynchronous driver".into());
     }
-    let registry = crate::registry::default_registry();
-    let adapter = registry
-        .get(binding.venue.name())
-        .ok_or("no execution adapter for bound venue")?;
+    let adapter = binding.venue.execution_adapter();
     let adapter_capabilities = adapter.capabilities(binding)?;
     ensure_capabilities(binding, &adapter_capabilities)?;
     let wire = adapter.prepare(binding, engine.state(), command)?;

@@ -189,8 +189,16 @@ impl JointKernel<'_> {
             && self
                 .validate_canonical_point_reset(flow, observation, observed)
                 .is_ok();
-        let uncertain =
-            !observed.is_empty() && prior.branches.iter().any(|b| b.covariance.is_some());
+        // A nominal atom list need not contain every positive-upper FSP cell.
+        // The escape ledger does not describe the omitted coordinate law.
+        let uncertain = !observed.is_empty()
+            && (prior.branches.iter().any(|b| b.mass > 0.0 && b.covariance.is_some())
+                || fsp_seed.is_some_and(|seed| {
+                    seed.omitted_weight.upper > 0.0
+                        || seed.retained.iter().any(|cell| {
+                            cell.mass.upper > 0.0 && cell.covariance.is_some()
+                        })
+                }));
         let coordinate_law = if atomic || has_potential_diffusion || uncertain {
             super::evolution::ReceivedCoordinateLaw::PointReset
         } else {

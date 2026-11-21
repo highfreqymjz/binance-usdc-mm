@@ -1,0 +1,159 @@
+{
+    "schema": "um-aggtrade-side-ms-hawkes-v1",
+    "scope": "public aggregate arrival fit, independent of installed ModelRelease",
+    "source": {
+        "csv_sha256": "80c23377c2ccf351b00edd4f043fd122be516d9aa71af206b596e1f4a04220f7",
+        "archive_url": "https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDC/BTCUSDC-aggTrades-2024-01-15.zip",
+        "first_ms": 1705276803104,
+        "last_ms": 1705363199292,
+        "first_agg_id": 657625,
+        "last_agg_id": 701024
+    },
+    "split_ms": 1705320000000,
+    "side_order": [
+        "aggressive_sell",
+        "aggressive_buy"
+    ],
+    "train": {
+        "ms": 43200000,
+        "archive_rows": 18318,
+        "occupied_ms": 11335,
+        "side_arrivals": [
+            5608,
+            5732
+        ]
+    },
+    "holdout": {
+        "ms": 43200000,
+        "archive_rows": 25082,
+        "occupied_ms": 16106,
+        "side_arrivals": [
+            7904,
+            8218
+        ]
+    },
+    "frozen": {
+        "beta": [
+            10.0
+        ],
+        "excitation": [
+            [
+                [
+                    0.5
+                ],
+                [
+                    0.0
+                ]
+            ],
+            [
+                [
+                    0.0
+                ],
+                [
+                    0.5
+                ]
+            ]
+        ],
+        "channels": [
+            {
+                "kind": "ConsumeBid",
+                "cap": 0.17865307741143954,
+                "weights": [
+                    0.0
+                ],
+                "mark_scale": 1000000.0,
+                "marks": {
+                    "bins": [],
+                    "tail_start": 1,
+                    "tail_probability": 1.0,
+                    "tail_success": 0.5,
+                    "tail_offset": 0
+                }
+            },
+            {
+                "kind": "ConsumeAsk",
+                "cap": 0.1818247414284307,
+                "weights": [
+                    0.0
+                ],
+                "mark_scale": 1000000.0,
+                "marks": {
+                    "bins": [],
+                    "tail_start": 1,
+                    "tail_probability": 1.0,
+                    "tail_success": 0.5,
+                    "tail_offset": 0
+                }
+            }
+        ]
+    },
+    "frozen_sha256": "ef342645959333282dcc76739f4657c4fcd5b0a3d87c22d7cd43080641fe23b5",
+    "poisson_parameters": {
+        "beta": [
+            1.0
+        ],
+        "excitation": [
+            [
+                [
+                    0.0
+                ],
+                [
+                    0.0
+                ]
+            ],
+            [
+                [
+                    0.0
+                ],
+                [
+                    0.0
+                ]
+            ]
+        ],
+        "channels": [
+            {
+                "kind": "ConsumeBid",
+                "cap": 0.25964648297433335,
+                "weights": [
+                    0.0
+                ],
+                "mark_scale": 1000000.0,
+                "marks": {
+                    "bins": [],
+                    "tail_start": 1,
+                    "tail_probability": 1.0,
+                    "tail_success": 0.5,
+                    "tail_offset": 0
+                }
+            },
+            {
+                "kind": "ConsumeAsk",
+                "cap": 0.26538797728620644,
+                "weights": [
+                    0.0
+                ],
+                "mark_scale": 1000000.0,
+                "marks": {
+                    "bins": [],
+                    "tail_start": 1,
+                    "tail_probability": 1.0,
+                    "tail_success": 0.5,
+                    "tail_offset": 0
+                }
+            }
+        ]
+    },
+    "train_nll": 101043.36413681184,
+    "poisson": {
+        "occupied_bin_nll": 144104.6338693088,
+        "empty_bin_nll": 11336.5162391188,
+        "total_nll": 155441.1501084276,
+        "mean_nll_per_ms": 0.0035981747710284165
+    },
+    "hawkes": {
+        "occupied_bin_nll": 124324.1548119223,
+        "empty_bin_nll": 12972.919205882003,
+        "total_nll": 137297.0740178043,
+        "mean_nll_per_ms": 0.0031781730096713955
+    }
+}

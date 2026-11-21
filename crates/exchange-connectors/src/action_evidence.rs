@@ -15,9 +15,13 @@ use std::{
     path::Path,
 };
 
+pub mod coverage;
 pub mod dispatch;
+pub mod paired_coverage;
+mod settled_cycle;
+pub use settled_cycle::{FrozenPair, Outcome as SettledCycleOutcome, UnsettledPair};
 
-pub const FORMAT: &str = "mm-action-evidence-v8";
+pub const FORMAT: &str = "mm-action-evidence-v9";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateFillSource {
@@ -183,7 +187,18 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FillBooking {
+    pub post_command_id: u64,
+    pub order_id: u64,
+    pub wal_sequence: u64,
+    pub original_exposure_known: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FillEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booking: Option<FillBooking>,
     pub trade: mm_core::ledger::Trade,
     /// None for a standalone Fill without a Core receive time.
     pub receive_ns: Option<u64>,
@@ -195,11 +210,19 @@ pub struct FillEvidence {
 #[serde(deny_unknown_fields)]
 pub struct Dataset {
     pub format: String,
+    /// Present in v9, including a genuinely empty frozen cut.
+    pub decision_scopes: Option<BTreeMap<u64, coverage::DecisionScope>>,
+    pub p2_evidence: Option<coverage::Report>,
     pub wal_path: String,
     /// Hash of the frozen committed chain head, including continuation segments.
     pub wal_sha256: String,
     pub maturity_ns: u64,
     pub observations: Vec<Observation>,
+    /// Flat-to-flat cash outcomes with complete terminal reconciliation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_cycles: Vec<SettledCycleOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsettled_pairs: Vec<UnsettledPair>,
     /// Dispatch evidence is emitted independently of markout maturity.
     pub dispatch: Vec<dispatch::Observation>,
     pub refused: BTreeMap<String, u64>,
@@ -256,7 +279,8 @@ fn record_fill(
     quantity: &mut i64,
     confirmed: &mm_core::ledger::Trade,
     first_ledger_observation: bool,
-    provenance: Option<(u64, &str, &str)>,
+    provenance: (u64, &str, &str),
+    booking: FillBooking,
 ) -> Result<bool> {
     if let Some(existing) = fills.get_mut(&confirmed.id) {
         if existing.trade.symbol != confirmed.symbol
@@ -279,9 +303,10 @@ fn record_fill(
         confirmed.id,
         FillEvidence {
             trade: confirmed.clone(),
-            receive_ns: provenance.map(|p| p.0),
-            source: provenance.map(|p| p.1.to_owned()),
-            evidence_hash: provenance.map(|p| p.2.to_owned()),
+            booking: Some(booking),
+            receive_ns: Some(provenance.0),
+            source: Some(provenance.1.to_owned()),
+            evidence_hash: Some(provenance.2.to_owned()),
         },
     );
     Ok(true)
@@ -353,7 +378,33 @@ pub fn export(
     let cut = next.checked_sub(1).ok_or("invalid Core WAL head")?;
     let ignored_torn_tail = reader.torn().is_some();
     drop(reader);
+    let (mut dataset, _) = export_through(
+        wal,
+        maximum_record_bytes,
+        cut,
+        chain_hash,
+        maturity_ns,
+        usize::MAX,
+        |_, _, _, _| Ok(()),
+    )?;
+    if ignored_torn_tail {
+        count(&mut dataset.refused, "ignored_uncommitted_torn_tail");
+    }
+    Ok(dataset)
+}
+
+pub(crate) fn export_through(
+    wal: &Path,
+    maximum_record_bytes: usize,
+    cut: u64,
+    chain_hash: [u8; 32],
+    maturity_ns: u64,
+    maximum_commands: usize,
+    mut visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
+) -> Result<(Dataset, State)> {
+    let mut decision_scopes = BTreeMap::new();
     let mut dispatch = dispatch::Replay::default();
+    let mut settled_cycles = settled_cycle::Replay::default();
     let mut episodes: BTreeMap<u64, Episode> = BTreeMap::new();
     let mut command_episode: BTreeMap<u64, u64> = BTreeMap::new();
     let mut order_episodes: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -369,6 +420,8 @@ pub fn export(
         cut,
         chain_hash,
         |sequence, before, event, after| {
+            visit(sequence, before, event, after)?;
+            settled_cycles.advance(sequence, before, event, after, live_binding, &mut refused)?;
             let durable_attempt = dispatch.advance(sequence, before, event, after)?;
             (|| -> Result<()> {
                 if let Event::ContinuousDecision { proposal, .. } = event {
@@ -381,6 +434,9 @@ pub fn export(
                     }
                     if !proposal.plan.commands.is_empty() {
                         dispatch.register(sequence, proposal, after)?;
+                        if dispatch.len() > maximum_commands {
+                            return Err("P2 dispatch capacity exceeded".into());
+                        }
                     }
                     let Some(id) = action_id(&proposal.decision.choice) else {
                         return Ok(());
@@ -452,64 +508,62 @@ pub fn export(
                         .iter()
                         .filter_map(|id| after.commands.get(id).map(|intent| intent.created_ns))
                         .min();
-                    episodes.insert(
-                        episode_id,
-                        Episode {
-                            source_artifact_sha256: proposal.artifact_hash.clone(),
-                            contract_sha256: controller::fingerprint(&before.config.contract)?,
-                            mode: proposal.decision.state.mode,
-                            action_id: id.to_owned(),
-                            template_sha256: controller::fingerprint(template)?,
-                            candidate_sha256: proposal.readiness.candidate_hash.clone(),
-                            support_sha256: controller::fingerprint(&(
-                                &proposal.identity,
-                                &proposal.decision.state,
-                                &proposal.plan,
-                                &proposal.readiness.posterior_hash,
-                                &proposal.readiness.resource_hash,
-                                &proposal.readiness.terminal_hash,
-                                &proposal.readiness.authorization_hash,
-                                maturity_ns,
-                            ))?,
-                            decision_state_sha256: controller::fingerprint(
-                                &proposal.decision.state,
-                            )?,
-                            frozen_proposal_sha256: controller::fingerprint(proposal)?,
-                            pre_action_predictor: mm_core::learning::frozen_predictor(before)?,
-                            proposal_wal_sequence: sequence,
-                            proposal_sequence: after.sequence,
-                            decision_ns: proposal.now_ns,
-                            expires_ns: proposal.expires_ns,
-                            command_ids,
-                            order_ids: order_ids.into_iter().collect(),
-                            post_commands,
-                            prepare_ns,
-                            attempts: BTreeMap::new(),
-                            receipts: BTreeMap::new(),
-                            receipt_candidates: BTreeMap::new(),
-                            transport_hashes: BTreeMap::new(),
-                            outcomes: BTreeMap::new(),
-                            resolved: BTreeSet::new(),
-                            accepted: false,
-                            rejected: false,
-                            filled_quantity: 0,
-                            fills: BTreeMap::new(),
-                            partial_fill: false,
-                            cancel_pending: false,
-                            unknown_interval: !post_only,
-                            execution_cut_ns: proposal.now_ns,
-                            initial_wealth_atoms: if ledger_cut_ns <= proposal.now_ns
-                                && before.ledger.missing_fees() == 0
-                            {
-                                Some(before.ledger.trading_wealth(
-                                    mark.price_atoms,
-                                    before.config.contract.money_decimals,
-                                )?)
-                            } else {
-                                None
-                            },
+                    let episode = Episode {
+                        source_artifact_sha256: proposal.artifact_hash.clone(),
+                        contract_sha256: controller::fingerprint(&before.config.contract)?,
+                        mode: proposal.decision.state.mode,
+                        action_id: id.to_owned(),
+                        template_sha256: controller::fingerprint(template)?,
+                        candidate_sha256: proposal.readiness.candidate_hash.clone(),
+                        support_sha256: controller::fingerprint(&(
+                            &proposal.identity,
+                            &proposal.decision.state,
+                            &proposal.plan,
+                            &proposal.readiness.posterior_hash,
+                            &proposal.readiness.resource_hash,
+                            &proposal.readiness.terminal_hash,
+                            &proposal.readiness.authorization_hash,
+                            maturity_ns,
+                        ))?,
+                        decision_state_sha256: controller::fingerprint(&proposal.decision.state)?,
+                        frozen_proposal_sha256: controller::fingerprint(proposal)?,
+                        pre_action_predictor: mm_core::learning::frozen_predictor(before)?,
+                        proposal_wal_sequence: sequence,
+                        proposal_sequence: after.sequence,
+                        decision_ns: proposal.now_ns,
+                        expires_ns: proposal.expires_ns,
+                        command_ids,
+                        order_ids: order_ids.into_iter().collect(),
+                        post_commands,
+                        prepare_ns,
+                        attempts: BTreeMap::new(),
+                        receipts: BTreeMap::new(),
+                        receipt_candidates: BTreeMap::new(),
+                        transport_hashes: BTreeMap::new(),
+                        outcomes: BTreeMap::new(),
+                        resolved: BTreeSet::new(),
+                        accepted: false,
+                        rejected: false,
+                        filled_quantity: 0,
+                        fills: BTreeMap::new(),
+                        partial_fill: false,
+                        cancel_pending: false,
+                        unknown_interval: !post_only,
+                        execution_cut_ns: proposal.now_ns,
+                        initial_wealth_atoms: if ledger_cut_ns <= proposal.now_ns
+                            && before.ledger.missing_fees() == 0
+                        {
+                            Some(before.ledger.trading_wealth(
+                                mark.price_atoms,
+                                before.config.contract.money_decimals,
+                            )?)
+                        } else {
+                            None
                         },
-                    );
+                    };
+                    decision_scopes
+                        .insert(sequence, coverage::DecisionScope::from_episode(&episode));
+                    episodes.insert(episode_id, episode);
                 }
 
                 Ok(())
@@ -553,6 +607,25 @@ pub fn export(
                             if let Some(episode) = episodes.get_mut(id)
                                 && !episode.command_ids.contains(command_id)
                             {
+                                if let Some(intent) =
+                                    dispatch::attempted_intent(event, before, after)
+                                    && let Action::Cancel { key } | Action::Amend { key, .. } =
+                                        &intent.command.action
+                                    && let Some(post) = episode.post_commands.get(&key.id)
+                                    && episode.attempts.contains_key(post)
+                                {
+                                    let scope =
+                                        decision_scopes.get_mut(id).ok_or("missing P2 scope")?;
+                                    scope.first_active_censor.get_or_insert(
+                                        coverage::Intervention {
+                                            post_command_id: *post,
+                                            command_id: *command_id,
+                                            order: key.clone(),
+                                            wal_sequence: sequence,
+                                            attempt_ns: *now_ns,
+                                        },
+                                    );
+                                }
                                 // An intervening cancel/amend (including safety
                                 // commands) changes the original exposure.
                                 episode.unknown_interval = true;
@@ -854,7 +927,13 @@ pub fn export(
                     &mut episode.filled_quantity,
                     trade,
                     first,
-                    Some((frame.receive_ns, &frame.source, &frame.evidence_hash)),
+                    (frame.receive_ns, &frame.source, &frame.evidence_hash),
+                    FillBooking {
+                        post_command_id: episode.post_commands[&order_id],
+                        order_id,
+                        wal_sequence: sequence,
+                        original_exposure_known: !episode.unknown_interval,
+                    },
                 )? {
                     episode.partial_fill |= after.orders.get(&order_id).is_some_and(|order| {
                         order.order.filled > 0 && order.order.filled < order.order.total
@@ -1049,22 +1128,26 @@ pub fn export(
     if !episodes.is_empty() {
         refused.insert("missing_mature_official_mark".into(), episodes.len() as u64);
     }
-    if ignored_torn_tail {
-        count(&mut refused, "ignored_uncommitted_torn_tail");
-    }
+
     observations.sort_by_key(|observation| observation.decision_ns);
-    Ok(Dataset {
+    let (settled_cycles, unsettled_pairs) = settled_cycles.finish(cut, &mut refused);
+    let mut dataset = Dataset {
         format: FORMAT.into(),
+        decision_scopes: Some(decision_scopes),
+        p2_evidence: None,
         wal_path: wal.display().to_string(),
         wal_sha256: mm_core::journal::hex(&chain_hash),
         maturity_ns,
         observations,
         dispatch: dispatch.finish(cut, &final_state),
+        settled_cycles,
+        unsettled_pairs,
         refused,
         last_wal_sequence: cut,
         last_sequence: final_state.sequence,
         last_clock_ns: final_state.clock_ns,
         caveats: vec![
+            "Settled cycles record account cash and, for exposed starts, mark-relative trading wealth with final reconciliation. Selection, comparable baseline outcomes, intervention effects and unresolved tails still require separate coverage.".into(),
             "Live adapter binding and Core replay verify local consistency only; authenticated live-account origin and raw venue coverage require external verification. Public marks are valuation inputs, not executions.".into(),
             "Only private-sourced booked executions following the original durable Post attempt contribute Fill facts. Query results are reconciliation, not live notification or no-fill evidence; amended/cancelled exposure is not identified.".into(),
             "Maturity requires a committed live public mark in the decision's clock epoch that does not precede any included execution evidence. These local cut checks do not prove a cross-source delivery watermark or a complete survival path; active-at-maturity remains an administrative category.".into(),
@@ -1072,7 +1155,9 @@ pub fn export(
             "Dispatch rows report committed local intent transitions and administrative censoring independently of markout maturity. Aggregate frequencies do not identify a counterfactual dispatch law.".into(),
             "Each attempt forecast uses its own post-Attempt WAL state and ends at the next observation or review under the held flow. The forecast and maturity labels have different observation horizons.".into(),
         ],
-    })
+    };
+    dataset.p2_evidence = Some(coverage::derive(&dataset)?);
+    Ok((dataset, final_state))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1434,9 +1519,15 @@ pub fn score(
     holdout_fraction: f64,
     plan: &QualificationPlan,
 ) -> Result<Vec<Score>> {
-    if dataset.format != FORMAT
-        || dataset.maturity_ns == 0
-        || !(0.0 < holdout_fraction && holdout_fraction < 1.0)
+    score_with_coverage(dataset, holdout_fraction, plan).map(|(scores, _)| scores)
+}
+
+pub(crate) fn score_with_coverage(
+    dataset: &Dataset,
+    holdout_fraction: f64,
+    plan: &QualificationPlan,
+) -> Result<(Vec<Score>, coverage::Report)> {
+    if !(0.0 < holdout_fraction && holdout_fraction < 1.0)
         || plan.minimum_train_samples == 0
         || plan.minimum_holdout_samples == 0
         || plan.maximum_tail_loss_atoms < 0
@@ -1445,6 +1536,112 @@ pub fn score(
     {
         return Err("invalid action qualification scoring contract".into());
     }
+    let groups = validated_groups(dataset)?;
+    let coverage = coverage::checked(dataset)?;
+    let mut scores = Vec::new();
+    for ((source_artifact_sha256, mode, action_id, template_sha256, support_sha256), mut rows) in
+        groups
+    {
+        rows.sort_by_key(|row| (row.decision_ns, row.proposal_sequence));
+        // A singleton is valid audit data, never a panic or a fictitious split.
+        let split = if rows.len() < 2 {
+            rows.len()
+        } else {
+            (((rows.len() as f64) * (1.0 - holdout_fraction)).floor() as usize)
+                .clamp(1, rows.len() - 1)
+        };
+        let (raw_train, holdout) = rows.split_at(split);
+        let freeze_ns = holdout.first().map(|row| row.decision_ns);
+        let train: Vec<_> = raw_train
+            .iter()
+            .copied()
+            .filter(|row| freeze_ns.is_some_and(|cut| row.mature_ns < cut))
+            .collect();
+        let purged_training_samples = (raw_train.len() - train.len()) as u64;
+        let mut maximum_previous_maturity = None;
+        let mut overlapping_holdout_samples = 0;
+        for row in holdout {
+            if maximum_previous_maturity.is_some_and(|last| last >= row.decision_ns) {
+                overlapping_holdout_samples += 1;
+            }
+            maximum_previous_maturity = Some(
+                maximum_previous_maturity
+                    .map_or(row.mature_ns, |last: u64| last.max(row.mature_ns)),
+            );
+        }
+        let mut reasons = vec!["component forecasts were not frozen before outcomes; action economics and future loss bound are Unknown".to_string()];
+        if train.len() < plan.minimum_train_samples as usize {
+            reasons.push("insufficient mature pre-holdout training observations".into());
+        }
+        if holdout.len() < plan.minimum_holdout_samples as usize {
+            reasons.push("insufficient held-out observations".into());
+        }
+        if overlapping_holdout_samples > 0 {
+            reasons.push("overlapping held-out outcomes do not establish the required nested scoring filtration".into());
+        }
+        let freshest = rows.iter().map(|row| row.mature_ns).max().unwrap_or(0);
+        if freshest > plan.valid_from_ns
+            || plan.valid_from_ns.saturating_sub(freshest) > plan.maximum_evidence_age_ns
+        {
+            reasons.push("evidence is immature or stale at proposed qualification start".into());
+        }
+        let worst_loss = holdout
+            .iter()
+            .filter_map(|row| row.net_wealth_atoms)
+            .map(|wealth| {
+                wealth
+                    .checked_neg()
+                    .map(|loss| loss.max(0))
+                    .ok_or_else(|| "historical observed loss overflow".to_string())
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max();
+        if worst_loss.is_some_and(|loss| loss > plan.maximum_tail_loss_atoms) {
+            reasons.push("historical observed loss exceeded the declared limit; passing it would still not prove a future bound".into());
+        }
+        let components = [
+            Component::SurvivalCensoring,
+            Component::PartialQuantity,
+            Component::CancelRace,
+            Component::Notification,
+            Component::FillConditionalPrice,
+            Component::NetWealth,
+        ]
+        .into_iter()
+        .map(|component| component_report(component, &support_sha256, &train, holdout))
+        .collect::<Result<_>>()?;
+        scores.push(Score {
+            evidence_summary: None,
+            source_artifact_sha256,
+            mode,
+            action_id,
+            template_sha256,
+            support_sha256,
+            train_samples: train.len() as u64,
+            holdout_samples: holdout.len() as u64,
+            purged_training_samples,
+            overlapping_holdout_samples,
+            freeze_ns,
+            worst_holdout_loss_atoms: worst_loss,
+            future_loss_bound_atoms: None,
+            components,
+            refusal: Some(reasons.join("; ")),
+        });
+    }
+    Ok((scores, coverage))
+}
+
+// Shared structural checks for release scoring and the frozen coverage interface.
+type ObservationGroups<'a> =
+    BTreeMap<(String, usize, String, String, String), Vec<&'a Observation>>;
+fn validated_groups(dataset: &Dataset) -> Result<ObservationGroups<'_>> {
+    if !matches!(dataset.format.as_str(), FORMAT | coverage::LEGACY)
+        || dataset.maturity_ns == 0
+        || mm_core::journal::parse_hex(&dataset.wal_sha256).is_none()
+    {
+        return Err("invalid frozen action evidence header".into());
+    }
     let mut groups: BTreeMap<(String, usize, String, String, String), Vec<&Observation>> =
         BTreeMap::new();
     // The input JSON is not a WAL proof. These checks only police its
@@ -1452,7 +1649,10 @@ pub fn score(
     let mut dispatch = BTreeMap::new();
     for row in &dataset.dispatch {
         row.validate(dataset.last_wal_sequence, dataset.last_sequence)?;
-        if dispatch.insert((row.decision.wal_sequence, row.command.id), row).is_some() {
+        if dispatch
+            .insert((row.decision.wal_sequence, row.command.id), row)
+            .is_some()
+        {
             return Err("duplicate dispatch evidence for one command".into());
         }
     }
@@ -1506,11 +1706,14 @@ pub fn score(
                 || attempt.attempt_ns < observation.decision_ns
                 || attempt.attempt_ns >= observation.expires_ns
                 || attempt.attempt_ns > observation.mature_ns
-                || observation.prepare_ns.is_some_and(|time| time > attempt.attempt_ns)
+                || observation
+                    .prepare_ns
+                    .is_some_and(|time| time > attempt.attempt_ns)
             {
                 return Err("invalid causal action attempt boundary".into());
             }
-            let dispatch = dispatch.get(&(observation.proposal_wal_sequence, attempt.command_id))
+            let dispatch = dispatch
+                .get(&(observation.proposal_wal_sequence, attempt.command_id))
                 .ok_or("mature attempt lacks its dispatch evidence")?;
             if dispatch.outcome != dispatch::Outcome::DurableAttempt
                 || dispatch.proposal_sha256 != observation.frozen_proposal_sha256
@@ -1632,96 +1835,5 @@ pub fn score(
             .or_default()
             .push(observation);
     }
-    let mut scores = Vec::new();
-    for ((source_artifact_sha256, mode, action_id, template_sha256, support_sha256), mut rows) in
-        groups
-    {
-        rows.sort_by_key(|row| (row.decision_ns, row.proposal_sequence));
-        // A singleton is valid audit data, never a panic or a fictitious split.
-        let split = if rows.len() < 2 {
-            rows.len()
-        } else {
-            (((rows.len() as f64) * (1.0 - holdout_fraction)).floor() as usize)
-                .clamp(1, rows.len() - 1)
-        };
-        let (raw_train, holdout) = rows.split_at(split);
-        let freeze_ns = holdout.first().map(|row| row.decision_ns);
-        let train: Vec<_> = raw_train
-            .iter()
-            .copied()
-            .filter(|row| freeze_ns.is_some_and(|cut| row.mature_ns < cut))
-            .collect();
-        let purged_training_samples = (raw_train.len() - train.len()) as u64;
-        let mut maximum_previous_maturity = None;
-        let mut overlapping_holdout_samples = 0;
-        for row in holdout {
-            if maximum_previous_maturity.is_some_and(|last| last >= row.decision_ns) {
-                overlapping_holdout_samples += 1;
-            }
-            maximum_previous_maturity = Some(
-                maximum_previous_maturity
-                    .map_or(row.mature_ns, |last: u64| last.max(row.mature_ns)),
-            );
-        }
-        let mut reasons = vec!["component forecasts were not frozen before outcomes; action economics and future loss bound are Unknown".to_string()];
-        if train.len() < plan.minimum_train_samples as usize {
-            reasons.push("insufficient mature pre-holdout training observations".into());
-        }
-        if holdout.len() < plan.minimum_holdout_samples as usize {
-            reasons.push("insufficient held-out observations".into());
-        }
-        if overlapping_holdout_samples > 0 {
-            reasons.push("overlapping held-out outcomes do not establish the required nested scoring filtration".into());
-        }
-        let freshest = rows.iter().map(|row| row.mature_ns).max().unwrap_or(0);
-        if freshest > plan.valid_from_ns
-            || plan.valid_from_ns.saturating_sub(freshest) > plan.maximum_evidence_age_ns
-        {
-            reasons.push("evidence is immature or stale at proposed qualification start".into());
-        }
-        let worst_loss = holdout
-            .iter()
-            .filter_map(|row| row.net_wealth_atoms)
-            .map(|wealth| {
-                wealth
-                    .checked_neg()
-                    .map(|loss| loss.max(0))
-                    .ok_or_else(|| "historical observed loss overflow".to_string())
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max();
-        if worst_loss.is_some_and(|loss| loss > plan.maximum_tail_loss_atoms) {
-            reasons.push("historical observed loss exceeded the declared limit; passing it would still not prove a future bound".into());
-        }
-        let components = [
-            Component::SurvivalCensoring,
-            Component::PartialQuantity,
-            Component::CancelRace,
-            Component::Notification,
-            Component::FillConditionalPrice,
-            Component::NetWealth,
-        ]
-        .into_iter()
-        .map(|component| component_report(component, &support_sha256, &train, holdout))
-        .collect::<Result<_>>()?;
-        scores.push(Score {
-            evidence_summary: None,
-            source_artifact_sha256,
-            mode,
-            action_id,
-            template_sha256,
-            support_sha256,
-            train_samples: train.len() as u64,
-            holdout_samples: holdout.len() as u64,
-            purged_training_samples,
-            overlapping_holdout_samples,
-            freeze_ns,
-            worst_holdout_loss_atoms: worst_loss,
-            future_loss_bound_atoms: None,
-            components,
-            refusal: Some(reasons.join("; ")),
-        });
-    }
-    Ok(scores)
+    Ok(groups)
 }

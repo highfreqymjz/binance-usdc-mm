@@ -6,6 +6,7 @@ use super::{
     qvi::{self, Flow, Jump, State},
 };
 pub mod cme_fsp;
+pub mod outcome;
 mod commands;
 mod continuous_receipt;
 mod delivery_evidence;
@@ -26,7 +27,9 @@ mod posterior;
 use posterior::JointBranchMeasure;
 pub(crate) mod projection;
 mod theta;
-pub use projection::{JointOperatorError, JointSupportProjection, PropagationRoute};
+pub use projection::{
+    JointOperatorError, JointSupportProjection, MarkedWealthCorrection, PropagationRoute,
+};
 mod unnotified;
 pub use theta::ThetaMeasure;
 use theta::positive_product;
@@ -1988,7 +1991,7 @@ pub struct PendingCommandCompletion {
     pub received: bool,
     pub lost: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingNotification {
     pub event: usize,
@@ -3161,6 +3164,15 @@ impl Model {
         out.set_theta(ThetaMeasure::new(p)?)?;
         Ok(out)
     }
+    /// Destination of one latent theta jump, shared by the point generator and
+    /// the enclosed clock. The caller evaluates the reward at the jump source.
+    fn joint_hidden_switch(&self, law: &JointLaw, source: &JointBranch, theta: usize,
+        mass: f64, wealth_delta: f64) -> Result<JointBranch> {
+        let mut next = self.joint_point(source, theta, mass)?;
+        next.add_accrued_wealth(wealth_delta)?;
+        next.physical_path_jump(law, wealth_delta)?;
+        Ok(next)
+    }
     fn joint_physical_path(
         &self,
         law: &JointLaw,
@@ -3462,6 +3474,31 @@ struct PrivateArrival {
     rates: Vec<f64>,
 }
 
+/// Lost packets close their notification clock, without confirming the
+/// command or adding a second physical fill or wealth increment.
+fn apply_private_loss(
+    pending: &mut PendingNotification,
+    leg: Option<usize>,
+    quantity: i64,
+    completion: bool,
+) -> Result<()> {
+    if let Some(l) = leg {
+        let fill = &mut pending.fills[l];
+        fill.lost_atoms = fill
+            .lost_atoms
+            .checked_add(quantity)
+            .ok_or("unobserved fill quantity overflow")?;
+    }
+    if completion {
+        pending
+            .completion
+            .as_mut()
+            .ok_or("completion state absent")?
+            .lost = true;
+    }
+    Ok(())
+}
+
 /// Return the terminal mark law for this clock, not a second arrival rate.
 /// A queried terminal can still be delivered; only received/lost closes its clock.
 fn eligible_completion<'a>(
@@ -3644,6 +3681,29 @@ fn completion_matches(
         .completion
         .as_ref()
         .is_some_and(|c| c.label == receipt.label)
+}
+
+fn apply_terminal_query(
+    law: &JointLaw,
+    branch: &mut JointBranch,
+    receipt: &DeliveredCommandCompletion,
+    require_exact: bool,
+) -> Result<bool> {
+    let mut owners = branch.pending.iter().enumerate()
+        .filter(|(_, pending)| completion_matches(pending, law, receipt));
+    let Some((index, pending)) = owners.next() else {
+        return Ok(false);
+    };
+    if owners.next().is_some() {
+        return Err("terminal query has ambiguous physical-event association".into());
+    }
+    let completion = pending.completion.as_ref().ok_or("completion state absent")?;
+    if !completion.queried {
+        let (event, order) = (pending.event, completion.order.clone());
+        branch.confirm_completion_command_with_reset(law, event, &order, require_exact)?;
+    }
+    branch.pending[index].completion.as_mut().ok_or("completion state absent")?.queried = true;
+    Ok(true)
 }
 
 fn available_fill_atoms(fill: &PendingFillLeg) -> Result<i64> {
@@ -3951,6 +4011,20 @@ impl Model {
         observed_silence: bool,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
+        self.visit_joint_point_row(law, prior, flow, dt, end, observed_silence, |_, next| {
+            if next.pending.len() > law.maximum_pending {
+                return measure.escape(qvi::cell_enclosure::Interval::point(next.mass));
+            }
+            measure.insert(next)
+        })
+    }
+
+    /// Visit each physical row before posterior compaction discards event history.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_joint_point_row(
+        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, end: f64,
+        observed_silence: bool, mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
+    ) -> Result<()> {
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
             for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
@@ -3962,10 +4036,7 @@ impl Model {
                 source.advance_public_counts(public_rate, dt, observed_silence)?;
                 let mut emit =
                     |next: JointBranch, _: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
-                        if next.pending.len() > law.maximum_pending {
-                            return measure.escape(qvi::cell_enclosure::Interval::point(next.mass));
-                        }
-                        measure.insert(next)
+                        visit(&source, next)
                     };
                 let hazard = self.joint_hazard(law, &source, flow, i)?;
                 let exit = positive_product(dt, hazard)?;
@@ -4011,16 +4082,12 @@ impl Model {
                         }
                         let mut emitted = source.clone();
                         emitted.mass = positive_product(positive_product(emitted.mass, dt)?, rate)?;
-                        if let Some(l) = arrival.leg {
-                            emitted.pending[k].fills[l].lost_atoms += arrival.quantity_atoms;
-                        }
-                        if arrival.completion {
-                            emitted.pending[k]
-                                .completion
-                                .as_mut()
-                                .ok_or("completion state absent")?
-                                .lost = true;
-                        }
+                        apply_private_loss(
+                            &mut emitted.pending[k],
+                            arrival.leg,
+                            arrival.quantity_atoms,
+                            arrival.completion,
+                        )?;
                         emit(emitted, None)?;
                     }
                 }
@@ -4065,14 +4132,9 @@ impl Model {
             }
             let rate = nonnegative_joint(f.hidden_rates[i][j].at(&source.state.coordinates)?)?;
             if rate > 0.0 {
-                let mut next = self.joint_point(
-                    source,
-                    j,
-                    positive_product(positive_product(source.mass, dt)?, rate)?,
-                )?;
                 let wealth_delta = f.hidden_wealth[i][j].at(&source.state.coordinates)?;
-                next.add_accrued_wealth(wealth_delta)?;
-                next.physical_path_jump(law, wealth_delta)?;
+                let next = self.joint_hidden_switch(law, source, j,
+                    positive_product(positive_product(source.mass, dt)?, rate)?, wealth_delta)?;
                 emit(next, None, rate, 1.0)?;
             }
         }
@@ -4657,6 +4719,7 @@ impl Model {
         // invalidate a posterior certificate, but do not change that forecast.
         let error = &mut transition.operator_error;
         let route = error.propagation_route;
+        let any_receipt_by_end = error.any_receipt_by_end.take();
         let clocks = (
             error.nonpositive_mark_before_receipt.take(),
             error.inventory_limit_before_receipt.take(),
@@ -4674,6 +4737,45 @@ impl Model {
             .collect();
         let support = &mut transition.support_projection;
         let posterior = &mut transition.posterior;
+        let marked = transition
+            .operator_error
+            .filtered_fsp
+            .as_ref()
+            .filter(|proof| matches!(proof.evidence, projection::FspEvidence::Mark { .. }));
+        let mut reconciled = None;
+        let apply_endpoint = |proof: &projection::FilteredFspEnclosure,
+                            posterior: &mut JointPosterior,
+                            support: &mut Option<JointSupportProjection>|
+         -> Result<f64> {
+            use qvi::cell_enclosure::Interval;
+            // Reapplying a packet to nominal silence can lose eligible cells
+            // or produce different PGF destinations from the FSP measure.
+            let mut retained_lower = Interval::point(0.0);
+            let mut outside_nominal = proof.omitted_weight;
+            let mut branches = Vec::new();
+            for cell in &proof.retained {
+                if cell.mass.lower > 0.0 {
+                    retained_lower = retained_lower.add(Interval::point(cell.mass.lower))?;
+                    branches.push(cell.clone().into_branch(cell.mass.lower, prior.time));
+                } else {
+                    outside_nominal = outside_nominal.add(cell.mass)?;
+                }
+            }
+            if retained_lower.lower <= 0.0 {
+                return Err("marked FSP has no positive retained packet mass".into());
+            }
+            *support = if outside_nominal.upper > 0.0 {
+                Some(JointSupportProjection {
+                    upper_odds: Some(outside_nominal.div_positive(retained_lower)?.upper),
+                    public_count_ceiling: None,
+                })
+            } else {
+                None
+            };
+            posterior.branches = branches.into();
+            // The weights are relative to the leg input, not to survival.
+            Ok(normalize_joint(posterior)?.ln())
+        };
         match observation {
             JointObservation::Side { .. } => {
                 if let Some(projection) = support {
@@ -4688,68 +4790,72 @@ impl Model {
                 }
             }
             JointObservation::Public { .. } | JointObservation::Other { .. } => {
-                let bounded = matches!(projection_mode, projection::ProjectionMode::Bounded(_));
-                let mut measure = JointBranchMeasure::new(law.maximum_branches);
-                if bounded {
-                    measure = measure.retain_bounded();
-                }
-                let mut emit = |branch| measure.insert(branch);
-                if let JointObservation::Public {
-                    identity,
-                    label,
-                    trade,
-                } = observation
-                {
-                    if identity.receive_ns != trade.receive_ns {
-                        return Err("aggregate trade and receipt clock differ".into());
+                if let Some(proof) = marked {
+                    transition.log_likelihood = apply_endpoint(proof, posterior, support)?;
+                } else {
+                    let bounded = matches!(projection_mode, projection::ProjectionMode::Bounded(_));
+                    let mut measure = JointBranchMeasure::new(law.maximum_branches);
+                    if bounded {
+                        measure = measure.retain_bounded();
                     }
-                    self.joint_public_emission(law, posterior, label, trade, emit)?;
-                } else if let JointObservation::Other { label, .. } = observation {
-                    for branch in &posterior.branches {
-                        self.immediate_emissions(
-                            law,
-                            branch,
-                            flow,
-                            Some((label, reset_payload)),
-                            |_, next, _| emit(next),
-                        )?;
-                    }
-                }
-                let escaped = measure.escaped();
-                let branches = measure.into_belief();
-                if bounded || support.is_some() {
-                    if support.is_none() && escaped.upper > 0.0 {
-                        *support = Some(JointSupportProjection::start(posterior)?);
-                    }
-                    if let Some(projection) = support {
-                        if branches.is_empty() {
-                            return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
+                    let mut emit = |branch| measure.insert(branch);
+                    if let JointObservation::Public {
+                        identity,
+                        label,
+                        trade,
+                    } = observation
+                    {
+                        if identity.receive_ns != trade.receive_ns {
+                            return Err("aggregate trade and receipt clock differ".into());
                         }
-                        let upper = if projection.is_complete() {
-                            None
-                        } else {
-                            projection.observation_upper(self, law, flow, observation)?
-                        };
-                        // A finite-grid atom sum is not a lower bound on the
-                        // receipt evidence of an interval CME posterior. Its
-                        // retained weights can differ even before FSP escape.
-                        let retained = if transition
-                            .operator_error
-                            .transition
-                            .is_some_and(|tv| tv > 0.0)
-                        {
-                            qvi::cell_enclosure::Interval::point(0.0)
-                        } else {
-                            evolution::represented_mass(&branches)?
-                        };
-                        projection.reweight(upper, escaped, retained)?;
+                        self.joint_public_emission(law, posterior, label, trade, emit)?;
+                    } else if let JointObservation::Other { label, .. } = observation {
+                        for branch in &posterior.branches {
+                            self.immediate_emissions(
+                                law,
+                                branch,
+                                flow,
+                                Some((label, reset_payload)),
+                                |_, next, _| emit(next),
+                            )?;
+                        }
                     }
+                    let escaped = measure.escaped();
+                    let branches = measure.into_belief();
+                    if bounded || support.is_some() {
+                        if support.is_none() && escaped.upper > 0.0 {
+                            *support = Some(JointSupportProjection::start(posterior)?);
+                        }
+                        if let Some(projection) = support {
+                            if branches.is_empty() {
+                                return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
+                            }
+                            let upper = if projection.is_complete() {
+                                None
+                            } else {
+                                projection.observation_upper(self, law, flow, observation)?
+                            };
+                            // A finite-grid atom sum is not a lower bound on the
+                            // receipt evidence of an interval CME posterior. Its
+                            // retained weights can differ even before FSP escape.
+                            let retained = if transition
+                                .operator_error
+                                .transition
+                                .is_some_and(|tv| tv > 0.0)
+                            {
+                                qvi::cell_enclosure::Interval::point(0.0)
+                            } else {
+                                evolution::represented_mass(&branches)?
+                            };
+                            projection.reweight(upper, escaped, retained)?;
+                        }
+                    }
+                    posterior.branches = branches;
+                    if !reset_payload.is_empty() && posterior.branches.is_empty() {
+                        return Err(qvi::OUTSIDE_SUPPORT.into());
+                    }
+                    transition.log_likelihood += normalize_joint(posterior)?.ln();
                 }
-                posterior.branches = branches;
-                if !reset_payload.is_empty() && posterior.branches.is_empty() {
-                    return Err(qvi::OUTSIDE_SUPPORT.into());
-                }
-                transition.log_likelihood += normalize_joint(posterior)?.ln();
                 if let JointObservation::Other { label, .. } = observation {
                     update_known_other(self, law, posterior, flow, label, reset_payload)?;
                 }
@@ -4812,7 +4918,48 @@ impl Model {
                 } else {
                     fresh_completions.first().copied()
                 };
-                if fresh_legs.is_empty() {
+                let marked = marked.filter(|_| !reconciliation);
+                if reconciliation && let Some(seed) = &transition.operator_error.filtered_fsp {
+                    let mut command_support = cme_fsp::CommandSupport::seed(posterior, Some(seed))?;
+                    for receipt in &fresh_completions {
+                        if law.events.iter().any(|event| {
+                                event.completion.as_ref().is_some_and(|contract| {
+                                    contract.source_command.is_some() && contract.label == receipt.label
+                                })
+                        }) {
+                            command_support = command_support
+                                .map(|bound| bound.terminal(law, receipt)).transpose()?;
+                        }
+                    }
+                    let mut single = posterior.with_branches(Vec::<JointBranch>::new());
+                    let proof = seed.reconcile_endpoint(posterior.time, command_support, |mut branch| {
+                        for (index, leg) in fresh_legs.iter().enumerate() {
+                            let same = |other: &DeliveredFillLeg| {
+                                other.order == leg.order && other.trade_id == leg.trade_id
+                            };
+                            if posterior.confirmed_fills.iter().any(same)
+                                || fresh_legs[..index].iter().any(|other| same(other))
+                            {
+                                continue;
+                            }
+                            single.branches = vec![branch].into();
+                            let Some(next) = self.joint_reconcile_fill(law, &single, leg)?.pop() else {
+                                return Ok(None);
+                            };
+                            branch = next;
+                        }
+                        for receipt in &fresh_completions {
+                            if !apply_terminal_query(law, &mut branch, receipt, true)? {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(Some(branch))
+                    })?;
+                    transition.log_likelihood = apply_endpoint(&proof, posterior, support)?;
+                    reconciled = Some(proof);
+                } else if let Some(proof) = marked {
+                    transition.log_likelihood = apply_endpoint(proof, posterior, support)?;
+                } else if fresh_legs.is_empty() {
                     if let Some(receipt) = completion {
                         posterior.branches = self
                             .joint_completion_emission(law, posterior, receipt)?
@@ -4828,13 +4975,15 @@ impl Model {
                     if reconciliation && already_confirmed {
                         continue;
                     }
-                    posterior.branches = if reconciliation {
-                        self.joint_reconcile_fill(law, posterior, leg)?.into()
-                    } else {
-                        self.joint_private_emission(law, posterior, leg, completion)?
-                            .into()
-                    };
-                    transition.log_likelihood += normalize_joint(posterior)?.ln();
+                    if marked.is_none() && reconciled.is_none() {
+                        posterior.branches = if reconciliation {
+                            self.joint_reconcile_fill(law, posterior, leg)?.into()
+                        } else {
+                            self.joint_private_emission(law, posterior, leg, completion)?
+                                .into()
+                        };
+                        transition.log_likelihood += normalize_joint(posterior)?.ln();
+                    }
                     if !already_confirmed {
                         let order = known_order_binding(posterior, &leg.order)?.clone();
                         update_predicted_known_fill(law, posterior, &order, leg.quantity_atoms)?;
@@ -4845,7 +4994,7 @@ impl Model {
                     }
                 }
                 for receipt in fresh_completions {
-                    if reconciliation {
+                    if reconciliation && reconciled.is_none() {
                         posterior.branches = self
                             .joint_reconcile_completion(law, posterior, receipt)?
                             .into();
@@ -4881,6 +5030,7 @@ impl Model {
             // The retained measure was produced by this evolution's kernel.
             // Keep that identity when replacing survival with receipt evidence.
             receipt_error.kernel_version = transition.operator_error.kernel_version.clone();
+            receipt_error.filtered_fsp = reconciled;
             if matches!(
                 observation,
                 JointObservation::Other { .. }
@@ -4894,10 +5044,13 @@ impl Model {
                     transition.operator_error.nonpositive_mark_at_receipt.take();
                 receipt_error.account_limit_at_receipt =
                     transition.operator_error.account_limit_at_receipt.take();
+                // A conditional endpoint enclosure does not certify the
+                // preceding continuous path, payoff, or other missing bounds.
+                // Preserve those qualifications across receipt conditioning.
+                for reason in transition.operator_error.unknown_reasons {
+                    receipt_error = receipt_error.with_unknown_reason(reason);
+                }
                 if receipt_error.filtered_fsp.is_none() {
-                    for reason in transition.operator_error.unknown_reasons {
-                        receipt_error = receipt_error.with_unknown_reason(reason);
-                    }
                     receipt_error = receipt_error.with_unknown_reason(
                         "no continuable joint endpoint measure for this marked receipt",
                     );
@@ -4907,6 +5060,7 @@ impl Model {
         }
         let mut transition = finish(transition)?;
         transition.operator_error.propagation_route = route;
+        transition.operator_error.any_receipt_by_end = any_receipt_by_end;
         (
             transition.operator_error.nonpositive_mark_before_receipt,
             transition.operator_error.inventory_limit_before_receipt,
@@ -4919,27 +5073,18 @@ impl Model {
         transition.expected_wealth = joint_wealth(&transition.posterior);
         let error = &mut transition.operator_error;
         if error.filtered_fsp.is_some() || error.marked_packet_density.is_some() {
-            use qvi::cell_enclosure::Interval;
             // Compare with the mean actually returned after final projection.
             // Both numerators already include the receipt reset.
             let mean = if let Some(proof) = &error.filtered_fsp {
-                proof.accrued_wealth_interval().ok().flatten()
+                proof.accrued_wealth_interval()?
             } else {
-                error.marked_packet_density.as_ref().and_then(|p| {
-                    if p.per_second.lower <= 0.0 {
-                        return None;
-                    }
-                    p.accrued_wealth_density?.div_positive(p.per_second).ok()
-                })
+                error.packet_accrued_wealth(None)?
             };
-            error.expected_wealth_error = mean.and_then(|v| {
-                let delta = v.sub(Interval::point(transition.expected_wealth)).ok()?;
-                Some(delta.lower.abs().max(delta.upper.abs()))
-            });
+            error.expected_wealth_error =
+                JointOperatorError::accrued_mean_error(mean, transition.expected_wealth)?;
         }
         if let Some(proof) = &transition.operator_error.filtered_fsp {
-            use qvi::cell_enclosure::Interval;
-            if matches!(proof.evidence, projection::FspEvidence::Mark { .. }) {
+            if matches!(proof.evidence, projection::FspEvidence::Mark { .. } | projection::FspEvidence::Reconciliation) {
                 transition.operator_error.transition =
                     Some(proof.posterior_tv_upper(&transition.posterior)?);
                 // The reported split-grid posterior and the interval FSP can
@@ -4954,14 +5099,15 @@ impl Model {
                     .operator_error
                     .escaped_tail
                     .map(|p| p.max(omitted));
-                transition.operator_error.wealth_tail = proof.omitted_abs_wealth.and_then(|v| {
-                    Interval::point(v)
-                        .div_positive(proof.normalizer)
-                        .ok()?
-                        .mul(Interval::point(2.0))
-                        .ok()
-                        .map(|w| w.upper)
-                });
+                transition.operator_error.wealth_tail = JointOperatorError::omitted_wealth_width(
+                    proof.omitted_abs_wealth,
+                    proof.normalizer,
+                )?;
+                if matches!(proof.evidence, projection::FspEvidence::Reconciliation) {
+                    let delta = proof.normalizer.sub(enclosure::exp_endpoint(transition.log_likelihood)?)?;
+                    transition.operator_error.observation_likelihood =
+                        Some(delta.lower.abs().max(delta.upper.abs()).min(1.0));
+                }
             }
         }
         // Compare the full packet density on this leg, not its intensity
@@ -5614,6 +5760,12 @@ impl JointKernel<'_> {
             return Ok(None);
         }
         let branch = &state.branches[0];
+        if let Some(mark) = self.mark_wealth {
+            mark.validate(self.model)?;
+            if branch.state.coordinates[mark.mark_axis] <= 0.0 {
+                return Ok(None);
+            }
+        }
         if branch.covariance.is_some()
             || branch.mass != 1.0
             || !branch.pending.is_empty()
@@ -5713,6 +5865,13 @@ impl JointKernel<'_> {
             // Verify the true affine image, including cross-axis terms. A
             // rounded point coinciding with a closure node is insufficient.
             let image = mark.reset.enclose(&point)?;
+            // The finite extractor prices event cash as written. A physical
+            // mark move requires the additional inventory PnL leg from K.
+            if let Some(wealth) = self.mark_wealth
+                && image.coordinates[wealth.mark_axis] != point[wealth.mark_axis]
+            {
+                return Ok(None);
+            }
             let mut next = state.clone();
             let physical = &mut next.branches[0];
             physical.state = mark.reset.apply(&branch.state)?;
@@ -7273,7 +7432,8 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             "joint-complete-execution-support-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v49-continued-delivery-moments",
+            "joint-source-theta-receipt-law-v50-stopped-continuous-mark-gain",
+            "coupled-one-way-clock-envelope-v1",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
             self.model,
@@ -8003,38 +8163,8 @@ impl Model {
     ) -> Result<Vec<JointBranch>> {
         let mut branches = Vec::new();
         for branch in &prior.branches {
-            let candidates: Vec<_> = branch
-                .pending
-                .iter()
-                .enumerate()
-                .filter(|(_, pending)| completion_matches(pending, law, receipt))
-                .map(|(index, _)| index)
-                .collect();
-            if candidates.len() > 1 {
-                return Err("terminal query has ambiguous physical-event association".into());
-            }
-            if let Some(&index) = candidates.first() {
-                let mut next = branch.clone();
-                next.pending[index]
-                    .completion
-                    .as_mut()
-                    .ok_or("completion state absent")?
-                    .queried = true;
-                if !branch.pending[index]
-                    .completion
-                    .as_ref()
-                    .is_some_and(|c| c.queried)
-                {
-                    next.confirm_completion_command(
-                        law,
-                        branch.pending[index].event,
-                        &branch.pending[index]
-                            .completion
-                            .as_ref()
-                            .ok_or("completion absent")?
-                            .order,
-                    )?;
-                }
+            let mut next = branch.clone();
+            if apply_terminal_query(law, &mut next, receipt, false)? {
                 branches.push(next);
             }
         }

@@ -413,28 +413,31 @@ impl Ledger {
     /// protected floor are measured on: a deposit does not widen them and a
     /// withdrawal is not a loss. Never above the exact value.
     pub fn trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
-        let scale = crate::RESIDUAL_DECIMALS
-            .checked_sub(money_decimals)
-            .ok_or("money unit finer than the residual unit")?;
-        let factor = 10i128.pow(u32::from(scale));
         let marked = self
             .wealth(price)?
             .checked_sub(self.cash_product_atoms)
             .ok_or("wealth overflow")?;
+        self.trading_cash(money_decimals)?
+            .checked_add(marked)
+            .ok_or_else(|| "wealth overflow".into())
+    }
+
+    /// Trading cash net of capital flows, rounded down to a money atom.
+    pub fn trading_cash(&self, money_decimals: u8) -> Result<i128> {
+        let scale = crate::RESIDUAL_DECIMALS
+            .checked_sub(money_decimals)
+            .ok_or("money unit finer than the residual unit")?;
+        let factor = 10i128.pow(u32::from(scale));
         // Exact trading cash, in 10^-18 units: booked cash less the
         // accumulated residual, less the exact capital (booked plus its
         // residual).
-        let trading_cash = self
-            .cash_product_atoms
+        self.cash_product_atoms
             .checked_sub(self.capital_total)
             .and_then(|c| c.checked_mul(factor))
             .and_then(|c| c.checked_sub(self.fee_residual()))
             .and_then(|c| c.checked_sub(self.capital_residual_total))
             .map(|exact| exact.div_euclid(factor))
-            .ok_or("exact cash overflow")?;
-        trading_cash
-            .checked_add(marked)
-            .ok_or_else(|| "wealth overflow".into())
+            .ok_or_else(|| "exact cash overflow".into())
     }
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count

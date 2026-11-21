@@ -127,7 +127,7 @@ impl CommandSupport {
 
     /// Close every seed mode and identity under arbitrary hidden physical
     /// jumps. This also covers trajectories omitted by Poisson truncation.
-    pub(super) fn hidden(mut self, kernel: &JointKernel<'_>, flow: &str) -> Result<Self> {
+    pub(super) fn hidden(mut self, kernel: &JointKernel<'_>, flow: &str, unobserved: bool) -> Result<Self> {
         self.validate(kernel.law)?;
         let mut queue = VecDeque::from(self.modes.clone());
         let mut edges = Vec::new();
@@ -155,6 +155,23 @@ impl CommandSupport {
                     activation: None,
                     install_orders: false,
                 });
+            }
+            if unobserved {
+                for event in kernel.law.other_events.iter().filter(|e| e.mode == mode && e.flow == flow) {
+                    let mark = spec.observations.iter().find(|m| m.label == event.label)
+                        .ok_or("command support unobserved reset missing")?;
+                    if insert(&mut self.modes, mark.reset.mode) {
+                        queue.push_back(mark.reset.mode);
+                    }
+                    edges.push(Edge {
+                        source: mode,
+                        destination: mark.reset.mode,
+                        commands: event.destination_commands.clone(),
+                        slots: event.destination_slots.clone(),
+                        activation: None,
+                        install_orders: true,
+                    });
+                }
             }
         }
         // Activation can install an amended generation without changing mode.
@@ -215,81 +232,80 @@ impl CommandSupport {
         delivery: Option<DeliveryPacket<'_>>,
         label: &str,
     ) -> Result<Self> {
-        use super::super::super::parametric::CatalogTransport;
+        if let Some(packet) = delivery {
+            return match packet {
+                DeliveryPacket::Private(_, Some(completion)) => self.terminal(kernel.law, completion),
+                _ => Ok(self.clone()),
+            };
+        }
         let mut edges = Vec::new();
         for &mode in &self.modes {
-            if let Some(packet) = delivery {
-                // Public/fill-only delivery preserves commands. A queried
-                // terminal can also be a no-op on the command vector.
-                edges.push(Edge::identity(kernel.law, mode)?);
-                if let DeliveryPacket::Private(_, Some(completion)) = packet {
-                    for command in &self.commands {
-                        let target = command
-                            .binding
-                            .target
-                            .as_ref()
-                            .into_iter()
-                            .chain(command.binding.result.as_ref());
-                        if !target.into_iter().any(|order| {
-                            matches!(&order.key, JointOrderIdentity::Canonical(key) if key == &completion.order)
-                        }) {
-                            continue;
-                        }
-                        for &(_, index) in command.locations.iter().filter(|(m, _)| *m == mode) {
-                            let mut transport =
-                                CatalogTransport::from_mode(&kernel.law.catalog[mode]);
-                            // Guards and action kind can exclude these edges.
-                            // Keeping all successful confirmations is conservative.
-                            if transport.confirm(index).is_err() {
-                                continue;
-                            }
-                            if let Some(destination) = kernel.law.catalog.iter().position(|m| {
-                                m.inventory_lots == transport.state.inventory_lots
-                                    && m.sides == transport.state.sides
-                                    && m.commands == transport.state.commands
-                            }) {
-                                edges.push(Edge {
-                                    source: mode,
-                                    destination,
-                                    commands: transport.destination_commands,
-                                    slots: transport.destination_slots,
-                                    activation: None,
-                                    install_orders: true,
-                                });
-                            }
-                        }
-                    }
-                }
-            } else {
-                let spec = kernel
-                    .model
-                    .modes
-                    .get(mode)
-                    .and_then(|m| m.flows.iter().find(|f| f.id == flow))
-                    .ok_or("command support receipt flow missing")?;
-                for event in kernel.law.other_events.iter().filter(|e| {
-                    e.mode == mode
-                        && e.flow == flow
-                        && observed_joint_label(&e.label) == observed_joint_label(label)
-                }) {
-                    let mark = spec
-                        .observations
-                        .iter()
-                        .find(|m| m.label == event.label)
-                        .ok_or("command support receipt reset missing")?;
-                    edges.push(Edge {
-                        source: mode,
-                        destination: mark.reset.mode,
-                        commands: event.destination_commands.clone(),
-                        slots: event.destination_slots.clone(),
-                        activation: None,
-                        install_orders: true,
-                    });
-                }
+            let spec = kernel.model.modes.get(mode)
+                .and_then(|m| m.flows.iter().find(|f| f.id == flow))
+                .ok_or("command support receipt flow missing")?;
+            for event in kernel.law.other_events.iter().filter(|e| {
+                e.mode == mode && e.flow == flow
+                    && observed_joint_label(&e.label) == observed_joint_label(label)
+            }) {
+                let mark = spec.observations.iter().find(|m| m.label == event.label)
+                    .ok_or("command support receipt reset missing")?;
+                edges.push(Edge {
+                    source: mode,
+                    destination: mark.reset.mode,
+                    commands: event.destination_commands.clone(),
+                    slots: event.destination_slots.clone(),
+                    activation: None,
+                    install_orders: true,
+                });
             }
         }
         let next = self.mapped(kernel.law, &edges)?;
         next.validate(kernel.law)?;
+        Ok(next)
+    }
+
+    pub(in crate::joint::belief_qvi) fn terminal(
+        &self,
+        law: &JointLaw,
+        completion: &DeliveredCommandCompletion,
+    ) -> Result<Self> {
+        use super::super::super::parametric::CatalogTransport;
+        let mut edges = Vec::new();
+        for &mode in &self.modes {
+            // An already queried terminal may leave the command vector intact.
+            edges.push(Edge::identity(law, mode)?);
+            for command in &self.commands {
+                let target = command.binding.target.iter().chain(&command.binding.result);
+                if !target.into_iter().any(|order| {
+                    matches!(&order.key, JointOrderIdentity::Canonical(key) if key == &completion.order)
+                }) {
+                    continue;
+                }
+                for &(_, index) in command.locations.iter().filter(|(m, _)| *m == mode) {
+                    let mut transport = CatalogTransport::from_mode(&law.catalog[mode]);
+                    // Guards can exclude these edges; keeping them is conservative.
+                    if transport.confirm(index).is_err() {
+                        continue;
+                    }
+                    if let Some(destination) = law.catalog.iter().position(|m| {
+                        m.inventory_lots == transport.state.inventory_lots
+                            && m.sides == transport.state.sides
+                            && m.commands == transport.state.commands
+                    }) {
+                        edges.push(Edge {
+                            source: mode,
+                            destination,
+                            commands: transport.destination_commands,
+                            slots: transport.destination_slots,
+                            activation: None,
+                            install_orders: true,
+                        });
+                    }
+                }
+            }
+        }
+        let next = self.mapped(law, &edges)?;
+        next.validate(law)?;
         Ok(next)
     }
 
@@ -494,6 +510,11 @@ impl CommandSupport {
             next.commands.push(mapped);
         }
         Ok(next)
+    }
+
+    /// Inductive support, including configurations on omitted FSP paths.
+    pub(crate) fn possible_modes(&self) -> &[usize] {
+        &self.modes
     }
 
     pub(crate) fn validate(&self, law: &JointLaw) -> Result<()> {

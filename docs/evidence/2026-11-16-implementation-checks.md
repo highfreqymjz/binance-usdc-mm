@@ -1,12 +1,14 @@
 # #107 本轮实现与检查记录
 
+> 证据索引（2026-11-20）。该版本的实现与检查范围，供重建源代码和历史行为使用。 下文的日期、SHA 和运行结果按原记录解释。[当前实施状态](../IMPLEMENTATION_STATUS.md)
+
 本地日期 2026-11-16（America/New_York）。本记录对应最终设计 §3–7、§9、§12、§15–19；这是实际代码与人工定向核验的交付记录，不是 §16 完成证书。
 
 ## 身份与集成
 
 - 最新远端 main：`48ecd7c18c08f36c44bba4d53acc6c7ac7aa7aad`，本轮 `git fetch origin main` 已核对，没有 main 独有而当前分支遗漏的提交。
 - 本轮起点：`5ca348292f7e6221bcb4f99f0a3462f71316572f`，已在本地串行整合 #145 的共同因子、隐藏生效、成交配对和风险修改；GitHub PR #145 仍 OPEN/CONFLICTING，不能记为已经合并到远端 main。
-- 实现文件清单：[精确变更路径](2026-11-16-changed-files.txt)。示例/fixture迁移独立提交 `22e98c4`，实现提交：`53f24463dedef6b3818e8eb177c54a4949211080`。随后的文档提交只补证据身份。
+- 实现文件清单：`2026-11-16-changed-files.txt`（当时的记录名，当前可用 `git show --name-only 53f24463dedef6b3818e8eb177c54a4949211080` 核对提交路径）。示例/fixture迁移独立提交 `22e98c4`，实现提交：`53f24463dedef6b3818e8eb177c54a4949211080`。随后的文档提交只补证据身份。
 - State schema 20；Release schema 7；联合 continuation v5；训练数据 `mm-training-dataset-v2`。旧字段/schema 不走兼容默认。
 - 目标服务器仍运行另一旧提交；见 [目标机审计](2026-11-16-target-audit.md)。此代码没有部署到目标机，也没有启用 Real。
 

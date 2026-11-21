@@ -3,6 +3,52 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 
+pub(super) fn visit_private_loss_rates(
+    law: &JointLaw,
+    pending: &PendingNotification,
+    theta: usize,
+    mut emit: impl FnMut(Option<usize>, i64, bool, Interval) -> Result<()>,
+) -> Result<()> {
+    let zero = Interval::point(0.0);
+    let one = Interval::point(1.0);
+    let phase = pending.phase;
+    if let Some(contract) = eligible_completion(law, pending, None)? {
+        emit(None, 0, true, Interval::point(contract.rates_per_second[theta][phase]))?;
+    }
+    let clock = Interval::point(law.delivery.hypotheses[theta].private_rates[phase]);
+    if clock == zero {
+        return Ok(());
+    }
+    for (leg, fill) in pending.fills.iter().enumerate() {
+        let remaining = remaining_fill_atoms(fill)?;
+        if remaining == 0 {
+            continue;
+        }
+        let mut sizes = std::collections::BTreeMap::new();
+        let mut total = zero;
+        for (quantity, weight) in private_sizes(&law.delivery, remaining) {
+            let weight = Interval::point(weight);
+            total = total.add(weight)?;
+            let cell = sizes.entry(quantity).or_insert(zero);
+            *cell = cell.add(weight)?;
+        }
+        for (quantity, weight) in sizes {
+            if weight.upper == 0.0 {
+                continue;
+            }
+            let rate = clock.mul(cme_fsp::probability(weight.div_positive(total)?)?)?;
+            let terminal = eligible_completion(law, pending, Some((leg, quantity)))?;
+            let bundled = Interval::point(terminal.map_or(0.0, |c| c.fill_probability[theta][phase]));
+            emit(Some(leg), quantity, false, rate.mul(cme_fsp::probability(one.sub(bundled)?)?)?)?;
+            emit(Some(leg), quantity, true, rate.mul(bundled)?)?;
+        }
+        if total.upper == 0.0 && private_sizes(&law.delivery, remaining).next().is_some() {
+            return Err("private size law has zero compatible mass".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PublicOwner<'a> {
     Anonymous(usize, &'a [UnnotifiedPublic]),
@@ -34,7 +80,8 @@ pub(super) enum DeliveryPacket<'a> {
     ),
 }
 pub(super) enum DeliveryOwner<'a> {
-    Public(PublicOwner<'a>),
+    Anonymous(usize),
+    Public(usize, (u64, u64)),
     Private(usize, Option<(usize, &'a DeliveredFillLeg)>, bool),
 }
 impl DeliveryOwner<'_> {
@@ -44,16 +91,12 @@ impl DeliveryOwner<'_> {
         source: &JointBranch,
     ) -> Result<JointBranch> {
         match self {
-            Self::Public(owner) => {
-                // The interval count derivative is sufficient for the density;
-                // it is NOT an enclosure for the normalized derivative roots.
-                if let PublicOwner::Anonymous(_, g) = owner
-                    && (g.len() != 1 || g[0].presence() != 1.0)
-                {
-                    return Err("CME public destination needs exact count decrement".into());
-                }
-                Ok(owner.destination(source)?.0)
+            Self::Anonymous(index) => {
+                let mut next = source.clone();
+                next.remove_public_receipt(index);
+                Ok(next)
             }
+            Self::Public(k, range) => Ok(PublicOwner::Pending(k, range).destination(source)?.0),
             Self::Private(k, fill, terminal) => {
                 let mut next = source.clone();
                 apply_private_receipt(law, &mut next, k, fill, terminal)?;
@@ -148,11 +191,18 @@ impl<'a> DeliveryPacket<'a> {
                     Ok((p.upper > 0.0).then_some(p))
                 },
                 |owner, mark| {
-                    let (phase, multiplicity) = match owner {
-                        PublicOwner::Pending(k, _) => (b.pending[k].phase, one),
-                        PublicOwner::Anonymous(_, group) => {
-                            let mut n = zero;
-                            for g in group {
+                    match owner {
+                        PublicOwner::Pending(k, range) => emit(
+                            DeliveryOwner::Public(k, range),
+                            Interval::point(law.delivery.hypotheses[i].public_rates[b.pending[k].phase])
+                                .mul(mark)?,
+                        ),
+                        PublicOwner::Anonymous(start, group) => {
+                            // G' is a sum of products, each with one factor
+                            // removed. Keep that mixture rather than fitting
+                            // a new Bernoulli product by finding its roots.
+                            let clock = Interval::point(law.delivery.hypotheses[i].public_rates[0]);
+                            for (offset, g) in group.iter().enumerate() {
                                 let p = Interval::point(g.presence());
                                 let tilted = if p == one {
                                     one
@@ -162,15 +212,15 @@ impl<'a> DeliveryPacket<'a> {
                                     let pz = p.mul(z)?;
                                     cme_fsp::probability(pz.div_positive(one.sub(p)?.add(pz)?)?)?
                                 };
-                                n = n.add(Interval::point(f64::from(g.count)).mul(tilted)?)?;
+                                let rate = clock
+                                    .mul(Interval::point(f64::from(g.count)))?
+                                    .mul(tilted)?
+                                    .mul(mark)?;
+                                emit(DeliveryOwner::Anonymous(start + offset), rate)?;
                             }
-                            (0, n)
+                            Ok(())
                         }
-                    };
-                    let r = Interval::point(law.delivery.hypotheses[i].public_rates[phase])
-                        .mul(multiplicity)?
-                        .mul(mark)?;
-                    emit(DeliveryOwner::Public(owner), r)
+                    }
                 },
             ),
             Self::Private(None, Some(c)) => {

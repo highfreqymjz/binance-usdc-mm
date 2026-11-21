@@ -816,15 +816,10 @@ impl ModelRelease {
     /// The one admission of a release (final design §9.4), the same when it
     /// is built, verified, installed by a service or resumed: it is
     /// well-formed ([`Self::validate`]); its calibration has an identity;
-    /// every fitted component passed its held-out real-data comparison;
-    /// every value error term is known; and, when an action can add risk,
-    /// it carries the joint belief, structured execution modes, fixed
-    /// terminal T and per-action real own-order qualification
-    /// (`Program::check_risk_release`) plus the no-new-risk and gated
-    /// values the decision gate compares against. The model's structure
-    /// (number of hidden states, Hawkes or queue terms) is not a criterion.
-    /// Passing admits the release, not any action: per-candidate Readiness
-    /// still decides each proposal.
+    /// every fitted component passed its held-out real-data comparison; and
+    /// the release contains the inputs needed for valuation and hard risk.
+    /// The candidate's actual operator error and execution qualification are
+    /// checked at the current posterior by Readiness.
     pub fn admit(&self) -> Result<()> {
         self.validate()?;
         let model = &self.artifact.model;
@@ -896,10 +891,10 @@ impl ModelRelease {
             }
             qualification.admit(&self.prior_evidence_hash)?;
         }
-        let unknown = self.artifact.unknown_value_errors();
+        let unknown = self.artifact.release_value_errors();
         if !unknown.is_empty() {
             return Err(format!(
-                "release admission: unknown value error terms {unknown:?}; the decision gate has no error bound"
+                "release admission: missing release valuation inputs {unknown:?}"
             ));
         }
         self.program.check_risk_release(&self.artifact)?;
@@ -1031,19 +1026,6 @@ impl ReleaseBuild {
         let artifact = self.program.compile_release(&self.errors)?.artifact;
         self.support
             .validate_release(&artifact, self.program.contract.as_ref())?;
-        // Unknown terms are allowed: the release then admits no new risk
-        // (the gate has no bound). The numerical ones are always computed.
-        let unknown = artifact.unknown_value_errors();
-        if unknown.iter().any(|t| {
-            matches!(
-                *t,
-                "interpolation" | "time_discretization" | "state_truncation"
-            )
-        }) {
-            return Err(format!(
-                "release numerical error terms unknown: {unknown:?}"
-            ));
-        }
         let release = ModelRelease {
             schema_version: RELEASE_SCHEMA_VERSION,
             program: self.program,

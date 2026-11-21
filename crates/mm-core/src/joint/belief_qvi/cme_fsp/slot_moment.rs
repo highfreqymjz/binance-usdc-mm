@@ -31,7 +31,7 @@ impl SlotMoment {
             weighted_abs_wealth: Some(0.0),
         }
     }
-    pub(super) fn scale(self, scale: Interval) -> Option<Self> {
+    pub(in crate::joint::belief_qvi) fn scale(self, scale: Interval) -> Option<Self> {
         if scale.upper == 0.0 {
             return Some(Self::zero(self.exponent));
         }
@@ -131,6 +131,7 @@ pub(super) fn propagate(
     incoming: Option<&projection::FilteredFspEnclosure>,
     escape: Interval,
     new_frontier: Option<(Option<usize>, Option<f64>)>,
+    unobserved: bool,
 ) -> Option<SlotMoment> {
     if escape.upper == 0.0 {
         return Some(SlotMoment::zero(1.0));
@@ -166,10 +167,24 @@ pub(super) fn propagate(
         return Some(frontier);
     }
     let modes = (0..kernel.model.modes.len()).collect();
-    kernel
-        .nonexplosive_from(incoming.is_none().then_some(prior), &modes)
-        .ok()?
-        .then_some(())?;
+    // A complete filtered FSP supplies the physical support even when its
+    // nominal posterior omits cells with zero lower weight. Once any mass was
+    // omitted, those cells cannot anchor the unrepresented physical paths.
+    let retained_anchor = incoming.filter(|p| p.omitted_weight.upper == 0.0).map(|p| {
+        prior.with_branches(
+            p.retained
+                .iter()
+                .filter(|cell| cell.mass.upper > 0.0)
+                .cloned()
+                .map(|cell| cell.into_branch(1.0, prior.time))
+                .collect::<Vec<_>>(),
+        )
+    });
+    let anchor = match incoming {
+        None => Some(prior),
+        Some(_) => retained_anchor.as_ref(),
+    };
+    kernel.nonexplosive_from(anchor, &modes).ok()?.then_some(())?;
     let dt = Interval::point(duration);
     let jump_factor = enclosure::exp_endpoint(
         Interval::point(a)
@@ -186,7 +201,7 @@ pub(super) fn propagate(
         .ok()?;
     let growth = enclosure::exp_endpoint(k.mul(dt).ok()?.upper).ok()?;
     let reward = kernel
-        .global_abs_reward_rate(flow)
+        .global_abs_reward_rate_with_coverage(flow, unobserved)
         .and_then(|c| c.mul(jump_factor).ok()?.mul(dt).ok());
     frontier.add_reward(reward).scale(growth)
 }

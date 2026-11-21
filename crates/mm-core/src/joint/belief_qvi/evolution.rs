@@ -408,20 +408,36 @@ impl JointKernel<'_> {
                 upper: duration.next_up(),
             }
         };
-        // The stationary finite subgenerator is propagated by its sparse
-        // killed semigroup, including arbitrarily many hidden jumps. The
-        // hybrid path remains available for continuous or unsupported blocks.
-        // An incoming projected measure requires its own observation bound.
-        if !unobserved
-            && (duration > 0.0 || fsp_seed.is_some())
+        // Reconciliation without elapsed time maps the existing enclosure
+        // directly. Across a gap the finite generator advances lost packets.
+        if (duration > 0.0 || !unobserved && fsp_seed.is_some())
             && (fsp_seed.is_some()
                 || matches!(
                     projection_mode,
                     ProjectionMode::Strict | ProjectionMode::Bounded(None)
                 ))
         {
+            if exact_receipt_clock && duration > 0.0 && fsp_seed.is_none() && receipt.is_none()
+                && let Some(fsp) = self.coupled_clock_endpoint(prior, flow, duration)?
+                && let Some(mut transition) = fsp.into_transition(prior, end, unobserved || retain_silence,
+                    unobserved, false, true, receipt_time, crate::joint::controller::fingerprint(&(prior, fsp_seed))?, flow)?
+            {
+                transition.operator_error.propagation_route = Some(PropagationRoute::CoupledClockFsp);
+                // Pathwise hazard quadrature is charged to the omitted submeasure.
+                transition.operator_error.time_discretization = transition.operator_error.escaped_tail;
+                self.model.validate_joint(self.law, &transition.posterior)?;
+                return Ok(transition);
+            }
             use cme_fsp::ContinuousLeg;
-            let independent_gaussian = independent_gaussian_generator(self, flow, prior)?;
+            let factored_public_rate = cme_fsp::public_rate_range(self.law).filter(|rates| {
+                rates.upper > 0.0 && duration > 0.0 && (unobserved || match fsp_seed {
+                    Some(proof) => proof.retained.iter().any(|cell| cell.mass.upper > 0.0
+                        && cell.unnotified.iter().any(|cohort| cohort.presence() != 1.0)),
+                    None => prior.branches.iter().any(|branch| branch.mass > 0.0
+                        && branch.unnotified.iter().any(|cohort| cohort.presence() != 1.0)),
+                })
+            });
+            let independent_gaussian = !unobserved && independent_gaussian_generator(self, flow, prior)?;
             let solve = |p: &JointPosterior, leg| {
                 self.conditional_cme_fsp_with_boundary(
                     p,
@@ -432,6 +448,8 @@ impl JointKernel<'_> {
                     None,
                     leg,
                     fsp_seed,
+                    unobserved,
+                    factored_public_rate.is_some(),
                 )
             };
             let exact = if independent_gaussian && exact_receipt_clock {
@@ -462,12 +480,17 @@ impl JointKernel<'_> {
                     },
                 )?
             };
-            if let Some(fsp) = fsp {
+            if let Some(mut fsp) = fsp {
+                if factored_public_rate.is_some() {
+                    fsp.condition_public_endpoint(receipt_time, !unobserved)?;
+                }
                 let marked = receipt.filter(|_| !rounded).map(|(obs, payload)| {
                     fsp.marked_receipt(self, flow, prior, obs, payload, exact_additive)
                 });
                 if let Some(mut transition) =
-                    fsp.into_silent_transition(fsp_prior, end, retain_silence && !rounded)?
+                    fsp.into_transition(fsp_prior, end, unobserved || retain_silence && !rounded,
+                        unobserved, factored_public_rate.is_some(), false, receipt_time,
+                        crate::joint::controller::fingerprint(&(prior, fsp_seed))?, flow)?
                 {
                     transition.operator_error.propagation_route = Some(if rounded {
                         PropagationRoute::RoundedGaussianFsp
@@ -484,6 +507,11 @@ impl JointKernel<'_> {
                         }
                         None => (),
                     }
+                    if factored_public_rate.is_some() && !unobserved {
+                        transition.operator_error = transition.operator_error.with_unknown_reason(
+                            "factored public PGF leaves cause-specific first arrival unresolved",
+                        );
+                    }
                     if rounded {
                         // The interval CME encloses the discrete row on the
                         // supplied floating-point endpoints, not Gaussian TV.
@@ -495,6 +523,7 @@ impl JointKernel<'_> {
                         transition.operator_error.continuous_spatial = None;
                         transition.operator_error.observation_likelihood = None;
                         transition.operator_error.first_arrival = None;
+                        transition.operator_error.any_receipt_by_end = None;
                         transition.operator_error = transition.operator_error.with_unknown_reason(
                             "Gaussian parameter and endpoint mixture rounding are not enclosed by discrete uniformization",
                         );
@@ -504,10 +533,31 @@ impl JointKernel<'_> {
                 }
             }
         }
+        if fsp_seed.is_some() && unobserved && duration > 0.0 {
+            return Err("unobserved FSP continuation is outside stationary support; live anonymous PGF or coupled continuous/path dynamics require a joint gap enclosure".into());
+        }
         if fsp_seed.is_some() && !unobserved {
-            return Err(
-                "no qualified killed transition from the marked posterior on this support".into(),
-            );
+            let mut missing = Vec::new();
+            if self.law.path_risk.is_some() {
+                missing.push("joint path-risk absorption");
+            }
+            if !self.model.risk_budgets.is_empty() {
+                missing.push("joint risk-budget propagation");
+            }
+            if !self.observation.clock_axes.is_empty() {
+                missing.push("continuous observation-clock conditioning");
+            }
+            if self.mark_wealth.is_some() {
+                missing.push("mark-dependent path wealth");
+            }
+            let detail = if missing.is_empty() {
+                "the current generator or numerical support".to_owned()
+            } else {
+                missing.join(", ")
+            };
+            return Err(format!(
+                "no qualified killed transition from the marked posterior; missing enclosure for {detail}"
+            ).into());
         }
         let mut support = match projection_mode {
             ProjectionMode::Strict => None,
@@ -618,6 +668,29 @@ impl JointKernel<'_> {
             (false, false) => PropagationRoute::ZeroDuration,
         });
         operator_error = operator_error.with_unknown_reason("hybrid endpoint propagation has no certified continuous posterior transition enclosure");
+        // The finite CME/FSP route explicitly excludes these coupled states.
+        // Report each missing premise on the existing operator error instead
+        // of leaving consumers with only the generic hybrid limitation.
+        if self.law.path_risk.is_some() {
+            operator_error = operator_error.with_unknown_reason(
+                "CME/FSP does not enclose the joint path-risk state and its absorption",
+            );
+        }
+        if !self.model.risk_budgets.is_empty() {
+            operator_error = operator_error.with_unknown_reason(
+                "CME/FSP does not propagate risk budgets jointly with hidden states",
+            );
+        }
+        if !self.observation.clock_axes.is_empty() {
+            operator_error = operator_error.with_unknown_reason(
+                "CME/FSP does not condition on continuous observation clock axes",
+            );
+        }
+        if self.mark_wealth.is_some() {
+            operator_error = operator_error.with_unknown_reason(
+                "CME/FSP does not enclose mark-dependent wealth along the continuous path",
+            );
+        }
         if !unobserved
             && duration > 0.0
             && !matches!(projection_mode, ProjectionMode::Bounded(Some(_)))
@@ -753,9 +826,22 @@ impl JointKernel<'_> {
                 )?
                 .0;
                 let difference = true_silence.sub(reported)?;
-                Ok(difference.lower.abs().max(difference.upper.abs()).min(1.0))
+                let likelihood_error = difference.lower.abs().max(difference.upper.abs()).min(1.0);
+                let receipt_probability = cme_fsp::probability(
+                    Interval::point(1.0).sub(true_silence)?,
+                )?;
+                Ok((likelihood_error, receipt_probability))
             }) {
-                Ok(bound) => operator_error.observation_likelihood = Some(bound),
+                Ok((bound, receipt_probability)) => {
+                    operator_error.observation_likelihood = Some(bound);
+                    operator_error.any_receipt_by_end = Some(first_arrival::ForwardReceiptProbability {
+                        prior_fingerprint: crate::joint::controller::fingerprint(&(prior, fsp_seed))?,
+                        flow: flow.to_owned(),
+                        origin_seconds: prior.time,
+                        duration_seconds: receipt_time,
+                        probability: receipt_probability,
+                    });
+                }
                 Err(reason) => operator_error = operator_error.with_unknown_reason(reason),
             }
         }
@@ -768,6 +854,9 @@ impl JointKernel<'_> {
         } else {
             "pre-receipt boundary clocks do not enclose the joint marked endpoint and stopping time"
         });
+        if unobserved && duration == 0.0 {
+            operator_error.filtered_fsp = fsp_seed.cloned();
+        }
         Ok(JointTransition {
             expected_wealth: joint_wealth(&posterior),
             posterior,

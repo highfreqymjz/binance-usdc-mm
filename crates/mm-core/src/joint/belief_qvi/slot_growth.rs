@@ -213,7 +213,7 @@ impl JointKernel<'_> {
 
     /// Without a physical anchor, nonnegative initial memory cannot be
     /// inferred from the retained numerical posterior.
-    pub(super) fn nonexplosive_from(
+    pub(crate) fn nonexplosive_from(
         &self,
         state: Option<&JointPosterior>,
         modes: &BTreeSet<usize>,

@@ -37,7 +37,39 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Millibasis points per basis point (fee rates use the same unit).
+/// Fractional mark displacement on the same physical fill edge. Positive
+/// signed markout is favorable to the order side. Both the reset and the
+/// self-financing reward use this conversion.
+pub(crate) fn fill_mark_displacement(side: i8, displacement_bp: f64) -> Result<f64> {
+    let displacement = f64::from(side) * displacement_bp / 10_000.0;
+    let factor = 1.0 + displacement;
+    if !matches!(side, -1 | 1) || !factor.is_finite() || factor <= 0.0 {
+        return Err("invalid adverse selection reset".into());
+    }
+    Ok(displacement)
+}
+
+/// Fill and price come from the same modeled branch. Keep the weighted
+/// moments in tick units so a reporting consumer never adds a second cash leg.
+#[derive(Clone, Default)]
+pub(super) struct JointFillMoments {
+    pub fill_mass: f64,
+    pub signed_markout: f64,
+    pub price_change: f64,
+    pub joint_adverse_mass: f64,
+}
+
+impl JointFillMoments {
+    pub fn accumulate(&mut self, mass: f64, side: i8, mark: f64, vwap: f64, initial_mark: f64) {
+        let signed = f64::from(side) * (mark - vwap);
+        self.fill_mass += mass;
+        self.signed_markout += mass * signed;
+        self.price_change += mass * (mark - initial_mark);
+        if signed < 0.0 {
+            self.joint_adverse_mass += mass;
+        }
+    }
+}
 
 /// Cell of one fill. Gate cells leave `volume_bin`, `reference_bin` and
 /// `hidden` at `None`: the admission gate cannot know the size of the trade

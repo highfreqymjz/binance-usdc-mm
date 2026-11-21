@@ -186,6 +186,8 @@ struct ProjectionAccumulator {
     escaped: Interval,
 }
 impl JointBranchMeasure {
+    pub(super) fn len(&self) -> usize { self.len }
+
     pub(super) fn new(maximum: usize) -> Self {
         Self {
             contexts: BTreeMap::new(),

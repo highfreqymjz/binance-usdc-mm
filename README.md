@@ -1,45 +1,25 @@
-# Binance USDC 永续做市系统（QR-Hawkes × Joint Bayesian × Certified QVI）
+# Binance USDC 永续做市系统
 
-目标是让真实状态在声明支持域内得到可执行、有证据的决策；域外安全拒绝。工程完成不等于真实盈利，也不是 Real 授权。
+系统用真实订单回答三个问题。这个价位排到自己的概率有多大，成交后价格怎样变化，单边成交后能以什么成本退出。统一 QVI 据此比较当前合法动作在完整库存周期内的预期净财富。
 
-**开发入口（Agent 必须按此顺序读）：** [最终设计](docs/FINAL_SYSTEM_DESIGN.md)（经济/数学/授权唯一规范）→ **[完整交付路线与每个 DoD](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)**（最新版可执行步骤）→ [并行 Agent 文件所有权](docs/AGENT_IMPLEMENTATION_PLAN.md) → [实施状态与历史证据](docs/IMPLEMENTATION_STATUS.md) → [数学证明/Unknown](docs/MATHEMATICAL_ACCEPTANCE.md) → [运行手册](docs/OPERATIONS.md) / [部署说明](deploy/README.md) / [协作规则](AGENTS.md)。唯一总控 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107)。
+|何时更新|依据|结果|
+|---|---|---|
+|每次重要行情或执行事件|真实 L2、Trades、Own Orders、账户状态及冻结模型|QR-Marked Hawkes 更新记忆，Joint Bayesian 更新队列与隐藏成交后验，QVI 决定是否报价、价量、撤改、退出与复核时刻。|
+|一批真实订单结果成熟后|事前预测、尝试、部分成交或删失、成熟 Markout、延迟与实际退出|时间外比较候选模型，更新预测参数及支持域，冻结新 ModelRelease。|
 
-## 唯一生产架构
+`mm-core` 持有单写者状态、净财富控制、硬风险、WAL 和订单 FSM。`exchange-connectors` 接入 Binance、保存来源证据并执行已授权指令。Shadow 使用真实市场数据并强制无发送。Real 需要独立的账户、资金和交易委托。
 
-```text
-真实 Binance 公共 L2/Trades + 私有订单/账户 + 官方规则/费率/请求额度
-      │
-exchange-connectors: 网络/因果接收/有效期/请求/发送协议/恢复
-      │
-mm-core: 单写者 Canonical / 精确 atoms / WAL / 真实 FSM
-         QR-Marked Hawkes（市场物理强度、事件记忆）
-         Joint Bayesian b(Z,Θ)（队列/隐藏成交/延迟/参数）
-         一个 Joint K（观察、价格、Fill、mark、风险、资源、财富）
-         一个固定 T/g 下的期望可清算净财富 Bellman/QVI
-         ├─ 候选：合法价量层数、Keep/Cancel/Amend/Replace、复核 δ
-         ├─ 数值：共享稀疏图/anytime/结构化动作组
-         └─ 待完成认证：策略下界、最优安全策略上界、Residual、
-             有证首达、全域 scope gap、真实统计/路径风险/终端退出
-      │
-      ├─ Shadow：真实数据、真正 QVI/证据、硬 no-send
-      └─ Real：另外的账户权限/风险/资金/T/g 授权 + 保护链才允许发送
-```
+## 开发与使用
 
-**经济目标不变**：`V(S)=sup_{a∈A_adm(S)}Q(S,a)`，`S=(t,X,b,r)`；`T` 是绝对授权终点，`g` 是延迟/失败/未通知成交也必须计入的真实净财富处置。普通新增风险必须是交易所确证的 Post-only、目标账户 Maker=0；应急主动成交只属于单独授权减险/处置。无 RL、固定 spread/TTL/仓位比例、第二库存控制器或虚拟盈利模型。
+下一项经济验收从具体账户与合约开始。冻结真实费率、可交易点差、深度和时段，再追踪事前预测、Own Fill、Markout 与实际退出。当前已有模型和证据模块，实时 Maker 的经济资格、带库存续值和账户周期净财富仍需端到端验证。
 
-**自适应订单量**：合法整数 lot 来自规则、当前授权资本及共同可达保证金/库存/退出风险。#182 的 `q_min·2^k` 是随资本变化的**优先候选**，不是全合法整数数量最优，其他 lot 的 `scope_gap` 必须单列 Unknown。`ρ=notional/C_base` 是优化结果的归一化报告，不是固定百分比或 $500/$50,000 档位。
+- [最终设计](docs/FINAL_SYSTEM_DESIGN.md) · [架构复盘](docs/ARCHITECTURE_REVIEW_20261120.md) · [实施与验收路线](docs/IMPLEMENTATION_ROADMAP.md) · [源码差距与证据状态](docs/IMPLEMENTATION_STATUS.md)
+- [开发协作与文件职责](AGENTS.md) · [数学假设与支持域](docs/MATHEMATICAL_ASSUMPTIONS.md) · [清理与迁移](docs/CLEANUP_AND_MIGRATION.md) · [历史数学核验](docs/MATHEMATICAL_ACCEPTANCE.md)
+- [运行与核账](docs/OPERATIONS.md) · [部署](deploy/README.md) · [首次只读连接](examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)
 
-**发送能力**：内部 300 Hz 是有证轻量决策的研究目标，**绝非每秒 300 条交易所订单**。真实下单受当前 Binance/账户所有 ORDER_COUNT/REQUEST_WEIGHT 窗口、保护预留、已有队列价值和经济增量支配。性能目标为 Receive→Proposal P99.9 ≤5ms 与 Receive→Authorized Send P99.9 ≤10ms，**最新完整模型尚未实测达标**。
-
-## 如何判断完成
-
-按[四轮交付及八项关闭表](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)验收同一冻结版本。域内缺少策略、价值或路径风险证据是未完成；经认证的 EconomicWait 和域外安全拒绝不是同一种结果。当前未提供完整联合验收包，不得据此开启普通 Real Maker。
-
-## 只读入口（不会授予交易权限）
+只读合约查询示例：
 
 ```sh
 cargo build --locked --release -p exchange-connectors
 target/release/exchange-connectors --venue binance --environment live --symbol SOLUSDC query instruments
 ```
-
-Shadow 配置应由 `deploy/bin/mm-mkconfig.py` 使用目标账户和实际官方事实生成，并通过 [OPERATIONS](docs/OPERATIONS.md) 的 hard no-send 审核；示例配置含非真实占位值，不能通过修改开关直接发单。

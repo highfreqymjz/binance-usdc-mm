@@ -524,3 +524,61 @@ pub fn enclose_deterministic_path(
             .collect::<Result<Vec<_>>>()?,
     }))
 }
+
+/// Arithmetic on the represented path law. Forecast mesh, missing support and
+/// statistical errors remain separate from these intervals.
+#[derive(Debug, Clone, Serialize)]
+pub struct ForecastStage {
+    pub accrued_wealth: super::qvi::cell_enclosure::Interval,
+    pub prefix_path_risk: Option<super::qvi::cell_enclosure::Interval>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ForecastBoundaryRisk {
+    pub boundary: crate::risk::PathRiskBoundary,
+    pub probability: Option<super::qvi::cell_enclosure::Interval>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ForecastEndpointValue {
+    pub stage: ForecastStage,
+    /// Incremental modeled policy value after the observation cut.
+    pub incremental_estimate: f64,
+    pub incremental_bound: Option<super::qvi::cell_enclosure::Interval>,
+    /// Arithmetic on the selected observable graph, including its numerical leaves.
+    /// Post-reset accrued wealth plus incremental_estimate, on the represented law.
+    pub modeled_final_estimate: f64,
+    pub modeled_final_wealth: super::qvi::cell_enclosure::Interval,
+    /// Account wealth on first arrival at the absolute economic terminal T.
+    pub modeled_wealth_at_terminal: Option<super::qvi::cell_enclosure::Interval>,
+    /// Final disposed wealth less wealth at T, on the same selected policy.
+    pub modeled_disposal_increment: Option<super::qvi::cell_enclosure::Interval>,
+    pub modeled_path_risk: Option<super::qvi::cell_enclosure::Interval>,
+    pub modeled_boundary_risk: Vec<ForecastBoundaryRisk>,
+    pub unsupported_reasons: Vec<String>,
+}
+
+pub(super) fn represented_wealth<'a>(
+    branches: impl Iterator<Item = &'a super::belief_qvi::JointBranch>,
+) -> Result<super::qvi::cell_enclosure::Interval> {
+    use super::qvi::cell_enclosure::Interval;
+    let mut mass = Interval::point(0.0);
+    let mut wealth = mass;
+    for branch in branches {
+        let p = Interval::point(branch.mass);
+        let bounds = branch.accrued_wealth_bounds;
+        if !branch.mass.is_finite()
+            || branch.mass <= 0.0
+            || !branch.accrued_wealth.is_finite()
+            || !(bounds.lower..=bounds.upper).contains(&branch.accrued_wealth)
+        {
+            return Err("invalid represented wealth atom".into());
+        }
+        mass = mass.add(p)?;
+        wealth = wealth.add(p.mul(bounds)?)?;
+    }
+    if mass.upper < 1.0 - 1e-10 || mass.lower > 1.0 + 1e-10 {
+        return Err("incomplete represented wealth measure".into());
+    }
+    wealth.div_positive(mass)
+}

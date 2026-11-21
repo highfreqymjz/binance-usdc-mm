@@ -126,7 +126,53 @@ enum Mode {
         #[arg(long)]
         core_wal: Option<PathBuf>,
     },
-    /// Offline: anytime-valid prequential comparison of two model lineages
+    /// Forecast an actual order action at a verified, read-only Core WAL prefix.
+    #[cfg(feature = "offline-tools")]
+    ForecastOrderAction {
+        #[arg(long)]
+        core_wal: PathBuf,
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        chain_hash: String,
+        /// Omit to compare every released single Post, Cancel and Reduce against Keep.
+        #[arg(long)]
+        action: Vec<String>,
+        /// Frozen action evidence through an earlier or equal authenticated WAL cut.
+        #[arg(long)]
+        action_evidence: Option<PathBuf>,
+        /// Original raw service WAL used to recover venue execution and event times.
+        #[arg(long, requires = "action_evidence")]
+        raw_evidence_wal: Option<PathBuf>,
+        #[arg(long)]
+        horizon_ns: u64,
+    },
+    /// Fit and score public aggTrade side arrivals with production Hawkes memory.
+    #[cfg(feature = "offline-tools")]
+    ScorePublicTrades {
+        #[arg(long)]
+        csv: PathBuf,
+        #[arg(long)]
+        csv_sha256: String,
+        #[arg(long)]
+        split_ms: u64,
+    },
+    /// Score frozen public Mid-direction forecasts on one USD-M bookTicker CSV day.
+    #[cfg(feature = "offline-tools")]
+    ScorePublicBook {
+        #[arg(long)]
+        csv: PathBuf,
+        /// SHA-256 of the CSV extracted from the checksum-verified official ZIP.
+        #[arg(long)]
+        csv_sha256: String,
+        /// First holdout second (UTC Unix milliseconds, on a whole second).
+        #[arg(long)]
+        split_ms: u64,
+        /// Emit one JSON line per observed holdout origin (including immature labels).
+        #[arg(long)]
+        rows: bool,
+    },
+    /// Offline: diagnostic prequential comparison of two model lineages
     /// (learning logs with `prediction_scored` records) on the same real
     /// observations, held out from --split-ns (nominal threshold at --alpha).
     #[cfg(feature = "offline-tools")]
@@ -461,6 +507,9 @@ fn offline_command(command: &Mode) -> bool {
             | Mode::ReleasePlan { .. }
             | Mode::ExportActionEvidence { .. }
             | Mode::ComparePrequential { .. }
+            | Mode::ScorePublicBook { .. }
+            | Mode::ScorePublicTrades { .. }
+            | Mode::ForecastOrderAction { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
@@ -480,6 +529,128 @@ pub fn run_offline() -> Result<()> {
 fn run_cli(cli: Cli) -> Result<()> {
     exchange_connectors::validate_symbol(&cli.symbol)?;
     match &cli.command {
+        #[cfg(feature = "offline-tools")]
+        Mode::ForecastOrderAction { core_wal, sequence, chain_hash, action, horizon_ns, action_evidence, raw_evidence_wal } => {
+            use exchange_connectors::{action_evidence::{Dataset, coverage}, learning_store::CoreWatermark};
+            let hash = mm_core::journal::parse_hex(chain_hash).ok_or("invalid Core chain hash")?;
+            let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(&hash) };
+            let core = mm_core::engine::Engine::inspect_history_through(
+                core_wal, cli.maximum_bytes, *sequence, hash, |_, _, _, _| Ok(()),
+            )?;
+            if core.config.contract.identity.instrument != cli.symbol {
+                return Err("order forecast symbol differs from the recorded contract".into());
+            }
+            let dataset: Option<Dataset> = action_evidence.as_ref().map(|path| {
+                serde_json::from_slice(&read_bounded(path, cli.maximum_bytes)?).map_err(|e| e.to_string())
+            }).transpose()?;
+            let artifact = core.continuous.as_ref().ok_or("active release absent")?;
+            let history = dataset.as_ref().map(|dataset| {
+                coverage::ForecastHistory::open(dataset, &core, core_wal, cli.maximum_bytes, &cut)
+            }).transpose()?;
+            let menu = mm_core::joint::qvi_runtime::action_outcome::economic_action_menu(&core)?;
+            let groups: std::collections::BTreeMap<_, _> = menu.iter().flat_map(|(group, ids)| {
+                ids.iter().map(move |id| (*id, *group))
+            }).collect();
+            let mut actions = vec![artifact.baseline_action.as_str()];
+            if action.is_empty() {
+                actions.extend(groups.keys().copied().filter(|id| *id != artifact.baseline_action.as_str()));
+            } else {
+                for id in action {
+                    if !actions.contains(&id.as_str()) { actions.push(id.as_str()); }
+                }
+            }
+            let mut best = std::collections::BTreeMap::new();
+            let mut evaluated = std::collections::BTreeMap::new();
+            let mut valued = std::collections::BTreeMap::new();
+            let mut baseline_value = None;
+            // Joint path cells can be large. Retain just the baseline value and group
+            // summaries after writing each row, regardless of the released lot domain.
+            use std::io::Write as _;
+            let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+            output.write_all(b"{\"actions\":[").map_err(|e| e.to_string())?;
+            for (index, id) in actions.into_iter().enumerate() {
+                let base_id = id.split_once("@review:").map_or(id, |(base, _)| base);
+                let group = groups.get(base_id).copied();
+                if let Some(group) = group { *evaluated.entry(group).or_insert(0usize) += 1; }
+                let mut row = serde_json::json!({"action": id, "economic_action": group});
+                match mm_core::joint::qvi_runtime::action_outcome::forecast_order_action(&core, id, *horizon_ns) {
+                    Ok(evaluation) => {
+                        row["plan"] = serde_json::json!(evaluation.plan);
+                        row["review_seconds"] = serde_json::json!(evaluation.review_seconds);
+                        row["withdrawn_commands"] = serde_json::json!(evaluation.withdrawn_commands);
+                        row["held_commands"] = serde_json::json!(evaluation.held_commands);
+                        match evaluation.continuation {
+                            Ok(value) => {
+                                if let Some(group) = group {
+                                    *valued.entry(group).or_insert(0usize) += 1;
+                                    let slot = best.entry(group).or_insert((id, value.modeled_final_estimate));
+                                    if value.modeled_final_estimate > slot.1 { *slot = (id, value.modeled_final_estimate); }
+                                }
+                                if id == artifact.baseline_action {
+                                    baseline_value = Some(value.clone());
+                                }
+                                if let Some(base) = &baseline_value {
+                                    row["modeled_value_minus_baseline"] = serde_json::json!(value.modeled_final_estimate - base.modeled_final_estimate);
+                                    if let Some((candidate, reference)) = value.incremental_bound.zip(base.incremental_bound) {
+                                        let difference = value.stage.accrued_wealth.add(candidate)?
+                                            .sub(base.stage.accrued_wealth.add(reference)?)?;
+                                        row["value_difference_bound"] = serde_json::json!(difference);
+                                    }
+                                }
+                                row["continuation"] = serde_json::json!(value);
+                            }
+                            Err(reason) => row["continuation_unavailable"] = reason.into(),
+                        }
+                        match evaluation.forecast {
+                            Ok(forecast) => {
+                                let mut coverage = history.as_ref().map(|history| history.for_action(&forecast)).transpose()?;
+                                if let (Some(path), Some(report)) = (raw_evidence_wal, coverage.as_mut()) {
+                                    report.attach_execution_clocks(path, cli.maximum_bytes, &cli.symbol, &core.config.contract.identity.account)?;
+                                }
+                                let support = coverage.as_ref().map_or(coverage::FillSupport::Unidentified, |s|s.mature_fill_support);
+                                match artifact.forecast_bundle_stage(&forecast) {
+                                    Ok(stage) => row["stage"] = serde_json::json!(stage),
+                                    Err(reason) => row["stage_unavailable"] = reason.into(),
+                                }
+                                row["own_fill_support"] = serde_json::json!(support);
+                                row["evidence"] = serde_json::json!(coverage);
+                                row["forecast"] = serde_json::json!(forecast);
+                            }
+                            Err(reason) => row["forecast_unavailable"] = reason.into(),
+                        }
+                    }
+                    Err(reason) => row["unavailable"] = reason.into(),
+                }
+                if index != 0 { output.write_all(b",").map_err(|e| e.to_string())?; }
+                serde_json::to_writer(&mut output, &row).map_err(|e| e.to_string())?;
+            }
+            let comparison: std::collections::BTreeMap<_, _> = menu.iter().map(|(&group, ids)| {
+                let estimate = best.get(group);
+                (group, serde_json::json!({
+                    "released_base_actions": ids.len(),
+                    "evaluated_rows": evaluated.get(group).copied().unwrap_or(0),
+                    "valued_rows": valued.get(group).copied().unwrap_or(0),
+                    "best_valued_action": estimate.map(|&(id, _)| id),
+                    "best_modeled_final_wealth": estimate.map(|&(_, value)| value),
+                }))
+            }).collect();
+            let header = serde_json::json!({
+                "cut": cut, "baseline": artifact.baseline_action, "comparison": comparison,
+                "selection": if action.is_empty() { "released_single_commands" } else { "requested_actions" },
+                "terminal_time_ns": artifact.model_deadline_ns(artifact.value_terminal_time()?)?,
+                "exit_policy_identity": artifact.approved_exit_policy_identity()?,
+                "value_hash": artifact.value_hash()?, "horizon_ns": horizon_ns,
+            });
+            output.write_all(b"]").map_err(|e| e.to_string())?;
+            for (key, value) in header.as_object().unwrap() {
+                output.write_all(b",").map_err(|e| e.to_string())?;
+                serde_json::to_writer(&mut output, key).map_err(|e| e.to_string())?;
+                output.write_all(b":").map_err(|e| e.to_string())?;
+                serde_json::to_writer(&mut output, value).map_err(|e| e.to_string())?;
+            }
+            output.write_all(b"}\n").and_then(|_| output.flush()).map_err(|e| e.to_string())?;
+            Ok(())
+        }
         #[cfg(feature = "offline-tools")]
         Mode::BuildRelease {
             input,
@@ -710,6 +881,36 @@ fn run_cli(cli: Cli) -> Result<()> {
                 },
             )?;
             write_json(&mut std::io::stdout().lock(), &capacity)
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::ScorePublicTrades { csv, csv_sha256, split_ms } => {
+            let bytes = read_bounded(csv, cli.maximum_bytes)?;
+            let report = exchange_connectors::prequential::public_trades::evaluate(
+                &bytes, csv, &cli.symbol, csv_sha256, *split_ms,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::ScorePublicBook {
+            csv,
+            csv_sha256,
+            split_ms,
+            rows,
+        } => {
+            use exchange_connectors::prequential::public_book::evaluate;
+            let bytes = read_bounded(csv, cli.maximum_bytes)?;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            let report = evaluate(&bytes, csv, &cli.symbol, csv_sha256, *split_ms, |row| {
+                if *rows {
+                    write_json_line(&mut out, row)?;
+                }
+                Ok(())
+            })?;
+            if *rows {
+                out.flush().map_err(|e| e.to_string())
+            } else {
+                write_json(&mut out, &report)
+            }
         }
         #[cfg(feature = "offline-tools")]
         Mode::ComparePrequential {

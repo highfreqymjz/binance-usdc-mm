@@ -1,6 +1,6 @@
 # Agent 协作规则
 
-先读[经济与权限规范](docs/FINAL_SYSTEM_DESIGN.md)、[四轮交付及唯一关闭表](docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)、[A/B 文件边界](docs/AGENT_IMPLEMENTATION_PLAN.md)和[证据状态](docs/IMPLEMENTATION_STATUS.md)。#107 统一协调。
+先读[最终设计](docs/FINAL_SYSTEM_DESIGN.md)、[交付路线](docs/IMPLEMENTATION_ROADMAP.md)和[实施状态](docs/IMPLEMENTATION_STATUS.md)。实现与删改分别核对[数学假设](docs/MATHEMATICAL_ASSUMPTIONS.md)和[迁移清单](docs/CLEANUP_AND_MIGRATION.md)。发布、恢复和授权以[运行手册](docs/OPERATIONS.md)为入口。
 
 ## 生产和数学红线
 
@@ -19,7 +19,11 @@
 
 PR 写明 base/被测 SHA、ModelRelease/配置、支持域与域外反例、同 K/π/T/g/风险/请求身份、执行的检查与原始证据、剩余缺口及对恢复、保护与截止时间的影响。允许最小确定性概率/区间反例、账务与 WAL 检查；未执行不得写 PASS。不因警告直接删代码，先核调用、迁移和证明用途。
 
-## 技术接口： JointKernel → 认证接口
+## 交付职责
+
+Core 交接决策前状态、候选与可执行基准、财富差、误差单位和命令前缀。连接器交接真实来源、尝试、成交、删失、费用和证据水位。共享文档由集成者沿同一账户、Release 和库存周期复核。拟合与发布在离线进行。热路径只更新状态和动作。每项新增数学研究写明消费它的行动、真实预测指标或硬安全不变量。
+
+## JointKernel 的局部数值接口
 
 版本 `joint-generator-on-potential-v1`。A 在 `mm-core/src/joint/belief_qvi.rs` 实现，求解器通过下列只读接口消费，按 #56 留存独立复核证据。
 

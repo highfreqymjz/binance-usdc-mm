@@ -26,6 +26,8 @@ pub(super) fn add_weighted_moment(
 #[serde(deny_unknown_fields)]
 pub enum FspEvidence {
     Silence,
+    Unobserved,
+    Reconciliation,
     Mark {
         label: String,
         conditional_intensity: Interval,
@@ -57,6 +59,77 @@ pub struct FilteredFspEnclosure {
     pub omitted_weight: Interval,
 }
 impl FilteredFspEnclosure {
+    /// Authoritative endpoint evidence is an indicator, not a clock density.
+    /// The map must preserve wealth, slot ceilings and command support.
+    pub(super) fn reconcile_endpoint(
+        &self,
+        time: f64,
+        command_support: Option<cme_fsp::CommandSupport>,
+        mut reconcile: impl FnMut(JointBranch) -> Result<Option<JointBranch>>,
+    ) -> Result<Self> {
+        let partition = self.normalized_partition()?;
+        let mut retained = Vec::new();
+        let mut mass = Interval::point(0.0);
+        for (cell, &weight) in self.retained.iter().zip(&partition) {
+            if weight.upper > 0.0
+                && let Some(next) = reconcile(cell.clone().into_branch(1.0, time))?
+            {
+                mass = mass.add(weight)?;
+                retained.push(cme_fsp::ConditionalCmeState::from_branch(next, weight));
+            }
+        }
+        if mass.lower <= 0.0 {
+            return Err("reconciliation has no positive retained endpoint evidence".into());
+        }
+        let omitted_weight = Interval { lower: 0.0, upper: partition[self.retained.len()].upper };
+        let scale = Interval::point(1.0).div_positive(self.normalizer)?;
+        let normalize = |moment: Option<f64>| moment
+            .and_then(|value| Interval::point(value).mul(scale).ok())
+            .map(|bound| bound.upper);
+        let result = Self {
+            evidence: FspEvidence::Reconciliation,
+            continuation_anchor: None,
+            command_support,
+            normalizer: cme_fsp::probability(mass.add(omitted_weight)?)?,
+            retained,
+            omitted_weight,
+            omitted_abs_wealth: normalize(self.omitted_abs_wealth),
+            omitted_delivery_slots: normalize(self.omitted_delivery_slots),
+            omitted_slot_moment: self.omitted_slot_moment.and_then(|moment| moment.scale(scale)),
+        };
+        result.validate()?;
+        Ok(result)
+    }
+
+    /// Reuse both sides of the same evidence partition when seeding the next
+    /// leg. Last entry is the escaped component; no subtraction of nearly
+    /// equal unnormalized masses is needed to build the complements.
+    pub(super) fn normalized_partition(&self) -> Result<Vec<Interval>> {
+        self.validate()?;
+        let weights = || self.retained.iter().map(|c| c.mass).chain(std::iter::once(self.omitted_weight));
+        let zero = Interval::point(0.0);
+        let one = Interval::point(1.0);
+        let mut prefix = zero;
+        let mut result = Vec::with_capacity(self.retained.len() + 1);
+        for weight in weights() {
+            result.push(prefix);
+            prefix = prefix.add(weight)?;
+        }
+        let mut suffix = zero;
+        for (slot, weight) in result.iter_mut().rev().zip(weights().rev()) {
+            let other = slot.add(suffix)?;
+            let direct = first_arrival::conditional_subevent(weight, self.normalizer)?;
+            let complement = one.sub(first_arrival::conditional_subevent(other, self.normalizer)?)?;
+            *slot = Interval {
+                lower: direct.lower.max(complement.lower).max(0.0),
+                upper: direct.upper.min(complement.upper).min(1.0),
+            };
+            slot.validate()?;
+            suffix = suffix.add(weight)?;
+        }
+        Ok(result)
+    }
+
     /// Conditional probability of a set of discrete mixture components. A
     /// Gaussian component's coordinates are means, not physical samples.
     /// Unknown destinations of omitted paths contribute at most once.
@@ -125,22 +198,74 @@ impl FilteredFspEnclosure {
         &self,
         mut mass: impl FnMut(&cme_fsp::ConditionalCmeState) -> Result<Interval>,
     ) -> Result<Interval> {
-        let mut selected = Interval {
+        self.conditional_path_risk_bound(|atom| mass(atom).map(Some))?
+            .ok_or_else(|| "missing FSP component probability".into())
+    }
+    /// Conditional probability of a future path event under a single policy.
+    /// Each callback must bound the probability for the entire conditional
+    /// cell, including its continuous and count distributions. The callback
+    /// must use the same stopping horizon and policy for every cell. Omitted
+    /// paths may all incur the event. An unknown retained-cell probability
+    /// leaves the result unknown.
+    pub fn conditional_path_risk_bound(
+        &self,
+        mut risk: impl FnMut(&cme_fsp::ConditionalCmeState) -> Result<Option<Interval>>,
+    ) -> Result<Option<Interval>> {
+        self.validate()?;
+        let mut event_weight = Interval {
             lower: 0.0,
             upper: self.omitted_weight.upper,
         };
-        for atom in &self.retained {
-            selected = selected.add(atom.mass.mul(mass(atom)?)?)?;
+        let mut complement_weight = event_weight;
+        let one = Interval::point(1.0);
+        for cell in &self.retained {
+            if cell.mass.upper == 0.0 {
+                continue;
+            }
+            let Some(probability) = risk(cell)? else {
+                return Ok(None);
+            };
+            probability.validate()?;
+            if probability.lower < 0.0 || probability.upper > 1.0 {
+                return Err("conditional path risk outside probability domain".into());
+            }
+            event_weight = event_weight.add(cell.mass.mul(probability)?)?;
+            complement_weight = complement_weight.add(cell.mass.mul(one.sub(probability)?)?)?;
         }
-        let mut p = selected.div_positive(self.normalizer)?;
-        p.upper = p.upper.min(1.0);
-        p.lower = p.lower.max(0.0);
-        p.validate()?;
-        Ok(p)
+        let mut probability = first_arrival::conditional_subevent(event_weight, self.normalizer)?;
+        let from_complement = one.sub(first_arrival::conditional_subevent(complement_weight, self.normalizer)?)?;
+        probability.lower = probability.lower.max(from_complement.lower).max(0.0);
+        probability.upper = probability.upper.min(from_complement.upper).min(1.0);
+        probability.validate()?;
+        Ok(Some(probability))
     }
+
+    /// Normalize the *same* enclosed endpoint measure the filter carries to
+    /// the next observation. The TV calculation already includes mass and
+    /// normalization roundoff, and includes escaped mass once. A density
+    /// discrepancy or an unconditional first-arrival mass is not posterior TV.
+    pub(crate) fn bellman_budget(
+        &self,
+        posterior: &JointPosterior,
+    ) -> Result<qvi::ConditionedBellmanBudget> {
+        self.validate()?;
+        let partition = self.normalized_partition()?;
+        Ok(qvi::ConditionedBellmanBudget {
+            evidence_unit: if matches!(self.evidence, FspEvidence::Mark { .. }) {
+                qvi::BellmanEvidenceUnit::DensityPerSecond
+            } else {
+                qvi::BellmanEvidenceUnit::ProbabilityMass
+            },
+            normalizer: self.normalizer,
+            posterior_tv_upper: self.posterior_tv_upper(posterior)?,
+            omitted_probability_upper: partition[self.retained.len()].upper,
+        })
+    }
+
     /// First moment of accrued wealth for this very same filtered law. This
     /// does not bound a quantile, an exit payoff or a future feedback policy.
     pub fn accrued_wealth_interval(&self) -> Result<Option<Interval>> {
+        self.validate()?;
         Self::integrate_wealth(
             &self.retained,
             self.normalizer,
@@ -162,6 +287,7 @@ impl FilteredFspEnclosure {
         omitted_continuation: Option<Interval>,
         continuation: impl FnMut(&cme_fsp::ConditionalCmeState) -> Result<Option<Interval>>,
     ) -> Result<Option<Interval>> {
+        self.validate()?;
         Self::integrate_wealth(
             &self.retained,
             self.normalizer,
@@ -180,6 +306,17 @@ impl FilteredFspEnclosure {
         omitted_continuation: Option<Interval>,
         mut continuation: impl FnMut(&cme_fsp::ConditionalCmeState) -> Result<Option<Interval>>,
     ) -> Result<Option<Interval>> {
+        normalizer.validate()?;
+        omitted_weight.validate()?;
+        if normalizer.lower <= 0.0 || omitted_weight.lower < 0.0 {
+            return Err("invalid wealth evidence or omitted weight".into());
+        }
+        if omitted_abs_wealth.is_some_and(|tail| !tail.is_finite() || tail < 0.0) {
+            return Err("invalid omitted absolute wealth moment".into());
+        }
+        if let Some(future) = omitted_continuation {
+            future.validate()?;
+        }
         let mut value = if omitted_weight.upper == 0.0 {
             Interval::point(0.0)
         } else {
@@ -193,6 +330,10 @@ impl FilteredFspEnclosure {
             .add(omitted_weight.mul(future)?)?
         };
         for atom in states {
+            atom.mass.validate()?;
+            if atom.mass.lower < 0.0 {
+                return Err("negative wealth component weight".into());
+            }
             if atom.mass.upper == 0.0 {
                 continue;
             }
@@ -225,12 +366,12 @@ impl FilteredFspEnclosure {
                     return Err("invalid marked FSP intensity".into());
                 }
             }
-            FspEvidence::Silence
+            FspEvidence::Silence | FspEvidence::Unobserved | FspEvidence::Reconciliation
                 if self.normalizer.upper > 1.0 || self.omitted_weight.upper > 1.0 =>
             {
                 return Err("invalid FSP survival mass".into());
             }
-            FspEvidence::Silence => (),
+            FspEvidence::Silence | FspEvidence::Unobserved | FspEvidence::Reconciliation => (),
         }
         if [self.omitted_abs_wealth, self.omitted_delivery_slots]
             .into_iter()
@@ -246,14 +387,16 @@ impl FilteredFspEnclosure {
         {
             return Err("invalid marked posterior enclosure".into());
         }
+        let mut total_weight = self.omitted_weight;
         for atom in &self.retained {
             atom.mass.validate()?;
+            atom.accrued_wealth_bounds.validate()?;
             if atom.mass.lower < 0.0 {
                 return Err("negative marked state density".into());
             }
+            total_weight = total_weight.add(atom.mass)?;
         }
-        let total = self.probability_of(|_| true)?;
-        if total.lower > 1.0 || total.upper < 1.0 {
+        if total_weight.lower > self.normalizer.upper || total_weight.upper < self.normalizer.lower {
             return Err("marked posterior does not enclose unit mass".into());
         }
         Ok(())
@@ -268,6 +411,7 @@ pub enum PropagationRoute {
     StationaryFsp,
     ExactGaussianFsp,
     RoundedGaussianFsp,
+    CoupledClockFsp,
     HybridCubature,
     HybridGaussian,
     HybridMixed,
@@ -308,6 +452,10 @@ pub struct JointOperatorError {
     /// the stopped first-arrival law was not certified by this kernel.
     #[serde(default)]
     pub first_arrival: Option<f64>,
+    /// Forward probability of any first receipt by the end of this leg,
+    /// measured from the pre-receipt prior over the full covered interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any_receipt_by_end: Option<first_arrival::ForwardReceiptProbability>,
     /// Continuous spatial enclosure error for the represented kernel.
     #[serde(default)]
     pub continuous_spatial: Option<f64>,
@@ -378,6 +526,7 @@ impl Default for JointOperatorError {
             escaped_tail: None,
             path_risk: None,
             first_arrival: None,
+            any_receipt_by_end: None,
             continuous_spatial: None,
             time_discretization: None,
             operator_splitting: None,
@@ -399,7 +548,122 @@ impl Default for JointOperatorError {
     }
 }
 
+/// Conditional mean difference between actual wealth and the stopped-mark
+/// functional on the paths that hit the nonpositive mark before this receipt.
+/// The full boundary evidence binds the correction to the reference measure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkedWealthCorrection {
+    pub kernel_version: String,
+    pub boundary: MarkedBoundaryEvidence,
+    pub conditional_mean_difference: Interval,
+}
+
 impl JointOperatorError {
+    /// If E[|W|; omitted, evidence] <= a, the conditional omitted
+    /// contribution lies in [-a/Z, a/Z]. Z is a mass or packet density.
+    pub(crate) fn omitted_wealth_width(
+        abs_moment: Option<f64>,
+        evidence: Interval,
+    ) -> Result<Option<f64>> {
+        abs_moment.map(|a| {
+            if !a.is_finite() || a < 0.0 {
+                return Err("invalid omitted absolute wealth moment".into());
+            }
+            Interval::point(a)
+                .div_positive(evidence)?
+                .mul(Interval::point(2.0))
+                .map(|width| width.upper)
+        }).transpose()
+    }
+
+    /// Absolute deviation in money units from the reported mean on this leg.
+    pub(crate) fn accrued_mean_error(
+        mean: Option<Interval>,
+        reported: f64,
+    ) -> Result<Option<f64>> {
+        let nominal = Interval::point(reported);
+        nominal.validate()?;
+        mean.map(|range| {
+            range.validate()?;
+            let delta = range.sub(nominal)?;
+            Ok(delta.lower.abs().max(delta.upper.abs()))
+        })
+        .transpose()
+    }
+
+    /// Wealth on this hybrid packet. If only the stopped-mark functional is
+    /// available, a caller-supplied range must cover the conditional mean of
+    /// actual accrued wealth MINUS that functional given this packet AND a
+    /// pre-receipt nonpositive mark. It is not an unconditional exit payoff.
+    pub fn packet_accrued_wealth(
+        &self,
+        after_hit_difference: Option<&MarkedWealthCorrection>,
+    ) -> Result<Option<Interval>> {
+        let Some(packet) = &self.marked_packet_density else {
+            return Ok(None);
+        };
+        packet.validate()?;
+        if let Some(correction) = after_hit_difference {
+            if correction.kernel_version.is_empty()
+                || self.kernel_version.as_ref() != Some(&correction.kernel_version)
+                || self.nonpositive_mark_at_receipt.as_ref() != Some(&correction.boundary)
+                || correction.boundary.packet != packet.packet
+                || correction.boundary.label != packet.label
+                || correction.boundary.duration_seconds != packet.duration_seconds
+                || correction.boundary.hit_by_given_receipt.origin_seconds != packet.origin_seconds
+                || correction.boundary.receipt_density != packet.per_second
+            {
+                return Err("mark-wealth correction has different kernel or packet evidence".into());
+            }
+            correction.conditional_mean_difference.validate()?;
+            correction.boundary.conditional_probability()?;
+        }
+        if packet.per_second.lower <= 0.0 {
+            return Ok(None);
+        }
+        if let Some(v) = packet.accrued_wealth_density {
+            return v.div_positive(packet.per_second).map(Some);
+        }
+        let (Some(base), Some(hit)) = (
+            packet.accrued_with_stopped_mark_density,
+            &self.nonpositive_mark_at_receipt,
+        ) else {
+            return Ok(None);
+        };
+        if hit.packet != packet.packet
+            || hit.label != packet.label
+            || hit.duration_seconds != packet.duration_seconds
+            || hit.hit_by_given_receipt.origin_seconds != packet.origin_seconds
+            || hit.receipt_density != packet.per_second
+        {
+            return Err("mark-wealth correction belongs to different packet evidence".into());
+        }
+        let probability = hit.conditional_probability()?;
+        if probability.upper == 0.0 {
+            return base.div_positive(packet.per_second).map(Some);
+        }
+        let Some(correction) = after_hit_difference else {
+            return Ok(None);
+        };
+        let difference = correction.conditional_mean_difference;
+        let conditioned = base.div_positive(packet.per_second).and_then(|b| {
+            b.add(probability.mul(difference)?)
+        });
+        let joint = hit.hit_and_receipt_density.mul(difference)
+            .and_then(|extra| base.add(extra))
+            .and_then(|sum| sum.div_positive(packet.per_second));
+        match (conditioned, joint) {
+            (Ok(a), Ok(b)) => {
+                let both = Interval { lower: a.lower.max(b.lower), upper: a.upper.min(b.upper) };
+                both.validate()?;
+                Ok(Some(both))
+            }
+            (Ok(bound), Err(_)) | (Err(_), Ok(bound)) => Ok(Some(bound)),
+            (Err(a), Err(b)) => Err(format!("packet wealth correction not representable: {a}; {b}")),
+        }
+    }
+
     /// Conditional expected increment at the actual packet reset only. This
     /// is already included in accrued wealth; never add it to that total.
     pub fn marked_jump_wealth(&self) -> Result<Option<Interval>> {
@@ -484,6 +748,7 @@ impl JointOperatorError {
             escaped_tail,
             path_risk: None,
             first_arrival: None,
+            any_receipt_by_end: None,
             continuous_spatial: None,
             time_discretization: None,
             operator_splitting: None,
@@ -534,6 +799,12 @@ impl JointOperatorError {
         ] {
             if value.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
                 return Err(format!("invalid joint operator {name} error"));
+            }
+        }
+        if let Some(p) = &self.any_receipt_by_end {
+            p.validate()?;
+            if self.kernel_version.is_none() {
+                return Err("forward first-receipt probability lacks kernel identity".into());
             }
         }
         if let Some(proof) = &self.filtered_fsp {
@@ -676,6 +947,16 @@ impl JointOperatorError {
             && bound_preserved(self.escaped_tail, previous.escaped_tail)
             && bound_preserved(self.path_risk, previous.path_risk)
             && bound_preserved(self.first_arrival, previous.first_arrival)
+            && previous.any_receipt_by_end.as_ref().is_none_or(|old| {
+                self.any_receipt_by_end.as_ref().is_some_and(|p| {
+                    p.prior_fingerprint == old.prior_fingerprint
+                        && p.flow == old.flow
+                        && p.origin_seconds == old.origin_seconds
+                        && p.duration_seconds == old.duration_seconds
+                        && p.probability.lower >= old.probability.lower
+                        && p.probability.upper <= old.probability.upper
+                })
+            })
             && bound_preserved(self.continuous_spatial, previous.continuous_spatial)
             && bound_preserved(self.time_discretization, previous.time_discretization)
             && bound_preserved(self.operator_splitting, previous.operator_splitting)
@@ -720,44 +1001,115 @@ impl JointOperatorError {
     /// latch keeps this component unknown, so a numerical transition cannot
     /// silently authorize control.
     pub(crate) fn qualify_posterior_paths(mut self, posterior: &JointPosterior) -> Self {
-        let mut path_unknown = false;
-        for branch in &posterior.branches {
-            if let Some(path) = &branch.path_risk {
-                path_unknown |= path.continuous_path_unknown
+        let unresolved = |path: Option<&crate::risk::PathRiskState>| {
+            path.is_none_or(|path| {
+                path.status() == crate::risk::PathRiskStatus::Unknown
+                    || path.continuous_path_unknown
                     || path.boundary_unknown
                     || path.history_unknown
-                    || path.physical_coordinate_tube_unknown;
-            }
-        }
+                    || path.physical_coordinate_tube_unknown
+            })
+        };
+        let path_unknown = posterior.branches.iter().any(|branch| {
+            branch.mass > 0.0 && unresolved(branch.path_risk.as_ref())
+        }) || self.filtered_fsp.as_ref().is_some_and(|proof| {
+            proof.retained.iter().any(|cell| {
+                cell.mass.upper > 0.0 && unresolved(cell.path_risk.as_ref())
+            })
+        });
         // Clear latches on the retained atoms cannot qualify omitted paths or
         // establish a missing upstream crossing bound.
         if path_unknown {
             self.path_risk = None;
             self.certified = false;
             self = self
-                .with_unknown_reason("retained posterior contains an unresolved path-risk latch");
+                .with_unknown_reason("retained posterior path-risk prefix missing or unresolved");
         }
         self
     }
 
-    pub(crate) fn qualifies_for_control(&self, kernel_version: &str) -> bool {
+    /// The independent order gate has no Bellman continuation/payoff proof.
+    /// Keep its exact legacy lane separate from the consumer of a nonzero
+    /// filtered measure. A list of scalar errors is not a control certificate.
+    pub(crate) fn exact_for_unbudgeted_control(&self, kernel_version: &str) -> bool {
         self.certified
+            && self.validate().is_ok()
             && self.kernel_version.as_deref() == Some(kernel_version)
-            && self.observation_likelihood == Some(0.0)
-            && (self.marked_density().is_none()
-                || self.marked_density_error_per_second == Some(0.0))
-            && self.transition == Some(0.0)
-            && self.escaped_tail == Some(0.0)
-            && self.path_risk == Some(0.0)
-            && self.first_arrival == Some(0.0)
-            && self.continuous_spatial == Some(0.0)
-            && self.time_discretization == Some(0.0)
-            && self.operator_splitting == Some(0.0)
-            && self.boundary_crossing == Some(0.0)
-            && self.wealth_tail == Some(0.0)
-            && self.expected_wealth_error == Some(0.0)
-            && self.roundoff == Some(0.0)
             && self.unknown_reasons.is_empty()
+            && [
+                self.observation_likelihood,
+                self.transition,
+                self.escaped_tail,
+                self.path_risk,
+                self.first_arrival,
+                self.continuous_spatial,
+                self.time_discretization,
+                self.operator_splitting,
+                self.boundary_crossing,
+                self.wealth_tail,
+                self.expected_wealth_error,
+                self.roundoff,
+            ]
+            .into_iter()
+            .all(|bound| bound.is_some_and(|x| x == 0.0))
+            && (self.marked_density().is_none()
+                || self
+                    .marked_density_error_per_second
+                    .is_some_and(|x| x == 0.0))
+    }
+
+    /// Budget the current conditional law once for all candidate differences.
+    /// Historical wealth, mark density, and forward risk mass are not TV.
+    pub(crate) fn control_value_budget(
+        &self,
+        kernel_version: &str,
+        endpoint: &str,
+        posterior: &JointPosterior,
+        no_support_projection: bool,
+    ) -> Result<Option<qvi::ConditionedBellmanBudget>> {
+        if let Some(proof) = self.conditioned_measure(kernel_version, endpoint)? {
+            return proof.bellman_budget(posterior).map(Some);
+        }
+        Ok((no_support_projection && self.exact_for_unbudgeted_control(kernel_version))
+            .then_some(qvi::ConditionedBellmanBudget {
+            evidence_unit: qvi::BellmanEvidenceUnit::ProbabilityMass,
+            normalizer: Interval::point(1.0),
+            posterior_tv_upper: 0.0,
+            omitted_probability_upper: 0.0,
+        }))
+    }
+
+    /// A filtered measure qualifies for *budgeting*, not admission. This
+    /// checks the proof provenance and its exact endpoint; it does not infer
+    /// a future stopped law, an omitted payoff, or a first-passage bound.
+    /// Exact Gaussian/FSP partitions already enclose the supported continuous
+    /// law; coupled-clock time error can be stored in the omitted submeasure.
+    /// None of those errors may be charged again as independent TV terms. A
+    /// rounded Gaussian or hybrid point endpoint does not imply such a bound.
+    pub(crate) fn conditioned_measure(
+        &self,
+        kernel_version: &str,
+        endpoint: &str,
+    ) -> Result<Option<&FilteredFspEnclosure>> {
+        self.validate()?;
+        let Some(proof) = &self.filtered_fsp else {
+            return Ok(None);
+        };
+        if self.kernel_version.as_deref() != Some(kernel_version)
+            || proof.continuation_anchor.as_deref() != Some(endpoint)
+            || !matches!(
+                self.propagation_route,
+                Some(
+                    PropagationRoute::StationaryFsp
+                        | PropagationRoute::ExactGaussianFsp
+                        | PropagationRoute::CoupledClockFsp
+                        | PropagationRoute::ZeroDuration
+                )
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(proof))
     }
 }
 
@@ -939,3 +1291,6 @@ impl JointSupportProjection {
         }
     }
 }
+
+#[cfg(test)]
+mod frozen_risk_tests;

@@ -1079,13 +1079,9 @@ impl Program {
             .iter()
             .position(|f| matches!(f, qvi_runtime::Feature::MarkPrice));
         for reset in &adverse.resets {
-            let factor = 1.0 + f64::from(reset.side) * reset.displacement_bp / 10_000.0;
-            if !matches!(reset.side, 1 | -1)
-                || !reset.displacement_bp.is_finite()
-                || !(factor > 0.0 && factor.is_finite())
-            {
-                return Err("invalid adverse selection reset".into());
-            }
+            let factor = 1.0 + super::adverse_selection::fill_mark_displacement(
+                reset.side, reset.displacement_bp,
+            )?;
             if self
                 .edge_wealth
                 .iter()
@@ -1188,7 +1184,9 @@ impl Program {
                     "joint adverse mark displacement is already in the physical reset".into(),
                 );
             }
-            let delta = f64::from(reset.side) * reset.displacement_bp / 10_000.0;
+            let delta = super::adverse_selection::fill_mark_displacement(
+                reset.side, reset.displacement_bp,
+            )?;
             mark.reset.scale[mark_axis] += delta;
             if delta != 0.0 {
                 if mark.reset.couplings.is_empty() {

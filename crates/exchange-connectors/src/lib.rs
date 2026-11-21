@@ -1,9 +1,6 @@
 //! Venue adapters around the single mm-core. No strategy or account defaults.
 //!
-//! `adapter`/`registry`/`adapters` form the extensible exchange connection
-//! interface: a venue-neutral `ExecutionAdapter` contract plus a registry that
-//! selects the implementation by config key. The shared core never imports any
-//! venue protocol, auth or endpoint code.
+//! The configured `Venue` selects the production Binance `ExecutionAdapter`.
 pub mod adapter;
 pub mod adapters;
 pub mod alerts;
@@ -18,7 +15,6 @@ pub mod market;
 pub mod network;
 pub mod outcome;
 pub mod private;
-pub mod registry;
 pub mod rest;
 pub mod runlog;
 pub mod stage_marks;
@@ -26,7 +22,6 @@ pub use adapter::ExecutionAdapter;
 pub mod protocol;
 pub use mm_core::rules::{LimitRules, PriceBand};
 pub use mm_core::{Result, Units, atoms, wide_atoms};
-pub use registry::{AdapterRegistry, default_registry};
 
 /// Shared erased-serde Json trait, used to compare serde_json values across
 /// modules without tying them to a concrete type.
@@ -52,6 +47,11 @@ pub enum Environment {
     Demo,
 }
 impl Venue {
+    pub(crate) fn execution_adapter(self) -> &'static dyn ExecutionAdapter {
+        match self {
+            Self::Binance => &adapters::binance::BinanceAdapter,
+        }
+    }
     pub fn name(self) -> &'static str {
         "binance"
     }
@@ -193,3 +193,15 @@ pub mod release_calibration;
 /// recording through the production Session (Shadow warm-up / release build).
 #[cfg(feature = "offline-tools")]
 pub mod training_export;
+
+#[cfg(test)]
+mod venue_tests {
+    use super::*;
+
+    #[test]
+    fn configured_venue_resolves_only_binance() {
+        let venue: Venue = serde_json::from_str("\"binance\"").unwrap();
+        assert_eq!(venue.execution_adapter().key(), venue.name());
+        assert!(serde_json::from_str::<Venue>("\"unknown\"").is_err());
+    }
+}

@@ -1,8 +1,10 @@
 # Binance 生产部署：目标架构与当前安装器的差距
 
-部署验收只认冻结版本、配置、模型与主机的原始记录；参见[关闭表](../docs/CERTIFIED_QVI_IMPLEMENTATION_ROADMAP.md)。先核保护职责，不在活跃 Real 上争抢资源。
+发布包分别绑定模型版本与资金委托。新校准包先在 hard no-send Shadow 观察行动覆盖、超时和队列积压，再核验同一账户费用及授权。回滚恢复对应版本的后验与价值身份，并继续核账在途命令。
 
-本页按照[最终设计 §12–19](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标；多 Agent 文件 Owner 和集成次序见 [AGENT_IMPLEMENTATION_PLAN.md](../docs/AGENT_IMPLEMENTATION_PLAN.md)。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
+部署验收只认冻结版本、配置、模型与主机的原始记录；参见[关闭表](../docs/IMPLEMENTATION_ROADMAP.md)。先核保护职责，不在活跃 Real 上争抢资源。
+
+本页按照[最终设计](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标；多 Agent 文件 Owner 和集成次序见 [协作规则](../AGENTS.md)。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
 
 > **2026-11-16 历史源码修复（非当前版本验收）：** Real 启动器已要求 `private=true`；Shadow/Watchdog 默认使用 `/opt/mm/current/bin/`。Watchdog 不再创建空 WAL 或发送无效 `--resume` 参数，默认持续监视租约；停止只通知自身及 `emergency/core.stop`。不可变安装与回滚执行相同的完整文件/平台校验，且所有 mm 单元停止后才切换。这些是源码与本地定向核验；目标 Linux、账户保护和全链路时延仍为 NotVerified。
 
