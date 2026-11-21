@@ -25,9 +25,32 @@ struct Edge {
 struct Row {
     operating_rate: f64,
     edges: Vec<Edge>,
+    total_rate: Option<Interval>,
+    reward_rate: Option<Interval>,
 }
 
 impl Row {
+    /// Uniform over the entire affine time cell, including every destination.
+    /// Separating rate and reward loses correlation only outwards.
+    fn cell_bound(
+        &self,
+        source: usize,
+        before: &[f64],
+        after: &[f64],
+        values: Interval,
+    ) -> Option<Interval> {
+        let (total_rate, reward_rate) = self.total_rate.zip(self.reward_rate)?;
+        let source_values = Interval {
+            lower: before[source].min(after[source]),
+            upper: before[source].max(after[source]),
+        };
+        // A coarse global hull can overflow even when the exact row is
+        // finite. In that case keep the action and evaluate its endpoints.
+        reward_rate
+            .add(total_rate.mul(values.sub(source_values).ok()?).ok()?)
+            .ok()
+    }
+
     fn evaluate(&self, source: usize, values: &[f64]) -> Result<Interval> {
         self.edges
             .iter()
@@ -125,13 +148,52 @@ impl Potential {
         })
     }
 
-    fn rate(&self, source: usize, rows: &[Row], values: &[f64]) -> Result<Interval> {
-        let mut rates = rows.iter().map(|row| row.evaluate(source, values));
-        let mut rate = rates
-            .next()
-            .ok_or("finite controlled state has no legal flow")??;
-        for next in rates {
-            rate = self.extremum.combine(rate, next?);
+    /// Certify action dominance on the whole cell before skipping an exact
+    /// endpoint evaluation. Bounds that overlap always retain the action.
+    fn rate(
+        &self,
+        source: usize,
+        rows: &[Row],
+        before: &[f64],
+        after: &[f64],
+        values: Interval,
+    ) -> Result<Interval> {
+        let bounds = rows
+            .iter()
+            .map(|row| row.cell_bound(source, before, after, values))
+            .collect::<Vec<_>>();
+        let first = bounds
+            .iter()
+            .enumerate()
+            .filter_map(|(index, bound)| bound.map(|value| (index, value)))
+            .reduce(|best, next| {
+                let preferable = match self.extremum {
+                    Extremum::Minimum => next.1.lower < best.1.lower,
+                    Extremum::Maximum => next.1.upper > best.1.upper,
+                };
+                if preferable { next } else { best }
+            })
+            .map_or(0, |(index, _)| index);
+        let first_row = rows
+            .get(first)
+            .ok_or("finite controlled state has no legal flow")?;
+        let evaluate = |row: &Row| -> Result<Interval> {
+            let initial = row.evaluate(source, before)?;
+            let final_value = row.evaluate(source, after)?;
+            Ok(Interval {
+                lower: initial.lower.min(final_value.lower),
+                upper: initial.upper.max(final_value.upper),
+            })
+        };
+        let mut rate = evaluate(first_row)?;
+        for (index, (row, bound)) in rows.iter().zip(bounds).enumerate() {
+            let dominated = bound.is_some_and(|bound| match self.extremum {
+                Extremum::Minimum => bound.lower > rate.upper,
+                Extremum::Maximum => bound.upper < rate.lower,
+            });
+            if index != first && !dominated {
+                rate = self.extremum.combine(rate, evaluate(row)?);
+            }
         }
         Ok(rate)
     }
@@ -142,9 +204,13 @@ impl Potential {
     /// inequalities unchanged. Its slope need only bound the generator rows
     /// on the stationary potential; no Euler predictor or time mesh is needed.
     fn stationary(&self, rows: &[Vec<Row>], horizon: Interval) -> Result<Vec<Interval>> {
+        let values = potential_range(&self.values, &self.values)?;
         let mut slope = None;
         for (i, actions) in rows.iter().enumerate() {
-            hull(&mut slope, self.rate(i, actions, &self.values)?);
+            hull(
+                &mut slope,
+                self.rate(i, actions, &self.values, &self.values, values)?,
+            );
         }
         let offset = self
             .error
@@ -168,12 +234,20 @@ impl Potential {
             return Err("invalid finite controlled potential time cell".into());
         }
         let midpoint = |value: Interval| 0.5 * value.lower + 0.5 * value.upper;
+        let initial_range = potential_range(&self.values, &self.values)?;
         let mut next: Vec<_> = rows
             .iter()
             .enumerate()
             .map(|(source, actions)| {
                 let value = self.values[source]
-                    + midpoint(seconds) * midpoint(self.rate(source, actions, &self.values)?);
+                    + midpoint(seconds)
+                        * midpoint(self.rate(
+                            source,
+                            actions,
+                            &self.values,
+                            &self.values,
+                            initial_range,
+                        )?);
                 if !value.is_finite() {
                     return Err("finite controlled potential overflow".into());
                 }
@@ -181,31 +255,18 @@ impl Potential {
             })
             .collect::<Result<_>>()?;
         closure.apply(self.extremum, &mut next)?;
+        let values = potential_range(&self.values, &next)?;
         let mut defect = None;
         for (source, actions) in rows.iter().enumerate() {
             // For each fixed action its row is affine along the potential.
             // First enclose that row over the cell, then take the extremum.
             // Taking only the extremal endpoint rows can miss a switching
             // surface in the interior of the cell.
-            let mut rates = None;
-            for action in actions {
-                let first = action.evaluate(source, &self.values)?;
-                let last = action.evaluate(source, &next)?;
-                let row = Interval {
-                    lower: first.lower.min(last.lower),
-                    upper: first.upper.max(last.upper),
-                };
-                rates = Some(rates.map_or(row, |previous| self.extremum.combine(previous, row)));
-            }
+            let rates = self.rate(source, actions, &self.values, &next, values)?;
             let derivative = Interval::point(next[source])
                 .sub(Interval::point(self.values[source]))?
                 .div_positive(seconds)?;
-            hull(
-                &mut defect,
-                rates
-                    .ok_or("finite controlled state has no row")?
-                    .sub(derivative)?,
-            );
+            hull(&mut defect, rates.sub(derivative)?);
         }
         let defect = defect.ok_or("empty finite controlled potential")?;
         let fraction = take.div_positive(seconds)?;
@@ -229,6 +290,17 @@ impl Potential {
         self.values = next;
         Ok(bounds)
     }
+}
+
+/// Affine interpolation stays in the hull of all endpoint coordinates.
+fn potential_range(before: &[f64], after: &[f64]) -> Result<Interval> {
+    let mut range = None;
+    for &value in before.iter().chain(after) {
+        hull(&mut range, Interval::point(value));
+    }
+    let range = range.ok_or("empty finite controlled potential")?;
+    range.validate()?;
+    Ok(range)
 }
 
 /// Enclose both extremal values through the absolute T and the actual fixed g.
@@ -258,12 +330,23 @@ pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            // Each step evaluates each row at both endpoints for both
-            // extremal potentials, plus the predictor at the first endpoint.
+            let total_rate = edges
+                .iter()
+                .try_fold(Interval::point(0.0), |sum, edge| sum.add(edge.rate))
+                .ok();
+            let reward_rate = edges
+                .iter()
+                .try_fold(Interval::point(row.operating_rate), |sum, edge| {
+                    sum.add(edge.rate.mul(Interval::point(edge.reward))?)
+                })
+                .ok();
+            // Worst case keeps every action. Both potentials evaluate two
+            // endpoints for both predictor and residual, plus cheap bounds
+            // and linear candidate selection. Pruning never buys more steps.
             let row_work = edges
                 .len()
                 .checked_add(1)
-                .and_then(|count| count.checked_mul(6))
+                .and_then(|count| count.checked_mul(16))
                 .ok_or("finite controlled work budget overflow")?;
             work = work
                 .checked_add(row_work)
@@ -271,6 +354,8 @@ pub(super) fn enclose(domain: &FiniteResidualDomain<'_>) -> Result<Vec<Interval>
             state_rows.push(Row {
                 operating_rate: row.operating_rate,
                 edges,
+                total_rate,
+                reward_rate,
             });
         }
         rows.push(state_rows);
