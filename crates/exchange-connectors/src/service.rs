@@ -372,49 +372,6 @@ pub fn query(
     Ok(response)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn history_page(
-    engine: &mut Engine,
-    binding: &Binding,
-    id: u64,
-    pager: &mut crate::binance_history::Pager,
-    client: &Client,
-    credentials: &Credentials,
-    options: DispatchOptions<'_>,
-    clock: &mut impl MonotonicClock,
-) -> Result<Vec<serde_json::Value>> {
-    if fingerprint(&pager.binding)? != fingerprint(binding)? {
-        return Err("history binding mismatch".into());
-    }
-    let wire = pager.request()?;
-    let response = dispatch_service(
-        engine,
-        binding,
-        id,
-        Kind::QueryWeighted {
-            weight: crate::binance_request_load::request_weight(&wire)?,
-        },
-        &wire,
-        client,
-        Some(credentials),
-        &options,
-        clock,
-    )?;
-    let mut next = pager.clone();
-    let result = next.accept(&response);
-    engine.apply(Event::ServiceResult {
-        id,
-        evidence_hash: if result.is_ok() {
-            Some(hash(&response.body))
-        } else {
-            None
-        },
-    })?;
-    let rows = result?;
-    *pager = next;
-    Ok(rows)
-}
-
 /// Up to `capacity` reads can be in flight (one by default: the protection
 /// writer; recovery reads use `with_capacity`). Workers own only transport
 /// inputs; every
