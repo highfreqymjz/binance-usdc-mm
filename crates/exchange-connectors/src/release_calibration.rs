@@ -747,7 +747,7 @@ fn summarize_action_evidence(
             let evidence: crate::action_evidence::Dataset =
                 serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             action_evidence_sha256 = Some(crate::hash(bytes));
-            let (scores, coverage) = crate::action_evidence::score_with_coverage(
+            let (scores, coverage, paired) = crate::action_evidence::score_release(
                 &evidence,
                 plan.holdout_fraction,
                 qualification_plan,
@@ -759,7 +759,6 @@ fn summarize_action_evidence(
                     .as_ref()
                     .ok_or("release program lacks its contract identity")?,
             )?;
-            let paired = crate::action_evidence::paired_coverage::summarize(&evidence)?;
             if paired.iter().any(|group| group.key.contract_sha256 != contract_sha256) {
                 return Err("paired wealth evidence belongs to another contract identity".into());
             }

@@ -1,5 +1,5 @@
 //! Cohort coverage from frozen Core decisions, without counterfactual fills.
-use super::{Dataset, FrozenPair, InitialExposure, Result};
+use super::{Dataset, FrozenPair, InitialExposure, QualificationPlan, Result};
 use mm_core::joint::qvi::cell_enclosure::Interval;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +72,23 @@ pub struct Group {
     /// hull. Selection and causal attribution are separate obligations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_forecast_discrepancy_atoms: Option<Interval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualification_gaps: Vec<QualificationGap>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualificationGap {
+    CandidateCoverage,
+    BaselineCoverage,
+    CensoredOrOverridden,
+    ForecastCoverage,
+    EvidenceAge,
+    OutOfTimeSplit,
+    CausalAssignment,
+    TransferToCurrentMandate,
+    CompletePayoffRange,
+    IndependentPathRisk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +154,7 @@ fn hull(slot: &mut Option<Interval>, value: Interval) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
+pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<Vec<Group>> {
     let mut groups = BTreeMap::<Key, Totals>::new();
     let mut seen = BTreeSet::new();
     let mut add = |pair: &FrozenPair,
@@ -303,6 +320,37 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
         } else {
             (None, None)
         };
+        let counts = &totals.counts;
+        let required = plan.minimum_train_samples.saturating_add(plan.minimum_holdout_samples);
+        use QualificationGap::*;
+        let mut gaps = Vec::new();
+        if counts.observed_candidate < required {
+            gaps.push(CandidateCoverage);
+        }
+        if counts.observed_baseline < required {
+            gaps.push(BaselineCoverage);
+        }
+        if counts.unsettled > 0 || counts.protection_overrides > 0 || counts.selected_other > 0
+            || counts.selected_candidate_without_complete_attempt > 0
+            || counts.selected_baseline_without_complete_attempt > 0
+        {
+            gaps.push(CensoredOrOverridden);
+        }
+        if totals.forecast.is_none() || totals.represented_forecast.is_none() {
+            gaps.push(ForecastCoverage);
+        }
+        if arms.is_none_or(|(candidate, baseline)| [candidate, baseline].into_iter().any(|arm| {
+            let mature = arm.latest_reconciliation_ns;
+            mature > plan.valid_from_ns || plan.valid_from_ns - mature > plan.maximum_evidence_age_ns
+        })) {
+            gaps.push(EvidenceAge);
+        }
+        // All decisions in this exact-T cohort precede T and all labels
+        // mature after T. Training labels cannot precede holdout decisions.
+        gaps.extend([
+            OutOfTimeSplit, CausalAssignment, TransferToCurrentMandate,
+            CompletePayoffRange, IndependentPathRisk,
+        ]);
         Ok(Group {
             key,
             coordinates: totals.coordinates,
@@ -315,6 +363,7 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
             represented_forecast: totals.represented_forecast,
             observed_difference_atoms,
             observed_forecast_discrepancy_atoms,
+            qualification_gaps: gaps,
         })
     }).collect()
 }

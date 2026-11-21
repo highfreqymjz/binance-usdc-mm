@@ -1527,6 +1527,14 @@ pub(crate) fn score_with_coverage(
     holdout_fraction: f64,
     plan: &QualificationPlan,
 ) -> Result<(Vec<Score>, coverage::Report)> {
+    score_release(dataset, holdout_fraction, plan).map(|(scores, coverage, _)| (scores, coverage))
+}
+
+pub(crate) fn score_release(
+    dataset: &Dataset,
+    holdout_fraction: f64,
+    plan: &QualificationPlan,
+) -> Result<(Vec<Score>, coverage::Report, Vec<paired_coverage::Group>)> {
     if !(0.0 < holdout_fraction && holdout_fraction < 1.0)
         || plan.minimum_train_samples == 0
         || plan.minimum_holdout_samples == 0
@@ -1538,6 +1546,12 @@ pub(crate) fn score_with_coverage(
     }
     let groups = validated_groups(dataset)?;
     let coverage = coverage::checked(dataset)?;
+    let paired = paired_coverage::summarize(dataset, plan)?;
+    let paired_actions: BTreeSet<_> = paired.iter().map(|group| {
+        let candidate = group.key.candidate.as_str();
+        let action = candidate.split_once("@review:").map_or(candidate, |(base, _)| base);
+        (group.key.artifact_sha256.as_str(), group.key.mode, action)
+    }).collect();
     let mut scores = Vec::new();
     for ((source_artifact_sha256, mode, action_id, template_sha256, support_sha256), mut rows) in
         groups
@@ -1569,7 +1583,11 @@ pub(crate) fn score_with_coverage(
                     .map_or(row.mature_ns, |last: u64| last.max(row.mature_ns)),
             );
         }
-        let mut reasons = vec!["component forecasts were not frozen before outcomes; action economics and future loss bound are Unknown".to_string()];
+        let mut reasons = vec![if paired_actions.contains(&(source_artifact_sha256.as_str(), mode, action_id.as_str())) {
+            "frozen fixed-T wealth coverage is available for audit; causal calibration and a future loss bound remain Unknown"
+        } else {
+            "frozen fixed-T wealth coverage is missing; action economics and future loss bound are Unknown"
+        }.to_string()];
         if train.len() < plan.minimum_train_samples as usize {
             reasons.push("insufficient mature pre-holdout training observations".into());
         }
@@ -1629,7 +1647,7 @@ pub(crate) fn score_with_coverage(
             refusal: Some(reasons.join("; ")),
         });
     }
-    Ok((scores, coverage))
+    Ok((scores, coverage, paired))
 }
 
 // Shared structural checks for release scoring and the frozen coverage interface.
