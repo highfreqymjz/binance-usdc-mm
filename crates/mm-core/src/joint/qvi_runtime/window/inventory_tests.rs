@@ -138,22 +138,59 @@ fn partial_order_continues_across_review_to_published_disposal() -> Result<()> {
     assert_eq!(d.next_review, 0.125);
     // 2/s through T=.5, followed by -2/s for mean one second, then -4.
     assert!((d.value + 5.).abs() < 1e-10, "{:?}", d);
+    // Both released rows are compared from the same increment origin on one
+    // graph: Keep is the baseline, and closing early loses against it.
+    let pair = d.error_report.root_comparison.as_ref().expect("paired root comparison");
+    assert_eq!(pair.baseline, "hold");
+    let row = |id: &str| pair.candidates.iter().find(|c| c.action == id).expect("compared root row");
+    assert_eq!(row("hold").numerical_delta, Some(Interval::point(0.)));
+    let close = row("close").represented_delta.expect("enclosed represented difference");
+    assert!(close.lower <= -0.34375 && -0.34375 <= close.upper && close.upper - close.lower < 1e-10);
+    // No conditioned posterior budget and no calibration: nothing qualifies.
+    assert!(row("close").numerical_delta.is_none());
+    assert!(pair.candidates.iter().all(|c| c.qualified_delta.is_none()));
     assert!(
         d.error_report
             .omissions
             .iter()
-            .any(|o| o.contains("selected restricted policy"))
+            .any(|o| o.contains("close vs hold: conditioned root posterior error bound unavailable"))
     );
     assert!(d.error_report.full_horizon_path_risk.is_none());
+    // Historical accrued wealth changes neither the value nor the report.
     let mut shifted = p.clone();
     shifted.branches[0].add_accrued_wealth(-8.)?;
     let (other, _, _) = decide(&artifact, &shifted)?;
     assert!((d.value - other.value).abs() < 1e-12);
-    assert_ne!(d.error_report.omissions, other.error_report.omissions);
+    assert_eq!(d.error_report.omissions, other.error_report.omissions);
+    assert_eq!(
+        d.error_report.root_comparison.as_ref().map(|pair| &pair.candidates),
+        other.error_report.root_comparison.as_ref().map(|pair| &pair.candidates),
+    );
     let mut no_tail = artifact.clone();
     no_tail.joint.exit.as_mut().unwrap().tail = None;
-    assert!(decide(&no_tail, &p).is_err());
+    // Without a released tail the cut has no continuation. The refusal keeps
+    // its compute classification with the diagnostics appended.
+    let refusal = decide(&no_tail, &p).err().expect("missing tail has no continuation");
+    assert!(qvi::compute_deadline(&refusal), "{refusal}");
+    assert!(refusal.contains("joint exit tail"), "{refusal}");
     Ok(())
+}
+
+#[test]
+fn refusal_diagnostics_keep_their_support_and_compute_classification() {
+    for support in [
+        qvi::OUTSIDE_SUPPORT, qvi::TIME_OUTSIDE_SUPPORT, qvi::RISK_OUTSIDE_SUPPORT,
+        qvi::CROSSES_UNSUPPORTED,
+    ] {
+        assert!(qvi::outside_value_support(support));
+        assert!(qvi::outside_value_support(&format!("{support}: no Core-bound joint root action; scope")));
+        assert!(!qvi::outside_value_support(&format!("{support}; scope")));
+        assert!(!qvi::outside_value_support(&format!("{support} and a nonfinite state")));
+        assert!(!qvi::compute_deadline(support));
+    }
+    assert!(qvi::compute_deadline(&format!("{}: hold: missing tail | scope", qvi::COMPUTE_DEADLINE)));
+    assert!(!qvi::compute_deadline(&format!("{}; hold: missing tail", qvi::COMPUTE_DEADLINE)));
+    assert!(!qvi::outside_value_support(qvi::COMPUTE_DEADLINE));
 }
 
 #[test]
@@ -163,7 +200,10 @@ fn endpoint_keeps_history_once_and_requires_identified_tail() -> Result<()> {
     let k = a.current_joint_kernel_version()?;
     let v = a.forecast_endpoint_value(&hash, &k, &p)?;
     assert!((v.incremental_estimate + 5.).abs() < 1e-10);
-    assert!(v.incremental_bound.is_none());
+    // The bound is the enclosed final wealth less the wealth already accrued
+    // on the stage, so the 12 units of history enter exactly once.
+    assert_eq!(v.stage.accrued_wealth, Interval::point(12.));
+    assert!(v.incremental_bound.is_some_and(|b| b.lower <= -5. && -5. <= b.upper && b.upper - b.lower < 1e-10));
     assert!(v.modeled_final_wealth.is_some_and(|w| w.lower <= 7. && w.upper >= 7.));
     assert!(a.forecast_endpoint_value("other-g", &k, &p).is_err());
     assert!(a.forecast_endpoint_value(&hash, "other-k", &p).is_err());
@@ -340,17 +380,20 @@ fn selected_row_weights_both_wealth_and_first_hit() -> Result<()> {
             restricted: restricted(payoff),
         }
     };
-    let graph = qvi::SparseSolution {
-        model_version: policy.version()?,
-        start: 0.,
-        end: 0.5,
-        root: 0,
-        nodes: vec![
-            node(root.clone(), vec![action("hold", 0.25), action("close", 0.75)]),
-            node(make_leaf(-8., true)?, vec![]),
-            node(make_leaf(0., false)?, vec![]),
-        ],
+    let make_graph = |actions: Vec<qvi::SparseActionValue>| -> Result<qvi::SparseSolution<JointPosterior>> {
+        Ok(qvi::SparseSolution {
+            model_version: policy.version()?,
+            start: 0.,
+            end: 0.5,
+            root: 0,
+            nodes: vec![
+                node(root.clone(), actions),
+                node(make_leaf(-8., true)?, vec![]),
+                node(make_leaf(0., false)?, vec![]),
+            ],
+        })
     };
+    let graph = make_graph(vec![action("hold", 0.25), action("close", 0.75)])?;
     let risk_by_root_action = represented_root_risk(&policy, &graph)?;
     for (id, cash, hit) in [("hold", 10., 0.25), ("close", 6., 0.75)] {
         use crate::risk::PathRiskBoundary::{Margin, ProtectedWealth};
@@ -358,7 +401,12 @@ fn selected_row_weights_both_wealth_and_first_hit() -> Result<()> {
             boundary, probability: Some(Interval::point(0.)),
         });
         let mut unknown = false;
-        let (wealth, risk) = fold_inventory_with_terminal(&policy, &graph, id, &mut items, &mut unknown, None)?;
+        // The fold follows the selected root row, so each alternative is
+        // folded on a graph whose root offers only that action.
+        let selected = make_graph(vec![action(id, hit)])?;
+        let (wealth, risk) =
+            fold_inventory_with_terminal(&policy, &selected, &mut items, &mut unknown, &mut None)?;
+        let wealth = wealth.expect("enclosed leaf payoffs");
         assert!(unknown);
         assert_eq!(items[0].probability.unwrap(), Interval { lower: 0., upper: 1. });
         assert!((items[1].probability.unwrap().lower - hit).abs() < 1e-12);
