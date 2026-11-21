@@ -421,10 +421,6 @@ impl Recovery {
         self.read_rules = false;
         self
     }
-    /// Whether this cycle reads the instrument rules.
-    pub fn reads_rules(&self) -> bool {
-        self.read_rules
-    }
     /// This cycle does not read the commission rate: a recent one proved the
     /// bound fee schedule (`LightPolicy::commission_refresh_ms`).
     pub fn without_commission(mut self) -> Self {

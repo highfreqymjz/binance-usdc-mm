@@ -217,36 +217,6 @@ pub fn register(poll: &Poll, feed: &mut Feed, token: Token) -> Result<()> {
 pub fn pending(error: &tungstenite::Error) -> bool {
     matches!(error,tungstenite::Error::Io(e) if e.kind()==io::ErrorKind::WouldBlock)
 }
-/// Public reads only, bounded and without redirects. Credentials never enter this client.
-pub fn public_get(host: &str, path: &str, timeout: Duration, max_body: usize) -> Result<Vec<u8>> {
-    if timeout.is_zero()
-        || max_body == 0
-        || !path.starts_with('/')
-        || !matches!(host, "fapi.binance.com" | "demo-fapi.binance.com")
-    {
-        return Err("invalid public REST destination/options".into());
-    }
-    let egress = process_egress();
-    egress.preflight()?;
-    let agent = ureq::Agent::new_with_config(agent_config(timeout));
-    let mut response = agent
-        .get(format!("https://{host}{path}"))
-        .call()
-        .map_err(|_| "public REST transport failure".to_string())?;
-    let status = response.status().as_u16();
-    egress.observe("rest", host, path, status)?;
-    if status != 200 {
-        return Err(format!(
-            "public REST HTTP {status}; no automatic bypass or retry"
-        ));
-    }
-    response
-        .body_mut()
-        .with_config()
-        .limit(max_body as u64)
-        .read_to_vec()
-        .map_err(|e| e.to_string())
-}
 
 /// Shared REST agent settings: bounded, no redirects, and never an environment
 /// proxy (ureq's default config would read ALL_PROXY/HTTPS_PROXY/HTTP_PROXY).

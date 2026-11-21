@@ -2382,47 +2382,6 @@ impl Session {
         self.refresh_health(engine, receive_ns)?;
         Ok(())
     }
-    /// Apply the complete response to an already attempted durable order
-    /// command using the same Binance outcome classifier as the live writer.
-    /// An unclassified response leaves the command UNKNOWN and retains risk.
-    pub fn order_response(
-        &self,
-        engine: &mut Engine,
-        command_id: u64,
-        response: &crate::rest::Response,
-    ) -> Result<Option<String>> {
-        self.binding.bind_engine(engine)?;
-        let intent = engine
-            .state()
-            .commands
-            .get(&command_id)
-            .ok_or("response for missing durable command")?;
-        if !matches!(
-            intent.status,
-            mm_core::engine::CommandStatus::Attempted | mm_core::engine::CommandStatus::Unknown
-        ) {
-            return Err("response without durable write attempt".into());
-        }
-        let payload = serde_json::to_vec(response).map_err(|error| error.to_string())?;
-        let evidence_hash = crate::hash(&payload);
-        engine.apply(Event::TransportResponse {
-            command_id,
-            payload,
-        })?;
-        Self::suspend_query_model(
-            engine,
-            "order response lacks a durable joint receipt observation",
-        )?;
-        let uncertainty =
-            crate::execution::settle(engine, &self.binding, command_id, response, &evidence_hash);
-        if uncertainty.is_some()
-            && engine.state().commands[&command_id].status
-                == mm_core::engine::CommandStatus::Attempted
-        {
-            engine.apply(Event::Timeout { command_id })?;
-        }
-        Ok(uncertainty)
-    }
     /// Executes at most one already-authorized core task. Caller refreshes
     /// account/model evidence for returned Reconcile/Refresh/Decide work.
     pub fn step(

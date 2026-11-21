@@ -576,15 +576,6 @@ impl RecordReader {
         }
     }
 }
-/// Read-only recovery; old monotonic clocks do not establish restart continuity.
-pub fn pending_markouts(directory: &Path) -> Result<Vec<mm_core::learning::PendingMarkout>> {
-    match std::fs::metadata(directory) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", directory.display())),
-    }
-    Ok(recover(directory, &files(directory)?)?.pending())
-}
 pub struct Store {
     directory: PathBuf,
     started_ns: u64,
