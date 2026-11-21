@@ -946,11 +946,11 @@ pub struct ExecutionHypothesis {
     pub prior: f64,
 }
 impl Generator {
-    fn maker_lots(&self) -> Box<dyn Iterator<Item = &i64> + '_> {
-        match &self.sizing {
-            Some(sizing) => Box::new(sizing.resolved.iter().map(|(lots, _)| lots)),
-            None => Box::new(self.order_lots.iter()),
-        }
+    fn maker_lots(&self) -> impl Iterator<Item = &i64> {
+        let explicit = self.sizing.is_none().then_some(self.order_lots.as_slice());
+        explicit.into_iter().flatten().chain(
+            self.sizing.iter().flat_map(|sizing| sizing.resolved.iter().map(|(lots, _)| lots)),
+        )
     }
 
     fn validate(&self) -> Result<()> {
@@ -2112,28 +2112,38 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
     }
     Ok(out)
 }
-fn permutations(values: &[usize], maximum: usize) -> Result<Vec<Vec<usize>>> {
-    fn visit(
-        rest: &[usize],
-        prefix: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-        maximum: usize,
-    ) -> Result<()> {
-        if rest.is_empty() {
-            return bounded_push(out, prefix.clone(), maximum, "physical priority regions");
+/// Enumerate each feasible price/time priority region with one working row.
+/// Its order matches walking the source slots in order at each rank.
+fn visit_priorities(
+    slots: &[usize],
+    maximum: usize,
+    mut visit: impl FnMut(&[usize]) -> Result<()>,
+) -> Result<()> {
+    let mut regions = 1usize;
+    for rank in 2..=slots.len() {
+        regions = regions.checked_mul(rank).ok_or("physical priority region count overflow")?;
+        if regions > maximum {
+            return Err("physical priority regions exceed construction capacity".into());
         }
-        for (i, value) in rest.iter().enumerate() {
-            prefix.push(*value);
-            let mut next = rest.to_vec();
-            next.remove(i);
-            visit(&next, prefix, out, maximum)?;
-            prefix.pop();
-        }
-        Ok(())
     }
-    let mut out = vec![];
-    visit(values, &mut vec![], &mut out, maximum)?;
-    Ok(out)
+    if regions > maximum {
+        return Err("physical priority regions exceed construction capacity".into());
+    }
+    let mut indices: Vec<_> = (0..slots.len()).collect();
+    let mut priority = slots.to_vec();
+    loop {
+        visit(&priority)?;
+        let Some(pivot) = indices.windows(2).rposition(|pair| pair[0] < pair[1]) else {
+            return Ok(());
+        };
+        let swap = (pivot + 1..indices.len()).rev().find(|&i| indices[i] > indices[pivot])
+            .ok_or("physical priority successor absent")?;
+        indices.swap(pivot, swap);
+        indices[pivot + 1..].reverse();
+        for (slot, &index) in priority.iter_mut().zip(&indices) {
+            *slot = slots[index];
+        }
+    }
 }
 fn physical_quantity(
     mode: &CatalogMode,
@@ -2342,16 +2352,13 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
             guards = next;
         }
         for guard in guards {
-            let eligible: Vec<_> = live(mode, side)
-                .iter()
-                .filter_map(|(slot, _)| {
-                    physical_quantity(mode, *slot, &guard)
-                        .ok()
-                        .filter(|(q, _)| *q > 0)
-                        .map(|_| *slot)
-                })
-                .collect();
-            for priority in permutations(&eligible, limit)? {
+            let mut eligible = Vec::new();
+            for (slot, _) in live(mode, side) {
+                if physical_quantity(mode, slot, &guard)?.0 > 0 {
+                    eligible.push(slot);
+                }
+            }
+            visit_priorities(&eligible, limit, |priority| {
                 for bin in 0..=g.schema.trade_lots.len() {
                     let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>), Vec<f64>> =
                         BTreeMap::new();
@@ -2503,7 +2510,7 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                                 transition,
                                 destination: 0,
                                 guard: guard.clone(),
-                                priority: priority.clone(),
+                                priority: priority.to_vec(),
                                 fills: legs,
                                 probabilities,
                                 ioc: None,
@@ -2515,7 +2522,8 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                         )?;
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
     }
     for event in amend_cancellation_drafts(g, mode)? {

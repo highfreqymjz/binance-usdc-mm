@@ -747,12 +747,6 @@ fn summarize_action_evidence(
             let evidence: crate::action_evidence::Dataset =
                 serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             action_evidence_sha256 = Some(crate::hash(bytes));
-            if !evidence.settled_cycles.is_empty() {
-                caveats.push(format!(
-                    "{} observed settled wealth cycles lack a qualified causal pairing to a frozen baseline",
-                    evidence.settled_cycles.len(),
-                ));
-            }
             let (scores, coverage) = crate::action_evidence::score_with_coverage(
                 &evidence,
                 plan.holdout_fraction,
@@ -777,6 +771,10 @@ fn summarize_action_evidence(
                     "frozen paired wealth coverage: {overlap}/{} exact policy cohorts observed both arms; unresolved or overridden cycles are retained separately",
                     paired.len(),
                 ));
+                caveats.push(
+                    "fixed-T cycle outcomes mature at or after T; live calibration needs identified assignment and validated transport from prior cycles to the current policy and T/g, including the unsampled payoff range"
+                        .into(),
+                );
             }
             paired_wealth_coverage = paired;
             action_scores = scores;
@@ -794,6 +792,10 @@ fn summarize_action_evidence(
                         .into(),
                 );
             }
+            caveats.push(
+                "same-policy physical path risk through T/g is Unknown for Maker actions without an independently verified suffix"
+                    .into(),
+            );
         }
         (Some(_), None) => caveats.push(
             "qualification requested without causal own-order evidence; every risk action remains unsupported"

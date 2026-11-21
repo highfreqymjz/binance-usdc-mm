@@ -218,7 +218,7 @@ pub struct Dataset {
     pub wal_sha256: String,
     pub maturity_ns: u64,
     pub observations: Vec<Observation>,
-    /// Flat-to-flat cash outcomes with complete terminal reconciliation.
+    /// Terminal-reconciled cycles with flat cash or inventory-marked starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_cycles: Vec<SettledCycleOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

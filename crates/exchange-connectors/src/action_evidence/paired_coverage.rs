@@ -62,6 +62,14 @@ pub struct Group {
     pub forecast: Option<Interval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_forecast: Option<Interval>,
+    /// Cross-arm observed range, in money atoms. This describes the sampled
+    /// outcomes only; the unsampled and censored tails are not bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_difference_atoms: Option<Interval>,
+    /// Difference of the observed hull and the frozen transported forecast
+    /// hull. Selection and causal attribution are separate obligations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_forecast_discrepancy_atoms: Option<Interval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +99,16 @@ impl ObservedCash {
             });
         }
         Ok(())
+    }
+
+    fn interval(&self) -> Result<Interval> {
+        // One atom covers the difference between two floored ledger balances.
+        // Round the integer-to-f64 conversion outwards as well.
+        let rounded = Interval {
+            lower: (self.minimum_atoms as f64).next_down(),
+            upper: (self.maximum_atoms as f64).next_up(),
+        };
+        rounded.add(Interval { lower: -1.0, upper: 1.0 })
     }
 }
 
@@ -172,8 +190,8 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
                 return Err("invalid frozen paired posterior budget".into());
             }
         }
-        for candidate in candidates {
-            if candidate == pair.baseline {
+        for candidate in &candidates {
+            if candidate == &pair.baseline {
                 continue;
             }
             let totals = groups.entry(Key {
@@ -241,6 +259,10 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
     for outcome in &dataset.settled_cycles {
         if let Some(pair) = &outcome.frozen_pair {
             if outcome.reconciliation_ns < outcome.terminal_ns
+                || outcome.reconciliation_ns > dataset.last_clock_ns
+                || outcome.money_decimals > mm_core::RESIDUAL_DECIMALS
+                || pair.selected.split_once("@review:").map_or(pair.selected.as_str(), |p| p.0)
+                    != outcome.action_id
                 || outcome.initial_exposure.is_some() != outcome.observed_marked_wealth_change_atoms.is_some()
                 || outcome.initial_exposure.as_ref().is_some_and(|initial| initial.money_decimals != outcome.money_decimals)
                 || outcome.root_commands.windows(2).any(|ids| ids[0] >= ids[1])
@@ -260,15 +282,34 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
             outcome.decision_wal_sequence, outcome.cut_wal_sequence,
             outcome.decision_ns, outcome.terminal_ns, outcome.initial_exposure.as_ref(), None)?;
     }
-    Ok(groups.into_iter().map(|(key, totals)| Group {
-        key,
-        coordinates: totals.coordinates,
-        counts: totals.counts,
-        candidate_cash: totals.candidate_cash,
-        baseline_cash: totals.baseline_cash,
-        candidate_marked_wealth: totals.candidate_marked_wealth,
-        baseline_marked_wealth: totals.baseline_marked_wealth,
-        forecast: totals.forecast,
-        represented_forecast: totals.represented_forecast,
-    }).collect())
+    groups.into_iter().map(|(key, totals)| {
+        let arms = if key.initial_exposure.is_some() {
+            totals.candidate_marked_wealth.as_ref().zip(totals.baseline_marked_wealth.as_ref())
+        } else {
+            totals.candidate_cash.as_ref().zip(totals.baseline_cash.as_ref())
+        };
+        let observed_difference_atoms = if let Some((candidate, baseline)) = arms {
+            if candidate.money_decimals != baseline.money_decimals {
+                return Err("paired cycle arms use inconsistent cash units".into());
+            }
+            Some(candidate.interval()?.sub(baseline.interval()?)?)
+        } else {
+            None
+        };
+        let observed_forecast_discrepancy_atoms = observed_difference_atoms.zip(totals.forecast)
+            .map(|(observed, forecast)| observed.sub(forecast)).transpose()?;
+        Ok(Group {
+            key,
+            coordinates: totals.coordinates,
+            counts: totals.counts,
+            candidate_cash: totals.candidate_cash,
+            baseline_cash: totals.baseline_cash,
+            candidate_marked_wealth: totals.candidate_marked_wealth,
+            baseline_marked_wealth: totals.baseline_marked_wealth,
+            forecast: totals.forecast,
+            represented_forecast: totals.represented_forecast,
+            observed_difference_atoms,
+            observed_forecast_discrepancy_atoms,
+        })
+    }).collect()
 }
