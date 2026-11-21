@@ -17,8 +17,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 const REVIEW_TAG: &str = "@review:";
-const PAIRED_POLICY_VERSION: &str = "joint-fixed-T-paired-frozen-forecast-v5";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v44";
+const PAIRED_POLICY_VERSION: &str = "joint-fixed-T-paired-frozen-forecast-v6";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v45";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -1136,7 +1136,7 @@ fn root_comparison(
     let flat_path_risk = if current.known_mode == rooted.known_mode
         && current.known_coordinates == rooted.known_coordinates
     {
-        match continuation_bound::flat_path_risk_bound(&policy.exit(), core, rooted, now_ns) {
+        match continuation_bound::flat_path_risk_bound(&policy.exit(), core, current, now_ns) {
             Ok(risk) => risk,
             Err(reason) => {
                 policy.root_omissions.borrow_mut().push(format!("command-free path risk: {reason}"));
@@ -1487,15 +1487,16 @@ pub(super) fn decision(
     };
     let now = server_accounting_time_range(state, now_ns);
     let (rooted, headroom) = artifact.rooted_execution_posterior(state, posterior, now)?;
-    let scope = artifact.build_action_scope(state, information, &rooted, now_ns)?;
-    if scope.bindings.is_empty() {
-        return Err(format!("{}: no Core-bound joint root action; {}", qvi::OUTSIDE_SUPPORT, scope.evidence()).into());
-    }
     let mut paired_diagnostics = None;
     let mut paired_omissions = Vec::new();
     // Command valuations do not depend on the availability of a statistical
     // certificate. Both entry points bind and value the same legal prefix.
-    if observation_only || scope.bindings.values().any(|binding| !binding.plan.commands.is_empty()) {
+    if observation_only || !artifact.model.modes[information.mode].interventions.is_empty() {
+        let mut incremental = rooted.clone();
+        for branch in &mut incremental.branches {
+            branch.reset_accrued_wealth();
+        }
+        let scope = artifact.build_action_scope(state, information, &incremental, now_ns)?;
         let paired = WindowPolicy {
             artifact,
             runtime,
@@ -1503,14 +1504,14 @@ pub(super) fn decision(
             window,
             end,
             scope: &scope,
-            root: artifact.joint_kernel(runtime).state_key(time, &rooted)?,
+            root: artifact.joint_kernel(runtime).state_key(time, &incremental)?,
             forced_review: None,
             track_inventory: runtime.law.path_risk.is_some(),
             paired: true,
             continuation_budget: Default::default(),
             root_omissions: Default::default(),
         };
-        match paired_decision(&paired, state, information, posterior, &rooted, now_ns, now, observation_only) {
+        match paired_decision(&paired, state, information, posterior, &incremental, now_ns, now, observation_only) {
             Ok(PairedDecision::Selected(decision)) => return Ok(*decision),
             Ok(PairedDecision::Diagnostics(comparison)) => paired_diagnostics = Some(comparison),
             Err(reason) if observation_only => {
@@ -1538,6 +1539,10 @@ pub(super) fn decision(
         }
         paired_omissions.extend(paired.root_omissions.into_inner());
         paired_omissions.extend(scope.omissions.iter().cloned());
+    }
+    let scope = artifact.build_action_scope(state, information, &rooted, now_ns)?;
+    if scope.bindings.is_empty() {
+        return Err(format!("{}: no Core-bound joint root action; {}", qvi::OUTSIDE_SUPPORT, scope.evidence()).into());
     }
     let attach_paired_report = |(mut decision, plan, hash): (qvi::Decision, Plan, String)| {
         if paired_diagnostics.is_none() && paired_omissions.is_empty() {

@@ -280,7 +280,7 @@ impl Replay {
                 })
                 && flat_and_settled(after)
             {
-                let cash = after.ledger.trading_wealth(1, snapshot.money_decimals)?;
+                let cash = after.ledger.trading_cash(snapshot.money_decimals)?;
                 let change = cash
                     .checked_sub(cycle.start_cash)
                     .ok_or("settled cycle cash overflow")?;

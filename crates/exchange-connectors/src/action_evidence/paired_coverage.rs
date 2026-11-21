@@ -1,5 +1,6 @@
 //! Cohort coverage from frozen Core decisions, without counterfactual fills.
-use super::{Dataset, FrozenPair, Result, settled_cycle::InitialExposure};
+use super::{Dataset, FrozenPair, InitialExposure, Result};
+use mm_core::joint::qvi::cell_enclosure::Interval;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +15,8 @@ pub struct Key {
     pub terminal_ns: u64,
     pub baseline: String,
     pub candidate: String,
+    #[serde(default)]
+    pub coordinates_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_exposure: Option<ExposureClass>,
 }
@@ -42,10 +45,12 @@ pub struct Counts {
     pub transported_forecasts: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
     pub key: Key,
+    #[serde(default)]
+    pub coordinates: Vec<f64>,
     pub counts: Counts,
     pub candidate_cash: Option<ObservedCash>,
     pub baseline_cash: Option<ObservedCash>,
@@ -53,6 +58,10 @@ pub struct Group {
     pub candidate_marked_wealth: Option<ObservedCash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_marked_wealth: Option<ObservedCash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<Interval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub represented_forecast: Option<Interval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,11 +96,25 @@ impl ObservedCash {
 
 #[derive(Default)]
 struct Totals {
+    coordinates: Vec<f64>,
     counts: Counts,
     candidate_cash: Option<ObservedCash>,
     baseline_cash: Option<ObservedCash>,
     candidate_marked_wealth: Option<ObservedCash>,
     baseline_marked_wealth: Option<ObservedCash>,
+    forecast: Option<Interval>,
+    represented_forecast: Option<Interval>,
+}
+
+fn hull(slot: &mut Option<Interval>, value: Interval) -> Result<()> {
+    value.validate()?;
+    if let Some(current) = slot {
+        current.lower = current.lower.min(value.lower);
+        current.upper = current.upper.max(value.upper);
+    } else {
+        *slot = Some(value);
+    }
+    Ok(())
 }
 
 pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
@@ -108,7 +131,13 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
                    outcome: Option<&super::SettledCycleOutcome>|
      -> Result<()> {
         let sha256 = |text: &str| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
-        let candidates: BTreeSet<_> = pair.forecasts.keys().chain(pair.represented_forecasts.keys()).collect();
+        let candidates: BTreeSet<String> = pair
+            .forecasts
+            .keys()
+            .chain(pair.represented_forecasts.keys())
+            .cloned()
+            .collect();
+        let coordinates_sha256 = mm_core::joint::controller::fingerprint(&pair.coordinates)?;
         let zero_baseline = [&pair.forecasts, &pair.represented_forecasts].iter().all(|forecasts| {
             forecasts.is_empty() || forecasts.get(&pair.baseline)
                 .is_some_and(|delta| delta.lower == 0.0 && delta.upper == 0.0)
@@ -144,7 +173,7 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
             }
         }
         for candidate in candidates {
-            if candidate == &pair.baseline {
+            if candidate == pair.baseline {
                 continue;
             }
             let totals = groups.entry(Key {
@@ -156,6 +185,7 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
                 terminal_ns,
                 baseline: pair.baseline.clone(),
                 candidate: candidate.clone(),
+                coordinates_sha256: coordinates_sha256.clone(),
                 initial_exposure: initial.map(|initial| ExposureClass {
                     position_atoms: initial.position_atoms,
                     open_orders: initial.open_orders.len(),
@@ -163,8 +193,19 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
                 }),
             }).or_default();
             let counts = &mut totals.counts;
+            if totals.coordinates.is_empty() {
+                totals.coordinates = pair.coordinates.clone();
+            } else if totals.coordinates != pair.coordinates {
+                return Err("paired cohort coordinate identity collision".into());
+            }
             counts.represented_forecasts += u64::from(pair.represented_forecasts.contains_key(candidate));
             counts.transported_forecasts += u64::from(pair.forecasts.contains_key(candidate));
+            if let Some(forecast) = pair.forecasts.get(candidate) {
+                hull(&mut totals.forecast, *forecast)?;
+            }
+            if let Some(forecast) = pair.represented_forecasts.get(candidate) {
+                hull(&mut totals.represented_forecast, *forecast)?;
+            }
             match outcome {
                 None => counts.unsettled += 1,
                 Some(row) if row.used_unbound_exit => counts.protection_overrides += 1,
@@ -221,10 +262,13 @@ pub(crate) fn summarize(dataset: &Dataset) -> Result<Vec<Group>> {
     }
     Ok(groups.into_iter().map(|(key, totals)| Group {
         key,
+        coordinates: totals.coordinates,
         counts: totals.counts,
         candidate_cash: totals.candidate_cash,
         baseline_cash: totals.baseline_cash,
         candidate_marked_wealth: totals.candidate_marked_wealth,
         baseline_marked_wealth: totals.baseline_marked_wealth,
+        forecast: totals.forecast,
+        represented_forecast: totals.represented_forecast,
     }).collect())
 }

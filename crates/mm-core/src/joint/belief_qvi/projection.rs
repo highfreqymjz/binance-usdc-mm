@@ -241,9 +241,9 @@ impl FilteredFspEnclosure {
     }
 
     /// Normalize the *same* enclosed endpoint measure the filter carries to
-    /// the next observation. The TV calculation already includes mass and
-    /// normalization roundoff, and includes escaped mass once. A density
-    /// discrepancy or an unconditional first-arrival mass is not posterior TV.
+    /// the next observation. For incremental wealth, couple the joint law
+    /// without the already accrued additive reward. Escape is still charged
+    /// once; neither a density discrepancy nor a risk bound is a TV term.
     pub(crate) fn bellman_budget(
         &self,
         posterior: &JointPosterior,
@@ -257,7 +257,7 @@ impl FilteredFspEnclosure {
                 qvi::BellmanEvidenceUnit::ProbabilityMass
             },
             normalizer: self.normalizer,
-            posterior_tv_upper: self.posterior_tv_upper(posterior)?,
+            posterior_tv_upper: self.incremental_posterior_tv_upper(posterior)?,
             omitted_probability_upper: partition[self.retained.len()].upper,
         })
     }

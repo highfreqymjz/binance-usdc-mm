@@ -1957,9 +1957,10 @@ pub enum BellmanEvidenceUnit {
     DensityPerSecond,
 }
 
-/// Error budget at an already observed decision epoch. TV bounds the complete
-/// conditional physical law, not just its projection or a marginal. Escape
-/// is part of that law, not an extra TV term. Both are dimensionless.
+/// Error budget for incremental value at an already observed decision epoch.
+/// TV covers the joint law of future-control state, excluding only accrued
+/// additive wealth, which is accounted for separately. Escape is included in
+/// TV, not an additional error term. Both are dimensionless.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionedBellmanBudget {

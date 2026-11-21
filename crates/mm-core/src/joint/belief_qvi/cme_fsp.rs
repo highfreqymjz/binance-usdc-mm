@@ -1024,27 +1024,46 @@ impl projection::FilteredFspEnclosure {
     /// A match couples the entire mixture component (including Gaussian and
     /// PGF laws). Equal means alone do not give any common probability mass.
     pub(crate) fn posterior_tv_upper(&self, posterior: &JointPosterior) -> Result<f64> {
+        self.coupled_posterior_tv_upper(posterior, false)
+    }
+
+    /// Incremental wealth ignores historical accrued cash. Retain all
+    /// execution and risk resources, including any path-dependent wealth
+    /// thresholds, as well as the complete conditional coordinate law.
+    pub(super) fn incremental_posterior_tv_upper(&self, posterior: &JointPosterior) -> Result<f64> {
+        self.coupled_posterior_tv_upper(posterior, true)
+    }
+
+    fn coupled_posterior_tv_upper(&self, posterior: &JointPosterior, incremental: bool) -> Result<f64> {
         let zero = Interval::point(0.0);
         let total = evolution::represented_mass(&posterior.branches)?;
+        let complete_wealth = |branch: &JointBranch| {
+            !branch.wealth_is_mean
+                && branch.accrued_wealth_bounds == Interval::point(branch.accrued_wealth)
+        };
+        let component_key = |mut branch: JointBranch| {
+            if incremental {
+                branch.reset_accrued_wealth();
+            }
+            owned_key(branch)
+        };
         let mut nominal = BTreeMap::new();
         for branch in &posterior.branches {
-            if branch.mass == 0.0
-                || branch.wealth_is_mean
-                || branch.accrued_wealth_bounds != Interval::point(branch.accrued_wealth)
-            {
+            if branch.mass == 0.0 || !incremental && !complete_wealth(branch) {
                 continue;
             }
-            let (w, _) = nominal.entry(key(branch)?).or_insert((zero, zero));
+            let (w, _) = nominal.entry(component_key(branch.clone())?).or_insert((zero, zero));
             *w = w.add(Interval::point(branch.mass))?;
         }
         for (atom, weight) in self.retained.iter().zip(self.normalized_partition()?) {
-            if weight.lower <= 0.0
-                || atom.wealth_is_mean
-                || atom.accrued_wealth_bounds != Interval::point(atom.accrued_wealth)
-            {
+            if weight.lower <= 0.0 {
                 continue;
             }
-            let id = owned_key(atom.clone().into_branch(1.0, 0.0))?;
+            let branch = atom.clone().into_branch(1.0, 0.0);
+            if !incremental && !complete_wealth(&branch) {
+                continue;
+            }
+            let id = component_key(branch)?;
             if let Some((_, matched)) = nominal.get_mut(&id) {
                 *matched = matched.add(Interval::point(weight.lower))?;
             }

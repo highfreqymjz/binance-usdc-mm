@@ -2063,6 +2063,12 @@ fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     qvi::project_posterior_prefix(prefix)
 }
 impl JointBranch {
+    pub(super) fn reset_accrued_wealth(&mut self) {
+        self.accrued_wealth = 0.0;
+        self.accrued_wealth_bounds = qvi::cell_enclosure::Interval::point(0.0);
+        self.wealth_is_mean = false;
+    }
+
     pub(crate) fn add_accrued_wealth(&mut self, delta: f64) -> Result<()> {
         use qvi::cell_enclosure::Interval;
         let bounds = if self.accrued_wealth_bounds == Interval::point(self.accrued_wealth)

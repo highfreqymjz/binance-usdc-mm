@@ -19,7 +19,7 @@ pub mod coverage;
 pub mod dispatch;
 pub mod paired_coverage;
 mod settled_cycle;
-pub use settled_cycle::{FrozenPair, Outcome as SettledCycleOutcome, UnsettledPair};
+pub use settled_cycle::{FrozenPair, InitialExposure, Outcome as SettledCycleOutcome, UnsettledPair};
 
 pub const FORMAT: &str = "mm-action-evidence-v9";
 

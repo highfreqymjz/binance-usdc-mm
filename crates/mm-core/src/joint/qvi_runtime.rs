@@ -1043,7 +1043,7 @@ fn conditioned_control_measure<'a>(
 }
 
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 65;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 66;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
