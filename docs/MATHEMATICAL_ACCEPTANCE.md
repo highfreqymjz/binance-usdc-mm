@@ -139,7 +139,7 @@ B(S) ≤ sup_π E_π[Σ_{k<N_π(T)} ε(S_k,a_k)+ε_T(S_T)] + 其他已证明项�
 - ErrorSource::MultiEventStep 只认证同一有限网格链；GridRefinement/TimeStepHalving/OnlineStepHalving/Declared 不被 certifies_upper_bound 当作理论上界。
 - 已删除未被生产使用的 joint/certificate.rs 及其独立旧算术测试：它仅检查证明 hash 格式就能返回 rigorous=true，不能承担资格验证。现有有限图递推和 cell_enclosure 条件界仍保留；后者明确不授予生产资格，实际核/策略/风险/动作覆盖证明仍须验证。
 
-若在停止 τ 退出，仍需 J_exit(S_τ)≥Uhat(S_τ)−B_exit(S_τ) 及适用停止定理条件。residual ledger 的已记录代数残差不会生成未知退出下界。
+若在停止 τ 退出，仍需 J_exit(S_τ)≥Uhat(S_τ)−B_exit(S_τ) 及适用停止定理条件。历史实现的会话残差账也不能补出退出下界；该账已从当前在线决策删除。
 
 状态：有限图递推/三角不等式 ProvenUnderAssumptions；连续到有限图积分、网格/压缩、冲量 timing、统计/结构及 scope 总界 Unknown。
 
@@ -366,7 +366,7 @@ rooted window 的根节点动作用这些区间作为认证的 Q 包络，`joint
 
 **未做单元细分的原因**：这个模型的价格扩散系数为 σ_mark≈77、σ_edge≈113 tick/√s，60 秒窗口内坐标盒会扩张到上千 tick；每一步又按观测标签分叉，带时间区间的单元无法合并。完整递归到窗口末端在任何算力预算内都不可行，只递归几步的话，叶子节点只能取同样的全域包络，结果不会更紧。因此按 #110 的规定保持宽区间。这个包络很宽，风险动作的认证下界不会超过安全上界，门控不会放行新增风险，这是诚实的结果，不是遗漏。
 
-**适用域（#172 修正）**：Ū 的推导用到执行模板的最大价格偏移和每次事件的成交手数（由模板数量系数得出），所以它只界住“命令都在执行模板之内”的策略，不界住模板之外的合法价格、数量和档位。决策报告里的 `template_scope_upper = max(Ū − L_best, 0)` 只是模板域内的候选外差距上界；全合法域的 `scope_gap` 仍为 Unknown，任何地方都不得把前者当成后者。
+**适用域（#172 修正）**：Ū 的推导用到执行模板的最大价格偏移和每次事件的成交手数（由模板数量系数得出），所以它只界住“命令都在执行模板之内”的策略，不界住模板之外的合法价格、数量和档位。历史决策报告里的 `template_scope_upper = max(Ū − L_best, 0)` 只是模板域内的候选外差距上界，当前配对窗口不再输出该字段；全合法域的 `scope_gap` 仍为 Unknown，任何地方都不得把前者当成后者。
 
 
 ## 16. 成对动作差：安全值精确为零与“立即处置”耦合（#110 A，2026-11-18）
@@ -1064,7 +1064,7 @@ State 86 / Proposal 60 / online v37：`Event::ModelUnavailable` 同时撤销原�
 
 `Potential::rate` 先精算最有希望的区间行，再对每个剩余动作检查整个单元的支配关系。最大化仅在候选上界严格小于已保留动作包围的下界时剪枝。最小化仅在候选下界严格大于已保留动作包围的上界时剪枝。所有相交区间继续精算。每个精算行都先取自身两个端点的 hull，然后才对行取极值，因此单元内部切换面仍被覆盖。重现证明时可以直接重新计算总速率、奖励、坐标 hull 及支配不等式。
 
-实际消费者为 `residual/finite_control.rs` 的 stationary、Euler 候选端点和整单元 Bellman residual，再由 `residual::operating_continuation` 和 BudgetLeaf 消费。候选端点只提供势函数，所有时间误差仍由 residual 校正。预算采用保留所有动作时的保守工作估计，包含额外端点评估、便宜区间和线性候选选择。剪枝不会授予额外细化步数。State v87、Proposal replay v61、在线策略 v38 绑定本次数值语义。
+历史实现（以下消费者已从当前在线策略删除；本节保留原证据，不是当前发布能力）：实际消费者为 `residual/finite_control.rs` 的 stationary、Euler 候选端点和整单元 Bellman residual，再由 `residual::operating_continuation` 和 BudgetLeaf 消费。候选端点只提供势函数，所有时间误差仍由 residual 校正。预算采用保留所有动作时的保守工作估计，包含额外端点评估、便宜区间和线性候选选择。剪枝不会授予额外细化步数。State v87、Proposal replay v61、在线策略 v38 绑定本次数值语义。
 
 适用域保持有限、全观察、常系数生成元及已闭合的实际 g。此改动没有完成真实持仓、未决订单、连续首达或实际 Core 后续策略认证。合法生产动作域在该有限闭包之外仍由 `scope_gap=Unknown` 表示。若仅比较极值端点，两个动作在单元内部的切换可能遗漏，当前实现逐行覆盖全单元。粗包围汇总或全坐标 hull 的区间运算溢出时，当前动作继续逐行精算。只有精算所需区间运算自身失败时返回错误。
 

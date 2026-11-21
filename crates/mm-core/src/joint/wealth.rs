@@ -548,7 +548,9 @@ pub struct ForecastEndpointValue {
     /// Arithmetic on the selected observable graph, including its numerical leaves.
     /// Post-reset accrued wealth plus incremental_estimate, on the represented law.
     pub modeled_final_estimate: f64,
-    pub modeled_final_wealth: super::qvi::cell_enclosure::Interval,
+    /// Selected-policy leaf enclosure on the represented law. Unknown when a
+    /// reachable leaf lacks a wealth bound; not a filtered-law certificate.
+    pub modeled_final_wealth: Option<super::qvi::cell_enclosure::Interval>,
     /// Account wealth on first arrival at the absolute economic terminal T.
     pub modeled_wealth_at_terminal: Option<super::qvi::cell_enclosure::Interval>,
     /// Final disposed wealth less wealth at T, on the same selected policy.

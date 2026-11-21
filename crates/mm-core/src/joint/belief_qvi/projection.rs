@@ -248,7 +248,6 @@ impl FilteredFspEnclosure {
         &self,
         posterior: &JointPosterior,
     ) -> Result<qvi::ConditionedBellmanBudget> {
-        self.validate()?;
         let partition = self.normalized_partition()?;
         Ok(qvi::ConditionedBellmanBudget {
             evidence_unit: if matches!(self.evidence, FspEvidence::Mark { .. }) {
@@ -257,7 +256,7 @@ impl FilteredFspEnclosure {
                 qvi::BellmanEvidenceUnit::ProbabilityMass
             },
             normalizer: self.normalizer,
-            posterior_tv_upper: self.incremental_posterior_tv_upper(posterior)?,
+            posterior_tv_upper: self.incremental_posterior_tv_upper(posterior, &partition)?,
             omitted_probability_upper: partition[self.retained.len()].upper,
         })
     }
@@ -1028,9 +1027,9 @@ impl JointOperatorError {
         self
     }
 
-    /// The independent order gate has no Bellman continuation/payoff proof.
-    /// Keep its exact legacy lane separate from the consumer of a nonzero
-    /// filtered measure. A list of scalar errors is not a control certificate.
+    /// Prove the exact operator case for consumers without error transport.
+    /// This is not an economic qualification and must not gate a paired
+    /// decision with a valid conditioned endpoint measure.
     pub(crate) fn exact_for_unbudgeted_control(&self, kernel_version: &str) -> bool {
         self.certified
             && self.validate().is_ok()

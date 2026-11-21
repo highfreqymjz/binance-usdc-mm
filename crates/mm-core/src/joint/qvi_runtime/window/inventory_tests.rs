@@ -164,7 +164,7 @@ fn endpoint_keeps_history_once_and_requires_identified_tail() -> Result<()> {
     let v = a.forecast_endpoint_value(&hash, &k, &p)?;
     assert!((v.incremental_estimate + 5.).abs() < 1e-10);
     assert!(v.incremental_bound.is_none());
-    assert!(v.modeled_final_wealth.lower <= 7. && v.modeled_final_wealth.upper >= 7.);
+    assert!(v.modeled_final_wealth.is_some_and(|w| w.lower <= 7. && w.upper >= 7.));
     assert!(a.forecast_endpoint_value("other-g", &k, &p).is_err());
     assert!(a.forecast_endpoint_value(&hash, "other-k", &p).is_err());
     p.time = 0.5;
@@ -305,13 +305,13 @@ fn selected_row_weights_both_wealth_and_first_hit() -> Result<()> {
         root: a.joint_kernel(&a.joint).state_key(0., &root)?,
         forced_review: None,
         track_inventory: true,
-        paired: false,
+        prefix_checks: None,
         continuation_budget: Default::default(),
         root_omissions: Default::default(),
     };
-    let restricted = || {
+    let restricted = |value| {
         Some(qvi::SparseRestricted {
-            value: 0.,
+            value,
             error: Some(0.),
         })
     };
@@ -322,21 +322,23 @@ fn selected_row_weights_both_wealth_and_first_hit() -> Result<()> {
         lower: None,
         upper: None,
         policy_error: None,
-        first_arrival_numerical_error: None,
-        restricted: restricted(),
+        restricted: restricted(0.),
         maximum_expected_reviews: 1.,
         successors: vec![1, 2],
         edge_weights: vec![Interval::point(p), Interval::point(1. - p)],
     };
-    let node = |state: JointPosterior, actions| qvi::SparseNode {
-        time: state.time,
-        state,
-        value: 0.,
-        error: None,
-        choice: None,
-        actions,
-        maximum_expected_reviews: 0.,
-        restricted: restricted(),
+    let node = |state: JointPosterior, actions| {
+        let payoff = crate::joint::belief_qvi::joint_wealth(&state);
+        qvi::SparseNode {
+            time: state.time,
+            state,
+            value: 0.,
+            error: None,
+            choice: None,
+            actions,
+            maximum_expected_reviews: 0.,
+            restricted: restricted(payoff),
+        }
     };
     let graph = qvi::SparseSolution {
         model_version: policy.version()?,
@@ -356,7 +358,7 @@ fn selected_row_weights_both_wealth_and_first_hit() -> Result<()> {
             boundary, probability: Some(Interval::point(0.)),
         });
         let mut unknown = false;
-        let (wealth, risk) = fold_inventory_policy(&policy, &graph, id, &mut items, &mut unknown)?;
+        let (wealth, risk) = fold_inventory_with_terminal(&policy, &graph, id, &mut items, &mut unknown, None)?;
         assert!(unknown);
         assert_eq!(items[0].probability.unwrap(), Interval { lower: 0., upper: 1. });
         assert!((items[1].probability.unwrap().lower - hit).abs() < 1e-12);
@@ -387,7 +389,7 @@ fn forced_silent_flow_waits_for_requested_review() -> Result<()> {
     // -.75 before the review, +.25 after review, -6 from g.
     assert!((v.incremental_estimate + 6.5).abs() < 1e-10);
     assert!((v.modeled_final_estimate - 5.5).abs() < 1e-10);
-    assert!(v.modeled_final_wealth.lower <= 5.5 && v.modeled_final_wealth.upper >= 5.5);
+    assert!(v.modeled_final_wealth.is_some_and(|w| w.lower <= 5.5 && w.upper >= 5.5));
     assert_eq!(v.modeled_boundary_risk.len(), 6);
     assert!(v.modeled_boundary_risk.iter().all(|r| r.probability.is_none()));
     assert!(v.unsupported_reasons.iter().any(|r| r.contains("risk contract")));
@@ -419,7 +421,7 @@ fn forced_flow_reoptimizes_at_visible_settlement_and_stops_at_t() -> Result<()> 
     assert!((value.incremental_estimate - expected).abs() < 1e-10, "{value:?} vs {expected}");
     let total = expected + 12.;
     assert!((value.modeled_final_estimate - total).abs() < 1e-10);
-    assert!(value.modeled_final_wealth.lower <= total && total <= value.modeled_final_wealth.upper);
+    assert!(value.modeled_final_wealth.is_some_and(|w| w.lower <= total && total <= w.upper));
     Ok(())
 }
 
@@ -518,14 +520,14 @@ fn markout_horizon_and_released_review_have_distinct_effects() -> Result<()> {
 }
 
 #[test]
-fn paired_delta_needs_both_values_and_an_executable_reference() -> Result<()> {
+fn paired_value_bound_requires_an_enclosed_comparison() -> Result<()> {
     let pair = PairedWealthEvidence {
         policy_sha256: String::new(),
         baseline: "keep".into(),
         candidate: "post".into(),
         coordinates: vec![],
         payoff_range: Interval { lower: -4.0, upper: 6.0 },
-        calibration_error: Interval { lower: -0.5, upper: 0.25 },
+        calibration_error: Some(Interval { lower: -0.5, upper: 0.25 }),
         path_risk: None,
     };
     let budget = qvi::ConditionedBellmanBudget {
@@ -535,13 +537,12 @@ fn paired_delta_needs_both_values_and_an_executable_reference() -> Result<()> {
         omitted_probability_upper: 0.1,
     };
     let nominal = Some(Interval::point(2.0));
-    let (numerical, qualified) = paired_value_bound(nominal, Some(budget), Some(&pair), true)?;
+    let (numerical, qualified) = paired_value_bound(nominal, Some(budget), Some(&pair))?;
     assert!(numerical.unwrap().lower <= 1.0);
     assert!((qualified.unwrap().lower - 0.5).abs() < 1e-12);
-    assert!(paired_value_bound(nominal, Some(budget), Some(&pair), false)?.1.is_none());
-    assert_eq!(paired_value_bound(None, Some(budget), Some(&pair), true)?, (None, None));
-    assert_eq!(paired_value_bound(nominal, Some(budget), None, true)?, (None, None));
-    assert_eq!(paired_value_bound(Some(Interval::point(7.0)), Some(budget), Some(&pair), true)?, (None, None));
+    assert_eq!(paired_value_bound(None, Some(budget), Some(&pair))?, (None, None));
+    assert_eq!(paired_value_bound(nominal, Some(budget), None)?, (None, None));
+    assert_eq!(paired_value_bound(Some(Interval::point(7.0)), Some(budget), Some(&pair))?, (None, None));
     Ok(())
 }
 

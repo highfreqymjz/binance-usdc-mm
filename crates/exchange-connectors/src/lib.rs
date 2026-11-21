@@ -153,6 +153,7 @@ pub mod status_server;
 pub mod stream;
 
 pub mod daemon;
+pub mod storage_budget;
 
 pub(crate) mod clock_check;
 pub mod control;

@@ -14,6 +14,20 @@
 - 当启用/改变服务器时间或请求额度相关代码，至少核实 source-clock uncertainty 与 driver/RequestBudget 使用一致的保守窗口，所有 Safety 预算/权限和实时重核仍有效；未知只使增加风险失败，不使保护性核账/撤单被禁止。
 - 所有普通 Real 必须先具备数值/统计/同策略路径风险/完整 g/真实账户许可和独立用户授权；普通新风险诊断 gate 不得修改为硬编码放行。未执行/无目标机时明确 `NotVerified`；不启动 CI/模拟 PnL/未获准真实发送。
 
+## 实例存储保护
+
+`storage_budget` 由实例配置启用。示例使用 20 GiB 的实例分配空间上限和 10 GiB 的文件系统可用空间保护线。生成配置时以实际实例目录替换示例路径。启动时检查目录、已配置的 WAL 与诊断输出所在位置。运行时由后台采样磁盘，触限或采样失效后进入现有的受控停机流程。容量是采样得到的阈值，实际写入可能在两次采样之间越过阈值。实例目录以外的文件只会通过它们对已检查文件系统可用空间的影响被观察到。
+
+普通 Runlog 默认保留 128 MiB。告警默认每份 32 MiB，保留当前文件和一个 `.previous`。事故快照及后续窗口合计默认 320 MiB，达到上限后保留已有事故并记录新的持久化失败。升级前已经超额的旧文件可占用超过新限额的空间，报告会显示其实际使用量。
+
+`core_archive_retention` 和 `evidence_archive_retention` 分别控制对应 WAL 的归档删除机制。新示例省略删除阈值，等待恢复、学习与独立校验水位能够联合判定安全淘汰。`mm-report.py` 分开统计两条 WAL 的活动段和归档，以及检查点、学习、告警、事故和实例实际分配空间。
+
+### LearningStore 离线压缩
+
+停止写入该实例的进程后，用与实例相同版本的 `exchange-offline` 运行 `compact-learning --dir "$INSTANCE/learning"`（沿用该实例的全局 `--venue` 和 `--symbol` 参数）。工具先验证学习批次校验和、Core 水位链与待成熟索引，只压缩索引所在段之前的分段。压缩结果经校验后原子替换同名文件；原始批次字节、段顺序和水位不变。报告列出实际替换的分段数及其压缩前后字节数。写入者持有同一目录锁，不能与压缩工具同时使用。
+
+压缩后，恢复和学习报告都需要能读取压缩段的新版本。压缩不淘汰记录、不改变 Core WAL 保留要求，也不释放历史订单或账务对象的内存；这些仍需单独完成依赖迁移。
+
 ## 1. 只读入口与 Shadow
 
 ~~~sh
@@ -26,7 +40,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config /absolu
 
 BTCUSDC 仅示例；实际地区、账户和产品权限分别确认，451/403 不绕过。完整 Shadow 通过 canonical 请求账获取真实规则、时间、市场来源和运行状态。
 
-Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送能力。没有 model_release_file 时只做真实公开采集，报告 ModelUnavailable，没有 Proposal；不会自动启用简化报价策略。有文件与 SHA 也必须通过 ModelRelease::admit，不能用“诊断”绕过风险模型准入。公共样本和 Shadow 候选不是自身 Fill 或动作因果训练证据。
+Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送能力。没有 model_release_file 时只做真实公开采集，报告 ModelUnavailable，没有 Proposal；不会自动启用简化报价策略。加载带 SHA 的诊断发布仍须通过结构和来源校验；只有硬无发送 Shadow 允许诊断发布。Real 必须通过 `ModelRelease::admit`，不能用诊断发布绕过准入。公共样本和 Shadow 候选不是自身 Fill 或动作因果训练证据。
 
 生成配置使用 deploy/bin/mm-mkconfig.py，并显式给出规则刷新周期/最大接受年龄、传输排空与服务器时间不确定度、请求范围独占合同。真实 rateLimits 重建每个窗口/维度/成本；模板数值不是实际保证。共享 IP/账户范围未隔离时不能声明独占。参数与完整调用见 [deploy/README.md](../deploy/README.md)。
 
@@ -117,13 +131,11 @@ JointExitContract 在同 K 下选择固定可观察 g。dispose_until=Tg 是有�
 deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION --model-release /absolute/model-release.json
 deploy/bin/mm-release-install.sh --release /absolute/upload/RELEASE_SHA
 deploy/bin/mm-release-install.sh --release /absolute/upload/RELEASE_SHA --switch
-# 回滚选择此前经过重新核验的不可变版本：
-deploy/bin/mm-release-install.sh --rollback PREVIOUS_SHA
 ~~~
 
 VERSION 必须是精确 Rust 三段版本，RELEASE_SHA 是 manifest SHA256 目录名。脚本拒绝脏源码/未跟踪构建输入，绑定 source/Cargo.lock/compiler/target/bin/model 身份。安装核对完整文件集合、哈希、模式、无链接/特殊文件、ELF 架构和可选模型身份，锁内拷贝后再次核验/fsync/原子发布。既有版本也重新核验，不覆盖。
 
-切换/回滚必须停服务并完成必要撤单核账；脚本不自动启停服务。回滚二进制不回滚账户、真实成交、WAL、风险资源或资金授权。ELF 架构相同不代表 ABI 或实际系统调用已验收。mm-install.sh 的开发 manifest 明确 non-production，不能启动生产 Real/watchdog。
+切换必须停服务并完成必要撤单核账；脚本不自动启停服务。ELF 架构相同不代表 ABI 或实际系统调用已验收。mm-install.sh 的开发 manifest 明确 non-production，不能启动生产 Real/watchdog。
 
 ## 8. Real 与独立保护
 

@@ -37,6 +37,12 @@ pub struct Config {
     /// Alerts waiting for the writer; beyond it they are dropped and counted.
     #[serde(default = "d_queue")]
     pub queue_capacity: usize,
+    /// Byte limit per file. The sink retains the active file and one previous file.
+    #[serde(default = "d_file_bytes")]
+    pub maximum_file_bytes: u64,
+}
+fn d_file_bytes() -> u64 {
+    32 << 20
 }
 fn d_timeout() -> u64 {
     5_000
@@ -47,9 +53,15 @@ fn d_queue() -> usize {
 /// Longest command timeout: the writer runs one command at a time.
 pub const MAXIMUM_COMMAND_TIMEOUT_MS: u64 = 60_000;
 impl Config {
+    pub(crate) fn previous_file(&self) -> PathBuf {
+        let mut file = self.file.as_os_str().to_os_string();
+        file.push(".previous");
+        file.into()
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
-        if self.file.as_os_str().is_empty() || self.queue_capacity == 0 {
-            return Err("invalid alert file or queue".into());
+        if self.file.file_name().is_none() || self.queue_capacity == 0 || self.maximum_file_bytes < 1024 {
+            return Err("invalid alert file, queue or file byte limit".into());
         }
         if self.command_timeout_ms == 0 || self.command_timeout_ms > MAXIMUM_COMMAND_TIMEOUT_MS {
             return Err(format!(
@@ -272,7 +284,10 @@ impl Guard {
 /// start rather than run without the alerts it was asked for.
 pub fn start(config: &Config, venue: &str, symbol: &str) -> crate::Result<(Alerts, Guard)> {
     config.validate()?;
-    let file = open_append(&config.file).map_err(|e| format!("alert file: {e}"))?;
+    open_append(&config.file)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| sync_parent(&config.file))
+        .map_err(|e| format!("alert file: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
     let shared = Arc::new(Shared {
         seq: AtomicU64::new(0),
@@ -283,7 +298,6 @@ pub fn start(config: &Config, venue: &str, symbol: &str) -> crate::Result<(Alert
     let (done_tx, done) = mpsc::sync_channel(1);
     let mut writer = Writer {
         config: config.clone(),
-        file,
         stats: Stats::default(),
     };
     let thread = std::thread::Builder::new()
@@ -307,19 +321,53 @@ pub fn start(config: &Config, venue: &str, symbol: &str) -> crate::Result<(Alert
 
 fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(path)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::other("alert path must be a regular file with one link"));
+    }
+    Ok(file)
+}
+
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    std::fs::File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()
 }
 
 struct Writer {
     config: Config,
-    file: std::fs::File,
     stats: Stats,
 }
 impl Writer {
+    fn append(&self, line: &[u8]) -> std::io::Result<()> {
+        let active = &self.config.file;
+        let limit = self.config.maximum_file_bytes;
+        let line_bytes = line.len() as u64;
+        if line_bytes > limit {
+            return Err(std::io::Error::other("alert exceeds the file byte limit"));
+        }
+        let mut file = open_append(active)?;
+        let rotate = file.metadata()?.len() > limit - line_bytes;
+        if rotate {
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(active, self.config.previous_file())?;
+            file = open_append(active)?;
+        }
+        file.write_all(line)?;
+        file.sync_data()?;
+        if rotate {
+            sync_parent(active)?;
+        }
+        Ok(())
+    }
+
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
         while let Ok(Message::Alert(alert)) = rx.recv() {
             let Ok(mut line) = serde_json::to_vec(&*alert) else {
@@ -327,12 +375,7 @@ impl Writer {
                 continue;
             };
             line.push(b'\n');
-            // One write per line on an O_APPEND file: lines never interleave.
-            match self
-                .file
-                .write_all(&line)
-                .and_then(|()| self.file.sync_data())
-            {
+            match self.append(&line) {
                 Ok(()) => self.stats.written += 1,
                 Err(_) => self.stats.write_errors += 1,
             }

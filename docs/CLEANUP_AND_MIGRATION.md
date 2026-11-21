@@ -5,12 +5,12 @@
 ## 不可丢失的生产能力
 
 - 精确整数账务、费用和资金核算，账户与订单事实的来源身份及水位。
-- WAL durable-before-send、订单 FSM、UNKNOWN 与 CancelPending 语义、幂等恢复和兼容旧记录的能力。
+- WAL durable-before-send、订单 FSM、UNKNOWN 与 CancelPending 语义、当前合同的幂等恢复。
 - 硬风险、账户/资本/时钟/请求预算、独立 watchdog、核账、保护性撤单及合法减险。
 - 自有订单预测、发送尝试、部分 Fill、通知延迟、删失、成熟 Markout、退出和净财富学习证据。
 - 同一联合状态和生成元的事件去重，以及真实事件重放所需的可复现记录。
 
-这些能力不可因新模型、无活跃订单或短期没有 Fill 而直接删除。保持历史兼容需要迁移或版本化读取方案。
+这些能力不可因新模型、无活跃订单或短期没有 Fill 而直接删除。本次 QVI 切换不设旧决策兼容或降级入口。旧证据按原版本保留；不把旧 WAL 改写为新版本。切换前须核对未决订单与库存，不能以换目录代替核账。
 
 ## 可以收敛的模型与工具路径
 
@@ -24,11 +24,11 @@
 
 |模块|迁移动作及验收|
 |---|---|
-|`projection.rs`、`qvi_runtime/window.rs`|保留旧无预算路径的零误差合同。将有证误差传到候选和基准之差，在 Shadow 核对经济排序、硬风险拒绝和保护动作。|
+|`projection.rs`、`qvi_runtime/window.rs`|经济配对消费当前端点的后验误差，另报表示模型、统计校准与硬风险。未获误差传输证明的读取用途不把点估计冒充区间。|
 |`continuation_bound.rs`、`disposal_bound.rs`、`path_risk.rs`|以带仓、在途订单、被动退出失败和真实 `T/g` 核对续值。另验实际策略下的首次越界风险。|
 |`release_builder.rs::resolve_sizing`、`joint/parametric.rs`|以紧凑整数域和按需后继替换逐手数、全组合展开。核对小域覆盖、大域内存及未评范围。|
 |`belief_qvi`、`blocks.rs`、`evolution.rs`|按共享可见因子和行动相关隐藏状态条件化。压缩后核对联合成交、财富及风险界。|
-|`cme_fsp`、`gaussian.rs`、`first_arrival`、`residual.rs`、`cell_enclosure.rs`|保留有在线概率、误差或风险消费者的算子。其余算法在调用关系、支持域和替代证据明确后才能退出热路径。|
+|`cme_fsp`、`gaussian.rs`、`first_arrival`、`cell_enclosure.rs`|保留有在线概率、误差或风险消费者的算子。其余算法在调用关系、支持域和替代证据明确后才能退出热路径。|
 |`learning_store.rs`、`action_evidence`、`adverse_selection.rs`、`learning_report.rs`、`prequential.rs`、`release_calibration.rs`|共享来源水位、成熟标签和删失口径。按订单核对离线拟合与报告，验证校准参数由联合核消费。|
 |`exchange-connectors/src/lib.rs`、`adapter.rs`、`adapters/binance.rs`|`Venue::execution_adapter()` 将 Binance 路由到内置 `BinanceAdapter`。迁移旧注册表调用时，逐项核对行情与私有流、命令编码、服务查询及恢复查询。|
 

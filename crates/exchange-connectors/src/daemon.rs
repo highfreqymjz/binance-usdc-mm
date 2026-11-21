@@ -35,6 +35,13 @@ fn emit_shadow_evaluations(
             "engine_sequence": evaluation.sequence,
             "evaluated_ns": evaluation.evaluated_ns,
             "decision_elapsed_ns": evaluation.decision_elapsed_ns,
+            "prior_review_ns": evaluation.prior_review_ns,
+            "scheduled_review_ns": evaluation.scheduled_review_ns,
+            "review_lateness_ns": if source.is_none() {
+                evaluation.prior_review_ns.and_then(|due| evaluation.evaluated_ns.checked_sub(due))
+            } else {
+                None
+            },
             "trigger": source.map_or("timer", |record| record.kind.as_str()),
             "source_epoch": source.map(|record| record.connection),
             "source_receive_ns": source.map(|record| record.receive_ns),
@@ -71,8 +78,6 @@ fn emit_shadow_evaluations(
         diagnostic["continuation_value"] = json!(decision.continuation_value);
         diagnostic["next_review"] = json!(decision.next_review);
         diagnostic["advantage"] = json!(decision.advantage);
-        diagnostic["epsilon_a"] = json!(decision.epsilon_a);
-        diagnostic["residual"] = json!(decision.residual);
         diagnostic["candidate_plan"] = json!(proposal.plan);
         diagnostic["unidentified"] = json!(decision.unidentified);
         diagnostic["readiness"] = json!(proposal.readiness);
@@ -164,10 +169,15 @@ pub struct ConfigFile {
     /// Kernel state checkpoints of the core WAL (default on).
     #[serde(default)]
     pub core_wal_checkpoint: CheckpointConfig,
-    /// Bounds on each WAL's archived segments; beyond them the oldest are
-    /// deleted, and every deletion is logged. Default: keep everything.
-    #[serde(default)]
-    pub archive_retention: ArchiveLimit,
+    /// Optional Core archive deletion limits. Default: keep everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_archive_retention: Option<ArchiveLimit>,
+    /// Optional Evidence archive deletion limits. Default: keep everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_archive_retention: Option<ArchiveLimit>,
+    /// Sample allocated bytes and filesystem headroom before admitting traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_budget: Option<crate::storage_budget::Config>,
     /// Rotate the evidence WAL into segment files of about this size.
     #[serde(default)]
     pub evidence_wal_segment_bytes: Option<u64>,
@@ -1473,6 +1483,9 @@ impl ConfigFile {
     }
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
+        if let Some(storage) = &self.storage_budget {
+            storage.validate()?;
+        }
         self.validate_liveness()?;
         self.validate_venue_rules(
             std::time::SystemTime::now()
@@ -1613,18 +1626,14 @@ impl ConfigFile {
         }
         if let Some(alerts) = &self.alerts {
             alerts.validate()?;
-            if [&self.core_wal, &self.evidence_wal]
-                .iter()
-                .any(|wal| beside_wal(&alerts.file, wal))
-                || [&self.core_wal, &self.evidence_wal, &self.stop_file]
-                    .iter()
-                    .any(|other| same_file(&alerts.file, other))
-            {
-                return Err(
-                    "alert file must not be a WAL, a WAL segment, checkpoint or archive, \
-                     or the stop file"
-                        .into(),
-                );
+            for path in [&alerts.file, &alerts.previous_file()] {
+                if [&self.core_wal, &self.evidence_wal].iter().any(|wal| beside_wal(path, wal))
+                    || [&self.core_wal, &self.evidence_wal, &self.stop_file]
+                        .iter().any(|other| same_file(path, other))
+                    || self.model_release_file.as_ref().is_some_and(|release| same_file(path, &release.path))
+                {
+                    return Err("active and rotated alerts must be separate from WAL, stop and model files".into());
+                }
             }
         }
         if let Some(runlog) = &self.runlog {
@@ -1865,11 +1874,23 @@ pub(crate) fn run_stoppable(
         )?;
         config.binding.check_state(&state)?;
     }
-    // Before WALs are created and before any worker can resolve or connect.
-    crate::network::arm(&state_dir(&config))?;
     if config.stop_file.exists() {
         return Err("remove existing stop file before starting service".into());
     }
+    let storage_monitor = config
+        .storage_budget
+        .as_ref()
+        .map(|budget| {
+            let mut paths = vec![config.core_wal.as_path(), config.evidence_wal.as_path()];
+            if let Some(alerts) = &config.alerts {
+                paths.push(&alerts.file);
+            }
+            let diagnostic_dirs = config.runlog.iter().map(|runlog| runlog.directory.as_path());
+            crate::storage_budget::Monitor::start(budget, &paths, diagnostic_dirs)
+        })
+        .transpose()?;
+    // Before WALs are created and before any worker can resolve or connect.
+    crate::network::arm(&state_dir(&config))?;
     let (alerts, alerts_guard) = match &config.alerts {
         Some(sink) => {
             let (alerts, guard) = crate::alerts::start(
@@ -1976,6 +1997,21 @@ pub(crate) fn run_stoppable(
         session.configure_model(&mut engine, release)?;
     }
     let shadow_release = config.model_release.as_ref().filter(|_| decision_shadow);
+    if let Some(execution) = shadow_release.and_then(|release| release.artifact.execution.as_ref()) {
+        use mm_core::joint::parametric::TemplateAction;
+        // Reserve the same protection footprint for modeled orders. There
+        // is no execution driver in Shadow to install it. This updates only
+        // accounting headroom; no capability or request is granted here.
+        let includes_reduce = execution.templates.iter().flat_map(|template| &template.commands)
+            .any(|command| matches!(command.action, TemplateAction::Reduce { .. }));
+        let state = engine.state();
+        let costs = crate::binance_request_load::protection_footprint_for_scope(
+            &state.config, &state.requests, includes_reduce,
+        )?;
+        if costs != state.requests.budget.protected {
+            engine.apply(Event::ProtectRequests { costs })?;
+        }
+    }
     let shadow_exit_identity = shadow_release
         .and_then(|release| release.artifact.approved_exit_policy_identity().ok());
     let origin = Instant::now();
@@ -2115,16 +2151,20 @@ pub(crate) fn run_stoppable(
         }
         runlog.emit(event);
     }
-    // Deletions beyond the archive bounds, each one logged.
     let compressor = Compressor::start(config.archive_compression.as_ref(), &runlog);
     // Deletions beyond the archive bounds, each one logged. The core's go
     // through the engine, which keeps its archive while fewer than the
     // retained checkpoints covering it are valid on disk.
-    let retire = |runlog: &crate::runlog::RunLog, wal: &Path, core: Option<&Engine>| match core
-        .map_or_else(
-            || mm_core::journal::prune_archive(wal, config.archive_retention).map(Ok),
-            |engine| engine.prune_archive(config.archive_retention),
-        ) {
+    let retire = |runlog: &crate::runlog::RunLog, wal: &Path, core: Option<&Engine>| {
+        let result = if let Some(engine) = core {
+            config.core_archive_retention.map(|limit| engine.prune_archive(limit))
+        } else {
+            config.evidence_archive_retention.map(|limit| {
+                mm_core::journal::prune_archive(wal, limit).map(Ok)
+            })
+        };
+        let Some(result) = result else { return };
+        match result {
         Ok(Err(withheld)) => runlog.emit(
             Log::new(Category::Wal, Reason::ArchivePruneWithheld)
                 .detail(&format!("{}: {withheld}", file_name(wal))),
@@ -2142,6 +2182,7 @@ pub(crate) fn run_stoppable(
         // History only: the chain and the budget do not depend on it.
         Err(reason) => {
             runlog.emit(Log::new(Category::Wal, Reason::ArchivePruneFailed).detail(&reason))
+        }
         }
     };
     let control = config
@@ -2479,8 +2520,19 @@ pub(crate) fn run_stoppable(
                         .into(),
                 );
             }
+            let storage_fault = if shutdown_deadline.is_none() {
+                storage_monitor.as_ref().and_then(|monitor| monitor.fault())
+            } else {
+                None
+            };
+            if let Some(reason) = &storage_fault {
+                eprintln!("storage budget controlled stop: {reason}");
+                alerts.emit(crate::alerts::Kind::WalBudget, reason, Some(engine.state().sequence));
+                runlog.emit(Log::new(Category::Wal, Reason::HaltWalBudget).detail(reason));
+            }
             if shutdown_deadline.is_none()
-                && (startup_interrupted
+                && (storage_fault.is_some()
+                    || startup_interrupted
                     || config.stop_file.exists()
                     || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst))
                     || duration.is_some_and(|d| origin.elapsed() >= d))

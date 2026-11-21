@@ -18,6 +18,7 @@ use std::{
 pub mod coverage;
 pub mod dispatch;
 pub mod paired_coverage;
+pub mod paired_calibration;
 mod settled_cycle;
 pub use settled_cycle::{FrozenPair, InitialExposure, Outcome as SettledCycleOutcome, UnsettledPair};
 

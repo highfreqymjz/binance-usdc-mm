@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed: v86 persists cancel protection on model outage.
-pub const STATE_VERSION: u32 = 90;
+pub const STATE_VERSION: u32 = 91;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -822,11 +822,6 @@ pub struct State {
     pub joint_frame_coverage: Option<JointFrameCoverage>,
     #[serde(deserialize_with = "required_option")]
     pub continuous_sources: Option<FilteredSources>,
-    /// Charged Bellman residuals of this authorization
-    /// (`qvi_runtime::ResidualLedger`); absent until the first applied
-    /// decision charges one.
-    #[serde(deserialize_with = "required_option")]
-    pub residual_ledger: Option<crate::joint::qvi_runtime::ResidualLedger>,
     pub safety: crate::safety::Safety,
     /// The venue sweep of the current stop (final design §13.2: freeze new
     /// risk, then cancel every ordinary and conditional order of the symbol
@@ -1420,7 +1415,6 @@ impl State {
             continuous_likelihood: None,
             joint_frame_coverage: None,
             continuous_sources: None,
-            residual_ledger: None,
             venue_sweep: VenueSweep::default(),
             position_since_ns: None,
             exposure_atom_ns: 0,
@@ -1785,7 +1779,7 @@ impl State {
         }
         Ok(())
     }
-    pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
+    pub(crate) fn check_risk_horizon(&self, now: u64) -> Result<()> {
         // The explicit mandate first (§4.3): T, gross and holding limits.
         let mandate = &self.config.mandate;
         mandate.complete()?;
@@ -1848,7 +1842,12 @@ impl State {
         {
             return Err("position held beyond the mandate's holding limit: no new risk".into());
         }
-        let h = self.marked(self.healthy(now)?)?;
+        Ok(())
+    }
+    /// Prefix exposure and visible exit liquidity need no private balance.
+    /// They do not establish margin, reconciliation or whole-path safety.
+    pub(crate) fn check_prefix_exposure(&self, mark: i64) -> Result<(i64, i64)> {
+        let mandate = &self.config.mandate;
         let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
         if active.len() > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
@@ -1856,7 +1855,7 @@ impl State {
         let (low, high) =
             crate::orders::exposure_of(self.ledger.position, active.iter().map(|o| &o.order))?;
         self.config.mandate.exposure(low, high)?;
-        self.exit_depth_gate(low, high, h.mark_price)?;
+        self.exit_depth_gate(low, high, mark)?;
         // Gross: |position| plus every remaining order on both sides.
         let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
         if mandate
@@ -1865,11 +1864,19 @@ impl State {
         {
             return Err("reachable gross quantity exceeds the mandate".into());
         }
+        Ok((low, high))
+    }
+
+    pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
+        self.check_risk_horizon(now)?;
+        let h = self.marked(self.healthy(now)?)?;
+        let (low, high) = self.check_prefix_exposure(h.mark_price)?;
+        let active = self.orders.values().filter(|o| !o.order.terminal);
         let quantity = low
             .checked_abs()
             .ok_or("exposure overflow")?
             .max(high.checked_abs().ok_or("exposure overflow")?);
-        let price = active.iter().map(|o| o.price).fold(h.mark_price, i64::max);
+        let price = active.map(|o| o.price).fold(h.mark_price, i64::max);
         let notional = self.config.contract.notional(price, quantity)?;
         let margin = self.config.contract.required_margin(notional)?;
         let position_notional = self.config.contract.notional(
@@ -2212,8 +2219,8 @@ impl State {
         )
     }
 
-    /// Legacy consumers that do not have an error transport or a support
-    /// enclosure must continue to require the exact operator route.
+
+    /// Qualification for consumers whose payoff has no error transport.
     pub(crate) fn check_exact_joint_support(&self) -> Result<()> {
         let record = self.continuous_likelihood.as_ref()
             .ok_or(crate::joint::belief_qvi::projection::UNQUALIFIED)?;
@@ -2247,7 +2254,7 @@ impl State {
     }
     /// Exchange capacities are upper bounds on the configured local budget.
     /// Refresh cannot grant a larger mandate or silently remove a dimension.
-    fn authority_rate_gate(&self, now_ns: u64) -> Result<()> {
+    pub(crate) fn authority_rate_gate(&self, now_ns: u64) -> Result<()> {
         let mut kinds = vec![
             "cancel",
             "query",
@@ -2509,7 +2516,9 @@ impl State {
                 price,
                 lots,
             } => {
-                if !caps.post_only
+                // Valuation uses the released execution law on a detached
+                // preview. Transport capabilities belong to live activation.
+                if (!hypothetical && !caps.post_only)
                     || self.orders.values().filter(|o| !o.order.terminal).count()
                         >= self.config.maximum_orders
                     || self.orders.contains_key(&key.id)
@@ -2562,7 +2571,7 @@ impl State {
                 price,
                 total_lots,
             } => {
-                if !caps.amend_loses_priority {
+                if !hypothetical && !caps.amend_loses_priority {
                     return Err("unsupported amendment semantics".into());
                 }
                 let (price, quantity) = self.units(*price, *total_lots)?;
@@ -4445,7 +4454,7 @@ impl State {
                     resources.push(resource);
                 }
                 // Atomic: the new model and its refiltered posterior; orders,
-                // account, WAL, residual ledger and resources are untouched.
+                // account, WAL and resources are untouched.
                 match &refiltered.joint {
                     Some(posterior) => {
                         let runtime = &artifact.joint;
@@ -4789,27 +4798,6 @@ impl State {
                         intent.decision_certificate = Some(proposal.readiness.clone());
                     }
                 }
-                // Charge this review's residual to the authorization's
-                // session budget (the proposal was just recomputed from this
-                // state, so replay charges the same amount).
-                if let Some(rho) = proposal.decision.residual {
-                    if !rho.is_finite() {
-                        return Err("non-finite Bellman residual".into());
-                    }
-                    let ledger = match self.residual_ledger.take() {
-                        Some(ledger) if ledger.expires_ns == proposal.expires_ns => ledger,
-                        _ => crate::joint::qvi_runtime::ResidualLedger {
-                            expires_ns: proposal.expires_ns,
-                            consumed: 0.0,
-                            reviews: 0,
-                        },
-                    };
-                    self.residual_ledger = Some(crate::joint::qvi_runtime::ResidualLedger {
-                        expires_ns: ledger.expires_ns,
-                        consumed: ledger.consumed + rho.max(0.0),
-                        reviews: ledger.reviews.saturating_add(1),
-                    });
-                }
                 self.apply_joint_choice(&proposal.decision.choice, Some(delivered))?;
                 let artifact = self
                     .continuous
@@ -4828,7 +4816,9 @@ impl State {
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(delivered.time);
                 self.continuous_flow = Some(match &proposal.decision.choice {
-                    crate::joint::qvi::Choice::Wait(id) => id.clone(),
+                    crate::joint::qvi::Choice::Wait(id) => {
+                        crate::joint::qvi_runtime::physical_action_id(id)?.to_owned()
+                    },
                     crate::joint::qvi::Choice::Intervene(_) => artifact.baseline_action.clone(),
                     crate::joint::qvi::Choice::Boundary | crate::joint::qvi::Choice::Terminal => {
                         return Err("resolved decision cannot leave an active flow".into());
@@ -6880,7 +6870,9 @@ impl Engine {
                     let projection = installed.model.known_projection(posterior)?;
                     context.continuous_state = Some(projection);
                     context.continuous_flow = Some(match &proposal.decision.choice {
-                        crate::joint::qvi::Choice::Wait(id) => id.clone(),
+                        crate::joint::qvi::Choice::Wait(id) => {
+                        crate::joint::qvi_runtime::physical_action_id(id)?.to_owned()
+                    },
                         crate::joint::qvi::Choice::Intervene(_) => {
                             installed.baseline_action.clone()
                         }

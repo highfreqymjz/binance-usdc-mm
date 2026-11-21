@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Cursor as ByteCursor, Read, Write},
     path::{Path, PathBuf},
 };
 pub const MAXIMUM_FILE_BYTES: u64 = 64 << 20;
@@ -16,6 +16,10 @@ pub const MAXIMUM_TOTAL_BYTES: u64 = 16 << 30;
 const MAXIMUM_INDEX_BYTES: u64 = 64 << 20;
 const MAXIMUM_PENDING_TRADES: usize = 65_536;
 const MAXIMUM_FILES: usize = 65_536;
+mod segment;
+#[cfg(feature = "offline-tools")]
+pub use segment::{CompactionReport, compact};
+
 const INDEX_FILE: &str = "pending_index.json";
 // Atomic replacement reserves space for both old and new indexes.
 const MAXIMUM_EVIDENCE_BYTES: u64 = MAXIMUM_TOTAL_BYTES - 2 * MAXIMUM_INDEX_BYTES;
@@ -368,7 +372,10 @@ pub(crate) fn files(directory: &Path) -> Result<Vec<PathBuf>> {
     for entry in std::fs::read_dir(directory).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.extension().is_some_and(|x| x == "ndjson") {
-            if !path.is_file() {
+            if !std::fs::symlink_metadata(&path)
+                .map_err(|e| e.to_string())?
+                .is_file()
+            {
                 return Err("learning evidence is not a regular file".into());
             }
             entries.push((file_key(&path)?, path));
@@ -391,11 +398,8 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
         None => 0,
     };
     for (i, path) in paths.iter().enumerate().skip(start) {
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
-        if len > MAXIMUM_FILE_BYTES {
-            return Err("learning evidence segment exceeds capacity".into());
-        }
+        let mut reader = segment::Reader::open(path)?;
+        let len = reader.logical_bytes;
         let mut hash = Sha256::new();
         let mut offset = 0;
         if i == start
@@ -404,7 +408,7 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
             if c.bytes > len {
                 return Err("learning evidence shorter than committed index".into());
             }
-            let mut prefix = std::io::Read::by_ref(&mut file).take(c.bytes);
+            let mut prefix = reader.input.by_ref().take(c.bytes);
             let mut buffer = [0u8; 8192];
             loop {
                 let n = prefix.read(&mut buffer).map_err(|e| e.to_string())?;
@@ -418,13 +422,11 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
             }
             offset = c.bytes;
         }
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         loop {
             line.clear();
             let n = reader
+                .input
                 .read_until(b'\n', &mut line)
                 .map_err(|e| e.to_string())?;
             if n == 0 {
@@ -441,6 +443,12 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
             index.apply(&record)?;
             hash.update(&line);
             offset += n as u64;
+        }
+        if offset != len {
+            return Err(format!(
+                "{}: learning evidence shortened while reading",
+                path.display()
+            ));
         }
         if offset == 0 {
             // rotate() can create a segment before its first batch is written.
@@ -493,7 +501,7 @@ impl BatchReader {
 pub(crate) struct RecordReader {
     paths: std::vec::IntoIter<PathBuf>,
     file_count: usize,
-    current: Option<(PathBuf, BufReader<std::io::Take<File>>)>,
+    current: Option<(PathBuf, segment::Reader, u64)>,
     records: std::vec::IntoIter<serde_json::Value>,
     batches: BatchReader,
     hash: Sha256,
@@ -531,31 +539,24 @@ impl RecordReader {
                 let Some(path) = self.paths.next() else {
                     return Ok(None);
                 };
-                let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let metadata = file.metadata().map_err(|e| e.to_string())?;
-                let bytes = metadata.len();
+                let reader = segment::Reader::open(&path)?;
                 self.total_bytes = self
                     .total_bytes
-                    .checked_add(bytes)
+                    .checked_add(reader.stored_bytes)
                     .ok_or("learning archive size overflow")?;
-                if !metadata.is_file()
-                    || bytes > MAXIMUM_FILE_BYTES
-                    || self.total_bytes > MAXIMUM_TOTAL_BYTES
-                {
-                    return Err("learning archive file/type/byte capacity exceeded".into());
+                if self.total_bytes > MAXIMUM_TOTAL_BYTES {
+                    return Err("learning archive byte capacity exceeded".into());
                 }
-                self.current = Some((path, BufReader::new(file.take(bytes))));
+                self.current = Some((path, reader, 0));
             }
-            let (path, reader) = self.current.as_mut().unwrap();
+            let (path, reader, consumed) = self.current.as_mut().unwrap();
             let mut line = Vec::new();
-            if reader
+            let n = reader
+                .input
                 .read_until(b'\n', &mut line)
-                .map_err(|e| e.to_string())?
-                == 0
-            {
-                // A concurrent truncation cannot turn missing committed bytes
-                // into a clean end of the retained archive.
-                if reader.get_ref().limit() != 0 {
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                if *consumed != reader.logical_bytes {
                     return Err(format!(
                         "{}: learning archive shortened while reading",
                         path.display()
@@ -564,6 +565,7 @@ impl RecordReader {
                 self.current = None;
                 continue;
             }
+            *consumed += n as u64;
             if line.last() != Some(&b'\n') {
                 return Err(format!("{}: torn learning evidence tail", path.display()));
             }
@@ -596,10 +598,13 @@ pub struct Store {
     pub dropped: u64,
     failed: Option<String>,
     pending: PendingIndex,
+    // Drop after the active segment handle.
+    _lock: File,
 }
 impl Store {
     pub fn open(directory: PathBuf, started_ns: u64) -> Result<Self> {
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+        let lock = segment::lock(&directory)?;
         let paths = files(&directory)?;
         let mut total_bytes = 0u64;
         let mut part = 0;
@@ -621,6 +626,7 @@ impl Store {
         let pending = recover(&directory, &paths)?;
         pending.save(&directory)?;
         Ok(Self {
+            _lock: lock,
             directory,
             started_ns,
             part,

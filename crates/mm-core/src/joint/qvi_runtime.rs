@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 pub mod action_outcome;
 mod continuation_bound;
 mod disposal_bound;
-pub mod residual;
 mod window;
 
 #[cfg(test)]
@@ -570,6 +569,11 @@ struct RuntimeActionBinding {
     /// to the side-effect-free Core preview. The root expansion reuses it.
     #[serde(skip)]
     successor: Option<JointPosterior>,
+    /// Measurements from the same detached preview used to bind the reset.
+    #[serde(skip)]
+    refusal: Option<String>,
+    #[serde(skip)]
+    public_post_exposure: Option<Result<()>>,
 }
 
 /// Released transition laws with concrete Core FSM prefixes. Maker prefixes
@@ -583,10 +587,6 @@ struct ActionScope {
     omissions: Vec<String>,
 }
 impl ActionScope {
-    fn supports(&self, mode: usize, action_id: &str) -> bool {
-        mode == self.source_mode && self.bindings.contains_key(action_id)
-    }
-
     fn binding(&self, mode: usize, action_id: &str) -> Result<&RuntimeActionBinding> {
         if mode != self.source_mode {
             return Err("runtime action binding belongs to another control mode".into());
@@ -629,8 +629,8 @@ pub struct ArtifactData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_hash: Option<String>,
     pub model: Model,
-    /// Diagnostic references to real own-order evidence. These summaries
-    /// cannot authorize risk or replace a verified future economic contract.
+    /// Scoped economic evidence, with optional calibrated wealth corrections.
+    /// A summary never replaces independent risk or execution authorization.
     pub action_evidence_summaries: Vec<ActionEvidenceSummary>,
     pub binding: Binding,
     /// Released baseline action every candidate is paired against: a flow
@@ -662,13 +662,12 @@ pub struct Artifact {
     propagation_cache: std::sync::OnceLock<Model>,
     #[serde(skip)]
     action_provenance_cache: std::sync::OnceLock<bool>,
-    /// Version of the artifact's own fixed exit policy g on its default kernel.
-    #[serde(skip)]
-    exit_version_cache: std::sync::OnceLock<String>,
     /// Version of the default joint kernel (`joint_kernel(self.joint)`): a
     /// fingerprint of the whole model and law, computed once.
     #[serde(skip)]
     kernel_version_cache: std::sync::OnceLock<String>,
+    #[serde(skip)]
+    paired_policy_cache: std::sync::OnceLock<String>,
     /// The static value identity: a fingerprint of the kernel, the exit, the
     /// execution binding and the action evidence, the same for every event.
     #[serde(skip)]
@@ -682,7 +681,7 @@ impl Artifact {
             propagation_cache: std::sync::OnceLock::new(),
             action_provenance_cache: std::sync::OnceLock::new(),
             kernel_version_cache: std::sync::OnceLock::new(),
-            exit_version_cache: std::sync::OnceLock::new(),
+            paired_policy_cache: std::sync::OnceLock::new(),
             value_hash_cache: std::sync::OnceLock::new(),
         }
     }
@@ -691,8 +690,31 @@ impl Artifact {
         self.propagation_cache.take();
         self.action_provenance_cache.take();
         self.kernel_version_cache.take();
-        self.exit_version_cache.take();
+        self.paired_policy_cache.take();
         self.value_hash_cache.take();
+    }
+    /// Scope of the paired Bellman comparison. Excluding the calibration
+    /// report label lets an offline report bind the fitted policy it qualifies.
+    pub fn paired_policy_identity(&self) -> Result<String> {
+        if let Some(identity) = self.paired_policy_cache.get() {
+            return Ok(identity.clone());
+        }
+        let mut model = self.model.clone();
+        model.calibration_version.clear();
+        let mut kernel = self.joint_kernel(&self.joint);
+        kernel.model = &model;
+        let identity = controller::fingerprint(&(
+            window::PAIRED_POLICY_VERSION,
+            qvi::SparseInformationModel::version(&kernel)?,
+            self.validate_joint_exit_contract(&self.joint)?,
+            self.time_origin_ns,
+            self.expires_ns,
+            &self.joint.rooted_window,
+            &self.baseline_action,
+            &self.contract_hash,
+            &self.execution,
+        ))?;
+        Ok(self.paired_policy_cache.get_or_init(|| identity).clone())
     }
     /// Version of `joint_kernel(runtime)`, cached when `runtime` is this
     /// artifact's own joint runtime (the only kernel the hot path uses).
@@ -797,19 +819,6 @@ impl ActionSupportManifest {
         Ok(())
     }
 }
-/// The session's charged Bellman residuals (final design §7.4; review of
-/// 2026-11-15): Σ ρ_k^+ over every applied review under the authorization
-/// ending at `expires_ns`. Kept in the kernel state (WAL and checkpoint),
-/// so a restart, more reviews within one numerical step or a model switch
-/// under the same T cannot reset it; only a new authorization (another
-/// expiry) starts a new one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResidualLedger {
-    pub expires_ns: u64,
-    pub consumed: f64,
-    pub reviews: u64,
-}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionEvidenceSummary {
@@ -837,7 +846,9 @@ pub struct PairedWealthEvidence {
     /// Signed interval for actual paired liquidation wealth minus the
     /// frozen numerical forecast. Includes the mesh, dispatch, population
     /// and selection effects, live feedback, fees, funding and disposal.
-    pub calibration_error: Interval,
+    /// A complete numerical support range can be published before calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_error: Option<Interval>,
     /// Reference to an external report for audit. It does not supply the
     /// verified suffix required by the live path-risk gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -854,14 +865,22 @@ pub struct PairedPathRiskEvidence {
     pub breach_probability: Interval,
 }
 
+pub(crate) fn physical_action_id(id: &str) -> Result<&str> {
+    window::split_review(id).map(|(physical, _)| physical)
+}
+
 impl qvi::RootComparison {
     fn qualified_improvement(&self, candidate: &qvi::RootActionComparison) -> Option<f64> {
         if self.protection_due || candidate.prefix_risk_refusal.is_some() {
             return None;
         }
-        candidate.qualified_delta
-            .filter(|delta| candidate.statistical_report.is_some() && delta.lower > 0.0)
-            .map(|delta| delta.lower)
+        let delta = candidate.qualified_delta
+            .filter(|delta| candidate.statistical_report.is_some() && delta.lower > 0.0)?;
+        // Statistical coverage says nothing about the actual executability
+        // of either arm. The claimed improvement still needs a live baseline.
+        self.candidates.iter().any(|reference| {
+            reference.action == self.baseline && reference.prefix_risk_refusal.is_none()
+        }).then_some(delta.lower)
     }
 
     fn eligible_improvement(&self, candidate: &qvi::RootActionComparison) -> Option<f64> {
@@ -886,7 +905,9 @@ impl ActionEvidenceSummary {
         }
         for pair in &self.comparisons {
             pair.payoff_range.validate()?;
-            pair.calibration_error.validate()?;
+            if let Some(calibration) = pair.calibration_error {
+                calibration.validate()?;
+            }
             if let Some(proof) = &pair.path_risk {
                 proof.breach_probability.validate()?;
                 if proof.breach_probability.lower < 0.0 || proof.breach_probability.upper > 1.0
@@ -1043,7 +1064,7 @@ fn conditioned_control_measure<'a>(
 }
 
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 67;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 74;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1386,62 +1407,9 @@ impl JointExitPolicy<'_> {
     }
 }
 const EXIT_TAIL_SCOPE: &str = "joint exit tail stationary-single-branch scope unsupported";
-impl qvi::SparseInformationModel for JointExitPolicy<'_> {
-    type State = JointPosterior;
-    fn version(&self) -> Result<String> {
-        let compute = || {
-            controller::fingerprint(&(
-                "joint-fixed-exit-v8-sparse-fill-order",
-                self.artifact.time_origin_ns,
-                self.kernel.version()?,
-                self.contract,
-                &self.artifact.execution,
-            ))
-        };
-        // The artifact's own exit policy on its own default kernel is fixed:
-        // fingerprint the whole model, law and templates once, not per solve.
-        let joint = &self.artifact.joint;
-        let default = {
-            std::ptr::eq(self.kernel.law, &joint.law)
-                && std::ptr::eq(self.kernel.propagation, &joint.propagation)
-                && std::ptr::eq(self.kernel.model, &self.artifact.model)
-                && self.kernel.maximum_review_seconds == self.artifact.maximum_review_seconds
-                && joint
-                    .exit
-                    .as_ref()
-                    .is_some_and(|exit| std::ptr::eq(exit, self.contract))
-        };
-        if !default {
-            return compute();
-        }
-        if let Some(version) = self.artifact.exit_version_cache.get() {
-            return Ok(version.clone());
-        }
-        let version = compute()?;
-        Ok(self
-            .artifact
-            .exit_version_cache
-            .get_or_init(|| version)
-            .clone())
-    }
-    fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
-        self.kernel.state_key(time, state)
-    }
+impl JointExitPolicy<'_> {
     fn validate_state(&self, time: f64, state: &JointPosterior) -> Result<()> {
         self.kernel.validate_state(time, state)
-    }
-    fn budget_leaf(
-        &self,
-        time: f64,
-        state: &JointPosterior,
-    ) -> Result<Option<qvi::SparseTerminal>> {
-        continuation_bound::leaf(self, time, state)
-    }
-    fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
-        self.kernel.intervention_rank(state)
-    }
-    fn stopped(&self, _time: f64, state: &JointPosterior) -> Result<bool> {
-        self.resolved(state)
     }
     fn terminal(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
         if !self.resolved(state)? {
@@ -1461,17 +1429,7 @@ impl qvi::SparseInformationModel for JointExitPolicy<'_> {
             error: Some(0.0),
         })
     }
-    fn actions(
-        &self,
-        time: f64,
-        remaining: f64,
-        state: &JointPosterior,
-    ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        self.exit_action(time, remaining, state)
-    }
-}
 
-impl JointExitPolicy<'_> {
     fn finite_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
         if self.kernel.law.path_risk.is_none() {
             return self.stationary_disposal_value(state);
@@ -1509,49 +1467,18 @@ impl JointExitPolicy<'_> {
         let Some(proof) = FiniteJointProof::disposal(self, state)? else {
             return Ok(None);
         };
-        let at = proof.state_index(&self.kernel, state)?;
-        Ok(Some(proof.disposal[at]))
+        Ok(proof.first().copied())
     }
 
-    fn exit_action(
-        &self,
-        time: f64,
-        remaining: f64,
-        state: &JointPosterior,
-    ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        let rule = self
-            .contract
-            .rules
-            .iter()
-            .find(|r| r.mode == state.known_mode)
-            .ok_or("fixed exit policy lacks the observed execution mode")?;
-        self.check_action(state, &rule.action_id)?;
-        let mut action = self
-            .kernel
-            .selected_action(time, remaining, state, &rule.action_id)?;
-        if action.local_error.is_none()
-            && let Some(proof) = FiniteJointProof::disposal(self, state)?
-        {
-            action.local_error = proof.disposal_error(self, state, &action)?;
-        }
-        Ok(vec![action])
-    }
 }
+
 struct FiniteImpulse {
     destination: usize,
     reward: Interval,
 }
 
-/// A closed, fully observed finite subdomain rebuilt from K. Flows have
-/// stationary generator rows and impulses have exact reset destinations.
-/// The fixed disposal chain is priced over the same closure.
-struct FiniteJointProof {
-    states: Vec<JointPosterior>,
-    index: std::collections::BTreeMap<ExitKey, usize>,
-    rows: Vec<std::collections::BTreeMap<String, super::belief_qvi::FiniteJointGeneratorRow>>,
-    impulses: Vec<std::collections::BTreeMap<String, FiniteImpulse>>,
-    disposal: Vec<Interval>,
-}
+/// Verify a closed, fully observed finite domain for the fixed disposal law.
+struct FiniteJointProof;
 impl FiniteJointProof {
     fn canonical(
         kernel: &JointKernel<'_>,
@@ -1588,14 +1515,6 @@ impl FiniteJointProof {
         kernel.validate_state(0.0, &normalized)?;
         Ok(Some(normalized))
     }
-    fn build(policy: &JointExitPolicy<'_>, seed: &JointPosterior) -> Result<Option<Self>> {
-        Self::close(policy, seed, false)
-    }
-
-    fn disposal(policy: &JointExitPolicy<'_>, seed: &JointPosterior) -> Result<Option<Self>> {
-        Self::close(policy, seed, true)
-    }
-
     fn impulse(
         kernel: &JointKernel<'_>,
         source: &JointPosterior,
@@ -1640,11 +1559,10 @@ impl FiniteJointProof {
         Ok(Some((outcome.state, reward)))
     }
 
-    fn close(
+    fn disposal(
         policy: &JointExitPolicy<'_>,
         seed: &JointPosterior,
-        disposal_only: bool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Vec<Interval>>> {
         let kernel = &policy.kernel;
         if policy.artifact.binding.features.iter().any(|feature| {
             matches!(
@@ -1661,35 +1579,25 @@ impl FiniteJointProof {
         let Some(seed) = Self::canonical(kernel, seed)? else {
             return Ok(None);
         };
-        let runtime = &policy.artifact.joint;
         let mut states = vec![seed];
         let mut index = std::collections::BTreeMap::new();
         index.insert(kernel.state_key(0.0, &states[0])?, 0);
         let mut rows = Vec::new();
         let mut impulses = Vec::new();
-        let limits = if disposal_only {
-            &policy.contract.options
-        } else {
-            &runtime.options
-        };
+        let limits = &policy.contract.options;
         let mut position = 0;
         let mut count = 0_usize;
         while position < states.len() {
             let source = states[position].clone();
             let mode = &kernel.model.modes[source.known_mode];
-            let fixed = if disposal_only {
-                if policy.resolved(&source)? {
-                    rows.push(std::collections::BTreeMap::new());
-                    impulses.push(std::collections::BTreeMap::new());
-                    position += 1;
-                    continue;
-                }
-                let Some(rule) = policy.contract.rules.iter().find(|r| r.mode == source.known_mode) else {
-                    return Ok(None);
-                };
-                Some(rule.action_id.as_str())
-            } else {
-                None
+            if policy.resolved(&source)? {
+                rows.push(std::collections::BTreeMap::new());
+                impulses.push(std::collections::BTreeMap::new());
+                position += 1;
+                continue;
+            }
+            let Some(rule) = policy.contract.rules.iter().find(|r| r.mode == source.known_mode) else {
+                return Ok(None);
             };
             let mut add_successor = |next: &JointPosterior| -> Result<Option<usize>> {
                 let Some(next) = Self::canonical(kernel, next)? else {
@@ -1713,7 +1621,7 @@ impl FiniteJointProof {
             };
             let mut source_rows = std::collections::BTreeMap::new();
             let mut source_impulses = std::collections::BTreeMap::new();
-            for flow in mode.flows.iter().filter(|f| fixed.is_none_or(|id| f.id == id)) {
+            for flow in mode.flows.iter().filter(|f| f.id == rule.action_id) {
                 if source_rows.len() == limits.maximum_actions {
                     return Err(qvi::COMPUTE_DEADLINE.into());
                 }
@@ -1727,7 +1635,7 @@ impl FiniteJointProof {
                 }
                 source_rows.insert(flow.id.clone(), row);
             }
-            for spec in mode.interventions.iter().filter(|a| fixed.is_none_or(|id| a.id == id)) {
+            for spec in mode.interventions.iter().filter(|a| a.id == rule.action_id) {
                 if source_rows.len() + source_impulses.len() == limits.maximum_actions {
                     return Err(qvi::COMPUTE_DEADLINE.into());
                 }
@@ -1739,7 +1647,7 @@ impl FiniteJointProof {
                 };
                 source_impulses.insert(spec.id.clone(), FiniteImpulse { destination, reward });
             }
-            if source_rows.is_empty() && (source_impulses.is_empty() || !disposal_only) {
+            if source_rows.is_empty() && source_impulses.is_empty() {
                 return Ok(None);
             }
             rows.push(source_rows);
@@ -1831,53 +1739,7 @@ impl FiniteJointProof {
             reward.push(cash);
             live.push(Interval::point(1.0));
         }
-        let disposal = disposal_bound::solve(transition, reward, live, policy.contract.tail.as_ref())?;
-        Ok(Some(Self {
-            states,
-            index,
-            rows,
-            impulses,
-            disposal,
-        }))
-    }
-    fn lookup_state(
-        &self,
-        kernel: &JointKernel<'_>,
-        state: &JointPosterior,
-    ) -> Result<Option<usize>> {
-        let Some(normalized) = Self::canonical(kernel, state)? else {
-            return Ok(None);
-        };
-        Ok(self
-            .index
-            .get(&kernel.state_key(0.0, &normalized)?)
-            .copied())
-    }
-    fn state_index(&self, kernel: &JointKernel<'_>, state: &JointPosterior) -> Result<usize> {
-        self.lookup_state(kernel, state)?
-            .ok_or(qvi::OUTSIDE_SUPPORT.into())
-    }
-    /// The same fixed g continues at every receipt and timer. By the
-    /// stopping identity its exact one-step value is V_g(source), regardless
-    /// of how many first-arrival time bins the numerical row uses.
-    fn disposal_error(
-        &self,
-        policy: &JointExitPolicy<'_>,
-        source: &JointPosterior,
-        action: &qvi::SparseAction<JointPosterior>,
-    ) -> Result<Option<f64>> {
-        let kernel = &policy.kernel;
-        let weights = qvi::SparseWeights::new(&action.outcomes)?;
-        let mut mesh = Interval::point(0.0);
-        for outcome in &action.outcomes {
-            let Some(at) = self.lookup_state(kernel, &outcome.state)? else {
-                return Ok(None);
-            };
-            let wealth = Interval::point(outcome.reward).add(self.disposal[at])?;
-            mesh = mesh.add(weights.mass_bounds(outcome.probability).mul(wealth)?)?;
-        }
-        let defect = self.disposal[self.state_index(kernel, source)?].sub(mesh)?;
-        Ok(Some(defect.lower.abs().max(defect.upper.abs())))
+        disposal_bound::solve(transition, reward, live, policy.contract.tail.as_ref()).map(Some)
     }
 }
 impl Artifact {
@@ -3177,10 +3039,10 @@ impl Artifact {
         state: &EngineState,
         posterior: &JointPosterior,
         time: Option<crate::request_budget::TimeRange>,
-    ) -> Result<(JointPosterior, u64)> {
+    ) -> Result<JointPosterior> {
         let mut rooted = posterior.clone();
         let Some(axis) = self.joint.law.request_headroom_axis else {
-            return Ok((rooted, 0));
+            return Ok(rooted);
         };
         let kinds = ["place", "amend", "cancel", "reduce"];
         let mut cost = crate::request_budget::Costs::new();
@@ -3217,7 +3079,7 @@ impl Artifact {
                 .get_mut(axis)
                 .ok_or("missing physical request headroom")? = headroom as f64;
         }
-        Ok((rooted, headroom))
+        Ok(rooted)
     }
 
     pub(crate) fn apply_prepared_choice(
@@ -3227,7 +3089,7 @@ impl Artifact {
         choice: &qvi::Choice,
     ) -> Result<JointPosterior> {
         let time = window::server_accounting_time_range(state, state.clock_ns);
-        let (rooted, _) = self.rooted_execution_posterior(state, posterior, time)?;
+        let rooted = self.rooted_execution_posterior(state, posterior, time)?;
         match choice {
             qvi::Choice::Intervene(id) => self.bind_prepared_intervention(state, &rooted, id),
             qvi::Choice::Wait(_) => Ok(rooted),
@@ -3241,7 +3103,6 @@ impl Artifact {
         information: &qvi::State,
         prior: &JointPosterior,
         now_ns: u64,
-        include_maker: bool,
     ) -> Result<ActionScope> {
         use super::control::Action;
         use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -3264,9 +3125,7 @@ impl Artifact {
         let mut menu: Vec<_> = mode.flows.iter().map(|flow| (false, false, flow.id.as_str())).collect();
         for action in &mode.interventions {
             let adds_risk = self.adds_risk_offline(source_mode, &action.id)?;
-            if !adds_risk || include_maker {
-                menu.push((adds_risk, true, action.id.as_str()));
-            }
+            menu.push((adds_risk, true, action.id.as_str()));
         }
         menu.sort_unstable_by_key(|&(risk, command, id)| (
             risk, command, !available_evidence.contains(id), id != self.baseline_action, id,
@@ -3286,6 +3145,34 @@ impl Artifact {
         let mut maker = [BTreeMap::<_, Vec<_>>::new(), BTreeMap::new()];
         let mut venue_domains = BTreeMap::new();
         let lot = state.config.contract.units().lot;
+        let tick = state.config.contract.units().tick;
+        // Direct Posts have no prerequisite that can release existing exposure.
+        // Bound their lot domain by the current worst-case position and gross
+        // headroom. Replacement DAGs may release resources later; leave their
+        // prefix feasibility to the Core preview instead of pruning them here.
+        let position = i128::from(state.ledger.position);
+        let mandate = &state.config.mandate;
+        let active = state.orders.values().filter(|order| !order.order.terminal);
+        let exposure = crate::orders::exposure_of(state.ledger.position, active.map(|o| &o.order));
+        let unsent_maker = state.commands.values().any(|intent| {
+            matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+        });
+        let direct_post_cap = |side: i8| -> i64 {
+            // A new review can withdraw previous unsent orders. Do not prove
+            // a prune using exposure that can disappear at this review.
+            let Ok((low, high)) = exposure else { return i64::MAX };
+            if unsent_maker { return i64::MAX; }
+            let (low, high) = (i128::from(low), i128::from(high));
+            let net = i128::from(mandate.max_absolute_quantity_atoms);
+            if low < -net || high > net {
+                return 0;
+            }
+            let room = if side > 0 { net - high } else { net + low };
+            let gross_room = mandate.max_gross_quantity_atoms
+                .map_or(room, |cap| i128::from(cap) - (high - low + position.abs()));
+            i64::try_from(room.min(gross_room).max(0) / i128::from(lot)).unwrap_or(i64::MAX)
+        };
         // Amend specifies total size. The smallest valid lot-aligned total
         // must strictly exceed actual cumulative fills at this decision.
         let minimum_total = |target: u64| {
@@ -3307,19 +3194,26 @@ impl Artifact {
                 continue;
             }
             let quantity_check = plan.commands.iter().try_for_each(|command| {
-                let (price, lots, minimum_total) = match &command.action {
-                    Action::Post { price, lots, .. } => (*price, *lots, 1),
+                let (price, lots, minimum_total, prefix_cap) = match &command.action {
+                    Action::Post { price, lots, side, .. } => {
+                        let direct = plan.commands.len() == 1 && command.after_ack.is_empty();
+                        (*price, *lots, 1, direct.then(|| direct_post_cap(*side)))
+                    }
                     Action::Amend { key, price, total_lots, .. } => {
-                        (*price, *total_lots, minimum_total(key.id)?)
+                        (*price, *total_lots, minimum_total(key.id)?, None)
                     }
                     _ => return Ok(()),
                 };
                 let domain = venue_domains.entry(price).or_insert_with(|| {
-                    state.config.contract.limits.quantity_domain(price, false)
+                    price.checked_mul(tick).ok_or_else(|| "Maker price atoms overflow".into())
+                        .and_then(|atoms| state.config.contract.limits.quantity_domain(atoms, false))
                 });
                 match domain {
                     Ok(Some((minimum, maximum))) => {
                         let minimum = (*minimum).max(minimum_total);
+                        if let Some(cap) = prefix_cap && lots > cap {
+                            return Err(format!("{lots} lots exceed direct-Post reachable exposure cap {cap} at price {price}"));
+                        }
                         if (minimum..=*maximum).contains(&lots) {
                             Ok(())
                         } else if minimum > *maximum {
@@ -3368,18 +3262,22 @@ impl Artifact {
         for tier in &mut maker {
             let mut groups: Vec<_> = tier.iter_mut().collect();
             let mut intervals = VecDeque::new();
-            for (index, ((side, target, price, _), group)) in groups.iter_mut().enumerate() {
+            for (index, ((side, target, price, topology), group)) in groups.iter_mut().enumerate() {
                 group.sort_unstable_by_key(|&(lots, id, _)| (lots, id));
                 let (lower, upper) = match venue_domains.get(price) {
                     Some(Ok(Some((lower, upper)))) if *side == 0 => {
                         ((*lower).max(minimum_total(*target)?), *upper)
+                    }
+                    Some(Ok(Some((lower, upper)))) if topology.is_empty() => {
+                        (*lower, (*upper).min(direct_post_cap(*side)))
                     }
                     Some(Ok(Some(bounds))) => *bounds,
                     _ => (group[0].0, group[group.len() - 1].0),
                 };
                 intervals.push_back((index, 0, group.len(), lower, upper));
             }
-            while let Some((index, lo, hi, lower, upper)) = intervals.pop_front() {
+            while budget > 0 {
+                let Some((index, lo, hi, lower, upper)) = intervals.pop_front() else { break };
                 let group = &mut groups[index].1;
                 let target = lower + (upper - lower) / 2;
                 let right = lo + group[lo..hi].partition_point(|&(lots, _, _)| lots < target);
@@ -3391,13 +3289,9 @@ impl Artifact {
                     right
                 };
                 let (lots, id, plan) = &mut group[mid];
-                if budget == 0 {
-                    collect(id, Err("root Maker binding budget".into()));
-                } else {
-                    budget -= 1;
-                    let plan = plan.take().ok_or("Maker binding plan already evaluated")?;
-                    collect(id, self.bind_valuation_plan(state, prior, id, plan, now_ns));
-                }
+                budget -= 1;
+                let plan = plan.take().ok_or("Maker binding plan already evaluated")?;
+                collect(id, self.bind_valuation_plan(state, prior, id, plan, now_ns));
                 if lo < mid {
                     intervals.push_back((index, lo, mid, lower, *lots));
                 }
@@ -3410,6 +3304,11 @@ impl Artifact {
         // enumerating the venue lattice. A bound prefix is only a search
         // candidate: the window still reports which candidates it valued.
         drop(collect);
+        let unsearched = maker.iter().flat_map(BTreeMap::values).flatten()
+            .filter(|(_, _, plan)| plan.is_some()).count();
+        if unsearched > 0 {
+            scope.omissions.push(format!("{unsearched} released Maker prefixes outside the binding budget"));
+        }
         let mut coverage = BTreeMap::<_, (BTreeSet<_>, BTreeSet<_>)>::new();
         for tier in &maker {
             for (key, group) in tier {
@@ -3430,14 +3329,23 @@ impl Artifact {
                 continue;
             };
             let minimum = if *side == 0 { (*minimum).max(minimum_total(*target)?) } else { *minimum };
+            let cap = if *side != 0 && topology.is_empty() {
+                (*maximum).min(direct_post_cap(*side))
+            } else {
+                *maximum
+            };
+            let pruned = (cap < *maximum).then(|| format!(
+                "; [{}, {maximum}] pruned by current direct-Post exposure", minimum.max(cap + 1),
+            )).unwrap_or_default();
+            let maximum = cap;
             let mut missing = Vec::new();
-            let mut next = Some(minimum);
+            let mut next = (minimum <= maximum).then_some(minimum);
             for lots in bound_lots.iter().copied() {
                 let Some(start) = next else { break };
                 if lots > start {
                     missing.push(format!("[{start}, {}]", lots - 1));
                 }
-                next = lots.checked_add(1).filter(|value| value <= maximum);
+                next = lots.checked_add(1).filter(|value| *value <= maximum);
             }
             if let Some(start) = next {
                 missing.push(format!("[{start}, {maximum}]"));
@@ -3445,7 +3353,7 @@ impl Artifact {
             let bound_list = bound_lots.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
             let prefix = if topology.is_empty() { "single" } else { topology };
             scope.omissions.push(format!(
-                "Maker side {side}, target {target}, prefix {prefix}, price {price} atoms: venue and filled-quantity bounds [{minimum}, {maximum}], released {} distinct lots, bound lots [{bound_list}], unbound lot ranges {}",
+                "Maker side {side}, target {target}, prefix {prefix}, price {price} ticks: searched lot domain [{minimum}, {maximum}], released {} distinct lots, bound lots [{bound_list}], unbound lot ranges {}{pruned}",
                 released_lots.len(),
                 if missing.is_empty() { "none".to_owned() } else { missing.join(", ") },
             ));
@@ -3461,20 +3369,40 @@ impl Artifact {
         plan: Plan,
         now_ns: u64,
     ) -> Result<RuntimeActionBinding> {
-        let prepared = state.preview_valuation_plan(&plan, now_ns, self.expires_ns)?;
         if !self.joint_kernel(&self.joint).supports_action(prior, id)? {
             return Err(qvi::OUTSIDE_SUPPORT.into());
         }
         let is_flow = self.model.modes[prior.known_mode].flows.iter().any(|flow| flow.id == id);
-        let successor = if is_flow {
-            None
-        } else {
-            if plan.commands.is_empty() {
-                return Err("command intervention has no concrete commands".into());
+        if is_flow {
+            if !plan.commands.is_empty() {
+                return Err("flow action carries concrete commands".into());
             }
-            Some(self.bind_prepared_intervention(&prepared, prior, id)?)
+            // Empty prepare can activate previous waiting intents. Keep has
+            // no intervention and binds directly to the current posterior.
+            return Ok(RuntimeActionBinding {
+                plan, successor: None, refusal: None, public_post_exposure: None,
+            });
+        }
+        if plan.commands.is_empty() {
+            return Err("command intervention has no concrete commands".into());
+        }
+        let prepared = state.preview_valuation_plan(&plan, now_ns, self.expires_ns)?;
+        let successor = self.bind_prepared_intervention(&prepared, prior, id)?;
+        let (refusal, public_post_exposure) = if Self::adds_risk(&plan) {
+            use super::control::Action;
+            let public_post_exposure = if state.health.is_none() && plan.commands.iter().all(|command| {
+                command.after_ack.is_empty() && matches!(command.action, Action::Post { .. })
+            }) {
+                state.official_mark.as_ref().map(|mark| prepared.check_prefix_exposure(mark.price_atoms).map(|_| ()))
+            } else {
+                None
+            };
+            (prepared.check_risk(now_ns).err(), public_post_exposure)
+        } else {
+            let executable = plan.commands.iter().any(|command| prepared.safety_sendable(command.id, now_ns));
+            ((!executable).then(|| "protective prefix has no executable first command".into()), None)
         };
-        Ok(RuntimeActionBinding { plan, successor })
+        Ok(RuntimeActionBinding { plan, successor: Some(successor), refusal, public_post_exposure })
     }
 
     /// Replay exactly the common intervention and bind its new command/order
@@ -3705,13 +3633,10 @@ impl Artifact {
     /// no command risk. Interventions without an execution template are
     /// rejected instead of falling back to the model's embedded plan.
     pub fn adds_risk_offline(&self, mode: usize, id: &str) -> Result<bool> {
-        Ok(self.action_command_counts(mode, id)?.0 != 0)
-    }
-    /// (Risk-adding commands, all commands) for one released action.
-    fn action_command_counts(&self, mode: usize, id: &str) -> Result<(usize, usize)> {
+
         let mode_spec = self.model.modes.get(mode).ok_or("unknown control mode")?;
         if mode_spec.flows.iter().any(|flow| flow.id == id) {
-            return Ok((0, 0));
+            return Ok(false);
         }
         let template = self
             .execution
@@ -3721,18 +3646,10 @@ impl Artifact {
             .iter()
             .find(|template| template.mode == mode && template.action_id == id)
             .ok_or_else(|| format!("action {mode}/{id} has no authoritative execution template"))?;
-        let risk = template
-            .commands
-            .iter()
-            .filter(|command| {
-                matches!(
-                    command.action,
-                    super::parametric::TemplateAction::Post { .. }
-                        | super::parametric::TemplateAction::Amend { .. }
-                )
-            })
-            .count();
-        Ok((risk, template.commands.len()))
+        Ok(template.commands.iter().any(|command| matches!(
+            command.action,
+            super::parametric::TemplateAction::Post { .. } | super::parametric::TemplateAction::Amend { .. },
+        )))
     }
     fn validate_action_provenance(&self) -> Result<()> {
         let mut risk_actions = Vec::new();
@@ -3868,7 +3785,7 @@ impl Artifact {
     ) -> Result<ReadinessCertificate> {
         let risk_increasing = Self::adds_risk(plan);
         let selected = match &decision.choice {
-            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => id.as_str(),
+            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => physical_action_id(id)?,
             qvi::Choice::Boundary | qvi::Choice::Terminal => "terminal",
         };
         let observation = if state.public_sources.values().any(|s| s.identified_gap()) {
@@ -3902,40 +3819,9 @@ impl Artifact {
             filtered.source_sequences == state.source_sequences
                 && filtered.public_sources == state.public_sources
         });
-        // The nonzero lane is specific to the verified command-free feedback
-        // policy. Neither the existence of a scalar error nor zero-valued
-        // outputs constitute a proof. Risk must independently cover T/g.
-        let filtered_wait = if let (qvi::Choice::Wait(_), Some(bounds), Some(record)) = (
-            &decision.choice,
-            &decision.error_report.filtered_bellman,
-            &state.continuous_likelihood,
-        ) {
-            plan.commands.is_empty()
-                && filtered_current
-                && hypothesis_memory_valid
-                && self.model.joint_parameter_belief_ready()
-                && state.continuous_flow.is_some()
-                && observation.ready()
-                && state.model_fault.is_none()
-                && state.model_unavailable.is_none()
-                && record.time == decision.time
-                && bounds.record_hash == controller::fingerprint(record)?
-                && decision.error_report.chosen_executable_lower
-                    == Some(bounds.incremental_value.lower)
-                && decision.error_report.all_safe_policies_upper
-                    == Some(bounds.incremental_value.upper)
-                && decision
-                    .error_report
-                    .full_horizon_path_risk
-                    .is_some_and(|p| p.upper == 0.0)
-        } else {
-            false
-        };
-        let operator_refusal = if risk_increasing {
-            state.check_joint_support_for_control().err()
-        } else {
-            state.check_exact_joint_support().err().filter(|_| !filtered_wait)
-        };
+        // Every paired action consumes the same provenance-bound posterior
+        // budget. Economic transport and full-policy risk remain independent.
+        let operator_refusal = state.check_joint_support_for_control().err();
         let belief = if state.model_fault.is_some() || state.model_unavailable.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "model is faulted or unavailable".into(),
@@ -3960,7 +3846,7 @@ impl Artifact {
             decision.error_report.chosen_candidate.as_ref().and_then(|chosen| {
                 pair.candidates.iter().find(|candidate| {
                     &candidate.action == chosen && &candidate.plan == plan
-                        && candidate.action.split_once("@review:").map_or(candidate.action.as_str(), |p| p.0) == selected
+                        && physical_action_id(&candidate.action).ok() == Some(selected)
                         && Artifact::adds_risk(&candidate.plan)
                 }).map(|row| (pair, row))
             })
@@ -3970,7 +3856,14 @@ impl Artifact {
         });
         let terminal_time = self.value_terminal_time()?;
         let terminal_matches_expiry = terminal_time == self.model_time(self.expires_ns)?;
-        let unknown_value_errors = self.decision_value_errors(&decision.error_report);
+        let report = &decision.error_report;
+        let unknown_value_errors = if paired_economics || report.safe_policy_advantage.is_some()
+            || (report.filtered_bellman.is_some() && report.full_horizon_path_risk.is_some())
+        {
+            self.release_value_errors()
+        } else {
+            self.unknown_value_errors()
+        };
         let value = if risk_increasing && !terminal_matches_expiry {
             ReadinessConclusion::Unknown {
                 reason: "released terminal T and authorization expiry are not identical".into(),
@@ -3981,7 +3874,7 @@ impl Artifact {
                     "actual policy lacks a qualified wealth advantage over an executable baseline"
                         .into(),
             }
-        } else if unknown_value_errors.iter().any(|error| !paired_economics || *error != "joint_finite_operator_error") {
+        } else if !unknown_value_errors.is_empty() {
             ReadinessConclusion::Unknown {
                 reason: format!(
                     "value qualification is unknown: {}",
@@ -4216,23 +4109,6 @@ impl Artifact {
         missing.push("joint_finite_operator_error");
         missing
     }
-    fn decision_value_errors(&self, report: &qvi::DecisionErrorReport) -> Vec<&'static str> {
-        self.value_errors_for_policy(
-            report.safe_policy_advantage.is_some()
-                || report.filtered_bellman.is_some() && report.full_horizon_path_risk.is_some(),
-        )
-    }
-
-    fn value_errors_for_policy(&self, certified_policy: bool) -> Vec<&'static str> {
-        let mut missing = self.unknown_value_errors();
-        if certified_policy {
-            // The rooted candidate already has its own bound and a resolved
-            // path. Missing all-template errors cannot veto that proof.
-            missing.retain(|error| *error != "joint_finite_operator_error");
-        }
-        missing
-    }
-
     pub fn validate(&self) -> Result<()> {
         self.model_time(self.expires_ns)?;
         self.model.validate()?;

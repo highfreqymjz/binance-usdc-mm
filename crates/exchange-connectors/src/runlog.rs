@@ -39,6 +39,9 @@ pub struct Config {
     pub maximum_incident_records: usize,
     #[serde(default = "d_incidents")]
     pub maximum_incident_files: usize,
+    /// Combined size of incident snapshots and their after-window files.
+    #[serde(default = "d_incident_bytes")]
+    pub maximum_incident_bytes: u64,
     #[serde(default = "d_latency")]
     pub latency_window_ms: u64,
 }
@@ -49,7 +52,7 @@ fn d_file_age() -> u64 {
     1_000
 }
 fn d_total_bytes() -> u64 {
-    1 << 30
+    128 << 20
 }
 fn d_queue() -> usize {
     4096
@@ -59,6 +62,9 @@ fn d_window() -> u64 {
 }
 fn d_ring() -> usize {
     20_000
+}
+fn d_incident_bytes() -> u64 {
+    320 << 20
 }
 fn d_incidents() -> usize {
     32
@@ -78,6 +84,7 @@ impl Config {
             incident_window_ms: d_window(),
             maximum_incident_records: d_ring(),
             maximum_incident_files: d_incidents(),
+            maximum_incident_bytes: d_incident_bytes(),
             latency_window_ms: d_latency(),
         }
     }
@@ -92,6 +99,7 @@ impl Config {
             || self.incident_window_ms == 0
             || self.maximum_incident_records == 0
             || self.maximum_incident_files == 0
+            || self.maximum_incident_bytes < self.maximum_file_bytes
             || self.latency_window_ms == 0
         {
             return Err("invalid run log bounds".into());
@@ -1251,6 +1259,10 @@ impl Writer {
         }
     }
     fn open(&mut self) {
+        if !self.prune() {
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let path = self
             .config
             .directory
@@ -1266,7 +1278,6 @@ impl Writer {
             Ok(file) => {
                 self.stats.files += 1;
                 self.file = Some((std::io::BufWriter::new(file), path, 0, Instant::now()));
-                self.prune();
             }
             Err(_) => self.stats.write_errors += 1,
         }
@@ -1282,11 +1293,11 @@ impl Writer {
     /// Ordinary debug segments rotate at most each second and expire after
     /// the configured trailing window (one segment of granularity). Incident
     /// and learning files are excluded from this discardable byte/time cap.
-    fn prune(&mut self) {
+    fn prune(&mut self) -> bool {
         let current = self.file.as_ref().map(|(_, p, _, _)| p.clone());
         let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
             self.stats.write_errors += 1;
-            return;
+            return false;
         };
         let age = Duration::from_millis(self.config.maximum_file_age_ms.min(1_000));
         let mut files: Vec<(String, PathBuf, u64, bool, bool)> = dir
@@ -1312,15 +1323,10 @@ impl Writer {
             })
             .collect();
         files.sort();
-        let mut total: u64 = files.iter().map(|f| f.2).sum();
+        let reserve_floor = self.config.maximum_total_bytes - self.config.maximum_file_bytes;
+        let mut total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.2));
         for (_, path, len, removable, expired) in &files {
-            if !expired
-                && total
-                    <= self
-                        .config
-                        .maximum_total_bytes
-                        .saturating_sub(self.config.maximum_file_bytes)
-            {
+            if !expired && total <= reserve_floor {
                 continue;
             }
             if !removable || Some(path) == current.as_ref() {
@@ -1330,6 +1336,7 @@ impl Writer {
                 total = total.saturating_sub(*len);
             }
         }
+        total <= reserve_floor
     }
     fn incident_failure(&mut self) {
         self.stats.write_errors += 1;
@@ -1420,25 +1427,29 @@ impl Writer {
         }
         // Unresolved incidents are evidence: reaching capacity must never
         // delete the oldest one. A separate operator archive can free space.
-        let count = std::fs::read_dir(&self.config.directory).and_then(|entries| {
+        let usage = std::fs::read_dir(&self.config.directory).and_then(|entries| {
             let mut count = 0;
+            let mut bytes = 0u64;
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name();
-                if name
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("incident-") && s.ends_with(".json"))
-                {
-                    count += 1;
+                let name = name.to_string_lossy();
+                let snapshot = name.starts_with("incident-") && name.ends_with(".json");
+                let sidecar = name.starts_with("incident-") && name.ends_with(".json.after.ndjson");
+                let temporary = name.starts_with(".incident-") && name.ends_with(".json.tmp");
+                if snapshot || sidecar || temporary {
+                    count += usize::from(snapshot);
+                    bytes = bytes.saturating_add(entry.metadata()?.len());
                 }
             }
-            Ok(count)
+            Ok((count, bytes))
         });
-        if count.is_err() || count.is_ok_and(|n| n >= self.config.maximum_incident_files) {
-            self.stats.write_errors += 1;
-            self.shared
-                .persistence_errors
-                .fetch_add(1, Ordering::Relaxed);
+        let Ok((count, used_bytes)) = usage else {
+            self.incident_failure();
+            return;
+        };
+        if count >= self.config.maximum_incident_files {
+            self.incident_failure();
             return;
         }
         self.flush();
@@ -1498,6 +1509,18 @@ impl Writer {
             body.extend_from_slice(line.as_bytes());
         }
         body.extend_from_slice(b"]}\n");
+        // Reserve the unwritten part of each open sidecar, including the
+        // one for this snapshot. Existing incidents are never evicted.
+        let after_reserve = self.after_incidents.iter().fold(
+            self.config.maximum_file_bytes,
+            |reserve, after| reserve.saturating_add(self.config.maximum_file_bytes.saturating_sub(after.bytes)),
+        );
+        if used_bytes.saturating_add(body.len() as u64).saturating_add(after_reserve)
+            > self.config.maximum_incident_bytes
+        {
+            self.incident_failure();
+            return;
+        }
         match write_atomic(&self.config.directory, &name, &body) {
             Ok(()) => {
                 self.stats.incidents += 1;

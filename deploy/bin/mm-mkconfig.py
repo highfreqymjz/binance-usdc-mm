@@ -457,6 +457,8 @@ def main(argv=None):
         c["core_wal"] = os.path.join(out, "core.wal")
         c["evidence_wal"] = os.path.join(out, "evidence.wal")
         c["stop_file"] = os.path.join(out, "stop")
+        if c.get("storage_budget") is not None:
+            c["storage_budget"]["directory"] = out
         if c.get("runlog") is not None:
             c["runlog"]["directory"] = os.path.join(out, "runlog")
         if c.get("alerts") is not None:

@@ -254,12 +254,14 @@
   "evidence_wal_segment_bytes": 67108864,
   "evidence_wal_retained_segments": 1,
   "archive_compression": null,
-  "archive_retention": {
-    "maximum_bytes": 34359738368
+  "storage_budget": {
+    "directory": "/tmp/binance-shadow",
+    "maximum_instance_bytes": 21474836480,
+    "minimum_free_bytes": 10737418240
   },
   "runlog": {
     "directory": "/tmp/binance-shadow/runlog",
-    "maximum_total_bytes": 268435456
+    "maximum_total_bytes": 134217728
   },
   "alerts": {
     "file": "/tmp/binance-shadow/alerts.jsonl",

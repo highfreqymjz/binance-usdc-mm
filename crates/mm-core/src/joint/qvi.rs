@@ -1,8 +1,7 @@
-//! Finite-horizon HJB-QVI on a continuous information-state domain.
-//! Monotone Markov-chain approximation of drift/diffusion, nonlocal jump and
-//! intervention operators. Inventory, order/FSM and resource modes stay discrete.
-//! A grid solution is an approximation; unbounded-domain and model errors are
-//! never inferred from a small algebraic residual.
+//! Sparse finite-horizon Bellman evaluation on joint information states.
+//! Physical propagation and executable interventions are provided by the
+//! caller. The solver carries omitted support and numerical error separately
+//! from the estimated value.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +81,11 @@ pub trait SparseInformationModel {
         Ok(false)
     }
     fn terminal(&self, time: f64, state: &Self::State) -> Result<SparseTerminal>;
+    /// A structural value enclosure for the complete modeled suffix. Unlike
+    /// `stopped`, this shortcut does not resolve any future risk obligations.
+    fn enclosed_suffix(&self, _time: f64, _state: &Self::State) -> Result<Option<SparseTerminal>> {
+        Ok(None)
+    }
     fn actions(
         &self,
         time: f64,
@@ -111,15 +115,22 @@ pub trait SparseInformationModel {
     fn omit_root_action(&self, _id: &str, _reason: &str) -> bool {
         false
     }
-    /// Optionally reorder the unevaluated root rows using complete row values.
-    /// This can spend a finite search budget on refinement. It never prunes
-    /// a row or changes any continuation action.
+    /// A diagnostic root may enumerate cheap action IDs before expanding the
+    /// joint outcomes. Every continuation still uses its complete action set.
+    fn root_action_ids(&self, _time: f64, _remaining: f64, _state: &Self::State) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+    fn expand_root_action(&self, _time: f64, _remaining: f64, _state: &Self::State, _id: &str) -> Result<SparseAction<Self::State>> {
+        Err("sparse model supplied root IDs without an expansion operator".into())
+    }
+    /// Reorder pending IDs using already evaluated rows. The selected ID is
+    /// expanded against the same kernel, state and continuation contract.
     fn refine_root_order(
         &self,
         _valued: &[SparseActionValue],
-        _remaining: &mut [SparseAction<Self::State>],
-    ) -> Result<bool> {
-        Ok(false)
+        _remaining: &mut [String],
+    ) -> Result<()> {
+        Ok(())
     }
     /// Retain the represented edge weights for downstream policy diagnostics.
     fn retain_edge_weights(&self) -> bool {
@@ -181,10 +192,6 @@ pub struct SparseActionValue {
     /// while certification of the recorded policy uses only its own edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_error: Option<f64>,
-    /// In-memory diagnostics from the source action. Numeric certificates and
-    /// policy identities continue to use only the serialized Bellman values.
-    #[serde(skip)]
-    pub first_arrival_numerical_error: Option<f64>,
     /// This action followed by the same graph's no-new-risk policy.
     /// A model-domain value, not an executable lower or an all-safe upper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,10 +389,6 @@ impl SparseWeights {
         Ok(row)
     }
 
-    pub(super) fn mass_bounds(&self, weight: f64) -> cell_enclosure::Interval {
-        self.mass(weight).bounds
-    }
-
     fn mass(&self, weight: f64) -> SparseMass {
         let (lower, upper) = if weight == self.lower && weight == self.upper {
             (1.0, 1.0)
@@ -533,7 +536,6 @@ impl SparseActionAccumulator {
             lower,
             upper,
             policy_error: self.policy_error,
-            first_arrival_numerical_error: None,
             restricted: None,
             maximum_expected_reviews: self.reviews,
             successors: self.successors,
@@ -591,13 +593,20 @@ fn sparse_nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
         finite(finite(a * b)?.next_up())
     }
 }
+enum SparseMenu<S> {
+    Eager(std::vec::IntoIter<SparseAction<S>>),
+    Root(std::vec::IntoIter<String>),
+}
+
 struct SparseFrame<S> {
     index: usize,
     time: f64,
     state: S,
     depth: usize,
     rank: u64,
-    remaining: std::vec::IntoIter<SparseAction<S>>,
+    remaining: SparseMenu<S>,
+    root_attempts: usize,
+    complete: bool,
     current: Option<SparseEvaluation<S>>,
     values: Vec<SparseActionValue>,
     tracks_restricted: bool,
@@ -644,36 +653,54 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let value = self.model.terminal(time, state)?;
             return self.store_leaf(key, time, state, value);
         }
+        if let Some(value) = self.model.enclosed_suffix(time, state)? {
+            if value.error.is_none() {
+                return Err("structural suffix lacks its value enclosure".into());
+            }
+            return self.store_leaf(key, time, state, value);
+        }
         if depth >= self.options.maximum_depth {
             return self.store_budget_leaf(key, time, state);
         }
-        let actions = match self.model.actions(time, self.options.end - time, state) {
-            Ok(actions) => actions,
-            Err(error) if compute_deadline(&error.to_string()) => {
+        let remaining = self.options.end - time;
+        let root_ids = if depth == 0 {
+            self.model.root_action_ids(time, remaining, state)?
+        } else {
+            None
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let (menu, capacity) = if let Some(ids) = root_ids {
+            if ids.is_empty() {
                 return self.store_budget_leaf(key, time, state);
             }
-            Err(error) => return Err(error),
-        };
-        if actions.len() > self.options.maximum_actions
-            || actions
-                .iter()
-                .any(|action| action.outcomes.len() > self.options.maximum_outcomes)
-        {
-            // Cut the whole state. A partial action set cannot upper-bound
-            // the value over all modeled continuations.
-            return self.store_budget_leaf(key, time, state);
-        }
-        if actions.is_empty() {
-            return Err("empty sparse legal action domain".into());
-        }
-        let rank = self.model.intervention_rank(state)?;
-        let mut ids = std::collections::BTreeSet::new();
-        for action in &actions {
-            if action.id.is_empty() || !ids.insert(action.id.clone()) || action.outcomes.is_empty()
+            if ids.iter().any(|id| id.is_empty() || !seen.insert(id)) {
+                return Err("invalid sparse root action identity".into());
+            }
+            let capacity = ids.len().min(self.options.maximum_actions);
+            (SparseMenu::Root(ids.into_iter()), capacity)
+        } else {
+            let actions = match self.model.actions(time, remaining, state) {
+                Ok(actions) => actions,
+                Err(error) if compute_deadline(&error.to_string()) => {
+                    return self.store_budget_leaf(key, time, state);
+                }
+                Err(error) => return Err(error),
+            };
+            if actions.len() > self.options.maximum_actions
+                || actions.iter().any(|a| a.outcomes.len() > self.options.maximum_outcomes)
             {
+                return self.store_budget_leaf(key, time, state);
+            }
+            if actions.is_empty() {
+                return Err("empty sparse legal action domain".into());
+            }
+            if actions.iter().any(|a| a.id.is_empty() || !seen.insert(&a.id) || a.outcomes.is_empty()) {
                 return Err("invalid sparse action identity/outcome domain".into());
             }
-        }
+            let capacity = actions.len();
+            (SparseMenu::Eager(actions.into_iter()), capacity)
+        };
+        let rank = self.model.intervention_rank(state)?;
         let index = self.reserve_node(key);
         Ok((
             index,
@@ -683,9 +710,11 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 state: state.clone(),
                 depth,
                 rank,
-                values: Vec::with_capacity(actions.len()),
+                values: Vec::with_capacity(capacity),
                 tracks_restricted: false,
-                remaining: actions.into_iter(),
+                remaining: menu,
+                root_attempts: 0,
+                complete: true,
                 current: None,
             }),
         ))
@@ -756,10 +785,48 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         // Legal long event chains use a bounded heap stack rather than
         // overflowing the process stack before the declared capacity.
         let mut stack: Vec<_> = frame.into_iter().collect();
-        let mut root_refined = false;
         while let Some(mut frame) = stack.pop() {
             if frame.current.is_none() {
-                let Some(action) = frame.remaining.next() else {
+                let action = match &mut frame.remaining {
+                    SparseMenu::Eager(rows) => rows.next(),
+                    SparseMenu::Root(ids) => {
+                        if frame.root_attempts == self.options.maximum_actions && ids.len() != 0 {
+                            let reason = format!(
+                                "{COMPUTE_DEADLINE}: {} root action/review rows outside the expansion budget", ids.len(),
+                            );
+                            if !self.model.omit_root_action("root menu", &reason) {
+                                return Err(reason.into());
+                            }
+                            frame.complete = false;
+                            None
+                        } else if let Some(id) = ids.next() {
+                            frame.root_attempts += 1;
+                            let row = self.model.expand_root_action(
+                                frame.time, self.options.end - frame.time, &frame.state, &id,
+                            ).and_then(|row| {
+                                if row.id != id || row.outcomes.is_empty() {
+                                    Err("invalid expanded root action identity/outcome domain".into())
+                                } else if row.outcomes.len() > self.options.maximum_outcomes {
+                                    Err(COMPUTE_DEADLINE.into())
+                                } else {
+                                    Ok(row)
+                                }
+                            });
+                            match row {
+                                Ok(row) => Some(row),
+                                Err(reason) if self.model.omit_root_action(&id, &reason.to_string()) => {
+                                    frame.complete = false;
+                                    stack.push(frame);
+                                    continue;
+                                }
+                                Err(reason) => return Err(reason),
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(action) = action else {
                     self.finish(frame)?;
                     continue;
                 };
@@ -786,13 +853,13 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let Some(outcome) = current.action.outcomes.get(current.outcome) else {
                 let evaluated = frame.current.take().ok_or("missing sparse action")?;
                 let mut value = evaluated.accumulation.finish(evaluated.action.id)?;
-                value.first_arrival_numerical_error = evaluated.action.first_arrival_numerical_error;
                 value.restricted = evaluated.restricted;
                 frame.values.push(value);
-                if frame.depth == 0 && !root_refined && frame.remaining.len() > 1 {
-                    root_refined = self.model.refine_root_order(
-                        &frame.values, frame.remaining.as_mut_slice(),
-                    )?;
+                if let SparseMenu::Root(ids) = &mut frame.remaining
+                    && ids.len() > 1
+                    && frame.root_attempts < self.options.maximum_actions
+                {
+                    self.model.refine_root_order(&frame.values, ids.as_mut_slice())?;
                 }
                 stack.push(frame);
                 continue;
@@ -902,6 +969,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             return Ok(false);
         }
         self.rollback_nodes(row.node_checkpoint);
+        frame.complete = false;
         frame.current = None;
         Ok(true)
     }
@@ -913,6 +981,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         // No convexity or continuity of the belief-dependent legal set is
         // assumed: every node obtains its exact current legal actions.
         let (best, error, maximum_expected_reviews) = sparse_maximum(&frame.values)?;
+        let error = error.filter(|_| frame.complete);
         let value = best.value;
         let choice = Some(best.id.clone());
         sparse_interval(value, error)?;
@@ -946,7 +1015,8 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                     value: best.value,
                     error: admitted
                         .iter()
-                        .try_fold(0.0_f64, |bound, r| r.error.map(|e| bound.max(e))),
+                        .try_fold(0.0_f64, |bound, r| r.error.map(|e| bound.max(e)))
+                        .filter(|_| frame.complete),
                 })
         } else {
             None
@@ -1349,49 +1419,6 @@ fn simplex_count(cells: usize, dimensions: usize) -> Result<usize> {
 
 /// Colexicographic rank: the first posterior coordinate varies fastest.
 /// Unlike a rectangular index, every stored vertex has total mass <= one.
-fn simplex_rank(cells: usize, digits: &[usize]) -> Result<usize> {
-    let mut remaining = cells;
-    let mut rank = 0usize;
-    for d in (1..=digits.len()).rev() {
-        let digit = digits[d - 1];
-        if digit > remaining {
-            return Err("lattice point outside posterior simplex".into());
-        }
-        let skipped = simplex_count(remaining, d)?
-            .checked_sub(simplex_count(remaining - digit, d)?)
-            .ok_or("simplex rank underflow")?;
-        rank = rank.checked_add(skipped).ok_or("simplex rank overflow")?;
-        remaining -= digit;
-    }
-    Ok(rank)
-}
-
-fn simplex_digits(cells: usize, dimensions: usize, mut rank: usize) -> Result<Vec<usize>> {
-    if rank >= simplex_count(cells, dimensions)? {
-        return Err("simplex index outside domain".into());
-    }
-    let mut remaining = cells;
-    let mut digits = vec![0; dimensions];
-    for d in (1..=dimensions).rev() {
-        let count = simplex_count(remaining, d)?;
-        let mut lo = 0usize;
-        let mut hi = remaining;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            let skipped = count - simplex_count(remaining - mid, d)?;
-            if skipped <= rank {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        rank -= count - simplex_count(remaining - lo, d)?;
-        digits[d - 1] = lo;
-        remaining -= lo;
-    }
-    Ok(digits)
-}
-
 impl Domain {
     pub fn size(&self) -> Result<usize> {
         if self.modes == 0 || self.maximum_nodes == 0 || self.axes.is_empty() {
@@ -1447,245 +1474,10 @@ impl Domain {
         }
         Ok(n)
     }
-    /// Every mesh node, in index order.
-    pub fn nodes(&self) -> Result<Vec<State>> {
-        (0..self.size()?).map(|i| self.point(i)).collect()
-    }
-    pub fn point(&self, index: usize) -> Result<State> {
-        let n = self.size()?;
-        if index >= n {
-            return Err("mesh index outside domain".into());
-        }
-        let mut digit = index / self.modes;
-        let mut coordinates = Vec::with_capacity(self.axes.len());
-        if self.simplex_prefix > 0 {
-            let cells = self.axes[0].len() - 1;
-            let count = simplex_count(cells, self.simplex_prefix)?;
-            for (d, k) in simplex_digits(cells, self.simplex_prefix, digit % count)?
-                .into_iter()
-                .enumerate()
-            {
-                coordinates.push(self.axes[d][k]);
-            }
-            digit /= count;
-        }
-        for axis in self.axes.iter().skip(self.simplex_prefix) {
-            coordinates.push(axis[digit % axis.len()]);
-            digit /= axis.len();
-        }
-        Ok(State {
-            mode: index % self.modes,
-            coordinates,
-        })
-    }
-    /// Positive multilinear interpolation. No extrapolation or clipping.
-    pub fn weights(&self, state: &State) -> Result<Vec<(usize, f64)>> {
-        self.size()?;
-        self.weights_on_valid_mesh(state)
-    }
-    /// [`Self::weights`] on a mesh already accepted by [`Self::size`] (the
-    /// solver checks its immutable domain once instead of at every lookup).
-    fn weights_on_valid_mesh(&self, state: &State) -> Result<Vec<(usize, f64)>> {
-        if state.mode >= self.modes || state.coordinates.len() != self.axes.len() {
-            return Err("continuous state dimension mismatch".into());
-        }
-        let (mut stencil, mut stride) = if self.simplex_prefix > 0 {
-            self.simplex_weights(state)?
-        } else {
-            (vec![(state.mode, 1.0)], self.modes)
-        };
-        for (axis, x) in self
-            .axes
-            .iter()
-            .zip(&state.coordinates)
-            .skip(self.simplex_prefix)
-        {
-            if !x.is_finite() {
-                return Err(NON_FINITE_STATE.into());
-            }
-            if *x < axis[0] || *x > axis[axis.len() - 1] {
-                return Err(OUTSIDE_SUPPORT.into());
-            }
-            let upper = axis.partition_point(|v| v < x);
-            let (lo, hi, w) = if upper < axis.len() && axis[upper] == *x {
-                (upper, upper, 0.0)
-            } else {
-                let lo = upper.checked_sub(1).ok_or("invalid interpolation cell")?;
-                (lo, upper, (*x - axis[lo]) / (axis[upper] - axis[lo]))
-            };
-            let mut next = Vec::new();
-            for (base, mass) in stencil {
-                if w < 1.0 {
-                    next.push((base + lo * stride, mass * (1.0 - w)));
-                }
-                if w > 0.0 {
-                    next.push((base + hi * stride, mass * w));
-                }
-            }
-            if next.len() > self.maximum_nodes {
-                return Err("interpolation stencil capacity exceeded".into());
-            }
-            stencil = next;
-            stride = stride
-                .checked_mul(axis.len())
-                .ok_or("mesh stride overflow")?;
-        }
-        Ok(stencil)
-    }
-    /// Dependent rounding on the barycentric lattice: each vertex stays in
-    /// the simplex, masses are nonnegative, and expected coordinates equal the
-    /// requested posterior. No rectangular cell reaches an impossible belief.
-    ///
-    /// Lattice arithmetic (audit qvi.rs:231). With c = cells and the scaled
-    /// prefix x_i = c·p_i (i < d):
-    /// - x_i within τ = c·(10^-12 + 4(d+2)ε) of an integer is that integer
-    ///   (τ covers the 10^-12 mesh tolerance of [`Domain::size`] and the
-    ///   rounding of k/c·c), so a lattice point has zero fractional parts and
-    ///   one vertex of weight 1; moving a query point by at most τ/c changes
-    ///   an interpolated value by at most τ/c times its local slope;
-    /// - the fractional parts f_i = x_i − ⌊x_i⌋ (i < d) sum to S; the
-    ///   implicit last coordinate is c − Σ⌊x_i⌋ − S, i.e. ⌊x_d⌋ =
-    ///   c − Σ_{i<d}⌊x_i⌋ − m and f_d = m − S with m = ⌈S⌉ (S within τ of
-    ///   an integer is that integer), and the cumulative fractions end at
-    ///   exactly m. Each of the m points u + j
-    ///   (j = 0..m−1) falls in exactly one coordinate's interval, so every
-    ///   vertex has Σ_{i≤d} v_i = Σ⌊x_i⌋ + m = c exactly: no vertex outside
-    ///   the simplex, whatever the rounding of the fractions (a rounding
-    ///   sliver of [0, 1) where this fails, width O(d²ε), is dropped and the
-    ///   rest renormalized; see the loop);
-    /// - a prefix sum above 1 within [`simplex_slack`] is a point on the
-    ///   face p_n = 0 and is rescaled to Σ = 1 first.
-    fn simplex_weights(&self, state: &State) -> Result<(Vec<(usize, f64)>, usize)> {
-        let d = self.simplex_prefix;
-        let cells = self.axes[0].len() - 1;
-        let mut p = state.coordinates[..d].to_vec();
-        if posterior_remainder(&p).is_none() {
-            return Err("interpolation outside posterior simplex".into());
-        }
-        let sum: f64 = p.iter().sum();
-        if sum > 1.0 {
-            p.iter_mut().for_each(|x| *x /= sum);
-        }
-        let c = cells as f64;
-        let snap = c * (1e-12 + 4.0 * (d + 2) as f64 * f64::EPSILON);
-        let mut floors = Vec::with_capacity(d + 1);
-        let mut fractions = Vec::with_capacity(d + 1);
-        for x in &p {
-            let scaled = (x * c).min(c);
-            let nearest = scaled.round();
-            let (floor, fraction) = if (scaled - nearest).abs() <= snap {
-                (nearest, 0.0)
-            } else {
-                (scaled.floor(), scaled - scaled.floor())
-            };
-            floors.push(floor as usize);
-            fractions.push(fraction);
-        }
-        // S within the snap of an integer is that integer (the fractions of
-        // a point on a lattice face sum to an integer up to rounding).
-        let fraction_sum: f64 = fractions.iter().sum();
-        let m = if (fraction_sum - fraction_sum.round()).abs() <= snap {
-            fraction_sum.round()
-        } else {
-            fraction_sum.ceil()
-        };
-        let used = floors.iter().sum::<usize>() + m as usize;
-        let last_floor = cells
-            .checked_sub(used)
-            .ok_or("interpolation outside posterior simplex")?;
-        floors.push(last_floor);
-        fractions.push((m - fraction_sum).max(0.0));
-        let mut cumulative = vec![0.0];
-        for x in &fractions {
-            // Clamped to m: no point u + j with j ≥ m can be selected.
-            cumulative.push((cumulative.last().copied().unwrap_or(0.0) + x).min(m));
-        }
-        // Exactly m, whatever the rounding of the running sum.
-        *cumulative.last_mut().ok_or("empty simplex stencil")? = m;
-        let mut breaks = vec![0.0, 1.0];
-        for x in &cumulative {
-            let fraction = x - x.floor();
-            if fraction > 0.0 && fraction < 1.0 {
-                breaks.push(fraction);
-            }
-        }
-        breaks.sort_by(f64::total_cmp);
-        breaks.dedup();
-        let mut vertices = std::collections::BTreeMap::<usize, f64>::new();
-        let full_stride = self
-            .modes
-            .checked_mul(simplex_count(cells, d)?)
-            .ok_or("simplex stride overflow")?;
-        // An interval whose vertex (implicit coordinate included) does not
-        // sum to c selects some point u + j twice or never: that happens
-        // only between two cumulative fractions that coincide in exact
-        // arithmetic and are separated by the rounding of the running sums
-        // (each within (d + 1)·m·ε ≤ (d + 1)²·ε of its exact value), so its
-        // width is below `sliver` = 4(d + 2)²·ε. Such slivers are dropped
-        // and the rest renormalized by 1/(1 − dropped): every kept vertex
-        // has Σ v_i = c exactly, and the mean moves by at most `dropped`
-        // (O(ε)) in each coordinate. A wider inconsistent interval is an
-        // error, not rounding.
-        let sliver = 4.0 * ((d + 2) * (d + 2)) as f64 * f64::EPSILON;
-        let mut dropped = 0.0;
-        for interval in breaks.windows(2) {
-            let u = (interval[0] + interval[1]) / 2.0;
-            let mass = interval[1] - interval[0];
-            if mass == 0.0 {
-                continue;
-            }
-            let mut digits = Vec::with_capacity(d);
-            let mut total = 0;
-            for i in 0..=d {
-                let a = cumulative[i];
-                let b = cumulative[i + 1];
-                let point = u + (a - u).ceil();
-                let selected = point >= a && point < b;
-                let vertex = floors[i] + usize::from(selected);
-                if vertex > cells {
-                    return Err("simplex interpolation vertex overflow".into());
-                }
-                total += vertex;
-                if i < d {
-                    digits.push(vertex);
-                }
-            }
-            if total != cells {
-                if mass > sliver {
-                    return Err("simplex interpolation vertex off the lattice".into());
-                }
-                dropped += mass;
-                continue;
-            }
-            let index = state.mode + self.modes * simplex_rank(cells, &digits)?;
-            *vertices.entry(index).or_default() += mass;
-        }
-        // Likewise a consistent vertex whose whole weight is below the
-        // sliver width comes only from such a rounding interval (for
-        // example the running sum overshooting m by an ulp on the face
-        // p_n = 0); keeping it would couple a neighbouring node's support
-        // into the stencil for a weight of order ε. It is dropped too.
-        vertices.retain(|_, w| {
-            let keep = *w > sliver;
-            if !keep {
-                dropped += *w;
-            }
-            keep
-        });
-        if vertices.is_empty() {
-            return Err("empty simplex stencil".into());
-        }
-        if dropped > 0.0 {
-            let kept: f64 = vertices.values().sum();
-            vertices.values_mut().for_each(|w| *w /= kept);
-        }
-        Ok((vertices.into_iter().collect(), full_stride))
-    }
     /// Whether `state` lies outside the mesh along some axis marked in
     /// `truncated` and inside it along every other rectangular axis (with a
     /// valid posterior): a move out through a truncated end. `false` for a
-    /// state inside the mesh, or outside along a hard axis (its
-    /// interpolation then fails as before).
+    /// state inside the mesh, or outside along a hard axis.
     pub fn exits(&self, state: &State, truncated: &[bool]) -> Result<bool> {
         if state.mode >= self.modes || state.coordinates.len() != self.axes.len() {
             return Err("continuous state dimension mismatch".into());
@@ -1905,8 +1697,6 @@ impl ExitBound {
 pub enum DecisionContinuation {
     /// Fixed-T Bellman window solved from the live joint posterior.
     JointRootedWindow,
-    /// Direct stopped-row comparison on a closed finite model with fixed T/g.
-    JointFiniteResidual,
     /// Structural enclosure for the live command-free policy through fixed T/g.
     JointStructuralPolicy,
     Boundary,
@@ -1976,7 +1766,7 @@ impl ConditionedBellmanBudget {
     /// payoff on every physical state of both laws, including escaped states,
     /// for the SAME first action, feedback class and T/g. A range of nominal
     /// candidate estimates is not such a proof. Past wealth is handled apart.
-    pub(crate) fn transport_value(
+    pub fn transport_value(
         self,
         nominal: cell_enclosure::Interval,
         complete_payoff_range: cell_enclosure::Interval,
@@ -2026,32 +1816,8 @@ pub struct FilteredBellmanBounds {
     pub measure: ConditionedBellmanBudget,
     pub incremental_value: cell_enclosure::Interval,
     pub final_wealth: cell_enclosure::Interval,
-    /// Separate same-model candidate bounds used for ranking. If a sparse
-    /// row is not certified, these can use an independent complete structural
-    /// envelope instead. They assert neither execution nor reconciliation.
-    pub modeled_candidates: std::collections::BTreeMap<String, cell_enclosure::Interval>,
-    /// Selected modeled row minus the released baseline row (default review).
-    /// A positive lower endpoint proves this pairwise comparison only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub modeled_baseline_difference: Option<cell_enclosure::Interval>,
 }
 
-impl FilteredBellmanBounds {
-    pub(crate) fn compare_to_baseline(&mut self, selected: &str, baseline: &str) -> Result<()> {
-        self.modeled_baseline_difference = match (
-            self.modeled_candidates.get(selected),
-            self.modeled_candidates.get(baseline),
-        ) {
-            (Some(_), Some(_)) if selected == baseline => Some(cell_enclosure::Interval::point(0.0)),
-            (Some(selected), Some(baseline)) => Some(selected.sub(*baseline)?),
-            _ => None,
-        };
-        Ok(())
-    }
-}
-
-/// Candidate comparison and omitted-action uncertainty are separate from the
-/// paired V-W advantage and from the random-review residual ledger.
 /// A pairwise comparison in joint-kernel wealth units. `None` denotes
 /// unavailable evidence. These fields never authorize a send.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2065,10 +1831,13 @@ pub struct RootActionComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_delta: Option<cell_enclosure::Interval>,
     pub numerical_delta: Option<cell_enclosure::Interval>,
+    /// Applies released statistical calibration to the transported interval.
+    /// An executable reference and hard risk checks are still required.
     pub qualified_delta: Option<cell_enclosure::Interval>,
     pub statistical_report: Option<String>,
     pub calibration_error: Option<cell_enclosure::Interval>,
-    pub statistical_coordinates: Option<Vec<cell_enclosure::Interval>>,
+    /// Support of the released payoff range and any accompanying calibration.
+    pub paired_coordinates: Option<Vec<cell_enclosure::Interval>>,
     pub paired_payoff_range: Option<cell_enclosure::Interval>,
     /// Breach interval on the frozen comparison graph, including unknown
     /// represented suffixes. This interval is diagnostic only.
@@ -2088,6 +1857,10 @@ pub struct RootComparison {
     pub baseline: String,
     /// Best calibrated candidate, even when its independent hard gates fail.
     pub economic_candidate: String,
+    /// Conditional public Shadow choice from the modeled no-exposure root.
+    /// Account eligibility and the actual execution prefix remain unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_shadow_candidate: Option<String>,
     pub posterior_budget: Option<ConditionedBellmanBudget>,
     pub protection_due: bool,
     pub candidates: Vec<RootActionComparison>,
@@ -2109,8 +1882,7 @@ pub struct DecisionErrorReport {
     /// overlap. A strict comparison and same-policy risk are separate checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_safe_policies_upper: Option<f64>,
-    /// Verified comparison for the chosen candidate, when available. Old
-    /// reports omit this field; neither action gap is needed to populate it.
+    /// Verified comparison for the chosen candidate, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_policy_advantage: Option<SafePolicyAdvantage>,
     /// Probability of any physical mandate breach through the same fixed T/g
@@ -2137,13 +1909,6 @@ pub struct DecisionErrorReport {
     /// templates are outside every bound reported here (#172).
     #[serde(deserialize_with = "required_report_option")]
     pub scope_gap: Option<f64>,
-    /// max(Ū_template − L_best, 0): an upper bound on what any policy whose
-    /// commands stay inside the release's execution templates (their price
-    /// offsets and lot coefficients, the inputs of Ū) could gain over the
-    /// chosen action's certified lower bound. It says nothing about lawful
-    /// actions outside those templates; `scope_gap` stays unknown for them.
-    #[serde(deserialize_with = "required_report_option")]
-    pub template_scope_upper: Option<f64>,
     pub omissions: Vec<String>,
 }
 
@@ -2253,7 +2018,6 @@ impl DecisionErrorReport {
             candidate_gap,
             candidate_gap_unknown,
             scope_gap: None,
-            template_scope_upper: None,
             omissions,
         })
     }
@@ -2271,17 +2035,9 @@ pub struct Decision {
     /// Q̂(S,a) − Ŵ(S). `None` when the baseline itself is chosen or no
     /// supported restricted value was given.
     pub advantage: Option<f64>,
-    /// Certified B_V + B_W for the paired advantage, or None when a
-    /// component is missing or only supported by empirical estimates.
-    pub epsilon_a: Option<f64>,
     /// Required in serialized decisions; output without a scope report
     /// cannot silently acquire a new completeness claim.
     pub error_report: DecisionErrorReport,
-    /// Algebraic residual rho = T - Qhat_T of the numerical candidate.
-    /// Cumulative error at random review times and an unresolved stopping
-    /// shortfall are separate; this is not a global policy-loss certificate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub residual: Option<f64>,
     /// The ranking was not identified before the value window (lead not
     /// above `Gate::ranking_margin`): the safe exit was taken instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

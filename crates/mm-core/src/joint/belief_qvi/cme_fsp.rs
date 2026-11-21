@@ -1024,17 +1024,26 @@ impl projection::FilteredFspEnclosure {
     /// A match couples the entire mixture component (including Gaussian and
     /// PGF laws). Equal means alone do not give any common probability mass.
     pub(crate) fn posterior_tv_upper(&self, posterior: &JointPosterior) -> Result<f64> {
-        self.coupled_posterior_tv_upper(posterior, false)
+        self.coupled_posterior_tv_upper(posterior, &self.normalized_partition()?, false)
     }
 
     /// Incremental wealth ignores historical accrued cash. Retain all
     /// execution and risk resources, including any path-dependent wealth
     /// thresholds, as well as the complete conditional coordinate law.
-    pub(super) fn incremental_posterior_tv_upper(&self, posterior: &JointPosterior) -> Result<f64> {
-        self.coupled_posterior_tv_upper(posterior, true)
+    pub(super) fn incremental_posterior_tv_upper(
+        &self,
+        posterior: &JointPosterior,
+        partition: &[Interval],
+    ) -> Result<f64> {
+        self.coupled_posterior_tv_upper(posterior, partition, true)
     }
 
-    fn coupled_posterior_tv_upper(&self, posterior: &JointPosterior, incremental: bool) -> Result<f64> {
+    fn coupled_posterior_tv_upper(
+        &self,
+        posterior: &JointPosterior,
+        partition: &[Interval],
+        incremental: bool,
+    ) -> Result<f64> {
         let zero = Interval::point(0.0);
         let total = evolution::represented_mass(&posterior.branches)?;
         let complete_wealth = |branch: &JointBranch| {
@@ -1055,7 +1064,7 @@ impl projection::FilteredFspEnclosure {
             let (w, _) = nominal.entry(component_key(branch.clone())?).or_insert((zero, zero));
             *w = w.add(Interval::point(branch.mass))?;
         }
-        for (atom, weight) in self.retained.iter().zip(self.normalized_partition()?) {
+        for (atom, weight) in self.retained.iter().zip(partition) {
             if weight.lower <= 0.0 {
                 continue;
             }

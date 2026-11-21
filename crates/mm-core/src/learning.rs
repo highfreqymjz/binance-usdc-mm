@@ -368,7 +368,6 @@ fn snapshot_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
         risk_resources: state.continuous_resources.clone(),
         resource_state_sha256: fingerprint(&(
             &state.continuous_resources,
-            &state.residual_ledger,
             state.position_since_ns,
             state.exposure_atom_ns,
             &state.requests,

@@ -3,12 +3,12 @@
 
 usage: mm-report.py RUN_DIR [--bin exchange-offline] [--full-replay] [--out DIR] [--pack]
 
-Reads (never writes) RUN_DIR: config.json, runlog/, alerts.jsonl, report.json,
+Reads (never writes) RUN_DIR: config.json, runlog/, both alerts files, report.json,
 the WAL files' sizes and archive/. Writes DIR/summary.md and DIR/summary.json
 (DIR defaults to ./mm-report-<run>-<UTC time>). With --bin it also runs the
 binary's offline, read-only `wal-verify` (core WAL) and `evidence-report`
 (evidence WAL) and merges their JSON. With --pack it writes DIR.tar.gz holding
-only the two summaries, the runlog files and the alerts file: no WAL bytes.
+only the two summaries, the runlog files and the active and previous alerts: no WAL bytes.
 
 Exit code: 0; 2 when a --bin tool reported failure (the summaries are still
 written); 1 on usage or read errors. Standard library only.
@@ -19,7 +19,6 @@ import glob
 import json
 import os
 import re
-import shutil
 import statistics
 import subprocess
 import sys
@@ -59,7 +58,14 @@ def read_lines(path):
 
 
 def size(paths):
-    return sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
+    total = 0
+    for path in paths:
+        try:
+            if os.path.isfile(path):
+                total += os.path.getsize(path)
+        except FileNotFoundError:
+            continue
+    return total
 
 
 def _millis(values, key):
@@ -264,6 +270,33 @@ def runlog_summary(directory, loaded=None):
     return out
 
 
+def allocated_bytes(directory):
+    """Count allocated blocks, without following symlinks or double-counting hard links."""
+    total = os.stat(directory).st_blocks * 512
+    pending = [directory]
+    hardlinks = set()
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        metadata = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif metadata.st_nlink > 1:
+                        identity = (metadata.st_dev, metadata.st_ino)
+                        if identity in hardlinks:
+                            continue
+                        hardlinks.add(identity)
+                    total += metadata.st_blocks * 512
+        except FileNotFoundError:
+            continue
+    return total
+
+
 def storage(run, config):
     core = config.get("core_wal") or os.path.join(run, "core.wal")
     evidence = config.get("evidence_wal") or os.path.join(run, "evidence.wal")
@@ -271,18 +304,50 @@ def storage(run, config):
     def journal(path):
         return [path] + [p for p in glob.glob(path + ".seg*") if re.search(r"\.seg\d{6,}$", p)]
 
-    archive = sorted(glob.glob(os.path.join(os.path.dirname(core), "archive", "*")))
+    def archived(path):
+        pattern = re.compile(re.escape(os.path.basename(path)) + r"\.seg[0-9]{6,}(?:\..+)?$")
+        directory = os.path.join(os.path.dirname(path), "archive")
+        return [os.path.join(directory, name) for name in os.listdir(directory)
+                if pattern.fullmatch(name) and not name.endswith(".tmp")]
+
+    def existing_archive(path):
+        try:
+            return archived(path)
+        except FileNotFoundError:
+            return []
+
+    core_archive = existing_archive(core)
+    evidence_archive = existing_archive(evidence)
+    archive = set(core_archive) | set(evidence_archive)
+    alerts = ((config.get("alerts") or {}).get("file")) or os.path.join(run, "alerts.jsonl")
+    runlog = ((config.get("runlog") or {}).get("directory")) or os.path.join(run, "runlog")
     out = {
         "core_wal_bytes": size(journal(core)),
         "evidence_wal_bytes": size(journal(evidence)),
         "checkpoint_bytes": size(glob.glob(core + ".ckpt*")),
+        "core_archive_bytes": size(core_archive),
+        "evidence_archive_bytes": size(evidence_archive),
         "archive_bytes": size(archive),
         "archive_files": len(archive),
-        "archive_compressed_files": len([p for p in archive if re.search(r"\.seg\d{6,}\.", p)]),
+        "archive_compressed_files": len([p for p in archive if re.search(r"\.seg[0-9]{6,}\.", p)]),
+        "learning_bytes": size(glob.glob(os.path.join(os.path.dirname(core), "learning", "*"))),
+        "alerts_bytes": size([alerts, alerts + ".previous"]),
+        "incident_bytes": size(glob.glob(os.path.join(runlog, "incident-*.json"))
+                               + glob.glob(os.path.join(runlog, "incident-*.json.after.ndjson"))),
         "quarantine_files": len(glob.glob(os.path.join(os.path.dirname(core), "quarantine", "*"))),
     }
+    budget = config.get("storage_budget") or {}
+    for field in ("maximum_instance_bytes", "minimum_free_bytes"):
+        if field in budget:
+            out[field] = budget[field]
+    root = budget.get("directory", run)
     try:
-        out["disk_free_bytes"] = shutil.disk_usage(run).free
+        out["instance_allocated_bytes"] = allocated_bytes(root)
+    except OSError:
+        pass
+    try:
+        filesystem = os.statvfs(root)
+        out["disk_free_bytes"] = filesystem.f_bavail * filesystem.f_frsize
     except OSError:
         pass
     return out
@@ -452,7 +517,10 @@ def main(argv=None):
     alerts_file = ((config.get("alerts") or {}).get("file")) or os.path.join(run, "alerts.jsonl")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     out = os.path.abspath(a.out or "mm-report-%s-%s" % (os.path.basename(run), stamp))
-    alerts, bad_alerts = read_lines(alerts_file)
+    older_alerts, bad_older = read_lines(alerts_file + ".previous")
+    active_alerts, bad_active = read_lines(alerts_file)
+    alerts = older_alerts + active_alerts
+    bad_alerts = bad_older + bad_active
     unexpected = [x for x in alerts if not (x.get("kind") == "halt" and x.get("reason") in EXPECTED_HALTS)]
     runlog_events = load_runlog(runlog_dir)
     s = {
@@ -501,8 +569,11 @@ def main(argv=None):
         with tarfile.open(out + ".tar.gz", "w:gz") as t:
             for name in ("summary.md", "summary.json"):
                 t.add(os.path.join(out, name), arcname="%s/%s" % (base, name))
-            if os.path.isfile(alerts_file):
-                t.add(alerts_file, arcname="%s/alerts.jsonl" % base)
+            for suffix in (".previous", ""):
+                try:
+                    t.add(alerts_file + suffix, arcname="%s/alerts.jsonl%s" % (base, suffix))
+                except FileNotFoundError:
+                    pass
             for f in sorted(glob.glob(os.path.join(runlog_dir, "*"))):
                 if os.path.isfile(f) and (f.endswith(".ndjson") or f.endswith(".json")):
                     t.add(f, arcname="%s/runlog/%s" % (base, os.path.basename(f)))

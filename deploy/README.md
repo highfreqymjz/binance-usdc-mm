@@ -1,12 +1,12 @@
 # Binance 生产部署：目标架构与当前安装器的差距
 
-发布包分别绑定模型版本与资金委托。新校准包先在 hard no-send Shadow 观察行动覆盖、超时和队列积压，再核验同一账户费用及授权。回滚恢复对应版本的后验与价值身份，并继续核账在途命令。
+发布包分别绑定模型版本与资金委托。新校准包先在 hard no-send Shadow 观察行动覆盖、超时和队列积压，再核验同一账户费用及授权。
 
 部署验收只认冻结版本、配置、模型与主机的原始记录；参见[关闭表](../docs/IMPLEMENTATION_ROADMAP.md)。先核保护职责，不在活跃 Real 上争抢资源。
 
 本页按照[最终设计](../docs/FINAL_SYSTEM_DESIGN.md)规定部署目标；多 Agent 文件 Owner 和集成次序见 [协作规则](../AGENTS.md)。**当前 `deploy/` 已安装 Shadow、受权 Real 与独立 fenced watchdog 三种运行单元，并采用不可变 Release 目录布局**，但还不是已验收的 Real 生产安装器；实际代码缺口见[实施状态](../docs/IMPLEMENTATION_STATUS.md)，权限和操作见[运行手册](../docs/OPERATIONS.md)。
 
-> **2026-11-16 历史源码修复（非当前版本验收）：** Real 启动器已要求 `private=true`；Shadow/Watchdog 默认使用 `/opt/mm/current/bin/`。Watchdog 不再创建空 WAL 或发送无效 `--resume` 参数，默认持续监视租约；停止只通知自身及 `emergency/core.stop`。不可变安装与回滚执行相同的完整文件/平台校验，且所有 mm 单元停止后才切换。这些是源码与本地定向核验；目标 Linux、账户保护和全链路时延仍为 NotVerified。
+> **2026-11-16 历史源码修复（非当前版本验收）：** Real 启动器已要求 `private=true`；Shadow/Watchdog 默认使用 `/opt/mm/current/bin/`。Watchdog 不再创建空 WAL 或发送无效 `--resume` 参数，默认持续监视租约；停止只通知自身及 `emergency/core.stop`。不可变安装执行完整文件/平台校验，且所有 mm 单元停止后才切换。这些是源码与本地定向核验；目标 Linux、账户保护和全链路时延仍为 NotVerified。
 
 ## 最终部署合同
 
@@ -16,7 +16,7 @@
 - **部署目录**：`/opt/mm/releases/<sha>/`、`/opt/mm/current`、`/etc/mm/`、`/var/lib/mm/model/`、`/var/lib/mm/state/`、`/var/lib/mm/logs/{rolling,incidents,reports}`；凭据最小权限，不入 Git 或日志。
 - **保护**：Real 首单前启用 Binance 交易所 `countdownCancelAll`，独立 watchdog 已可接管/Cancel All/查询；停止后必须核验普通及适用条件/Algo 订单和真实仓位。`Clean` 只有真实核账才可声明，无法联系交易所则保留 `Unclean`。
 - **日志**：正常完整 Debug 默认 60 秒（可 30–60 秒）有界循环；关键交易 WAL 与异常前后证据独立留存。分段记录 Receive→Proposal→Send/ACK、因果和交易所时间，真实 P99.9 目标不是当前实测。
-- **升级**：先 Freeze 新风险→撤单/核账→核验剩余仓位/UNKNOWN、旧新模型后验迁移、继续价值和 WAL 兼容、实际已消耗 r→上传不可变版本→目标机 Shadow→单独人工授权 Real。模型回退与软件回滚不会撤销真实订单/账户变动或恢复已消耗预算。
+- **升级**：先 Freeze 新风险→撤单/核账→核验剩余仓位/UNKNOWN、模型后验、继续价值和 WAL、实际已消耗 r→上传不可变版本→目标机 Shadow→单独人工授权 Real。
 - **正常后验状态变化不发布**：同一 M 合同下真实 Fill/未成交/新消息只更新 b 并评价已认证域内 V^M；模型语义/适用域/终点/风险合同改变时才需要新相容价值版本。
 - **绝对终点**：到用户声明 T 时停止正常 Maker 新风险，执行 g 撤单/核账/处置；T 后可能仍有未决确认、费用或退出失败，继续真实账务与保护而非立即宣告 Clean。
 - **不运行 CI/模拟场**：Linux 服务器上的真实 Shadow 和必要安全/性能检查按风险人工执行；没有 GitHub Actions、策略 Replay、虚拟订单或盈利回测。
@@ -65,7 +65,9 @@ sudo systemctl enable --now mm-shadow@binance-SOLUSDC
 
 加入模型：`exchange-offline export-training` → `calibrate-release` → `build-release` → `verify-release --dataset … --plan …`（重算校准并重建核对），release 放进实例目录，`config.json` 写 `model_release_file {path, sha256, maximum_bytes}`，重启 unit。首次连接和账户只读核验见[首次连接清单](../examples/BINANCE_FIRST_CONNECT_CHECKLIST.md)。
 
-### 生产不可变发布与回滚
+**QVI 决策 Shadow。** `mm-mkconfig.py` 的默认配置只采集数据：它有意不填 `T/g` 或风险假设。要观察条件 Maker 选择，先离线冻结并验证诊断 release，再为决策运行准备**新实例及新 WAL**。保留 `private=false`，不配置 `execution` 或 `control_socket`，两处 transport capabilities 全为 `false`。`core.mandate` 必须填写显式的无发送评估参数：绝对 `expires_ns` 与 `release.artifact.expires_ns` 相同，`exit_policy` 为该 release 的处置身份，方向、总暴露、持仓期限和暴露时间均有界。若 release 带 `artifact.joint.law.path_risk`，直接匹配其中的 `mandate` 和 `initial_cash_product_atoms`（后者对应 `core.initial_cash`）；不要通过修改已验证 release 或沿用旧 WAL 使其“匹配”。这些是假定的评估范围，不是账户许可。启动后仍须有真实且新鲜的规则、请求额度、服务器时钟和官方标记；当 Funding 未由模型覆盖时，时钟证明须覆盖 T，且 T 早于下一结算。核对 runlog 中同一个 `artifact_hash`、`expires_ns`、`exit_policy_identity` 下的基准、候选计划、配对区间和 `send_authorized=false`。`scheduled_review_ns` 是实际安排的绝对复核时刻；定时触发时用 `prior_review_ns` 和 `review_lateness_ns` 区分到期复核与事件抢先触发。缺少可比较的有界结果时，Keep 或拒绝是有效输出，但不是 P4 已通过的证据。
+
+### 生产不可变发布
 
 在与目标服务器 CPU/ABI 相容的 GNU Linux 构建机运行（`VERSION` 必须是已安装并批准的精确 Rust 版本，需同工具链的 `llvm-tools`）：
 
@@ -76,8 +78,6 @@ deploy/bin/mm-release-install.sh --release /absolute/upload/<sha>
 # 人工完成旧 Real 撤单、核账及退出，停止所有 mm units 后：
 deploy/bin/mm-release-install.sh --release /absolute/upload/<sha> --switch
 sudo systemctl daemon-reload
-# 回滚同样先核账并停止所有 mm units：
-deploy/bin/mm-release-install.sh --rollback <previous-sha>
 ```
 
 macOS 等开发机构建相同 GNU Linux 产物时，先在专用工具目录准备精确 Rust 版本、该版本的目标标准库和 `llvm-tools`、Zig、cargo-zigbuild。无需修改全局默认工具链。显式交叉命令为：
@@ -90,7 +90,7 @@ deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION 
 
 `2.39` 仅是已审计 Ubuntu 24.04 主机的实际 glibc；其他主机须先只读核验，不能把它作为通用默认值。脚本使用 `--locked --offline`，依赖必须已按 Cargo.lock 缓存。构建拒绝未提交或未跟踪源码，构建结束再次核对提交和工作树。`target_triple` 保持标准 Rust triple；Zig 的 glibc 后缀单独记录在 `build-provenance.json`，连同 host、Zig/cargo-zigbuild 版本一起被 manifest 覆盖。`abi.json` 从实际两份 ELF 读取 SHA、CPU、动态加载器、全部共享依赖及版本要求，并拒绝超过声明 glibc 上限的符号。
 
-manifest 覆盖全部二进制、启动器、systemd、构建/ABI 记录与可选模型。安装在锁内核验 SHA 目录、完整文件集合、无链接/特殊文件、可执行位、模型 SHA 和实际 ELF 架构；临时目录拷贝后再核验、fsync、原子发布。已存在的版本也重新检查每个文件，绝不覆盖。回滚同样验证并恢复对应 unit，禁止活动服务期间切换；不会恢复旧授权、订单、账户或 WAL。ABI 符号检查没有执行目标程序，也未证明目标主机具备全部依赖库；运行、最新模型资格和完整 Shadow 仍须目标机验收。省略 `--model-release` 会明确记录 `model_release_sha256=null`，不能把这类代码产物宣称为完整模型发布或完整 Shadow 验收。
+manifest 覆盖全部二进制、启动器、systemd、构建/ABI 记录与可选模型。安装在锁内核验 SHA 目录、完整文件集合、无链接/特殊文件、可执行位、模型 SHA 和实际 ELF 架构；临时目录拷贝后再核验、fsync、原子发布。已存在的版本也重新检查每个文件，绝不覆盖。禁止活动服务期间切换。ABI 符号检查没有执行目标程序，也未证明目标主机具备全部依赖库；运行、最新模型资格和完整 Shadow 仍须目标机验收。省略 `--model-release` 会明确记录 `model_release_sha256=null`，不能把这类代码产物宣称为完整模型发布或完整 Shadow 验收。
 
 ### Real 启动授权文件
 
@@ -203,4 +203,4 @@ Real 与 watchdog 启动器均核验同一不可变 Linux release 的完整 mani
 
 ## 最终部署交付完成条件
 
-`mm-install.sh` 或其唯一替代物（已不再安装 `mm-sim`、第二套 Shadow 和 `RUNTIME_BOUNDARIES`）还需要：能安装不可变二进制、单 Shadow、受权 Real 与受限 watchdog，能安全停止/恢复/回滚，能输出实际延迟、资金和事故状态。**直到代码和目标服务器都满足，部署状态仍是 NotVerified。**
+`mm-install.sh` 或其唯一替代物（已不再安装 `mm-sim`、第二套 Shadow 和 `RUNTIME_BOUNDARIES`）还需要：能安装不可变二进制、单 Shadow、受权 Real 与受限 watchdog，能安全停止/恢复，能输出实际延迟、资金和事故状态。**直到代码和目标服务器都满足，部署状态仍是 NotVerified。**

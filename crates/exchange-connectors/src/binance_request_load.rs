@@ -220,6 +220,15 @@ pub fn protection_footprint(
     config: &mm_core::engine::Config,
     requests: &ManagedRequests,
 ) -> Result<mm_core::request_budget::Costs> {
+    protection_footprint_for_scope(config, requests,
+        config.contract.capabilities.reduce_only_limit || config.contract.capabilities.reduce_only_market)
+}
+
+pub(crate) fn protection_footprint_for_scope(
+    config: &mm_core::engine::Config,
+    requests: &ManagedRequests,
+    includes_reduce: bool,
+) -> Result<mm_core::request_budget::Costs> {
     use mm_core::{request_budget::Costs, service::Kind};
     validate_capability_costs(requests)?;
     let count =
@@ -280,9 +289,7 @@ pub fn protection_footprint(
     ] {
         add(kind.costs(requests)?, 1)?;
     }
-    if config.contract.capabilities.reduce_only_limit
-        || config.contract.capabilities.reduce_only_market
-    {
+    if includes_reduce {
         add(
             requests
                 .command_costs

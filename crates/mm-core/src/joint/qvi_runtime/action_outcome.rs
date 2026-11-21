@@ -107,7 +107,7 @@ pub fn forecast_order_action(
         return Err("order forecast outside the decision or mandate clock".into());
     }
     let accounting = window::server_accounting_time_range(core, core.clock_ns);
-    let (root, _) = artifact.rooted_execution_posterior(core, prior, accounting)?;
+    let root = artifact.rooted_execution_posterior(core, prior, accounting)?;
     if information.mode != root.known_mode {
         return Err("forecast action binding mode differs from joint posterior".into());
     }

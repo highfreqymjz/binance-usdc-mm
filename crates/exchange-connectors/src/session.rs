@@ -85,6 +85,8 @@ pub(crate) struct ShadowEvaluation {
     pub sequence: u64,
     pub evaluated_ns: u64,
     pub decision_elapsed_ns: u64,
+    pub prior_review_ns: Option<u64>,
+    pub scheduled_review_ns: Option<u64>,
     pub proposal: Result<mm_core::joint::qvi_runtime::Proposal>,
 }
 
@@ -790,6 +792,7 @@ impl Session {
                 self.decisions.set(self.decisions.get() + 1);
                 if self.decision_shadow {
                     let sequence = engine.state().sequence;
+                    let prior_review_ns = self.shadow_review_ns.get();
                     let started = std::time::Instant::now();
                     let proposal = engine.observe_continuous(received, now_ns);
                     let decision_elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -819,6 +822,8 @@ impl Session {
                         sequence,
                         evaluated_ns: now_ns,
                         decision_elapsed_ns,
+                        prior_review_ns,
+                        scheduled_review_ns: self.shadow_review_ns.get(),
                         proposal,
                     });
                     outcome?;

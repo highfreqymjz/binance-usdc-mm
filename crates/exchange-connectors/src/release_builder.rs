@@ -140,46 +140,43 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
     let base = sizing
         .capital_product_atoms
         .checked_sub(sizing.protected_product_atoms)
-        .filter(|b| *b > 0)
-        .ok_or("NoFeasibleOrder: authorized capital does not exceed the protected amount")?;
+        .ok_or("sizing capital overflow")?
+        .max(0);
     let contract = &g.contract;
     contract.validate()?;
     let tick = contract.units().tick;
     let price = mark_price_atoms - mark_price_atoms % tick;
-    let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? else {
-        return Err("NoFeasibleOrder: no legal quantity at the recorded mark".into());
-    };
     let lot = contract.units().lot;
-    let per_lot = contract.notional(price, lot)?;
-    // Lots C_base can margin: notional ≤ C_base / initial-margin rate.
-    let marginable = base
-        .checked_mul(contract.initial_margin_denominator)
-        .ok_or("sizing overflow")?
-        / contract
-            .initial_margin_numerator
-            .checked_mul(per_lot)
-            .filter(|d| *d > 0)
-            .ok_or("invalid initial margin or notional")?;
-    let maximum = i128::from(venue_maximum)
-        .min(i128::from(g.maximum_inventory_lots))
-        .min(marginable);
-    if i128::from(minimum) > maximum {
-        return Err(format!(
-            "NoFeasibleOrder: the venue minimum of {minimum} lots exceeds the {maximum} lots the authorized capital and inventory bound allow"
-        ));
+    let mut reference_lot_range = None;
+    if let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? {
+        let per_lot = contract.notional(price, lot)?;
+        // Lots C_base can margin: notional ≤ C_base / initial-margin rate.
+        let marginable = base
+            .checked_mul(contract.initial_margin_denominator)
+            .ok_or("sizing overflow")?
+            / contract
+                .initial_margin_numerator
+                .checked_mul(per_lot)
+                .filter(|d| *d > 0)
+                .ok_or("invalid initial margin or notional")?;
+        let maximum = i128::from(venue_maximum)
+            .min(i128::from(g.maximum_inventory_lots))
+            .min(marginable);
+        if i128::from(minimum) <= maximum {
+            let maximum = i64::try_from(maximum).map_err(|_| "sizing overflow")?;
+            reference_lot_range = Some([minimum, maximum]);
+        }
     }
-    let maximum = i64::try_from(maximum).map_err(|_| "sizing overflow")?;
-    let minimum = i64::try_from(minimum).map_err(|_| "sizing overflow")?;
     const MAXIMUM_MAKER_SEEDS: usize = 5;
-    let model_max = maximum.min(Catalog::MAX_SUPPORTED_ORDER_LOTS);
-    let candidates: std::collections::BTreeSet<_> = if minimum <= model_max {
-        Catalog::maker_lot_seeds([minimum, model_max], MAXIMUM_MAKER_SEEDS)?
-            .into_iter().collect()
-    } else {
-        Default::default()
+    let candidates = match reference_lot_range {
+        Some([minimum, maximum]) if minimum <= Catalog::MAX_SUPPORTED_ORDER_LOTS => {
+            let maximum = maximum.min(Catalog::MAX_SUPPORTED_ORDER_LOTS);
+            Catalog::maker_lot_seeds([minimum, maximum], MAXIMUM_MAKER_SEEDS)?
+        }
+        _ => Vec::new(),
     };
 
-    let mut catalog_lots = candidates.clone();
+    let mut catalog_lots: std::collections::BTreeSet<_> = candidates.iter().copied().collect();
     if let Some(joint) = &g.joint {
         // The actual seed and independently identified reduce-only laws must
         // remain representable even when their sizes are not Maker candidates.
@@ -209,14 +206,14 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
         }
     }
     if catalog_lots.is_empty() {
-        return Err("NoFeasibleModelOrder: legal Maker lots exceed released catalog capacity".into());
+        return Err("NoFeasibleModelOrder: no legal Maker seed or released protection quantity".into());
     }
     sizing.resolved = candidates.into_iter().map(|q| {
         let quantity = q.checked_mul(lot).ok_or("sizing quantity overflow")?;
         Ok((q, contract.notional(price, quantity)? as f64 / base as f64))
     }).collect::<Result<_>>()?;
     sizing.mark_price_atoms = Some(price);
-    sizing.reference_lot_range = Some([minimum, maximum]);
+    sizing.reference_lot_range = reference_lot_range;
     g.order_lots = catalog_lots.into_iter().collect();
     Ok(())
 }
@@ -1996,10 +1993,14 @@ fn progress_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<ProgressDraf
 }
 /// Internal closure for a known request targeting an order that completed
 /// physically before its notification. These states expose no extra actions.
-fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<CatalogState>> {
+fn visit_terminal_targets(
+    g: &Generator,
+    mode: &CatalogMode,
+    mut visit: impl FnMut(CatalogState) -> Result<()>,
+) -> Result<()> {
     let joint = g.joint.as_ref().ok_or("joint generation contract absent")?;
     if mode.commands.len() >= g.maximum_commands {
-        return Ok(vec![]);
+        return Ok(());
     }
     let absent = mode
         .commands
@@ -2010,7 +2011,16 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
         })
         .max()
         .unwrap_or(0);
-    let mut out = Vec::new();
+    let mut visited = 0;
+    let mut emit = |commands: &[CatalogCommand]| -> Result<()> {
+        if visited >= joint.options.maximum_actions {
+            return Err("terminal-target closure exceeds construction capacity".into());
+        }
+        let mut transport = CatalogTransport::from_mode(mode);
+        transport.append_commands(commands)?;
+        visited += 1;
+        visit(transport.state)
+    };
     for side in [1, -1] {
         for (rank, (slot, _)) in live(mode, side).iter().enumerate() {
             let SideState::Order {
@@ -2037,14 +2047,7 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
                     status: CommandStatus::Prepared,
                     after_ack: vec![],
                 };
-                let mut transport = CatalogTransport::from_mode(mode);
-                transport.append_commands(&[command])?;
-                bounded_push(
-                    &mut out,
-                    transport.state,
-                    joint.options.maximum_actions,
-                    "filled-target amendment closure",
-                )?;
+                emit(&[command])?;
             }
         }
         if joint.terminal_target_receipts.is_none() {
@@ -2068,9 +2071,9 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
                 status: CommandStatus::Prepared,
                 after_ack: vec![],
             };
-            let mut bundles = vec![vec![cancel.clone()]];
+            emit(std::slice::from_ref(&cancel))?;
             for lots in g.maker_lots() {
-                bundles.push(vec![CatalogCommand {
+                emit(&[CatalogCommand {
                     action: CatalogCommandAction::Amend {
                         order: order.clone(),
                         side,
@@ -2080,9 +2083,9 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
                     },
                     status: CommandStatus::Prepared,
                     after_ack: vec![],
-                }]);
+                }])?;
                 if mode.commands.len() + 2 <= g.maximum_commands {
-                    bundles.push(vec![
+                    emit(&[
                         cancel.clone(),
                         CatalogCommand {
                             action: CatalogCommandAction::Post {
@@ -2095,22 +2098,12 @@ fn terminal_target_states(g: &Generator, mode: &CatalogMode) -> Result<Vec<Catal
                             status: CommandStatus::Waiting,
                             after_ack: vec![mode.commands.len()],
                         },
-                    ]);
+                    ])?;
                 }
-            }
-            for commands in bundles {
-                let mut transport = CatalogTransport::from_mode(mode);
-                transport.append_commands(&commands)?;
-                bounded_push(
-                    &mut out,
-                    transport.state,
-                    joint.options.maximum_actions,
-                    "terminal-target command closure",
-                )?;
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 /// Enumerate each feasible price/time priority region with one working row.
 /// Its order matches walking the source slots in order at each rank.
@@ -2339,21 +2332,25 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
             })
             .map(|(i, _)| i)
             .collect();
-        let mut guards = vec![vec![]];
-        for command in relevant {
-            let mut next = vec![];
-            for guard in guards {
-                for effect in [CommandEffect::NotEffective, CommandEffect::Effective] {
-                    let mut value = guard.clone();
-                    value.push((command, effect));
-                    bounded_push(&mut next, value, limit, "sparse command effect regions")?;
-                }
-            }
-            guards = next;
-        }
-        for guard in guards {
+        let regions = u32::try_from(relevant.len()).ok()
+            .and_then(|bits| 1usize.checked_shl(bits))
+            .filter(|regions| *regions <= limit)
+            .ok_or("sparse command effect regions exceed construction capacity")?;
+        let mut guard = Vec::with_capacity(relevant.len());
+        let orders = live(mode, side);
+        for region in 0..regions {
+            guard.clear();
+            guard.extend(relevant.iter().enumerate().map(|(index, &command)| {
+                let bit = relevant.len() - 1 - index;
+                let effect = if region & (1 << bit) == 0 {
+                    CommandEffect::NotEffective
+                } else {
+                    CommandEffect::Effective
+                };
+                (command, effect)
+            }));
             let mut eligible = Vec::new();
-            for (slot, _) in live(mode, side) {
+            for &(slot, _) in &orders {
                 if physical_quantity(mode, slot, &guard)?.0 > 0 {
                     eligible.push(slot);
                 }
@@ -2676,7 +2673,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         let mut c = progress_drafts(g, &mode)?;
         let mut p = physical_drafts(g, &mode)?;
         let mut l = local_drafts(g, &mode)?;
-        for state in terminal_target_states(g, &mode)? {
+        visit_terminal_targets(g, &mode, |state| {
             intern(
                 &mut catalog,
                 &mut modes,
@@ -2685,7 +2682,8 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 lot,
                 joint.options.maximum_states,
             )?;
-        }
+            Ok(())
+        })?;
         for item in &mut l {
             item.destination = intern(
                 &mut catalog,

@@ -401,6 +401,11 @@ pub struct Plan {
     /// market dynamics but can never satisfy this plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualification: Option<crate::action_evidence::QualificationPlan>,
+    /// Explicit support and transfer contracts for held-out wealth comparisons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_qualification: Vec<crate::action_evidence::paired_calibration::Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_source_wal: Option<crate::action_evidence::paired_calibration::WalCut>,
     #[serde(default)]
     pub diffusion: Vec<DiffusionTarget>,
     #[serde(default)]
@@ -467,6 +472,8 @@ pub struct CalibrationReport {
     pub p2_evidence: Option<crate::action_evidence::coverage::Report>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paired_wealth_coverage: Vec<crate::action_evidence::paired_coverage::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_qualification: Vec<mm_core::joint::qvi_runtime::ActionEvidenceSummary>,
 }
 impl std::ops::Deref for CalibrationReport {
     type Target = Report;
@@ -781,10 +788,17 @@ fn summarize_action_evidence(
                 return Err("own-order evidence belongs to another contract identity".into());
             }
             p2 = Some(coverage);
-            build.program.action_evidence_summaries = action_scores
-                .iter()
-                .filter_map(|score| score.evidence_summary.clone())
-                .collect();
+            if !plan.paired_qualification.is_empty() {
+                let contract = build.program.contract.as_ref().ok_or("missing paired contract")?;
+                let artifact = build.program.compile()?.artifact;
+                let wal = plan.paired_source_wal.as_ref().ok_or("missing paired source WAL")?;
+                let replayed = crate::action_evidence::paired_calibration::replay_source(wal, &evidence)?;
+                build.program.action_evidence_summaries = crate::action_evidence::paired_calibration::qualify(
+                    &plan.paired_qualification, qualification_plan, &replayed, &artifact,
+                    &contract_sha256, contract.money_decimals,
+                )?;
+                caveats.push("paired wealth bounds retain every unidentified arm and are conditional on the independently reviewed payoff support and finite-cohort transfer assumptions; they do not certify path risk".into());
+            }
             if build.program.action_evidence_summaries.is_empty() {
                 caveats.push(
                     "real own-order scores have no durably bound evidence summary; they do not establish joint economic action qualification"
@@ -814,6 +828,11 @@ pub fn calibrate(
     dataset_bytes: &[u8],
     action_evidence_bytes: Option<&[u8]>,
 ) -> Result<(ReleaseBuild, CalibrationReport)> {
+    if !plan.paired_qualification.is_empty()
+        && (plan.qualification.is_none() || action_evidence_bytes.is_none() || plan.paired_source_wal.is_none())
+    {
+        return Err("paired calibration requires the own-order plan, evidence export and original WAL cut".into());
+    }
     if plan.observed.is_some()
         && plan.template.as_ref().is_some_and(|build| {
             build.program.joint.is_some() || build.program.joint_seed.is_some()
@@ -844,8 +863,8 @@ pub fn calibrate(
         }
         let (mut build, mut report, report_sha256) =
             crate::release_builder::calibrate(plan, generator, dataset_bytes)?;
-        // Generated and template builds attach the same causal component
-        // diagnostics; neither can turn empirical scores into action authority.
+        // Generated and template builds use the same replay and paired
+        // calibration. Component scores alone cannot qualify an action.
         let mut caveats = std::mem::take(&mut report.caveats);
         let (evidence_sha, scores, p2_evidence, paired_wealth_coverage) =
             summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
@@ -856,6 +875,7 @@ pub fn calibrate(
             fit: report,
             p2_evidence,
             paired_wealth_coverage,
+            paired_qualification: build.program.action_evidence_summaries.clone(),
         };
         let report_sha256 = if report.action_evidence_sha256.is_some() || plan.qualification.is_some() {
             report.fit.calibration_version.clear();
@@ -1116,7 +1136,10 @@ pub fn calibrate(
         no_data,
         caveats,
     };
-    let mut report = CalibrationReport { fit, p2_evidence, paired_wealth_coverage };
+    let mut report = CalibrationReport {
+        fit, p2_evidence, paired_wealth_coverage,
+        paired_qualification: build.program.action_evidence_summaries.clone(),
+    };
     let report_sha256 = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
     // fit-v5: Dense observed-program diagnostics cannot fit Joint programs
     // or emit a live market component qualification.
@@ -1199,9 +1222,8 @@ pub fn verify_calibration(
 /// a delay hazard: its prior). Dense observed-program diagnostics do not
 /// certify the Joint filter and are excluded. Mean-reverting fits report
 /// held-out coverage, not a likelihood, and are not listed. A component that scores
-/// worse than its baseline fails the calibration here, before a release
-/// is built. Public data cannot qualify own-order execution; that is the
-/// per-action qualification, which this calibration never writes.
+/// worse than its baseline fails the calibration here. Public data cannot
+/// qualify own-order execution; paired wealth summaries are computed separately.
 pub fn qualifications(
     report: &Report,
     report_sha256: &str,

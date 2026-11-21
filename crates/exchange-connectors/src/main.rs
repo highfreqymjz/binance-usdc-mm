@@ -395,6 +395,12 @@ enum Mode {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Compress sealed learning segments while preserving every canonical batch.
+    #[cfg(feature = "offline-tools")]
+    CompactLearning {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Offline WAL write benchmark of the disk under --dir: the service's
     /// journal path (evidence plus core WAL, evidence fsync barrier, group
     /// commit, segment rotation) for --records records, then its files are
@@ -515,6 +521,7 @@ fn offline_command(command: &Mode) -> bool {
             | Mode::WalCheckpoint { .. }
             | Mode::EvidenceReport { .. }
             | Mode::LearningReport { .. }
+            | Mode::CompactLearning { .. }
             | Mode::WalBench { .. }
     )
 }
@@ -639,6 +646,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 "selection": if action.is_empty() { "released_single_commands" } else { "requested_actions" },
                 "terminal_time_ns": artifact.model_deadline_ns(artifact.value_terminal_time()?)?,
                 "exit_policy_identity": artifact.approved_exit_policy_identity()?,
+                "paired_policy_identity": artifact.paired_policy_identity()?,
                 "value_hash": artifact.value_hash()?, "horizon_ns": horizon_ns,
             });
             output.write_all(b"]").map_err(|e| e.to_string())?;
@@ -734,6 +742,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "calibration_recomputed": !structural_only,
                     "seconds": started.elapsed().as_secs_f64(),
                     "artifact_hash": release.artifact_hash,
+                    "paired_policy_identity": release.artifact.paired_policy_identity()?,
                     "unknown_error_terms": release.artifact.unknown_value_errors()}),
             )
         }
@@ -867,6 +876,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                 plan,
                 &Plan {
                     qualification: None,
+                    paired_qualification: Vec::new(),
+                    paired_source_wal: None,
                     template: None,
                     holdout_fraction: generator.holdout_fraction,
                     hawkes: Some(exchange_connectors::release_builder::generated_hawkes_plan(
@@ -1381,6 +1392,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                 *through,
             )?;
             write_json(&mut std::io::stdout().lock(), &written)
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::CompactLearning { dir } => {
+            let report = exchange_connectors::learning_store::compact(dir)?;
+            write_json(&mut std::io::stdout().lock(), &report)
         }
         #[cfg(feature = "offline-tools")]
         Mode::LearningReport { config, dir } => {

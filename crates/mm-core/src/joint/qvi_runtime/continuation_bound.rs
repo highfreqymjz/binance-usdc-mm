@@ -1,11 +1,11 @@
 //! Continuation at a numerical cut on the fixed T/g clock.
 //!
-//! A cut is not an economic stopping time. Before T the same finite
-//! controlled generator encloses every modeled flow policy through g. At
-//! or after T the same fixed disposal law supplies the absorption value.
+//! A cut is not an economic stopping time. Before T, a flat envelope can
+//! bound the command-free continuation. At or after T the fixed disposal
+//! law supplies the absorption value.
 //! A value enclosure carries no path-risk or live execution certificate.
 use super::{
-    EngineState, JointExitPolicy, JointPosterior, SparseInformationModel, qvi, residual, window,
+    EngineState, JointExitPolicy, JointPosterior, qvi, window,
 };
 use crate::Result;
 use crate::engine::CommandStatus;
@@ -41,34 +41,6 @@ pub(super) fn remaining_seconds(artifact: &super::Artifact, time: f64) -> Result
     Ok(seconds)
 }
 
-pub(super) fn leaf(
-    policy: &JointExitPolicy<'_>,
-    time: f64,
-    state: &JointPosterior,
-) -> Result<Option<qvi::SparseTerminal>> {
-    policy.validate_state(time, state)?;
-    let artifact = policy.artifact;
-    let interval = if time < artifact.joint.options.end {
-        match residual::operating_continuation(artifact, time, state) {
-            Ok(Some(envelope)) => Some(envelope),
-            Ok(None) => flat_flow_envelope(policy, state, PolicyClass::All, None, false)?.map(|v| v.value),
-            Err(reason) if qvi::compute_deadline(&reason) => {
-                // The structural bound does not enumerate the finite graph.
-                // Preserve the deadline when this independent proof also fails.
-                Some(
-                    flat_flow_envelope(policy, state, PolicyClass::All, None, false)?
-                        .ok_or(reason)?
-                        .value,
-                )
-            }
-            Err(reason) => return Err(reason),
-        }
-    } else {
-        return disposal_leaf(policy, time, state);
-    };
-    Ok(interval.and_then(|bound| window::enclosed_leaf(bound.lower, bound.upper)))
-}
-
 /// Same fixed disposal law with its current physical inventory, outstanding
 /// generations and latent fills. A pre-T numerical cut cannot claim g early.
 pub(super) fn disposal_leaf(
@@ -98,7 +70,7 @@ pub(super) fn paired_flat_leaf(
     policy: &JointExitPolicy<'_>,
     state: &JointPosterior,
 ) -> Result<Option<qvi::SparseTerminal>> {
-    let envelope = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None, false)?;
+    let envelope = flat_flow_envelope(policy, state, None, false)?;
     Ok(envelope.filter(|bound| bound.wealth_is_pathwise_constant).map(|_| {
         qvi::SparseTerminal { value: 0.0, error: Some(0.0) }
     }))
@@ -125,12 +97,6 @@ pub(super) fn core_has_no_exit_targets(core: &EngineState, now_ns: u64) -> bool 
                 CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
             )
         })
-}
-
-#[derive(Clone, Copy)]
-enum PolicyClass {
-    All,
-    NoNewRisk,
 }
 
 pub(super) struct FlatFlowEnvelope {
@@ -163,7 +129,7 @@ pub(super) fn flat_policy_bounds(
     }
     policy.validate_state(state.time, state)?;
     if core.check_exact_joint_support().is_ok() {
-        return flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None, false);
+        return flat_flow_envelope(policy, state, None, false);
     }
     let Some((record, proof)) = super::conditioned_control_measure(core, state, &policy.kernel)?
     else {
@@ -204,7 +170,6 @@ pub(super) fn flat_policy_bounds(
     let Some(mut bound) = flat_flow_envelope(
         policy,
         state,
-        PolicyClass::NoNewRisk,
         Some(&support),
         may_escape,
     )?
@@ -221,8 +186,6 @@ pub(super) fn flat_policy_bounds(
         measure: proof.bellman_budget(state)?,
         incremental_value: bound.value,
         final_wealth,
-        modeled_candidates: Default::default(),
-        modeled_baseline_difference: None,
     });
     Ok(Some(bound))
 }
@@ -303,7 +266,6 @@ fn flow_reward_rate(
 fn flat_flow_envelope(
     policy: &JointExitPolicy<'_>,
     state: &JointPosterior,
-    class: PolicyClass,
     filtered_support: Option<&JointPosterior>,
     require_global_existence: bool,
 ) -> Result<Option<FlatFlowEnvelope>> {
@@ -333,14 +295,11 @@ fn flat_flow_envelope(
     let mut wealth_is_pathwise_constant = true;
     let mut work = vec![state.known_mode];
     work.extend(state.branches.iter().map(|branch| branch.state.mode));
-    if matches!(class, PolicyClass::NoNewRisk) {
-        // Reconciliation can rebind the known execution catalog mode without
-        // a modeled physical jump. Include every possible flat catalog mode
-        // when claiming a bound for the actual Core feedback class.
-        for mode in 0..kernel.model.modes.len() {
-            if policy.flat_mode(mode)? {
-                work.push(mode);
-            }
+    // Reconciliation can rebind the known catalog mode without a modeled
+    // physical jump, so include all flat modes in the command-free scope.
+    for mode in 0..kernel.model.modes.len() {
+        if policy.flat_mode(mode)? {
+            work.push(mode);
         }
     }
     let mut visited = std::collections::BTreeSet::new();
@@ -357,19 +316,11 @@ fn flat_flow_envelope(
         // The only other intervention kinds are Post and Amend. Their plans
         // add risk and are outside this policy class. Reject any released
         // intervention lacking this classification or its concrete commands.
-        // The current rooted selector rejects every risk-adding candidate;
-        // its finite fast path admits command-free flows only. All modeled
-        // interventions on this component must be concrete risk-adding plans
-        // (checked below), so future admitted reoptimizations stay in this
-        // safe flow closure even when the release also contains Maker menus.
-        // The online policy version binds this selection rule to the bound.
+        // Every intervention on this flat component must add risk so the
+        // no-new-risk continuation stays in the flow closure.
         covers_live_wait &= flows(mode) == root_flows;
         for action in &spec.interventions {
-            if matches!(class, PolicyClass::All)
-                || !matches!(
-                    policy.artifact.adds_risk_offline(mode, &action.id),
-                    Ok(true)
-                )
+            if !matches!(policy.artifact.adds_risk_offline(mode, &action.id), Ok(true))
             {
                 return Ok(None);
             }
@@ -506,7 +457,7 @@ pub(super) fn flat_path_risk_bound(
         })
     };
     if core.check_exact_joint_support().is_ok() {
-        let Some(envelope) = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None, false)?
+        let Some(envelope) = flat_flow_envelope(policy, state, None, false)?
         else {
             return Ok(None);
         };
@@ -553,7 +504,7 @@ pub(super) fn flat_path_risk_bound(
         return Ok(None);
     }
     let Some(envelope) =
-        flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, Some(&support), false)?
+        flat_flow_envelope(policy, state, Some(&support), false)?
     else {
         return Ok(None);
     };
