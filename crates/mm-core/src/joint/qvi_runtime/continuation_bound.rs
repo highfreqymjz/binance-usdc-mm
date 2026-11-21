@@ -467,10 +467,12 @@ pub(super) fn flat_path_risk_bound(
             return Ok(None);
         }
         let probability = event.div_positive(mass)?;
-        return Ok(Some(Interval {
+        let probability = Interval {
             lower: probability.lower.max(0.0),
             upper: probability.upper.min(1.0),
-        }));
+        };
+        probability.validate()?;
+        return Ok(Some(probability));
     }
     let Some(record) = &core.continuous_likelihood else {
         return Ok(None);

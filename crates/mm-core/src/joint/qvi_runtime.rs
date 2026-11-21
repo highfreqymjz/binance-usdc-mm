@@ -882,7 +882,7 @@ impl ReadinessCertificate {
     /// §9; final design §7.5, §13.3). Not adding risk is not the same as
     /// safe to send in any account state, so there are three lanes:
     /// - new Maker risk (a post or an amend in the plan): every one of the
-    ///   five conclusions, the economic value certificate included;
+    ///   six conclusions, including value and full-horizon physical risk;
     /// - no command (Wait): keeping the current live, pending and unknown
     ///   orders must itself satisfy the hard risk contract (reachable
     ///   exposure, margin, health: `authorized`), otherwise protection is
