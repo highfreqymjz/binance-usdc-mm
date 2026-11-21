@@ -456,6 +456,7 @@ fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     write_json_line(out, value)?;
     out.flush().map_err(|e| e.to_string())
 }
+#[cfg(feature = "offline-tools")]
 fn create(path: &PathBuf) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()

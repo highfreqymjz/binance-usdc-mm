@@ -338,10 +338,43 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
     });
     let posterior = transition.posterior;
     let information = model_state_for_test(&posterior);
+    // The paired window fits this flat root. It carries the conditioned
+    // measure as the root posterior budget. The command-free baseline is a
+    // zero self-difference: no absolute executable value and no qualified
+    // advantage follow from the measure alone.
     let (decision, plan, _) =
         window::decision(&artifact, &core, &information, &posterior, 0.125, now, false)?;
     assert!(plan.commands.is_empty());
     assert!(matches!(decision.choice, qvi::Choice::Wait(ref id) if id == "hold"));
+    assert_eq!(decision.error_report.continuation, qvi::DecisionContinuation::JointRootedWindow);
+    let pair = decision
+        .error_report
+        .root_comparison
+        .as_ref()
+        .expect("paired QVI consumes the conditioned measure");
+    assert_eq!(pair.posterior_budget.as_ref(), Some(&budget));
+    assert_eq!(pair.baseline, "hold");
+    assert!(pair.candidates.iter().all(|c| c.qualified_delta.is_none()));
+    assert!(decision.error_report.filtered_bellman.is_none());
+    assert!(decision.error_report.chosen_executable_lower.is_none());
+    assert!(decision.error_report.all_safe_policies_upper.is_none());
+    assert!(decision.error_report.full_horizon_path_risk.is_none());
+
+    // With one physical branch of capacity the same root exhausts the graph.
+    // The independently proved all-flat envelope then covers the actual T/g
+    // and integrates the omitted mass into the net wealth bound.
+    let mut exhausted = (*artifact).clone();
+    exhausted.joint.rooted_window.options.maximum_states = 1;
+    let exhausted = Arc::new(exhausted);
+    core.continuous = Some(exhausted.clone());
+    let (decision, plan, _) =
+        window::decision(&exhausted, &core, &information, &posterior, 0.125, now, false)?;
+    assert!(plan.commands.is_empty());
+    assert!(matches!(decision.choice, qvi::Choice::Wait(ref id) if id == "hold"));
+    assert_eq!(
+        decision.error_report.continuation,
+        qvi::DecisionContinuation::JointStructuralPolicy
+    );
     let bounds = decision
         .error_report
         .filtered_bellman
@@ -361,13 +394,26 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
     assert!(core.check_exact_joint_support().is_err());
     let error = &mut core.continuous_likelihood.as_mut().unwrap().operator_error;
     error.filtered_fsp.as_mut().unwrap().omitted_abs_wealth = None;
-    match window::decision(&artifact, &core, &information, &posterior, 0.125, now, false) {
+    match window::decision(&exhausted, &core, &information, &posterior, 0.125, now, false) {
         Ok((decision, _, _)) => {
             assert!(decision.error_report.filtered_bellman.is_none());
             assert!(decision.error_report.chosen_executable_lower.is_none());
         }
-        Err(reason) => assert!(qvi::compute_deadline(&reason)),
+        Err(reason) => assert!(qvi::compute_deadline(&reason), "{reason}"),
     }
+    // The paired route keeps the probability budget and still claims no
+    // executable value without the omitted wealth moment.
+    core.continuous = Some(artifact.clone());
+    let (decision, _, _) =
+        window::decision(&artifact, &core, &information, &posterior, 0.125, now, false)?;
+    assert!(decision.error_report.filtered_bellman.is_none());
+    assert!(decision.error_report.chosen_executable_lower.is_none());
+    assert!(
+        decision
+            .error_report
+            .root_comparison
+            .is_some_and(|pair| pair.candidates.iter().all(|c| c.qualified_delta.is_none()))
+    );
     Ok(())
 }
 

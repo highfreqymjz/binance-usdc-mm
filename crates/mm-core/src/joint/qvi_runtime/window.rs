@@ -1477,7 +1477,20 @@ pub(super) fn decision(
             }
             let mut omissions = policy.root_omissions.into_inner();
             omissions.extend(scope.omissions.iter().cloned());
-            if omissions.is_empty() { Err(reason) } else { Err(format!("{reason}; {}", omissions.join(" | "))) }
+            // Callers classify the refusal by its text: a support or compute
+            // refusal is its constant, optionally followed by ": <where>".
+            // Appended diagnostics must not turn either into a model fault.
+            let classified = [
+                qvi::COMPUTE_DEADLINE, qvi::OUTSIDE_SUPPORT, qvi::TIME_OUTSIDE_SUPPORT,
+                qvi::RISK_OUTSIDE_SUPPORT, qvi::CROSSES_UNSUPPORTED,
+            ].contains(&reason.as_str());
+            if omissions.is_empty() {
+                Err(reason)
+            } else if classified {
+                Err(format!("{reason}: {}", omissions.join(" | ")))
+            } else {
+                Err(format!("{reason}; {}", omissions.join(" | ")))
+            }
         }
     }
 }

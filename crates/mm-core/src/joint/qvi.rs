@@ -17,13 +17,17 @@ pub const RISK_OUTSIDE_SUPPORT: &str = "state outside risk-feasible value suppor
 pub const CROSSES_UNSUPPORTED: &str = "time interpolation crosses infeasible value support";
 /// Whether `error` says only that a finite (time, state) lies outside the
 /// value's support: the value there is unknown, which callers may treat as
-/// unsupported. Exact classification of the four support errors; every
-/// other error (a non-finite state included) is a fault.
+/// unsupported. Classifies the four support errors, each optionally
+/// followed by ": <where>" as for [`compute_deadline`]; every other error
+/// (a non-finite state included) is a fault.
 pub fn outside_value_support(error: &str) -> bool {
-    matches!(
-        error,
-        OUTSIDE_SUPPORT | TIME_OUTSIDE_SUPPORT | RISK_OUTSIDE_SUPPORT | CROSSES_UNSUPPORTED
-    )
+    [OUTSIDE_SUPPORT, TIME_OUTSIDE_SUPPORT, RISK_OUTSIDE_SUPPORT, CROSSES_UNSUPPORTED]
+        .iter()
+        .any(|support| {
+            error
+                .strip_prefix(support)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))
+        })
 }
 /// Exhausting computation resources does not falsify a model or remove an
 /// otherwise legal action. Callers classify this separately from model faults.
