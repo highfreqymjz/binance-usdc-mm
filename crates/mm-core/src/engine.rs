@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed: v86 persists cancel protection on model outage.
-pub const STATE_VERSION: u32 = 87;
+pub const STATE_VERSION: u32 = 88;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2194,9 +2194,9 @@ impl State {
         if record.support_projection.is_some() {
             return Err("joint posterior has omitted support; its complete-kernel error is not qualified for control".into());
         }
-        // This admission gate has no consumer for a nonzero numerical
-        // allowance yet. Accepting a bound requires propagating it through
-        // the value comparison and risk of the actual executed policy.
+        // Maker admission still requires the exact operator route. The
+        // runtime separately consumes nonzero errors for a command-free
+        // invariant-resource Wait with certified full-horizon value and risk.
         if !record.operator_error.qualifies_for_control(&kernel_version) {
             return Err(crate::joint::belief_qvi::projection::UNQUALIFIED.into());
         }

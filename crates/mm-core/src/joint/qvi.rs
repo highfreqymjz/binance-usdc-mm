@@ -2095,6 +2095,11 @@ pub struct DecisionErrorReport {
     /// reports omit this field; neither action gap is needed to populate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_policy_advantage: Option<SafePolicyAdvantage>,
+    /// Probability of any physical mandate breach through the same fixed T/g
+    /// under the chosen actual feedback policy, including its past prefix.
+    /// None if its future continuation or physical history is unidentified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_horizon_path_risk: Option<cell_enclosure::Interval>,
     /// max_a Q_upper(a) - J_lower(chosen), rounded upwards, over ALL reported
     /// candidates. Unknown if any upper or the same-semantics policy lower is
     /// absent. This is not a global optimality or production certificate.
@@ -2218,6 +2223,7 @@ impl DecisionErrorReport {
             chosen_executable_lower,
             all_safe_policies_upper: None,
             safe_policy_advantage: None,
+            full_horizon_path_risk: None,
             candidate_gap,
             candidate_gap_unknown,
             scope_gap: None,

@@ -873,6 +873,8 @@ pub struct ReadinessCertificate {
     pub belief: ReadinessConclusion,
     pub value: ReadinessConclusion,
     pub action: ReadinessConclusion,
+    #[serde(default)]
+    pub path_risk: ReadinessConclusion,
     pub authorized: ReadinessConclusion,
 }
 impl ReadinessCertificate {
@@ -897,6 +899,7 @@ impl ReadinessCertificate {
                 &self.belief,
                 &self.value,
                 &self.action,
+                &self.path_risk,
                 &self.authorized,
             ]
             .into_iter()
@@ -911,6 +914,7 @@ impl ReadinessCertificate {
             ("BeliefReady", &self.belief),
             ("ValueReady", &self.value),
             ("ActionSupported", &self.action),
+            ("FullHorizonPathRisk", &self.path_risk),
             ("Authorized", &self.authorized),
         ]
         .into_iter()
@@ -920,7 +924,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 61;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 62;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -980,6 +984,8 @@ impl Proposal {
             || !self.readiness.belief.ready()
             || !self.readiness.value.ready()
         {
+            ReadinessDisposition::ModelUnavailable
+        } else if self.readiness.risk_increasing && !self.readiness.path_risk.ready() {
             ReadinessDisposition::ModelUnavailable
         } else if !self.readiness.action.ready() {
             ReadinessDisposition::OutOfDomain
@@ -3468,7 +3474,17 @@ impl Artifact {
             filtered.source_sequences == state.source_sequences
                 && filtered.public_sources == state.public_sources
         });
-        let operator_refusal = state.check_joint_support_for_control().err();
+        // This consumer uses complete physical support and invariant future
+        // resources, so nominal posterior TV/mean errors need not be zero.
+        // The report is produced above from this exact Core-bound root and
+        // committed again in the solution/candidate/replay identity.
+        let constant_flat_wait = plan.commands.is_empty()
+            && matches!(decision.choice, qvi::Choice::Wait(_))
+            && decision.error_report.chosen_executable_lower == Some(0.0)
+            && decision.error_report.all_safe_policies_upper == Some(0.0)
+            && decision.error_report.full_horizon_path_risk == Some(Interval::point(0.0));
+        let operator_refusal = state.check_joint_support_for_control().err()
+            .filter(|_| !constant_flat_wait);
         let belief = if state.model_fault.is_some() || state.model_unavailable.is_some() {
             ReadinessConclusion::Blocked {
                 reason: "model is faulted or unavailable".into(),
@@ -3541,6 +3557,24 @@ impl Artifact {
             }
         } else {
             ReadinessConclusion::Ready
+        };
+        let path_risk = match decision.error_report.full_horizon_path_risk {
+            Some(probability) => {
+                probability.validate()?;
+                if probability.lower < 0.0 || probability.upper > 1.0 {
+                    return Err("full-horizon path risk outside probability domain".into());
+                }
+                if probability.upper == 0.0 {
+                    ReadinessConclusion::Ready
+                } else {
+                    ReadinessConclusion::Unknown {
+                        reason: format!("physical mandate breach through fixed T/g has upper probability {}", probability.upper),
+                    }
+                }
+            }
+            None => ReadinessConclusion::Unknown {
+                reason: "same-policy physical mandate risk through fixed T/g is unidentified".into(),
+            },
         };
         let authorized = if observation_only {
             ReadinessConclusion::Unknown {
@@ -3627,6 +3661,7 @@ impl Artifact {
             belief,
             value,
             action,
+            path_risk,
             authorized,
         })
     }

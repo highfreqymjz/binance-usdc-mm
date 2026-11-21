@@ -15,7 +15,7 @@
 use super::*;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v38";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-residual-or-window-v39";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -401,7 +401,7 @@ fn finite_decision(
                 root.lower, root.upper, value.lower, value.upper
             ),
             format!(
-                "finite generator values rank model waits only. Live feedback interval, including flat reconciliation modes and stopped accrual through T/g: {live:?}. Continuous path risk remains Unknown"
+                "finite generator values rank model waits only. Live feedback interval, including flat reconciliation modes and stopped accrual through T/g: {live:?}. Full-horizon physical risk is reported separately when its invariant-resource proof is available"
             ),
             super::continuation_bound::flat_evidence(flat.as_ref()).into(),
             scope.evidence(),
@@ -410,6 +410,9 @@ fn finite_decision(
     if let Some(bound) = flat {
         error_report = error_report.with_safe_policy_upper(bound.value.upper)?;
     }
+    error_report.full_horizon_path_risk = super::continuation_bound::flat_path_risk_bound(
+        &policy, state, posterior, now_ns,
+    )?;
     let plan = scope.plan(information.mode, flow)?.clone();
     let hash = controller::fingerprint(&(
         ONLINE_POLICY_VERSION,
@@ -485,7 +488,7 @@ fn structural_wait_decision(
         return Err("structural wait review does not advance physical time".into());
     }
     let value = 0.5 * bound.value.lower + 0.5 * bound.value.upper;
-    let error_report = qvi::DecisionErrorReport::from_bounds(
+    let mut error_report = qvi::DecisionErrorReport::from_bounds(
         qvi::DecisionContinuation::JointStructuralPolicy,
         vec![qvi::DecisionCandidateBound {
             key: flow.clone(),
@@ -499,11 +502,14 @@ fn structural_wait_decision(
             format!("diagnostic sparse graph exhausted its capacity before a usable root decision was available ({reason})"),
             "the compute-exhaustion policy selects the concrete command-free release baseline and reviews on the live scheduler; the structural interval covers future admitted flow switches, flat reconciliation modes and stopped accrual through fixed T/g".into(),
             super::continuation_bound::flat_evidence(Some(&bound)).into(),
-            "unsearched intervention values, the full lawful-action optimum and same-policy full-horizon path risk remain Unknown".into(),
+            "unsearched intervention values, the full lawful-action optimum remain Unknown. Full-horizon physical risk requires its separate invariant-resource proof".into(),
             policy.scope.evidence(),
         ],
     )?
     .with_safe_policy_upper(bound.value.upper)?;
+    error_report.full_horizon_path_risk = super::continuation_bound::flat_path_risk_bound(
+        &policy.exit(), state, rooted, now_ns,
+    )?;
     let plan = binding.plan.clone();
     let choice = qvi::Choice::Wait(flow.clone());
     let hash = controller::fingerprint(&(
@@ -847,6 +853,16 @@ pub(super) fn decision(
     )?;
     if let Some(bound) = flat {
         error_report = error_report.with_safe_policy_upper(bound.value.upper)?;
+    }
+    if matches!(choice, qvi::Choice::Wait(_))
+        && plan.commands.is_empty()
+        && information.mode == rooted.known_mode
+        && information.coordinates == rooted.known_coordinates
+        && rooted.known_coordinates == posterior.known_coordinates
+    {
+        error_report.full_horizon_path_risk = super::continuation_bound::flat_path_risk_bound(
+            &policy.exit(), state, &rooted, now_ns,
+        )?;
     }
     let hash = controller::fingerprint(&(hash, &error_report))?;
     Ok((

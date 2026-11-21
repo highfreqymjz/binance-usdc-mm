@@ -108,6 +108,7 @@ pub(super) struct FlatFlowEnvelope {
     /// defined after any observation, even before the scheduler can react.
     pub(super) covers_live_wait: bool,
     uses_filtered_measure: bool,
+    pub(super) wealth_is_pathwise_constant: bool,
 }
 
 pub(super) fn flat_evidence(envelope: Option<&FlatFlowEnvelope>) -> &'static str {
@@ -269,6 +270,7 @@ fn flat_flow_envelope(
     // Include a stopped/no-accrual interval conservatively.
     let mut rates = Interval::point(0.0);
     let mut bounded_rewards = true;
+    let mut wealth_is_pathwise_constant = true;
     let mut work = vec![state.known_mode];
     work.extend(state.branches.iter().map(|branch| branch.state.mode));
     if matches!(class, PolicyClass::NoNewRisk) {
@@ -322,6 +324,7 @@ fn flat_flow_envelope(
             return Ok(None);
         }
         for flow in &spec.flows {
+            wealth_is_pathwise_constant &= pathwise_zero_wealth(flow, &points, &axes)?;
             for hidden in 0..kernel.model.hidden_states {
                 if let Some(row) = flow_reward_rate(flow, hidden, &points, &axes)? {
                     rates.lower = rates.lower.min(row.lower);
@@ -370,5 +373,141 @@ fn flat_flow_envelope(
         value,
         covers_live_wait,
         uses_filtered_measure: filtered_support.is_some(),
+        wealth_is_pathwise_constant,
     }))
+}
+
+/// Zero expected drift alone cannot establish pathwise wealth invariance.
+/// Check every continuous and jump reward separately over all coordinates.
+fn pathwise_zero_wealth(flow: &FlowSpec, points: &[Interval], axes: &[usize]) -> Result<bool> {
+    let rewards = flow
+        .wealth_rate
+        .iter()
+        .chain(flow.hidden_wealth.iter().flatten())
+        .chain(
+            flow.observations
+                .iter()
+                .flat_map(|mark| mark.wealth.iter().flatten()),
+        )
+        .chain(
+            flow.scheduled
+                .iter()
+                .flat_map(|schedule| &schedule.observations)
+                .flat_map(|mark| mark.wealth.iter().flatten()),
+        );
+    for reward in rewards {
+        if !matches!(reward.enclose_with_unbounded_axes(points, axes)?,
+            FieldEnclosure::Known(value) if value == Interval::point(0.0))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Full-horizon union of all physical mandate breaches for the actual
+/// command-free feedback class. Its flow menu, reconciliation modes, stopped
+/// accrual and terminal policy are the same ones used by the live value bound.
+/// This requires invariant physical resources, independently of expected PnL.
+/// Unknown history cannot acquire a clear prefix from a flat account snapshot.
+pub(super) fn flat_path_risk_bound(
+    policy: &JointExitPolicy<'_>,
+    core: &EngineState,
+    state: &JointPosterior,
+    now_ns: u64,
+) -> Result<Option<Interval>> {
+    use crate::risk::PathRiskStatus;
+    if !core_has_no_exit_targets(core, now_ns) {
+        return Ok(None);
+    }
+    let Some(contract) = &policy.kernel.law.path_risk else {
+        return Ok(None);
+    };
+    // With q = 0 and no financial leg, the isolated margin buffer is
+    // constant, as are wealth, zero holding age and accumulated exposure.
+    if contract.isolated_margin.is_none() {
+        return Ok(None);
+    }
+    let branch_risk = |branch: &super::super::belief_qvi::JointBranch| -> Result<Option<Interval>> {
+        let Some(risk) = &branch.path_risk else {
+            return Ok(None);
+        };
+        risk.validate(contract)?;
+        if risk.at_seconds != state.time || risk.quantity_atoms != 0 {
+            return Ok(None);
+        }
+        Ok(match risk.status() {
+            PathRiskStatus::Clear => Some(Interval::point(0.0)),
+            PathRiskStatus::Hit => Some(Interval::point(1.0)),
+            PathRiskStatus::Unknown => None,
+        })
+    };
+    if core.check_joint_support_for_control().is_ok() {
+        let Some(envelope) = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, None)?
+        else {
+            return Ok(None);
+        };
+        if !envelope.covers_live_wait || !envelope.wealth_is_pathwise_constant {
+            return Ok(None);
+        }
+        let mut mass = Interval::point(0.0);
+        let mut event = mass;
+        for branch in &state.branches {
+            if branch.mass == 0.0 {
+                continue;
+            }
+            let Some(probability) = branch_risk(branch)? else {
+                return Ok(None);
+            };
+            let weight = Interval::point(branch.mass);
+            mass = mass.add(weight)?;
+            event = event.add(weight.mul(probability)?)?;
+        }
+        if mass.lower <= 0.0 {
+            return Ok(None);
+        }
+        let probability = event.div_positive(mass)?;
+        return Ok(Some(Interval {
+            lower: probability.lower.max(0.0),
+            upper: probability.upper.min(1.0),
+        }));
+    }
+    let Some(record) = &core.continuous_likelihood else {
+        return Ok(None);
+    };
+    let error = &record.operator_error;
+    let Some(proof) = &error.filtered_fsp else {
+        return Ok(None);
+    };
+    if record.time != state.time
+        || error.kernel_version.as_deref() != Some(policy.kernel.version()?.as_str())
+        || proof.continuation_anchor.as_deref()
+            != Some(super::controller::fingerprint(state)?.as_str())
+    {
+        return Ok(None);
+    }
+    error.validate()?;
+    let mut support = state.clone();
+    support.branches = proof
+        .retained
+        .iter()
+        .filter(|cell| cell.mass.upper > 0.0)
+        .cloned()
+        .map(|cell| cell.into_branch(1.0, state.time))
+        .collect::<Vec<_>>()
+        .into();
+    if support.branches.is_empty() {
+        return Ok(None);
+    }
+    let Some(envelope) = flat_flow_envelope(policy, state, PolicyClass::NoNewRisk, Some(&support))?
+    else {
+        return Ok(None);
+    };
+    if !envelope.covers_live_wait || !envelope.wealth_is_pathwise_constant {
+        return Ok(None);
+    }
+    // Omitted paths may have pending claims or nonflat resources. The
+    // conditional integrator charges their entire mass once as possible hits.
+    proof
+        .conditional_path_risk_bound(|cell| branch_risk(&cell.clone().into_branch(1.0, state.time)))
 }
