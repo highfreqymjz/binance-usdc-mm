@@ -1654,158 +1654,23 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
     let prices = |side| {
         g.post_offsets
             .iter()
-            .map(|offset| Price {
+            .map(move |offset| Price {
                 axis: g.best_price_axis(side),
                 offset_ticks: i64::from(side) * offset,
             })
-            .collect::<Vec<_>>()
     };
-    let mut plans = Vec::new();
-    let mut quote_cancels = Vec::new();
-    let mut all_cancels = Vec::new();
-    for side in [1, -1] {
-        let orders = live(mode, side);
-        for (rank, (_, state)) in orders.iter().enumerate() {
-            let SideState::Order {
-                filled_lots,
-                pending: OrderPending::Resting,
-                reduce_only,
-                ..
-            } = state
-            else {
-                continue;
-            };
-            let slot = Slot { side, index: rank };
-            let cancel = cmd(TemplateAction::Cancel { slot: slot.clone() });
-            all_cancels.push(cancel.clone());
-            let mut choices = vec![vec![cancel.clone()]];
-            if !reduce_only {
-                quote_cancels.push(cancel.clone());
-                for lots in g.maker_lots() {
-                    for price in prices(side) {
-                        if *lots > *filled_lots {
-                            choices.push(vec![cmd(TemplateAction::Amend {
-                                slot: slot.clone(),
-                                price: price.clone(),
-                                total_lots: *lots,
-                            })]);
-                        }
-                        let mut post = cmd(TemplateAction::Post {
-                            side,
-                            price: price.clone(),
-                            lots: *lots,
-                        });
-                        post.after_ack = vec![0];
-                        choices.push(vec![cancel.clone(), post]);
-                        if orders.len() < g.levels {
-                            choices.push(vec![
-                                cmd(TemplateAction::Post {
-                                    side,
-                                    price,
-                                    lots: *lots,
-                                }),
-                                cancel.clone(),
-                            ]);
-                        }
-                    }
-                }
-                // A replacement can change side. The cancellation and new
-                // passive order share a genuine acknowledgement dependency;
-                // the existing catalog transports it as a waiting command.
-                for lots in g.maker_lots() {
-                    for price in prices(-side) {
-                        let mut opposite = cmd(TemplateAction::Post {
-                            side: -side,
-                            price,
-                            lots: *lots,
-                        });
-                        if live(mode, -side).len() < g.levels {
-                            choices.push(vec![opposite.clone(), cancel.clone()]);
-                        }
-                        opposite.after_ack = vec![0];
-                        choices.push(vec![cancel.clone(), opposite]);
-                    }
-                }
-                for lots in g.maker_lots() {
-                    if *lots > *filled_lots {
-                        choices.push(vec![cmd(TemplateAction::Amend {
-                            slot: slot.clone(),
-                            price: Price {
-                                axis: g.price_axis(side, rank),
-                                offset_ticks: 0,
-                            },
-                            total_lots: *lots,
-                        })]);
-                    }
-                }
-            }
-            // Protective IOC can be queued behind this actual cancellation
-            // even when all current slots are occupied. Its outcome law still
-            // comes exclusively from identified ReduceScope entries.
-            if let Some(reduce) = &joint.reduce {
-                for scope in reduce
-                    .scopes
-                    .iter()
-                    .filter(|scope| scope.inventory_lots == mode.inventory_lots)
-                {
-                    let mut reduce_command = cmd(TemplateAction::Reduce {
-                        side: scope.side,
-                        lots: scope.order_lots,
-                        price: Price {
-                            axis: g.best_price_axis(scope.side),
-                            offset_ticks: i64::from(scope.side) * g.reduce_cross_ticks,
-                        },
-                    });
-                    reduce_command.after_ack = vec![0];
-                    choices.push(vec![cancel.clone(), reduce_command]);
-                }
-            }
-            plans.extend(choices);
-        }
-        if orders.len() < g.levels {
-            // One post always takes the next actual rank on its side.
-            for lots in g.maker_lots() {
-                for price in prices(side) {
-                    plans.push(vec![cmd(TemplateAction::Post {
-                        side,
-                        price,
-                        lots: *lots,
-                    })]);
-                }
-            }
-            if let Some(reduce) = &joint.reduce {
-                for scope in reduce.scopes.iter().filter(|scope| {
-                    scope.inventory_lots == mode.inventory_lots && scope.side == side
-                }) {
-                    plans.push(vec![cmd(TemplateAction::Reduce {
-                        side,
-                        lots: scope.order_lots,
-                        price: Price {
-                            axis: g.best_price_axis(side),
-                            offset_ticks: i64::from(side) * g.reduce_cross_ticks,
-                        },
-                    })]);
-                }
-            }
-        }
-    }
-    // Fixed g uses the largest executable passive cancellation prefix. Also
-    // retain the corresponding prefix including resting reduce-only orders.
-    for mut cancels in [quote_cancels, all_cancels] {
-        cancels.truncate(available);
-        if cancels.len() > 1 {
-            plans.push(cancels);
-        }
-    }
     // Each candidate carries its actual dispatch order and explicit ACK
     // dependencies. Independent command activation and receipt races remain
     // on the physical graph, including every member of a cancel bundle.
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for commands in plans.into_iter().filter(|commands| commands.len() <= available) {
+    let mut add_plan = |commands: Vec<TemplateCommand>| -> Result<()> {
+        if commands.len() > available {
+            return Ok(());
+        }
         let key = fingerprint(&commands)?;
         if !seen.insert(key.clone()) {
-            continue;
+            return Ok(());
         }
         let state = match catalog.after(mode, &commands) {
             Ok(state) => state,
@@ -1814,7 +1679,7 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                     || error.contains("beyond the execution catalog inventory")
                     || error.contains("combined same-side orders") =>
             {
-                continue;
+                return Ok(());
             }
             Err(error) => return Err(error),
         };
@@ -1859,7 +1724,142 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             },
             joint.options.maximum_actions,
             "joint action",
-        )?;
+        )
+    };
+    let mut quote_cancels = Vec::new();
+    let mut all_cancels = Vec::new();
+    for side in [1, -1] {
+        let orders = live(mode, side);
+        for (rank, (_, state)) in orders.iter().enumerate() {
+            let SideState::Order {
+                filled_lots,
+                pending: OrderPending::Resting,
+                reduce_only,
+                ..
+            } = state
+            else {
+                continue;
+            };
+            let slot = Slot { side, index: rank };
+            let cancel = cmd(TemplateAction::Cancel { slot: slot.clone() });
+            all_cancels.push(cancel.clone());
+            add_plan(vec![cancel.clone()])?;
+            if !reduce_only {
+                quote_cancels.push(cancel.clone());
+                for lots in g.maker_lots() {
+                    for price in prices(side) {
+                        if *lots > *filled_lots {
+                            add_plan(vec![cmd(TemplateAction::Amend {
+                                slot: slot.clone(),
+                                price: price.clone(),
+                                total_lots: *lots,
+                            })])?;
+                        }
+                        let mut post = cmd(TemplateAction::Post {
+                            side,
+                            price: price.clone(),
+                            lots: *lots,
+                        });
+                        post.after_ack = vec![0];
+                        add_plan(vec![cancel.clone(), post])?;
+                        if orders.len() < g.levels {
+                            add_plan(vec![
+                                cmd(TemplateAction::Post {
+                                    side,
+                                    price,
+                                    lots: *lots,
+                                }),
+                                cancel.clone(),
+                            ])?;
+                        }
+                    }
+                }
+                // A replacement can change side. The cancellation and new
+                // passive order share a genuine acknowledgement dependency;
+                // the existing catalog transports it as a waiting command.
+                for lots in g.maker_lots() {
+                    for price in prices(-side) {
+                        let mut opposite = cmd(TemplateAction::Post {
+                            side: -side,
+                            price,
+                            lots: *lots,
+                        });
+                        if live(mode, -side).len() < g.levels {
+                            add_plan(vec![opposite.clone(), cancel.clone()])?;
+                        }
+                        opposite.after_ack = vec![0];
+                        add_plan(vec![cancel.clone(), opposite])?;
+                    }
+                }
+                for lots in g.maker_lots() {
+                    if *lots > *filled_lots {
+                        add_plan(vec![cmd(TemplateAction::Amend {
+                            slot: slot.clone(),
+                            price: Price {
+                                axis: g.price_axis(side, rank),
+                                offset_ticks: 0,
+                            },
+                            total_lots: *lots,
+                        })])?;
+                    }
+                }
+            }
+            // Protective IOC can be queued behind this actual cancellation
+            // even when all current slots are occupied. Its outcome law still
+            // comes exclusively from identified ReduceScope entries.
+            if let Some(reduce) = &joint.reduce {
+                for scope in reduce
+                    .scopes
+                    .iter()
+                    .filter(|scope| scope.inventory_lots == mode.inventory_lots)
+                {
+                    let mut reduce_command = cmd(TemplateAction::Reduce {
+                        side: scope.side,
+                        lots: scope.order_lots,
+                        price: Price {
+                            axis: g.best_price_axis(scope.side),
+                            offset_ticks: i64::from(scope.side) * g.reduce_cross_ticks,
+                        },
+                    });
+                    reduce_command.after_ack = vec![0];
+                    add_plan(vec![cancel.clone(), reduce_command])?;
+                }
+            }
+        }
+        if orders.len() < g.levels {
+            // One post always takes the next actual rank on its side.
+            for lots in g.maker_lots() {
+                for price in prices(side) {
+                    add_plan(vec![cmd(TemplateAction::Post {
+                        side,
+                        price,
+                        lots: *lots,
+                    })])?;
+                }
+            }
+            if let Some(reduce) = &joint.reduce {
+                for scope in reduce.scopes.iter().filter(|scope| {
+                    scope.inventory_lots == mode.inventory_lots && scope.side == side
+                }) {
+                    add_plan(vec![cmd(TemplateAction::Reduce {
+                        side,
+                        lots: scope.order_lots,
+                        price: Price {
+                            axis: g.best_price_axis(side),
+                            offset_ticks: i64::from(side) * g.reduce_cross_ticks,
+                        },
+                    })])?;
+                }
+            }
+        }
+    }
+    // Fixed g uses the largest executable passive cancellation prefix. Also
+    // retain the corresponding prefix including resting reduce-only orders.
+    for mut cancels in [quote_cancels, all_cancels] {
+        cancels.truncate(available);
+        if cancels.len() > 1 {
+            add_plan(cancels)?;
+        }
     }
     Ok(out)
 }
