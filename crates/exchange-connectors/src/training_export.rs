@@ -705,13 +705,26 @@ impl Assembler {
             return Ok(());
         }
         self.spec.support.check(state)?;
-        let received = delivered(
+        // The state is the one the kernel committed, at its own clock. A live
+        // batch is applied after it was received, so the gates (usable book,
+        // freshness) are evaluated at the kernel clock; the record itself is
+        // dated at its receipt, the dataset's clock. In a replayed export the
+        // two are the same instant.
+        let clock_ns = batch.apply_ns.max(state.clock_ns);
+        let mut received = delivered(
             state,
             self.spec.time_origin_ns,
-            batch.apply_ns,
+            clock_ns,
             &self.spec.support,
             self.spec.maximum_market_age_ns,
         )?;
+        if clock_ns != batch.apply_ns {
+            received.received_ns = batch.apply_ns;
+            received.time = mm_core::joint::belief_qvi::model_time(
+                self.spec.time_origin_ns,
+                batch.apply_ns,
+            )?;
+        }
         let canonical_values = observed_values(&self.spec.features, state, &received)?;
         let initial_snapshot = InitialSnapshot {
             sampled_ns: batch.frame.receive_ns,
