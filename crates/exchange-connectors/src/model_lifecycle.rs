@@ -101,6 +101,13 @@ pub struct Policy {
     /// first the kernel's OOM killer takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_memory_bytes: Option<u64>,
+    /// A cgroup v2 directory the operator has prepared and delegated to the
+    /// service user (its `memory.max`, `cpu.max` and the like set as the
+    /// host allows). Given, the build process moves itself into it before
+    /// it reads its job, and refuses to build if it cannot: the limits are
+    /// then on resident memory and are the kernel's, not this program's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_cgroup: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -531,6 +538,10 @@ pub struct BuildOutcome {
     pub dataset_sha256: String,
 }
 
+/// How the service names the cgroup of `Policy::builder_cgroup` to the build
+/// process: the job itself is read only after the process has entered it.
+const BUILD_CGROUP_VARIABLE: &str = "MM_MODEL_BUILD_CGROUP";
+
 /// The build process (`model-build`): calibrates and builds a release from
 /// the job on `input` and stages it durably. The same calls, in the same
 /// order, as `release-plan`, `calibrate-release` and `build-release`;
@@ -542,6 +553,13 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     lower_priority();
     #[cfg(target_os = "linux")]
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    // Before anything is allocated for the job: a requested cgroup that
+    // cannot be entered is a refusal, never a build without its limits.
+    if let Some(cgroup) = std::env::var_os(BUILD_CGROUP_VARIABLE) {
+        let procs = Path::new(&cgroup).join("cgroup.procs");
+        std::fs::write(&procs, std::process::id().to_string())
+            .map_err(|e| format!("model build: cannot enter cgroup {}: {e}", procs.display()))?;
+    }
     let job: BuildJob =
         serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, input))
             .map_err(|e| format!("model build job: {e}"))?;
@@ -624,9 +642,13 @@ fn build_in_process(
         .arg("--symbol")
         .arg(&binding.contract.identity.instrument)
         .arg("model-build")
+        .env_remove(BUILD_CGROUP_VARIABLE)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if let Some(cgroup) = &job.policy.builder_cgroup {
+        command.env(BUILD_CGROUP_VARIABLE, cgroup);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
