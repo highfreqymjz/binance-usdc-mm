@@ -1,5 +1,5 @@
 //! Only typed ordinary-order execution events; unsupported events remain explicit errors.
-use crate::{Result, Units, atoms, wide_atoms};
+use crate::{Result, Units, atoms};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +15,8 @@ pub struct Execution {
     pub original_quantity: Option<i64>,
     pub status: Option<String>,
     pub fee: Option<i128>,
+    #[serde(default)]
+    pub fee_residual: i128,
     pub fee_asset: Option<String>,
     pub fee_raw: Option<String>,
     pub event_ms: u64,
@@ -104,10 +106,9 @@ pub fn execution_with_money_scale(
     } else {
         None
     };
-    let fee = match (&fee_asset, &fee_raw) {
-        (Some(asset), Some(raw)) if asset == fee_asset_expected => wide_atoms(raw, scale).ok(),
-        _ => None,
-    };
+    let (fee, fee_residual) = crate::fees::reported(
+        fee_raw.as_deref(), fee_asset.as_deref(), fee_asset_expected, scale,
+    );
     let status = if full {
         let s = text(o, "X")?;
         if ![
@@ -152,6 +153,7 @@ pub fn execution_with_money_scale(
         },
         status,
         fee,
+        fee_residual,
         fee_asset,
         fee_raw,
         event_ms: number(root, "E")?,

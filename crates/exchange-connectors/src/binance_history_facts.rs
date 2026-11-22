@@ -29,13 +29,9 @@ pub fn fills(
                 return Err("foreign historical trade".into());
             }
             let order_id = text(&row["orderId"])?;
-            let (fee, fee_residual) = if row["commissionAsset"].as_str()
-                == Some(&binding.contract.identity.settlement_currency)
-            {
-                crate::private::fee(&row["commission"], binding.contract.money_decimals)?
-            } else {
-                (None, 0)
-            };
+            let (fee, fee_residual) = crate::private::reported_fee(
+                &row["commission"], row["commissionAsset"].as_str(), binding,
+            );
             Fill {
                 external_id: text(&row["id"])?,
                 client_id: order_clients.get(&order_id).cloned(),

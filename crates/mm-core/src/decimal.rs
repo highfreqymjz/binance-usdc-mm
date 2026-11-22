@@ -106,7 +106,7 @@ pub fn rounded_atoms(s: &str, scale: u8) -> Result<(i128, i128)> {
     if scale > RESIDUAL_DECIMALS {
         return Err("money scale above residual scale".to_string());
     }
-    let fine = scaled_wide_nearest(s, RESIDUAL_DECIMALS)?;
+    let fine = scaled_wide(s, RESIDUAL_DECIMALS)?;
     let factor = 10i128.pow(u32::from(RESIDUAL_DECIMALS - scale));
     let (q, r) = (fine / factor, fine % factor);
     let atoms = if r.abs() * 2 >= factor {

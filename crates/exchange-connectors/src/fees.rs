@@ -40,3 +40,15 @@ pub fn check_schedule(schedule: &FeeSchedule, actual: (i64, i64)) -> Result<()> 
     }
     Ok(())
 }
+
+/// Reported signed commission in settlement atoms and its exact residual.
+/// Retain a fill with missing fees when the venue asset or precision cannot
+/// be booked in the bound settlement ledger. The original frame remains evidence.
+pub(crate) fn reported(amount: Option<&str>, asset: Option<&str>, settlement: &str, scale: u8) -> (Option<i128>, i128) {
+    if asset == Some(settlement)
+        && let Some((atoms, residual)) = amount.and_then(|s| mm_core::rounded_atoms(s, scale).ok())
+    {
+        return (Some(atoms), residual);
+    }
+    (None, 0)
+}

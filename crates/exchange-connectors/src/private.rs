@@ -65,15 +65,10 @@ pub(crate) fn text(v: &Value) -> Result<String> {
         _ => Err("missing private identifier".into()),
     }
 }
-/// A reported fee, rounded to money atoms with its exact residual (see
-/// `Fill::fee_residual`); `(None, 0)` when absent.
-pub(crate) fn fee(v: &Value, scale: u8) -> Result<(Option<i128>, i128)> {
-    if v.is_null() {
-        return Ok((None, 0));
-    }
-    let s = text(v)?;
-    let (atoms, residual) = mm_core::rounded_atoms(&s, scale)?;
-    Ok((Some(atoms), residual))
+pub(crate) fn reported_fee(amount: &Value, asset: Option<&str>, binding: &Binding) -> (Option<i128>, i128) {
+    let amount = text(amount).ok();
+    crate::fees::reported(amount.as_deref(), asset, &binding.contract.identity.settlement_currency,
+        binding.contract.money_decimals)
 }
 /// Documented Binance user-data events that carry no fill: recorded as
 /// evidence with no facts; `Session::private` decides what each one latches
@@ -136,12 +131,7 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
         });
         if o["x"] == "TRADE" {
             let currency = o["N"].as_str().map(str::to_owned);
-            let (fee_atoms, fee_residual) =
-                if currency.as_deref() == Some(&binding.contract.identity.settlement_currency) {
-                    fee(&o["n"], binding.contract.money_decimals)?
-                } else {
-                    (None, 0)
-                };
+            let (fee_atoms, fee_residual) = reported_fee(&o["n"], currency.as_deref(), binding);
             fills.push(Fill {
                 external_id: text(&o["t"])?,
                 client_id,
