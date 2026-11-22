@@ -37,6 +37,27 @@ fn wallet_money(v: &Value, scale: u8) -> Result<(i128, i128)> {
     let (atoms, residual) = mm_core::rounded_atoms(&money_text(v)?, scale)?;
     Ok((atoms, i128::from(residual != 0)))
 }
+
+/// A corroborating ORDER delta is not a health grant. Reject partial or
+/// unrelated balances/positions rather than treating omitted rows as zero.
+pub(crate) fn corroborates_fill(binding: &Binding, state: &mm_core::engine::State, packet: &Value) -> Result<bool> {
+    let c = &binding.contract;
+    let account = &packet["a"];
+    let (Some(balances), Some(positions)) = (account["B"].as_array(), account["P"].as_array()) else { return Ok(false) };
+    let ([b], [p]) = (balances.as_slice(), positions.as_slice()) else { return Ok(false) };
+    if account["m"] != "ORDER" || b["a"] != c.identity.settlement_currency
+        || p["s"] != c.identity.instrument || p["ps"] != "BOTH" || p["mt"] != "isolated"
+        || mm_core::nearest_atoms(&money_text(&b["bc"] )?, 18)? != 0
+        || state.health.is_some() || !state.position_confirmed || state.ledger.missing_fees() != 0
+    { return Ok(false); }
+    let quantity = crate::decimal(&p["pa"], c.units().quantity_decimals)?;
+    if quantity != state.ledger.position { return Ok(false); }
+    let (wallet, wt) = wallet_money(&b["wb"], c.money_decimals)?;
+    let (entry, et) = entry_notional(binding, quantity, &p["ep"])?;
+    Ok(wallet >= 0 && wallet.checked_sub(entry).zip(wt.checked_add(et)).is_some_and(|(cash, tolerance)| {
+        mm_core::recovery::equivalent_cash_agrees(state, c.money_decimals, cash, tolerance)
+    }))
+}
 /// An equity or free-margin amount rounded down to the atom when finer, so
 /// the resources the risk checks see are never overstated.
 fn resource_money(v: &Value, scale: u8) -> Result<i128> {

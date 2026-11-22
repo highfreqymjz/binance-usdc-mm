@@ -612,6 +612,7 @@ pub(crate) fn write_fits(
 const WRITE_PERMITTED: u8 = 0;
 const WRITE_REVOKED: u8 = 1;
 const WRITE_STARTED: u8 = 2;
+const WRITE_PAUSED: u8 = 3;
 
 pub struct AsyncDispatch {
     id: u64,
@@ -619,6 +620,8 @@ pub struct AsyncDispatch {
     accounting_time: TimeRange,
     maximum_response_bytes: usize,
     handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    worker: std::thread::Thread,
+    deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     receiver: std::sync::mpsc::Receiver<Result<Response>>,
     finished: bool,
     timeout_ns: u64,
@@ -636,6 +639,7 @@ impl AsyncDispatch {
         clock: &mut C,
         authority_path: std::path::PathBuf,
         watchdog: Option<crate::watchdog::Readiness>,
+        paused: bool,
     ) -> Result<Self> {
         #[cfg(feature = "live-orders")]
         {
@@ -649,6 +653,7 @@ impl AsyncDispatch {
                 clock,
                 authority_path,
                 watchdog,
+                paused,
             )
         }
         #[cfg(not(feature = "live-orders"))]
@@ -663,6 +668,7 @@ impl AsyncDispatch {
                 clock,
                 authority_path,
                 watchdog,
+                paused,
             );
             Err("live order transport is disabled in this build".into())
         }
@@ -680,6 +686,7 @@ impl AsyncDispatch {
         clock: &mut C,
         authority_path: std::path::PathBuf,
         watchdog: Option<crate::watchdog::Readiness>,
+        paused: bool,
     ) -> Result<Self> {
         binding.check_state(engine.state())?;
         if client.venue != binding.venue || client.environment != binding.environment {
@@ -771,19 +778,32 @@ impl AsyncDispatch {
         let maximum_admission_ns = options.maximum_admission_ns;
         let maximum_response_bytes = options.maximum_response_bytes;
         let timestamp_ms = options.timestamp_ms;
-        let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(WRITE_PERMITTED));
+        let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(if paused { WRITE_PAUSED } else { WRITE_PERMITTED }));
         let worker_handoff = handoff.clone();
+        let live_deadline = std::sync::Arc::new(std::sync::Mutex::new(deadline));
+        let worker_deadline = live_deadline.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
             .name("order-write".into())
             .spawn(move || {
-                let result = (|| {
+                let result = (|| loop {
+                    use std::sync::atomic::Ordering;
                     let after = worker_clock.now_ns()?;
                     if after < before
                         || after.saturating_sub(before) > maximum_admission_ns
                         || after.checked_add(timeout_ns).is_none_or(|t| t >= deadline)
                     {
                         return Err("asynchronous write permit expired".into());
+                    }
+                    match worker_handoff.load(Ordering::Acquire) {
+                        WRITE_PAUSED => {
+                            // Never wait holding the authority lease. An unpark
+                            // racing this park leaves a token for it.
+                            std::thread::park_timeout(completion_deadline.saturating_duration_since(std::time::Instant::now()));
+                            continue;
+                        }
+                        WRITE_PERMITTED => (),
+                        _ => return Err("asynchronous write revoked".into()),
                     }
                     let authority =
                         Authority::open(&authority_path, maximum_response_bytes.max(4096))?;
@@ -800,13 +820,16 @@ impl AsyncDispatch {
                     // Reading authority/readiness can itself stall. Refresh both
                     // clocks after that IO, then only the atomic socket handoff
                     // remains. The same authority guard is still held.
+                    // Serialize the final clock/permit check with the reactor's
+                    // pause. Never hold this lock over a venue request.
+                    let limit = worker_deadline.lock().map_err(|_| "dispatch gate poisoned")?;
                     let final_now = worker_clock.now_ns()?;
                     let final_sample = worker_clock.fencing_sample()?;
                     if final_now < before
                         || final_now.saturating_sub(before) > maximum_admission_ns
                         || final_now
                             .checked_add(timeout_ns)
-                            .is_none_or(|t| t >= deadline)
+                            .is_none_or(|t| t >= *limit)
                         || final_sample.epoch != guard.lease.epoch
                         || final_sample.lower_ns < sample.lower_ns
                         || final_sample
@@ -818,19 +841,21 @@ impl AsyncDispatch {
                     }
                     // The successful state transition is the start of the
                     // socket attempt. Cancellation cannot win afterward.
-                    send_if_permitted(&worker_handoff, || {
-                        client.request(
+                    match worker_handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => { drop(limit); return client.request(
                             &wire.method,
                             &wire.path,
                             &wire.parameters,
                             Some(&credentials),
                             timestamp_ms,
-                        )
-                    })
+                        ); }
+                        Err(WRITE_PAUSED) => continue,
+                        Err(_) => return Err("asynchronous write revoked".into()),
+                    }
                 })();
                 let _ = sender.send(result);
             });
-        if spawned.is_err() {
+        let Ok(worker) = spawned else {
             // `spawn` returns an error only when the closure was not started,
             // so there is no socket attempt to reconcile. Persist that exact
             // local no-send fact before surfacing the infrastructure failure.
@@ -839,13 +864,15 @@ impl AsyncDispatch {
                 "not-sent: order worker could not start".into(),
             )))?;
             return Err("order worker could not start; command durably recorded not-sent".into());
-        }
+        };
         Ok(Self {
             id,
             binding: binding.clone(),
             accounting_time: options.accounting_time,
             maximum_response_bytes,
             handoff,
+            worker: worker.thread().clone(),
+            deadline: live_deadline,
             receiver,
             finished: false,
             timeout_ns,
@@ -856,7 +883,18 @@ impl AsyncDispatch {
     /// The write has not been handed to its socket and has not been
     /// revoked: a check may still stop it.
     pub fn unsent(&self) -> bool {
-        !self.finished && self.handoff.load(std::sync::atomic::Ordering::Acquire) == WRITE_PERMITTED
+        !self.finished && matches!(self.handoff.load(std::sync::atomic::Ordering::Acquire), WRITE_PERMITTED | WRITE_PAUSED)
+    }
+    pub(crate) fn pause(&self) {
+        use std::sync::atomic::Ordering;
+        let _gate = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.handoff.compare_exchange(WRITE_PERMITTED, WRITE_PAUSED, Ordering::AcqRel, Ordering::Acquire);
+    }
+    pub(crate) fn resume(&self) {
+        use std::sync::atomic::Ordering;
+        if self.handoff.compare_exchange(WRITE_PAUSED, WRITE_PERMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.worker.unpark();
+        }
     }
     /// Whether the write, still unsent, may go on `state` at `now_ns`: the
     /// checks of its admission (`State::attempt_still_admissible`) and a
@@ -864,23 +902,23 @@ impl AsyncDispatch {
     pub fn recheck(&self, state: &mm_core::engine::State, now_ns: u64) -> Result<()> {
         state.attempt_still_admissible(self.id, now_ns)?;
         let deadline = write_deadline(state, self.id)?;
+        let mut limit = self.deadline.lock().map_err(|_| "dispatch gate poisoned")?;
+        *limit = (*limit).min(deadline);
         if now_ns
             .checked_add(self.timeout_ns)
-            .is_none_or(|t| t >= deadline)
+            .is_none_or(|t| t >= *limit)
         {
             return Err(WRITE_NOT_COVERED.into());
         }
         Ok(())
     }
     pub fn cancel_unsent(&self) -> bool {
-        self.handoff
-            .compare_exchange(
-                WRITE_PERMITTED,
-                WRITE_REVOKED,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
+        use std::sync::atomic::Ordering;
+        let revoked = self.handoff.try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            matches!(s, WRITE_PAUSED | WRITE_PERMITTED).then_some(WRITE_REVOKED)
+        }).is_ok();
+        if revoked { self.worker.unpark(); }
+        revoked
     }
     pub fn is_finished(&self) -> bool {
         self.finished
@@ -990,24 +1028,4 @@ impl Drop for AsyncDispatch {
     fn drop(&mut self) {
         self.cancel_unsent();
     }
-}
-
-#[cfg(feature = "live-orders")]
-fn send_if_permitted<T>(
-    handoff: &std::sync::atomic::AtomicU8,
-    send: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    use std::sync::atomic::Ordering;
-    if handoff
-        .compare_exchange(
-            WRITE_PERMITTED,
-            WRITE_STARTED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return Err("asynchronous write permit revoked before send".into());
-    }
-    send()
 }

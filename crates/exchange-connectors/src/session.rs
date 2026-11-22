@@ -34,6 +34,8 @@ pub struct Session {
     last_private_connection: Option<u32>,
     market: MarketAdapter,
     fills: FillRegistry,
+    #[serde(skip)]
+    last_managed_trade_ms: Option<u64>,
     #[serde(default)]
     model: Option<ModelIngress>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
@@ -461,6 +463,7 @@ impl Session {
             last_private_connection: None,
             market,
             fills: FillRegistry::default(),
+            last_managed_trade_ms: None,
             model: None,
             decision_shadow: false,
             shadow_evaluations: RefCell::new(Vec::new()),
@@ -1807,13 +1810,28 @@ impl Session {
         let mut next = self.clone();
         let (facts, external) = next.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = v["e"].as_str();
-        let requires_account_refresh = external > 0
-            || !evidence.orders.is_empty()
+        let paired_account = event == Some("ACCOUNT_UPDATE")
+            && v["T"].as_u64().is_some_and(|t| Some(t) == next.last_managed_trade_ms)
+            && crate::binance_account::corroborates_fill(&self.binding, engine.state(), v).unwrap_or(false);
+        next.last_managed_trade_ms = evidence.fills.first()
+            .filter(|f| external == 0 && f.fee.is_some() && evidence.fills.len() == 1)
+            .map(|f| f.event_ms);
+        // The fill classifier cannot see an external resting order before its
+        // first execution. A namespace match alone is not proof of ownership.
+        let unknown_order = evidence.orders.iter().any(|order| {
+            order.client_id.as_deref()
+                .and_then(|client| self.binding.order_id(client).ok())
+                .is_none_or(|id| !engine.state().orders.contains_key(&id))
+        });
+        let requires_account_refresh = external > 0 || unknown_order
+            // Fully identified managed-order updates are applied through the
+            // same frame and do not require a full account read. A removal
+            // carries no quantities or executions, so recovery must verify it.
             || !evidence.removed.is_empty()
             || matches!(
                 event,
-                Some("ACCOUNT_UPDATE" | "MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
-            );
+                Some("MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
+            ) || (event == Some("ACCOUNT_UPDATE") && !paired_account);
         // Commit the risk lock before this private frame can advance the
         // model. Otherwise a stale account health snapshot could authorize a
         // decision in between observing the event and applying its halt.
@@ -1916,6 +1934,7 @@ impl Session {
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         self.binding.bind_engine(engine)?;
         if private {
+            self.last_managed_trade_ms = None;
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),
             })?;

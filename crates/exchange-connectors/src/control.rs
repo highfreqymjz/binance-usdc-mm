@@ -54,10 +54,10 @@ impl Server {
             maximum_bytes,
         })
     }
-    pub fn poll(&self, engine: &mut Engine, session: &mut Session, now_ns: u64) -> Result<bool> {
+    pub fn poll(&self, engine: &mut Engine, session: &mut Session, now_ns: u64, before_mutation: impl FnOnce()) -> Result<()> {
         let (mut stream, _) = match self.listener.accept() {
             Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
         stream
@@ -104,6 +104,9 @@ impl Server {
                     "production control permits status, trip and model replacement only".into(),
                 );
             }
+            if !matches!(request, Request::Status) {
+                before_mutation();
+            }
             apply(request, engine, session, now_ns)
         })();
         let value = match response {
@@ -114,7 +117,7 @@ impl Server {
         bytes.push(b'\n');
         // A disconnected local client cannot invalidate successfully committed facts.
         let _ = stream.write_all(&bytes);
-        Ok(true)
+        Ok(())
     }
 }
 impl Drop for Server {
