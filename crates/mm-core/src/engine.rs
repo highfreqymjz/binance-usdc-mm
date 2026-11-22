@@ -6021,7 +6021,13 @@ impl Refilter {
 
     pub fn accept_scored(&mut self, result: ScoredPosterior, cut: u64, mut context: State) -> Result<()> {
         if result.sequence != cut || result.artifact != self.artifact_hash()? || result.score_after != self.score_after
-            || result.base.0 == 0 || result.base.0 > cut || result.evidence_records > cut
+            || result.base.0 == 0 || result.base.0 > cut || result.evidence_records > cut.saturating_sub(result.base.0)
+            || result.sources.core_sequence > context.sequence
+            || result.time > self.artifact.model_time(context.clock_ns)?
+            || result.batch_time.is_some_and(|t| !t.is_finite() || t < 0.0 || t > result.time)
+            || !self.artifact.model.modes.get(result.information.mode).is_some_and(|mode| {
+                mode.flows.iter().any(|flow| flow.id == result.flow)
+            })
             || result.scores.0 > cut.saturating_sub(self.score_after)
             || !result.scores.1.is_finite() || !result.scores.2.is_finite()
             || result.joint.time != result.time || result.sources.source_sequences != context.source_sequences
@@ -6037,7 +6043,9 @@ impl Refilter {
         let budgets = &self.artifact.model.risk_budgets;
         if result.resources.len() != budgets.len() || context.continuous_resources.len() != budgets.len()
             || budgets.iter().zip(&result.resources).zip(&context.continuous_resources).any(|((budget, resource), ceiling)| {
-                !resource.is_finite() || *resource < budget.minimum || resource > ceiling
+                !resource.is_finite() || !ceiling.is_finite() || *resource < budget.minimum
+                        || *resource > budget.maximum || resource > ceiling
+                        || projected.coordinates.get(budget.axis) != Some(resource)
             }) {
             return Err("scored posterior exceeds available risk resources".into());
         }
