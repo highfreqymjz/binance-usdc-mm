@@ -1285,11 +1285,12 @@ pub(crate) fn advance_from_hashed<'p>(
             Ok(())
         };
         match position {
-            None => Engine::inspect_history_through_hashed(
+            None => Engine::inspect_history_through_position(
                 wal,
                 maximum_record_bytes,
                 cut,
                 chain_hash,
+                &mut wal_position,
                 &mut record,
             )?,
             Some((state, sequence, hash)) => {

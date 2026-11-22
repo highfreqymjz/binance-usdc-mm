@@ -319,11 +319,12 @@ impl LearnerState {
             }
             Arc::new(state)
         } else {
-            Arc::new(Engine::inspect_history_through_hashed(
+            Arc::new(Engine::inspect_history_through_position(
                 &config.core_wal,
                 config.maximum_record_bytes,
                 cut.sequence,
                 hash,
+                &mut self.wal_position,
                 &mut visit,
             )?)
         };

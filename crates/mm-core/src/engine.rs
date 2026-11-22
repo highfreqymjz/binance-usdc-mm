@@ -8248,7 +8248,7 @@ impl Engine {
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_to(path, max_record, policy, None, |s, _, b, e, a| visit(s, b, e, a))
+        Self::inspect_history_to(path, max_record, policy, None, &mut None, |s, _, b, e, a| visit(s, b, e, a))
     }
     /// Inspect the same Core event path through an exact durable chain cut.
     /// The cutoff record is validated and applied, but no subsequent frame is
@@ -8270,6 +8270,14 @@ impl Engine {
     pub fn inspect_history_through_hashed<F>(path: &Path, max_record: usize, sequence: u64, chain_hash: [u8; 32], visit: F) -> Result<State>
     where F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
+        Self::inspect_history_through_position(path, max_record, sequence, chain_hash, &mut None, visit)
+    }
+    /// Capture the physical position of the verified cutoff on the initial pass.
+    pub fn inspect_history_through_position<F>(path: &Path, max_record: usize, sequence: u64,
+        chain_hash: [u8; 32], position: &mut Option<crate::journal::ReadPosition>, visit: F,
+    ) -> Result<State>
+    where F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+    {
         if sequence == 0 {
             return Err("causal history cut precedes Core initialization".into());
         }
@@ -8278,6 +8286,7 @@ impl Engine {
             max_record,
             TailPolicy::Strict,
             Some((sequence, chain_hash)),
+            position,
             visit,
         )
     }
@@ -8286,6 +8295,7 @@ impl Engine {
         max_record: usize,
         policy: TailPolicy,
         cut: Option<(u64, [u8; 32])>,
+        position: &mut Option<crate::journal::ReadPosition>,
         mut visit: F,
     ) -> Result<State>
     where
@@ -8318,7 +8328,9 @@ impl Engine {
                 if reader.head().1 != expected_hash {
                     return Err("causal history cut belongs to a different Core WAL chain".into());
                 }
-                return replay.finish(reader.head()).map(|(state, _)| state);
+                let (state, _) = replay.finish(reader.head())?;
+                *position = Some(reader.position());
+                return Ok(state);
             }
         }
         if cut.is_some() {

@@ -159,12 +159,13 @@ impl Scorer {
                 }
                 core
             } else {
-                Engine::inspect_history_through(
+                Engine::inspect_history_through_position(
                     &config.core_wal,
                     config.maximum_record_bytes,
                     req.cut.0,
                     req.cut.1,
-                    |s, b, e, a| f.visit(s, b, e, a),
+                    &mut position,
+                    |s, _, b, e, a| f.visit(s, b, e, a),
                 )?
             };
             (f, core, position)
