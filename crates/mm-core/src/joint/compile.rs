@@ -328,6 +328,41 @@ pub enum ComputedTerm {
     /// is each value's own multi-event step bound
     /// (`qvi::ValueFunction::multi_event_bound`), for V̂, Ŵ and Û alike.
     MultiEventStep,
+    /// Joint release, `belief_compression`: computed at every decision as
+    /// the posterior's own operator and representation budget
+    /// (`State::check_joint_support_for_control`); the decision's `belief`
+    /// conclusion is Ready only inside it.
+    DecisionBelief,
+    /// Joint release, `event_tail`: computed at every decision as the
+    /// numerical and propagated-filter interval of each candidate's wealth
+    /// difference on its rooted window through the fixed T; the decision's
+    /// `value` conclusion is Ready only when the advantage survives it.
+    DecisionValue,
+    /// Joint release, `action_restriction`: decided at every decision
+    /// against the validated execution domain of the candidate; the
+    /// decision's `action` conclusion is Ready only inside it.
+    DecisionAction,
+    /// Joint release, `structural`: no analytic bound exists for a law
+    /// outside the model family. It is bounded only by held-out real
+    /// paired wealth evidence of the same policy
+    /// (`qualified_improvement`), which the `value` and `action`
+    /// conclusions both require before any new risk.
+    DecisionPairedEvidence,
+}
+impl ComputedTerm {
+    /// The decision-time computation that stands for `term` in a joint
+    /// release. New Maker risk needs every conclusion of the decision's
+    /// `ReadinessCertificate` (`admits_send`), so each of these is enforced
+    /// where it is computed.
+    pub fn of_joint_term(term: &str) -> Option<Self> {
+        match term {
+            "action_restriction" => Some(Self::DecisionAction),
+            "belief_compression" => Some(Self::DecisionBelief),
+            "structural" => Some(Self::DecisionPairedEvidence),
+            "event_tail" => Some(Self::DecisionValue),
+            _ => None,
+        }
+    }
 }
 /// In a joint release (`Program::compile_release`) the perturbation is not a
 /// release-time re-solve: `fill_rate_relative_se` is the relative standard
@@ -1337,12 +1372,13 @@ impl Program {
             return Err("production release requires the causal joint kernel and joint value; dense values are diagnostics only".into());
         }
         // The joint value is solved at each decision on its own rooted
-        // window, with that decision's operator error; nothing here solves
-        // it, so no release-time money bound of these terms can be checked.
-        // A declared, computed or perturbation term would be recorded in the
-        // release and verified by nothing: it is refused. Parameter
-        // estimation error enters decisions through the joint belief over
-        // the hypotheses, not through this record.
+        // window, so no release-time money bound of these terms exists to
+        // check. The record states instead where each term is computed and
+        // enforced, and this compile accepts exactly that statement: the
+        // decision-time computation of the term (`ComputedTerm`), the
+        // checked perturbation of the statistical term, or Unknown with its
+        // reason. A declared number, or a computation that belongs to
+        // another term, would be recorded and verified by nothing: refused.
         for (term, estimate) in [
             ("action_restriction", &estimation.action_restriction),
             ("belief_compression", &estimation.belief_compression),
@@ -1352,6 +1388,8 @@ impl Program {
         ] {
             match estimate {
                 Estimate::Unknown { unknown } if !unknown.trim().is_empty() => {}
+                Estimate::Computed { computed }
+                    if ComputedTerm::of_joint_term(term) == Some(*computed) => {}
                 // The one term the joint release can state and this compile
                 // can check: the fit's estimation error of the intensity
                 // scale, carried by the program's own hypotheses. They sit

@@ -4724,10 +4724,19 @@ pub fn calibrate(
             "joint {term} certificate is not supplied; finite reachable construction does not certify the omitted continuous/statistical error"
         ),
     };
+    // Each of these terms is computed and enforced at every decision by the
+    // named conclusion of its readiness certificate; the release records
+    // that, and the compile accepts no other statement for the term.
+    let decided = |term: &str| -> Result<Estimate> {
+        Ok(Estimate::Computed {
+            computed: mm_core::joint::compile::ComputedTerm::of_joint_term(term)
+                .ok_or("no decision-time computation for this error term")?,
+        })
+    };
     let errors = ErrorEstimation {
         maximum_nodes: joint.options.maximum_states,
-        action_restriction: unknown("action scope"),
-        belief_compression: unknown("belief representation"),
+        action_restriction: decided("action_restriction")?,
+        belief_compression: decided("belief_compression")?,
         // Stated and checked by the compile when the mandate places
         // hypotheses on the fitted intensity scale's standard-error grid;
         // otherwise the single fitted law carries no estimation error.
@@ -4749,8 +4758,8 @@ pub fn calibrate(
         } else {
             unknown("statistics")
         },
-        structural: unknown("model structure"),
-        event_tail: unknown("event step"),
+        structural: decided("structural")?,
+        event_tail: decided("event_tail")?,
     };
     // Missing source coverage is marginalized by the joint law; it is never
     // no-message evidence. Installation requires the actual reconstructed seed.

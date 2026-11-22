@@ -90,6 +90,8 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 - 候选评分期间若 WAL 段已被归档，只读回放失败，候选被放弃，在位模型保留。
 - release 构建为 `panic=abort`：后台线程中的 panic 会终止进程，按普通崩溃恢复处理。
 
+重放确定性的验收：对运行过模型的实例执行 `exchange-offline … wal-verify --wal <core.wal> --full-replay`。它从第 1 条记录重放整份 Core WAL，并要求每个检查点序号处重放出的状态摘要与在线进程当时写下的检查点相同；状态包含联合后验、假设权重、代际和最近提案，所以 `consistent=true` 即同一前缀重放得到同一后验和同一 QVI 输入。需要所有 WAL 段在位。
+
 Real 仍要求 `ModelRelease::admit`，启动器仍要求 `model_release_file`；生命周期不放宽这两条。
 
 ## 4. 离线构建与资格
