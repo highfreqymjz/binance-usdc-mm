@@ -2,7 +2,7 @@
 
 ## 目标双核心与现行运行器：严格区分
 
-正式目标是 [双核心实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 的 **Trader + 独立常驻无交易权限 Learner**，并保留独立 fenced watchdog。**以下现有 CLI/unit 属于单服务控制学习线程和短命 model-build 进程的过渡实现**；当前没有已验收的独立常驻 Learner 启动器。不要把计划中的未来服务名称当成当前可运行命令，也不要因文档更新改变账户授权。#245/#252 的构建进程和 cgroup 已有码，#246 的落后补读、#254 的在线 Hawkes 固定律统计、#255/#258 的交接优化仍需真实目标机验收。
+正式目标是 [双核心实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 的 **Trader + 独立常驻无交易权限 Learner** 和独立 fenced watchdog。当前已有独立常驻 `learner-evidence` CLI、持久 WAL 游标/检查点、历史评分与重过滤；Trader 仍保留协调线程和短命 `model-build` 构建进程。**仓库尚无目标 Linux 双进程 systemd/ACL/cgroup/OOM 的完整验收，也没有新的 Active→QVI 运行证据**。不可把已有 CLI 误记成成功部署；最新可信边界见[配置与证据真值账](CONFIG_AND_EVIDENCE_TRUTH.md)。
 
 
 ## 决策、订单与账户的核查顺序
@@ -53,7 +53,7 @@ Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送�
 
 - 规则、Tick/Step、交易能力、请求限额、服务器时钟和公开行情来自真实官方 WS/REST；保留 source/epoch/实际接收时刻/原始证据/有效期。规则有效期是运维接受策略，不是交易所永久承诺。
 - 获授权账户从 commissionRate、Account/Symbol config、仓位/逐仓保证金/档位、全部适用订单、User Trades、Income/Funding 和私有流取得事实。运行中配置变化、缺口、未知或过期均使受影响新风险失效。
-- **当前代码限制**：Real 新 Maker 路径仍要求已核账户 Maker Fee 恰为零（`qvi_runtime/window.rs` / `status.rs`），不是目标经济原则。目标支持账户实际有符号 Maker 手续费（正/零/返佣）及 Taker Fee，并同一净财富核估值；未有真实账户来源、新鲜度或独立资格时依旧拒绝新增风险，不允许简单删除门禁或使用假费率。其余当前已存在的单向/单资产/ISOLATED/isAutoAddMargin=false 等约束仍须保持当前真实校验，公开数据不能给出账户佣金或完整队列。
+- **当前费率语义**：Maker Fee==0 的旧硬限制已去除；Core 状态及 QVI 入口检查版本化、未过期的有符号 Maker/Taker 费率，真实账户必须与 `commissionRate` 和实际币种/舍入核对。零/正/返佣本身都**不等于**盈利或 Real 新风险资格。Funding、实际退出和账户周期核账尚 NotVerified；缺真实账户来源或执行资格仍拒绝新增风险。其他 ISOLATED、账户和交易所硬约束不因费率修复而放宽。
 - 凭据只通过受控环境文件/凭据引用，不写代码、Git、日志或 Incident。没有提现/转账权限。examples/binance-shadow.json 仅说明配置结构，不能改开关成为资金委托。
 
 ## 3. 因果观察、学习与固定 M
@@ -68,7 +68,7 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 
 ## 3a. 自动模型生命周期
 
-配置写 `model_lifecycle` 后，服务自己建模，不再需要先离线制作 Release。生成方式：`mm-mkconfig.py … --lifecycle examples/model-lifecycle.json --lifecycle-origin-ns N --lifecycle-expires-ns T`。生成器按实例已声明的评估范围写出正式规模的 mandate：`sizing` 取 `core.mandate` 的资本与保护资本（数量由资本和交易所合法数量推出，`order_lots` 必须为空），`maximum_inventory_lots` 取声明的最大绝对数量，`loss_budget` 取声明的最大亏损；策略文件自己给出这些量、给固定手数表、手填 `depth_ahead_lots`、自带物理 Hawkes 律、没有标准误网格上的假设或没有 `upgrade` 时一律拒绝。生成器不写 `core.mandate` 的评估范围：服务要求其中的 `expires_ns` 等于 T，仍由操作者显式填写。生成的策略是否被服务接受（种子、合同、容量）只有在真实已提交的 Core 状态上才能知道，目前 NotVerified；模型在给定主机上建不出来时如实记录，不缩小这些量。它与 `model_release`、`model_release_file` 互斥。
+配置写 `model_lifecycle` 后，服务从真实提交证据进入 Warming 并尝试拟合；可按 `--lifecycle` 生成，但**`examples/binance-shadow.json` 是 PLACEHOLDER：1000 USDC/10 USDC/100 BTC 不是可投入账户的范围；`examples/model-lifecycle.json` 的 `joint.reduce=null` 不具备带仓处置动作。** 当前生成器在正式 lifecycle 入口提前拒绝这两类输入，不允许原样作为完整自动 QVI 配置。操作者须在相同产品真实计量单位下明确资本、最大亏损、最大库存，并提供可识别的 Reduce 结果律及真实支持域；否则只能进行不假冒经济资格的公开市场统计。生成器从 `core.mandate` 派生 `sizing`、库存和亏损域，不擅自缩小；纯公开 Shadow 的有限估值 T 写入 Core 与 lifecycle 两处，但其余所有风险/委托授权字段保持 null，且 private/execution/control socket 和发送能力仍全部关闭。服务解析/种子/容量、固定 g/Funding 与目标机模型构建还需按当前 SHA 实测，不能因为生成 JSON 成功而宣称 ModelReady。[详细验收](CONFIG_AND_EVIDENCE_TRUTH.md)。
 
 |字段|含义|
 |---|---|
@@ -89,9 +89,9 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 - 发布文件先落盘并 fsync，再由 Core 记录安装；先验在之后的定时点形成。
 - 模型激活在进程内完成，不需要也不应打开控制 socket。
 
-进程分工：采集和评分是服务进程内的线程；校准与构建在独立的构建进程里完成，作业经标准输入流式传入，结果是暂存的发布文件，服务读回后重新识别并校验。构建进程随服务进程退出（Linux），被上限、内核或自身错误结束时只算这次构建失败。
+进程分工：配置 `learner_directory` 后，独立常驻 `learner-evidence` 按 WAL cut 消费、预热、执行评分与候选构建请求；服务中的 collector/fit/score 线程仍负责协调与响应。校准/构建仍由单独无交易凭据的短命 `model-build` 执行。若省略 Learner 目录，保留旧服务内 Collector 路径。两进程 cgroup/ACL 与真实 OOM 仅代码路径，不是现有 Linux 验收结果。
 
-处理器分工：采集、拟合和评分线程以 nice 19 运行；进程可用处理器不少于两个时（Linux），它们被限定在最后一个处理器上，单写者和行情入口线程不受限定。这只隔离处理器，拟合的内存仍是本进程的内存。
+处理器分工：Trader 内仍存在以低优先级运行的协调线程；独立 Learner 及其短命构建进程的 CPU/RSS 隔离必须在目标 Linux 通过 cgroup/权限和故障实验验证。nice/affinity 不是物理内存隔离，也不能凭编译确认故障独立。
 
 采集落后：服务不等采集线程。交接队列满时该批次不入队，下一批入队时采集线程从已提交的 Core WAL 把缺的批次按原顺序读回并重建（同一组函数、同样的前后状态；Core WAL 不含原始字节，这些批次只带规范身份）。读不回来的（尚未落盘超过等待上限、已归档）才在窗口里记为 `worker_lag_unrecovered` 断点；它是本进程的处理滞后，不是行情来源缺口。`dropped_batches` 是未能交接的批次数，`recovered_batches` 是读回的批次数。
 
