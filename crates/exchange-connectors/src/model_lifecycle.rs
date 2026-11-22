@@ -1027,38 +1027,11 @@ fn window_dataset(
     symbol: &str,
     prior: (f64, mm_core::joint::qvi::State),
 ) -> Result<Dataset> {
-    {
-        let caveats = || {
-            vec![
+    Assembler::window_dataset(generations, symbol, prior, vec![
                 "live public window of this service's own committed batches; not verified against a live venue as an order outcome".into(),
                 "model clock is integer receipt time minus the fixed spec.time_origin_ns; freshness and coverage are checked at application time".into(),
                 "every record is conditioned on the release's initial flow; own-order flows need the Core WAL's decisions".into(),
-            ]
-        };
-        let (first, rest) = generations.split_first().ok_or("evidence window is empty")?;
-        let mut merged =
-            first.snapshot("live_window", symbol, vec![], Some(prior.clone()), caveats())?;
-        if rest.is_empty() {
-            return Ok(merged);
-        }
-        for generation in rest {
-            let next =
-                generation.snapshot("live_window", symbol, vec![], Some(prior.clone()), caveats())?;
-            merged.receipt_audit.extend(next.receipt_audit);
-            merged.wire_payloads.extend(next.wire_payloads);
-            merged.sequences.extend(next.sequences);
-            merged.annotations.extend(next.annotations);
-            for (key, n) in next.signatures {
-                *merged.signatures.entry(key).or_default() += n;
-            }
-            for (key, n) in next.breaks {
-                *merged.breaks.entry(key).or_default() += n;
-            }
-            merged.replayed += next.replayed;
-        }
-        merged.validate()?;
-        Ok(merged)
-    }
+    ])
 }
 
 /// A gap `PublicCursor::rebase_origin` gives a new history origin: the
@@ -1684,6 +1657,54 @@ enum Upgrade {
     Scoring { candidate: Box<Candidate> },
 }
 
+/// Only the latest diagnostic snapshot is pending; the worker never holds
+/// the mailbox lock while encoding or touching the filesystem.
+struct StatusWriter {
+    pending: Arc<std::sync::Mutex<Option<Arc<Status>>>>,
+    wake: Option<SyncSender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    latest: Option<Arc<Status>>,
+}
+impl StatusWriter {
+    fn open(directory: &Path) -> Result<Self> {
+        let path = directory.join("model_lifecycle.json");
+        let temporary = directory.join("model_lifecycle.json.new");
+        let pending = Arc::new(std::sync::Mutex::new(None::<Arc<Status>>));
+        let mailbox = Arc::clone(&pending);
+        let (wake, rx) = sync_channel::<()>(1);
+        let worker = std::thread::Builder::new().name("model-status".into()).spawn(move || {
+            let mut retry = None;
+            loop {
+                let closed = if retry.is_some() {
+                    matches!(rx.recv_timeout(std::time::Duration::from_secs(1)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
+                } else { rx.recv().is_err() };
+                let next = mailbox.lock().unwrap().take().or(retry.take());
+                if let Some(status) = next {
+                    let saved = serde_json::to_vec_pretty(&status).ok().is_some_and(|bytes|
+                        std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, &path)).is_ok());
+                    if !saved { retry = Some(status); }
+                }
+                if closed { break; }
+            }
+        }).map_err(|e| e.to_string())?;
+        Ok(Self { pending, wake: Some(wake), worker: Some(worker), latest: None })
+    }
+    fn publish(&mut self, status: &Status) {
+        if self.latest.as_deref() == Some(status) { return; }
+        let next = Arc::new(status.clone());
+        self.latest = Some(Arc::clone(&next));
+        *self.pending.lock().unwrap() = Some(next);
+        let _ = self.wake.as_ref().unwrap().try_send(());
+    }
+}
+impl Drop for StatusWriter {
+    fn drop(&mut self) {
+        drop(self.wake.take());
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
 pub struct Lifecycle {
     policy: Policy,
     directory: PathBuf,
@@ -1696,7 +1717,7 @@ pub struct Lifecycle {
     pending_observations: Arc<AtomicUsize>,
     reports: Receiver<Report>,
     status: Status,
-    written: Option<Status>,
+    writer: StatusWriter,
     scored: Option<mm_core::engine::Refilter>,
     candidate: Option<Candidate>,
     /// When the candidate awaiting installation was reported, and when the
@@ -1855,7 +1876,7 @@ impl Lifecycle {
                 prior_wait_ms: None,
                 send_authorized: false,
             },
-            written: None,
+            writer: StatusWriter::open(state_dir)?,
             scored: None,
             candidate: None,
             candidate_ready: None,
@@ -2584,18 +2605,8 @@ impl Lifecycle {
     }
     /// `model_lifecycle.json` next to `status.json`, rewritten on change.
     /// Diagnostic only: a failure changes nothing in the service.
-    pub fn write_status(&mut self, state_dir: &Path) {
-        if self.written.as_ref() == Some(&self.status) {
-            return;
-        }
-        let path = state_dir.join("model_lifecycle.json");
-        let temporary = state_dir.join("model_lifecycle.json.new");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.status)
-            && std::fs::write(&temporary, bytes).is_ok()
-            && std::fs::rename(&temporary, &path).is_ok()
-        {
-            self.written = Some(self.status.clone());
-        }
+    pub fn publish_status(&mut self) {
+        self.writer.publish(&self.status);
     }
     pub fn shadow(&self) -> bool {
         self.shadow
