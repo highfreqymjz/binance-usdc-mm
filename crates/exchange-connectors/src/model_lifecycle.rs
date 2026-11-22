@@ -532,8 +532,15 @@ struct BuildJobRef<'a> {
     dataset_sha256: String,
     /// Owned: once the job is written the window's copy is released, so the
     /// service does not hold it for the duration of the build. Sent without
-    /// its retained wire payloads, which no fit reads.
+    /// its retained wire payloads, which no fit reads, and with each receipt
+    /// written once (`training_export::handoff`).
+    #[serde(serialize_with = "handed_off")]
     dataset: Dataset,
+}
+fn handed_off<S: serde::Serializer>(dataset: &Dataset, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    crate::training_export::handoff::Outgoing::of(dataset)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -544,7 +551,7 @@ struct BuildJob {
     directory: PathBuf,
     own_orders: Option<crate::action_evidence::Dataset>,
     dataset_sha256: String,
-    dataset: Dataset,
+    dataset: crate::training_export::handoff::Incoming,
 }
 /// What the build process answers on its standard output. The release
 /// itself is the staged file: the service reads and checks it again.
@@ -592,6 +599,7 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         dataset_sha256,
         dataset,
     } = job;
+    let dataset = dataset.into_dataset()?;
     // The calibration reads and identifies the evidence by its bytes.
     let own_orders = own_orders
         .map(|evidence| serde_json::to_vec(&evidence).map_err(|e| e.to_string()))

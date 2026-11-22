@@ -1308,3 +1308,225 @@ pub fn replay_evidence_wal(
     }
     Ok(inputs)
 }
+
+/// A dataset as it is handed from the service to its build process: the
+/// same content, with each record naming its receipt by position in the
+/// receipt audit instead of repeating it. The audit already holds every
+/// receipt once; the ordinary encoding writes each a second time inside its
+/// record (and the sequence start a third), which is most of its size. The
+/// reader shares one allocation between the audit and the record, as the
+/// service's own window does.
+pub(crate) mod handoff {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct RecordRef<'a> {
+        receipt: usize,
+        end: f64,
+        flow: &'a str,
+        label: &'a Option<String>,
+        features: &'a [Option<f64>],
+    }
+    #[derive(Serialize)]
+    struct SequenceRef<'a> {
+        prior_time: f64,
+        initial_snapshot: &'a InitialSnapshot,
+        initial_receipt: usize,
+        initial: &'a InformationState,
+        start: f64,
+        received: Vec<RecordRef<'a>>,
+        observation: &'a [FeatureObservation],
+        initial_features: &'a [Option<f64>],
+    }
+    /// Serializes as the hand-off form of the dataset it borrows.
+    #[derive(Serialize)]
+    pub(crate) struct Outgoing<'a> {
+        format: &'a str,
+        receipt_audit: &'a [Arc<ReceiptEvidence>],
+        wire_payloads: &'a BTreeMap<String, Arc<str>>,
+        source_kind: &'a str,
+        symbol: &'a str,
+        inputs: &'a [Input],
+        spec_sha256: &'a str,
+        spec: &'a Spec,
+        sequences: Vec<SequenceRef<'a>>,
+        annotations: &'a [Arc<Vec<Annotation>>],
+        signatures: &'a BTreeMap<String, u64>,
+        breaks: &'a BTreeMap<String, u64>,
+        replayed: u64,
+        refused: &'a BTreeMap<String, u64>,
+        caveats: &'a [String],
+    }
+    impl<'a> Outgoing<'a> {
+        pub(crate) fn of(dataset: &'a Dataset) -> Result<Self> {
+            // By allocation first (the window shares them), by identity
+            // otherwise.
+            let by_pointer: std::collections::HashMap<*const ReceiptEvidence, usize> = dataset
+                .receipt_audit
+                .iter()
+                .enumerate()
+                .map(|(index, receipt)| (Arc::as_ptr(receipt), index))
+                .collect();
+            let position = |receipt: &Arc<ReceiptEvidence>| -> Result<usize> {
+                if let Some(index) = by_pointer.get(&Arc::as_ptr(receipt)) {
+                    return Ok(*index);
+                }
+                dataset
+                    .receipt_audit
+                    .iter()
+                    .position(|other| {
+                        other.run_id == receipt.run_id
+                            && other.source == receipt.source
+                            && other.epoch == receipt.epoch
+                            && other.sequence == receipt.sequence
+                    })
+                    .ok_or_else(|| "training sequence receipt absent from audit".to_string())
+            };
+            let sequences = dataset
+                .sequences
+                .iter()
+                .map(|sequence| {
+                    Ok(SequenceRef {
+                        prior_time: sequence.prior_time,
+                        initial_snapshot: &sequence.initial_snapshot,
+                        initial_receipt: position(&sequence.initial_receipt)?,
+                        initial: &sequence.initial,
+                        start: sequence.start,
+                        received: sequence
+                            .received
+                            .iter()
+                            .map(|record| {
+                                Ok(RecordRef {
+                                    receipt: position(&record.receipt)?,
+                                    end: record.end,
+                                    flow: &record.flow,
+                                    label: &record.label,
+                                    features: &record.features,
+                                })
+                            })
+                            .collect::<Result<_>>()?,
+                        observation: &sequence.observation,
+                        initial_features: &sequence.initial_features,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            Ok(Self {
+                format: &dataset.format,
+                receipt_audit: &dataset.receipt_audit,
+                wire_payloads: &dataset.wire_payloads,
+                source_kind: &dataset.source_kind,
+                symbol: &dataset.symbol,
+                inputs: &dataset.inputs,
+                spec_sha256: &dataset.spec_sha256,
+                spec: &dataset.spec,
+                sequences,
+                annotations: &dataset.annotations,
+                signatures: &dataset.signatures,
+                breaks: &dataset.breaks,
+                replayed: dataset.replayed,
+                refused: &dataset.refused,
+                caveats: &dataset.caveats,
+            })
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        receipt: usize,
+        end: f64,
+        flow: String,
+        label: Option<String>,
+        features: Vec<Option<f64>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct IncomingSequence {
+        prior_time: f64,
+        initial_snapshot: InitialSnapshot,
+        initial_receipt: usize,
+        initial: InformationState,
+        start: f64,
+        received: Vec<Record>,
+        observation: Vec<FeatureObservation>,
+        initial_features: Vec<Option<f64>>,
+    }
+    /// The hand-off form as read; `into_dataset` restores the dataset.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Incoming {
+        format: String,
+        receipt_audit: Vec<Arc<ReceiptEvidence>>,
+        wire_payloads: BTreeMap<String, Arc<str>>,
+        source_kind: String,
+        symbol: String,
+        inputs: Vec<Input>,
+        spec_sha256: String,
+        spec: Spec,
+        sequences: Vec<IncomingSequence>,
+        annotations: Vec<Arc<Vec<Annotation>>>,
+        signatures: BTreeMap<String, u64>,
+        breaks: BTreeMap<String, u64>,
+        replayed: u64,
+        refused: BTreeMap<String, u64>,
+        caveats: Vec<String>,
+    }
+    impl Incoming {
+        pub(crate) fn into_dataset(self) -> Result<Dataset> {
+            let audit = self.receipt_audit;
+            let receipt = |index: usize| -> Result<Arc<ReceiptEvidence>> {
+                audit
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| "handed-off record names a receipt outside the audit".to_string())
+            };
+            let sequences = self
+                .sequences
+                .into_iter()
+                .map(|sequence| {
+                    Ok(Sequence {
+                        prior_time: sequence.prior_time,
+                        initial_snapshot: sequence.initial_snapshot,
+                        initial_receipt: receipt(sequence.initial_receipt)?,
+                        initial: sequence.initial,
+                        start: sequence.start,
+                        received: Arc::new(
+                            sequence
+                                .received
+                                .into_iter()
+                                .map(|record| {
+                                    Ok(Received {
+                                        receipt: receipt(record.receipt)?,
+                                        end: record.end,
+                                        flow: record.flow,
+                                        label: record.label,
+                                        features: record.features,
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        ),
+                        observation: sequence.observation,
+                        initial_features: sequence.initial_features,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Dataset {
+                format: self.format,
+                receipt_audit: audit,
+                wire_payloads: self.wire_payloads,
+                source_kind: self.source_kind,
+                symbol: self.symbol,
+                inputs: self.inputs,
+                spec_sha256: self.spec_sha256,
+                spec: self.spec,
+                sequences,
+                annotations: self.annotations,
+                signatures: self.signatures,
+                breaks: self.breaks,
+                replayed: self.replayed,
+                refused: self.refused,
+                caveats: self.caveats,
+            })
+        }
+    }
+}
