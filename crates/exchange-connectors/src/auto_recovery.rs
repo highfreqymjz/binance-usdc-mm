@@ -1330,6 +1330,9 @@ fn account_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshProgress {
     Pending,
+    /// Account reads straddled a booked fill. No permission was renewed;
+    /// a fresh light cycle may run at its usual bounded cadence.
+    Retry,
     /// The current state agrees with the kernel; health was renewed (when
     /// a strategy permit was given).
     Renewed,
@@ -1565,8 +1568,19 @@ impl Refresh {
                     .cursors_before
                     .as_ref()
                     .ok_or("pre-read cursors absent")?;
-                if account_cursors(engine.state()) != *before {
+                let after = account_cursors(engine.state());
+                if after != *before {
                     self.stage = RefreshStage::Done;
+                    let state = engine.state();
+                    if state.health.is_none() && state.position_confirmed
+                        && state.halted.is_empty() && state.ledger.missing_fees() == 0
+                        && before.keys().all(|key| after.contains_key(key))
+                        && after.iter().filter(|(k, n)| before.get(*k) != Some(*n)).all(|(k, _)| {
+                            matches!(k.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE" | "private/ACCOUNT_UPDATE")
+                        })
+                    {
+                        return Ok(RefreshProgress::Retry);
+                    }
                     return Self::escalate(
                         engine,
                         "private account event during the light refresh".into(),

@@ -2571,11 +2571,7 @@ pub(crate) fn run_stoppable(
     };
     let result = (|| -> Result<()> {
         loop {
-            // A pending socket write must not race this turn's facts/control.
-            // A write already past the atomic start boundary remains in flight.
-            if let Some(driver) = &mut driver {
-                driver.invalidate_pending();
-            }
+            if let Some(driver) = &mut driver { driver.begin_mutation_turn(); }
             if runlog.persistence_errors() > 0
                 && !engine
                     .state()
@@ -2846,11 +2842,12 @@ pub(crate) fn run_stoppable(
                         .map_err(|_| "service clock overflow")?,
                 )
                 .ok_or("service clock overflow")?;
-            if let Some(control) = &control
-                && control.poll(&mut engine, &mut session, now)?
-                && let Some(driver) = &mut driver
-            {
-                driver.invalidate_pending();
+            if let Some(control) = &control {
+                control.poll(&mut engine, &mut session, now, || {
+                    if let Some(driver) = &mut driver {
+                        driver.invalidate_pending();
+                    }
+                })?;
             }
             // Publish the latest core status snapshot for the read-only status
             // socket. This only reads committed state and writes to the shared
@@ -3287,14 +3284,6 @@ pub(crate) fn run_stoppable(
             latency.record_since(Stage::WalCommit, committing);
             // An order write not yet at its socket is checked once against
             // what this batch committed; a record alone never revokes it.
-            if drained > 0
-                && let Some(driver) = &mut driver
-            {
-                driver.revalidate_pending(&mut engine, &session)?;
-                // Health derived for the check is durable like the rest
-                // (nothing pending: no fsync).
-                commit(&journal, &mut engine)?;
-            }
             if let Some(keep) = config.evidence_wal_retained_segments {
                 let (archived, notes) = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
@@ -3658,6 +3647,14 @@ pub(crate) fn run_stoppable(
                     );
                 }
             }
+            if let Some(driver) = &mut driver {
+                if driver.unsent_dispatch() {
+                    driver.revalidate_pending(&mut engine, &session)?;
+                    commit(&journal, &mut engine)?;
+                }
+                driver.finish_mutation_turn();
+                if driver.unsent_dispatch() { std::thread::yield_now(); }
+            }
             if drained == 0 && buffered.is_none() {
                 // A short bounded park avoids an unbounded idle spin while
                 // preserving deadline turns and waking immediately on evidence.
@@ -3673,6 +3670,7 @@ pub(crate) fn run_stoppable(
     // Stop any prepared socket write before the final canonical mutations.
     if let Some(driver) = &mut driver {
         driver.invalidate_pending();
+        driver.finish_mutation_turn();
     }
     note_overload(&runlog, &mut overload_pending, overload_dropped);
     stop.store(true, Ordering::Relaxed);

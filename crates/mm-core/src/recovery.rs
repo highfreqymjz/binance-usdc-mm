@@ -50,16 +50,19 @@ fn is_zero(v: &i128) -> bool {
 /// may differ by at most `equivalent_cash_tolerance` atoms. All in integers
 /// at `10^-18`; an overflow counts as a difference.
 fn cash_agrees(state: &State, snapshot: &Snapshot) -> bool {
-    let Some(scale) = crate::RESIDUAL_DECIMALS.checked_sub(snapshot.money_decimals) else {
+    equivalent_cash_agrees(state, snapshot.money_decimals, snapshot.equivalent_cash, snapshot.equivalent_cash_tolerance)
+}
+
+pub fn equivalent_cash_agrees(state: &State, money_decimals: u8, cash: i128, tolerance: i128) -> bool {
+    let Some(scale) = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals) else {
         return false;
     };
     let factor = 10i128.pow(u32::from(scale));
-    let diff = snapshot
-        .equivalent_cash
+    let diff = cash
         .checked_sub(state.ledger.cash_product_atoms)
         .and_then(|d| d.checked_mul(factor))
         .and_then(|d| d.checked_add(state.ledger.fee_residual()));
-    let allowed = snapshot.equivalent_cash_tolerance.checked_mul(factor);
+    let allowed = tolerance.checked_mul(factor);
     match (diff, allowed) {
         (Some(d), Some(a)) if a >= 0 => d.checked_abs().is_some_and(|d| d <= a),
         _ => false,

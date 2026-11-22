@@ -109,6 +109,7 @@ pub struct Driver {
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
+    dispatch_paused: bool,
     watchdog: Option<crate::watchdog::Readiness>,
     watchdog_seen: bool,
     config: Config,
@@ -252,6 +253,7 @@ impl Driver {
             reads: crate::service::AsyncReads::with_capacity(RECOVERY_READS_IN_FLIGHT),
             protection: crate::service::AsyncReads::default(),
             dispatch: None,
+            dispatch_paused: false,
             watchdog: None,
             watchdog_seen: false,
             config,
@@ -631,6 +633,17 @@ impl Driver {
             task.cancel_unsent();
         }
     }
+    pub(crate) fn begin_mutation_turn(&mut self) {
+        self.dispatch_paused = true;
+        if let Some(task) = &self.dispatch { task.pause(); }
+    }
+    pub(crate) fn unsent_dispatch(&self) -> bool {
+        self.dispatch.as_ref().is_some_and(|task| task.unsent())
+    }
+    pub(crate) fn finish_mutation_turn(&mut self) {
+        self.dispatch_paused = false;
+        if let Some(task) = &self.dispatch { task.resume(); }
+    }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {
         self.note_abandoned_in_flight(engine, STOP_ABANDONED);
         self.invalidate_pending();
@@ -747,6 +760,7 @@ impl Driver {
                 &mut self.clock,
                 self.config.authority.clone(),
                 self.watchdog.clone(),
+                self.dispatch_paused,
             ) {
                 Ok(dispatch) => {
                     self.dispatch = Some(dispatch);
@@ -1418,6 +1432,10 @@ impl Driver {
                         crate::auto_recovery::RefreshProgress::Pending => {
                             self.refresh = Some(refresh)
                         }
+                        crate::auto_recovery::RefreshProgress::Retry => {
+                            self.note_refresh(engine, crate::runlog::Reason::RecoveryAbandoned,
+                                Some("account activity during light refresh; retry on fresh reads"));
+                        }
                         crate::auto_recovery::RefreshProgress::Renewed => {
                             crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                             self.last_recovery_ns = now;
@@ -1596,6 +1614,7 @@ impl Driver {
                     &mut self.clock,
                     self.config.authority.clone(),
                     self.watchdog.clone(),
+                    self.dispatch_paused,
                 ) {
                     Ok(dispatch) => self.dispatch = Some(dispatch),
                     Err(reason) if !increases_risk && budget_refused(&reason) => {
