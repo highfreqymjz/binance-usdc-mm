@@ -54,7 +54,7 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
         modes: vec![
             mode(flow(vec![MarkedObservation {
                 label: "latent".into(),
-                kernel: vec![vec![field(0.125)]],
+                kernel: vec![vec![field(0.125)]].into(),
                 wealth: vec![vec![field(-4.0)]],
                 reset: Reset {
                     mode: 0,

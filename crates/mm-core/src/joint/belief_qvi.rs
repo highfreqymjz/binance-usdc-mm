@@ -78,7 +78,7 @@ pub enum Nonlinear {
     /// conditional cancellation mark law and the same exponential memory.
     HawkesMark {
         weight: f64,
-        parameters: Box<super::hawkes::Parameters>,
+        parameters: super::shared::Shared<super::hawkes::Parameters>,
         features: Vec<Affine>,
         memory_axes: Vec<Vec<usize>>,
         channel: usize,
@@ -87,6 +87,46 @@ pub enum Nonlinear {
     },
 }
 impl Affine {
+    /// Every Hawkes parameter set under this field, however nested.
+    fn hawkes_parameters_mut<'a>(
+        &'a mut self,
+        out: &mut Vec<&'a mut super::shared::Shared<super::hawkes::Parameters>>,
+    ) {
+        for term in &mut self.nonlinear {
+            match term {
+                Nonlinear::Product { left, right } => {
+                    left.hawkes_parameters_mut(out);
+                    right.hawkes_parameters_mut(out);
+                }
+                Nonlinear::Quotient {
+                    numerator,
+                    denominator,
+                } => {
+                    numerator.hawkes_parameters_mut(out);
+                    denominator.hawkes_parameters_mut(out);
+                }
+                Nonlinear::Queue { .. } => {}
+                Nonlinear::Hazard { features, .. } => {
+                    for feature in features {
+                        feature.hawkes_parameters_mut(out);
+                    }
+                }
+                Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
+                    field.hawkes_parameters_mut(out);
+                }
+                Nonlinear::HawkesMark {
+                    parameters,
+                    features,
+                    ..
+                } => {
+                    out.push(parameters);
+                    for feature in features {
+                        feature.hawkes_parameters_mut(out);
+                    }
+                }
+            }
+        }
+    }
     /// Uncoupled affine slope, including zero for a constant field.
     pub(super) fn own_axis_slope(&self, axis: usize) -> Option<f64> {
         let slope = *self.coefficients.get(axis)?;
@@ -286,7 +326,8 @@ pub struct MarkedObservation {
     /// Includes state-dependent Hawkes intensity, mark law, queue allocation
     /// and execution/private-delivery mechanism. Never multiply the same
     /// observed mark by an independent fill or markout prediction afterward.
-    pub kernel: Vec<Vec<Affine>>,
+    /// Held once per distinct kernel of the model (`Model::share_repeated`).
+    pub kernel: super::shared::Shared<Vec<Vec<Affine>>>,
     /// Wealth on the SAME i→j transition, integrated under its conditional law.
     pub wealth: Vec<Vec<Affine>>,
     pub reset: Reset,
@@ -560,6 +601,44 @@ fn validate_hawkes(value: &Affine, bindings: &mut HawkesBindings) -> Result<()> 
     }
     Ok(())
 }
+impl Model {
+    /// Holds every distinct observation kernel, and every distinct Hawkes
+    /// parameter set inside them, once. A compiled model repeats a few
+    /// kernels over thousands of observations; after this they are one
+    /// allocation each. Nothing a reader, a validation or the model's
+    /// identity sees changes: equal values are equal serialized bytes.
+    pub fn share_repeated(&mut self) -> Result<()> {
+        let mut parameters = super::shared::Interner::new();
+        let mut kernels = super::shared::Interner::new();
+        for mode in &mut self.modes {
+            for flow in &mut mode.flows {
+                let scheduled = flow
+                    .scheduled
+                    .iter_mut()
+                    .flat_map(|law| law.observations.iter_mut());
+                for observation in flow.observations.iter_mut().chain(scheduled) {
+                    let key = super::shared::Interner::key(&*observation.kernel)?;
+                    if let Some(first) = kernels.first(&key) {
+                        observation.kernel = first;
+                        continue;
+                    }
+                    // First of its kind: its parameter sets are shared with
+                    // those of the kernels before it, then it is registered.
+                    let mut found = Vec::new();
+                    for row in observation.kernel.iter_mut().flatten() {
+                        row.hawkes_parameters_mut(&mut found);
+                    }
+                    for shared in found {
+                        parameters.intern(shared)?;
+                    }
+                    kernels.register(key, &observation.kernel);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Model {
     pub fn joint_parameter_belief_ready(&self) -> bool {
         self.hypotheses.len() == self.hidden_states

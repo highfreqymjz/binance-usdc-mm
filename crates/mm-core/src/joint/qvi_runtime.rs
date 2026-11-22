@@ -658,7 +658,7 @@ pub struct ArtifactData {
 /// Serialized model data with derived caches owned by the same parent.
 /// Any mutable borrow invalidates all derived identities and validation data.
 /// Installed engine states share this object through Arc without cloning it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
 pub struct Artifact {
     data: ArtifactData,
@@ -712,8 +712,22 @@ enum WireForm {
 const PACKED_PREFIX: &str = "deflate+base64:";
 /// Bound of the inflated plain JSON of one artifact.
 const MAXIMUM_PACKED_ARTIFACT_BYTES: u64 = 1 << 30;
+impl<'de> Deserialize<'de> for Artifact {
+    /// The data's own form (as the transparent serialization writes it),
+    /// with repeated kernels and parameter sets held once (`Artifact::new`).
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        ArtifactData::deserialize(deserializer).map(Self::new)
+    }
+}
 impl Artifact {
-    pub fn new(data: ArtifactData) -> Self {
+    pub fn new(mut data: ArtifactData) -> Self {
+        // A model as compiled or as parsed repeats a few kernels over
+        // thousands of observations: hold each once. A failure here could
+        // only be one of serialization and leaves the model as it was,
+        // complete and merely unshared.
+        let _ = data.model.share_repeated();
         Self {
             data,
             identity_cache: std::sync::OnceLock::new(),
