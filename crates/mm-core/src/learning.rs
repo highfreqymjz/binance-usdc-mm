@@ -391,13 +391,7 @@ fn snapshot_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
         // continuation. An absent value identity is explicit and grants none.
         value_sha256: artifact.value_hash().ok(),
         terminal_time: runtime.options.end,
-        terminal_contract_sha256: fingerprint(&(
-            artifact.time_origin_ns,
-            artifact.expires_ns,
-            runtime.options.end,
-            &runtime.exit,
-            &artifact.contract_hash,
-        ))?,
+        terminal_contract_sha256: artifact.terminal_contract_identity()?,
         flow_id: flow.clone(),
         posterior: posterior.clone(),
         information: information.clone(),

@@ -692,6 +692,10 @@ pub struct Artifact {
     /// for every market record under one installed model.
     #[serde(skip)]
     exit_identity_cache: std::sync::OnceLock<std::result::Result<String, String>>,
+    /// [`Artifact::terminal_contract_identity`], asked for every predictor
+    /// snapshot (once per market record).
+    #[serde(skip)]
+    terminal_contract_cache: std::sync::OnceLock<std::result::Result<String, String>>,
 }
 /// The embedded encoding of an artifact. Its own JSON repeats the same
 /// kernel rows and Hawkes parameters for every mode and observation, so a
@@ -739,6 +743,7 @@ impl Artifact {
             wire_cache: std::sync::OnceLock::new(),
             validation_cache: std::sync::OnceLock::new(),
             exit_identity_cache: std::sync::OnceLock::new(),
+            terminal_contract_cache: std::sync::OnceLock::new(),
         }
     }
     fn wire_form(&self) -> Result<WireForm> {
@@ -812,6 +817,7 @@ impl Artifact {
         self.wire_cache.take();
         self.validation_cache.take();
         self.exit_identity_cache.take();
+        self.terminal_contract_cache.take();
         self.identity_cache.take();
         self.propagation_cache.take();
         self.action_provenance_cache.take();
@@ -2090,6 +2096,22 @@ impl Artifact {
     /// Identity of the actual approved disposal g, distinct from a numerical
     /// graph/capacity/tolerance. Includes fixed T and selected execution and
     /// physical laws: changing only solver resources never changes consent.
+    /// Identity of the fixed terminal contract a prediction is made under:
+    /// the time origin, T, the value horizon, the exit contract and the
+    /// venue contract. The same for every state of this artifact.
+    pub fn terminal_contract_identity(&self) -> Result<String> {
+        self.terminal_contract_cache
+            .get_or_init(|| {
+                controller::fingerprint(&(
+                    self.time_origin_ns,
+                    self.expires_ns,
+                    self.joint.options.end,
+                    &self.joint.exit,
+                    &self.contract_hash,
+                ))
+            })
+            .clone()
+    }
     pub fn approved_exit_policy_identity(&self) -> Result<String> {
         self.exit_identity_cache
             .get_or_init(|| self.exit_policy_identity_of_data())
