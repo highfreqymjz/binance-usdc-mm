@@ -446,7 +446,7 @@ mod tests {
         mark.reset.shift[2] = 0.00075;
         mark.kernel[0][0].nonlinear.push(Nonlinear::HawkesMark {
             weight: 1.0,
-            parameters: Box::new(Parameters {
+            parameters: crate::joint::shared::Shared::new(Parameters {
                 beta: vec![0.001],
                 excitation: vec![vec![vec![0.0]]],
                 channels: vec![Channel {

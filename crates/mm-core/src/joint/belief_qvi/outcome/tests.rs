@@ -46,7 +46,7 @@ impl Fixture {
         let mut rate = field(0.0);
         rate.nonlinear.push(Nonlinear::HawkesMark {
             weight: 0.5,
-            parameters: Box::new(Parameters {
+            parameters: crate::joint::shared::Shared::new(Parameters {
                 beta: vec![1.0],
                 excitation: vec![vec![vec![0.0]]],
                 channels: vec![Channel {
@@ -65,7 +65,7 @@ impl Fixture {
         });
         let sweep = MarkedObservation {
             label: "sell-one".into(),
-            kernel: vec![vec![rate]],
+            kernel: vec![vec![rate]].into(),
             // Self-financing one-lot buy at 100 ticks, marked at 98 ticks.
             wealth: vec![vec![field(-2.0)]],
             reset: Reset {

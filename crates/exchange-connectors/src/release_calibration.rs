@@ -215,7 +215,7 @@ fn refit_hawkes_affine(
                     .any(|a| axes.iter().flatten().any(|b| a == b))
                 {
                     if memory_axes.as_slice() != axes
-                        || fingerprint(parameters.as_ref())? != previous
+                        || fingerprint(&**parameters)? != previous
                     {
                         return Err("Hawkes refit overlaps a different intensity/memory law".into());
                     }

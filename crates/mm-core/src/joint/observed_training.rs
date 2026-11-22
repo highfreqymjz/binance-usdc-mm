@@ -427,7 +427,7 @@ impl RateField {
                     .iter_mut()
                     .find(|m| &m.label == label)
                     .ok_or("unknown fitted scheduled mark")?;
-                (&mut mark.kernel, *source, *destination)
+                (&mut *mark.kernel, *source, *destination)
             }
             Transition::Hidden {
                 source,
@@ -448,7 +448,7 @@ impl RateField {
                     .iter_mut()
                     .find(|m| &m.label == label)
                     .ok_or("unknown fitted observation mark")?;
-                (&mut mark.kernel, *source, *destination)
+                (&mut *mark.kernel, *source, *destination)
             }
         };
         let field: &mut Affine = matrix

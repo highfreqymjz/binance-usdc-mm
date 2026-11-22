@@ -1424,12 +1424,17 @@ pub struct MarketLaw {
 
 /// Unmarked physical channel intensity. The path weight integrates the mark
 /// exactly once over the intersection of the sweep region and receipt bin.
-fn channel_rate(g: &Generator, p: &Parameters, channel: usize) -> Result<Affine> {
+fn channel_rate(
+    g: &Generator,
+    p: &mm_core::joint::shared::Shared<Parameters>,
+    channel: usize,
+) -> Result<Affine> {
     let d = g.dimension();
     let mut rate = constant(0.0, d);
     rate.nonlinear.push(Nonlinear::HawkesMark {
         weight: 1.0,
-        parameters: Box::new(p.clone()),
+        // One allocation of the fitted parameters for every row of the model.
+        parameters: p.clone(),
         // The queue-reactive baseline's features: 1 and the book's depth
         // imbalance (the fitted weights' order, `calibrate`).
         features: {
@@ -2944,6 +2949,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         .physical_hawkes
         .as_ref()
         .ok_or("physical-time Hawkes not calibrated: run calibrate on exchange-time evidence")?;
+    let shared_hawkes = mm_core::joint::shared::Shared::new(physical_hawkes.clone());
     if fingerprint(physical_hawkes)? != joint.delivery.physical_calibration_sha256 {
         return Err("physical calibration identity disagrees with delivery law".into());
     }
@@ -3110,7 +3116,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             let rate = if event.ioc.is_some() || event.amend_cancel.is_some() {
                 constant(1.0, d)
             } else {
-                channel_rate(g, physical_hawkes, event.channel)?
+                channel_rate(g, &shared_hawkes, event.channel)?
             };
             let label = execution_label(&event.label, &modes[event.destination].name);
             let mut reset = event.transition.reset(g, event.destination);
@@ -3181,7 +3187,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             });
             observations.push(MarkedObservation {
                 label: label.clone(),
-                kernel: zeros(h, d),
+                kernel: zeros(h, d).into(),
                 wealth: zeros(h, d),
                 reset,
             });
@@ -3264,7 +3270,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             let label = execution_label(&event.label, &modes[event.destination].name);
             observations.push(MarkedObservation {
                 label: label.clone(),
-                kernel: diagonal(h, d, |theta| constant(event.rates[theta], d)),
+                kernel: diagonal(h, d, |theta| constant(event.rates[theta], d)).into(),
                 wealth: zeros(h, d),
                 reset: event.transition.reset(g, event.destination),
             });

@@ -239,7 +239,7 @@ impl QueueLift {
         }
         Ok(MarkedObservation {
             label: self.label.clone(),
-            kernel,
+            kernel: kernel.into(),
             wealth,
             reset: self.reset.clone(),
         })

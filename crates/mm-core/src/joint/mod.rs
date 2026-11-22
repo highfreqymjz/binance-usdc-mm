@@ -36,6 +36,7 @@ impl Budget {
 }
 
 pub mod controller;
+pub mod shared;
 
 pub mod qvi;
 
