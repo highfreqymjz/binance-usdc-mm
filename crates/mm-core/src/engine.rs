@@ -8378,7 +8378,10 @@ impl Engine {
     where
         F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
-        if through <= after.0 {
+        if through < after.0 {
+            return Err("requested WAL cut precedes the supplied replay state".into());
+        }
+        if through == after.0 {
             return Ok((state, after.1));
         }
         let mut replay = Replay {

@@ -403,16 +403,19 @@ pub(crate) fn export_through(
     maximum_commands: usize,
     visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
 ) -> Result<(Dataset, State)> {
-    export_from(
+    let mut progress = ExportProgress::default();
+    let dataset = export_from(
         wal,
         maximum_record_bytes,
         cut,
         chain_hash,
         maturity_ns,
         maximum_commands,
-        &mut ExportProgress::default(),
+        &mut progress,
         visit,
-    )
+    )?;
+    let (state, ..) = progress.position.ok_or("missing export position")?;
+    Ok((dataset, std::sync::Arc::unwrap_or_clone(state)))
 }
 
 /// Everything an own-order evidence export has accumulated from the Core
@@ -469,8 +472,10 @@ pub(crate) fn export_from(
     maximum_commands: usize,
     progress: &mut ExportProgress,
     visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
-) -> Result<(Dataset, State)> {
-    advance_from(wal, maximum_record_bytes, cut, chain_hash, maturity_ns, maximum_commands, progress, visit)?;
+) -> Result<Dataset> {
+    if progress.cut() != Some((cut, chain_hash, maturity_ns)) {
+        advance_from(wal, maximum_record_bytes, cut, chain_hash, maturity_ns, maximum_commands, progress, visit)?;
+    }
     let final_state = progress.position.as_ref().ok_or("missing export position")?.0.as_ref();
     // The dataset is made from copies: what is accumulated stays as the
     // replay left it, for the next export to continue.
@@ -507,7 +512,7 @@ pub(crate) fn export_from(
         ],
     };
     dataset.p2_evidence = Some(coverage::derive(&dataset)?);
-    Ok((dataset, final_state.clone()))
+    Ok(dataset)
 }
 
 /// Advance labels and the physical WAL cursor without compiling an export.

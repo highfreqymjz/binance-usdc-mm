@@ -878,7 +878,9 @@ fn fit_window(policy: &Policy, binding: &Binding, state: &State, generations: Ve
     // none, and the build says so.
     let own_orders = match &policy.own_orders {
         Some(own) => {
-            if let Some(checkpoint) = &own.checkpoint_directory {
+            if own_progress.cut() != Some((cut.0, cut.1, own.maturity_ns))
+                && let Some(checkpoint) = &own.checkpoint_directory
+            {
                 let identity = mm_core::joint::controller::fingerprint(binding)?;
                 if let Some(saved) = evidence_checkpoint::read(checkpoint, &identity)?
                     && let Some((sequence, hash, maturity)) = saved.cut()
@@ -889,7 +891,7 @@ fn fit_window(policy: &Policy, binding: &Binding, state: &State, generations: Ve
                     *own_progress = saved;
                 }
             }
-            let (evidence, _) =
+            let evidence =
                 crate::action_evidence::export_from(
                     core_wal,
                     maximum_record_bytes,
