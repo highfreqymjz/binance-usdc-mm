@@ -1057,18 +1057,6 @@ impl Lifecycle {
         self.status.artifact_hash = Some(hash);
         Ok(Some(release))
     }
-    /// Host-local replay alone may wait for the collector. Production
-    /// ingress never sleeps here or waits for the model worker.
-    pub(crate) fn pace_recorded_input(&self) -> Result<()> {
-        let started = std::time::Instant::now();
-        while self.pending_observations.load(Ordering::Relaxed) >= COLLECTOR_QUEUE / 2 {
-            if started.elapsed() >= std::time::Duration::from_secs(30) {
-                return Err("recorded collector made no room within pacing deadline".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        Ok(())
-    }
     fn queue_observation(&self, item: Item) -> bool {
         // There is one publisher; the collector only decrements this count.
         if self.pending_observations.load(Ordering::Relaxed) >= COLLECTOR_QUEUE {
