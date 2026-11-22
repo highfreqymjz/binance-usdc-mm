@@ -283,6 +283,9 @@ pub struct Status {
 /// A built release with the evidence identity it was built from.
 pub struct Candidate {
     pub release: ModelRelease,
+    /// The release, durable on disk since the fit thread built it
+    /// (`stage_release`): installing it renames this file.
+    pub staged: PathBuf,
     pub calibration_version: String,
     pub dataset_sha256: String,
     /// Core sequence of the seed state.
@@ -462,9 +465,10 @@ fn depth_ahead_lots(state: &State, levels: usize) -> Result<Vec<i64>> {
 /// and `build-release`; nothing here is a shortened model.
 fn build(
     policy: &Policy,
+    directory: &Path,
     generator: Generator,
     state: &State,
-    dataset: &Dataset,
+    dataset: Dataset,
     own_orders: Option<&[u8]>,
     shadow: bool,
 ) -> Result<Candidate> {
@@ -487,7 +491,11 @@ fn build(
         latency: vec![],
         observed: None,
     };
-    let (request, report) = crate::release_calibration::calibrate_live_window(&plan, dataset, own_orders)?;
+    let (request, report) = crate::release_calibration::calibrate_live_window(&plan, &dataset, own_orders)?;
+    // The fits are done: the copied window and the plan's generator are not
+    // read by the solve, which is the other large allocation of a build.
+    drop(dataset);
+    drop(plan);
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
     let (release, diagnostic_only) = if shadow {
@@ -502,8 +510,15 @@ fn build(
     } else {
         release.admit()?;
     }
+    // Everything the installation would otherwise compute on the single
+    // writer: the artifact's identity, its embedded journal encoding, and
+    // the durable release file.
+    release.artifact.identity()?;
+    release.artifact.prepare_wire()?;
+    let staged = stage_release(directory, &release)?;
     Ok(Candidate {
         release,
+        staged,
         calibration_version: report.calibration_version.clone(),
         dataset_sha256: report.dataset_sha256.clone(),
         watermark: state.sequence,
@@ -661,6 +676,7 @@ fn propose_regime_rates(
 fn collect(
     policy: Policy,
     binding: Binding,
+    directory: PathBuf,
     core_wal: PathBuf,
     maximum_record_bytes: usize,
     shadow: bool,
@@ -805,6 +821,7 @@ fn collect(
                     }
                     Ok((mut g, dataset)) => {
                         let (policy, sender) = (policy.clone(), reports.clone());
+                        let directory = directory.clone();
                         let (core_wal, maximum_record_bytes) = (core_wal.clone(), maximum_record_bytes);
                         let spawned = std::thread::Builder::new()
                             .name("model-fit".into())
@@ -850,9 +867,10 @@ fn collect(
                                         };
                                         build(
                                             &policy,
+                                            &directory,
                                             g,
                                             &state,
-                                            &dataset,
+                                            dataset,
                                             own_orders.as_deref(),
                                             shadow,
                                         )
@@ -954,18 +972,47 @@ fn release_path(directory: &Path, epoch: u64, artifact_hash: &str) -> PathBuf {
     directory.join(format!("release-{epoch:06}-{artifact_hash}.json"))
 }
 
-fn write_durable(path: &Path, body: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let directory = path.parent().ok_or("release path has no directory")?;
-    let temporary = path.with_extension("json.new");
-    let mut file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
-    file.write_all(body).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
+const STAGED_PREFIX: &str = "candidate-";
+
+fn sync_directory(directory: &Path) -> Result<()> {
     std::fs::File::open(directory)
         .and_then(|d| d.sync_all())
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{}: {e}", directory.display()))
+}
+
+/// Writes `release` durably under its candidate name, on the fit thread: the
+/// encoding is streamed to the file, never held whole, and the single writer
+/// later only renames it (`promote_release`). One fit runs at a time and a
+/// fit starts only when no earlier candidate is still awaiting installation,
+/// so every other staged file is a refused or abandoned candidate and is
+/// removed here.
+fn stage_release(directory: &Path, release: &ModelRelease) -> Result<PathBuf> {
+    let path = directory.join(format!("{STAGED_PREFIX}{}.json", release.artifact_hash));
+    for entry in std::fs::read_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name().to_string_lossy().starts_with(STAGED_PREFIX) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let temporary = path.with_extension("json.new");
+    let file = std::fs::File::create(&temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+    serde_json::to_writer(&mut writer, release).map_err(|e| e.to_string())?;
+    let file = writer.into_inner().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+    sync_directory(directory)?;
+    Ok(path)
+}
+
+/// Gives a staged release its installed name. The file's content was synced
+/// when it was staged; the rename is durable before the kernel journals the
+/// installation.
+fn promote_release(staged: &Path, path: &Path) -> Result<()> {
+    std::fs::rename(staged, path)
+        .map_err(|e| format!("{} -> {}: {e}", staged.display(), path.display()))?;
+    sync_directory(path.parent().ok_or("release path has no directory")?)
 }
 
 impl Lifecycle {
@@ -989,12 +1036,13 @@ impl Lifecycle {
         let (sender, reports) = std::sync::mpsc::channel();
         {
             let (policy, binding) = (policy.clone(), binding.clone());
+            let directory = directory.clone();
             let core_wal = core_wal.to_path_buf();
             let pending_observations = Arc::clone(&pending_observations);
             std::thread::Builder::new()
                 .name("model-collector".into())
                 .spawn(move || {
-                    collect(policy, binding, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
+                    collect(policy, binding, directory, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
                 })
                 .map_err(|e| e.to_string())?;
         }
@@ -1075,7 +1123,7 @@ impl Lifecycle {
         if release.artifact_hash != hash {
             return Err(format!("{}: stored release is not the installed model", path.display()));
         }
-        session.configure_model(engine, release.clone())?;
+        session.configure_model(engine, &release)?;
         self.status.artifact_hash = Some(hash);
         Ok(Some(release))
     }
@@ -1604,10 +1652,10 @@ impl Lifecycle {
                     for (sequence, before, event, after) in &records {
                         refilter.visit(*sequence, before, event, after)?;
                     }
-                    let release = candidate.release.clone();
-                    write_durable(
+                    let release = &candidate.release;
+                    promote_release(
+                        &candidate.staged,
                         &release_path(&self.directory, engine.state().model_epoch, &release.artifact_hash),
-                        &serde_json::to_vec(&release).map_err(|e| e.to_string())?,
                     )?;
                     session.replace_model_prepared(engine, release, refilter, now_ns.max(engine.state().clock_ns))?;
                     Ok(())
@@ -1657,6 +1705,8 @@ impl Lifecycle {
     /// Installs a candidate: the release is durable on disk before the
     /// kernel journals its installation, and the kernel journals it before
     /// any decision can read it. The seed must still describe the account.
+    /// The fit thread already wrote the file and encoded the artifact for the
+    /// journal; here the file is renamed and the encoding copied.
     fn activate(
         &mut self,
         engine: &mut Engine,
@@ -1682,12 +1732,11 @@ impl Lifecycle {
             .model_epoch
             .checked_add(1)
             .ok_or("model epoch overflow")?;
-        let path = release_path(&self.directory, epoch, &candidate.release.artifact_hash);
-        write_durable(
-            &path,
-            &serde_json::to_vec(&candidate.release).map_err(|e| e.to_string())?,
+        promote_release(
+            &candidate.staged,
+            &release_path(&self.directory, epoch, &candidate.release.artifact_hash),
         )?;
-        session.configure_model(engine, candidate.release.clone())?;
+        session.configure_model(engine, &candidate.release)?;
         self.status.artifact_hash = Some(candidate.release.artifact_hash.clone());
         self.status.calibration_version = Some(candidate.calibration_version);
         self.status.evidence_watermark = Some(candidate.watermark);

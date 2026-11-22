@@ -708,11 +708,13 @@ fn prediction_records(
         // replaced. A predictor that becomes available again on the same
         // artifact names it by `artifact_sha256`; re-serializing megabytes
         // of model on every reactivation stalled the ingest loop.
+        // It is recorded in its embedded encoding (`Artifact::to_wire_value`),
+        // the text the installation record already carries.
         if artifact_changed && let Some(artifact) = &after.continuous {
             let (identity, version) = artifact.identity()?;
             out.push(json!({"kind":"prediction_model", "schema":1,
                 "seq":after.sequence, "artifact_sha256":identity,
-                "model_version":version, "artifact":artifact}));
+                "model_version":version, "artifact":artifact.to_wire_value()?}));
         }
         let observation = match event {
             Event::EvidenceApplied {

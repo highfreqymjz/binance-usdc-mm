@@ -2014,7 +2014,7 @@ pub(crate) fn run_stoppable(
     // built for the epoch the journal has installed. The lifecycle replaces
     // it as epochs are installed and retired.
     let mut active_release = config.model_release.clone();
-    if let Some(release) = active_release.clone() {
+    if let Some(release) = &active_release {
         session.configure_model(&mut engine, release)?;
     }
     let mut lifecycle = match &config.model_lifecycle {

@@ -678,7 +678,35 @@ pub struct Artifact {
     /// execution binding and the action evidence, the same for every event.
     #[serde(skip)]
     value_hash_cache: std::sync::OnceLock<std::result::Result<String, String>>,
+    /// How this artifact is written where a journal record, a checkpoint or
+    /// an archived learning record embeds it ([`wire`]), computed once.
+    #[serde(skip)]
+    wire_cache: std::sync::OnceLock<WireForm>,
+    /// The verdict of [`Artifact::validate`], a function of the immutable
+    /// data alone: checked once per artifact, so a release validated where
+    /// it was built is not validated again on the single writer.
+    #[serde(skip)]
+    validation_cache: std::sync::OnceLock<std::result::Result<(), String>>,
 }
+/// The embedded encoding of an artifact. Its own JSON repeats the same
+/// kernel rows and Hawkes parameters for every mode and observation, so a
+/// record that carries it whole is tens of megabytes; the packed text is
+/// the same JSON, deflated. The identity hash is of the plain JSON in both
+/// cases and does not depend on this choice.
+#[derive(Debug, Clone)]
+enum WireForm {
+    /// The JSON object itself: an artifact read from a record written
+    /// before packing keeps this form, so the record and any checkpoint of
+    /// it re-encode to the bytes they were read from.
+    Plain,
+    /// [`PACKED_PREFIX`] and the base64 of the raw-deflated plain JSON. An
+    /// artifact read from packed text keeps that very text, so re-encoding
+    /// is byte-identical whatever compressor wrote it.
+    Packed(std::sync::Arc<str>),
+}
+const PACKED_PREFIX: &str = "deflate+base64:";
+/// Bound of the inflated plain JSON of one artifact.
+const MAXIMUM_PACKED_ARTIFACT_BYTES: u64 = 1 << 30;
 impl Artifact {
     pub fn new(data: ArtifactData) -> Self {
         Self {
@@ -689,9 +717,80 @@ impl Artifact {
             kernel_version_cache: std::sync::OnceLock::new(),
             paired_policy_cache: std::sync::OnceLock::new(),
             value_hash_cache: std::sync::OnceLock::new(),
+            wire_cache: std::sync::OnceLock::new(),
+            validation_cache: std::sync::OnceLock::new(),
         }
     }
+    fn wire_form(&self) -> Result<WireForm> {
+        use base64::Engine as _;
+        if let Some(form) = self.wire_cache.get() {
+            return Ok(form.clone());
+        }
+        let mut encoder = std::io::BufWriter::with_capacity(
+            1 << 16,
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast()),
+        );
+        serde_json::to_writer(&mut encoder, self).map_err(|e| e.to_string())?;
+        let deflated = encoder
+            .into_inner()
+            .map_err(|e| e.to_string())?
+            .finish()
+            .map_err(|e| e.to_string())?;
+        let mut text = String::with_capacity(PACKED_PREFIX.len() + deflated.len() / 3 * 4 + 4);
+        text.push_str(PACKED_PREFIX);
+        base64::engine::general_purpose::STANDARD.encode_string(&deflated, &mut text);
+        Ok(self
+            .wire_cache
+            .get_or_init(|| WireForm::Packed(text.into()))
+            .clone())
+    }
+    /// Computes the embedded encoding now, off the single writer: a clone
+    /// of this artifact (the installation event, the installed state)
+    /// carries it, and journaling the installation then copies a string
+    /// instead of encoding the whole model.
+    pub fn prepare_wire(&self) -> Result<()> {
+        self.wire_form().map(|_| ())
+    }
+    /// The artifact as a journal record, checkpoint or archived learning
+    /// record embeds it.
+    pub fn to_wire_value(&self) -> Result<serde_json::Value> {
+        match self.wire_form()? {
+            WireForm::Plain => serde_json::to_value(self).map_err(|e| e.to_string()),
+            WireForm::Packed(text) => Ok(serde_json::Value::String(text.as_ref().to_owned())),
+        }
+    }
+    /// Inverse of [`Self::to_wire_value`]; also reads the plain object of
+    /// records written before packing.
+    pub fn from_wire_value(value: serde_json::Value) -> Result<Self> {
+        use base64::Engine as _;
+        use std::io::Read as _;
+        let serde_json::Value::String(text) = value else {
+            let artifact: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            let _ = artifact.wire_cache.set(WireForm::Plain);
+            return Ok(artifact);
+        };
+        let body = text
+            .strip_prefix(PACKED_PREFIX)
+            .ok_or("embedded artifact text has no known encoding")?;
+        let deflated = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .map_err(|e| format!("embedded artifact: {e}"))?;
+        let mut plain = Vec::new();
+        flate2::read::DeflateDecoder::new(deflated.as_slice())
+            .take(MAXIMUM_PACKED_ARTIFACT_BYTES + 1)
+            .read_to_end(&mut plain)
+            .map_err(|e| format!("embedded artifact: {e}"))?;
+        if plain.len() as u64 > MAXIMUM_PACKED_ARTIFACT_BYTES {
+            return Err("embedded artifact exceeds its inflated size bound".into());
+        }
+        let artifact: Self =
+            serde_json::from_slice(&plain).map_err(|e| format!("embedded artifact: {e}"))?;
+        let _ = artifact.wire_cache.set(WireForm::Packed(text.into()));
+        Ok(artifact)
+    }
     fn invalidate(&mut self) {
+        self.wire_cache.take();
+        self.validation_cache.take();
         self.identity_cache.take();
         self.propagation_cache.take();
         self.action_provenance_cache.take();
@@ -749,6 +848,59 @@ impl std::ops::DerefMut for Artifact {
     fn deref_mut(&mut self) -> &mut ArtifactData {
         self.invalidate();
         &mut self.data
+    }
+}
+/// Serde adapters for the fields that embed an artifact in a journal record
+/// or a checkpoint (`#[serde(with = ...)]`): [`Artifact::to_wire_value`] and
+/// [`Artifact::from_wire_value`].
+pub mod wire {
+    use super::{Artifact, WireForm};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    fn write<S: Serializer>(artifact: &Artifact, serializer: S) -> Result<S::Ok, S::Error> {
+        match artifact.wire_form().map_err(serde::ser::Error::custom)? {
+            WireForm::Plain => artifact.serialize(serializer),
+            WireForm::Packed(text) => serializer.serialize_str(&text),
+        }
+    }
+    fn read<E: serde::de::Error>(value: serde_json::Value) -> Result<Artifact, E> {
+        Artifact::from_wire_value(value).map_err(E::custom)
+    }
+    pub mod boxed {
+        use super::*;
+        pub fn serialize<S: Serializer>(
+            artifact: &Box<Artifact>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            write(artifact, serializer)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Box<Artifact>, D::Error> {
+            read(serde_json::Value::deserialize(deserializer)?).map(Box::new)
+        }
+    }
+    /// A required, nullable field: absent is an error, as for every other
+    /// optional member of the committed state.
+    pub mod shared_option {
+        use super::*;
+        use std::sync::Arc;
+        pub fn serialize<S: Serializer>(
+            artifact: &Option<Arc<Artifact>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match artifact {
+                None => serializer.serialize_none(),
+                Some(artifact) => write(artifact, serializer),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Arc<Artifact>>, D::Error> {
+            match serde_json::Value::deserialize(deserializer)? {
+                serde_json::Value::Null => Ok(None),
+                value => read(value).map(|artifact| Some(Arc::new(artifact))),
+            }
+        }
     }
 }
 /// Decisions before a fixed-T release's value window (final design §4.2,
@@ -4116,6 +4268,11 @@ impl Artifact {
         missing
     }
     pub fn validate(&self) -> Result<()> {
+        self.validation_cache
+            .get_or_init(|| self.validate_data())
+            .clone()
+    }
+    fn validate_data(&self) -> Result<()> {
         self.model_time(self.expires_ns)?;
         self.model.validate()?;
         if !self.maximum_review_seconds.is_finite() || self.maximum_review_seconds <= 0.0 {
