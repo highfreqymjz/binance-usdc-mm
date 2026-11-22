@@ -991,6 +991,14 @@ pub struct ExecutionHypothesis {
     pub intensity_standard_errors: f64,
     pub prior: f64,
 }
+/// Queue and latency multipliers are parameters of the same account-specific
+/// execution law. Market intensity and switching rates belong to the other axis.
+fn execution_coordinate(contract: &Contract, theta: &ExecutionHypothesis,
+                        receipt: f64, activation: f64) -> Result<String> {
+    fingerprint(&("builder-v17-queue-delay-v1", contract, theta.queue_multiplier,
+                  receipt, activation, theta.delay_multiplier))
+}
+
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
@@ -3576,6 +3584,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             .iter()
             .enumerate()
             .map(|(index, theta)| Ok(HiddenHypothesis {
+                execution_coordinate_sha256: Some(execution_coordinate(&g.contract, theta, g.receipt_seconds, g.activation_seconds)?),
                 id: theta.id.clone(),
                 // A regime has its own physical law: its intensity scale and
                 // its row of switching rates are part of its identity.
@@ -3851,6 +3860,10 @@ fn bound_features(levels: usize, maximum_commands: usize, imbalance_levels: usiz
 /// The mandate fields that fix a seed's coordinate layout and Θ prior.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SeedRequest {
+    #[serde(default)]
+    pub receipt_seconds: Option<f64>,
+    #[serde(default)]
+    pub activation_seconds: Option<f64>,
     pub time_origin_ns: u64,
     pub levels: usize,
     pub maximum_commands: usize,
@@ -3911,23 +3924,56 @@ pub fn joint_seed_from_state(
     // receipts is the next epoch's prior (Core `execution_posterior`). Market
     // regimes are not carried: after the hole that ended the epoch the
     // market's state is unknown, and the mandate's prior stands.
-    let carried = state.execution_posterior.as_ref().filter(|posterior| {
-        request.regime_rates.is_empty()
-            && request
-                .hypotheses
-                .iter()
-                .all(|h| h.intensity_multiplier == 1.0 && h.intensity_standard_errors == 0.0)
-            && posterior.probabilities.len() == request.hypotheses.len()
-            && posterior
-                .hypotheses
-                .iter()
-                .zip(&request.hypotheses)
-                .all(|(id, h)| *id == h.id)
-    });
-    let priors: Vec<f64> = match carried {
-        Some(posterior) => posterior.probabilities.clone(),
-        None => request.hypotheses.iter().map(|h| h.prior).collect(),
-    };
+    let mut priors: Vec<_> = request.hypotheses.iter().map(|h| h.prior).collect();
+    if let (Some(previous), Some(receipt), Some(activation)) =
+        (&state.execution_posterior, request.receipt_seconds, request.activation_seconds)
+        && !previous.execution_coordinates.is_empty()
+    {
+        if previous.execution_coordinates.len() != previous.probabilities.len() {
+            return Err("invalid retired execution coordinate layout".into());
+        }
+        let mut masses = BTreeMap::new();
+        for (key, &mass) in previous.execution_coordinates.iter().zip(&previous.probabilities) {
+            if !mass.is_finite() || mass < 0.0 {
+                return Err("invalid retired execution mass".into());
+            }
+            *masses.entry(key.clone()).or_insert(0.0) += mass;
+        }
+        let keys = request.hypotheses.iter().map(|theta|
+            execution_coordinate(&state.config.contract, theta, receipt, activation)
+        ).collect::<Result<Vec<_>>>()?;
+        if request.regime_rates.iter().enumerate().any(|(from, row)| {
+            row.iter().enumerate().any(|(to, &rate)| {
+                rate > 0.0 && keys.get(from) != keys.get(to)
+            })
+        }) {
+            return Err("RequiresCausalRefilter: market transitions change the execution coordinate".into());
+        }
+        let mut totals = BTreeMap::new();
+        for (key, &prior) in keys.iter().zip(&priors) {
+            if !prior.is_finite() || prior < 0.0 { return Err("invalid regime prior".into()); }
+            *totals.entry(key.clone()).or_insert(0.0) += prior;
+        }
+        if !masses.keys().eq(totals.keys()) || totals.values().any(|&total| total <= 0.0) {
+            return Err("RequiresCausalRefilter: execution coordinate support changed".into());
+        }
+        // Rebuild p(execution, market) from the execution marginal and the
+        // new conditional market prior. Index order and grid size may change.
+        for (prior, key) in priors.iter_mut().zip(&keys) {
+            *prior = (*prior / totals[key]) * masses[key];
+        }
+    } else if let Some(legacy) = &state.execution_posterior
+        && legacy.execution_coordinates.is_empty()
+        && request.regime_rates.is_empty()
+        && request.hypotheses.iter().all(|h| h.intensity_multiplier == 1.0 && h.intensity_standard_errors == 0.0)
+        && legacy.probabilities.len() == hidden
+        && legacy.hypotheses.iter().eq(request.hypotheses.iter().map(|h| &h.id))
+    {
+        // Historical pure-execution releases used the ordered hypothesis IDs.
+        priors.clone_from(&legacy.probabilities);
+    } else if state.execution_posterior.is_some() {
+        return Err("RequiresCausalRefilter: retired execution identity cannot be matched to the requested support".into());
+    }
     let time = mm_core::joint::belief_qvi::model_time(request.time_origin_ns, state.clock_ns)?;
     let delivered = mm_core::contracts::delivered(
         state,
@@ -4185,14 +4231,11 @@ fn public_trade_delivery(
         ),
     }))
 }
-/// `dataset` is the parsed dataset whose serialized bytes hash to
-/// `dataset_sha256`, already validated by the caller
-/// (`release_calibration::calibrate_dataset`).
-pub fn calibrate(
+pub(crate) fn calibrate(
     plan: &Plan,
     g: &Generator,
     dataset: &Dataset,
-    dataset_sha256: &str,
+    dataset_sha256: String,
 ) -> Result<(ReleaseBuild, Report, String)> {
     g.validate()?;
     let joint = g.joint.as_ref().ok_or(
@@ -4207,7 +4250,6 @@ pub fn calibrate(
     if dataset.spec.schema != g.schema {
         return Err("dataset was not exported with this generator's observation schema".into());
     }
-    let dataset_sha256 = dataset_sha256.to_owned();
     let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let split = split_time(dataset, g.holdout_fraction)?
         .ok_or("dataset too short for a train/held-out split")?;
@@ -4245,7 +4287,7 @@ pub fn calibrate(
             "calibration plan's Hawkes plan differs from the generator's fixed plan".into(),
         );
     }
-    let mut request = hawkes_request(&hawkes_plan, &dataset, g.holdout_fraction)?;
+    let mut request = hawkes_request(&hawkes_plan, dataset, g.holdout_fraction)?;
     request.split_time = Some(split);
     // Queue-reactive baseline (review of #132, item 1): the recorded depth
     // imbalance of the book at every record is the baseline covariate,
@@ -4351,7 +4393,7 @@ pub fn calibrate(
         let axis = g.feature_index(g.best_price_axis(side));
         let book_edge = |end: f64| {
             book_edge_series(
-                &dataset,
+                dataset,
                 g.feature_index(g.mark_axis()),
                 g.feature_index(g.best_price_axis(side)),
                 side,
@@ -4409,7 +4451,7 @@ pub fn calibrate(
     // instantaneous variance, σ²_OU = σ²·E[1 − x²] over the training values.
     let (imbalance, imbalance_mesh) = {
         let request = DiffusionRequest {
-            series: series(&dataset, imbalance_axis, f64::INFINITY),
+            series: series(dataset, imbalance_axis, f64::INFINITY),
             holdout_fraction: g.holdout_fraction,
             split_time: Some(split),
         };
@@ -4420,7 +4462,7 @@ pub fn calibrate(
                 fit.status
             ));
         }
-        let mut values: Vec<f64> = series(&dataset, imbalance_axis, split)
+        let mut values: Vec<f64> = series(dataset, imbalance_axis, split)
             .into_iter()
             .flatten()
             .map(|(_, x)| x)
@@ -4601,7 +4643,7 @@ pub fn calibrate(
         Some(supplied) => (supplied.clone(), None),
         None => {
             let physical =
-                physical_hawkes_request(&request, &dataset, &hawkes_plan.channels, imbalance_axis)?;
+                physical_hawkes_request(&request, dataset, &hawkes_plan.channels, imbalance_axis)?;
             let fit = fitting::fit_hawkes(&physical)?;
             let parameters = fit
                 .parameters
@@ -4614,7 +4656,7 @@ pub fn calibrate(
     // the public trades the physical events are matched to: the public
     // phase rate of a single-phase delivery law. Private delivery has no
     // own-order evidence here and stays the mandate's Θ prior.
-    let public_delay = public_trade_delivery(&dataset)?;
+    let public_delay = public_trade_delivery(dataset)?;
     let mut physical_generator = g.clone();
     {
         let j = physical_generator

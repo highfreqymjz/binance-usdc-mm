@@ -1595,6 +1595,13 @@ impl ConfigFile {
                 }
             }
         }
+        if let Some(policy) = &self.model_lifecycle {
+            policy.validate()?;
+            let horizon = policy.mandate.get("expires_ns").and_then(|value| value.as_u64());
+            if horizon.is_none() || self.core.mandate.expires_ns != horizon {
+                return Err("model lifecycle requires matching finite Core and model horizons".into());
+            }
+        }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
         if let Some(execution) = &self.execution {
@@ -3131,7 +3138,7 @@ pub(crate) fn run_stoppable(
                         if let Some(lifecycle) = &mut lifecycle
                             && applied.is_ok()
                         {
-                            lifecycle.observe(&engine, &mut session, raw, now);
+                            lifecycle.observe(&mut session, raw);
                         }
                         if matches!(record.kind.as_str(), "public" | "public_heartbeat")
                             && public_resubscribe_required(engine.state(), record.receive_ns)
@@ -3355,6 +3362,26 @@ pub(crate) fn run_stoppable(
             }
             let no_backlog =
                 drained < config.maximum_batch_records && !checkpoint_cut && !drain_cut;
+            let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
+                        for note in notes {
+                            let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
+                                .wal_seq(engine.state().sequence)
+                                .value("epoch", engine.state().model_epoch)
+                                .detail(&format!("{:?}: {}", note.phase, note.detail));
+                            if let Some(hash) = &note.artifact_hash {
+                                event = event.hash(hash);
+                            }
+                            runlog.emit(event);
+                        }
+            };
+            if shutdown_deadline.is_none()
+                && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
+                && let Some(lifecycle) = &mut lifecycle
+            {
+                let notes = lifecycle.poll_workers(&mut engine, now)?;
+                emit_lifecycle_notes(notes, &engine);
+                lifecycle.write_status(&state_dir(&config));
+            }
             if no_backlog
                 && shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
@@ -3391,16 +3418,7 @@ pub(crate) fn run_stoppable(
                         let installed = active_release.as_ref().map(|r| r.artifact_hash.clone());
                         let notes =
                             lifecycle.tick(&mut engine, &mut session, &mut active_release, ceiling)?;
-                        for note in notes {
-                            let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
-                                .wal_seq(engine.state().sequence)
-                                .value("epoch", engine.state().model_epoch)
-                                .detail(&format!("{:?}: {}", note.phase, note.detail));
-                            if let Some(hash) = &note.artifact_hash {
-                                event = event.hash(hash);
-                            }
-                            runlog.emit(event);
-                        }
+                        emit_lifecycle_notes(notes, &engine);
                         if decision_shadow
                             && let Some(release) = &active_release
                             && installed.as_deref() != Some(release.artifact_hash.as_str())

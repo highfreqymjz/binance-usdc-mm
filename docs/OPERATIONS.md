@@ -92,7 +92,9 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 
 重放确定性的验收：对运行过模型的实例执行 `exchange-offline … wal-verify --wal <core.wal> --full-replay`。它从第 1 条记录重放整份 Core WAL，并要求每个检查点序号处重放出的状态摘要与在线进程当时写下的检查点相同；状态包含联合后验、假设权重、代际和最近提案，所以 `consistent=true` 即同一前缀重放得到同一后验和同一 QVI 输入。需要所有 WAL 段在位。
 
-Real 仍要求 `ModelRelease::admit`，启动器仍要求 `model_release_file`；生命周期不放宽这两条。
+Real requires `ModelRelease::admit` for every initial or replacement installation. Static mode requires a SHA-bound `model_release_file`. Adaptive mode instead requires the separately approved `mm-real-adaptive-authorization-v1` schema, both `upgrade` and `own_orders`, and releases stored under the instance directory. Core and lifecycle use the same finite absolute `T`, no later than authorization expiry. A missing production qualification leaves model admission closed; a public or Shadow sample is not own-order evidence.
+
+实时 Shadow 和已授权 Real 均从正常运行时已提交的证据学习，继续使用该实例现有的公共/私有证据 WAL、Core WAL 和 runlog。不另外录制行情或创建诊断 WAL。实时验收直接查看该实例的 `model_lifecycle.json` 和 runlog；Shadow 保持零发送，Real 的授权与准入不变。
 
 ## 4. 离线构建与资格
 
@@ -178,8 +180,8 @@ VERSION 必须是精确 Rust 三段版本，RELEASE_SHA 是 manifest SHA256 目�
 
 **本次没有 Real 授权；完整生产准入尚未闭合。** 源码入口已具备以下检查，真实效果仍须获授权账户和目标机实测：
 
-1. Real 与 watchdog 使用同一不可变 Linux release 的 launcher/binary，完整验证 manifest。Real 要 private=true、execution、owner-only control socket、runlog、SHA 绑定 model_release_file，禁止 inline release。
-2. /etc/mm/INSTANCE.authorization.json 使用 mm-real-authorization-v1，包含 approved_by/approved_at/expires_at/config_sha256/binary_sha256/scope；scope 与实际账户、venue/environment/symbol/exit_policy 一致。文件必须 owner-controlled、非链接、无组/其他写权限，读取有界并验证读取期间未变化。不能自动生成签字身份或扩大已授权范围。
+1. Real 与 watchdog 使用同一不可变 Linux release 的 launcher/binary，完整验证 manifest。Real 要 private=true、execution、owner-only control socket、runlog、SHA-bound model_release_file (static), or explicitly authorized model_lifecycle (adaptive)，禁止 inline release。
+2. /etc/mm/INSTANCE.authorization.json static uses mm-real-authorization-v1; adaptive uses mm-real-adaptive-authorization-v1, 包含 approved_by/approved_at/expires_at/config_sha256/binary_sha256/scope；scope 与实际账户、venue/environment/symbol/exit_policy 一致。文件必须 owner-controlled、非链接、无组/其他写权限，读取有界并验证读取期间未变化。不能自动生成签字身份或扩大已授权范围。
 3. Real 启动授权未过期；Watchdog 可在原新风险授权已到期时继续既有保护，但不能重启普通风险。readiness 核对两进程实际 executable SHA，失配不接收旧 heartbeat。
 4. 独占发送 Term、WAL 完整恢复、未知/外部订单核账、实际限额/资金预留与 durable-before-send 在任何新增风险前完成。请求结果不明保持 UNKNOWN/预留，禁止凭超时盲重发。
 5. 已生效 countdownCancelAll、健康续期与独立 fenced watchdog 是新增风险前提。watchdog 不续期主进程 dead-man，不扩大敞口。低频 worker 检查接管 WAL 上限和 emergency 存储，租约检查不执行完整 WAL 扫描；本机可接管不等于未来网络撤单成功。

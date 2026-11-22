@@ -619,11 +619,7 @@ impl Assembler {
             epoch: frame.epoch,
             sequence: frame.sequence,
             receive_ns: frame.receive_ns,
-            // The coverage below is the committed state's: the receipt is
-            // dated no earlier than that state's clock. A live batch tapped
-            // outside the record loop (a snapshot or metadata frame) reaches
-            // the window with the next record's state.
-            applied_ns: batch.apply_ns.max(state.clock_ns),
+            applied_ns: batch.apply_ns,
             wall_time_ns: frame.wall_time_ns,
             exchange_time_ns: frame.exchange_time_ns,
             evidence_sha256: frame.evidence_hash.clone(),
@@ -646,7 +642,8 @@ impl Assembler {
                         },
                     )
                 })
-                .collect(),
+                .collect::<BTreeMap<_, _>>()
+                .into(),
             causal_gap: batch.causal_gap.clone(),
             training_exclusion: batch.training_exclusion.clone(),
             feature_received: vec![false; self.spec.features.len()],
@@ -709,43 +706,22 @@ impl Assembler {
             return Ok(());
         }
         self.spec.support.check(state)?;
-        // The state is the one the kernel committed, at its own clock. A live
-        // batch is applied after it was received, so the gates (usable book,
-        // freshness) are evaluated at the kernel clock; the record itself is
-        // dated at its receipt, the dataset's clock. In a replayed export the
-        // two are the same instant.
-        let clock_ns = batch.apply_ns.max(state.clock_ns);
-        let receive_ns = batch.frame.receive_ns;
         let mut received = delivered(
             state,
             self.spec.time_origin_ns,
-            clock_ns,
+            batch.apply_ns,
             &self.spec.support,
             self.spec.maximum_market_age_ns,
         )?;
-        if clock_ns != receive_ns {
-            // Receive stamps of different streams are not ordered with the
-            // order the kernel applied them: a record dated before evidence
-            // already in its state is not a causal sample.
-            if [
-                Some(state.book.receive_ns),
-                state.reference_price.as_ref().map(|r| r.receive_ns),
-                state.official_mark.as_ref().map(|m| m.receive_ns),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|evidence_ns| evidence_ns > receive_ns)
-            {
-                return Err("state evidence received after this record's receipt".into());
-            }
-            received.received_ns = receive_ns;
-            received.time = mm_core::joint::belief_qvi::model_time(
-                self.spec.time_origin_ns,
-                receive_ns,
-            )?;
+        // Validate the committed book at application time. The stochastic
+        // interval follows the observed packet's receipt time. Exclude a cut
+        // containing any later public input rather than backdating its values.
+        if state.public_sources.values().any(|cursor| cursor.last_receive_ns > batch.frame.receive_ns) {
+            return Err("observation cut contains a later public receipt".into());
         }
+        received.time = mm_core::joint::belief_qvi::model_time(self.spec.time_origin_ns, batch.frame.receive_ns)?;
         let canonical_values = observed_values(&self.spec.features, state, &received)?;
-        let initial_snapshot = InitialSnapshot {
+        let initial_snapshot = self.current.is_none().then(|| InitialSnapshot {
             sampled_ns: batch.frame.receive_ns,
             canonical_values: canonical_values.clone(),
             sources: self
@@ -754,7 +730,7 @@ impl Assembler {
                 .iter()
                 .map(|feature| feature_sources(feature, state, &self.receipt_audit, receipt))
                 .collect(),
-        };
+        });
         let mut features = canonical_values;
         for (index, (feature, value)) in self.spec.features.iter().zip(&mut features).enumerate() {
             if !packet_observes(feature, &batch.frame)
@@ -786,7 +762,7 @@ impl Assembler {
             self.current = Some((
                 Sequence {
                     prior_time: self.spec.prior_time,
-                    initial_snapshot,
+                    initial_snapshot: initial_snapshot.ok_or("missing sequence start snapshot")?,
                     initial_receipt: receipt.clone(),
                     initial: self.spec.initial.clone(),
                     start: received.time,
@@ -1019,7 +995,7 @@ impl Exporter {
         for batch in self.session.take_tapped() {
             let gap = batch.causal_gap.is_some();
             self.assembler
-                .push(self.engine.state(), &batch, now_ns, raw)?;
+                .push(&batch.applied_state, &batch, now_ns, raw)?;
             // The sequence ended at the hole. Sources whose stream resumed
             // take a new history origin, as the live lifecycle gives them
             // before its next model epoch, so the records after the hole form

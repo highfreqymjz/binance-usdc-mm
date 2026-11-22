@@ -826,6 +826,99 @@ fn summarize_action_evidence(
 
     Ok((action_evidence_sha256, action_scores, p2, paired_wealth_coverage))
 }
+fn calibrate_generated(
+    plan: &Plan,
+    generator: &crate::release_builder::Generator,
+    dataset: &Dataset,
+    dataset_sha256: String,
+    action_evidence_bytes: Option<&[u8]>,
+) -> Result<(ReleaseBuild, CalibrationReport)> {
+    // `hawkes` is allowed only as the deployment's execution-latency
+    // declaration: `release_builder::calibrate` requires it there and
+    // fits the generated Hawkes with its own fixed channels/marks/options
+    // (rejecting it here made every generated calibration fail).
+    if plan.template.is_some()
+        || !plan.diffusion.is_empty()
+        || !plan.mean_reverting.is_empty()
+        || !plan.latency.is_empty()
+        || plan.observed.is_some()
+    {
+        return Err("a generated calibration plan declares no template or fit targets".into());
+    }
+    let (mut build, mut report, report_sha256) =
+        crate::release_builder::calibrate(plan, generator, dataset, dataset_sha256)?;
+    // Generated and template builds use the same replay and paired
+    // calibration. Component scores alone cannot qualify an action.
+    let mut caveats = std::mem::take(&mut report.caveats);
+    let (evidence_sha, scores, p2_evidence, paired_wealth_coverage) =
+        summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
+    report.caveats = caveats;
+    report.action_evidence_sha256 = evidence_sha;
+    report.action_scores = scores;
+    let mut report = CalibrationReport {
+        fit: report,
+        p2_evidence,
+        paired_wealth_coverage,
+        paired_qualification: build.program.action_evidence_summaries.clone(),
+    };
+    let report_sha256 = if report.action_evidence_sha256.is_some() || plan.qualification.is_some() {
+        report.fit.calibration_version.clear();
+        let digest = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
+        report.fit.calibration_version = format!(
+            "builder-v17:dataset={}:plan={}:report={}",
+            &report.fit.dataset_sha256[..16],
+            &report.fit.plan_sha256[..16],
+            &digest[..16],
+        );
+        build.program.calibration_version = report.fit.calibration_version.clone();
+        if let Some(support) = &mut build.program.action_support {
+            support.evidence_sha256 = mm_core::joint::controller::fingerprint(
+                &build.program.calibration_version.as_str(),
+            )?;
+        }
+        digest
+    } else {
+        report_sha256
+    };
+    let source_sha256 =
+        crate::hash(&serde_json::to_vec(&dataset.inputs).map_err(|e| e.to_string())?);
+    build.qualifications = qualifications(
+        &report,
+        &report_sha256,
+        &source_sha256,
+        holdout_span(dataset, report.split_time)?,
+    )?;
+    Ok((build, report))
+}
+
+/// In-process generated calibration uses the existing dataset directly and
+/// hashes its normal JSON encoding without allocating the full encoding.
+pub(crate) fn calibrate_live_window(
+    plan: &Plan,
+    dataset: &Dataset,
+    action_evidence_bytes: Option<&[u8]>,
+) -> Result<(ReleaseBuild, CalibrationReport)> {
+    use sha2::{Digest, Sha256};
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    if dataset.format != crate::training_export::FORMAT || !plan.paired_qualification.is_empty() {
+        return Err("expected generated live-window calibration without paired targets".into());
+    }
+    let generator = plan.generate.as_ref().ok_or("live-window generator absent")?;
+    validate_dataset_clock(dataset)?;
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, dataset).map_err(|e| e.to_string())?;
+    calibrate_generated(plan, generator, dataset, format!("{:x}", writer.0.finalize()), action_evidence_bytes)
+}
+
 /// Runs the plan on the recorded dataset and returns a ReleaseBuild and report.
 pub fn calibrate(
     plan: &Plan,
@@ -848,85 +941,14 @@ pub fn calibrate(
         );
     }
     let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
-    calibrate_dataset(plan, &dataset, &crate::hash(dataset_bytes), action_evidence_bytes)
-}
-
-/// [`calibrate`] on a dataset already in memory. `dataset_sha256` is the
-/// hash of its serialized bytes (the dataset's identity in the release);
-/// the caller that assembled the dataset computes it without keeping the
-/// bytes, so a fit holds one copy of the evidence.
-pub fn calibrate_dataset(
-    plan: &Plan,
-    dataset: &Dataset,
-    dataset_sha256: &str,
-    action_evidence_bytes: Option<&[u8]>,
-) -> Result<(ReleaseBuild, CalibrationReport)> {
-    if !plan.paired_qualification.is_empty()
-        && (plan.qualification.is_none() || action_evidence_bytes.is_none() || plan.paired_source_wal.is_none())
-    {
-        return Err("paired calibration requires the own-order plan, evidence export and original WAL cut".into());
-    }
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
     }
-    validate_dataset_clock(dataset)?;
+    validate_dataset_clock(&dataset)?;
     if let Some(generator) = &plan.generate {
-        // `hawkes` is allowed only as the deployment's execution-latency
-        // declaration: `release_builder::calibrate` requires it there and
-        // fits the generated Hawkes with its own fixed channels/marks/options
-        // (rejecting it here made every generated calibration fail).
-        if plan.template.is_some()
-            || !plan.diffusion.is_empty()
-            || !plan.mean_reverting.is_empty()
-            || !plan.latency.is_empty()
-            || plan.observed.is_some()
-        {
-            return Err("a generated calibration plan declares no template or fit targets".into());
-        }
-        let (mut build, mut report, report_sha256) =
-            crate::release_builder::calibrate(plan, generator, dataset, dataset_sha256)?;
-        // Generated and template builds use the same replay and paired
-        // calibration. Component scores alone cannot qualify an action.
-        let mut caveats = std::mem::take(&mut report.caveats);
-        let (evidence_sha, scores, p2_evidence, paired_wealth_coverage) =
-            summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
-        report.caveats = caveats;
-        report.action_evidence_sha256 = evidence_sha;
-        report.action_scores = scores;
-        let mut report = CalibrationReport {
-            fit: report,
-            p2_evidence,
-            paired_wealth_coverage,
-            paired_qualification: build.program.action_evidence_summaries.clone(),
-        };
-        let report_sha256 = if report.action_evidence_sha256.is_some() || plan.qualification.is_some() {
-            report.fit.calibration_version.clear();
-            let digest = crate::hash(&serde_json::to_vec(&report).map_err(|e| e.to_string())?);
-            report.fit.calibration_version = format!(
-                "builder-v17:dataset={}:plan={}:report={}",
-                &report.fit.dataset_sha256[..16],
-                &report.fit.plan_sha256[..16],
-                &digest[..16],
-            );
-            build.program.calibration_version = report.fit.calibration_version.clone();
-            if let Some(support) = &mut build.program.action_support {
-                support.evidence_sha256 = mm_core::joint::controller::fingerprint(
-                    &build.program.calibration_version.as_str(),
-                )?;
-            }
-            digest
-        } else {
-            report_sha256
-        };
-        let source_sha256 =
-            crate::hash(&serde_json::to_vec(&dataset.inputs).map_err(|e| e.to_string())?);
-        build.qualifications = qualifications(
-            &report,
-            &report_sha256,
-            &source_sha256,
-            holdout_span(&dataset, report.split_time)?,
-        )?;
-        return Ok((build, report));
+        return calibrate_generated(
+            plan, generator, &dataset, crate::hash(dataset_bytes), action_evidence_bytes,
+        );
     }
     check_contract(plan, &dataset)?;
     let mut latency_ids = std::collections::BTreeSet::new();
@@ -935,7 +957,7 @@ pub fn calibrate_dataset(
             return Err("latency calibration ids must be non-empty and unique".into());
         }
     }
-    let dataset_sha256 = dataset_sha256.to_owned();
+    let dataset_sha256 = crate::hash(dataset_bytes);
     let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let mut build = plan
         .template
