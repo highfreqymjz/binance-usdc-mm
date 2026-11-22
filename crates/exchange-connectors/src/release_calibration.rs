@@ -557,7 +557,7 @@ pub(crate) fn validate_dataset_clock(dataset: &Dataset) -> Result<()> {
     dataset.validate()?;
     for sequence in &dataset.sequences {
         let mut previous = model_instant_ns(dataset.spec.time_origin_ns, sequence.start)?;
-        for record in &sequence.received {
+        for record in sequence.received.iter() {
             let current = model_instant_ns(dataset.spec.time_origin_ns, record.end)?;
             if current < previous {
                 return Err("dataset receipt precedes prior integer timestamp".into());
@@ -627,7 +627,7 @@ fn hawkes_windows(dataset: &Dataset, channels: &[HawkesChannelPlan]) -> Vec<Even
         .filter_map(|(s, notes)| {
             let end = s.received.last()?.end;
             let mut events = Vec::new();
-            for (r, n) in s.received.iter().zip(notes) {
+            for (r, n) in s.received.iter().zip(notes.iter()) {
                 let Some(content) = &n.content else { continue };
                 for (c, plan) in channels.iter().enumerate() {
                     let side = if plan.aggressor_side > 0 { 0 } else { 1 };
@@ -666,7 +666,7 @@ pub fn label_mark_quantities(
             let mut total = 0i64;
             let mut n = 0u64;
             for (s, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
-                for (r, Annotation { content, .. }) in s.received.iter().zip(notes) {
+                for (r, Annotation { content, .. }) in s.received.iter().zip(notes.iter()) {
                     if r.label.as_deref() == Some(label.as_str())
                         && until.is_none_or(|u| r.end <= u)
                         && let Some(t) = content.as_ref().and_then(|c| c.trades[side].as_ref())
@@ -723,7 +723,7 @@ fn feature_series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
             if let Some(Some(x)) = s.initial_features.get(feature) {
                 v.push((s.start, *x));
             }
-            for r in &s.received {
+            for r in s.received.iter() {
                 if let Some(Some(x)) = r.features.get(feature) {
                     v.push((r.end, *x));
                 }

@@ -160,6 +160,7 @@ impl Fixture {
             maximum_pending: 2,
             maximum_sweep_jump_error: 1e-9,
             intensity_scales: vec![],
+            sweep_masses: vec![],
             sweep_marks: vec![marks],
             path_risk: None,
             request_headroom_axis: None,

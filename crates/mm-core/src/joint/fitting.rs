@@ -1176,7 +1176,7 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
         .zip(&cut)
         .filter(|(_, k)| **k > 0)
         .map(|(s, k)| Sequence {
-            received: s.received[..*k].to_vec(),
+            received: std::sync::Arc::new(s.received[..*k].to_vec()),
             ..s.clone()
         })
         .collect();

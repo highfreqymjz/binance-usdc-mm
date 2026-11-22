@@ -1842,6 +1842,11 @@ pub struct PhysicalEventBinding {
     pub price_guard: Vec<JointPriceGuard>,
 }
 pub const JOINT_LAW_SCHEMA: u32 = 8;
+/// Relative bound between a committed sweep mass and its evaluation on the
+/// validating platform: the rounding of three elementary functions and a few
+/// products is a handful of units in the last place (about 1e-15); no other
+/// interval of a mark law has a mass this close.
+pub const SWEEP_MASS_ENVELOPE: f64 = 1e-12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1855,6 +1860,19 @@ pub struct JointLaw {
     /// hypothesis runs the fitted law itself (scale 1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intensity_scales: Vec<f64>,
+    /// The quantity mass of each event's sweep interval as the build
+    /// computed it, parallel to `events` (0 for an event without a sweep).
+    /// The geometric tail of that mass goes through `ln_1p`, `exp` and
+    /// `exp_m1`, which are not correctly rounded and differ in the last
+    /// place between platforms. The release therefore commits to the value:
+    /// a sweep row's weight must equal the committed mass times the
+    /// hypothesis scale exactly (one IEEE multiplication, the same
+    /// everywhere), and the committed mass must agree with this platform's
+    /// own evaluation within [`SWEEP_MASS_ENVELOPE`]. Empty: a law built
+    /// before the commitment, checked against this platform's evaluation
+    /// alone, as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sweep_masses: Vec<f64>,
     #[serde(deserialize_with = "required_joint_option")]
     pub path_risk: Option<crate::risk::PathRiskContract>,
     pub lot_atoms: i64,
@@ -2345,7 +2363,10 @@ impl JointLaw {
                 Ok(())
             };
         let mut seen = std::collections::BTreeSet::new();
-        for e in &self.events {
+        if !self.sweep_masses.is_empty() && self.sweep_masses.len() != self.events.len() {
+            return Err("committed sweep masses are not parallel to the physical events".into());
+        }
+        for (event_index, e) in self.events.iter().enumerate() {
             if let Some(sweep) = e.sweep {
                 let marks = self
                     .sweep_marks
@@ -2372,7 +2393,22 @@ impl JointLaw {
                 .ok_or("physical event absent from joint kernel")?;
             if let Some(sweep) = e.sweep {
                 let marks = &self.sweep_marks[sweep.channel];
-                let mass = marks.quantity_interval_mass(0, sweep.lower, sweep.upper)?;
+                let evaluated = marks.quantity_interval_mass(0, sweep.lower, sweep.upper)?;
+                let mass = match self.sweep_masses.get(event_index) {
+                    None => evaluated,
+                    Some(committed) => {
+                        if !committed.is_finite()
+                            || *committed <= 0.0
+                            || (*committed - evaluated).abs() > SWEEP_MASS_ENVELOPE * evaluated
+                        {
+                            return Err(
+                                "committed sweep mass differs from the mark law's interval mass"
+                                    .into(),
+                            );
+                        }
+                        *committed
+                    }
+                };
                 let mut supported = false;
                 if !self.intensity_scales.is_empty()
                     && (self.intensity_scales.len() != mark.kernel.len()

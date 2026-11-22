@@ -180,9 +180,13 @@ pub fn encode(state: &State, sequence: u64, chain_hash: [u8; 32]) -> Result<Vec<
     bytes.extend_from_slice(&body);
     let checksum = Sha256::digest(&bytes);
     bytes.extend_from_slice(&checksum);
-    // Never write what cannot be read back as this exact state.
-    let (_, decoded) = decode(&bytes)?;
-    if digest(&decoded)? != digest(state)? {
+    // Never write what cannot be read back as this exact state. The frame
+    // around the body was computed from it on the lines above, so only the
+    // body is read back: it must parse and re-encode to the same bytes
+    // (`parse_state`), which with the readiness carried by the header is
+    // what equal `digest`s mean. The state is not serialized again for that.
+    let decoded = parse_state(&header, &body).map_err(|refusal| refusal.to_string())?;
+    if ready(&decoded) != ready(state) {
         return Err("kernel state does not survive a checkpoint round trip".into());
     }
     Ok(bytes)
@@ -226,6 +230,15 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
             expected: crate::engine::STATE_VERSION,
         });
     }
+    let state = parse_state(&header, body)?;
+    Ok((header, state))
+}
+
+/// The state of a checkpoint body whose frame and digests are already
+/// verified: parsed, given the readiness the header carries, and required
+/// to re-encode to the very bytes it was parsed from.
+fn parse_state(header: &Header, body: &[u8]) -> std::result::Result<State, Refusal> {
+    let invalid = |reason: &str| Refusal::Invalid(reason.into());
     let mut state: State = serde_json::from_slice(body).map_err(|e| invalid(&err(e)))?;
     [
         state.requests.budget.ready,
@@ -242,7 +255,7 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
             "checkpoint state does not reproduce its stored bytes",
         ));
     }
-    Ok((header, state))
+    Ok(state)
 }
 
 /// Read and verify the checkpoint at `path`, whose name must agree with it.

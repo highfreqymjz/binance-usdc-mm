@@ -3459,6 +3459,21 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             axes: vec![],
         })
         .collect();
+    // The release commits to each sweep interval's mass as this build
+    // evaluates it (`JointLaw::sweep_masses`): the same call the rows'
+    // weights were derived from.
+    let sweep_masses = physical
+        .iter()
+        .map(|event| match event.sweep {
+            None => Ok(0.0),
+            Some(sweep) => physical_hawkes
+                .channels
+                .get(sweep.channel)
+                .ok_or("sweep channel absent from the physical Hawkes")?
+                .marks
+                .quantity_interval_mass(0, sweep.lower, sweep.upper),
+        })
+        .collect::<Result<Vec<f64>>>()?;
     let mut program = Program {
         time_origin_ns: g.time_origin_ns,
         joint_seed: Some(seed.clone()),
@@ -3471,6 +3486,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 } else {
                     vec![]
                 },
+                sweep_masses,
                 sweep_marks: physical_hawkes
                     .channels
                     .iter()
@@ -4113,7 +4129,7 @@ fn physical_hawkes_request(
     for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
         let mut events = Vec::new();
         let mut covariates = Vec::new();
-        for (record, note) in sequence.received.iter().zip(notes) {
+        for (record, note) in sequence.received.iter().zip(notes.iter()) {
             let Some(at_ns) = record.receipt.exchange_time_ns else {
                 continue;
             };
@@ -4199,7 +4215,7 @@ fn public_trade_delivery(
     let mut samples = 0u64;
     let mut negative_raw = 0u64;
     for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
-        for (record, note) in sequence.received.iter().zip(notes) {
+        for (record, note) in sequence.received.iter().zip(notes.iter()) {
             let (Some(exchange), Some(content)) = (record.receipt.exchange_time_ns, &note.content)
             else {
                 continue;
@@ -4516,7 +4532,7 @@ pub(crate) fn calibrate(
         .map(|(s, notes)| {
             s.received
                 .iter()
-                .zip(notes)
+                .zip(notes.iter())
                 .filter(|(_, note)| {
                     mm_core::observation::kinds(&note.signature)
                         .split('+')
@@ -4561,7 +4577,7 @@ pub(crate) fn calibrate(
     let mut memory_values = vec![0.0];
     for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
         let mut memory = mm_core::joint::hawkes::Memory::empty(&parameters, sequence.start)?;
-        for (record, note) in sequence.received.iter().zip(notes) {
+        for (record, note) in sequence.received.iter().zip(notes.iter()) {
             if record.end > split {
                 break;
             }

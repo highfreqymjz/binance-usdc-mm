@@ -124,7 +124,7 @@ pub struct Dataset {
     pub spec: Spec,
     pub sequences: Vec<Sequence>,
     /// Parallel to each sequence's `received`.
-    pub annotations: Vec<Vec<Annotation>>,
+    pub annotations: Vec<Arc<Vec<Annotation>>>,
     /// Records per signature (accepted batches).
     pub signatures: BTreeMap<String, u64>,
     /// Why sequences ended or batches were skipped, with counts.
@@ -462,7 +462,7 @@ impl Dataset {
                 ),
                 sequence.initial_receipt.epoch,
             );
-            for record in &sequence.received {
+            for record in sequence.received.iter() {
                 let key = (&record.receipt.run_id, &record.receipt.source);
                 if record.receipt.receive_ns < previous
                     || epochs
@@ -494,7 +494,7 @@ pub struct Assembler {
     current: Option<(Sequence, Vec<Annotation>)>,
     last_time: Option<f64>,
     sequences: Vec<Sequence>,
-    annotations: Vec<Vec<Annotation>>,
+    annotations: Vec<Arc<Vec<Annotation>>>,
     signatures: BTreeMap<String, u64>,
     breaks: BTreeMap<String, u64>,
     receipt_audit: Vec<Arc<ReceiptEvidence>>,
@@ -589,7 +589,7 @@ impl Assembler {
                 count(&mut self.breaks, "sequence_without_records_dropped");
             } else {
                 self.sequences.push(sequence);
-                self.annotations.push(notes);
+                self.annotations.push(Arc::new(notes));
             }
         }
         self.last_time = None;
@@ -820,7 +820,7 @@ impl Assembler {
                     initial_receipt: Arc::clone(&receipt),
                     initial: self.spec.initial.clone(),
                     start: received.time,
-                    received: vec![],
+                    received: Arc::new(vec![]),
                     observation: self.spec.observation.clone(),
                     initial_features: features,
                 },
@@ -852,7 +852,8 @@ impl Assembler {
         {
             return Ok(());
         }
-        sequence.received.push(Received {
+        // The open sequence is the only holder: this appends in place.
+        Arc::make_mut(&mut sequence.received).push(Received {
             receipt,
             end: received.time,
             flow: self.spec.initial_flow.clone(),
