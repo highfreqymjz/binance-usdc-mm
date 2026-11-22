@@ -3458,6 +3458,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             source_axes,
             law: mm_core::joint::belief_qvi::JointLaw {
                 maximum_sweep_jump_error: joint.maximum_sweep_jump_error,
+                intensity_scales: if g.has_market_hypotheses() {
+                    (0..g.hypotheses.len()).map(|theta| g.intensity_scale(theta)).collect()
+                } else {
+                    vec![]
+                },
                 sweep_marks: physical_hawkes
                     .channels
                     .iter()
