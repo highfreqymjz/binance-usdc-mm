@@ -553,8 +553,13 @@ fn check_contract(plan: &Plan, dataset: &Dataset) -> Result<()> {
 /// Reject old absolute float epochs and invalid relative spans; input times
 /// are never repaired by subtracting an origin after precision has been lost.
 pub(crate) fn validate_dataset_clock(dataset: &Dataset) -> Result<()> {
-    use mm_core::joint::belief_qvi::model_instant_ns;
     dataset.validate()?;
+    check_dataset_clock(dataset)
+}
+/// The clock part of `validate_dataset_clock`, for a dataset its assembler
+/// has just validated.
+fn check_dataset_clock(dataset: &Dataset) -> Result<()> {
+    use mm_core::joint::belief_qvi::model_instant_ns;
     for sequence in &dataset.sequences {
         let mut previous = model_instant_ns(dataset.spec.time_origin_ns, sequence.start)?;
         for record in sequence.received.iter() {
@@ -891,13 +896,12 @@ fn calibrate_generated(
     Ok((build, report))
 }
 
-/// In-process generated calibration uses the existing dataset directly and
-/// hashes its normal JSON encoding without allocating the full encoding.
-pub(crate) fn calibrate_live_window(
-    plan: &Plan,
-    dataset: &Dataset,
-    action_evidence_bytes: Option<&[u8]>,
-) -> Result<(ReleaseBuild, CalibrationReport)> {
+/// Checks the clock of a dataset the service's window has just assembled
+/// and validated (`Assembler::snapshot`, the window's merge) and returns the
+/// SHA-256 of its normal JSON encoding, computed without holding that
+/// encoding. This is the identity
+/// `calibrate_prepared_window` is then given.
+pub(crate) fn prepare_live_window(dataset: &Dataset) -> Result<String> {
     use sha2::{Digest, Sha256};
     struct HashWriter(Sha256);
     impl std::io::Write for HashWriter {
@@ -909,14 +913,34 @@ pub(crate) fn calibrate_live_window(
             Ok(())
         }
     }
-    if dataset.format != crate::training_export::FORMAT || !plan.paired_qualification.is_empty() {
-        return Err("expected generated live-window calibration without paired targets".into());
+    if dataset.format != crate::training_export::FORMAT {
+        return Err("unknown training dataset format".into());
     }
-    let generator = plan.generate.as_ref().ok_or("live-window generator absent")?;
-    validate_dataset_clock(dataset)?;
+    check_dataset_clock(dataset)?;
     let mut writer = HashWriter(Sha256::new());
     serde_json::to_writer(&mut writer, dataset).map_err(|e| e.to_string())?;
-    calibrate_generated(plan, generator, dataset, format!("{:x}", writer.0.finalize()), action_evidence_bytes)
+    Ok(format!("{:x}", writer.0.finalize()))
+}
+
+/// Generated calibration of a live window that `prepare_live_window` has
+/// checked and identified where it was assembled. The dataset may come
+/// without its retained wire payloads (no fit reads them; they belong to
+/// the identity already taken), so it is not validated again here.
+pub(crate) fn calibrate_prepared_window(
+    plan: &Plan,
+    dataset: &Dataset,
+    dataset_sha256: String,
+    action_evidence_bytes: Option<&[u8]>,
+) -> Result<(ReleaseBuild, CalibrationReport)> {
+    if dataset.format != crate::training_export::FORMAT
+        || !plan.paired_qualification.is_empty()
+        || dataset_sha256.len() != 64
+        || !dataset_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("expected an identified live-window calibration without paired targets".into());
+    }
+    let generator = plan.generate.as_ref().ok_or("live-window generator absent")?;
+    calibrate_generated(plan, generator, dataset, dataset_sha256, action_evidence_bytes)
 }
 
 /// Runs the plan on the recorded dataset and returns a ReleaseBuild and report.

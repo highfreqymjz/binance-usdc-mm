@@ -527,8 +527,12 @@ struct BuildJobRef<'a> {
     /// Own-order evidence of the Core journal through the seed's cut, when
     /// the policy asks for it and the instance has any.
     own_orders: Option<crate::action_evidence::Dataset>,
+    /// SHA-256 of the dataset's full encoding, taken where it was assembled
+    /// and checked (`prepare_live_window`).
+    dataset_sha256: String,
     /// Owned: once the job is written the window's copy is released, so the
-    /// service does not hold it for the duration of the build.
+    /// service does not hold it for the duration of the build. Sent without
+    /// its retained wire payloads, which no fit reads.
     dataset: Dataset,
 }
 #[derive(Deserialize)]
@@ -539,6 +543,7 @@ struct BuildJob {
     shadow: bool,
     directory: PathBuf,
     own_orders: Option<crate::action_evidence::Dataset>,
+    dataset_sha256: String,
     dataset: Dataset,
 }
 /// What the build process answers on its standard output. The release
@@ -584,6 +589,7 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         shadow,
         directory,
         own_orders,
+        dataset_sha256,
         dataset,
     } = job;
     // The calibration reads and identifies the evidence by its bytes.
@@ -609,8 +615,12 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         latency: vec![],
         observed: None,
     };
-    let (request, report) =
-        crate::release_calibration::calibrate_live_window(&plan, &dataset, own_orders.as_deref())?;
+    let (request, report) = crate::release_calibration::calibrate_prepared_window(
+        &plan,
+        &dataset,
+        dataset_sha256,
+        own_orders.as_deref(),
+    )?;
     // The fits are done: the window and the plan's generator are not read
     // by the solve, which is the other large allocation of a build.
     drop(dataset);
@@ -1436,6 +1446,13 @@ fn collect(
                                             }
                                             None => None,
                                         };
+                                        // The window is checked and identified
+                                        // here, once; the build process gets
+                                        // it without the raw payloads.
+                                        let mut dataset = dataset;
+                                        let dataset_sha256 =
+                                            crate::release_calibration::prepare_live_window(&dataset)?;
+                                        dataset.wire_payloads.clear();
                                         // Calibration and the solve run in
                                         // their own process: this thread
                                         // streams the job and loads the
@@ -1448,6 +1465,7 @@ fn collect(
                                                 shadow,
                                                 directory: &directory,
                                                 own_orders,
+                                                dataset_sha256,
                                                 dataset,
                                             },
                                             &state,
