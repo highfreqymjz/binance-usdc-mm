@@ -1,5 +1,12 @@
 # Binance 生产部署：目标架构与当前安装器的差距
 
+## 2026-11-22 目标部署与现行入口（两者不能混淆）
+
+**最终目标：一个持有唯一真实账务与订单/发送权限的 Trading Core 进程、一个独立常驻无凭据/无下单能力且受 cgroup 限制的 Learning Core 进程，以及独立 fenced watchdog。** 共同数学核不复制为两套经济策略；Learner 只读提交过的 Core/Evidence WAL 水位和成熟自身订单结果，后台拟合、构建可复用 continuation 和内容寻址模型；Trader 校验并追平水位后才 WAL 原子安装。完整部署/算法/权限合同见 [双核心实施计划](../docs/DUAL_CORE_IMPLEMENTATION_PLAN.md)。
+
+**当前可执行的仍是过渡部署**：exchange-connectors 服务内管理 Collector/Fit/Score，启动受限的短命 model-build 进程，可使用 builder_cgroup。**常驻独立 Learner、它的 systemd unit、持久只读消费游标和跨事件 QVI continuation 尚未交付。** 以下命令均按当前实际 CLI 运行，不能凭文档自行创建资金权限或将未来 learner 命令当作已存在二进制。目标交付需验证两进程 cgroup/ACL、模型与 checkpoint 恢复、Learner OOM 下 Trader 独立保护、源 WAL 保留水位、目标 Linux Shadow 的真实后验和 QVI。
+
+
 发布包分别绑定模型版本与资金委托。新校准包先在 hard no-send Shadow 观察行动覆盖、超时和队列积压，再核验同一账户费用及授权。
 
 部署验收只认冻结版本、配置、模型与主机的原始记录；参见[关闭表](../docs/IMPLEMENTATION_ROADMAP.md)。先核保护职责，不在活跃 Real 上争抢资源。
@@ -11,7 +18,7 @@
 ## 最终部署合同
 
 - **Linux Release Build**：使用锁定 Rust toolchain / Cargo.lock / Release profile，在原生 GNU Linux 或显式 Zig 交叉工具链中产生目标 Linux 二进制。交叉路径必须声明 CPU triple 与目标 glibc 上限，并检查实际 ELF 的加载器、共享依赖和 GLIBC 版本要求。不能把 macOS 可执行文件直接上传到 Linux；也不能在繁忙 Real 服务器上边编译边交易。
-- **双 crate、双运行模式**：最终只安装 `mm-core` 嵌入的 `exchange-connectors` 主二进制。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三个策略。
+- **双 crate、双计算进程、仅 Trader 有 Shadow/Real**：最终复用 `mm-core` 共同数学库，独立 Trader 和 Learner 二进制分别运行；只有 Trader 具备 Shadow 或独立授权 Real。现有安装器仍提供一套服务与它启动的短命 model-build，不等于独立常驻 Learner。**一套 Shadow unit / launcher**：真实公共数据、完整模型时的 no-send QVI，否则只读 `ModelUnavailable`。**一套经授权 Real unit / launcher**：相同 Core，真实私有账户和发送能力。独立 fenced watchdog 只负责撤单/核账/必要减险，不是第三个策略。
 - **不可变 Release**：二进制 SHA、代码提交、配置 schema、不可变模型语义/后验表示/认证域与净财富继续价值一致的 SHA、绝对授权 T/处置 g、方向/持有时限及风险/学习委托、Binance 最新规则/费率身份与权限共同构成发布 manifest；交易所事实必须在启动时重新从 API 获取，不因 manifest 就认定永久有效。
 - **部署目录**：`/opt/mm/releases/<sha>/`、`/opt/mm/current`、`/etc/mm/`、`/var/lib/mm/model/`、`/var/lib/mm/state/`、`/var/lib/mm/logs/{rolling,incidents,reports}`；凭据最小权限，不入 Git 或日志。
 - **保护**：Real 首单前启用 Binance 交易所 `countdownCancelAll`，独立 watchdog 已可接管/Cancel All/查询；停止后必须核验普通及适用条件/Algo 订单和真实仓位。`Clean` 只有真实核账才可声明，无法联系交易所则保留 `Unclean`。
@@ -28,7 +35,7 @@
 - 不可变 Release 目录 `/opt/mm/releases/<sha>/bin/`（全部二进制、启动器和 manifest 的 SHA 命名），并原子切换 `/opt/mm/current -> releases/<sha>/`；
 - `exchange-connectors`（live）与 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）；
 - 唯一 `mm-shadow-run` + `mm-shadow@.service`：运行 `shadow`。没有 `model_release_file` 也没有 `model_lifecycle` 时只读采集并在 runlog / 退出报告写 `ModelUnavailable`；配置 `model_lifecycle` 后服务自己从已提交的真实行情预热、建模并安装（见[运行手册](../docs/OPERATIONS.md) 3a）；有 SHA 绑定的 Release 时记录 no-send QVI 候选。启动器拒绝 private、execution、control_socket、内联 `model_release`、非 false 的交易能力、缺 runlog；
-- `mm-real-run` + `mm-real@.service`：运行 `real`，经用户单独授权后启动，配置需含 `model_release_file` 与 `execution`（私有 feed + durable-before-send）；凭据来自 `/etc/mm/<instance>.env`（mode 0600）；
+- `mm-real-run` + `mm-real@.service`：运行 `real`，经用户单独授权后启动；当前可选 SHA-bound `model_release_file` 静态模式或另外获批的 `model_lifecycle` adaptive 模式（必须具备 upgrade、own_orders 和实例内模型保存），并要求真实私有 feed、execution、durable-before-send 和完整生产准入。凭据来自 `/etc/mm/<instance>.env`（mode 0600）；模型自动学习不等于自动取得真实交易权限；
 - `mm-watchdog-run` + `mm-watchdog@.service`：独立 fenced watchdog，紧急接管后只能 cancel/reduce/reconcile，不可 post/amend，使用独立 emergency WAL；
 - `mm-mkconfig.py`、`mm-preflight.sh`、`mm-report.py`、`mm-shadow-stop`、`mm-real-stop`、`mm-watchdog-stop`。
 

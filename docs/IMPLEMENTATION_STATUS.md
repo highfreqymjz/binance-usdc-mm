@@ -1,6 +1,23 @@
 # 实施状态与差距
 
-草稿基线为 `87ba63e6c9be`。2026-11-21 起的自适应生命周期改造（#224–#228）另见下表新增三行，它们只核对到 `cargo check`。本表其余部分核对 2026-11-20 本地 `main`（HEAD `df8d431d208f3f701ed3912981aedecf006d5be4`）的工作树，包括未提交的联合核与控制器工作。当前决策版本和 WAL 重放边界见下文。系统级判断与后续优先级见[架构复盘](ARCHITECTURE_REVIEW_20261120.md)。它记录源码能提供的证据。运行资格按具体发布、数据、账户及委托登记。实施目标见[交付路线](IMPLEMENTATION_ROADMAP.md)。
+## 2026-11-22 最新目标对照（截至 #258 合并）
+
+|问题|已合并代码/基础|仍需要什么|
+|---|---|---|
+|权威 Trader|单写者、FSM、账务/WAL、联合后验、Rooted QVI|真实 Linux Active→QVI、恢复和计算截止分布|
+|独立 Learning|#245 短命 model-build 进程，#252 可选 cgroup；#242 仅将部分学习线程限制到处理器|独立**常驻**、有持久 WAL 消费水位/统计/自身恢复的 Learner 尚未交付；现有生命周期仍在服务进程|
+|数据与构建性能|#241–#244、#246、#249–#250、#255–#258 共享回执/序列、WAL 补读、增量订单证据、预校验、核/观察映射共享、IPC 每包回执仅一次|拟合仍读取 Dataset，目标机器 RAM/积压/延迟效益 NotVerified|
+|在线统计|#254 固定 Hawkes 律的 OnlineFilter（事件数、sum log λ、补偿量、对应模型身份和水位）|是诊断而非独立 Learner 或任意新 Hawkes 参数的充分统计|
+|模型选择|#247 有界 q_ij 拟合、候选评分；#256 从声明的真实资金/风险范围生成 lifecycle 方案|真实候选重过滤/升级、同经济域比较及实际成功率 NotVerified|
+|净财富控制|Rooted sparse paired QVI，有部分共享图/continuation；#248 核身份缓存与决策工作计数，#257 观察映射复用|目标跨事件/跨进程 continuation 工件与按价值区间局部精化未实现或未验收|
+|费用与 Funding|真实账户与财富合同已有基础|当前 Maker Fee==0 硬 gate 不接受真实正费用或合法返佣；跨 Funding 及退出风险需目标核验|
+|自身订单/收益|LearningStore、action_evidence、部分配对资格工具|缺真实成熟 Own Fill–Markout–Exit、完整净财富与可识别行动覆盖|
+|运行|东京 11/22 曾从真实行情构建并安装诊断模型|8 秒内退役，无 ObservedPrior 或 QVI；#241–#258 后的实际 Shadow 尚未验收|
+
+**读法**：相关 PR 说“cargo check passed / not executed”时，只记为代码检查；不能宣称完整模型、Shadow、Live、profit 或内存优化已有实测。历史证据 [东京 11/22](evidence/2026-11-22-tokyo-lifecycle-shadow.md) 不改写，新实验应按实际 SHA 追加记录。
+
+
+下方原逐文件审查表由 2026-11-20 基线与 11-21/22 新增提交逐步累积，部分“当时状态”是历史快照；最新目标以 [双核心实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 与 [路线图 D0–D8](IMPLEMENTATION_ROADMAP.md) 为准。**源码已合并、局部编译通过、目标 Linux 实测、真实经济资格是四种不同证据**，不可互相替代。最后有来源的东京模型 Shadow 未形成 ObservedPrior/QVI，Maker Real 新风险仍未验收。
 
 |代码位置|已有能力|走通闭环还需证明什么|
 |---|---|---|

@@ -1,5 +1,24 @@
 # Binance USDC 做市系统交付路线
 
+## 2026-11-22 最新交付主线：独立双核心（D0–D8）
+
+**本节和 [双核心最终实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 是最新开发规范**。下方旧 M1–M6 是 2026-11-21 单服务生命周期的过渡里程碑，不表示两个独立常驻核心已经完成。
+
+|阶段|模块 Owner|必要交付|关闭条件|
+|---|---|---|---|
+|D0 共同合同|Core/集成|同一 JointKernel/Posterior、QVI、模型身份、WAL/权限/绝对 T/g|Trader/Learner 无第二经济模型或订单写者|
+|D1 进程隔离|Runtime/Storage|Trader 与常驻 Learner 各为一个可独立重启的进程；只读 WAL 游标、cgroup 与错误隔离|Learner 停机/OOM 不影响 Trader 账务、行情与保护|
+|D2 证据预热|Learning|紧凑不可变段、固定核在线统计、未来参数拟合需要的事件、成熟自身订单结果|WAL cut 可靠可续读；来源 Gap 与 WorkerLag 严格区分|
+|D3 联合状态|Joint Model|Hawkes/Regime/Queue/隐藏执行/价格/财富共享核，有效域、逃逸与误差界|同一次 Sweep 仅一次财富/风险变更，域外明确 Unknown|
+|D4 实时计算|Solver|后台可复用 continuation、根动作条件传播、配对 QVI 与预算驱动精化|真实后验下持续产生可执行动作比较或明确拒绝，不伪造全域最优|
+|D5 版本升级|Runtime/Core|候选预校验、历史重过滤、账户/订单兼容、WAL 原子发布及确定性重放|有真实 ModelReady/ObservedPrior/ContinuousAssessment，错误时不破坏在途订单|
+|D6 经济执行|Economics/Execution|修复当前 Maker Fee==0 限制，真实 signed fees、Funding/退出/库存和硬风控|冻结真实账户/权限下可核账，Shadow 零发送|
+|D7 Linux Shadow|Integration|完整真实行情、Active、QVI、资源隔离、P99.9/RSS/backlog、完整 WAL replay|目标机器同一 SHA 的证据，不是仅编译/安装|
+|D8 Own Order|Evidence/Economics|另行授权、限定资本/损失的真实订单采样及成熟 Fill–Markout–Exit|完整库存周期净财富、时间外预测及风险结果有来源|
+
+**当前与目标分离**：#241–#258 已合并后台短命 build 进程/cgroup、WAL 补读、共享核/观察图与回执 IPC、在线 Hawkes 统计、一次窗口身份核验等。它们是双核心基础，并不是 D1 常驻 Learner 或 D4 跨事件 continuation 工件。最后有来源的 2026-11-22 东京 Shadow 安装后退役，没有后验/QVI；后续改进还需目标机验收。Real Maker 新风险资格与盈利证据均未得到。D0 冻结接口后 D1/D2 与 D3/D4 可由不同 Agent 并行，D5 不得跳过可恢复的因果水位，D7/D8 分开验收。
+
+
 本文是当前交付顺序和验收入口。系统目标见[最终设计](FINAL_SYSTEM_DESIGN.md)，源码状态见[实施状态](IMPLEMENTATION_STATUS.md)，数学定义与适用域见[数学假设](MATHEMATICAL_ASSUMPTIONS.md)，代码迁移边界见[清理与迁移](CLEANUP_AND_MIGRATION.md)，运行要求见[运行手册](OPERATIONS.md)。
 
 ## 交付顺序
@@ -44,7 +63,7 @@ Maker 资格必须来自同一个联合 QVI 的动作比较、匹配的 `T/g` co
 
 ## 自适应生命周期的里程碑
 
-按 2026-11-21 的改造方案排序。「代码」列指 `main` 上已合并且 `cargo check` 通过；「运行验收」须在目标主机上用真实数据取得，未取得的一律是 NotVerified。
+以下 M1–M6 是 **2026-11-21 单服务生命周期的过渡里程碑**，可用于核查现有代码路径，但不代表 D0–D8 的双核心目标已实现。「代码」为当时合并/局部编译声明；「运行验收」需要目标主机真实数据，未取得一律 NotVerified。
 
 |里程碑|结果|完成判据|代码|运行验收|
 |---|---|---|---|---|
