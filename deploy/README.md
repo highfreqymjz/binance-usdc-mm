@@ -4,7 +4,7 @@
 
 **最终目标：一个持有唯一真实账务与订单/发送权限的 Trading Core 进程、一个独立常驻无凭据/无下单能力且受 cgroup 限制的 Learning Core 进程，以及独立 fenced watchdog。** 共同数学核不复制为两套经济策略；Learner 只读提交过的 Core/Evidence WAL 水位和成熟自身订单结果，后台拟合、构建可复用 continuation 和内容寻址模型；Trader 校验并追平水位后才 WAL 原子安装。完整部署/算法/权限合同见 [双核心实施计划](../docs/DUAL_CORE_IMPLEMENTATION_PLAN.md)。
 
-**当前可执行的仍是过渡部署**：exchange-connectors 服务内管理 Collector/Fit/Score，启动受限的短命 model-build 进程，可使用 builder_cgroup。**常驻独立 Learner、它的 systemd unit、持久只读消费游标和跨事件 QVI continuation 尚未交付。** 以下命令均按当前实际 CLI 运行，不能凭文档自行创建资金权限或将未来 learner 命令当作已存在二进制。目标交付需验证两进程 cgroup/ACL、模型与 checkpoint 恢复、Learner OOM 下 Trader 独立保护、源 WAL 保留水位、目标 Linux Shadow 的真实后验和 QVI。
+**当前代码已有独立常驻 `learner-evidence` CLI、持久 WAL 消费游标/模型评分、短命 `model-build`，以及有限支持域的跨事件 continuation；但仓库没有经核验的独立 Learner systemd/ACL/cgroup 双进程部署。** Trader 仍保留部分协调线程。以下命令不能凭空授予资金权限。必须在目标 Linux 复核恢复与 OOM 隔离、WAL 归档水位、完整后验和 QVI；现存纯公开配置中的资金/库存值为占位，不能用于完整生命周期。参见[配置与证据真值账](../docs/CONFIG_AND_EVIDENCE_TRUTH.md)。
 
 
 发布包分别绑定模型版本与资金委托。新校准包先在 hard no-send Shadow 观察行动覆盖、超时和队列积压，再核验同一账户费用及授权。
@@ -124,7 +124,7 @@ sudo chmod 0600 /etc/mm/binance-BTCUSDC-real.env
 sudo systemctl start mm-real@binance-BTCUSDC-real
 ```
 
-首单前务必：查询真实零 Maker、账户规则、权限与预算；建立 Binance `countdownCancelAll`；核验 deadman/watchdog；确认 WAL/durable-before-send。没有真实账户核验不得开启新增风险。
+首单前务必：查询真实有符号 Maker/Taker 费率并与版本化合同核对、账户规则、权限与预算；建立 Binance `countdownCancelAll`；核验 deadman/watchdog；确认 WAL/durable-before-send。没有真实账户核验不得开启新增风险。
 
 ### Watchdog 安装步骤
 

@@ -9,9 +9,11 @@
 | 文件 | 当前用途 |
 |---|---|
 | `binance-shadow.json` | 唯一运行配置生成器模板，必须用真实官方规则生成。模板本身既没有 `model_lifecycle` 也没有模型发布：照它生成的实例**永远只采集**，启动日志写 `ModelUnavailable … public read-only collection, no candidates`，不会预热，也不会有候选 |
-| `model-lifecycle.json` | `mm-mkconfig.py --lifecycle` 的策略文件：模型结构和声明的先验。数量域、库存上限、亏损预算和时钟不在其中，由生成器从 `core.mandate` 和两个显式时刻推出；里面的队列前方量、命令延迟、回执与拒绝速率、失败退出分支、状态转移速率上界和各项容量都是**声明值**，不是测量结果。`reduce` 为 null：没有自身订单证据时不提供减仓动作 |
+| `model-lifecycle.json` | **仅供结构审查，不能直接用于完整生命周期**。预设回执/执行 Hazard 等是未识别先验，不能作为现实数据。`joint.reduce=null` 且存在可达库存，生成式 `g` 找不到减仓 IOC；当前配置入口应直接拒绝，而不是等待长时间预热后才构建失败。提供真实适用的退出执行律前只能做公共市场学习，不能宣称 QVI 完整或 Real 资格。 |
 | `control-status-request.json` | 唯一运维入口的只读控制请求 |
 | `binance-real.env.example` | 凭据环境变量名称说明，不包含授权或密钥 |
+
+**占位资金禁止用于正式 lifecycle：** `binance-shadow.json` 目前的 1000 USDC 资本、10 USDC 最大损失、100 BTC/100000 lots 最大库存是结构样例而非用户意愿或退出能力； `mm-mkconfig.py --lifecycle` 在未替换 `PLACEHOLDER` 的情况下必须拒绝。即使换掉占位标记，也需检查真实合约量纲、无发送评估 T、支持状态容量和真实 `reduce` 证据。详情见[配置与证据真值账](../docs/CONFIG_AND_EVIDENCE_TRUTH.md)。
 
 旧 service、demo-execution 和 connection 配置入口已删除，不保留旧路径兼容。运行时所需配置必须由 `deploy/bin/mm-mkconfig.py` 根据官方响应和操作者显式政策生成，不得使用测试夹具或合成账户数据。
 

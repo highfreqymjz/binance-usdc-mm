@@ -12,11 +12,11 @@
 |D3 联合状态|Joint Model|Hawkes/Regime/Queue/隐藏执行/价格/财富共享核，有效域、逃逸与误差界|同一次 Sweep 仅一次财富/风险变更，域外明确 Unknown|
 |D4 实时计算|Solver|后台可复用 continuation、根动作条件传播、配对 QVI 与预算驱动精化|真实后验下持续产生可执行动作比较或明确拒绝，不伪造全域最优|
 |D5 版本升级|Runtime/Core|候选预校验、历史重过滤、账户/订单兼容、WAL 原子发布及确定性重放|有真实 ModelReady/ObservedPrior/ContinuousAssessment，错误时不破坏在途订单|
-|D6 经济执行|Economics/Execution|修复当前 Maker Fee==0 限制，真实 signed fees、Funding/退出/库存和硬风控|冻结真实账户/权限下可核账，Shadow 零发送|
+|D6 经济执行|Economics/Execution|校验已实现的 signed Maker/Taker 费率与真实账户，补 Funding/退出/库存净财富、核账和硬风控|冻结真实账户/权限下可核账，Shadow 零发送|
 |D7 Linux Shadow|Integration|完整真实行情、Active、QVI、资源隔离、P99.9/RSS/backlog、完整 WAL replay|目标机器同一 SHA 的证据，不是仅编译/安装|
 |D8 Own Order|Evidence/Economics|另行授权、限定资本/损失的真实订单采样及成熟 Fill–Markout–Exit|完整库存周期净财富、时间外预测及风险结果有来源|
 
-**当前与目标分离**：#241–#258 已合并后台短命 build 进程/cgroup、WAL 补读、共享核/观察图与回执 IPC、在线 Hawkes 统计、一次窗口身份核验等。它们是双核心基础，并不是 D1 常驻 Learner 或 D4 跨事件 continuation 工件。最后有来源的 2026-11-22 东京 Shadow 安装后退役，没有后验/QVI；后续改进还需目标机验收。Real Maker 新风险资格与盈利证据均未得到。D0 冻结接口后 D1/D2 与 D3/D4 可由不同 Agent 并行，D5 不得跳过可恢复的因果水位，D7/D8 分开验收。
+**当前与目标分离（main 19470f68）**：已经接通独立 `learner-evidence` 入口、WAL 消费/检查点/候选评分与重过滤、部分已发布 fixed-disposal 界和跨事件 QVI 后缀缓存；尚未取得目标机的 Learner OOM 隔离、真实 Warmup→ObservedPrior→QVI、长期延迟及经济验收。当前示例的 PLACEHOLDER 资金和 `joint.reduce=null` 无法用作完整可退出模型。2024-01-15 BTCUSDC 公共 Hawkes NLL/保存恢复是历史局部回归，不是 2026 目标 Linux 验收。详见[配置与证据真值账](CONFIG_AND_EVIDENCE_TRUTH.md)。D7/D8 仍分别验收。
 
 
 本文是当前交付顺序和验收入口。系统目标见[最终设计](FINAL_SYSTEM_DESIGN.md)，源码状态见[实施状态](IMPLEMENTATION_STATUS.md)，数学定义与适用域见[数学假设](MATHEMATICAL_ASSUMPTIONS.md)，代码迁移边界见[清理与迁移](CLEANUP_AND_MIGRATION.md)，运行要求见[运行手册](OPERATIONS.md)。
