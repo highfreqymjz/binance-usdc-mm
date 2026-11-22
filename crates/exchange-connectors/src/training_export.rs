@@ -137,6 +137,8 @@ pub struct Dataset {
 pub const FORMAT: &str = "mm-training-dataset-v3";
 pub const MAXIMUM_WIRE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub const MAXIMUM_DATASET_WIRE_BYTES: usize = 256 * 1024 * 1024;
+/// The push error of an [`Assembler`] whose retained wire bytes are full.
+pub const WIRE_CAPACITY_EXCEEDED: &str = "training dataset wire evidence capacity exceeded";
 
 fn validate_wire_payload(
     public: &mm_core::input::PublicObservation,
@@ -466,10 +468,11 @@ impl Dataset {
     }
 }
 
-pub struct Exporter {
-    _dir: tempfile_dir::Dir,
-    engine: Engine,
-    session: Session,
+/// Turns committed batches and the Core state each one left into the
+/// dataset's sequences, receipts and retained wire payloads. It holds no
+/// kernel: [`Exporter`] feeds it from a replay, the model lifecycle
+/// (`model_lifecycle`) from the live session's own committed batches.
+pub struct Assembler {
     spec: Spec,
     current: Option<(Sequence, Vec<Annotation>)>,
     last_time: Option<f64>,
@@ -477,12 +480,21 @@ pub struct Exporter {
     annotations: Vec<Vec<Annotation>>,
     signatures: BTreeMap<String, u64>,
     breaks: BTreeMap<String, u64>,
-    refused: BTreeMap<String, u64>,
-    replayed: u64,
-    last_receive_ns: u64,
     receipt_audit: Vec<ReceiptEvidence>,
     wire_payloads: BTreeMap<String, String>,
     wire_bytes: usize,
+    maximum_wire_bytes: usize,
+    records: u64,
+}
+
+pub struct Exporter {
+    _dir: tempfile_dir::Dir,
+    engine: Engine,
+    session: Session,
+    assembler: Assembler,
+    refused: BTreeMap<String, u64>,
+    replayed: u64,
+    last_receive_ns: u64,
 }
 
 /// A scratch directory for the replay kernel's own journal, removed on drop.
@@ -499,33 +511,18 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
     *map.entry(key.to_owned()).or_default() += 1;
 }
 
-impl Exporter {
-    /// `scratch` must not exist; it holds the replay kernel's journal.
-    pub fn new(
-        binding: Binding,
-        core: Config,
-        spec: Spec,
-        scratch: &std::path::Path,
-    ) -> Result<Self> {
+impl Assembler {
+    pub fn new(spec: Spec) -> Result<Self> {
+        Self::with_capacity(spec, MAXIMUM_DATASET_WIRE_BYTES)
+    }
+    /// `maximum_wire_bytes` bounds the retained original payloads; reaching
+    /// it is an error of the push, never a silent truncation.
+    pub fn with_capacity(spec: Spec, maximum_wire_bytes: usize) -> Result<Self> {
         spec.validate()?;
-        std::fs::create_dir(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-        let dir = tempfile_dir::Dir(scratch.to_path_buf());
-        let mut engine = Engine::create(&scratch.join("replay.wal"), core, 64 << 20)?;
-        engine.set_journal_maximum_bytes(u64::MAX / 4)?;
-        engine.set_group_commit(Some(mm_core::journal::GroupCommit {
-            maximum_records: 65536,
-            maximum_bytes: 64 << 20,
-            maximum_age: std::time::Duration::from_secs(3600),
-        }))?;
-        let mut session = Session::new(binding, &engine)?;
-        session.set_observation_tap(Some(ObservationTap {
-            schema: spec.schema.clone(),
-            batches: vec![],
-        }));
+        if maximum_wire_bytes == 0 || maximum_wire_bytes > MAXIMUM_DATASET_WIRE_BYTES {
+            return Err("training wire capacity outside the dataset bound".into());
+        }
         Ok(Self {
-            _dir: dir,
-            engine,
-            session,
             spec,
             current: None,
             last_time: None,
@@ -533,90 +530,31 @@ impl Exporter {
             annotations: vec![],
             signatures: BTreeMap::new(),
             breaks: BTreeMap::new(),
-            refused: BTreeMap::new(),
-            replayed: 0,
-            last_receive_ns: 0,
             receipt_audit: vec![],
             wire_payloads: BTreeMap::new(),
             wire_bytes: 0,
+            maximum_wire_bytes,
+            records: 0,
         })
     }
-    fn clock(&mut self, receive_ns: u64) -> Result<()> {
-        if receive_ns < self.last_receive_ns {
-            return Err(format!(
-                "receive clock moved backwards ({receive_ns} after {}): export each run separately",
-                self.last_receive_ns
-            ));
-        }
-        self.last_receive_ns = receive_ns;
-        self.replayed += 1;
-        Ok(())
+    pub fn spec(&self) -> &Spec {
+        &self.spec
     }
-    /// An official (rules/time/unavailable) record. Its response is read on
-    /// the request path and journaled after stream frames received later, so
-    /// its receive time may precede the replay clock; the live Session
-    /// applies it at `max(receive_ns, kernel clock)` in WAL order
-    /// (`Session::official_at_with_validity`), and so does the export.
-    fn official_clock(&mut self, receive_ns: u64) {
-        self.last_receive_ns = self.last_receive_ns.max(receive_ns);
-        self.replayed += 1;
+    /// Records accepted into sequences (priors excluded).
+    pub fn records(&self) -> u64 {
+        self.records
     }
-    fn public_provenance(
-        &mut self,
-        raw: &[u8],
-        receive_ns: u64,
-        connection: Option<u32>,
-        wall_time_ns: Option<u64>,
-    ) -> Result<()> {
-        self.clock(receive_ns)?;
-        if let Err(reason) = self.session.public_provenance_at(
-            &mut self.engine,
-            raw,
-            receive_ns,
-            receive_ns,
-            connection,
-            wall_time_ns,
-        ) {
-            count(&mut self.refused, &reason);
-            self.end(&format!("rejected public evidence: {reason}"));
-        }
-        self.observe(receive_ns, Some(raw))
+    pub fn wire_bytes(&self) -> usize {
+        self.wire_bytes
     }
-    /// A public transport heartbeat.
-    pub fn heartbeat(&mut self, receive_ns: u64) -> Result<()> {
-        self.clock(receive_ns)?;
-        if let Err(reason) =
-            self.session
-                .transport_at(&mut self.engine, false, receive_ns, receive_ns)
-        {
-            count(&mut self.refused, &reason);
-        }
-        self.observe(receive_ns, None)
+    /// Model time of the last accepted record or prior.
+    pub fn last_time(&self) -> Option<f64> {
+        self.last_time
     }
-    /// One canonical frame (a synthetic or canonical source).
-    pub fn canonical(&mut self, frame: mm_core::input::Frame) -> Result<()> {
-        let receive_ns = frame.receive_ns;
-        self.clock(receive_ns)?;
-        if let Err(reason) = self.session.canonical(&mut self.engine, frame, receive_ns) {
-            count(&mut self.refused, &reason);
-        }
-        self.observe(receive_ns, None)
+    pub fn note(&mut self, reason: &str) {
+        count(&mut self.breaks, reason);
     }
-    /// The public connection ended: the book is invalid until a snapshot.
-    pub fn disconnect(&mut self) -> Result<()> {
-        self.session.disconnect(&mut self.engine, false)
-    }
-    /// A new recorded process/observation epoch; no missing interval is
-    /// exported as silence and no live recovery qualification is inferred.
-    pub fn restart(&mut self, reason: &str) -> Result<()> {
-        self.end(reason);
-        self.session.disconnect_public(&mut self.engine, reason)?;
-        let tap = self.session.set_observation_tap(None);
-        self.session = Session::new(self.session.binding.clone(), &self.engine)?;
-        self.session.set_observation_tap(tap);
-        Ok(())
-    }
-    fn end(&mut self, reason: &str) {
+    pub fn end(&mut self, reason: &str) {
         count(&mut self.breaks, reason);
         if let Some((sequence, notes)) = self.current.take() {
             if sequence.received.is_empty() {
@@ -630,6 +568,7 @@ impl Exporter {
     }
     fn receipt_evidence(
         &mut self,
+        state: &mm_core::engine::State,
         batch: &crate::session::TappedBatch,
         raw: Option<&[u8]>,
     ) -> Result<ReceiptEvidence> {
@@ -648,13 +587,14 @@ impl Exporter {
                 validate_wire_payload(public, &sha256, raw)?;
             }
             if !self.wire_payloads.contains_key(&sha256) {
-                self.wire_bytes = self
+                let bytes = self
                     .wire_bytes
                     .checked_add(raw.len())
                     .ok_or("training wire capacity overflow")?;
-                if self.wire_bytes > MAXIMUM_DATASET_WIRE_BYTES {
-                    return Err("training dataset wire evidence capacity exceeded".into());
+                if bytes > self.maximum_wire_bytes {
+                    return Err(WIRE_CAPACITY_EXCEEDED.into());
                 }
+                self.wire_bytes = bytes;
                 self.wire_payloads.insert(
                     sha256.clone(),
                     std::str::from_utf8(raw)
@@ -668,7 +608,6 @@ impl Exporter {
                 reason: "original source bytes are unavailable at canonical ingress".into(),
             }
         };
-        let state = self.engine.state();
         let units = state.config.contract.units();
         Ok(ReceiptEvidence {
             run_id: frame.run_id.clone(),
@@ -710,19 +649,27 @@ impl Exporter {
             clock_offset_ms: None,
         })
     }
-    fn observe(&mut self, now_ns: u64, raw: Option<&[u8]>) -> Result<()> {
-        for batch in self.session.take_tapped() {
-            let mut receipt = self.receipt_evidence(&batch, raw)?;
-            if let Err(reason) = self.accept(&batch, now_ns, &mut receipt) {
-                self.end(&reason);
-            }
-            self.receipt_audit.push(receipt);
+    /// One committed batch with the Core state it left. A batch the gates
+    /// refuse ends the sequence; its receipt is retained either way. An
+    /// error is a capacity or evidence-identity failure of the dataset itself.
+    pub fn push(
+        &mut self,
+        state: &mm_core::engine::State,
+        batch: &crate::session::TappedBatch,
+        now_ns: u64,
+        raw: Option<&[u8]>,
+    ) -> Result<()> {
+        let mut receipt = self.receipt_evidence(state, batch, raw)?;
+        if let Err(reason) = self.accept(state, batch, now_ns, &mut receipt) {
+            self.end(&reason);
         }
+        self.receipt_audit.push(receipt);
         Ok(())
     }
     /// The session's model-ingestion gates, in its order.
     fn accept(
         &mut self,
+        state: &mm_core::engine::State,
         batch: &crate::session::TappedBatch,
         now_ns: u64,
         receipt: &mut ReceiptEvidence,
@@ -742,7 +689,6 @@ impl Exporter {
         {
             self.end("source_epoch_changed");
         }
-        let state = self.engine.state();
         let inputs = state.reference_price.is_some()
             && state.official_mark.is_some()
             && match &state.system_health {
@@ -850,15 +796,18 @@ impl Exporter {
         notes.push(note);
         *self.signatures.entry(batch.signature.clone()).or_default() += 1;
         self.last_time = Some(received.time);
+        self.records += 1;
         Ok(())
     }
-    pub fn finish(
-        mut self,
+    fn dataset(
+        self,
         source_kind: &str,
         symbol: &str,
         inputs: Vec<Input>,
+        replayed: u64,
+        refused: BTreeMap<String, u64>,
+        caveats: Vec<String>,
     ) -> Result<Dataset> {
-        self.end("end_of_recording");
         let spec_sha256 = crate::hash(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
         let dataset = Dataset {
             format: FORMAT.into(),
@@ -873,17 +822,205 @@ impl Exporter {
             annotations: self.annotations,
             signatures: self.signatures,
             breaks: self.breaks,
-            replayed: self.replayed,
-            refused: self.refused,
-            caveats: vec![
-                "replayed public recording; not verified against a live venue as an order outcome".into(),
-                "model clock is exact integer receive_ns minus the fixed spec.time_origin_ns, then converted to relative seconds; the export uses receive time for apply time".into(),
-                "every record is conditioned on the release's initial flow (no decisions in a public recording)".into(),
-            ],
+            replayed,
+            refused,
+            caveats,
         };
         dataset.validate()?;
         Ok(dataset)
     }
+    /// The dataset of everything pushed so far, leaving the assembler as it
+    /// is (its open sequence is closed in the copy only). The actual prior
+    /// (`prior_time`, `initial`) of the model about to be built replaces the
+    /// provisional one the collection started under, in the spec and in
+    /// every sequence, as an export under that model's own spec would carry.
+    pub fn snapshot(
+        &self,
+        source_kind: &str,
+        symbol: &str,
+        inputs: Vec<Input>,
+        prior: Option<(f64, InformationState)>,
+        caveats: Vec<String>,
+    ) -> Result<Dataset> {
+        let mut copy = Self {
+            spec: self.spec.clone(),
+            current: self.current.clone(),
+            last_time: self.last_time,
+            sequences: self.sequences.clone(),
+            annotations: self.annotations.clone(),
+            signatures: self.signatures.clone(),
+            breaks: self.breaks.clone(),
+            receipt_audit: self.receipt_audit.clone(),
+            wire_payloads: self.wire_payloads.clone(),
+            wire_bytes: self.wire_bytes,
+            maximum_wire_bytes: self.maximum_wire_bytes,
+            records: self.records,
+        };
+        copy.end("snapshot");
+        if let Some((prior_time, initial)) = prior {
+            copy.spec.prior_time = prior_time;
+            copy.spec.initial = initial;
+            for sequence in &mut copy.sequences {
+                sequence.prior_time = prior_time;
+                sequence.initial = copy.spec.initial.clone();
+            }
+        }
+        let replayed = copy.receipt_audit.len() as u64;
+        copy.dataset(source_kind, symbol, inputs, replayed, BTreeMap::new(), caveats)
+    }
+}
+
+impl Exporter {
+    /// `scratch` must not exist; it holds the replay kernel's journal.
+    pub fn new(
+        binding: Binding,
+        core: Config,
+        spec: Spec,
+        scratch: &std::path::Path,
+    ) -> Result<Self> {
+        spec.validate()?;
+        std::fs::create_dir(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        let dir = tempfile_dir::Dir(scratch.to_path_buf());
+        let mut engine = Engine::create(&scratch.join("replay.wal"), core, 64 << 20)?;
+        engine.set_journal_maximum_bytes(u64::MAX / 4)?;
+        engine.set_group_commit(Some(mm_core::journal::GroupCommit {
+            maximum_records: 65536,
+            maximum_bytes: 64 << 20,
+            maximum_age: std::time::Duration::from_secs(3600),
+        }))?;
+        let mut session = Session::new(binding, &engine)?;
+        session.set_observation_tap(Some(ObservationTap {
+            schema: spec.schema.clone(),
+            batches: vec![],
+        }));
+        Ok(Self {
+            _dir: dir,
+            engine,
+            session,
+            assembler: Assembler::new(spec)?,
+            refused: BTreeMap::new(),
+            replayed: 0,
+            last_receive_ns: 0,
+        })
+    }
+    fn clock(&mut self, receive_ns: u64) -> Result<()> {
+        if receive_ns < self.last_receive_ns {
+            return Err(format!(
+                "receive clock moved backwards ({receive_ns} after {}): export each run separately",
+                self.last_receive_ns
+            ));
+        }
+        self.last_receive_ns = receive_ns;
+        self.replayed += 1;
+        Ok(())
+    }
+    /// An official (rules/time/unavailable) record. Its response is read on
+    /// the request path and journaled after stream frames received later, so
+    /// its receive time may precede the replay clock; the live Session
+    /// applies it at `max(receive_ns, kernel clock)` in WAL order
+    /// (`Session::official_at_with_validity`), and so does the export.
+    fn official_clock(&mut self, receive_ns: u64) {
+        self.last_receive_ns = self.last_receive_ns.max(receive_ns);
+        self.replayed += 1;
+    }
+    fn public_provenance(
+        &mut self,
+        raw: &[u8],
+        receive_ns: u64,
+        connection: Option<u32>,
+        wall_time_ns: Option<u64>,
+    ) -> Result<()> {
+        self.clock(receive_ns)?;
+        if let Err(reason) = self.session.public_provenance_at(
+            &mut self.engine,
+            raw,
+            receive_ns,
+            receive_ns,
+            connection,
+            wall_time_ns,
+        ) {
+            count(&mut self.refused, &reason);
+            self.assembler
+                .end(&format!("rejected public evidence: {reason}"));
+        }
+        self.observe(receive_ns, Some(raw))
+    }
+    /// A public transport heartbeat.
+    pub fn heartbeat(&mut self, receive_ns: u64) -> Result<()> {
+        self.clock(receive_ns)?;
+        if let Err(reason) =
+            self.session
+                .transport_at(&mut self.engine, false, receive_ns, receive_ns)
+        {
+            count(&mut self.refused, &reason);
+        }
+        self.observe(receive_ns, None)
+    }
+    /// One canonical frame (a synthetic or canonical source).
+    pub fn canonical(&mut self, frame: mm_core::input::Frame) -> Result<()> {
+        let receive_ns = frame.receive_ns;
+        self.clock(receive_ns)?;
+        if let Err(reason) = self.session.canonical(&mut self.engine, frame, receive_ns) {
+            count(&mut self.refused, &reason);
+        }
+        self.observe(receive_ns, None)
+    }
+    /// The public connection ended: the book is invalid until a snapshot.
+    pub fn disconnect(&mut self) -> Result<()> {
+        self.session.disconnect(&mut self.engine, false)
+    }
+    /// A new recorded process/observation epoch; no missing interval is
+    /// exported as silence and no live recovery qualification is inferred.
+    pub fn restart(&mut self, reason: &str) -> Result<()> {
+        self.assembler.end(reason);
+        self.session.disconnect_public(&mut self.engine, reason)?;
+        let tap = self.session.set_observation_tap(None);
+        self.session = Session::new(self.session.binding.clone(), &self.engine)?;
+        self.session.set_observation_tap(tap);
+        Ok(())
+    }
+    fn observe(&mut self, now_ns: u64, raw: Option<&[u8]>) -> Result<()> {
+        for batch in self.session.take_tapped() {
+            let gap = batch.causal_gap.is_some();
+            self.assembler
+                .push(self.engine.state(), &batch, now_ns, raw)?;
+            // The sequence ended at the hole. Sources whose stream resumed
+            // take a new history origin, as the live lifecycle gives them
+            // before its next model epoch, so the records after the hole form
+            // a sequence of their own instead of being excluded for the rest
+            // of the recording. The receipt above still names the gap.
+            if gap && self.engine.state().continuous.is_none() {
+                let now_ns = self.engine.state().clock_ns;
+                self.engine
+                    .apply(mm_core::engine::Event::PublicHistoryOrigin { now_ns })?;
+            }
+        }
+        Ok(())
+    }
+    pub fn finish(
+        mut self,
+        source_kind: &str,
+        symbol: &str,
+        inputs: Vec<Input>,
+    ) -> Result<Dataset> {
+        self.assembler.end("end_of_recording");
+        self.assembler.dataset(
+            source_kind,
+            symbol,
+            inputs,
+            self.replayed,
+            self.refused,
+            replay_caveats(),
+        )
+    }
+}
+
+fn replay_caveats() -> Vec<String> {
+    vec![
+        "replayed public recording; not verified against a live venue as an order outcome".into(),
+        "model clock is exact integer receive_ns minus the fixed spec.time_origin_ns, then converted to relative seconds; the export uses receive time for apply time".into(),
+        "every record is conditioned on the release's initial flow (no decisions in a public recording)".into(),
+    ]
 }
 
 /// Replays an evidence WAL of a public run (all segments in chain order,
@@ -915,7 +1052,7 @@ pub fn replay_evidence_wal(
         let mut reader = mm_core::journal::FileReader::open(&path, maximum_record_bytes)?;
         for record in reader.by_ref() {
             if maximum_records.is_some_and(|m| exporter.replayed >= m) {
-                count(&mut exporter.breaks, "maximum_records_reached");
+                exporter.assembler.note("maximum_records_reached");
                 return Ok(inputs);
             }
             let record = record?;
@@ -988,13 +1125,13 @@ pub fn replay_evidence_wal(
                     // Its receipt is built now, against the coverage the
                     // kernel had when it applied it, not after later frames.
                     let applied = exporter.engine.state().clock_ns;
-                    let before = exporter.receipt_audit.len();
+                    let before = exporter.assembler.receipt_audit.len();
                     exporter.observe(applied, None)?;
                     // The clock query's receipt carries its offset bounds:
                     // the evidence that turns receive − exchange time into
                     // a delivery delay (#96).
                     if let Some(offset) = offset {
-                        for receipt in &mut exporter.receipt_audit[before..] {
+                        for receipt in &mut exporter.assembler.receipt_audit[before..] {
                             if receipt.source == "official/fapi/v1/time" {
                                 receipt.clock_offset_ms = Some(offset);
                             }
@@ -1040,7 +1177,7 @@ pub fn replay_evidence_wal(
                     path.display()
                 ));
             }
-            count(&mut exporter.breaks, "torn_final_record_ignored");
+            exporter.assembler.note("torn_final_record_ignored");
         }
     }
     Ok(inputs)

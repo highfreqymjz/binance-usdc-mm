@@ -201,6 +201,8 @@ pub enum Reason {
     HaltWalBudget,
     HaltRiskBudgetExceeded,
     GateBlockedModelUnavailable,
+    /// A transition of the automatic model lifecycle (`model_lifecycle`).
+    ModelLifecycle,
     WsComplianceRefused,
     WsThrottled,
     EgressRefused,
@@ -469,6 +471,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
         Reason::GateBlockedModelUnavailable,
         "gate_blocked_model_unavailable",
     ),
+    (Reason::ModelLifecycle, "model_lifecycle"),
     (Reason::WsComplianceRefused, "ws_compliance_refused"),
     (Reason::WsThrottled, "ws_throttled"),
     (Reason::EgressRefused, "egress_refused"),

@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed: v86 persists cancel protection on model outage.
-pub const STATE_VERSION: u32 = 91;
+pub const STATE_VERSION: u32 = 92;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -403,6 +403,26 @@ pub enum Event {
     InstallContinuous {
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
         risk_resources: Vec<f64>,
+    },
+    /// Ends the installed model's epoch when its posterior can no longer be
+    /// reconstructed (an identified observation gap, a model fault, a
+    /// restart whose history cannot be refiltered). The artifact, its
+    /// retained statistics and every proposal of it leave the state; the
+    /// public sources take a new history origin; delegated risk resources
+    /// become the ceiling of the next installation, never replenished. The
+    /// next epoch needs its own installed model and observed prior. Refused
+    /// while a posterior is active or an order or command is unresolved.
+    RetireContinuous {
+        reason: String,
+        now_ns: u64,
+    },
+    /// Without an installed model there is no posterior a hole could
+    /// invalidate: every public source whose stream resumed after a gap takes
+    /// a new history origin (`PublicCursor::rebase_origin`), so the next
+    /// model epoch is conditioned only on history after it. Refused while a
+    /// model is installed; that epoch is ended by `RetireContinuous`.
+    PublicHistoryOrigin {
+        now_ns: u64,
     },
     /// Reactivate retained statistics only after the intervening Core history
     /// has been re-filtered under the same artifact and current execution
@@ -820,6 +840,13 @@ pub struct State {
     pub continuous_likelihood: Option<LikelihoodRecord>,
     /// Counts committed Canonical frames for the installed artifact.
     pub joint_frame_coverage: Option<JointFrameCoverage>,
+    /// Model epochs installed on this journal (`InstallContinuous`).
+    #[serde(default)]
+    pub model_epoch: u64,
+    /// Delegated risk resources left by the last retired epoch: the ceiling
+    /// of the next installation's resources.
+    #[serde(default)]
+    pub retired_resources: Option<Vec<f64>>,
     #[serde(deserialize_with = "required_option")]
     pub continuous_sources: Option<FilteredSources>,
     pub safety: crate::safety::Safety,
@@ -1412,6 +1439,8 @@ impl State {
             continuous_flow: None,
             continuous_batch_time: None,
             retained_continuous: None,
+            model_epoch: 0,
+            retired_resources: None,
             continuous_likelihood: None,
             joint_frame_coverage: None,
             continuous_sources: None,
@@ -4576,6 +4605,16 @@ impl State {
                 {
                     return Err("continuous path-risk resource dimension/domain mismatch".into());
                 }
+                if let Some(ceiling) = &self.retired_resources
+                    && (ceiling.len() != risk_resources.len()
+                        || risk_resources.iter().zip(ceiling).any(|(r, c)| r > c))
+                {
+                    return Err("model installation replenishes delegated risk".into());
+                }
+                self.model_epoch = self
+                    .model_epoch
+                    .checked_add(1)
+                    .ok_or("model epoch overflow")?;
                 self.continuous_resources = risk_resources.clone();
                 self.joint_frame_coverage = Some(JointFrameCoverage::new(artifact)?);
                 self.continuous = Some(Arc::from(artifact.clone()));
@@ -4586,6 +4625,65 @@ impl State {
                 self.continuous_batch_time = None;
                 self.continuous_since_ns = None;
                 self.model_unavailable = None;
+            }
+            Event::PublicHistoryOrigin { now_ns } => {
+                self.clock(*now_ns)?;
+                if self.continuous.is_some() {
+                    return Err(
+                        "an installed model epoch is retired, not rebased under its posterior"
+                            .into(),
+                    );
+                }
+                for source in self.public_sources.values_mut() {
+                    source.rebase_origin();
+                }
+            }
+            Event::RetireContinuous { reason, now_ns } => {
+                self.clock(*now_ns)?;
+                if reason.is_empty() || self.continuous.is_none() {
+                    return Err("no installed model epoch to retire, or no reason".into());
+                }
+                if self.continuous_state.is_some() {
+                    return Err(
+                        "an active posterior is replaced by a refiltered model, not retired"
+                            .into(),
+                    );
+                }
+                if self.orders.values().any(|o| !o.order.terminal)
+                    || self.commands.values().any(|c| {
+                        matches!(
+                            c.status,
+                            CommandStatus::Waiting
+                                | CommandStatus::Prepared
+                                | CommandStatus::Attempted
+                                | CommandStatus::Unknown
+                        )
+                    })
+                {
+                    return Err(
+                        "model epoch retirement requires every order and command resolved".into(),
+                    );
+                }
+                self.retired_resources = Some(self.continuous_resources.clone());
+                self.continuous = None;
+                self.continuous_joint = None;
+                self.continuous_time = None;
+                self.continuous_flow = None;
+                self.continuous_batch_time = None;
+                self.continuous_since_ns = None;
+                self.continuous_sources = None;
+                self.continuous_likelihood = None;
+                self.continuous_resources = Vec::new();
+                self.retained_continuous = None;
+                self.joint_frame_coverage = None;
+                self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
+                self.model_fault = None;
+                self.model_unavailable = Some(format!("model epoch retired: {reason}"));
+                for source in self.public_sources.values_mut() {
+                    source.rebase_origin();
+                }
             }
             Event::ReactivateContinuous {
                 artifact_sha256,
@@ -7312,6 +7410,8 @@ impl Engine {
             | Event::ReactivateContinuous { .. }
             | Event::ReplaceObservedModel { .. }
             | Event::ObservedPrior { .. } => Class::Risk,
+            // Removes model state only: it must commit when risk is refused.
+            Event::RetireContinuous { .. } => Class::Safety,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
@@ -7403,6 +7503,12 @@ impl Engine {
         self.apply(Event::InstallContinuous {
             artifact: Box::new(artifact),
             risk_resources,
+        })
+    }
+    pub fn retire_continuous(&mut self, reason: &str, now_ns: u64) -> Result<u64> {
+        self.apply(Event::RetireContinuous {
+            reason: reason.into(),
+            now_ns,
         })
     }
     pub fn decide_continuous(

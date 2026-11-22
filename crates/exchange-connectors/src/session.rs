@@ -76,7 +76,6 @@ pub struct Session {
     /// Offline training export only (`training_export`): records the
     /// signature and content of every committed batch. Read-only: it never
     /// changes what is applied or decided.
-    #[cfg(feature = "offline-tools")]
     #[serde(skip)]
     tap: Option<ObservationTap>,
 }
@@ -93,13 +92,11 @@ pub(crate) struct ShadowEvaluation {
 /// Signature and content of each batch the session committed, in order, as
 /// the model would have been handed them (audit A2). The schema is the one
 /// a release declares; a missing schema cannot become a fact-kind signature.
-#[cfg(feature = "offline-tools")]
 #[derive(Clone, Debug)]
 pub struct ObservationTap {
     pub schema: mm_core::observation::Schema,
     pub batches: Vec<TappedBatch>,
 }
-#[cfg(feature = "offline-tools")]
 #[derive(Clone, Debug)]
 pub struct TappedBatch {
     /// The actual canonical packet that produced this observation. Training
@@ -369,7 +366,6 @@ impl Session {
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             fee_schedule_expired: None,
-            #[cfg(feature = "offline-tools")]
             tap: None,
         })
     }
@@ -421,6 +417,16 @@ impl Session {
             observation_schema: release.observation_schema,
         });
         Ok(())
+    }
+
+    /// The installed model epoch was retired (`Event::RetireContinuous`):
+    /// this session no longer reads any release's observation law.
+    pub(crate) fn has_model(&self) -> bool {
+        self.model.is_some()
+    }
+    pub(crate) fn clear_model(&mut self) {
+        self.model = None;
+        self.shadow_review_ns.set(None);
     }
 
     /// Replaces the running model by an admitted `release` (final design
@@ -898,12 +904,10 @@ impl Session {
     }
     /// Starts (Some) or stops recording committed batches; returns the
     /// previous recorder with what it collected.
-    #[cfg(feature = "offline-tools")]
     pub fn set_observation_tap(&mut self, tap: Option<ObservationTap>) -> Option<ObservationTap> {
         std::mem::replace(&mut self.tap, tap)
     }
     /// Takes the batches recorded since the last call.
-    #[cfg(feature = "offline-tools")]
     pub fn take_tapped(&mut self) -> Vec<TappedBatch> {
         self.tap
             .as_mut()
@@ -1109,7 +1113,6 @@ impl Session {
         // events can carry no canonical market or fill facts; they must not
         // collapse to the same empty signature.
         let schema = self.model.as_ref().map(|m| &m.observation_schema);
-        #[cfg(feature = "offline-tools")]
         let schema = schema.or_else(|| self.tap.as_ref().map(|t| &t.schema));
         let (signature, _content) = schema
             .map(|schema| {
@@ -1175,7 +1178,6 @@ impl Session {
         } else {
             None
         };
-        #[cfg(feature = "offline-tools")]
         let tapped_frame = self.tap.as_ref().map(|_| frame.clone());
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
@@ -1187,7 +1189,6 @@ impl Session {
         if private_frame {
             crate::stage_marks::stamp(crate::stage_marks::Mark::Private);
         }
-        #[cfg(feature = "offline-tools")]
         if let Some(tap) = &mut self.tap {
             tap.batches.push(TappedBatch {
                 frame: tapped_frame.ok_or("observation tap frame missing")?,
@@ -1420,6 +1421,17 @@ impl Session {
                 })?;
             } else if engine.state().continuous_state.is_some()
                 && engine.state().model_unavailable.is_none()
+                // A print older than the source's declared history origin
+                // (`PublicCursor::rebase_origin`) precedes the posterior's
+                // own prior: it is history evidence, not a hole in what the
+                // posterior was conditioned on.
+                && engine
+                    .state()
+                    .public_sources
+                    .get(mm_core::input::PublicStream::AggregateTrade.source())
+                    .is_none_or(|cursor| {
+                        cursor.gap != Some(mm_core::input::PublicGap::InitialHistory)
+                    })
             {
                 engine.apply(Event::ModelUnavailable {
                     reason: "late historical evidence requires conditional reconstruction".into(),

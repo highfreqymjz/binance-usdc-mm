@@ -367,6 +367,31 @@ impl PublicCursor {
             .as_ref()
             .is_some_and(|g| *g != PublicGap::InitialHistory)
     }
+    /// Declares the stream's history before its present position unknown,
+    /// exactly as it is for a source seen for the first time. Only a gap whose
+    /// stream has resumed is rebased: the connection is live again and its
+    /// next native id is the successor of the last one, so a later hole is
+    /// identified anew. A process restart the stream has not yet answered and
+    /// every depth reconstruction state stay as they are: the first is not a
+    /// position, the second is repaired by a snapshot and its bridge.
+    ///
+    /// The missing aggregate-trade ids stay recorded: a late print of one of
+    /// them is still history evidence of that id. No posterior may span this
+    /// call; the kernel retires the model epoch in the same transaction.
+    pub fn rebase_origin(&mut self) -> bool {
+        match self.gap {
+            Some(
+                PublicGap::ConnectionChanged
+                | PublicGap::AggregateTradeGap
+                | PublicGap::LateHistorical,
+            ) => {
+                self.gap = Some(PublicGap::InitialHistory);
+                self.history_incomplete = true;
+                true
+            }
+            _ => false,
+        }
+    }
     pub fn observe(&mut self, observation: &PublicObservation, receive_ns: u64) -> Result<()> {
         let duplicate = self.duplicate(observation)?;
         if duplicate && !self.reconstructs_depth(observation) {
@@ -477,13 +502,22 @@ impl PublicCursor {
                 .native_sequence
                 .ok_or("historical aggregate trade lacks native id")?;
             self.missing_native_sequences.remove(&id);
-            self.gap = if self.missing_native_sequences.is_empty() {
-                None
-            } else {
-                Some(PublicGap::LateHistorical)
-            };
+            // After `rebase_origin` the missing ids precede the declared
+            // origin: filling one identifies nothing about the history since.
+            if self.gap != Some(PublicGap::InitialHistory) {
+                self.gap = if self.missing_native_sequences.is_empty() {
+                    None
+                } else {
+                    Some(PublicGap::LateHistorical)
+                };
+            }
         } else {
             self.native_sequence = observation.native_sequence.or(self.native_sequence);
+            // The stream answered after a process restart: the unobserved
+            // interval is now an identified hole at a known position.
+            if self.gap == Some(PublicGap::ProcessRestart) {
+                self.gap = Some(PublicGap::ConnectionChanged);
+            }
         }
         self.last = Some(observation.clone());
         if duplicate {

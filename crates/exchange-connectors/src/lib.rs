@@ -175,24 +175,22 @@ pub mod broker;
 #[cfg(feature = "offline-tools")]
 pub mod wal_bench;
 
-/// Offline extraction and statistical qualification of real own-order
-/// lifecycle evidence from the causal Core WAL.
-#[cfg(feature = "offline-tools")]
+/// Extraction and statistical qualification of real own-order lifecycle
+/// evidence from the causal Core WAL.
 pub mod action_evidence;
-#[cfg(feature = "offline-tools")]
 pub mod evidence_report;
+/// Automatic model lifecycle: warm-up, activation, retirement and upgrade of
+/// the one joint model, run in process on committed real evidence.
+pub mod model_lifecycle;
 /// Out-of-time prequential diagnostic comparison of two model lineages on the
 /// same real observations.
 #[cfg(feature = "offline-tools")]
 pub mod prequential;
-#[cfg(feature = "offline-tools")]
 pub mod release_builder;
-/// Offline fit of a `ReleaseBuild` from an exported dataset.
-#[cfg(feature = "offline-tools")]
+/// Fit of a `ReleaseBuild` from an exported dataset.
 pub mod release_calibration;
-/// Offline export of observed sequences from a real evidence WAL or Binance
-/// recording through the production Session (Shadow warm-up / release build).
-#[cfg(feature = "offline-tools")]
+/// Export of observed sequences from a real evidence WAL through the
+/// production Session (warm-up / release build).
 pub mod training_export;
 
 #[cfg(test)]
