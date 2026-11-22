@@ -185,8 +185,7 @@ fn score(
         let next = seconds(b.ms + 1);
         out.empty_bin_nll += memory.integrated_rate(p, &[1.], t)?;
         memory.advance(p, t)?;
-        for side in 0..2 {
-            let hazard = memory.integrated_rate_enabled(p, &[1.], next, &[side == 0, side == 1])?;
+        for (side, hazard) in memory.channel_compensators(p, &[1.], next)?.into_iter().enumerate() {
             out.occupied_bin_nll += if b.qty[side] > 0 {
                 -(-(-hazard).exp_m1()).ln()
             } else {
@@ -216,6 +215,43 @@ fn score(
     }
     Ok(out)
 }
+/// Exercise the installed filter's serialization on recorded exchange time.
+/// Quantities are observed per side and millisecond. This diagnostic scores
+/// the frozen public component only, separately from bucket occupancy NLL.
+#[derive(Serialize)]
+struct PublicFilterRecovery {
+    checkpoint_ms: u64,
+    final_state_sha256: String,
+    stats: mm_core::joint::online::OnlineStats,
+}
+fn public_filter_recovery(p: &Parameters, batches: &[Batch], day: u64, split: u64) -> Result<PublicFilterRecovery> {
+    use mm_core::joint::online::OnlineFilter;
+    let mut filter = OnlineFilter::new(p, "aggtrade-bucket-end")?;
+    filter.observe(p, 0., &[], Some(&[]), 0)?;
+    let mut restored: Option<OnlineFilter> = None;
+    let mut sequence = 0;
+    for batch in batches {
+        if restored.is_none() && batch.ms >= split {
+            let bytes = serde_json::to_vec(&filter).map_err(|e| e.to_string())?;
+            restored = Some(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+        }
+        let events: Vec<_> = batch.qty.iter().copied().enumerate().filter(|(_, qty)| *qty > 0).collect();
+        let time = (batch.ms + 1 - day) as f64 / 1000.;
+        sequence += batch.rows as u64;
+        for current in std::iter::once(&mut filter).chain(restored.iter_mut()) {
+            current.observe(p, time, &events, None, sequence)?;
+        }
+    }
+    let mut restored = restored.ok_or("no holdout checkpoint")?;
+    for current in [&mut filter, &mut restored] {
+        current.observe(p, DAY as f64 / 1000., &[], None, sequence + 1)?;
+    }
+    let hash = mm_core::joint::controller::fingerprint(&filter)?;
+    if mm_core::joint::controller::fingerprint(&restored)? != hash {
+        return Err("restored public filter differs from uninterrupted memory or statistics".into());
+    }
+    Ok(PublicFilterRecovery { checkpoint_ms: split, final_state_sha256: hash, stats: filter.stats })
+}
 #[derive(Serialize)]
 pub struct Report {
     schema: &'static str,
@@ -229,6 +265,7 @@ pub struct Report {
     frozen_sha256: String,
     poisson_parameters: Parameters,
     train_nll: f64,
+    public_filter_recovery: PublicFilterRecovery,
     poisson: Score,
     hawkes: Score,
 }
@@ -302,6 +339,7 @@ pub fn evaluate(csv: &[u8], path: &Path, symbol: &str, sha: &str, split: u64) ->
         side_order: ["aggressive_sell", "aggressive_buy"],
         train: train_cov,
         holdout,
+        public_filter_recovery: public_filter_recovery(&frozen, &batches, day, split)?,
         frozen,
         frozen_sha256,
         poisson_parameters,

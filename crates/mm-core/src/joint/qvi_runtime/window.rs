@@ -111,6 +111,13 @@ pub(super) fn withdraw_unsent_maker(
     }
 }
 
+/// Owned by one immutable release. Only certified suffixes strictly after the
+/// command-bound root and at or beyond W can be independent of that root.
+#[derive(Debug, Default)]
+pub(super) struct SuffixCache {
+    entries: std::collections::VecDeque<([u8; 32], bool, qvi::SparseTerminal, Option<Interval>)>,
+}
+
 #[derive(Default)]
 enum ContinuationBudget {
     #[default]
@@ -332,6 +339,29 @@ impl<'a> WindowPolicy<'a> {
             ContinuationBudget::Available => {}
             _ => return Ok(None),
         }
+        let shared_key = (state.time > f64::from_bits(self.root.0) && state.time >= self.end
+            && std::ptr::eq(self.runtime, &self.artifact.joint)
+            && self.runtime.exit.as_ref().is_some_and(|g| std::ptr::eq(g, self.contract))
+            && std::ptr::eq(self.window, &self.runtime.rooted_window))
+            .then(|| -> Result<[u8; 32]> {
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                // Preserve even delivery histories omitted by the solver's local key.
+                serde_json::to_writer(&mut hash, &normalized).map_err(|e| e.to_string())?;
+                Ok(hash.finalize().into())
+            }).transpose()?;
+        if let Some(digest) = shared_key
+            && let Ok(cache) = self.artifact.continuation_cache.try_lock()
+            && let Some((_, _, value, risk)) = cache.entries.iter().find(|(id, track, ..)| {
+                *id == digest && *track == self.track_inventory
+            })
+        {
+            self.continuation_budget.replace(ContinuationBudget::Valued {
+                key, value: value.clone(), represented_risk: *risk,
+            });
+            qvi::profile::count(|c| c.continuation_reuses += 1);
+            return self.value_leaf(state, value.clone()).map(Some);
+        }
         self.continuation_budget.replace(ContinuationBudget::Spent);
         qvi::profile::count(|c| c.continuation_solves += 1);
         let graph = match qvi::solve_sparse(&PairedContinuation(self), state.time, &normalized, &self.contract.options) {
@@ -355,6 +385,15 @@ impl<'a> WindowPolicy<'a> {
         } else {
             None
         };
+        if let Some(digest) = shared_key
+            && (!self.track_inventory || represented_risk.is_some())
+            && let Ok(mut cache) = self.artifact.continuation_cache.try_lock()
+        {
+            if cache.entries.len() >= self.contract.options.maximum_states.min(256) {
+                cache.entries.pop_front();
+            }
+            cache.entries.push_back((digest, self.track_inventory, value.clone(), represented_risk));
+        }
         self.continuation_budget.replace(ContinuationBudget::Valued {
             key,
             value: value.clone(),

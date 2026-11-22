@@ -42,7 +42,7 @@ struct LearnerState {
     #[serde(default)]
     wal_position: Option<mm_core::journal::ReadPosition>,
     #[serde(default)]
-    prior: Option<PriorAnchor>,
+    prior: Option<Arc<PriorAnchor>>,
     collection: Collection,
     #[serde(default)]
     own_progress: crate::action_evidence::ExportProgress,
@@ -288,12 +288,12 @@ impl LearnerState {
         let mut visit = |sequence, chain_hash, before: &State, event: &Event, after: &State| {
             match event {
                 Event::ObservedPrior { .. } if policy.upgrade.is_some() => {
-                    self.prior = Some(PriorAnchor {
+                    self.prior = Some(Arc::new(PriorAnchor {
                         sequence,
                         hash: chain_hash,
                         state: Box::new(after.clone()),
                         prior: event.clone(),
-                    });
+                    }));
                 }
                 Event::InstallContinuous { .. } | Event::RetireContinuous { .. } => {
                     self.prior = None

@@ -663,20 +663,40 @@ impl Memory {
             .map(|(v, _)| *v)
             .sum::<f64>()
             * dt;
+        let integrals: Vec<_> = p.beta.iter().map(|beta| -(-beta * dt).exp_m1()).collect();
         for (row, on) in p.excitation.iter().zip(enabled) {
-            if !on {
-                continue;
-            }
-            for (j, a) in row.iter().enumerate() {
-                for (k, x) in a.iter().enumerate() {
-                    v += x * self.h[j][k] * (-(-p.beta[k] * dt).exp_m1()) / p.beta[k];
-                }
+            if *on {
+                v = self.integrate_excitation(p, row, &integrals, v);
             }
         }
         if !v.is_finite() {
             return Err("integrated intensity overflow".into());
         }
         Ok(v)
+    }
+    fn integrate_excitation(&self, p: &Parameters, row: &[Vec<f64>], integrals: &[f64], mut value: f64) -> f64 {
+        for (j, a) in row.iter().enumerate() {
+            for (k, x) in a.iter().enumerate() {
+                value += x * self.h[j][k] * integrals[k] / p.beta[k];
+            }
+        }
+        value
+    }
+
+    /// Integrate each channel over the same interval using one baseline and decay basis.
+    pub fn channel_compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
+        self.validate(p)?;
+        if !end.is_finite() || end < self.time {
+            return Err("invalid exposure interval".into());
+        }
+        let dt = end - self.time;
+        let integrals: Vec<_> = p.beta.iter().map(|beta| -(-beta * dt).exp_m1()).collect();
+        let mut values = p.baseline(features)?;
+        for (value, row) in values.iter_mut().zip(&p.excitation) {
+            *value = self.integrate_excitation(p, row, &integrals, *value * dt);
+            if !value.is_finite() { return Err("integrated intensity overflow".into()); }
+        }
+        Ok(values)
     }
     pub fn excite(&mut self, p: &Parameters, event: usize, mark: &Mark) -> Result<()> {
         self.validate(p)?;

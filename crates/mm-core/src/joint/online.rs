@@ -157,13 +157,9 @@ impl OnlineFilter {
             .as_mut()
             .ok_or("online statistics: covered interval without memory")?;
         if time > memory.time {
-            let n = parameters.channels.len();
-            let mut only = vec![false; n];
-            for channel in 0..n {
-                only[channel] = true;
-                self.stats.channels[channel].compensator +=
-                    memory.integrated_rate_enabled(parameters, &self.features, time, &only)?;
-                only[channel] = false;
+            let compensators = memory.channel_compensators(parameters, &self.features, time)?;
+            for (channel, increment) in self.stats.channels.iter_mut().zip(compensators) {
+                channel.compensator += increment;
             }
             self.stats.exposure_seconds += time - memory.time;
             memory.advance(parameters, time)?;

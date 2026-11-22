@@ -74,7 +74,12 @@ struct ResumePoint<S> {
 }
 
 pub(super) struct Scorer {
+    job: Option<std::thread::JoinHandle<Result<ReplayState>>>,
+    replay: ReplayState,
     answered: Option<String>,
+}
+#[derive(Default)]
+struct ReplayState {
     // Reuse the exact replay state on another catch-up of the same challenger.
     flight: Option<(
         ScoreRequest,
@@ -88,7 +93,8 @@ impl Scorer {
     pub(super) fn open(directory: &Path) -> Result<Self> {
         Ok(Self {
             answered: read::<(String, Result<()>)>(&directory.join(DONE))?.map(|v| v.0),
-            flight: None,
+            job: None,
+            replay: ReplayState::default(),
         })
     }
     pub(super) fn poll(
@@ -97,9 +103,18 @@ impl Scorer {
         directory: &Path,
         contract: &str,
         config: &ConfigFile,
-        state: &State,
-        prior: Option<&PriorAnchor>,
+        state: &Arc<State>,
+        prior: Option<&Arc<PriorAnchor>>,
     ) -> Result<()> {
+        if let Some(handle) = &self.job {
+            if !handle.is_finished() {
+                return Ok(());
+            }
+            let handle = self.job.take().expect("completed score");
+            self.replay = handle
+                .join()
+                .map_err(|_| "learner score thread panicked")??;
+        }
         let Some(req) = read::<ScoreRequest>(&trader.join(SCORE))? else {
             return Ok(());
         };
@@ -110,11 +125,37 @@ impl Scorer {
         if self.answered.as_ref() == Some(&id) {
             return Ok(());
         }
-        let result = self.run(directory, config, state, prior, &req, &id);
-        publish(&directory.join(DONE), &(&id, result))?;
+        let mut replay = std::mem::take(&mut self.replay);
+        let directory = directory.to_owned();
+        let wal = config.core_wal.clone();
+        let maximum_record_bytes = config.maximum_record_bytes;
+        let state = Arc::clone(state);
+        let prior = prior.cloned();
+        let key = id.clone();
+        self.job = Some(
+            std::thread::Builder::new()
+                .name("learner-score".into())
+                .spawn(move || {
+                    lower_priority();
+                    let result = replay.run(
+                        &directory,
+                        &wal,
+                        maximum_record_bytes,
+                        &state,
+                        prior.as_deref(),
+                        &req,
+                        &key,
+                    );
+                    publish(&directory.join(DONE), &(&key, result))?;
+                    Ok(replay)
+                })
+                .map_err(|e| e.to_string())?,
+        );
         self.answered = Some(id);
         Ok(())
     }
+}
+impl ReplayState {
     fn resume(
         directory: &Path,
         req: &ScoreRequest,
@@ -147,7 +188,8 @@ impl Scorer {
     fn run(
         &mut self,
         directory: &Path,
-        config: &ConfigFile,
+        wal: &Path,
+        maximum_record_bytes: usize,
         state: &State,
         prior: Option<&PriorAnchor>,
         req: &ScoreRequest,
@@ -160,8 +202,8 @@ impl Scorer {
         let (filter, core, position) = if let Some((_, mut f, core, hash, mut pos)) = previous {
             let after = (f.last_sequence(), hash);
             let (core, actual) = Engine::inspect_history_after_position(
-                &config.core_wal,
-                config.maximum_record_bytes,
+                wal,
+                maximum_record_bytes,
                 core,
                 after,
                 req.cut.0,
@@ -195,8 +237,8 @@ impl Scorer {
                     position = bookmark;
                     let after = (f.last_sequence(), hash);
                     let (core, actual) = Engine::inspect_history_after_position(
-                        &config.core_wal,
-                        config.maximum_record_bytes,
+                        wal,
+                        maximum_record_bytes,
                         core,
                         after,
                         req.cut.0,
@@ -210,8 +252,8 @@ impl Scorer {
                 } else if let Some(prior) = prior.filter(|anchor| anchor.sequence <= req.cut.0) {
                     f.visit(prior.sequence, &prior.state, &prior.prior, &prior.state)?;
                     let (core, actual) = Engine::inspect_history_after_position(
-                        &config.core_wal,
-                        config.maximum_record_bytes,
+                        wal,
+                        maximum_record_bytes,
                         (*prior.state).clone(),
                         (prior.sequence, prior.hash),
                         req.cut.0,
@@ -224,8 +266,8 @@ impl Scorer {
                     core
                 } else {
                     Engine::inspect_history_through_position(
-                        &config.core_wal,
-                        config.maximum_record_bytes,
+                        wal,
+                        maximum_record_bytes,
                         req.cut.0,
                         req.cut.1,
                         &mut position,
