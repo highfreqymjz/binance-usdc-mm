@@ -3459,6 +3459,21 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             axes: vec![],
         })
         .collect();
+    // The release commits to each sweep interval's mass as this build
+    // evaluates it (`JointLaw::sweep_masses`): the same call the rows'
+    // weights were derived from.
+    let sweep_masses = physical
+        .iter()
+        .map(|event| match event.sweep {
+            None => Ok(0.0),
+            Some(sweep) => physical_hawkes
+                .channels
+                .get(sweep.channel)
+                .ok_or("sweep channel absent from the physical Hawkes")?
+                .marks
+                .quantity_interval_mass(0, sweep.lower, sweep.upper),
+        })
+        .collect::<Result<Vec<f64>>>()?;
     let mut program = Program {
         time_origin_ns: g.time_origin_ns,
         joint_seed: Some(seed.clone()),
@@ -3471,6 +3486,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 } else {
                     vec![]
                 },
+                sweep_masses,
                 sweep_marks: physical_hawkes
                     .channels
                     .iter()

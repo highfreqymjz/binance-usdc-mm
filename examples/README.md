@@ -8,7 +8,7 @@
 
 | 文件 | 当前用途 |
 |---|---|
-| `binance-shadow.json` | 唯一运行配置生成器模板，必须用真实官方规则生成；缺合格模型为 `ModelUnavailable` |
+| `binance-shadow.json` | 唯一运行配置生成器模板，必须用真实官方规则生成。模板本身既没有 `model_lifecycle` 也没有模型发布：照它生成的实例**永远只采集**，启动日志写 `ModelUnavailable … public read-only collection, no candidates`，不会预热，也不会有候选 |
 | `control-status-request.json` | 唯一运维入口的只读控制请求 |
 | `binance-real.env.example` | 凭据环境变量名称说明，不包含授权或密钥 |
 
@@ -30,7 +30,7 @@ target/release/exchange-connectors --venue binance --environment live --symbol B
 target/release/exchange-connectors --venue binance --environment live --symbol BTCUSDC shadow --config <mm-mkconfig 生成的 config.json>
 ```
 
-`BTCUSDC` 只是命令示例。`shadow` 无 `model_release_file` 时只读采集并报告 `ModelUnavailable`；有 SHA 绑定的完整 ModelRelease 才记录 no-send 候选，当前并无可证明已校准完整的发布包。任何示例配置不因拥有合法 JSON schema 或能编译就取得真实交易许可。
+`BTCUSDC` 只是命令示例。`shadow` 既无 `model_release_file` 也无 `model_lifecycle` 时只读采集并报告 `ModelUnavailable`：行情在收、WAL 在写、进程健康都不说明它会建模，排障先看实际加载的配置和这条启动日志。配置 `model_lifecycle`（[操作手册](../docs/OPERATIONS.md) 3a）后服务才自己预热、建模并安装；有 SHA 绑定的完整 ModelRelease 才记录 no-send 候选，当前并无可证明已校准完整的发布包。任何示例配置不因拥有合法 JSON schema 或能编译就取得真实交易许可。
 
 ## 风险与停止
 
