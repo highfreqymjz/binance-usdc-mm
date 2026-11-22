@@ -1,6 +1,6 @@
 # Agent 协作规则
 
-先读[双核心实施合同](docs/DUAL_CORE_IMPLEMENTATION_PLAN.md)，再读[最终设计](docs/FINAL_SYSTEM_DESIGN.md)、[交付路线](docs/IMPLEMENTATION_ROADMAP.md)和[实施状态](docs/IMPLEMENTATION_STATUS.md)。实现与删改分别核对[数学假设](docs/MATHEMATICAL_ASSUMPTIONS.md)和[迁移清单](docs/CLEANUP_AND_MIGRATION.md)。发布、恢复和授权以[运行手册](docs/OPERATIONS.md)为入口。
+先读[配置与证据真值账](docs/CONFIG_AND_EVIDENCE_TRUTH.md)和[双核心实施合同](docs/DUAL_CORE_IMPLEMENTATION_PLAN.md)，再读[最终设计](docs/FINAL_SYSTEM_DESIGN.md)、[交付路线](docs/IMPLEMENTATION_ROADMAP.md)和[实施状态](docs/IMPLEMENTATION_STATUS.md)。实现与删改分别核对[数学假设](docs/MATHEMATICAL_ASSUMPTIONS.md)和[迁移清单](docs/CLEANUP_AND_MIGRATION.md)。发布、恢复和授权以[运行手册](docs/OPERATIONS.md)为入口。
 
 ## 生产和数学红线
 
@@ -25,7 +25,7 @@ D0 冻结共同模型/后验/授权/WAL 合同；D1 Runtime/Storage 负责真正
 
 ## 交付职责
 
-Core 交接决策前状态、候选与可执行基准、财富差、误差单位和命令前缀。连接器交接真实来源、尝试、成交、删失、费用和证据水位。共享文档由集成者沿同一账户、Release 和库存周期复核。**最终目标**：完整生命周期、持久消费游标、预热/参数估计与 continuation 编译进入独立常驻无发送的 Learning Core；Trader 留最小候选校验/水位追平和 WAL 原子激活。**现状**：服务内采集/评分线程配合无凭据的短命 model-build 构建进程、可选 cgroup，尚不等于目标。离线工具仍用于独立核验；Learner 不改 Core 状态、不发单。热路径只更新状态和动作；模型的安装、退役和替换只经单写者的 WAL 事件，Worker 不改 Core 状态、不发单。每项新增数学研究写明消费它的行动、真实预测指标或硬安全不变量。
+Core 交接决策前状态、候选与可执行基准、财富差、误差单位和命令前缀。连接器交接真实来源、尝试、成交、删失、费用和证据水位。共享文档由集成者沿同一账户、Release 和库存周期复核。**最终目标**：完整生命周期、持久消费游标、预热/参数估计与 continuation 编译进入独立常驻无发送的 Learning Core；Trader 留最小候选校验/水位追平和 WAL 原子激活。**现状**：已有独立常驻 `learner-evidence` WAL 消费/持久恢复与候选评分代码，同时保留部分 Trader 服务内协调、独立短命 `model-build`；尚无目标 Linux 的 cgroup/ACL/OOM 和完整后验→QVI 验收。`mm-mkconfig.py --lifecycle` 不得使用 PLACEHOLDER 资金/库存、`joint.reduce=null` 或不一致的 T；形式上可解析、历史 NLL 重算与缓存命中不是完整经济模型资格。离线工具仍用于独立核验；Learner 不改 Core 状态、不发单。热路径只更新状态和动作；模型的安装、退役和替换只经单写者的 WAL 事件，Worker 不改 Core 状态、不发单。每项新增数学研究写明消费它的行动、真实预测指标或硬安全不变量。
 
 ## JointKernel 的局部数值接口
 
