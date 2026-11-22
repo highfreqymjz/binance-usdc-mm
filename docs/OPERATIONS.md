@@ -81,7 +81,9 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 - 发布文件先落盘并 fsync，再由 Core 记录安装；先验在之后的定时点形成。
 - 模型激活在进程内完成，不需要也不应打开控制 socket。
 
-只读观察：`model_lifecycle.json`（状态、代际、artifact 哈希、证据水位、窗口大小、拟合次数、拒绝原因、参考得分与失配累计、最近一次替换结论）和 runlog 的 `model_lifecycle` 事件。`send_authorized` 恒为 false；发送权限不由生命周期给出。
+处理器分工：采集、拟合和评分线程以 nice 19 运行；进程可用处理器不少于两个时（Linux），它们被限定在最后一个处理器上，单写者和行情入口线程不受限定。这只隔离处理器，拟合的内存仍是本进程的内存。
+
+只读观察：`model_lifecycle.json`（状态、代际、artifact 哈希、证据水位、窗口大小、拟合次数、拒绝原因、参考得分与失配累计、最近一次替换结论、候选等待安装与安装到先验形成的毫秒数 `candidate_wait_ms`/`prior_wait_ms`）和 runlog 的 `model_lifecycle` 事件。`send_authorized` 恒为 false；发送权限不由生命周期给出。
 
 异常与恢复：
 
