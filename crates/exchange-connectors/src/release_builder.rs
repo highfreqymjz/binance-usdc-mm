@@ -4728,7 +4728,27 @@ pub fn calibrate(
         maximum_nodes: joint.options.maximum_states,
         action_restriction: unknown("action scope"),
         belief_compression: unknown("belief representation"),
-        statistical: unknown("statistics"),
+        // Stated and checked by the compile when the mandate places
+        // hypotheses on the fitted intensity scale's standard-error grid;
+        // otherwise the single fitted law carries no estimation error.
+        statistical: if g
+            .hypotheses
+            .iter()
+            .any(|h| h.intensity_standard_errors != 0.0)
+            && physical_generator.intensity_relative_se > 0.0
+        {
+            Estimate::Perturbation {
+                perturbation: mm_core::joint::compile::Perturbation {
+                    z: g.z,
+                    fill_rate_relative_se: physical_generator.intensity_relative_se,
+                    drift_mean_se_ticks: vec![],
+                    evidence_sha256: report_sha256.clone(),
+                    description: "relative standard error of the fitted physical Hawkes intensity scale (1/sqrt(training events)); the released hypotheses sit at exp(k·z·se) of it and every decision integrates over them. Decay, excitation shape, baseline weights and mark law are taken as fitted".into(),
+                },
+            }
+        } else {
+            unknown("statistics")
+        },
         structural: unknown("model structure"),
         event_tail: unknown("event step"),
     };
