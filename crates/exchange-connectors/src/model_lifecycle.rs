@@ -283,6 +283,7 @@ pub struct Status {
 /// A built release with the evidence identity it was built from.
 pub struct Candidate {
     pub release: ModelRelease,
+    staged_release: StagedRelease,
     pub calibration_version: String,
     pub dataset_sha256: String,
     /// Core sequence of the seed state.
@@ -467,6 +468,7 @@ fn build(
     dataset: &Dataset,
     own_orders: Option<&[u8]>,
     shadow: bool,
+    directory: &Path,
 ) -> Result<Candidate> {
     let plan = Plan {
         qualification: policy
@@ -502,8 +504,10 @@ fn build(
     } else {
         release.admit()?;
     }
+    let staged_release = StagedRelease::write(directory, &release)?;
     Ok(Candidate {
         release,
+        staged_release,
         calibration_version: report.calibration_version.clone(),
         dataset_sha256: report.dataset_sha256.clone(),
         watermark: state.sequence,
@@ -663,6 +667,7 @@ fn collect(
     binding: Binding,
     core_wal: PathBuf,
     maximum_record_bytes: usize,
+    directory: PathBuf,
     shadow: bool,
     items: Receiver<Item>,
     reports: std::sync::mpsc::Sender<Report>,
@@ -805,6 +810,7 @@ fn collect(
                     }
                     Ok((mut g, dataset)) => {
                         let (policy, sender) = (policy.clone(), reports.clone());
+                        let directory = directory.clone();
                         let (core_wal, maximum_record_bytes) = (core_wal.clone(), maximum_record_bytes);
                         let spawned = std::thread::Builder::new()
                             .name("model-fit".into())
@@ -855,6 +861,7 @@ fn collect(
                                             &dataset,
                                             own_orders.as_deref(),
                                             shadow,
+                                            &directory,
                                         )
                                     }),
                                 )
@@ -954,18 +961,43 @@ fn release_path(directory: &Path, epoch: u64, artifact_hash: &str) -> PathBuf {
     directory.join(format!("release-{epoch:06}-{artifact_hash}.json"))
 }
 
-fn write_durable(path: &Path, body: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let directory = path.parent().ok_or("release path has no directory")?;
-    let temporary = path.with_extension("json.new");
-    let mut file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
-    file.write_all(body).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
-    std::fs::File::open(directory)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| e.to_string())
+/// An encoded, synced release owned by a candidate until publication. The
+/// writer only renames it and syncs the directory before committing Core WAL.
+struct StagedRelease(PathBuf);
+
+impl StagedRelease {
+    fn write(directory: &Path, release: &ModelRelease) -> Result<Self> {
+        use std::io::{BufWriter, Write};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".release-{}-{id}.new", std::process::id());
+        let path = directory.join(name);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        let staged = Self(path);
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, release).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        writer.get_ref().sync_all().map_err(|e| e.to_string())?;
+        Ok(staged)
+    }
+
+    fn publish(&self, path: &Path) -> Result<()> {
+        let directory = path.parent().ok_or("release path has no directory")?;
+        std::fs::rename(&self.0, path).map_err(|e| e.to_string())?;
+        std::fs::File::open(directory)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for StagedRelease {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 impl Lifecycle {
@@ -990,11 +1022,15 @@ impl Lifecycle {
         {
             let (policy, binding) = (policy.clone(), binding.clone());
             let core_wal = core_wal.to_path_buf();
+            let directory = directory.clone();
             let pending_observations = Arc::clone(&pending_observations);
             std::thread::Builder::new()
                 .name("model-collector".into())
                 .spawn(move || {
-                    collect(policy, binding, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
+                    collect(
+                        policy, binding, core_wal, maximum_record_bytes, directory, shadow, queue,
+                        sender, pending_observations,
+                    )
                 })
                 .map_err(|e| e.to_string())?;
         }
@@ -1605,10 +1641,11 @@ impl Lifecycle {
                         refilter.visit(*sequence, before, event, after)?;
                     }
                     let release = candidate.release.clone();
-                    write_durable(
-                        &release_path(&self.directory, engine.state().model_epoch, &release.artifact_hash),
-                        &serde_json::to_vec(&release).map_err(|e| e.to_string())?,
-                    )?;
+                    candidate.staged_release.publish(&release_path(
+                        &self.directory,
+                        engine.state().model_epoch,
+                        &release.artifact_hash,
+                    ))?;
                     session.replace_model_prepared(engine, release, refilter, now_ns.max(engine.state().clock_ns))?;
                     Ok(())
                 })();
@@ -1683,10 +1720,7 @@ impl Lifecycle {
             .checked_add(1)
             .ok_or("model epoch overflow")?;
         let path = release_path(&self.directory, epoch, &candidate.release.artifact_hash);
-        write_durable(
-            &path,
-            &serde_json::to_vec(&candidate.release).map_err(|e| e.to_string())?,
-        )?;
+        candidate.staged_release.publish(&path)?;
         session.configure_model(engine, candidate.release.clone())?;
         self.status.artifact_hash = Some(candidate.release.artifact_hash.clone());
         self.status.calibration_version = Some(candidate.calibration_version);
