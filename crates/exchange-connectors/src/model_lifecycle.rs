@@ -489,18 +489,17 @@ fn depth_ahead_lots(state: &State, levels: usize) -> Result<Vec<i64>> {
 
 /// What the fit thread writes to the build process's standard input, and
 /// what that process reads: the mandate completed by the contract and the
-/// seed, the window's dataset under the seed's prior, and the journal cut
-/// own-order evidence is exported through.
+/// seed, the window's dataset under the seed's prior, and the own-order
+/// evidence exported through the seed's journal cut.
 #[derive(Serialize)]
 struct BuildJobRef<'a> {
     policy: &'a Policy,
     generator: &'a Generator,
     shadow: bool,
     directory: &'a Path,
-    core_wal: &'a Path,
-    maximum_record_bytes: usize,
-    cut_sequence: u64,
-    cut_chain_hash: String,
+    /// Own-order evidence of the Core journal through the seed's cut, when
+    /// the policy asks for it and the instance has any.
+    own_orders: Option<crate::action_evidence::Dataset>,
     /// Owned: once the job is written the window's copy is released, so the
     /// service does not hold it for the duration of the build.
     dataset: Dataset,
@@ -512,10 +511,7 @@ struct BuildJob {
     generator: Generator,
     shadow: bool,
     directory: PathBuf,
-    core_wal: PathBuf,
-    maximum_record_bytes: usize,
-    cut_sequence: u64,
-    cut_chain_hash: String,
+    own_orders: Option<crate::action_evidence::Dataset>,
     dataset: Dataset,
 }
 /// What the build process answers on its standard output. The release
@@ -533,7 +529,7 @@ pub struct BuildOutcome {
 /// the job on `input` and stages it durably. The same calls, in the same
 /// order, as `release-plan`, `calibrate-release` and `build-release`;
 /// nothing here is a shortened model. It holds no credentials, opens no
-/// connection and writes only the staged release file. It marks itself as
+/// connection, reads no journal and writes only the staged release file. It marks itself as
 /// the kernel's first choice when memory runs out, so that a build which
 /// outgrows the host ends alone.
 pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
@@ -549,35 +545,13 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         generator,
         shadow,
         directory,
-        core_wal,
-        maximum_record_bytes,
-        cut_sequence,
-        cut_chain_hash,
+        own_orders,
         dataset,
     } = job;
-    // Own-order evidence through the same journal cut as the seed state. An
-    // instance that has sent nothing has none, and the build says so.
-    let own_orders = match &policy.own_orders {
-        Some(own) => {
-            let chain_hash = mm_core::journal::parse_hex(&cut_chain_hash)
-                .ok_or("model build job: invalid Core chain hash")?;
-            let (evidence, _) = crate::action_evidence::export_through(
-                &core_wal,
-                maximum_record_bytes,
-                cut_sequence,
-                chain_hash,
-                own.maturity_ns,
-                usize::MAX,
-                |_, _, _, _| Ok(()),
-            )?;
-            if evidence.observations.is_empty() {
-                None
-            } else {
-                Some(serde_json::to_vec(&evidence).map_err(|e| e.to_string())?)
-            }
-        }
-        None => None,
-    };
+    // The calibration reads and identifies the evidence by its bytes.
+    let own_orders = own_orders
+        .map(|evidence| serde_json::to_vec(&evidence).map_err(|e| e.to_string()))
+        .transpose()?;
     let plan = Plan {
         qualification: policy
             .own_orders
@@ -1111,6 +1085,11 @@ fn collect(
     let mut anchor: Option<(Box<State>, u64, [u8; 32])> = None;
     let schema = policy.schema();
     let mut recovered = 0u64;
+    // What the own-order evidence export has replayed so far, kept between
+    // fits (one fit runs at a time).
+    let own_progress = Arc::new(std::sync::Mutex::new(
+        crate::action_evidence::ExportProgress::default(),
+    ));
     let mut fit: Option<std::thread::JoinHandle<()>> = None;
     let mut since_report = 0u64;
     let mut reported: Option<String> = None;
@@ -1234,6 +1213,7 @@ fn collect(
                         let (binding, symbol) = (binding.clone(), symbol.clone());
                         let directory = directory.clone();
                         let (core_wal, maximum_record_bytes) = (core_wal.clone(), maximum_record_bytes);
+                        let own_progress = Arc::clone(&own_progress);
                         let spawned = std::thread::Builder::new()
                             .name("model-fit".into())
                             .spawn(move || {
@@ -1268,6 +1248,33 @@ fn collect(
                                                 g.regime_rate_bounds = bounds;
                                             }
                                         }
+                                        // Own-order evidence through the same
+                                        // journal cut as the seed state,
+                                        // continued from where the previous
+                                        // build's export stopped: only the
+                                        // records since are replayed. An
+                                        // instance that has sent nothing has
+                                        // none, and the build says so.
+                                        let own_orders = match &policy.own_orders {
+                                            Some(own) => {
+                                                let mut progress = own_progress
+                                                    .lock()
+                                                    .map_err(|_| "own-order export state was poisoned")?;
+                                                let (evidence, _) =
+                                                    crate::action_evidence::export_from(
+                                                        &core_wal,
+                                                        maximum_record_bytes,
+                                                        cut.0,
+                                                        cut.1,
+                                                        own.maturity_ns,
+                                                        usize::MAX,
+                                                        &mut progress,
+                                                        |_, _, _, _| Ok(()),
+                                                    )?;
+                                                (!evidence.observations.is_empty()).then_some(evidence)
+                                            }
+                                            None => None,
+                                        };
                                         // Calibration and the solve run in
                                         // their own process: this thread
                                         // streams the job and loads the
@@ -1279,10 +1286,7 @@ fn collect(
                                                 generator: &g,
                                                 shadow,
                                                 directory: &directory,
-                                                core_wal: &core_wal,
-                                                maximum_record_bytes,
-                                                cut_sequence: cut.0,
-                                                cut_chain_hash: mm_core::journal::hex(&cut.1),
+                                                own_orders,
                                                 dataset,
                                             },
                                             &state,

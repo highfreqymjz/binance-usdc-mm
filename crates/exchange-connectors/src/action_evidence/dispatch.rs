@@ -103,6 +103,7 @@ impl Observation {
     }
 }
 
+#[derive(Clone)]
 struct Pending {
     proposal_sha256: String,
     artifact_sha256: String,
@@ -153,7 +154,7 @@ pub(crate) fn attempted_intent<'a>(
         .then_some(intent)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Replay {
     pending: BTreeMap<u64, Pending>,
     complete: Vec<Observation>,

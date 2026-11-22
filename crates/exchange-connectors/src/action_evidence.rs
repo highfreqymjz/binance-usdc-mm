@@ -401,26 +401,95 @@ pub(crate) fn export_through(
     chain_hash: [u8; 32],
     maturity_ns: u64,
     maximum_commands: usize,
-    mut visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
+    visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
 ) -> Result<(Dataset, State)> {
-    let mut decision_scopes = BTreeMap::new();
-    let mut dispatch = dispatch::Replay::default();
-    let mut settled_cycles = settled_cycle::Replay::default();
-    let mut episodes: BTreeMap<u64, Episode> = BTreeMap::new();
-    let mut command_episode: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut order_episodes: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    let mut observations = Vec::new();
-    let mut refused = BTreeMap::new();
-    let mut official_mark = None;
-    let mut live_binding = false;
-    let mut private_ws_epoch = None;
-    let mut ledger_cut_ns = 0;
-    let final_state = Engine::inspect_history_through(
+    export_from(
         wal,
         maximum_record_bytes,
         cut,
         chain_hash,
-        |sequence, before, event, after| {
+        maturity_ns,
+        maximum_commands,
+        &mut ExportProgress::default(),
+        visit,
+    )
+}
+
+/// Everything an own-order evidence export has accumulated from the Core
+/// journal up to a cut, and the kernel state at that cut: the next export
+/// of the same journal continues from there instead of replaying it from
+/// its first record. A progress whose export failed is empty again, so the
+/// next one starts from the beginning; nothing is carried from a failure.
+#[derive(Default)]
+pub(crate) struct ExportProgress {
+    decision_scopes: BTreeMap<u64, coverage::DecisionScope>,
+    dispatch: dispatch::Replay,
+    settled_cycles: settled_cycle::Replay,
+    episodes: BTreeMap<u64, Episode>,
+    command_episode: BTreeMap<u64, u64>,
+    order_episodes: BTreeMap<u64, BTreeSet<u64>>,
+    observations: Vec<Observation>,
+    refused: BTreeMap<String, u64>,
+    official_mark: Option<mm_core::facts::OfficialMark>,
+    live_binding: bool,
+    private_ws_epoch: Option<u64>,
+    ledger_cut_ns: u64,
+    /// The kernel state after record `.1`, whose chain hash is `.2`, and
+    /// the maturity the accumulated evidence was judged under.
+    position: Option<(Box<State>, u64, [u8; 32], u64)>,
+}
+
+/// `export_through` continuing `progress` (empty: from the journal's first
+/// record). The result is the same dataset a full replay through `cut`
+/// gives: the per-record work is the same closure on the same states, and
+/// only the records after the previous cut are read into it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_from(
+    wal: &Path,
+    maximum_record_bytes: usize,
+    cut: u64,
+    chain_hash: [u8; 32],
+    maturity_ns: u64,
+    maximum_commands: usize,
+    progress: &mut ExportProgress,
+    mut visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
+) -> Result<(Dataset, State)> {
+    // Taken out whole: an error below leaves `progress` empty.
+    let ExportProgress {
+        mut decision_scopes,
+        mut dispatch,
+        mut settled_cycles,
+        mut episodes,
+        mut command_episode,
+        mut order_episodes,
+        mut observations,
+        mut refused,
+        mut official_mark,
+        mut live_binding,
+        mut private_ws_epoch,
+        mut ledger_cut_ns,
+        position,
+    } = std::mem::take(progress);
+    // Evidence judged under another maturity, or a cut behind the one
+    // already reached, is not continued.
+    let position = match position {
+        Some((state, sequence, hash, judged)) if judged == maturity_ns && sequence <= cut => {
+            Some((state, sequence, hash))
+        }
+        Some(_) => return export_from(
+            wal,
+            maximum_record_bytes,
+            cut,
+            chain_hash,
+            maturity_ns,
+            maximum_commands,
+            progress,
+            visit,
+        ),
+        None => None,
+    };
+    let final_state = {
+        let mut record = |sequence: u64, before: &State, event: &Event, after: &State| -> Result<()> {
             visit(sequence, before, event, after)?;
             settled_cycles.advance(sequence, before, event, after, live_binding, &mut refused)?;
             let durable_attempt = dispatch.advance(sequence, before, event, after)?;
@@ -1124,26 +1193,51 @@ pub(crate) fn export_through(
                 }
             }
             Ok(())
-        },
-    )?;
+        };
+        match position {
+            None => Engine::inspect_history_through(
+                wal,
+                maximum_record_bytes,
+                cut,
+                chain_hash,
+                &mut record,
+            )?,
+            Some((state, sequence, hash)) => {
+                let (state, head) = Engine::inspect_history_after(
+                    wal,
+                    maximum_record_bytes,
+                    *state,
+                    (sequence, hash),
+                    cut,
+                    &mut record,
+                )?;
+                if head != chain_hash {
+                    return Err("causal history cut belongs to a different Core WAL chain".into());
+                }
+                state
+            }
+        }
+    };
+    // The dataset is made from copies: what is accumulated stays as the
+    // replay left it, for the next export to continue.
+    let mut refused_now = refused.clone();
     if !episodes.is_empty() {
-        refused.insert("missing_mature_official_mark".into(), episodes.len() as u64);
+        refused_now.insert("missing_mature_official_mark".into(), episodes.len() as u64);
     }
-
     observations.sort_by_key(|observation| observation.decision_ns);
-    let (settled_cycles, unsettled_pairs) = settled_cycles.finish(cut, &mut refused);
+    let (settled, unsettled_pairs) = settled_cycles.clone().finish(cut, &mut refused_now);
     let mut dataset = Dataset {
         format: FORMAT.into(),
-        decision_scopes: Some(decision_scopes),
+        decision_scopes: Some(decision_scopes.clone()),
         p2_evidence: None,
         wal_path: wal.display().to_string(),
         wal_sha256: mm_core::journal::hex(&chain_hash),
         maturity_ns,
-        observations,
-        dispatch: dispatch.finish(cut, &final_state),
-        settled_cycles,
+        observations: observations.clone(),
+        dispatch: dispatch.clone().finish(cut, &final_state),
+        settled_cycles: settled,
         unsettled_pairs,
-        refused,
+        refused: refused_now,
         last_wal_sequence: cut,
         last_sequence: final_state.sequence,
         last_clock_ns: final_state.clock_ns,
@@ -1158,6 +1252,21 @@ pub(crate) fn export_through(
         ],
     };
     dataset.p2_evidence = Some(coverage::derive(&dataset)?);
+    *progress = ExportProgress {
+        decision_scopes,
+        dispatch,
+        settled_cycles,
+        episodes,
+        command_episode,
+        order_episodes,
+        observations,
+        refused,
+        official_mark,
+        live_binding,
+        private_ws_epoch,
+        ledger_cut_ns,
+        position: Some((Box::new(final_state.clone()), cut, chain_hash, maturity_ns)),
+    };
     Ok((dataset, final_state))
 }
 
