@@ -51,13 +51,6 @@ pub struct Candidate {
     pub plan: super::control::Plan,
 }
 
-pub fn compile_candidates(
-    domain: &super::action_domain::Domain,
-    maximum_points: usize,
-) -> Result<Vec<Candidate>> {
-    compile_candidates_with_commands(domain, maximum_points, usize::MAX)
-}
-
 /// When a prefix uses more pending records than Core has room for, no
 /// descendant in the group is admissible. All remaining slot costs are
 /// nonnegative. Keep costs zero, Cancel/Post/Amend cost one and either form

@@ -4,7 +4,7 @@
 
 ## 2026-11-22：双计算核心迁移（最新规范）
 
-[双核心最终实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 是当前主线。目标为**两个 OS 计算进程、一套数学模型、一份交易权威**。现有交易服务内 Collector/Fit/Score 加短命 model-build/cgroup 只是过渡方案，不能当作已完成的独立常驻 Learner。先冻结 WAL cut、JointKernel/Posterior、T/g、风险和 CandidateRelease 的版本合同，再迁出学习生命周期及持久游标；新消费者能恢复后，才能删除旧消费者，不得并行保留两条模型激活路径。
+[双核心最终实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 是当前主线。目标为**两个 OS 计算进程、一套数学模型、一份交易权威**。`learner-evidence` 已实现常驻 WAL 消费和恢复。Trader 仍负责安装与协调，`model-build` 负责受限的短命构建任务。进程内学习路径的删除条件是对应消费者完成迁移，并能从相同 WAL 切点恢复。实现进度与目标机验收见[实施状态](IMPLEMENTATION_STATUS.md)。
 
 |当前模块|目标归属|不能丢失的合同|
 |---|---|---|
@@ -57,6 +57,6 @@
 
 ## 文档与分支规则
 
-本仓库当前规范以根目录 `AGENTS.md`、`docs/FINAL_SYSTEM_DESIGN.md`、`docs/IMPLEMENTATION_ROADMAP.md`、`docs/MATHEMATICAL_ASSUMPTIONS.md`、`docs/IMPLEMENTATION_STATUS.md` 和 `docs/OPERATIONS.md` 为准。历史路线和证据可以保留，但需标注其版本范围及是否仍具规范效力。
+本仓库当前规范以[双核心实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md)、根目录 `AGENTS.md`、`docs/FINAL_SYSTEM_DESIGN.md`、`docs/IMPLEMENTATION_ROADMAP.md`、`docs/MATHEMATICAL_ASSUMPTIONS.md`、`docs/IMPLEMENTATION_STATUS.md` 和 `docs/OPERATIONS.md` 为准。历史路线和证据可以保留，但需标注其版本范围及是否仍具规范效力。
 
 本任务沿用用户指定的 `binance-usdc-mm` 主线共用工作目录。协作前检查工作树和暂存区，避免覆盖其他未提交改动。当前交付条件由[实施路线](IMPLEMENTATION_ROADMAP.md)维护。按日期记录的数学核验和运行证据保留各自的版本身份。

@@ -852,12 +852,6 @@ impl Session {
             // Building it copies the whole book, so a frame only checks that
             // it could be built.
             if signature.is_some() {
-                contracts::deliverable(
-                    engine.state(),
-                    now_ns,
-                    &config.support,
-                    config.maximum_market_age_ns,
-                )?;
                 let origin = engine
                     .state()
                     .continuous
@@ -868,7 +862,12 @@ impl Session {
                 if engine.state().continuous_state.is_none()
                     || engine.state().continuous_time != Some(frame_time)
                 {
-                    return Ok(());
+                    return contracts::deliverable(
+                        engine.state(),
+                        now_ns,
+                        &config.support,
+                        config.maximum_market_age_ns,
+                    );
                 }
             }
             let received = contracts::delivered(
@@ -908,14 +907,6 @@ impl Session {
                 // A drained frame retains its receipt time. Do not claim
                 // silence through queue residence while later receipts may
                 // still be waiting; the drained-queue timer advances belief.
-                if signature.is_some()
-                    && engine
-                        .state()
-                        .continuous_time
-                        .is_some_and(|last| last != received.time)
-                {
-                    return Ok(());
-                }
                 if signature.is_none()
                     && engine
                         .state()

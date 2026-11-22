@@ -2,7 +2,7 @@
 //! External cancellations are integrated over all feasible queue-segment splits.
 use super::{
     Budget,
-    hawkes::{EventKind, Mark, MarkContext, Parameters},
+    hawkes::{EventKind, Mark},
     numeric::normalize_log,
 };
 use crate::Result;
@@ -83,21 +83,6 @@ pub struct Cancellation {
     pub rank_coefficient: f64,
 }
 impl Market {
-    pub fn mark_context(&self, p: &Parameters) -> Result<MarkContext> {
-        let mut bounds = Vec::with_capacity(p.channels.len());
-        for c in &p.channels {
-            bounds.push(match c.kind {
-                EventKind::RemoveBid | EventKind::RemoveAsk => {
-                    Some(cancellation_bounds(self, c.kind, &c.marks)?)
-                }
-                EventKind::AddBid | EventKind::AddAsk => {
-                    Some(addition_bounds(self, c.kind, &c.marks)?)
-                }
-                _ => None,
-            });
-        }
-        Ok(MarkContext { bounds })
-    }
     pub fn validate(&self) -> Result<()> {
         if !self.time.is_finite()
             || !self.reference.is_finite()
@@ -509,95 +494,4 @@ fn log_choose(n: i64, k: i64, budget: usize) -> Result<f64> {
     Ok((1..=k)
         .map(|i| ((n - k + i) as f64).ln() - (i as f64).ln())
         .sum())
-}
-
-/// Shared bounded mark support for augmented likelihood and market transitions.
-fn cancellation_bounds(
-    market: &Market,
-    kind: EventKind,
-    law: &super::hawkes::MarkLaw,
-) -> Result<BTreeMap<i64, i64>> {
-    let (bid, ask) = market.best()?;
-    let side = if kind == EventKind::RemoveBid { 1 } else { -1 };
-    let anchor = if side == 1 { bid } else { ask };
-    let book = if side == 1 {
-        &market.bids
-    } else {
-        &market.asks
-    };
-    let mut bounds = BTreeMap::new();
-    for offset in law.bins.iter().map(|b| b.offset).chain([law.tail_offset]) {
-        let price = anchor
-            .checked_add(offset)
-            .ok_or("mark support price overflow")?;
-        market.depth(side, price)?;
-        bounds.insert(offset, book.get(&price).map_or(Ok(0), Level::external)?);
-    }
-    Ok(bounds)
-}
-/// Legal support of an external addition in the current book: the offset is
-/// relative to the same-side best quote, and the resulting price must stay
-/// inside declared coverage and must not cross the opposite best quote
-/// (bid + offset < ask, ask + offset > bid). Quantity is unbounded on a legal
-/// offset (bound i64::MAX) and zero on an illegal one, so the shared
-/// `MarkLaw::bounded_*` machinery gives F(m) 1{legal}/Z with Z = F(legal).
-///
-/// Convention (design 5.2): the channel intensity is the intensity of LEGAL
-/// additions; sampling, likelihood and compensator all use the conditional
-/// law F/Z, and the channel is closed when Z = 0.
-fn addition_bounds(
-    market: &Market,
-    kind: EventKind,
-    law: &super::hawkes::MarkLaw,
-) -> Result<BTreeMap<i64, i64>> {
-    let (bid, ask) = market.best()?;
-    let side: i8 = if kind == EventKind::AddBid { 1 } else { -1 };
-    let anchor = if side == 1 { bid } else { ask };
-    let mut bounds = BTreeMap::new();
-    for offset in law.bins.iter().map(|b| b.offset).chain([law.tail_offset]) {
-        let legal = anchor.checked_add(offset).is_some_and(|price| {
-            price > 0
-                && if side == 1 {
-                    price >= market.bid_floor && price < ask
-                } else {
-                    price <= market.ask_ceiling && price > bid
-                }
-        });
-        bounds.insert(offset, if legal { i64::MAX } else { 0 });
-    }
-    Ok(bounds)
-}
-fn support_bounds(
-    market: &Market,
-    kind: EventKind,
-    law: &super::hawkes::MarkLaw,
-) -> Result<Option<BTreeMap<i64, i64>>> {
-    Ok(match kind {
-        EventKind::RemoveBid | EventKind::RemoveAsk => {
-            Some(cancellation_bounds(market, kind, law)?)
-        }
-        EventKind::AddBid | EventKind::AddAsk => Some(addition_bounds(market, kind, law)?),
-        _ => None,
-    })
-}
-pub fn mark_normalizer(
-    market: &Market,
-    kind: EventKind,
-    law: &super::hawkes::MarkLaw,
-) -> Result<f64> {
-    match support_bounds(market, kind, law)? {
-        Some(bounds) => law.bounded_mass(&bounds),
-        None => Ok(1.0),
-    }
-}
-pub fn mark_log_probability(
-    market: &Market,
-    kind: EventKind,
-    law: &super::hawkes::MarkLaw,
-    mark: &Mark,
-) -> Result<f64> {
-    match support_bounds(market, kind, law)? {
-        Some(bounds) => law.bounded_log_probability(mark, &bounds),
-        None => Ok(law.log_probability(mark)),
-    }
 }
