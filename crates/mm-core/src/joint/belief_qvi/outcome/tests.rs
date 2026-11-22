@@ -288,7 +288,7 @@ impl Fixture {
             maximum_review_seconds: 1.0,
             mark_wealth: Some(&self.mark),
             version_cache: None,
-            observation: JointObservationMap {
+            observation: std::borrow::Cow::Owned(JointObservationMap {
                 source_axes: vec![JointSourceAxes {
                     label: "public:sell".into(),
                     axes: vec![],
@@ -297,7 +297,7 @@ impl Fixture {
                 direct_axes: vec![],
                 order_relative_axes: vec![],
                 quote_edges: vec![],
-            },
+            }),
         }
     }
     fn outcome(&self, steps: u64) -> Result<JointOutcome> {

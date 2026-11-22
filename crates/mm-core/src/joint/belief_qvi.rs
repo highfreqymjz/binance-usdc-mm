@@ -5826,7 +5826,9 @@ pub struct JointKernel<'a> {
     pub law: &'a JointLaw,
     pub propagation: &'a Propagation,
     pub maximum_review_seconds: f64,
-    pub observation: JointObservationMap,
+    /// Borrowed from the artifact for its own kernel: a kernel is built for
+    /// every node a solve expands, and the map is the same for all of them.
+    pub observation: std::borrow::Cow<'a, JointObservationMap>,
     pub mark_wealth: Option<&'a JointMarkWealth>,
     /// Where this kernel's version is kept once computed. The version is a
     /// hash of the whole model and law; an artifact's own kernel is rebuilt

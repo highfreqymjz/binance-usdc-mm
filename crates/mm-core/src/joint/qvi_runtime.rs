@@ -696,6 +696,10 @@ pub struct Artifact {
     /// snapshot (once per market record).
     #[serde(skip)]
     terminal_contract_cache: std::sync::OnceLock<std::result::Result<String, String>>,
+    /// The observation map of this artifact's own joint runtime
+    /// (`joint_observation_map`), which every own kernel borrows.
+    #[serde(skip)]
+    observation_map_cache: std::sync::OnceLock<JointObservationMap>,
 }
 /// The embedded encoding of an artifact. Its own JSON repeats the same
 /// kernel rows and Hawkes parameters for every mode and observation, so a
@@ -744,6 +748,7 @@ impl Artifact {
             validation_cache: std::sync::OnceLock::new(),
             exit_identity_cache: std::sync::OnceLock::new(),
             terminal_contract_cache: std::sync::OnceLock::new(),
+            observation_map_cache: std::sync::OnceLock::new(),
         }
     }
     fn wire_form(&self) -> Result<WireForm> {
@@ -818,6 +823,7 @@ impl Artifact {
         self.validation_cache.take();
         self.exit_identity_cache.take();
         self.terminal_contract_cache.take();
+        self.observation_map_cache.take();
         self.identity_cache.take();
         self.propagation_cache.take();
         self.action_provenance_cache.take();
@@ -2088,7 +2094,14 @@ impl Artifact {
             law: &runtime.law,
             propagation: &runtime.propagation,
             maximum_review_seconds: self.maximum_review_seconds,
-            observation: self.joint_observation_map(runtime),
+            observation: if std::ptr::eq(&self.joint, runtime) {
+                std::borrow::Cow::Borrowed(
+                    self.observation_map_cache
+                        .get_or_init(|| self.joint_observation_map(runtime)),
+                )
+            } else {
+                std::borrow::Cow::Owned(self.joint_observation_map(runtime))
+            },
             mark_wealth: runtime.mark_wealth.as_ref(),
             version_cache: std::ptr::eq(&self.joint, runtime).then_some(&self.kernel_version_cache),
         }
