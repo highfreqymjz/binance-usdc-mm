@@ -35,6 +35,7 @@ fn emit_shadow_evaluations(
             "engine_sequence": evaluation.sequence,
             "evaluated_ns": evaluation.evaluated_ns,
             "decision_elapsed_ns": evaluation.decision_elapsed_ns,
+            "decision_work": evaluation.work,
             "prior_review_ns": evaluation.prior_review_ns,
             "scheduled_review_ns": evaluation.scheduled_review_ns,
             "review_lateness_ns": if source.is_none() {

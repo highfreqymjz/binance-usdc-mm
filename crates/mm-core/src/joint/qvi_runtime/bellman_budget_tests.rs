@@ -136,6 +136,7 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
         law: &law,
         propagation: &propagation,
         maximum_review_seconds: 0.125,
+        version_cache: None,
         observation: JointObservationMap {
             source_axes: vec![],
             clock_axes: vec![],

@@ -849,13 +849,8 @@ impl Artifact {
     }
 
     pub(crate) fn joint_kernel_version(&self, runtime: &JointRuntime) -> Result<String> {
-        if std::ptr::eq(&self.joint, runtime) {
-            if let Some(version) = self.kernel_version_cache.get() {
-                return Ok(version.clone());
-            }
-            let version = qvi::SparseInformationModel::version(&self.joint_kernel(runtime))?;
-            return Ok(self.kernel_version_cache.get_or_init(|| version).clone());
-        }
+        // The kernel keeps its own version when it is this artifact's own
+        // (`JointKernel::version_cache`).
         qvi::SparseInformationModel::version(&self.joint_kernel(runtime))
     }
 }
@@ -1630,6 +1625,8 @@ impl JointExitPolicy<'_> {
         let projected_kernel = JointKernel {
             law: &projected_law,
             observation: self.kernel.observation.clone(),
+            // Another law: not the artifact's own kernel.
+            version_cache: None,
             ..self.kernel
         };
         let projected_policy = JointExitPolicy {
@@ -2087,6 +2084,7 @@ impl Artifact {
             maximum_review_seconds: self.maximum_review_seconds,
             observation: self.joint_observation_map(runtime),
             mark_wealth: runtime.mark_wealth.as_ref(),
+            version_cache: std::ptr::eq(&self.joint, runtime).then_some(&self.kernel_version_cache),
         }
     }
     /// Identity of the actual approved disposal g, distinct from a numerical
