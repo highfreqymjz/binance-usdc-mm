@@ -254,6 +254,7 @@ impl ReplayState {
                     }
                     core
                 } else if let Some(prior) = prior.filter(|anchor| anchor.sequence <= req.cut.0) {
+                    position = prior.position;
                     f.visit(prior.sequence, &prior.state, &prior.prior, &prior.state)?;
                     let (core, actual) = Engine::inspect_history_after_position(
                         wal,

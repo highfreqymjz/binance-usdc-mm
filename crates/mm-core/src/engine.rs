@@ -8256,7 +8256,7 @@ impl Engine {
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_to(path, max_record, policy, None, &mut None, |s, _, b, e, a| visit(s, b, e, a))
+        Self::inspect_history_to(path, max_record, policy, None, &mut None, |s, _, _, b, e, a| visit(s, b, e, a))
     }
     /// Inspect the same Core event path through an exact durable chain cut.
     /// The cutoff record is validated and applied, but no subsequent frame is
@@ -8286,6 +8286,16 @@ impl Engine {
     ) -> Result<State>
     where F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
+        let mut visit = visit;
+        Self::inspect_history_through_bookmarks(path, max_record, sequence, chain_hash, position,
+            |seq, hash, _, before, event, after| visit(seq, hash, before, event, after))
+    }
+    /// Emit the verified physical boundary of each record alongside its chain hash.
+    pub fn inspect_history_through_bookmarks<F>(path: &Path, max_record: usize, sequence: u64,
+        chain_hash: [u8; 32], position: &mut Option<crate::journal::ReadPosition>, visit: F,
+    ) -> Result<State>
+    where F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+    {
         if sequence == 0 {
             return Err("causal history cut precedes Core initialization".into());
         }
@@ -8307,7 +8317,7 @@ impl Engine {
         mut visit: F,
     ) -> Result<State>
     where
-        F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
     {
         if let Some(gap) = crate::journal::gap(path)? {
             return Err(format!(
@@ -8328,7 +8338,7 @@ impl Engine {
                 .as_ref()
                 .ok_or("core journal missing initialization")?;
             if let Some(before) = before.as_ref() {
-                visit(row.sequence, reader.head().1, before, &event, after)?;
+                visit(row.sequence, reader.head().1, reader.position(), before, &event, after)?;
             }
             if let Some((sequence, expected_hash)) = cut
                 && row.sequence == sequence
@@ -8398,6 +8408,22 @@ impl Engine {
     where
         F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
+        Self::inspect_history_after_bookmarks(path, max_record, state, after, through, position,
+            |seq, hash, _, before, event, after| visit(seq, hash, before, event, after))
+    }
+    /// Resume from a verified cut and expose each successor's physical boundary.
+    pub fn inspect_history_after_bookmarks<F>(
+        path: &Path,
+        max_record: usize,
+        state: State,
+        after: (u64, [u8; 32]),
+        through: u64,
+        position: &mut Option<crate::journal::ReadPosition>,
+        mut visit: F,
+    ) -> Result<(State, [u8; 32])>
+    where
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+    {
         if through < after.0 {
             return Err("requested WAL cut precedes the supplied replay state".into());
         }
@@ -8432,7 +8458,7 @@ impl Engine {
                 .state
                 .as_ref()
                 .ok_or("history continuation has no state")?;
-            visit(row.sequence, reader.head().1, &before, &event, current)?;
+            visit(row.sequence, reader.head().1, reader.position(), &before, &event, current)?;
             if row.sequence == through {
                 // The chain hash after `through`, for a caller that holds
                 // the cut it asked for.

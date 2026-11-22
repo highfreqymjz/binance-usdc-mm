@@ -51,6 +51,8 @@ struct LearnerState {
 
 #[derive(Serialize, Deserialize)]
 struct PriorAnchor {
+    #[serde(default)]
+    position: Option<mm_core::journal::ReadPosition>,
     sequence: u64,
     hash: [u8; 32],
     state: Box<State>,
@@ -303,7 +305,7 @@ impl LearnerState {
                 .map(|(sequence, hash, _)| (*sequence, *hash, own.maturity_ns));
             self.own_progress.cut() == expected
         });
-        let mut visit = |sequence, chain_hash, before: &State, event: &Event, after: &State| {
+        let mut visit = |sequence, chain_hash, position, before: &State, event: &Event, after: &State| {
             if let Some(online) = &self.collection.online
                 && !online.artifact.as_ref().zip(after.continuous.as_ref())
                     .is_some_and(|(old, current)| Arc::ptr_eq(old, current))
@@ -316,6 +318,7 @@ impl LearnerState {
             match event {
                 Event::ObservedPrior { .. } if policy.upgrade.is_some() => {
                     self.prior = Some(Arc::new(PriorAnchor {
+                        position: Some(position),
                         sequence,
                         hash: chain_hash,
                         state: Box::new(after.clone()),
@@ -346,7 +349,7 @@ impl LearnerState {
         };
         let state = if let Some(own) = joint_maturity {
             drop(position);
-            crate::action_evidence::advance_from_hashed(
+            crate::action_evidence::advance_from_bookmarks(
                 &config.core_wal,
                 config.maximum_record_bytes,
                 cut.sequence,
@@ -365,7 +368,7 @@ impl LearnerState {
             if sequence > cut.sequence {
                 return Err("learner has already passed requested cut".into());
             }
-            let (state, actual) = Engine::inspect_history_after_position(
+            let (state, actual) = Engine::inspect_history_after_bookmarks(
                 &config.core_wal,
                 config.maximum_record_bytes,
                 Arc::unwrap_or_clone(state),
@@ -379,7 +382,7 @@ impl LearnerState {
             }
             Arc::new(state)
         } else {
-            Arc::new(Engine::inspect_history_through_position(
+            Arc::new(Engine::inspect_history_through_bookmarks(
                 &config.core_wal,
                 config.maximum_record_bytes,
                 cut.sequence,

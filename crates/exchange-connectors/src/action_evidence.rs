@@ -527,13 +527,13 @@ pub(crate) fn advance_from<'p>(
     progress: &'p mut ExportProgress,
     mut visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
 ) -> Result<&'p State> {
-    advance_from_hashed(wal, maximum_record_bytes, cut, chain_hash, maturity_ns,
-        maximum_commands, progress, |sequence, _, before, event, after| visit(sequence, before, event, after))
+    advance_from_bookmarks(wal, maximum_record_bytes, cut, chain_hash, maturity_ns,
+        maximum_commands, progress, |sequence, _, _, before, event, after| visit(sequence, before, event, after))
 }
 
 /// Update both market and execution learning from the same decoded WAL record.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn advance_from_hashed<'p>(
+pub(crate) fn advance_from_bookmarks<'p>(
     wal: &Path,
     maximum_record_bytes: usize,
     cut: u64,
@@ -541,7 +541,7 @@ pub(crate) fn advance_from_hashed<'p>(
     maturity_ns: u64,
     maximum_commands: usize,
     progress: &'p mut ExportProgress,
-    mut visit: impl FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+    mut visit: impl FnMut(u64, [u8; 32], mm_core::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
 ) -> Result<&'p State> {
     // Taken out whole: an error below leaves `progress` empty.
     let ExportProgress {
@@ -566,7 +566,7 @@ pub(crate) fn advance_from_hashed<'p>(
         Some((state, sequence, hash, judged)) if judged == maturity_ns && sequence <= cut => {
             Some((state, sequence, hash))
         }
-        Some(_) => return advance_from_hashed(
+        Some(_) => return advance_from_bookmarks(
             wal,
             maximum_record_bytes,
             cut,
@@ -579,8 +579,8 @@ pub(crate) fn advance_from_hashed<'p>(
         None => None,
     };
     let final_state = {
-        let mut record = |sequence: u64, record_hash, before: &State, event: &Event, after: &State| -> Result<()> {
-            visit(sequence, record_hash, before, event, after)?;
+        let mut record = |sequence: u64, record_hash, bookmark, before: &State, event: &Event, after: &State| -> Result<()> {
+            visit(sequence, record_hash, bookmark, before, event, after)?;
             settled_cycles.advance(sequence, before, event, after, live_binding, &mut refused)?;
             let durable_attempt = dispatch.advance(sequence, before, event, after)?;
             (|| -> Result<()> {
@@ -1285,7 +1285,7 @@ pub(crate) fn advance_from_hashed<'p>(
             Ok(())
         };
         match position {
-            None => Engine::inspect_history_through_position(
+            None => Engine::inspect_history_through_bookmarks(
                 wal,
                 maximum_record_bytes,
                 cut,
@@ -1294,7 +1294,7 @@ pub(crate) fn advance_from_hashed<'p>(
                 &mut record,
             )?,
             Some((state, sequence, hash)) => {
-                let (state, head) = Engine::inspect_history_after_position(
+                let (state, head) = Engine::inspect_history_after_bookmarks(
                     wal,
                     maximum_record_bytes,
                     std::sync::Arc::unwrap_or_clone(state),
