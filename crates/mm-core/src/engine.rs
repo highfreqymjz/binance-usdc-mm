@@ -5837,6 +5837,333 @@ pub struct Engine {
     /// Commands handed to the venue since this process started (each a real
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
+    /// Committed records retained for a prepared refilter's catch-up
+    /// (`start_history_tap`); volatile, never journaled.
+    history_tap: Option<HistoryTap>,
+}
+/// A record the engine committed, with the state before and after it.
+pub type HistoryRecord = (u64, State, Event, State);
+struct HistoryTap {
+    capacity: usize,
+    records: Vec<HistoryRecord>,
+    overflowed: bool,
+}
+/// Streaming historical refilter of one candidate model (final design §7.6):
+/// the candidate starts from `initial` at the installed lineage's own
+/// recorded prior (the same received observation) and every journaled
+/// observation and actual action after it is re-applied under it. Earlier
+/// replacements are lineage metadata, never priors. Fed one record at a time,
+/// in journal order, by the writer's replay (`replace_model_refiltered`), a
+/// read-only pass (`Engine::refilter_through`) or the writer's own committed
+/// records (`Engine::take_history_tap`).
+///
+/// It also keeps the prequential comparison a replacement is judged by: over
+/// the records after `score_after`, the log predictive score the installed
+/// model actually achieved and the one the candidate achieves on the same
+/// observations, each conditioned only on what preceded the observation.
+pub struct Refilter {
+    artifact: crate::joint::qvi_runtime::Artifact,
+    initial: crate::joint::qvi::State,
+    flow_id: String,
+    support: crate::contracts::SupportDomain,
+    maximum_market_age_ns: u64,
+    base: Option<(u64, Delivered)>,
+    filter: Option<State>,
+    last_sequence: u64,
+    evidence_records: u64,
+    score_after: u64,
+    scored_records: u64,
+    incumbent_log_score: f64,
+    candidate_log_score: f64,
+}
+impl Refilter {
+    pub fn new(
+        artifact: crate::joint::qvi_runtime::Artifact,
+        initial: crate::joint::qvi::State,
+        flow_id: String,
+        support: crate::contracts::SupportDomain,
+        maximum_market_age_ns: u64,
+        score_after: u64,
+    ) -> Result<Self> {
+        artifact.validate()?;
+        Ok(Self {
+            artifact,
+            initial,
+            flow_id,
+            support,
+            maximum_market_age_ns,
+            base: None,
+            filter: None,
+            last_sequence: 0,
+            evidence_records: 0,
+            score_after,
+            scored_records: 0,
+            incumbent_log_score: 0.0,
+            candidate_log_score: 0.0,
+        })
+    }
+    /// Journal record this refilter has consumed through.
+    pub fn last_sequence(&self) -> u64 {
+        self.last_sequence
+    }
+    /// (records scored, installed model's log score, candidate's log score)
+    /// over the evidence records after `score_after`.
+    pub fn scores(&self) -> (u64, f64, f64) {
+        (
+            self.scored_records,
+            self.incumbent_log_score,
+            self.candidate_log_score,
+        )
+    }
+    pub fn artifact_hash(&self) -> Result<String> {
+        Ok(self.artifact.identity()?.0)
+    }
+    pub fn visit(&mut self, sequence: u64, before: &State, event: &Event, after: &State) -> Result<()> {
+        // Even a fact with no likelihood contribution belongs to the
+        // audited causal prefix and must advance the WAL watermark.
+        self.last_sequence = sequence;
+        match event {
+            // A new installation starts a new lineage: only the last one's
+            // prior is the candidate's.
+            Event::InstallContinuous { .. } => {
+                self.base = None;
+                self.filter = None;
+                self.evidence_records = 0;
+                self.scored_records = 0;
+                self.incumbent_log_score = 0.0;
+                self.candidate_log_score = 0.0;
+                return Ok(());
+            }
+            Event::ObservedPrior { received, .. } => {
+                // Original causal prior of this installation lineage.
+                // Replacements cannot reset this boundary to a previous
+                // model's posterior.
+                let received = (**received).clone();
+                let model_hash = self.artifact.identity()?.1;
+                let evidence_hash =
+                    crate::joint::controller::fingerprint(&(sequence, &received))?;
+                let mut start = after.clone();
+                start.continuous = Some(Arc::from(self.artifact.clone()));
+                start.continuous_state = None;
+                start.continuous_joint = None;
+                start.last_continuous = None;
+                start.last_continuous_execution_signature = None;
+                start.last_continuous_dispatch_watermark_hash = None;
+                start.retained_continuous = None;
+                start.continuous_likelihood = None;
+                let prior_time = start.clock_ns;
+                start.apply_inner(&Event::ObservedPrior {
+                    initial: Box::new(self.initial.clone()),
+                    flow_id: self.flow_id.clone(),
+                    received: Box::new(received.clone()),
+                    model_hash,
+                    evidence_hash,
+                    now_ns: prior_time,
+                })?;
+                self.base = Some((sequence, received));
+                self.filter = Some(start);
+                self.evidence_records = 0;
+                self.scored_records = 0;
+                self.incumbent_log_score = 0.0;
+                self.candidate_log_score = 0.0;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some((base_sequence, _)) = &self.base else {
+            // Before the lineage's prior there is nothing to refilter.
+            return Ok(());
+        };
+        let base_sequence = *base_sequence;
+        let candidate_batches = |state: &State| {
+            state
+                .continuous_likelihood
+                .as_ref()
+                .map_or((0, 0.0), |record| (record.batches, record.cumulative))
+        };
+        let scored_from = self
+            .filter
+            .as_ref()
+            .map(candidate_batches)
+            .ok_or("refilter base missing")?;
+        let filter = self.filter.as_mut().ok_or("refilter base missing")?;
+        let stepped: Result<()> = (|| {
+            // Canonical facts advance independently of the candidate filter.
+            // Reuse their exact historical state, never the stale prior book
+            // or account, while retaining only the candidate model statistics.
+            let mut context = before.clone();
+            context.continuous = filter.continuous.clone();
+            context.continuous_state = filter.continuous_state.clone();
+            context.continuous_joint = filter.continuous_joint.clone();
+            context.continuous_time = filter.continuous_time;
+            context.continuous_flow = filter.continuous_flow.clone();
+            context.continuous_batch_time = filter.continuous_batch_time;
+            context.continuous_sources = filter.continuous_sources.clone();
+            context.continuous_likelihood = filter.continuous_likelihood.clone();
+            context.continuous_resources = filter.continuous_resources.clone();
+            context.last_continuous = None;
+            context.last_continuous_execution_signature = None;
+            context.last_continuous_dispatch_watermark_hash = None;
+            match event {
+                Event::ContinuousDecision {
+                    proposal,
+                    delivered,
+                } => {
+                    // Equal labels alone do not prove equal actual commands.
+                    let candidate = context.continuous.as_ref().ok_or("refilter artifact absent")?;
+                    let information = context.continuous_state.as_ref().ok_or("refilter information absent")?;
+                    let id = match &proposal.decision.choice {
+                        crate::joint::qvi::Choice::Wait(id)
+                        | crate::joint::qvi::Choice::Intervene(id) => id,
+                        _ => return Err("resolved historical action has no active law".into()),
+                    };
+                    let plan = candidate.compile_action_plan(information.mode, id, information, &context)?;
+                    if crate::joint::controller::fingerprint(&plan)?
+                        != crate::joint::controller::fingerprint(&proposal.plan)? {
+                        return Err("refilter changes a recorded action's commands, price, quantity or identity".into());
+                    }
+                    // Condition on the actual action, never re-optimize it.
+                    context.orders = after.orders.clone();
+                    context.commands = after.commands.clone();
+                    context.clock_ns = proposal.now_ns;
+                    if context.continuous_joint.is_none() {
+                        return Err("own-action migration requires joint order state".into());
+                    }
+                    context.apply_joint_choice(&proposal.decision.choice, Some(delivered))?;
+                    let installed = context
+                        .continuous
+                        .clone()
+                        .ok_or("refilter artifact absent")?;
+                    let posterior = context
+                        .continuous_joint
+                        .as_ref()
+                        .ok_or("refilter joint absent")?;
+                    let projection = installed.model.known_projection(posterior)?;
+                    context.continuous_state = Some(projection);
+                    context.continuous_flow = Some(match &proposal.decision.choice {
+                        crate::joint::qvi::Choice::Wait(id) => {
+                        crate::joint::qvi_runtime::physical_action_id(id)?.to_owned()
+                    },
+                        crate::joint::qvi::Choice::Intervene(_) => {
+                            installed.baseline_action.clone()
+                        }
+                        _ => return Err("resolved historical action has no active law".into()),
+                    });
+                    context.continuous_time = Some(delivered.time);
+                    *filter = context;
+                    self.last_sequence = sequence;
+                    Ok(())
+                }
+                Event::ReplaceObservedModel {
+                    migration: BeliefMigration::HistoricalRefilter,
+                    refiltered: previous,
+                    now_ns: replacement_ns, ..
+                } => {
+                    if previous.base_sequence != base_sequence {
+                        return Err("replacement lineage does not share its original causal prior".into());
+                    }
+                    // Reconstruct silence under the candidate, without importing
+                    // the previous model's posterior, weights or Hawkes memory.
+                    let received = previous.received.as_ref();
+                    if previous.model_time != self.artifact.model_time(*replacement_ns)? || received.received_ns != *replacement_ns {
+                        return Err("replacement lineage has inconsistent clock".into());
+                    }
+                    let time = context.continuous_time.ok_or("refilter lost its clock")?;
+                    if time > received.time {
+                        return Err("replacement lineage moves candidate time backward".into());
+                    }
+                    if time < received.time {
+                        let flow = context.continuous_flow.clone().ok_or("refilter lost its flow")?;
+                        if context.continuous_joint.is_none() {
+                            return Err("refilter lost its joint posterior".into());
+                        }
+                        {
+                            let coverage_complete = context.system_health.as_ref().is_some_and(|h| {
+                                h.book.is_healthy(*replacement_ns) && h.trade.is_healthy(*replacement_ns)
+                                    && (context.orders.values().all(|o| o.order.terminal)
+                                        || h.private.is_healthy(*replacement_ns))
+                            });
+                            context.apply_joint_evidence(&crate::input::JointFrame {
+                                observation: crate::joint::belief_qvi::JointObservation::NoMessage {
+                                    receive_ns: *replacement_ns, coverage_complete,
+                                }, flow_id: flow, support: self.support.clone(), maximum_market_age_ns: self.maximum_market_age_ns,
+                            }, *replacement_ns)?;
+                        }
+                        self.evidence_records += 1;
+                    }
+                    *filter = context;
+                    self.last_sequence = sequence;
+                    Ok(())
+                }
+                Event::ContractChanged { .. } | Event::InstallContinuous { .. } => {
+                    Err("the history crosses an incompatible contract or unverified model lineage".into())
+                }
+                Event::Receipt(_) | Event::OrderClosed { .. }
+                | Event::Fill { .. } | Event::Cash { .. }
+                    if context.continuous_joint.is_some() => {
+                    Err("refilter history contains an unframed account/order observation".into())
+                }
+                Event::SafeExit { exit, .. } if exit.disposal.is_some() => {
+                    // Rebind the recorded g action and held flow against
+                    // the candidate and exact historical Core prefix.
+                    context.apply_inner(event)?;
+                    *filter = context;
+                    Ok(())
+                }
+                Event::Prepare { .. } | Event::SafeExit { .. } => {
+                    Err("refilter history contains a safety action without a joint intervention contract".into())
+                }
+                Event::JointEvidence { .. } => {
+                    context.apply_inner(event)?;
+                    *filter = context;
+                    self.last_sequence = sequence;
+                    self.evidence_records += 1;
+                    Ok(())
+                }
+                Event::EvidenceApplied { .. } | Event::EvidenceFrame(_) => {
+                    context.apply_inner(event)?;
+                    context.check_model_available()?;
+                    context.continuous_sources = Some(FilteredSources {
+                        core_sequence: after.sequence,
+                        source_sequences: after.source_sequences.clone(),
+                        public_sources: after.public_sources.clone(),
+                    });
+                    *filter = context;
+                    self.last_sequence = sequence;
+                    self.evidence_records += 1;
+                    Ok(())
+                }
+                Event::Restart
+                | Event::ReactivateContinuous { .. }
+                | Event::ModelFault { .. }
+                | Event::ModelUnavailable { .. } => {
+                    Err("refilter history crosses an unverified observation discontinuity".into())
+                }
+                _ => Ok(()),
+            }
+        })();
+        stepped?;
+        // Prequential comparison: one evidence event the installed model
+        // scored when it happened and the candidate scores now, both from
+        // their own state before it.
+        if sequence > self.score_after {
+            let incumbent = (candidate_batches(before), candidate_batches(after));
+            let candidate = self
+                .filter
+                .as_ref()
+                .map(candidate_batches)
+                .ok_or("refilter base missing")?;
+            if incumbent.1.0 == incumbent.0.0 + 1 && candidate.0 == scored_from.0 + 1 {
+                let (a, b) = (incumbent.1.1 - incumbent.0.1, candidate.1 - scored_from.1);
+                if a.is_finite() && b.is_finite() {
+                    self.scored_records += 1;
+                    self.incumbent_log_score += a;
+                    self.candidate_log_score += b;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -6277,6 +6604,7 @@ impl Engine {
             markouts: Vec::new(),
             predictor: Default::default(),
             taken_commands: 0,
+            history_tap: None,
         }
     }
     /// Restores fills whose markouts had not all matured before a restart
@@ -6861,214 +7189,120 @@ impl Engine {
         support: &crate::contracts::SupportDomain,
         maximum_market_age_ns: u64,
     ) -> Result<u64> {
-        artifact.validate()?;
-        support.validate_release(&artifact, Some(&self.state.config.contract))?;
+        let mut refilter = Refilter::new(
+            artifact,
+            initial,
+            flow_id,
+            support.clone(),
+            maximum_market_age_ns,
+            u64::MAX,
+        )?;
+        self.check_refilter_candidate(&refilter)?;
+        self.visit_history_after(1, |sequence, before, event, after| {
+            refilter.visit(sequence, before, event, after)
+        })?;
+        self.commit_refilter(refilter, now_ns)
+    }
+    /// The candidate of a refilter must be valid for this contract and share
+    /// the installed lineage's fixed time origin; an unavailable model is
+    /// retired, not replaced.
+    fn check_refilter_candidate(&self, refilter: &Refilter) -> Result<()> {
+        refilter.artifact.validate()?;
+        refilter
+            .support
+            .validate_release(&refilter.artifact, Some(&self.state.config.contract))?;
         self.state.check_model_available()?;
+        let current = self
+            .state
+            .continuous
+            .as_ref()
+            .ok_or("no installed model to replace")?;
+        if refilter.artifact.time_origin_ns != current.time_origin_ns {
+            return Err("refilter must retain the installation lineage's fixed time origin".into());
+        }
+        Ok(())
+    }
+    /// Read-only refilter of a candidate over the committed journal through
+    /// an exact cut (record sequence and chain hash), for a worker outside
+    /// the single writer. It changes nothing; the writer later continues the
+    /// same `Refilter` over the records committed after the cut
+    /// (`take_history_tap`) and installs it with `replace_model_prepared`.
+    pub fn refilter_through(
+        path: &Path,
+        max_record: usize,
+        cut: (u64, [u8; 32]),
+        refilter: &mut Refilter,
+    ) -> Result<()> {
+        Self::inspect_history_through(path, max_record, cut.0, cut.1, |sequence, before, event, after| {
+            refilter.visit(sequence, before, event, after)
+        })?;
+        if refilter.last_sequence != cut.0 {
+            return Err("refilter did not reach its journal cut".into());
+        }
+        Ok(())
+    }
+    /// Installs a candidate whose refilter was computed outside the writer
+    /// and continued here over every record committed since: atomic and
+    /// journaled exactly as `replace_model_refiltered`, without replaying the
+    /// journal on the single writer.
+    pub fn replace_model_prepared(&mut self, refilter: Refilter, now_ns: u64) -> Result<u64> {
+        self.check_refilter_candidate(&refilter)?;
+        self.journal.commit()?;
+        if refilter.last_sequence != self.journal.head().0 {
+            return Err("prepared refilter does not cover the committed journal head".into());
+        }
+        self.commit_refilter(refilter, now_ns)
+    }
+    /// Durable head of the journal: the cut a read-only history pass may use.
+    pub fn journal_cut(&mut self) -> Result<(u64, [u8; 32])> {
+        self.journal.commit()?;
+        Ok(self.journal.head())
+    }
+    /// Starts retaining every record committed from now on, with the state
+    /// before and after it, up to `capacity` records; returns the durable
+    /// journal cut the retained records follow. Volatile and outside the
+    /// state: it only lets a prepared refilter catch up without a replay.
+    pub fn start_history_tap(&mut self, capacity: usize) -> Result<(u64, [u8; 32])> {
+        let cut = self.journal_cut()?;
+        self.history_tap = Some(HistoryTap {
+            capacity,
+            records: Vec::new(),
+            overflowed: false,
+        });
+        Ok(cut)
+    }
+    /// The records retained since the last call, and whether any was lost to
+    /// the capacity (the catch-up is then impossible and must be abandoned).
+    pub fn take_history_tap(&mut self) -> (Vec<HistoryRecord>, bool) {
+        match &mut self.history_tap {
+            Some(tap) => (std::mem::take(&mut tap.records), tap.overflowed),
+            None => (Vec::new(), true),
+        }
+    }
+    pub fn stop_history_tap(&mut self) {
+        self.history_tap = None;
+    }
+    fn commit_refilter(&mut self, refilter: Refilter, now_ns: u64) -> Result<u64> {
         let current = self
             .state
             .continuous
             .clone()
             .ok_or("no installed model to replace")?;
-        if artifact.time_origin_ns != current.time_origin_ns {
-            return Err("refilter must retain the installation lineage's fixed time origin".into());
-        }
-        // Original causal prior of this installation lineage. Replacements
-        // cannot reset this boundary to a previous model's posterior.
-        let mut base: Option<(u64, Delivered)> = None;
-        self.visit_history_after(1, |sequence, _, event, _| {
-            match event {
-                Event::ObservedPrior { received, .. } => {
-                    base = Some((sequence, (**received).clone()))
-                }
-                Event::InstallContinuous { .. } => base = None,
-                _ => {}
-            }
-            Ok(())
-        })?;
+        let Refilter {
+            artifact,
+            initial,
+            support,
+            maximum_market_age_ns,
+            base,
+            filter: scratch,
+            last_sequence,
+            evidence_records,
+            ..
+        } = refilter;
+        let support = &support;
         let (base_sequence, received) =
             base.ok_or("the installed model has no recorded prior to refilter from")?;
-        let model_hash = artifact.identity()?.1;
         let evidence_hash = crate::joint::controller::fingerprint(&(base_sequence, &received))?;
-        let mut start = self.visit_history_after(base_sequence, |_, _, _, _| Ok(()))?;
-        start.continuous = Some(Arc::from(artifact.clone()));
-        start.continuous_state = None;
-        start.continuous_joint = None;
-        start.last_continuous = None;
-        start.last_continuous_execution_signature = None;
-        start.last_continuous_dispatch_watermark_hash = None;
-        start.retained_continuous = None;
-        start.continuous_likelihood = None;
-        let prior_time = start.clock_ns;
-        start.apply_inner(&Event::ObservedPrior {
-            initial: Box::new(initial.clone()),
-            flow_id: flow_id.clone(),
-            received: Box::new(received.clone()),
-            model_hash,
-            evidence_hash: evidence_hash.clone(),
-            now_ns: prior_time,
-        })?;
-        let mut scratch = Some(start);
-        let mut last_sequence = base_sequence;
-        let mut evidence_records = 0u64;
-        self.visit_history_after(base_sequence, |sequence, before, event, after| {
-            // Even a fact with no likelihood contribution belongs to the
-            // audited causal prefix and must advance the WAL watermark.
-            last_sequence = sequence;
-            let filter = scratch.as_mut().ok_or("refilter base missing")?;
-            // Canonical facts advance independently of the candidate filter.
-            // Reuse their exact historical state, never the stale prior book
-            // or account, while retaining only the candidate model statistics.
-            let mut context = before.clone();
-            context.continuous = filter.continuous.clone();
-            context.continuous_state = filter.continuous_state.clone();
-            context.continuous_joint = filter.continuous_joint.clone();
-            context.continuous_time = filter.continuous_time;
-            context.continuous_flow = filter.continuous_flow.clone();
-            context.continuous_batch_time = filter.continuous_batch_time;
-            context.continuous_sources = filter.continuous_sources.clone();
-            context.continuous_likelihood = filter.continuous_likelihood.clone();
-            context.continuous_resources = filter.continuous_resources.clone();
-            context.last_continuous = None;
-            context.last_continuous_execution_signature = None;
-            context.last_continuous_dispatch_watermark_hash = None;
-            match event {
-                Event::ContinuousDecision {
-                    proposal,
-                    delivered,
-                } => {
-                    // Equal labels alone do not prove equal actual commands.
-                    let candidate = context.continuous.as_ref().ok_or("refilter artifact absent")?;
-                    let information = context.continuous_state.as_ref().ok_or("refilter information absent")?;
-                    let id = match &proposal.decision.choice {
-                        crate::joint::qvi::Choice::Wait(id)
-                        | crate::joint::qvi::Choice::Intervene(id) => id,
-                        _ => return Err("resolved historical action has no active law".into()),
-                    };
-                    let plan = candidate.compile_action_plan(information.mode, id, information, &context)?;
-                    if crate::joint::controller::fingerprint(&plan)?
-                        != crate::joint::controller::fingerprint(&proposal.plan)? {
-                        return Err("refilter changes a recorded action's commands, price, quantity or identity".into());
-                    }
-                    // Condition on the actual action, never re-optimize it.
-                    context.orders = after.orders.clone();
-                    context.commands = after.commands.clone();
-                    context.clock_ns = proposal.now_ns;
-                    if context.continuous_joint.is_none() {
-                        return Err("own-action migration requires joint order state".into());
-                    }
-                    context.apply_joint_choice(&proposal.decision.choice, Some(delivered))?;
-                    let installed = context
-                        .continuous
-                        .clone()
-                        .ok_or("refilter artifact absent")?;
-                    let posterior = context
-                        .continuous_joint
-                        .as_ref()
-                        .ok_or("refilter joint absent")?;
-                    let projection = installed.model.known_projection(posterior)?;
-                    context.continuous_state = Some(projection);
-                    context.continuous_flow = Some(match &proposal.decision.choice {
-                        crate::joint::qvi::Choice::Wait(id) => {
-                        crate::joint::qvi_runtime::physical_action_id(id)?.to_owned()
-                    },
-                        crate::joint::qvi::Choice::Intervene(_) => {
-                            installed.baseline_action.clone()
-                        }
-                        _ => return Err("resolved historical action has no active law".into()),
-                    });
-                    context.continuous_time = Some(delivered.time);
-                    *filter = context;
-                    last_sequence = sequence;
-                    Ok(())
-                }
-                Event::ReplaceObservedModel {
-                    migration: BeliefMigration::HistoricalRefilter,
-                    refiltered: previous,
-                    now_ns: replacement_ns, ..
-                } => {
-                    if previous.base_sequence != base_sequence {
-                        return Err("replacement lineage does not share its original causal prior".into());
-                    }
-                    // Reconstruct silence under the candidate, without importing
-                    // the previous model's posterior, weights or Hawkes memory.
-                    let received = previous.received.as_ref();
-                    if previous.model_time != artifact.model_time(*replacement_ns)? || received.received_ns != *replacement_ns {
-                        return Err("replacement lineage has inconsistent clock".into());
-                    }
-                    let time = context.continuous_time.ok_or("refilter lost its clock")?;
-                    if time > received.time {
-                        return Err("replacement lineage moves candidate time backward".into());
-                    }
-                    if time < received.time {
-                        let flow = context.continuous_flow.clone().ok_or("refilter lost its flow")?;
-                        if context.continuous_joint.is_none() {
-                            return Err("refilter lost its joint posterior".into());
-                        }
-                        {
-                            let coverage_complete = context.system_health.as_ref().is_some_and(|h| {
-                                h.book.is_healthy(*replacement_ns) && h.trade.is_healthy(*replacement_ns)
-                                    && (context.orders.values().all(|o| o.order.terminal)
-                                        || h.private.is_healthy(*replacement_ns))
-                            });
-                            context.apply_joint_evidence(&crate::input::JointFrame {
-                                observation: crate::joint::belief_qvi::JointObservation::NoMessage {
-                                    receive_ns: *replacement_ns, coverage_complete,
-                                }, flow_id: flow, support: support.clone(), maximum_market_age_ns,
-                            }, *replacement_ns)?;
-                        }
-                        evidence_records += 1;
-                    }
-                    *filter = context;
-                    last_sequence = sequence;
-                    Ok(())
-                }
-                Event::ContractChanged { .. } | Event::InstallContinuous { .. } => {
-                    Err("the history crosses an incompatible contract or unverified model lineage".into())
-                }
-                Event::Receipt(_) | Event::OrderClosed { .. }
-                | Event::Fill { .. } | Event::Cash { .. }
-                    if context.continuous_joint.is_some() => {
-                    Err("refilter history contains an unframed account/order observation".into())
-                }
-                Event::SafeExit { exit, .. } if exit.disposal.is_some() => {
-                    // Rebind the recorded g action and held flow against
-                    // the candidate and exact historical Core prefix.
-                    context.apply_inner(event)?;
-                    *filter = context;
-                    Ok(())
-                }
-                Event::Prepare { .. } | Event::SafeExit { .. } => {
-                    Err("refilter history contains a safety action without a joint intervention contract".into())
-                }
-                Event::JointEvidence { .. } => {
-                    context.apply_inner(event)?;
-                    *filter = context;
-                    last_sequence = sequence;
-                    evidence_records += 1;
-                    Ok(())
-                }
-                Event::EvidenceApplied { .. } | Event::EvidenceFrame(_) => {
-                    context.apply_inner(event)?;
-                    context.check_model_available()?;
-                    context.continuous_sources = Some(FilteredSources {
-                        core_sequence: after.sequence,
-                        source_sequences: after.source_sequences.clone(),
-                        public_sources: after.public_sources.clone(),
-                    });
-                    *filter = context;
-                    last_sequence = sequence;
-                    evidence_records += 1;
-                    Ok(())
-                }
-                Event::Restart
-                | Event::ReactivateContinuous { .. }
-                | Event::ModelFault { .. }
-                | Event::ModelUnavailable { .. } => {
-                    Err("refilter history crosses an unverified observation discontinuity".into())
-                }
-                _ => Ok(()),
-            }
-        })?;
         let mut filter = scratch.ok_or("refilter produced no state")?;
         let sources = filter
             .continuous_sources
@@ -7467,7 +7701,17 @@ impl Engine {
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
         self.learning_complete &= !evidence_gap;
         self.learning.extend(records.into_iter().take(capacity));
-        self.state = next;
+        let before = self
+            .history_tap
+            .is_some()
+            .then(|| std::mem::replace(&mut self.state, next.clone()));
+        match (&mut self.history_tap, before) {
+            (Some(tap), Some(before)) if tap.records.len() < tap.capacity => {
+                tap.records.push((sequence, before, event, next));
+            }
+            (Some(tap), Some(_)) => tap.overflowed = true,
+            _ => self.state = next,
+        }
         if evidence_gap && !self.state.halted.contains(LEARNING_EVIDENCE_HALT) {
             self.commit(Event::Trip {
                 reason: LEARNING_EVIDENCE_HALT.into(),
