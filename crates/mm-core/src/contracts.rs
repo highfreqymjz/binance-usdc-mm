@@ -1126,20 +1126,14 @@ impl ReleaseBuild {
     }
 }
 
-/// 将已提交 canonical 状态投影为观测向量。仅读取单一 core Book/账户状态，不复制第二本盘口；
-/// mark 与 reference/index 分开；ticker 不替代盘口真相。
-/// The conditions under which `delivered` exists at all, without building
-/// it: usable book, released support, reference and mark present and fresh.
-pub fn deliverable(
-    state: &State,
+fn checked_reference<'a>(
+    state: &'a State,
     now_ns: u64,
     support: &SupportDomain,
     maximum_market_age_ns: u64,
-) -> Result<()> {
-    let book_invalid = match &state.system_health {
-        Some(h) => !h.book.is_usable(state.clock_ns),
-        None => state.book.invalid.is_some(),
-    } || state.book.invalid.is_some();
+) -> Result<&'a crate::facts::OfficialMark> {
+    let book_invalid = state.book.invalid.is_some()
+        || state.system_health.as_ref().is_some_and(|health| !health.book.is_usable(state.clock_ns));
     if book_invalid || state.book.coverage.is_none() || now_ns < state.clock_ns {
         return Err("canonical market state unavailable".into());
     }
@@ -1157,8 +1151,19 @@ pub fn deliverable(
             return Err("canonical market evidence outside release freshness".into());
         }
     }
-    Ok(())
+    Ok(reference)
 }
+
+/// Check market freshness and released support without copying the book.
+pub fn deliverable(
+    state: &State,
+    now_ns: u64,
+    support: &SupportDomain,
+    maximum_market_age_ns: u64,
+) -> Result<()> {
+    checked_reference(state, now_ns, support, maximum_market_age_ns).map(|_| ())
+}
+
 pub fn delivered(
     state: &State,
     time_origin_ns: u64,
@@ -1167,27 +1172,7 @@ pub fn delivered(
     maximum_market_age_ns: u64,
 ) -> Result<Delivered> {
     let units = state.config.contract.units();
-    let book_invalid = match &state.system_health {
-        Some(h) => !h.book.is_usable(state.clock_ns),
-        None => state.book.invalid.is_some(),
-    } || state.book.invalid.is_some();
-    if book_invalid || state.book.coverage.is_none() || now_ns < state.clock_ns {
-        return Err("canonical market state unavailable".into());
-    }
-    support.check(state)?;
-    let reference = state
-        .reference_price
-        .as_ref()
-        .ok_or("independent index/reference evidence missing")?;
-    let mark = state
-        .official_mark
-        .as_ref()
-        .ok_or("official mark evidence missing")?;
-    for received in [state.book.receive_ns, reference.receive_ns, mark.receive_ns] {
-        if received > now_ns || now_ns - received > maximum_market_age_ns {
-            return Err("canonical market evidence outside release freshness".into());
-        }
-    }
+    let reference = checked_reference(state, now_ns, support, maximum_market_age_ns)?;
     let tick = units.tick;
     let lot = units.lot;
     let levels = |book: &crate::facts::Levels| -> Result<BTreeMap<i64, i64>> {
