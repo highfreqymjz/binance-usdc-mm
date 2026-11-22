@@ -45,6 +45,7 @@ use mm_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
 };
@@ -241,6 +242,10 @@ pub struct Status {
     pub evidence_watermark: Option<u64>,
     pub window_records: u64,
     pub window_wire_bytes: u64,
+    /// Why committed batches ended an evidence sequence instead of becoming
+    /// records, by reason (the most frequent). A window that receives batches
+    /// and holds no records says here which gate refused them.
+    pub window_breaks: BTreeMap<String, u64>,
     /// Batches the collector could not take (its queue was full).
     pub dropped_batches: u64,
     pub fits_started: u64,
@@ -303,6 +308,7 @@ struct ScoreJob {
 struct Progress {
     records: u64,
     wire_bytes: u64,
+    breaks: BTreeMap<String, u64>,
     refusal: Option<String>,
 }
 
@@ -505,6 +511,20 @@ impl Window {
     fn records(&self) -> u64 {
         self.previous.as_ref().map_or(0, Assembler::records)
             + self.current.as_ref().map_or(0, Assembler::records)
+    }
+    /// Why batches ended a sequence instead of extending it, by reason: the
+    /// most frequent ones only, so the status stays bounded.
+    fn breaks(&self) -> BTreeMap<String, u64> {
+        let mut all: BTreeMap<String, u64> = BTreeMap::new();
+        for assembler in self.previous.iter().chain(&self.current) {
+            for (reason, n) in assembler.breaks() {
+                *all.entry(reason.clone()).or_default() += n;
+            }
+        }
+        let mut ranked: Vec<_> = all.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(16);
+        ranked.into_iter().collect()
     }
     fn wire_bytes(&self) -> u64 {
         (self.previous.as_ref().map_or(0, Assembler::wire_bytes)
@@ -789,6 +809,7 @@ fn collect(
                 .send(Report::Progress(Progress {
                     records: window.records(),
                     wire_bytes: window.wire_bytes(),
+                    breaks: window.breaks(),
                     refusal: refusal.clone(),
                 }))
                 .is_err()
@@ -913,6 +934,7 @@ impl Lifecycle {
                 evidence_watermark: None,
                 window_records: 0,
                 window_wire_bytes: 0,
+                window_breaks: BTreeMap::new(),
                 dropped_batches: 0,
                 fits_started: 0,
                 fits_failed: 0,
@@ -1084,6 +1106,7 @@ impl Lifecycle {
                 Report::Progress(progress) => {
                     self.status.window_records = progress.records;
                     self.status.window_wire_bytes = progress.wire_bytes;
+                    self.status.window_breaks = progress.breaks;
                     if engine.state().continuous.is_none() {
                         self.status.refusal = progress.refusal;
                     }
