@@ -141,6 +141,11 @@ pub struct ConfigFile {
     /// `model_release`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_release_file: Option<ReleaseFile>,
+    /// The service builds, activates, retires and rebuilds its own model
+    /// from committed real evidence (`model_lifecycle`). Exclusive with a
+    /// supplied `model_release`: an instance has one source of its model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_lifecycle: Option<crate::model_lifecycle::Policy>,
     #[serde(default = "default_wal_bytes")]
     pub maximum_core_wal_bytes: u64,
     #[serde(default = "default_wal_bytes")]
@@ -1602,7 +1607,12 @@ impl ConfigFile {
                 execution,
                 self.model_release
                     .as_ref()
-                    .map(|release| release.maximum_market_age_ns),
+                    .map(|release| release.maximum_market_age_ns)
+                    .or_else(|| {
+                        self.model_lifecycle.as_ref().and_then(|policy| {
+                            policy.mandate.get("maximum_market_age_ns")?.as_u64()
+                        })
+                    }),
             )?;
             execution.recovery.validate()?;
             validate_execution_timing(self, execution)?;
@@ -1993,27 +2003,33 @@ pub(crate) fn run_stoppable(
     if decision_shadow {
         session.enable_decision_shadow();
     }
-    if let Some(release) = config.model_release.clone() {
+    // The model in force: the configured release, or the one the lifecycle
+    // built for the epoch the journal has installed. The lifecycle replaces
+    // it as epochs are installed and retired.
+    let mut active_release = config.model_release.clone();
+    if let Some(release) = active_release.clone() {
         session.configure_model(&mut engine, release)?;
     }
-    let shadow_release = config.model_release.as_ref().filter(|_| decision_shadow);
-    if let Some(execution) = shadow_release.and_then(|release| release.artifact.execution.as_ref()) {
-        use mm_core::joint::parametric::TemplateAction;
-        // Reserve the same protection footprint for modeled orders. There
-        // is no execution driver in Shadow to install it. This updates only
-        // accounting headroom; no capability or request is granted here.
-        let includes_reduce = execution.templates.iter().flat_map(|template| &template.commands)
-            .any(|command| matches!(command.action, TemplateAction::Reduce { .. }));
-        let state = engine.state();
-        let costs = crate::binance_request_load::protection_footprint_for_scope(
-            &state.config, &state.requests, includes_reduce,
-        )?;
-        if costs != state.requests.budget.protected {
-            engine.apply(Event::ProtectRequests { costs })?;
+    let mut lifecycle = match &config.model_lifecycle {
+        Some(policy) => {
+            session.set_observation_tap(Some(crate::session::ObservationTap {
+                schema: policy.schema()?,
+                batches: vec![],
+            }));
+            let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
+                policy.clone(),
+                &config.binding,
+                &state_dir(&config),
+                decision_shadow,
+            )?;
+            active_release = lifecycle.restore(&mut engine, &mut session)?;
+            Some(lifecycle)
         }
+        None => None,
+    };
+    if decision_shadow && let Some(release) = &active_release {
+        reserve_shadow_protection(&mut engine, release)?;
     }
-    let shadow_exit_identity = shadow_release
-        .and_then(|release| release.artifact.approved_exit_policy_identity().ok());
     let origin = Instant::now();
     // The economic deadline is absolute Unix time. Restart must count the
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
@@ -2022,18 +2038,29 @@ pub(crate) fn run_stoppable(
     if config
         .execution
         .as_ref()
-        .is_some_and(|e| !config.private || (!e.emergency_only && config.model_release.is_none()))
+        .is_some_and(|e| {
+            !config.private
+                || (!e.emergency_only
+                    && config.model_release.is_none()
+                    && config.model_lifecycle.is_none())
+        })
     {
-        return Err("execution requires private evidence and a fixed model release".into());
+        return Err(
+            "execution requires private evidence and a model release or model lifecycle".into(),
+        );
     }
     // Shadow without a release is public read-only collection: the model
     // is reported unavailable, never replaced by another decision path.
-    let model_status = match &config.model_release {
-        Some(release) => format!(
+    let model_status = match (&active_release, &lifecycle) {
+        (Some(release), _) => format!(
             "ModelConfigured {}; readiness requires current facts and action certificates",
             release.artifact_hash
         ),
-        None => "ModelUnavailable: no ModelRelease configured".to_string(),
+        (None, Some(_)) => {
+            "ModelWarming: the model lifecycle builds the release from committed evidence"
+                .to_string()
+        }
+        (None, None) => "ModelUnavailable: no ModelRelease configured".to_string(),
     };
     let (runlog, runlog_guard) = crate::runlog::open(
         config.runlog.as_ref(),
@@ -2123,7 +2150,14 @@ pub(crate) fn run_stoppable(
         );
     }
     let mut learning_reported = 0u64;
-    if decision_shadow && config.model_release.is_none() {
+    if decision_shadow && lifecycle.is_some() && active_release.is_none() {
+        runlog.emit(
+            Log::new(Category::Model, Reason::ModelLifecycle)
+                .detail("model lifecycle started without an installed model: warming up from committed public evidence, no candidates until a verified model is active"),
+        );
+        eprintln!("shadow: {model_status}");
+    }
+    if decision_shadow && config.model_release.is_none() && lifecycle.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
                 .detail("ModelUnavailable: shadow has no ModelRelease; public read-only collection, no candidates"),
@@ -3085,8 +3119,18 @@ pub(crate) fn run_stoppable(
                                 latency.record(Stage::of_mark(mark), ns);
                             }
                         }
-                        emit_shadow_evaluations(&runlog, &mut session, shadow_release,
-                            shadow_exit_identity.as_deref(), Some(&record));
+                        emit_shadow_evaluations(
+                            &runlog,
+                            &mut session,
+                            active_release.as_ref().filter(|_| decision_shadow),
+                            shadow_exit_identity(&active_release, decision_shadow).as_deref(),
+                            Some(&record),
+                        );
+                        if let Some(lifecycle) = &mut lifecycle
+                            && applied.is_ok()
+                        {
+                            lifecycle.observe(&engine, &mut session, raw, now);
+                        }
                         if matches!(record.kind.as_str(), "public" | "public_heartbeat")
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
@@ -3333,9 +3377,36 @@ pub(crate) fn run_stoppable(
                 }
                 if buffered.is_none() && ceiling >= engine.state().clock_ns {
                     let reviewed = session.tick_model(&mut engine, ceiling);
-                    emit_shadow_evaluations(&runlog, &mut session, shadow_release,
-                        shadow_exit_identity.as_deref(), None);
+                    emit_shadow_evaluations(
+                        &runlog,
+                        &mut session,
+                        active_release.as_ref().filter(|_| decision_shadow),
+                        shadow_exit_identity(&active_release, decision_shadow).as_deref(),
+                        None,
+                    );
                     reviewed?;
+                    if let Some(lifecycle) = &mut lifecycle {
+                        let installed = active_release.as_ref().map(|r| r.artifact_hash.clone());
+                        let notes =
+                            lifecycle.tick(&mut engine, &mut session, &mut active_release, ceiling)?;
+                        for note in notes {
+                            let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
+                                .wal_seq(engine.state().sequence)
+                                .value("epoch", engine.state().model_epoch)
+                                .detail(&format!("{:?}: {}", note.phase, note.detail));
+                            if let Some(hash) = &note.artifact_hash {
+                                event = event.hash(hash);
+                            }
+                            runlog.emit(event);
+                        }
+                        if decision_shadow
+                            && let Some(release) = &active_release
+                            && installed.as_deref() != Some(release.artifact_hash.as_str())
+                        {
+                            reserve_shadow_protection(&mut engine, release)?;
+                        }
+                        lifecycle.write_status(&state_dir(&config));
+                    }
                     if let Some(driver) = &mut driver {
                         driver.prepare_timed_disposal(&mut engine, ceiling)?;
                     }
@@ -4014,6 +4085,42 @@ pub fn state_dir(config: &ConfigFile) -> PathBuf {
         _ => PathBuf::from("."),
     }
 }
+/// Reserve the same protection footprint for a Shadow's modeled orders.
+/// There is no execution driver in Shadow to install it. This updates only
+/// accounting headroom; no capability or request is granted here.
+fn reserve_shadow_protection(
+    engine: &mut Engine,
+    release: &mm_core::contracts::ModelRelease,
+) -> Result<()> {
+    use mm_core::joint::parametric::TemplateAction;
+    let Some(execution) = release.artifact.execution.as_ref() else {
+        return Ok(());
+    };
+    let includes_reduce = execution
+        .templates
+        .iter()
+        .flat_map(|template| &template.commands)
+        .any(|command| matches!(command.action, TemplateAction::Reduce { .. }));
+    let state = engine.state();
+    let costs = crate::binance_request_load::protection_footprint_for_scope(
+        &state.config,
+        &state.requests,
+        includes_reduce,
+    )?;
+    if costs != state.requests.budget.protected {
+        engine.apply(Event::ProtectRequests { costs })?;
+    }
+    Ok(())
+}
+fn shadow_exit_identity(
+    release: &Option<mm_core::contracts::ModelRelease>,
+    decision_shadow: bool,
+) -> Option<String> {
+    release
+        .as_ref()
+        .filter(|_| decision_shadow)
+        .and_then(|release| release.artifact.approved_exit_policy_identity().ok())
+}
 /// A model release referenced from the service config by path and hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4118,6 +4225,12 @@ pub fn load_approved(
 
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
     let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if let Some(policy) = &config.model_lifecycle {
+        if config.model_release.is_some() || config.model_release_file.is_some() {
+            return Err("model_lifecycle and a supplied model release are exclusive".into());
+        }
+        policy.validate()?;
+    }
     if let Some(file) = config.model_release_file.take() {
         if config.model_release.is_some() {
             return Err("model_release and model_release_file are exclusive".into());
