@@ -8246,7 +8246,8 @@ impl Engine {
     /// on disk yet (accepted by the writer but not flushed), or one already
     /// archived, is an error: nothing is skipped or invented, and the caller
     /// may try again once the writer has committed. An incomplete final frame
-    /// still being written ends the read and is never modified.
+    /// still being written ends the read and is never modified. Returns the
+    /// state after `through` and the chain hash there.
     pub fn inspect_history_after<F>(
         path: &Path,
         max_record: usize,
@@ -8254,12 +8255,12 @@ impl Engine {
         after: (u64, [u8; 32]),
         through: u64,
         mut visit: F,
-    ) -> Result<State>
+    ) -> Result<(State, [u8; 32])>
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
         if through <= after.0 {
-            return Ok(state);
+            return Ok((state, after.1));
         }
         let mut replay = Replay {
             base: Some(after),
@@ -8288,7 +8289,14 @@ impl Engine {
                 .ok_or("history continuation has no state")?;
             visit(row.sequence, &before, &event, current)?;
             if row.sequence == through {
-                return replay.state.take().ok_or_else(|| "history continuation has no state".into());
+                // The chain hash after `through`, for a caller that holds
+                // the cut it asked for.
+                let head = reader.head().1;
+                return replay
+                    .state
+                    .take()
+                    .map(|state| (state, head))
+                    .ok_or_else(|| "history continuation has no state".into());
             }
         }
         Err(format!(
