@@ -379,7 +379,9 @@ impl Session {
     }
 
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
-    pub fn configure_model(&mut self, engine: &mut Engine, release: ModelRelease) -> Result<()> {
+    /// Takes the release by reference: only the artifact (for the journaled
+    /// installation) and the observation law are copied, never the program.
+    pub fn configure_model(&mut self, engine: &mut Engine, release: &ModelRelease) -> Result<()> {
         // Only daemon::run_shadow can enable decision_shadow, after the
         // process rejects private feeds, execution and control sockets.
         // Real always requires production admission; no-send Shadow can
@@ -406,17 +408,17 @@ impl Session {
         }
         self.binding.bind_engine(engine)?;
         if engine.state().continuous.is_none() {
-            engine.install_continuous(release.artifact, release.risk_resources)?;
+            engine.install_continuous(release.artifact.clone(), release.risk_resources.clone())?;
         }
         self.model = Some(ModelIngress {
-            initial: release.initial,
-            prior_evidence_hash: release.prior_evidence_hash,
-            support: release.support,
-            batch_labels: release.batch_labels,
-            initial_flow: release.initial_flow,
+            initial: release.initial.clone(),
+            prior_evidence_hash: release.prior_evidence_hash.clone(),
+            support: release.support.clone(),
+            batch_labels: release.batch_labels.clone(),
+            initial_flow: release.initial_flow.clone(),
             maximum_market_age_ns: release.maximum_market_age_ns,
-            recovery: release.recovery,
-            observation_schema: release.observation_schema,
+            recovery: release.recovery.clone(),
+            observation_schema: release.observation_schema.clone(),
         });
         Ok(())
     }
@@ -527,25 +529,25 @@ impl Session {
     pub(crate) fn replace_model_prepared(
         &mut self,
         engine: &mut Engine,
-        release: mm_core::contracts::ModelRelease,
+        release: &mm_core::contracts::ModelRelease,
         refilter: mm_core::engine::Refilter,
         now_ns: u64,
     ) -> Result<u64> {
-        self.check_replacement(engine, &release)?;
+        self.check_replacement(engine, release)?;
         if refilter.artifact_hash()? != release.artifact_hash {
             return Err("prepared refilter belongs to another candidate".into());
         }
         self.binding.bind_engine(engine)?;
         let sequence = engine.replace_model_prepared(refilter, now_ns)?;
         self.model = Some(ModelIngress {
-            initial: release.initial,
-            prior_evidence_hash: release.prior_evidence_hash,
-            support: release.support,
-            batch_labels: release.batch_labels,
-            initial_flow: release.initial_flow,
+            initial: release.initial.clone(),
+            prior_evidence_hash: release.prior_evidence_hash.clone(),
+            support: release.support.clone(),
+            batch_labels: release.batch_labels.clone(),
+            initial_flow: release.initial_flow.clone(),
             maximum_market_age_ns: release.maximum_market_age_ns,
-            recovery: release.recovery,
-            observation_schema: release.observation_schema,
+            recovery: release.recovery.clone(),
+            observation_schema: release.observation_schema.clone(),
         });
         self.shadow_review_ns.set(None);
         Ok(sequence)

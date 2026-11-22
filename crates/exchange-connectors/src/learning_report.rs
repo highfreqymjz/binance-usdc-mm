@@ -709,9 +709,10 @@ impl PredictionReport {
                         "artifact",
                     ],
                 )?;
-                let artifact: mm_core::joint::qvi_runtime::Artifact =
-                    serde_json::from_value(record["artifact"].clone())
-                        .map_err(|e| format!("invalid archived prediction model: {e}"))?;
+                let artifact = mm_core::joint::qvi_runtime::Artifact::from_wire_value(
+                    record["artifact"].clone(),
+                )
+                .map_err(|e| format!("invalid archived prediction model: {e}"))?;
                 let (identity, version) = artifact.identity()?;
                 if record["artifact_sha256"] != identity || record["model_version"] != version {
                     return Err("archived prediction model identity mismatch".into());

@@ -913,7 +913,7 @@ impl ModelRelease {
         }
         self.support.validate_release(&self.artifact, None)?;
         if self.schema_version != RELEASE_SCHEMA_VERSION
-            || self.artifact_hash != crate::joint::controller::fingerprint(&self.artifact)?
+            || self.artifact_hash != self.artifact.identity()?.0
             || self.artifact.contract_hash.is_none()
             || self.maximum_market_age_ns == 0
             || self.prior_evidence_hash.len() != 64
