@@ -315,71 +315,77 @@ fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
     if !usable {
         return Ok(None);
     }
-    let bids: Vec<(&i64, &i64)> = state.book.bids.iter().rev().take(levels).collect();
-    let asks: Vec<(&i64, &i64)> = state.book.asks.iter().take(levels).collect();
-    if bids.len() < levels
-        || asks.len() < levels
-        || bids.iter().any(|(p, _)| **p < coverage.bid_floor)
-        || asks.iter().any(|(p, _)| **p > coverage.ask_ceiling)
-    {
+    if state.book.bids.len() < levels || state.book.asks.len() < levels {
         return Ok(None);
     }
-    // The outside flow only (final design §5.3): the kernel's own live
-    // orders' remaining quantity at those levels is not market depth that
-    // the queue-reactive baseline may condition on.
-    let own = |side: i64, price: i64| -> Result<i128> {
-        state
-            .orders
-            .iter()
-            .filter(|(id, o)| {
-                !o.order.terminal
-                    && !state
-                        .terminal_reports
-                        .get(id)
-                        .is_some_and(|r| r.order.generation == o.generation)
-                    && o.order.side == side
-                    && o.price == price
-            })
-            .try_fold(0_i128, |total, (_, managed)| {
-                let order = &managed.order;
-                let possible_total = match order.pending {
-                    crate::orders::Pending::Amend { new_total }
-                    | crate::orders::Pending::UnknownAmend { new_total } => {
-                        if new_total <= 0 {
-                            return Err("nonpositive amended quantity in depth evidence".into());
-                        }
-                        order.total.max(new_total)
-                    }
-                    _ => order.total,
-                };
-                if order.total <= 0 || order.filled < 0 || order.filled > possible_total {
-                    return Err("invalid own quantity in depth evidence".into());
+    // Best-first rows: (price, displayed quantity, sum of own remaining).
+    let row = |(&p, &q): (&i64, &i64)| (p, q, 0_i128);
+    let mut bids: Vec<_> = state.book.bids.iter().rev().take(levels).map(row).collect();
+    let mut asks: Vec<_> = state.book.asks.iter().take(levels).map(row).collect();
+    if bids[levels - 1].0 < coverage.bid_floor || asks[levels - 1].0 > coverage.ask_ceiling {
+        return Ok(None);
+    }
+    // Match each order once. Only orders at counted levels are evidence for
+    // this feature; invalid or uncertain quantities elsewhere are irrelevant.
+    for (id, managed) in &state.orders {
+        if managed.order.terminal {
+            continue;
+        }
+        let price = managed.price;
+        let matched = match managed.order.side {
+            1 => bids
+                .binary_search_by(|r| price.cmp(&r.0))
+                .ok()
+                .map(|i| &mut bids[i]),
+            -1 => asks
+                .binary_search_by_key(&price, |r| r.0)
+                .ok()
+                .map(|i| &mut asks[i]),
+            _ => None,
+        };
+        let Some(row) = matched else { continue };
+        if state
+            .terminal_reports
+            .get(id)
+            .is_some_and(|r| r.order.generation == managed.generation)
+        {
+            continue;
+        }
+        let order = &managed.order;
+        let possible_total = match order.pending {
+            crate::orders::Pending::Amend { new_total }
+            | crate::orders::Pending::UnknownAmend { new_total } => {
+                if new_total <= 0 {
+                    return Err("nonpositive amended quantity in depth evidence".into());
                 }
-                // A fill can precede its increasing amendment receipt. It
-                // must stay within the FSM's reachable total, but it cannot
-                // make the old confirmed total contribute negative depth.
-                let remaining = (i128::from(order.total) - i128::from(order.filled)).max(0);
-                total
-                    .checked_add(remaining)
-                    .ok_or_else(|| "own depth quantity overflow".into())
-            })
-    };
-    let outside = |side: i64, levels: &[(&i64, &i64)]| -> Result<i128> {
-        levels.iter().try_fold(0_i128, |total, (price, quantity)| {
-            if **quantity < 0 {
+                order.total.max(new_total)
+            }
+            _ => order.total,
+        };
+        if order.total <= 0 || order.filled < 0 || order.filled > possible_total {
+            return Err("invalid own quantity in depth evidence".into());
+        }
+        // A fill can precede its increasing amendment receipt. It
+        // must stay within the FSM's reachable total, but it cannot
+        // make the old confirmed total contribute negative depth.
+        let remaining = (i128::from(order.total) - i128::from(order.filled)).max(0);
+        row.2 = row
+            .2
+            .checked_add(remaining)
+            .ok_or("own depth quantity overflow")?;
+    }
+    let outside = |rows: &[(i64, i64, i128)]| -> Result<i128> {
+        rows.iter().try_fold(0_i128, |total, &(_, quantity, own)| {
+            if quantity < 0 {
                 return Err("negative public quantity in depth evidence".into());
             }
-            let remaining = i128::from(**quantity)
-                .checked_sub(own(side, **price)?)
-                .ok_or("outside depth quantity overflow")?
-                .max(0);
             total
-                .checked_add(remaining)
+                .checked_add((i128::from(quantity) - own).max(0))
                 .ok_or_else(|| "aggregate depth quantity overflow".into())
         })
     };
-    let b = outside(1, &bids)?;
-    let a = outside(-1, &asks)?;
+    let b = outside(&bids)?;
+    let a = outside(&asks)?;
     let total = b.checked_add(a).ok_or("total depth quantity overflow")?;
     if total == 0 {
         return Ok(None);

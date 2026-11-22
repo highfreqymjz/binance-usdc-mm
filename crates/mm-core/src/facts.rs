@@ -427,24 +427,35 @@ impl Book {
             return Err("invalid sweep request/book".into());
         }
         let c = self.coverage.as_ref().ok_or("missing sweep coverage")?;
-        let levels: Vec<_> = if side > 0 {
-            self.asks.iter().map(|(p, q)| (*p, *q)).collect()
-        } else {
-            self.bids.iter().rev().map(|(p, q)| (*p, *q)).collect()
-        };
         let mut remaining = quantity;
         let mut notional = 0i128;
-        for (price, volume) in levels {
-            if (side > 0 && price > c.ask_ceiling) || (side < 0 && price < c.bid_floor) {
-                break;
+        if side > 0 {
+            for (&price, &volume) in &self.asks {
+                if price > c.ask_ceiling {
+                    break;
+                }
+                let take = remaining.min(volume);
+                notional = notional
+                    .checked_add(i128::from(price) * i128::from(take))
+                    .ok_or("sweep overflow")?;
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
             }
-            let take = remaining.min(volume);
-            notional = notional
-                .checked_add(i128::from(price) * i128::from(take))
-                .ok_or("sweep overflow")?;
-            remaining -= take;
-            if remaining == 0 {
-                break;
+        } else {
+            for (&price, &volume) in self.bids.iter().rev() {
+                if price < c.bid_floor {
+                    break;
+                }
+                let take = remaining.min(volume);
+                notional = notional
+                    .checked_add(i128::from(price) * i128::from(take))
+                    .ok_or("sweep overflow")?;
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         Ok(Sweep {

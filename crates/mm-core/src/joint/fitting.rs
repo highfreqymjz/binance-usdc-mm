@@ -429,21 +429,32 @@ pub struct EventWindow {
 impl EventWindow {
     /// Baseline features at `t`: 1, then the covariates holding at `t`.
     fn features_at(&self, t: f64) -> Vec<f64> {
-        let mut f = vec![1.0];
-        if let Some((_, values)) = self.covariates.iter().rev().find(|(at, _)| *at <= t) {
-            f.extend(values.iter().copied());
-        } else if let Some((_, values)) = self.covariates.first() {
-            f.extend(values.iter().copied());
-        }
-        f
+        let end = self.covariates.partition_point(|(at, _)| *at <= t);
+        let values = self
+            .covariates
+            .get(end.saturating_sub(1))
+            .or_else(|| self.covariates.first());
+        Self::baseline(values.map_or(&[], |row| row.1.as_slice()))
+    }
+    fn baseline(values: &[f64]) -> Vec<f64> {
+        let mut features = Vec::with_capacity(1 + values.len());
+        features.push(1.0);
+        features.extend_from_slice(values);
+        features
     }
     /// Covariate changes in (from, to], as baseline feature vectors.
     fn changes(&self, from: f64, to: f64) -> Vec<(f64, Vec<f64>)> {
-        self.covariates
-            .iter()
-            .filter(|(at, _)| *at > from && *at <= to)
-            .map(|(at, _)| (*at, self.features_at(*at)))
-            .collect()
+        let first = self.covariates.partition_point(|(at, _)| *at <= from);
+        let rows = &self.covariates[first..];
+        let end = rows.partition_point(|(at, _)| *at <= to);
+        let mut changes = Vec::with_capacity(end);
+        for group in rows[..end].chunk_by(|a, b| a.0 == b.0) {
+            // The old as-of lookup used the last observation at a tied time,
+            // but emitted one change for each observation (not one per tie).
+            let values = &group[group.len() - 1].1;
+            changes.extend(group.iter().map(|(at, _)| (*at, Self::baseline(values))));
+        }
+        changes
     }
     fn with_features(&self, mut events: Vec<ExactEvent>) -> Vec<ExactEvent> {
         for e in &mut events {
