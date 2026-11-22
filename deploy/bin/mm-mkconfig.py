@@ -301,12 +301,18 @@ MANDATE_AUTHORIZATION = {
 }
 
 
-def unapproved_shadow_mandate(value):
-    """Current explicit schema only; the public generator never grants risk."""
+def unapproved_shadow_mandate(value, evaluation_t=None):
+    """No-send evaluation T is allowed only when bound to a lifecycle.
+
+    All order-side, exposure and exit authorization fields remain null.
+    A finite evaluation clock does not grant transport or risk permission.
+    """
     if not isinstance(value, dict) or set(value) != MANDATE_VALUES | MANDATE_AUTHORIZATION:
         raise Refused("Shadow mandate requires every current field; unauthorized fields must be explicit null")
-    if any(value[key] is not None for key in MANDATE_AUTHORIZATION):
-        raise Refused("public Shadow generator cannot copy or create a risk authorization")
+    if any(value[key] is not None for key in MANDATE_AUTHORIZATION if key != "expires_ns"):
+        raise Refused("public Shadow cannot copy or create order/exposure/exit authorization")
+    if value["expires_ns"] != evaluation_t:
+        raise Refused("public Shadow evaluation T must equal the lifecycle T (or be null without lifecycle)")
     if not isinstance(value["provenance"], str) or not value["provenance"].strip():
         raise Refused("Shadow mandate requires explicit provenance")
     for key in MANDATE_VALUES - {"provenance"}:
@@ -358,6 +364,8 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
         raise Refused("lifecycle mandate joint.physical_hawkes must be null: the law is fitted from the instance's own evidence")
     if joint.get("exit") is not None or not isinstance(joint.get("generated_exit"), dict):
         raise Refused("lifecycle mandate needs joint.generated_exit and a null joint.exit")
+    if joint.get("reduce") is None:
+        raise Refused("unidentified disposal: generated_exit reaches inventory but joint.reduce is null; provide an identified reduce-only IOC law, never synthetic fills")
     hypotheses = m.get("hypotheses")
     if (not isinstance(hypotheses, list) or len(hypotheses) < 2
             or not any(h.get("intensity_standard_errors", 0) != 0 for h in hypotheses)):
@@ -396,7 +404,14 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
 
 
 def public_only(c, where):
-    unapproved_shadow_mandate((c.get("core") or {}).get("mandate"))
+    lifecycle = c.get("model_lifecycle")
+    evaluation_t = None
+    if lifecycle is not None:
+        mandate = lifecycle.get("mandate") if isinstance(lifecycle, dict) else None
+        evaluation_t = mandate.get("expires_ns") if isinstance(mandate, dict) else None
+        if isinstance(evaluation_t, bool) or not isinstance(evaluation_t, int) or evaluation_t <= 0:
+            raise Refused("public lifecycle requires a finite positive evaluation T")
+    unapproved_shadow_mandate((c.get("core") or {}).get("mandate"), evaluation_t)
     problems = []
     if c.get("private") is not False:
         problems.append("private is not false")
@@ -492,6 +507,14 @@ def main(argv=None):
         if c["binding"]["contract"]["money_decimals"] != base:
             raise Refused("the example's binding and core money_decimals differ")
         money = max(base, product)
+        if a.lifecycle is not None:
+            bound = c["core"]["mandate"]
+            if "PLACEHOLDER" in bound["provenance"].upper():
+                raise Refused("lifecycle requires an explicitly reviewed capital/loss/inventory scope; the packaged PLACEHOLDER mandate is never a live model input")
+            if c["core"]["contract"]["identity"]["instrument"] != a.symbol:
+                raise Refused("lifecycle cannot transfer an existing capital/inventory scope to another symbol")
+            if money != base or rules["units"]["quantity_decimals"] != c["core"]["contract"]["limits"]["units"]["quantity_decimals"]:
+                raise Refused("lifecycle monetary/quantity atom units differ from template; supply a reviewed scope in the venue's actual units")
         if money > 18:
             raise Refused("price and quantity decimals together (%d) exceed the 18 money decimals the service supports" % product)
         c["core"]["initial_cash"] = c["core"]["initial_cash"] * 10 ** (money - base)
@@ -534,12 +557,13 @@ def main(argv=None):
                 policy = json.load(f)
             c["model_lifecycle"] = lifecycle_policy(
                 policy, c["core"]["mandate"], rules, money, a.lifecycle_origin_ns, a.lifecycle_expires_ns)
-            # This generator never writes an evaluation scope into
-            # core.mandate; the service requires its expires_ns to equal T.
+            # The evaluation clock is not trading authorization: this file
+            # remains private=false, without execution/credentials/capabilities,
+            # and all order/exposure/exit permission fields remain null.
+            c["core"]["mandate"]["expires_ns"] = a.lifecycle_expires_ns
             sys.stderr.write(
-                "mm-mkconfig: model_lifecycle written with T = %d ns. The service starts it only when the "
-                "operator has set core.mandate.expires_ns to the same T, with the other evaluation bounds "
-                "(docs/OPERATIONS.md 3a).\n" % a.lifecycle_expires_ns)
+                "mm-mkconfig: public no-send lifecycle and Core evaluation T both set to %d ns; "
+                "no order/exposure/exit authorization has been granted.\n" % a.lifecycle_expires_ns)
         rebuild_request_limits(c["core"]["requests"], limits)
         c["public_requests"] = public_request_policy(
             c["core"]["requests"]["budget"]["limits"],
