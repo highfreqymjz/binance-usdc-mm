@@ -619,7 +619,11 @@ impl Assembler {
             epoch: frame.epoch,
             sequence: frame.sequence,
             receive_ns: frame.receive_ns,
-            applied_ns: batch.apply_ns,
+            // The coverage below is the committed state's: the receipt is
+            // dated no earlier than that state's clock. A live batch tapped
+            // outside the record loop (a snapshot or metadata frame) reaches
+            // the window with the next record's state.
+            applied_ns: batch.apply_ns.max(state.clock_ns),
             wall_time_ns: frame.wall_time_ns,
             exchange_time_ns: frame.exchange_time_ns,
             evidence_sha256: frame.evidence_hash.clone(),
