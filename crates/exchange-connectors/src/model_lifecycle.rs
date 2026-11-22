@@ -93,6 +93,14 @@ pub struct Policy {
     /// evidence only and no own action is qualified by them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_orders: Option<OwnOrderPolicy>,
+    /// Address-space limit (bytes) of the process that calibrates and builds
+    /// a model (`run_build_job`). The build runs outside the service
+    /// process, so exhausting this limit ends that build and nothing else;
+    /// the service reports the refusal and keeps its installed model.
+    /// Absent: the build process has no limit of its own and is only the
+    /// first the kernel's OOM killer takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_memory_bytes: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,11 +163,13 @@ impl Policy {
                 && self.execution_latency_seconds > 0.0)
             || self.minimum_records == 0
             || self.window_wire_bytes == 0
-            || self.window_wire_bytes > crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 2
+            || self.window_wire_bytes > crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3
+            || self.builder_memory_bytes == Some(0)
         {
             return Err(
                 "invalid model lifecycle policy: mandate object, positive latency and record \
-                 bound, and a window generation of at most half the dataset wire bound"
+                 bound, a window generation of at most a third of the dataset wire bound, and \
+                 a positive builder memory limit when one is given"
                     .into(),
             );
         }
@@ -469,18 +479,97 @@ fn depth_ahead_lots(state: &State, levels: usize) -> Result<Vec<i64>> {
     Ok(out)
 }
 
-/// Calibrates and builds a release for the seed at `state` from `dataset`.
-/// The same calls, in the same order, as `release-plan`, `calibrate-release`
-/// and `build-release`; nothing here is a shortened model.
-fn build(
-    policy: &Policy,
-    directory: &Path,
-    generator: Generator,
-    state: &State,
-    dataset: Dataset,
-    own_orders: Option<&[u8]>,
+/// What the fit thread writes to the build process's standard input, and
+/// what that process reads: the mandate completed by the contract and the
+/// seed, the window's dataset under the seed's prior, and the journal cut
+/// own-order evidence is exported through.
+#[derive(Serialize)]
+struct BuildJobRef<'a> {
+    policy: &'a Policy,
+    generator: &'a Generator,
     shadow: bool,
-) -> Result<Candidate> {
+    directory: &'a Path,
+    core_wal: &'a Path,
+    maximum_record_bytes: usize,
+    cut_sequence: u64,
+    cut_chain_hash: String,
+    /// Owned: once the job is written the window's copy is released, so the
+    /// service does not hold it for the duration of the build.
+    dataset: Dataset,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildJob {
+    policy: Policy,
+    generator: Generator,
+    shadow: bool,
+    directory: PathBuf,
+    core_wal: PathBuf,
+    maximum_record_bytes: usize,
+    cut_sequence: u64,
+    cut_chain_hash: String,
+    dataset: Dataset,
+}
+/// What the build process answers on its standard output. The release
+/// itself is the staged file: the service reads and checks it again.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildOutcome {
+    pub staged: PathBuf,
+    pub artifact_hash: String,
+    pub calibration_version: String,
+    pub dataset_sha256: String,
+}
+
+/// The build process (`model-build`): calibrates and builds a release from
+/// the job on `input` and stages it durably. The same calls, in the same
+/// order, as `release-plan`, `calibrate-release` and `build-release`;
+/// nothing here is a shortened model. It holds no credentials, opens no
+/// connection and writes only the staged release file. It marks itself as
+/// the kernel's first choice when memory runs out, so that a build which
+/// outgrows the host ends alone.
+pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
+    lower_priority();
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    let job: BuildJob =
+        serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, input))
+            .map_err(|e| format!("model build job: {e}"))?;
+    job.policy.validate()?;
+    let BuildJob {
+        policy,
+        generator,
+        shadow,
+        directory,
+        core_wal,
+        maximum_record_bytes,
+        cut_sequence,
+        cut_chain_hash,
+        dataset,
+    } = job;
+    // Own-order evidence through the same journal cut as the seed state. An
+    // instance that has sent nothing has none, and the build says so.
+    let own_orders = match &policy.own_orders {
+        Some(own) => {
+            let chain_hash = mm_core::journal::parse_hex(&cut_chain_hash)
+                .ok_or("model build job: invalid Core chain hash")?;
+            let (evidence, _) = crate::action_evidence::export_through(
+                &core_wal,
+                maximum_record_bytes,
+                cut_sequence,
+                chain_hash,
+                own.maturity_ns,
+                usize::MAX,
+                |_, _, _, _| Ok(()),
+            )?;
+            if evidence.observations.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_vec(&evidence).map_err(|e| e.to_string())?)
+            }
+        }
+        None => None,
+    };
     let plan = Plan {
         qualification: policy
             .own_orders
@@ -500,27 +589,158 @@ fn build(
         latency: vec![],
         observed: None,
     };
-    let (request, report) = crate::release_calibration::calibrate_live_window(&plan, &dataset, own_orders)?;
-    // The fits are done: the copied window and the plan's generator are not
-    // read by the solve, which is the other large allocation of a build.
+    let (request, report) =
+        crate::release_calibration::calibrate_live_window(&plan, &dataset, own_orders.as_deref())?;
+    // The fits are done: the window and the plan's generator are not read
+    // by the solve, which is the other large allocation of a build.
     drop(dataset);
     drop(plan);
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
-    // The one validation of this release: the build checks what it built.
     let release = request.build_checked(shadow)?;
-    let diagnostic_only = !release.is_admitted();
-    // Everything the installation would otherwise compute on the single
-    // writer: the artifact's identity, its embedded journal encoding, and
-    // the durable release file.
-    release.artifact.identity()?;
-    release.artifact.prepare_wire()?;
-    let staged = stage_release(directory, &release)?;
-    Ok(Candidate {
-        release,
+    let staged = stage_release(&directory, &release)?;
+    Ok(BuildOutcome {
         staged,
+        artifact_hash: release.artifact_hash.clone(),
         calibration_version: report.calibration_version.clone(),
         dataset_sha256: report.dataset_sha256.clone(),
+    })
+}
+
+/// Runs one build in its own process and loads what it staged. The job is
+/// streamed to the process, never held encoded. The process dies with this
+/// thread's process (Linux), is confined to `memory_bytes` of address space
+/// when given, and whatever ends it (a refusal, the limit, the kernel's OOM
+/// killer) is reported as this build's failure: the service keeps running
+/// with the model it has.
+fn build_in_process(
+    binding: &Binding,
+    job: BuildJobRef<'_>,
+    state: &State,
+) -> Result<Candidate> {
+    use std::io::Write;
+    fn name<T: clap::ValueEnum>(value: &T) -> Result<String> {
+        Ok(value
+            .to_possible_value()
+            .ok_or("model build: venue or environment has no command-line name")?
+            .get_name()
+            .to_owned())
+    }
+    let executable = std::env::current_exe().map_err(|e| format!("model build: {e}"))?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("--venue")
+        .arg(name(&binding.venue)?)
+        .arg("--environment")
+        .arg(name(&binding.environment)?)
+        .arg("--symbol")
+        .arg(&binding.contract.identity.instrument)
+        .arg("model-build")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let memory = job.policy.builder_memory_bytes;
+        // Runs in the child between fork and exec: only async-signal-safe
+        // system calls.
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(bytes) = memory {
+                    let limit = libc::rlimit {
+                        rlim_cur: bytes as libc::rlim_t,
+                        rlim_max: bytes as libc::rlim_t,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().map_err(|e| format!("model build process: {e}"))?;
+    let shadow = job.shadow;
+    // A process that ends early closes the pipe: its own report says why,
+    // and a job this side could not encode is reported with it.
+    let sent = match child.stdin.take() {
+        None => Err("model build process has no input".to_string()),
+        Some(stdin) => {
+            let mut writer = std::io::BufWriter::with_capacity(1 << 20, stdin);
+            serde_json::to_writer(&mut writer, &job)
+                .map_err(|e| e.to_string())
+                .and_then(|()| writer.flush().map_err(|e| e.to_string()))
+        }
+    };
+    drop(job);
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("model build process: {e}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let said = said.trim();
+        let tail = said
+            .char_indices()
+            .rev()
+            .nth(1999)
+            .map_or(said, |(index, _)| &said[index..]);
+        #[cfg(unix)]
+        let ended = {
+            use std::os::unix::process::ExitStatusExt;
+            match output.status.signal() {
+                Some(signal) => format!("killed by signal {signal}"),
+                None => format!("{}", output.status),
+            }
+        };
+        #[cfg(not(unix))]
+        let ended = format!("{}", output.status);
+        let sent = sent.err().map_or(String::new(), |e| format!(" (job not fully sent: {e})"));
+        return Err(if tail.is_empty() {
+            format!("model build process {ended}{sent}")
+        } else {
+            format!("model build process {ended}{sent}: {tail}")
+        });
+    }
+    sent?;
+    let outcome: BuildOutcome = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("model build process answer: {e}"))?;
+    // The staged file is the release. It crossed a process boundary, so it
+    // is read, identified and checked here as any release file is; this is
+    // the fit thread, not the single writer.
+    let length = std::fs::metadata(&outcome.staged)
+        .map_err(|e| format!("{}: {e}", outcome.staged.display()))?
+        .len();
+    if length > crate::daemon::MAXIMUM_RELEASE_FILE_BYTES {
+        return Err("built release exceeds the release file bound".into());
+    }
+    let bytes = std::fs::read(&outcome.staged)
+        .map_err(|e| format!("{}: {e}", outcome.staged.display()))?;
+    let release: ModelRelease = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("{}: {e}", outcome.staged.display()))?;
+    drop(bytes);
+    let release = if shadow {
+        mm_core::contracts::CheckedRelease::validated(release)?
+    } else {
+        mm_core::contracts::CheckedRelease::admitted(release)?
+    };
+    if release.artifact_hash != outcome.artifact_hash {
+        return Err("staged release is not the one the build process reported".into());
+    }
+    // What the installation would otherwise compute on the single writer:
+    // the artifact's identity and its embedded journal encoding.
+    release.artifact.identity()?;
+    release.artifact.prepare_wire()?;
+    let diagnostic_only = !release.is_admitted();
+    Ok(Candidate {
+        release,
+        staged: outcome.staged,
+        calibration_version: outcome.calibration_version,
+        dataset_sha256: outcome.dataset_sha256,
         watermark: state.sequence,
         account: account_fingerprint(state)?,
         diagnostic_only,
@@ -918,41 +1138,24 @@ fn collect(
                                                 g.regime_rates = rates;
                                             }
                                         }
-                                        // Own-order evidence through the same
-                                        // journal cut as the seed state. An
-                                        // instance that has sent nothing has
-                                        // none, and the build says so.
-                                        let own_orders = match &policy.own_orders {
-                                            Some(own) => {
-                                                let (evidence, _) =
-                                                    crate::action_evidence::export_through(
-                                                        &core_wal,
-                                                        maximum_record_bytes,
-                                                        cut.0,
-                                                        cut.1,
-                                                        own.maturity_ns,
-                                                        usize::MAX,
-                                                        |_, _, _, _| Ok(()),
-                                                    )?;
-                                                if evidence.observations.is_empty() {
-                                                    None
-                                                } else {
-                                                    Some(
-                                                        serde_json::to_vec(&evidence)
-                                                            .map_err(|e| e.to_string())?,
-                                                    )
-                                                }
-                                            }
-                                            None => None,
-                                        };
-                                        build(
-                                            &policy,
-                                            &directory,
-                                            g,
+                                        // Calibration and the solve run in
+                                        // their own process: this thread
+                                        // streams the job and loads the
+                                        // staged release.
+                                        build_in_process(
+                                            &binding,
+                                            BuildJobRef {
+                                                policy: &policy,
+                                                generator: &g,
+                                                shadow,
+                                                directory: &directory,
+                                                core_wal: &core_wal,
+                                                maximum_record_bytes,
+                                                cut_sequence: cut.0,
+                                                cut_chain_hash: mm_core::journal::hex(&cut.1),
+                                                dataset,
+                                            },
                                             &state,
-                                            dataset,
-                                            own_orders.as_deref(),
-                                            shadow,
                                         )
                                     }),
                                 )

@@ -45,6 +45,11 @@ impl From<TailPolicy> for mm_core::journal::TailPolicy {
 }
 #[derive(Subcommand)]
 enum Mode {
+    /// Internal: the service's own model build, run as a separate process.
+    /// Reads one job on standard input, writes the staged release file and
+    /// answers on standard output. No network, no credentials, no orders.
+    #[command(hide = true)]
+    ModelBuild,
     /// Offline compile and pack a fixed model release; never authenticates or sends.
     #[cfg(feature = "offline-tools")]
     BuildRelease {
@@ -1213,6 +1218,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                 seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::ModelBuild => {
+            let outcome =
+                exchange_connectors::model_lifecycle::run_build_job(std::io::stdin().lock())?;
+            write_json(&mut std::io::stdout().lock(), &outcome)
         }
         Mode::Shadow {
             config,
