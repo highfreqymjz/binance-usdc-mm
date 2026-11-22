@@ -81,6 +81,8 @@ pub struct Session {
 }
 #[derive(Clone)]
 pub(crate) struct ShadowEvaluation {
+    pub input_cut: (u64, [u8; 32]),
+    pub model_epoch: u64,
     pub sequence: u64,
     pub evaluated_ns: u64,
     pub decision_elapsed_ns: u64,
@@ -971,6 +973,8 @@ impl Session {
                 self.decisions.set(self.decisions.get() + 1);
                 if self.decision_shadow {
                     let sequence = engine.state().sequence;
+                    let (next, chain_hash) = engine.chain_head();
+                    let input_cut = (next.checked_sub(1).ok_or("missing Shadow input WAL cut")?, chain_hash);
                     let prior_review_ns = self.shadow_review_ns.get();
                     let started = std::time::Instant::now();
                     mm_core::joint::qvi::profile::reset();
@@ -1000,6 +1004,8 @@ impl Session {
                         }
                     };
                     self.shadow_evaluations.borrow_mut().push(ShadowEvaluation {
+                        input_cut,
+                        model_epoch: engine.state().model_epoch,
                         sequence,
                         evaluated_ns: now_ns,
                         decision_elapsed_ns,
@@ -1811,7 +1817,9 @@ impl Session {
         let (facts, external) = next.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = v["e"].as_str();
         let requires_account_refresh = external > 0
-            || !evidence.orders.is_empty()
+            // Fully identified managed-order updates are applied through the
+            // same frame and do not require a full account read. A removal
+            // carries no quantities or executions, so recovery must verify it.
             || !evidence.removed.is_empty()
             || matches!(
                 event,

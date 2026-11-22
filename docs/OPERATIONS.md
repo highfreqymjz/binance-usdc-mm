@@ -245,3 +245,13 @@ status.sock 只有读权限；control.sock 不对 Shadow 开放。status 也可�
 保存决策分母，并按经济等待、自身样本不足、模型域外、计算超时、授权拒绝及优先保护分别计数。关联当次可知水位、选中动作和基准、实际发送与核账结果。对于历史运行，使用该次代码、二进制、模型、费用和配置身份解释结果。
 
 上线校准版本时，重新检查当前订单、账本及已消费的风险额度。确认新联合核与 `T/g` 续值匹配，按因果前缀重过滤或验证后验迁移误差，记录激活及回滚身份。协议异常用无发送的真实消息重放复核，覆盖取消在途成交、重复与缺失通知、未知发送结果、快照断层、费用变化和有仓重启。经济报告单列真实订单覆盖、库存周期净财富、资本占用时间、强退成本和回撤。
+
+### Full QVI Shadow configuration preflight
+
+Run the same service configuration and public-only transport checks used by Shadow before opening streams. Match the CLI identity to the frozen deployment file.
+
+```sh
+exchange-connectors --venue binance --environment live --symbol BTCUSDC shadow --config "$SHADOW_CONFIG" --validate-only
+```
+
+A successful preflight prints the normalized configuration hash and release or lifecycle selection. Target acceptance additionally requires the approved research limits, same-contract rules and fee evidence, a release covering reachable inventory, continuous evaluated decisions, and independent WAL and fault-isolation evidence. Candidate diagnostics identify the accepted Core WAL input by sequence and frame hash. Group commit may still be pending at evaluation time. Retain the complete WAL when using these fields for verification. Missing or oversized diagnostics leave the corresponding assessment incomplete for acceptance.
