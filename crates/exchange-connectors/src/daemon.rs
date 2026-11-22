@@ -2165,6 +2165,13 @@ pub(crate) fn run_stoppable(
         );
     }
     let mut learning_reported = 0u64;
+    // The checkpoint being encoded and written off the single writer: its
+    // result, when it began, and the writer's own time spent beginning it.
+    let mut checkpoint_job: Option<(
+        std::sync::mpsc::Receiver<Result<mm_core::engine::CheckpointFile>>,
+        Instant,
+        std::time::Duration,
+    )> = None;
     if decision_shadow && lifecycle.is_some() && active_release.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::ModelLifecycle)
@@ -2836,7 +2843,9 @@ pub(crate) fn run_stoppable(
             let draining = Instant::now();
             let mut drain_cut = false;
             while drained < config.maximum_batch_records {
-                if engine.checkpoint_due() {
+                // Not while one is still being written: the next begins when
+                // that one has finished, and ingress is not held for it.
+                if checkpoint_job.is_none() && engine.checkpoint_due() {
                     checkpoint_cut = true;
                     break;
                 }
@@ -3270,12 +3279,15 @@ pub(crate) fn run_stoppable(
                     retire(&runlog, &config.evidence_wal, None);
                 }
             }
-            if engine.checkpoint_due() {
+            if checkpoint_job.is_none() && engine.checkpoint_due() {
                 let started = Instant::now();
                 // Retiring a WAL segment must not erase unexported evidence.
-                let checkpoint =
+                // The writer makes the journal durable and takes the state;
+                // encoding, the read-back check and the synced write run on
+                // their own thread.
+                let begun =
                     flush_learning(&mut engine, &mut learning, &mut learning_failure, true)
-                        .and_then(|_| engine.checkpoint());
+                        .and_then(|_| engine.checkpoint_begin());
                 if learning_failure.is_some() {
                     if let Some(driver) = &mut driver {
                         driver.invalidate_pending();
@@ -3290,7 +3302,51 @@ pub(crate) fn run_stoppable(
                         })?;
                     }
                 }
-                match checkpoint {
+                let spawned = begun.and_then(|work| {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    std::thread::Builder::new()
+                        .name("core-checkpoint".into())
+                        .spawn(move || {
+                            let _ = sender.send(work.write());
+                        })
+                        .map(|_| receiver)
+                        .map_err(|e| format!("checkpoint thread: {e}"))
+                });
+                match spawned {
+                    Ok(receiver) => checkpoint_job = Some((receiver, started, started.elapsed())),
+                    // A missing checkpoint only leaves the WAL to grow toward
+                    // its budget; a failed commit has poisoned the journal
+                    // and the next durable record stops the service.
+                    Err(reason) => {
+                        let _ = engine.checkpoint_failed();
+                        runlog.emit(
+                            Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                .wal_seq(engine.state().sequence)
+                                .detail(&reason),
+                        )
+                    }
+                }
+            }
+            let written = match &checkpoint_job {
+                Some((receiver, _, _)) => match receiver.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("checkpoint thread ended without a result".into()))
+                    }
+                },
+                None => None,
+            };
+            if let (Some(result), Some((_, started, begin))) = (written, checkpoint_job.take()) {
+                let finishing = Instant::now();
+                let finished = match result {
+                    Ok(file) => engine.checkpoint_finish(file),
+                    Err(reason) => {
+                        let _ = engine.checkpoint_failed();
+                        Err(reason)
+                    }
+                };
+                match finished {
                     Ok(report) => {
                         runlog.emit(
                             Log::new(Category::Wal, Reason::CoreCheckpoint)
@@ -3299,9 +3355,16 @@ pub(crate) fn run_stoppable(
                                 .value("bytes", report.bytes)
                                 .value("archived", report.archived.len() as u64)
                                 .value("removed", report.removed.len() as u64)
+                                // From begin to finish, and the part of it
+                                // the single writer itself spent.
                                 .value(
                                     "elapsed_us",
                                     u64::try_from(started.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX),
+                                )
+                                .value(
+                                    "writer_us",
+                                    u64::try_from((begin + finishing.elapsed()).as_micros())
                                         .unwrap_or(u64::MAX),
                                 ),
                         );
@@ -3312,9 +3375,6 @@ pub(crate) fn run_stoppable(
                             retire(&runlog, &config.core_wal, Some(&engine));
                         }
                     }
-                    // A missing checkpoint only leaves the WAL to grow toward
-                    // its budget; a failed commit has poisoned the journal
-                    // and the next durable record stops the service.
                     Err(reason) => runlog.emit(
                         Log::new(Category::Wal, Reason::CoreCheckpointFailed)
                             .wal_seq(engine.state().sequence)
