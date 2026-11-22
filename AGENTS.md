@@ -1,15 +1,15 @@
 # Agent 协作规则
 
-先读[最终设计](docs/FINAL_SYSTEM_DESIGN.md)、[交付路线](docs/IMPLEMENTATION_ROADMAP.md)和[实施状态](docs/IMPLEMENTATION_STATUS.md)。实现与删改分别核对[数学假设](docs/MATHEMATICAL_ASSUMPTIONS.md)和[迁移清单](docs/CLEANUP_AND_MIGRATION.md)。发布、恢复和授权以[运行手册](docs/OPERATIONS.md)为入口。
+先读[双核心实施合同](docs/DUAL_CORE_IMPLEMENTATION_PLAN.md)，再读[最终设计](docs/FINAL_SYSTEM_DESIGN.md)、[交付路线](docs/IMPLEMENTATION_ROADMAP.md)和[实施状态](docs/IMPLEMENTATION_STATUS.md)。实现与删改分别核对[数学假设](docs/MATHEMATICAL_ASSUMPTIONS.md)和[迁移清单](docs/CLEANUP_AND_MIGRATION.md)。发布、恢复和授权以[运行手册](docs/OPERATIONS.md)为入口。
 
 ## 生产和数学红线
 
-- **只有两个 Rust crates**：`mm-core` 唯一持有真实 Canonical/Joint Kernel、QR-Marked Hawkes、Joint Bayesian b(Z,Θ)、净财富 Bellman/QVI、风险/账务、WAL 和订单 FSM；`exchange-connectors` 只负责真实 Binance 观察与协议/账户/请求预算/传输/服务。只有真实无发送 Shadow 与**另外取得明确用户及交易所许可的** Real 两种交易模式；Recorder、离线构建、Watchdog、Query 不是独立经济策略。
-- **一个固定绝对经济终点 T 和真实处置 g**，完全考虑在途订单、未通知成交、费用/Funding、延迟/失联/退出失败与授权资源。普通新增风险仅在实际账户合法且 Maker=0、Post-only 的合同下申请资格；主动成交限另外授权的减险/处置。收益目标为**可清算期望净财富**，成交量仅 KPI；不能保证盈利。
+- **共用两个 Rust crates，但目标为两个计算进程**：Trader/Learner 可为两个独立二进制，不增加第二套交易数学或账务。`mm-core` 唯一持有真实 Canonical/Joint Kernel、QR-Marked Hawkes、Joint Bayesian b(Z,Θ)、净财富 Bellman/QVI、风险/账务、WAL 和订单 FSM；`exchange-connectors` 只负责真实 Binance 观察与协议/账户/请求预算/传输/服务。只有真实无发送 Shadow 与**另外取得明确用户及交易所许可的** Real 两种交易模式；Recorder、离线构建、Watchdog、Query 不是独立经济策略。
+- **一个固定绝对经济终点 T 和真实处置 g**，完全考虑在途订单、未通知成交、费用/Funding、延迟/失联/退出失败与授权资源。**现行源码 Maker=0 是待修复的实施约束，不是最终费率策略**；目标从真实账户核验有符号 Maker 费率/返佣与 Taker 费率并计入同一财富核，现行门禁未修复前不可绕过；主动成交限另外授权的减险/处置。收益目标为**可清算期望净财富**，成交量仅 KPI；不能保证盈利。
 - **保留 Hawkes+Bayesian+QVI，不新建第二策略。** Residual、Coupled Advantage、GeneratorOnPotential、Policy Bounds、结构化合法价量分组只是同一个 QVI 的候选计算/认证，不得换成 RL、固定价差/TTL/手数/现金百分比或单独库存投票器。
 - 单写者、精确整数 atoms、所有订单/请求/资源合并可达界、真实 WAL durable-before-send、Fencing/UNKNOWN、独立 watchdog/deadman/核账和撤险不可削弱。撤单请求 ≠ 撤单确认；无挂单 ≠ 无仓位；Shadow 成功 ≠ Real 已获资金授权。
 - 统计学习使用真实公共/私有因果数据；公共预测合格 ≠ 真实 Own Fill / markout / 退出的行动条件资格。缺历史/规则/误差/权限在新增风险上 **Unknown / NotVerified → 拒绝**，但合法安全撤险和核账必须继续。
-- 不引入 CI/GitHub Actions、第三交易 crate、策略 Backtest、Paper、虚拟撮合/Fill/PnL、第二 WAL/订单簿/经济策略。允许必要的手工 Rust 编译、真实协议/账务/WAL 定向检查、Mathematica 核心理论研究和真实 Linux hard no-send Shadow；未执行者一律写 NotVerified。
+- 不引入 CI/GitHub Actions、第三交易策略 crate、策略 Backtest、Paper、虚拟撮合/Fill/PnL、第二交易 WAL/订单簿/经济策略。**允许从两个现有 crates 编译两个进程，并保留独立 watchdog**。允许必要的手工 Rust 编译、真实协议/账务/WAL 定向检查、Mathematica 核心理论研究和真实 Linux hard no-send Shadow；未执行者一律写 NotVerified。
 
 ## 开工与合并
 
@@ -19,9 +19,13 @@
 
 PR 写明 base/被测 SHA、ModelRelease/配置、支持域与域外反例、同 K/π/T/g/风险/请求身份、执行的检查与原始证据、剩余缺口及对恢复、保护与截止时间的影响。允许最小确定性概率/区间反例、账务与 WAL 检查；未执行不得写 PASS。不因警告直接删代码，先核调用、迁移和证明用途。
 
+## 双核 Agent 分工和合同
+
+D0 冻结共同模型/后验/授权/WAL 合同；D1 Runtime/Storage 负责真正的常驻 Learner、只读游标和故障隔离；D2 Learning Data 负责紧凑证据/增量统计及预热；D3 Joint Model 保留同事件物理核、有效支持与误差；D4 Solver 交付已验证可复用 continuation 和局部 QVI；D5 Core/Runtime 实现重过滤、原子激活和恢复；D6 Economics 处理真实 signed Maker 费率、Funding、退出与硬风控；D7 Integration 取得目标 Linux 真 Shadow；D8 另获授权取得真实自身订单经济标签。详细输入、验收与依赖见[双核心实施合同](docs/DUAL_CORE_IMPLEMENTATION_PLAN.md)。历史证据保留冻结 SHA；编译通过不等于目标机已验收。
+
 ## 交付职责
 
-Core 交接决策前状态、候选与可执行基准、财富差、误差单位和命令前缀。连接器交接真实来源、尝试、成交、删失、费用和证据水位。共享文档由集成者沿同一账户、Release 和库存周期复核。拟合与发布由服务自己管理的低优先级后台完成（`model_lifecycle`）：采集与评分是同进程线程，校准与求解在服务启动的本地构建进程里运行，它只读作业和已提交的 WAL、无凭据、无发送能力，可设内存上限，失败不连带服务；离线工具保留为独立核验入口。热路径只更新状态和动作；模型的安装、退役和替换只经单写者的 WAL 事件，Worker 不改 Core 状态、不发单。每项新增数学研究写明消费它的行动、真实预测指标或硬安全不变量。
+Core 交接决策前状态、候选与可执行基准、财富差、误差单位和命令前缀。连接器交接真实来源、尝试、成交、删失、费用和证据水位。共享文档由集成者沿同一账户、Release 和库存周期复核。**最终目标**：完整生命周期、持久消费游标、预热/参数估计与 continuation 编译进入独立常驻无发送的 Learning Core；Trader 留最小候选校验/水位追平和 WAL 原子激活。**现状**：服务内采集/评分线程配合无凭据的短命 model-build 构建进程、可选 cgroup，尚不等于目标。离线工具仍用于独立核验；Learner 不改 Core 状态、不发单。热路径只更新状态和动作；模型的安装、退役和替换只经单写者的 WAL 事件，Worker 不改 Core 状态、不发单。每项新增数学研究写明消费它的行动、真实预测指标或硬安全不变量。
 
 ## JointKernel 的局部数值接口
 
