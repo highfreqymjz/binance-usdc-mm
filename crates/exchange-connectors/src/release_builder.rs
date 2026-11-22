@@ -4113,7 +4113,7 @@ fn physical_hawkes_request(
     for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
         let mut events = Vec::new();
         let mut covariates = Vec::new();
-        for (record, note) in sequence.received.iter().zip(notes) {
+        for (record, note) in sequence.received.iter().zip(notes.iter()) {
             let Some(at_ns) = record.receipt.exchange_time_ns else {
                 continue;
             };
@@ -4199,7 +4199,7 @@ fn public_trade_delivery(
     let mut samples = 0u64;
     let mut negative_raw = 0u64;
     for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
-        for (record, note) in sequence.received.iter().zip(notes) {
+        for (record, note) in sequence.received.iter().zip(notes.iter()) {
             let (Some(exchange), Some(content)) = (record.receipt.exchange_time_ns, &note.content)
             else {
                 continue;
@@ -4516,7 +4516,7 @@ pub(crate) fn calibrate(
         .map(|(s, notes)| {
             s.received
                 .iter()
-                .zip(notes)
+                .zip(notes.iter())
                 .filter(|(_, note)| {
                     mm_core::observation::kinds(&note.signature)
                         .split('+')
@@ -4561,7 +4561,7 @@ pub(crate) fn calibrate(
     let mut memory_values = vec![0.0];
     for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
         let mut memory = mm_core::joint::hawkes::Memory::empty(&parameters, sequence.start)?;
-        for (record, note) in sequence.received.iter().zip(notes) {
+        for (record, note) in sequence.received.iter().zip(notes.iter()) {
             if record.end > split {
                 break;
             }

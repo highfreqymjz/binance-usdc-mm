@@ -187,7 +187,9 @@ pub struct Sequence {
     /// The released prior before its first conditioning.
     pub initial: State,
     pub start: f64,
-    pub received: Vec<Received>,
+    /// Shared: a closed sequence is immutable, and a dataset cut from the
+    /// live window under another prior reads the same records.
+    pub received: std::sync::Arc<Vec<Received>>,
     /// Observation rule of every bound feature (`Artifact::observation_rules`).
     /// Always present, including an explicit empty vector for zero features.
     pub observation: Vec<FeatureObservation>,
@@ -239,7 +241,7 @@ impl Sequence {
         {
             return Err("invalid initial training context or prior clock".into());
         }
-        for received in &self.received {
+        for received in self.received.iter() {
             received.receipt.validate(&received.features)?;
         }
         if self.observation.len() != features
@@ -307,7 +309,7 @@ pub fn score(
         let mut state = condition(&sequence.initial, &sequence.initial_features)?;
         let mut time = sequence.start;
         let mut batch_time = sequence.start;
-        for received in &sequence.received {
+        for received in sequence.received.iter() {
             if report.intervals == maximum_intervals {
                 return Err("observation interval capacity exceeded".into());
             }
