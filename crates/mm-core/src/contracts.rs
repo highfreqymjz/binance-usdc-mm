@@ -822,6 +822,11 @@ impl ModelRelease {
     /// checked at the current posterior by Readiness.
     pub fn admit(&self) -> Result<()> {
         self.validate()?;
+        self.admission_of_validated()
+    }
+    /// The part of [`Self::admit`] beyond [`Self::validate`], for a release
+    /// that has just been validated.
+    fn admission_of_validated(&self) -> Result<()> {
         let model = &self.artifact.model;
         if self.program.calibration_version.trim().is_empty()
             || model.calibration_version.trim().is_empty()
@@ -1007,7 +1012,56 @@ pub struct ReleaseBuild {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifications: Vec<ComponentQualification>,
 }
+/// A release that passed [`ModelRelease::validate`] in this process, with
+/// whether it also passed [`ModelRelease::admit`], and that cannot have
+/// changed since: the value is private and only read. The single writer
+/// installs one without repeating the whole-release validation that the
+/// thread which built or loaded it already ran.
+#[derive(Debug, Clone)]
+pub struct CheckedRelease {
+    release: ModelRelease,
+    admitted: bool,
+}
+impl CheckedRelease {
+    /// Structurally valid: enough for a no-send Shadow.
+    pub fn validated(release: ModelRelease) -> Result<Self> {
+        release.validate()?;
+        let admitted = release.admission_of_validated().is_ok();
+        Ok(Self { release, admitted })
+    }
+    /// Production admission, required outside a no-send Shadow.
+    pub fn admitted(release: ModelRelease) -> Result<Self> {
+        release.admit()?;
+        Ok(Self {
+            release,
+            admitted: true,
+        })
+    }
+    pub fn is_admitted(&self) -> bool {
+        self.admitted
+    }
+    pub fn into_release(self) -> ModelRelease {
+        self.release
+    }
+}
+impl std::ops::Deref for CheckedRelease {
+    type Target = ModelRelease;
+    fn deref(&self) -> &ModelRelease {
+        &self.release
+    }
+}
 impl ReleaseBuild {
+    /// Builds and checks once: a diagnostic build is validated and reports
+    /// whether it would also be admitted; a production build is admitted.
+    #[cfg(feature = "offline-model-tools")]
+    pub fn build_checked(self, diagnostic_only: bool) -> Result<CheckedRelease> {
+        let release = self.build_unchecked()?;
+        if diagnostic_only {
+            CheckedRelease::validated(release)
+        } else {
+            CheckedRelease::admitted(release)
+        }
+    }
     #[cfg(feature = "offline-model-tools")]
     pub fn build(self) -> Result<ModelRelease> {
         self.build_mode(false)
@@ -1020,6 +1074,16 @@ impl ReleaseBuild {
     }
     #[cfg(feature = "offline-model-tools")]
     fn build_mode(self, diagnostic_only: bool) -> Result<ModelRelease> {
+        let release = self.build_unchecked()?;
+        if diagnostic_only {
+            release.validate()?;
+        } else {
+            release.admit()?;
+        }
+        Ok(release)
+    }
+    #[cfg(feature = "offline-model-tools")]
+    fn build_unchecked(self) -> Result<ModelRelease> {
         if self.program.contract.is_none() {
             return Err("release requires explicit contract and units".into());
         }
@@ -1044,11 +1108,6 @@ impl ReleaseBuild {
             observation_schema: self.observation_schema,
             qualifications: self.qualifications,
         };
-        if diagnostic_only {
-            release.validate()?;
-        } else {
-            release.admit()?;
-        }
         Ok(release)
     }
 }

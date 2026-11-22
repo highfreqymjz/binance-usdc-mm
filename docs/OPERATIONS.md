@@ -70,7 +70,7 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 |`mandate`|评估 mandate，内容与 `release-plan --mandate` 相同，但不含 `contract`、`joint.seed` 和 `joint.seed_catalog`（由绑定的合同和已提交的 Core 状态提供）。`expires_ns` 是实例的绝对 `T`。`next_funding_ns` 为 null 时取已观察到的资金费结算时刻。`depth_ahead_levels` 给出档数时，按种子时刻的订单簿实测前方市场量。|
 |`execution_latency_seconds`|生成 Hawkes 计划所声明的执行延迟。|
 |`minimum_records`|首次拟合前窗口须有的记录数，以及两次尝试之间须新增的记录数。它限制拟合线程的运行频率，不代表这么多记录就足够。|
-|`window_wire_bytes`|一代证据窗口保留的原始字节数；窗口保留当前一代和上一代。|
+|`window_wire_bytes`|一代证据窗口保留的原始字节数。一代写满即封闭；每次拟合也会封闭当前一代，采集在线程内只交出已封闭各代的共享引用，拟合线程自行读取。封闭各代按新到旧保留：写满轮换时保留一代容量，拟合切割时保留两代容量，保留的原始字节上限为三代容量。|
 |`upgrade`（可选）|失配监控与自动替换：参考水平所用记录数、每条记录的容许差额、重建界与停止界、候选评分所需记录数与最小得分增益、单写者自行追平的记录上限、评分期间保留的记录上限。不配置时，活动模型只会被退役。|
 |`own_orders`（可选）|资格计划与成熟时间。配置后每次构建都纳入本实例真实的自身订单证据。|
 
