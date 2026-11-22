@@ -657,6 +657,24 @@ fn lower_priority() {
     unsafe {
         let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
         libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+        // With two or more processors the learning threads (collector, fit,
+        // score) are confined to the last one this process may use. The
+        // single writer and the ingress threads keep every processor, so the
+        // first is never occupied by a fit; on the last they outrank it by
+        // the nice value above. This bounds processor contention only: the
+        // fit's memory is still this process's memory.
+        let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        if libc::sched_getaffinity(0, size, &mut allowed) == 0 {
+            let processors: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+                .filter(|cpu| libc::CPU_ISSET(*cpu, &allowed))
+                .collect();
+            if let (true, Some(last)) = (processors.len() >= 2, processors.last()) {
+                let mut only: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(*last, &mut only);
+                libc::sched_setaffinity(0, size, &only);
+            }
+        }
     }
 }
 
