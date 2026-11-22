@@ -7989,16 +7989,16 @@ impl Engine {
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
         self.learning_complete &= !evidence_gap;
         self.learning.extend(records.into_iter().take(capacity));
-        let before = self
-            .history_tap
-            .is_some()
-            .then(|| std::mem::replace(&mut self.state, next.clone()));
-        match (&mut self.history_tap, before) {
-            (Some(tap), Some(before)) if tap.records.len() < tap.capacity => {
-                tap.records.push((sequence, before, event, next));
+        if let Some(tap) = self.history_tap.as_mut()
+            && !tap.overflowed && tap.records.len() < tap.capacity
+        {
+            let before = std::mem::replace(&mut self.state, next.clone());
+            tap.records.push((sequence, before, event, next));
+        } else {
+            if let Some(tap) = self.history_tap.as_mut() {
+                tap.overflowed = true;
             }
-            (Some(tap), Some(_)) => tap.overflowed = true,
-            _ => self.state = next,
+            self.state = next;
         }
         if evidence_gap && !self.state.halted.contains(LEARNING_EVIDENCE_HALT) {
             self.commit(Event::Trip {

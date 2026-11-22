@@ -2394,7 +2394,12 @@ impl Lifecycle {
                         release.maximum_market_age_ns,
                         seed_record,
                     )?;
-                    let cut = engine.start_history_tap(policy.history_records)?;
+                    let capacity = if self.policy.learner_directory.is_some() {
+                        policy.catch_up_records
+                    } else {
+                        policy.history_records
+                    };
+                    let cut = engine.start_history_tap(capacity)?;
                     let job = ScoreJob {
                         external_state: self.policy.learner_directory.as_ref().map(|_| Box::new(engine.state().clone())),
                         refilter,
@@ -2430,7 +2435,8 @@ impl Lifecycle {
                     return Ok(());
                 }
                 let (records, overflowed) = engine.take_history_tap();
-                if overflowed {
+                let external = self.policy.learner_directory.is_some();
+                if overflowed && !external {
                     self.refuse_upgrade(
                         engine,
                         notes,
@@ -2438,9 +2444,13 @@ impl Lifecycle {
                     );
                     return Ok(());
                 }
-                if records.len() > policy.catch_up_records {
+                if overflowed || records.len() > policy.catch_up_records {
                     let external_state = self.policy.learner_directory.as_ref().map(|_| Box::new(engine.state().clone()));
-                    let cut = if external_state.is_some() { Some(engine.journal_cut()?) } else { None };
+                    let cut = if external {
+                        // The learner reads the entire missed suffix from WAL. Start a
+                        // fresh bounded tail for the writer at that same durable cut.
+                        Some(engine.start_history_tap(policy.catch_up_records)?)
+                    } else { None };
                     let job = ScoreJob {
                         external_state,
                         refilter,
