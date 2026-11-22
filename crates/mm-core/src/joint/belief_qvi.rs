@@ -398,6 +398,9 @@ pub fn evidence_step(start: f64, end: f64, label: Option<&str>, scheduled: bool)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HiddenHypothesis {
+    /// Stable execution coordinate shared by different market regimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_coordinate_sha256: Option<String>,
     pub id: String,
     pub parameter_sha256: String,
     pub memory_basis_sha256: String,
@@ -412,6 +415,7 @@ impl HiddenHypothesis {
         axes.sort_unstable();
         axes.dedup();
         if self.id.trim().is_empty()
+            || self.execution_coordinate_sha256.as_ref().is_some_and(|key| !hash(key))
             || !hash(&self.parameter_sha256)
             || !hash(&self.memory_basis_sha256)
             || !hash(&self.support_sha256)
@@ -703,6 +707,19 @@ impl Model {
         {
             return Err("invalid truncated axis".into());
         }
+        let changes_execution_coordinate = |kernel: &[Vec<Affine>]| {
+            kernel.iter().enumerate().any(|(from, row)| {
+                row.iter().enumerate().any(|(to, rate)| {
+                    let coordinate = |index: usize| {
+                        self.hypotheses.get(index).and_then(|h| h.execution_coordinate_sha256.as_ref())
+                    };
+                    coordinate(from) != coordinate(to)
+                        && (rate.intercept != 0.0
+                            || rate.coefficients.iter().any(|&value| value != 0.0)
+                            || !rate.nonlinear.is_empty())
+                })
+            })
+        };
         for mode in &self.modes {
             if mode.terminal.len() != self.hidden_states
                 || mode
@@ -738,6 +755,9 @@ impl Model {
                         .any(|row| row.len() != self.hidden_states)
                 {
                     return Err("invalid joint flow structure".into());
+                }
+                if changes_execution_coordinate(&flow.hidden_rates) {
+                    return Err("hidden transition changes a stable execution coordinate".into());
                 }
                 if flow.scheduled.as_ref().is_some_and(|s| {
                     !s.interval.is_finite()
@@ -781,6 +801,9 @@ impl Model {
                             .any(|v| !v.is_finite())
                     {
                         return Err("invalid marked observation kernel".into());
+                    }
+                    if changes_execution_coordinate(&mark.kernel) {
+                        return Err("marked transition changes a stable execution coordinate".into());
                     }
                 }
             }

@@ -303,6 +303,19 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// Public-only Shadow on an on-host evidence WAL, with fresh isolated output.
+    #[cfg(unix)]
+    RecordedShadow {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        evidence: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Continue to the recorded end after a fit refusal or the first QVI evaluation.
+        #[arg(long)]
+        through_recording: bool,
+    },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
     Query {
         #[arg(value_enum)]
@@ -1211,6 +1224,20 @@ fn run_cli(cli: Cli) -> Result<()> {
                 config,
                 *resume,
                 seconds.map(Duration::from_secs),
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)
+        }
+        #[cfg(unix)]
+        Mode::RecordedShadow { config, evidence, output, through_recording } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("recorded Shadow CLI/config identity mismatch".into());
+            }
+            let report = exchange_connectors::daemon::recorded_shadow::run(
+                config, evidence, output, *through_recording,
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
