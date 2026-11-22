@@ -86,6 +86,8 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 
 处理器分工：采集、拟合和评分线程以 nice 19 运行；进程可用处理器不少于两个时（Linux），它们被限定在最后一个处理器上，单写者和行情入口线程不受限定。这只隔离处理器，拟合的内存仍是本进程的内存。
 
+采集落后：服务不等采集线程。交接队列满时该批次不入队，下一批入队时采集线程从已提交的 Core WAL 把缺的批次按原顺序读回并重建（同一组函数、同样的前后状态；Core WAL 不含原始字节，这些批次只带规范身份）。读不回来的（尚未落盘超过等待上限、已归档）才在窗口里记为 `worker_lag_unrecovered` 断点；它是本进程的处理滞后，不是行情来源缺口。`dropped_batches` 是未能交接的批次数，`recovered_batches` 是读回的批次数。
+
 只读观察：`model_lifecycle.json`（状态、代际、artifact 哈希、证据水位、窗口大小、拟合次数、拒绝原因、参考得分与失配累计、最近一次替换结论、候选等待安装与安装到先验形成的毫秒数 `candidate_wait_ms`/`prior_wait_ms`）和 runlog 的 `model_lifecycle` 事件。`send_authorized` 恒为 false；发送权限不由生命周期给出。
 
 异常与恢复：

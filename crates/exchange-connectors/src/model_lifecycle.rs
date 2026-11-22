@@ -266,8 +266,13 @@ pub struct Status {
     /// and holds no records says here which gate refused them.
     #[serde(default)]
     pub window_breaks: std::collections::BTreeMap<String, u64>,
-    /// Batches the collector could not take (its queue was full).
+    /// Batches the service could not hand to the collector (its queue was
+    /// full), and those the collector then read back from the committed
+    /// journal. The difference was lost to the window as its own lag
+    /// (`worker_lag_unrecovered` in `window_breaks`), never as a source gap.
     pub dropped_batches: u64,
+    #[serde(default)]
+    pub recovered_batches: u64,
     pub fits_started: u64,
     pub fits_failed: u64,
     pub last_fit_failure: Option<String>,
@@ -318,10 +323,11 @@ enum Item {
     Batch {
         batch: Box<TappedBatch>,
         raw: Option<Vec<u8>>,
-
+        /// One or more batches before this one could not be handed over
+        /// (the queue was full): the collector reads them back from the
+        /// committed journal before taking this one.
+        resume: bool,
     },
-    /// The service could not hand over one or more batches.
-    Break(&'static str),
     /// Build a candidate at this state from the window; with the durable
     /// journal cut the state belongs to, for the own-order evidence export.
     Fit(Box<State>, (u64, [u8; 32]), Option<usize>),
@@ -343,6 +349,8 @@ struct Progress {
     wire_bytes: u64,
     breaks: std::collections::BTreeMap<String, u64>,
     refusal: Option<String>,
+    /// Batches read back from the committed journal after a handover lag.
+    recovered: u64,
 }
 
 enum Report {
@@ -946,6 +954,144 @@ fn propose_regime_rates(
     Ok(Some(rates))
 }
 
+/// The collector's own state: the window and what it has taken into it.
+struct Collection {
+    window: Window,
+    refusal: Option<String>,
+    collected: u64,
+    last_receive_ns: u64,
+}
+impl Collection {
+    /// Takes one committed batch, with the Core state it left, into the
+    /// window. Records received while an own order is live, and private
+    /// records, are conditioned on flows only the Core WAL's decisions name:
+    /// they end the sequence and are not part of the public window (as in
+    /// the offline export).
+    fn consume(&mut self, policy: &Policy, binding: &Binding, batch: &TappedBatch, raw: Option<&[u8]>) {
+        let state = &batch.applied_state;
+        if state.orders.values().any(|o| !o.order.terminal)
+            || batch.frame.source.starts_with("private/")
+        {
+            if let Some(current) = &mut self.window.current {
+                current.end("own_order_flow");
+            }
+            return;
+        }
+        if self.window.current.is_none() {
+            // The window's observation contract is the mandate's;
+            // its prior is provisional until a fit names the seed.
+            match generator(policy, binding, state).and_then(|g| g.spec()) {
+                Ok(spec) => match Assembler::with_capacity(spec, policy.window_wire_bytes) {
+                    Ok(assembler) => {
+                        self.window.current = Some(assembler);
+                        self.refusal = None;
+                    }
+                    Err(reason) => self.refusal = Some(reason),
+                },
+                Err(reason) => self.refusal = Some(reason),
+            }
+        }
+        // The dataset's clock is the receive time, as in the replayed
+        // export (`training_export`): a record's model time is its
+        // own receipt, not the later instant the kernel applied it.
+        let receive_ns = batch.frame.receive_ns;
+        if let Some(current) = &mut self.window.current {
+            if receive_ns < self.last_receive_ns {
+                current.end("receive_clock_regressed");
+            }
+            let before = current.records();
+            match current.push(state, batch, batch.apply_ns, raw) {
+                Ok(()) => {
+                    self.collected = self.collected.saturating_add(current.records() - before)
+                }
+                Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
+                    // The generation is full: close it, start the
+                    // next, and give it the batch that did not fit,
+                    // which the full one refused before taking it.
+                    match self.window.rotate(
+                        "window_generation_full",
+                        policy.window_wire_bytes,
+                        policy.window_wire_bytes,
+                    ) {
+                        Err(reason) => self.refusal = Some(reason),
+                        Ok(()) => {
+                            if let Some(next) = &mut self.window.current {
+                                match next.push(state, batch, batch.apply_ns, raw) {
+                                    Ok(()) => {
+                                        self.collected = self.collected.saturating_add(next.records())
+                                    }
+                                    // A single packet larger than a
+                                    // whole generation is not a record.
+                                    Err(reason) => next.end(&format!("rejected batch: {reason}")),
+                                }
+                            }
+                        }
+                    }
+                }
+                // The batch's own evidence identity is bad: it ends
+                // the sequence and is not a record.
+                Err(reason) => current.end(&format!("rejected batch: {reason}")),
+            }
+        }
+        self.last_receive_ns = receive_ns;
+    }
+}
+
+/// The batches of the committed journal after `after` through record
+/// `through`, rebuilt as the observation tap recorded them
+/// (`TappedBatch::from_history`). The records were accepted by the writer
+/// before the batch that asked for them, but may not be flushed yet: the
+/// read is tried again for a bounded time, and all of it or none is
+/// returned. The original wire bytes are not in the Core journal, so these
+/// batches carry their canonical identity only.
+fn recover_batches(
+    core_wal: &Path,
+    maximum_record_bytes: usize,
+    schema: &mm_core::observation::Schema,
+    state: &State,
+    after: (u64, [u8; 32]),
+    through: u64,
+) -> Result<Vec<TappedBatch>> {
+    const ATTEMPTS: usize = 50;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+    let mut last = String::new();
+    for attempt in 0..ATTEMPTS {
+        let mut batches = Vec::new();
+        let read = Engine::inspect_history_after(
+            core_wal,
+            maximum_record_bytes,
+            state.clone(),
+            after,
+            through,
+            |sequence, before, event, current| {
+                if let Event::EvidenceApplied {
+                    frame, applied_ns, ..
+                } = event
+                    && let Some(batch) = TappedBatch::from_history(
+                        schema,
+                        before,
+                        frame,
+                        *applied_ns,
+                        current,
+                        (sequence, [0; 32]),
+                    )?
+                {
+                    batches.push(batch);
+                }
+                Ok(())
+            },
+        );
+        match read {
+            Ok(_) => return Ok(batches),
+            Err(reason) => last = reason,
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(PAUSE);
+        }
+    }
+    Err(last)
+}
+
 fn collect(
     policy: Policy,
     binding: Binding,
@@ -959,84 +1105,69 @@ fn collect(
 ) {
     lower_priority();
     let symbol = binding.contract.identity.instrument.clone();
-    let mut window = Window {
-        closed: Vec::new(),
-        current: None,
+    let mut c = Collection {
+        window: Window {
+            closed: Vec::new(),
+            current: None,
+        },
+        refusal: None,
+        collected: 0,
+        last_receive_ns: 0,
     };
-    let mut refusal: Option<String> = None;
+    // Where the committed journal continues from the last batch seen, and
+    // the observation schema a batch rebuilt from it is read under.
+    let mut anchor: Option<(Box<State>, u64, [u8; 32])> = None;
+    let schema = policy.schema();
+    let mut recovered = 0u64;
     let mut fit: Option<std::thread::JoinHandle<()>> = None;
     let mut since_report = 0u64;
-    let mut collected = 0u64;
     let mut reported: Option<String> = None;
-    let mut last_receive_ns = 0u64;
     for item in items {
-        if matches!(item, Item::Batch { .. } | Item::Break(_)) {
+        if matches!(item, Item::Batch { .. }) {
             pending_observations.fetch_sub(1, Ordering::Relaxed);
         }
         match item {
-            Item::Break(reason) => {
-                if let Some(current) = &mut window.current {
-                    current.end(reason);
-                }
-            }
             Item::Batch {
                 batch,
                 raw,
+                resume,
             } => {
-                let state = &batch.applied_state;
-                if window.current.is_none() {
-                    // The window's observation contract is the mandate's;
-                    // its prior is provisional until a fit names the seed.
-                    match generator(&policy, &binding, &state).and_then(|g| g.spec()) {
-                        Ok(spec) => match Assembler::with_capacity(spec, policy.window_wire_bytes) {
-                            Ok(assembler) => {
-                                window.current = Some(assembler);
-                                refusal = None;
-                            }
-                            Err(reason) => refusal = Some(reason),
-                        },
-                        Err(reason) => refusal = Some(reason),
-                    }
-                }
-                // The dataset's clock is the receive time, as in the replayed
-                // export (`training_export`): a record's model time is its
-                // own receipt, not the later instant the kernel applied it.
-                let receive_ns = batch.frame.receive_ns;
-                if let Some(current) = &mut window.current {
-                    if receive_ns < last_receive_ns {
-                        current.end("receive_clock_regressed");
-                    }
-                    let before = current.records();
-                    match current.push(state, &batch, batch.apply_ns, raw.as_deref()) {
-                        Ok(()) => collected = collected.saturating_add(current.records() - before),
-                        Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
-                            // The generation is full: close it, start the
-                            // next, and give it the batch that did not fit,
-                            // which the full one refused before taking it.
-                            match window.rotate(
-                                "window_generation_full",
-                                policy.window_wire_bytes,
-                                policy.window_wire_bytes,
-                            ) {
-                                Err(reason) => refusal = Some(reason),
-                                Ok(()) => {
-                                    if let Some(next) = &mut window.current {
-                                        match next.push(state, &batch, batch.apply_ns, raw.as_deref()) {
-                                            Ok(()) => collected = collected.saturating_add(next.records()),
-                                            // A single packet larger than a
-                                            // whole generation is not a record.
-                                            Err(reason) => next.end(&format!("rejected batch: {reason}")),
-                                        }
-                                    }
-                                }
+                if resume {
+                    // The service could not hand over one or more batches
+                    // before this one: this thread was behind, the market
+                    // data was not missing. They are in the committed
+                    // journal, and are rebuilt from it in order.
+                    let missed = match (&anchor, &schema) {
+                        (Some((state, sequence, hash)), Ok(schema)) => recover_batches(
+                            &core_wal,
+                            maximum_record_bytes,
+                            schema,
+                            state,
+                            (*sequence, *hash),
+                            batch.record_sequence.saturating_sub(1),
+                        ),
+                        (None, _) => Err("no earlier batch to continue the journal from".into()),
+                        (_, Err(reason)) => Err(reason.clone()),
+                    };
+                    match missed {
+                        Ok(batches) => {
+                            recovered = recovered.saturating_add(batches.len() as u64);
+                            for missed in &batches {
+                                c.consume(&policy, &binding, missed, None);
                             }
                         }
-                        // The batch's own evidence identity is bad: it ends
-                        // the sequence and is not a record.
-                        Err(reason) => current.end(&format!("rejected batch: {reason}")),
+                        // Evidence this thread cannot read back is a break of
+                        // the sequence, named as its own lag and never as a
+                        // source gap.
+                        Err(reason) => {
+                            if let Some(current) = &mut c.window.current {
+                                current.end(&format!("worker_lag_unrecovered: {reason}"));
+                            }
+                        }
                     }
                 }
-                last_receive_ns = receive_ns;
+                c.consume(&policy, &binding, &batch, raw.as_deref());
+                anchor = Some((batch.applied_state, batch.wal_sequence, batch.chain_hash));
                 since_report += 1;
             }
             Item::Score(job) => {
@@ -1094,13 +1225,14 @@ fn collect(
                 // being filled and shares the closed ones. The seed, the copy
                 // of the window under the seed's prior and its validation are
                 // the fit thread's work, so batches keep being consumed.
-                let shared = window
+                let shared = c
+                    .window
                     .rotate(
                         "fit_cut",
                         policy.window_wire_bytes,
                         policy.window_wire_bytes.saturating_mul(2),
                     )
-                    .map(|()| window.closed.clone());
+                    .map(|()| c.window.closed.clone());
                 match shared {
                     Err(reason) => {
                         let _ = reports.send(Report::FitFailed(reason));
@@ -1178,16 +1310,17 @@ fn collect(
                 }
             }
         }
-        if since_report >= 256 || refusal != reported {
+        if since_report >= 256 || c.refusal != reported {
             since_report = 0;
-            reported = refusal.clone();
+            reported = c.refusal.clone();
             if reports
                 .send(Report::Progress(Progress {
-                    collected,
-                    records: window.records(),
-                    wire_bytes: window.wire_bytes(),
-                    breaks: window.breaks(),
-                    refusal: refusal.clone(),
+                    collected: c.collected,
+                    records: c.window.records(),
+                    wire_bytes: c.window.wire_bytes(),
+                    breaks: c.window.breaks(),
+                    refusal: c.refusal.clone(),
+                    recovered,
                 }))
                 .is_err()
             {
@@ -1360,6 +1493,7 @@ impl Lifecycle {
                 window_wire_bytes: 0,
                 window_breaks: Default::default(),
                 dropped_batches: 0,
+                recovered_batches: 0,
                 fits_started: 0,
                 fits_failed: 0,
                 last_fit_failure: None,
@@ -1437,32 +1571,18 @@ impl Lifecycle {
     }
     /// Hands the batches the session committed for `raw` to the collector,
     /// with the Core state they left. Never blocks the single writer: a full
-    /// queue drops the batch and the window records a break.
+    /// queue drops the batch here, and the next one that is taken tells the
+    /// collector to read the missing ones back from the committed journal.
     pub fn observe(&mut self, session: &mut Session, raw: Option<&[u8]>) {
-        // Records received while an own order is live, and private records,
-        // are conditioned on flows only the Core WAL's decisions name: they
-        // are not part of the public window (as in the offline export).
         for batch in session.take_tapped() {
-            let own_flow = batch.applied_state.orders.values().any(|o| !o.order.terminal);
-            if own_flow || batch.frame.source.starts_with("private/") {
-                if !self.queue_observation(Item::Break("own_order_flow")) {
-                    self.broken = true;
-                }
-                continue;
-            }
-            if self.broken {
-                if !self.queue_observation(Item::Break("collector_queue_full")) {
-                    self.status.dropped_batches += 1;
-                    continue;
-                }
-                self.broken = false;
-            }
             let item = Item::Batch {
                 batch: Box::new(batch),
                 raw: raw.map(<[u8]>::to_vec),
-
+                resume: self.broken,
             };
-            if !self.queue_observation(item) {
+            if self.queue_observation(item) {
+                self.broken = false;
+            } else {
                 self.status.dropped_batches += 1;
                 self.broken = true;
             }
@@ -1542,6 +1662,7 @@ impl Lifecycle {
                     self.status.collected_records = progress.collected;
                     self.status.window_wire_bytes = progress.wire_bytes;
                     self.status.window_breaks = progress.breaks;
+                    self.status.recovered_batches = progress.recovered;
                     // The collector's own refusal (it could not open a
                     // window). Its absence does not clear a fit's refusal.
                     if engine.state().continuous.is_none()
