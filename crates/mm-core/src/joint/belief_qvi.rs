@@ -606,6 +606,9 @@ impl Model {
     /// the first Hawkes term of any observation kernel. The release builder
     /// puts one physical law in every such row.
     pub fn physical_hawkes(&self) -> Option<&super::hawkes::Parameters> {
+        self.physical_hawkes_shared().map(|law| &**law)
+    }
+    pub fn physical_hawkes_shared(&self) -> Option<&super::shared::Shared<super::hawkes::Parameters>> {
         self.modes
             .iter()
             .flat_map(|mode| &mode.flows)
@@ -613,7 +616,7 @@ impl Model {
             .flat_map(|observation| observation.kernel.iter().flatten())
             .flat_map(|row| &row.nonlinear)
             .find_map(|term| match term {
-                Nonlinear::HawkesMark { parameters, .. } => Some(&**parameters),
+                Nonlinear::HawkesMark { parameters, .. } => Some(parameters),
                 _ => None,
             })
     }

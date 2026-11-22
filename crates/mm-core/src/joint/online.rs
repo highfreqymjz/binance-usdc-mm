@@ -114,6 +114,29 @@ impl OnlineFilter {
             ..fresh
         }))
     }
+    /// Check the serialized live coordinates before attaching them to a WAL cut.
+    pub fn validate_checkpoint(&self, law: &Parameters, clock: &str, cut: u64) -> Result<()> {
+        let stats = &self.stats;
+        if stats.version != ONLINE_STATS_VERSION || stats.clock != clock
+            || stats.parameters_sha256 != super::controller::fingerprint(law)?
+            || stats.watermark > cut || stats.channels.len() != law.channels.len()
+            || !stats.exposure_seconds.is_finite() || stats.exposure_seconds < 0.0
+            || stats.time.is_some_and(|t| !t.is_finite())
+            || stats.channels.iter().any(|c| !c.log_intensity.is_finite() || !c.compensator.is_finite() || c.compensator < 0.0)
+        {
+            return Err("online statistics checkpoint incompatible with installed law, clock or WAL cut".into());
+        }
+        match &self.memory {
+            Some(memory) if stats.time == Some(memory.time) => {
+                memory.validate(law)?;
+                if self.features.first() != Some(&1.0) { return Err("invalid online intercept".into()); }
+                law.baseline(&self.features)?;
+            }
+            None if self.features.is_empty() => {}
+            _ => return Err("inconsistent online checkpoint memory".into()),
+        }
+        Ok(())
+    }
     /// Ends the covered interval: what follows a stream interruption is not
     /// silence, and the excitation before it is not known to still hold.
     pub fn interrupt(&mut self) {

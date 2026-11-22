@@ -65,6 +65,7 @@ fn fixture() -> Result<(Artifact, JointPosterior)> {
     let artifact = Artifact::new(ArtifactData {
             flat_continuation_v1: None,
             disposal_continuation_v1: None,
+            paired_continuation_v1: None,
         time_origin_ns: 0,
         expires_ns: 500_000_000,
         maximum_review_seconds: 0.5,
@@ -396,7 +397,7 @@ fn selected_row_weights_both_wealth_and_first_hit() -> Result<()> {
         })
     };
     let graph = make_graph(vec![action("hold", 0.25), action("close", 0.75)])?;
-    let risk_by_root_action = represented_root_risk(&policy, &graph)?;
+    let risk_by_root_action = represented_root_risk(&policy, &graph, true)?;
     for (id, cash, hit) in [("hold", 10., 0.25), ("close", 6., 0.75)] {
         use crate::risk::PathRiskBoundary::{Margin, ProtectedWealth};
         let mut items = [Margin, ProtectedWealth].map(|boundary| crate::joint::wealth::ForecastBoundaryRisk {

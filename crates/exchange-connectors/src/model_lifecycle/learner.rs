@@ -239,6 +239,10 @@ impl LearnerState {
             if artifact.identity()? != online.artifact.identity()? {
                 return Err("learner model changed at saved cut".into());
             }
+            let law = artifact.model.physical_hawkes_shared().ok_or("missing saved Hawkes law")?;
+            let cut = current.position.as_ref().ok_or("missing learner WAL cut")?.0;
+            online.filter.validate_checkpoint(law, ONLINE_CLOCK, cut)?;
+            online.law = Some(law.clone());
             online.artifact = Arc::clone(artifact);
         }
         Ok(current)
@@ -423,7 +427,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         let request = request
             .map(|r| mm_core::joint::controller::fingerprint(&r).map(|id| (id, r)))
             .transpose()?
-            .filter(|(id, _)| fit.is_none() && Some(id) != answered.as_ref());
+            .filter(|(id, _)| fit.is_none() && !scorer.busy() && Some(id) != answered.as_ref());
         let target = match &request {
             Some((_, r)) => Some(r.cut.clone()),
             None => PendingIndex::published_cut(&index)?,
@@ -558,7 +562,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 publish(&directory.join(PROGRESS), &(&contract, info))?;
             }
         }
-        if let Some((_, _, state)) = &current.position {
+        if fit.is_none() && let Some((_, _, state)) = &current.position {
             scorer.poll(
                 &trader,
                 directory,

@@ -90,6 +90,9 @@ struct ReplayState {
     )>,
 }
 impl Scorer {
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
     pub(super) fn open(directory: &Path) -> Result<Self> {
         Ok(Self {
             answered: read::<(String, Result<()>)>(&directory.join(DONE))?.map(|v| v.0),
@@ -137,7 +140,7 @@ impl Scorer {
                 .name("learner-score".into())
                 .spawn(move || {
                     lower_priority();
-                    let result = replay.run(
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay.run(
                         &directory,
                         &wal,
                         maximum_record_bytes,
@@ -145,7 +148,8 @@ impl Scorer {
                         prior.as_deref(),
                         &req,
                         &key,
-                    );
+                    ))).unwrap_or_else(|_| Err("learner score thread panicked".into()));
+                    if result.is_err() { replay = ReplayState::default(); }
                     publish(&directory.join(DONE), &(&key, result))?;
                     Ok(replay)
                 })

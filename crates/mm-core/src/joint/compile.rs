@@ -1584,6 +1584,7 @@ impl Program {
         let mut artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
             flat_continuation_v1: None,
             disposal_continuation_v1: None,
+            paired_continuation_v1: None,
             time_origin_ns: self.time_origin_ns,
             joint: self
                 .joint
@@ -1630,6 +1631,7 @@ impl Program {
             artifact.flat_continuation_v1 = Some(coefficients);
         }
         artifact.disposal_continuation_v1 = artifact.compile_disposal_continuation()?;
+        artifact.paired_continuation_v1 = artifact.compile_paired_continuation()?;
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,
             artifact,

@@ -119,15 +119,13 @@ pub(super) struct SuffixCache {
 }
 
 #[derive(Default)]
-enum ContinuationBudget {
-    #[default]
-    Available,
-    Spent,
-    Valued {
-        key: ExitKey,
-        value: qvi::SparseTerminal,
-        represented_risk: Option<Interval>,
-    },
+struct ContinuationBudget {
+    spent: bool,
+    rows: BTreeMap<[u8; 32], (qvi::SparseTerminal, Option<Interval>)>,
+}
+
+fn suffix_key(state: &JointPosterior) -> Result<[u8; 32]> {
+    crate::joint::shared::Interner::key(state)
 }
 
 struct WindowPolicy<'a> {
@@ -325,44 +323,41 @@ impl<'a> WindowPolicy<'a> {
     /// Reuse it for the same future-control state, adding each cut's accrued
     /// wealth separately. Physical risk resources remain in the cache key.
     fn continuation_cut(&self, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
-        if matches!(*self.continuation_budget.borrow(), ContinuationBudget::Spent) {
-            return Ok(None);
-        }
         let mut normalized = state.clone();
         normalized.branches.reset_accrued_wealth();
-        let key = self.state_key(state.time, &normalized)?;
-        match &*self.continuation_budget.borrow() {
-            ContinuationBudget::Valued { key: cached, value, .. } if cached == &key => {
-                qvi::profile::count(|c| c.continuation_reuses += 1);
-                return self.value_leaf(state, value.clone()).map(Some);
-            }
-            ContinuationBudget::Available => {}
-            _ => return Ok(None),
+        let key = suffix_key(&normalized)?;
+        if let Some((value, _)) = self.continuation_budget.borrow().rows.get(&key) {
+            qvi::profile::count(|c| c.continuation_reuses += 1);
+            return self.value_leaf(state, value.clone()).map(Some);
         }
         let shared_key = (state.time > f64::from_bits(self.root.0) && state.time >= self.end
             && std::ptr::eq(self.runtime, &self.artifact.joint)
             && self.runtime.exit.as_ref().is_some_and(|g| std::ptr::eq(g, self.contract))
-            && std::ptr::eq(self.window, &self.runtime.rooted_window))
-            .then(|| -> Result<[u8; 32]> {
-                use sha2::{Digest, Sha256};
-                let mut hash = Sha256::new();
-                // Preserve even delivery histories omitted by the solver's local key.
-                serde_json::to_writer(&mut hash, &normalized).map_err(|e| e.to_string())?;
-                Ok(hash.finalize().into())
-            }).transpose()?;
+            && std::ptr::eq(self.window, &self.runtime.rooted_window)).then_some(key);
+        if let Some(digest) = shared_key
+            && matches!(self.artifact.validation_cache.get(), Some(Ok(())))
+            && let Some(table) = &self.artifact.paired_continuation_v1
+            && let Some(row) = table.get(&crate::journal::hex(&digest))
+            && (!self.track_inventory || row.represented_risk.is_some())
+            && let Some(value) = enclosed_leaf(row.incremental.lower, row.incremental.upper)
+        {
+            self.continuation_budget.borrow_mut().rows.insert(key, (value.clone(), row.represented_risk));
+            qvi::profile::count(|c| c.continuation_reuses += 1);
+            return self.value_leaf(state, value).map(Some);
+        }
         if let Some(digest) = shared_key
             && let Ok(cache) = self.artifact.continuation_cache.try_lock()
             && let Some((_, _, value, risk)) = cache.entries.iter().find(|(id, track, ..)| {
                 *id == digest && *track == self.track_inventory
             })
         {
-            self.continuation_budget.replace(ContinuationBudget::Valued {
-                key, value: value.clone(), represented_risk: *risk,
-            });
+            self.continuation_budget.borrow_mut().rows.insert(key, (value.clone(), *risk));
             qvi::profile::count(|c| c.continuation_reuses += 1);
             return self.value_leaf(state, value.clone()).map(Some);
         }
-        self.continuation_budget.replace(ContinuationBudget::Spent);
+        if std::mem::replace(&mut self.continuation_budget.borrow_mut().spent, true) {
+            return Ok(None);
+        }
         qvi::profile::count(|c| c.continuation_solves += 1);
         let graph = match qvi::solve_sparse(&PairedContinuation(self), state.time, &normalized, &self.contract.options) {
             Ok(graph) => graph,
@@ -375,7 +370,7 @@ impl<'a> WindowPolicy<'a> {
         let Some(error) = root.error else { return Ok(None) };
         let value = qvi::SparseTerminal { value: root.value, error: Some(error) };
         let represented_risk = if self.track_inventory {
-            match represented_root_risk(self, &graph) {
+            match represented_root_risk(self, &graph, false) {
                 Ok(risk) => root.choice.as_ref().and_then(|id| risk.get(id)).copied(),
                 Err(reason) => {
                     self.root_omissions.borrow_mut().push(format!("represented continuation risk: {reason}"));
@@ -394,11 +389,7 @@ impl<'a> WindowPolicy<'a> {
             }
             cache.entries.push_back((digest, self.track_inventory, value.clone(), represented_risk));
         }
-        self.continuation_budget.replace(ContinuationBudget::Valued {
-            key,
-            value: value.clone(),
-            represented_risk,
-        });
+        self.continuation_budget.borrow_mut().rows.insert(key, (value.clone(), represented_risk));
         self.value_leaf(state, value).map(Some)
     }
 
@@ -1092,7 +1083,7 @@ fn root_comparison(
     let artifact = policy.artifact;
     let root = graph.nodes.get(graph.root).ok_or("missing paired Bellman root")?;
     let represented_risk = if policy.track_inventory {
-        match represented_root_risk(policy, graph) {
+        match represented_root_risk(policy, graph, true) {
             Ok(risk) => risk,
             Err(reason) => {
                 policy.root_omissions.borrow_mut().push(format!("represented path risk: {reason}"));
@@ -1646,6 +1637,7 @@ fn fold_inventory_with_terminal(
 fn represented_root_risk(
     policy: &WindowPolicy<'_>,
     graph: &qvi::SparseSolution<JointPosterior>,
+    uses_window_cuts: bool,
 ) -> Result<BTreeMap<String, Interval>> {
     let mut order = graph.nodes.iter().enumerate().map(|(index, node)| {
         Ok((node.time.to_bits(), std::cmp::Reverse(policy.intervention_rank(&node.state)?), index))
@@ -1658,12 +1650,10 @@ fn represented_root_risk(
     for (_, _, index) in order.into_iter().rev() {
         let node = &graph.nodes[index];
         if node.actions.is_empty() {
-            if let ContinuationBudget::Valued { key, represented_risk: Some(risk), .. } = &*continuation_budget
-                && node.time.to_bits() == key.0
-            {
+            if uses_window_cuts && !continuation_budget.rows.is_empty() {
                 let mut normalized = node.state.clone();
                 normalized.branches.reset_accrued_wealth();
-                if policy.state_key(node.time, &normalized)? == *key {
+                if let Some((_, Some(risk))) = continuation_budget.rows.get(&suffix_key(&normalized)?) {
                     event[index] = Some(*risk);
                     continue;
                 }
@@ -1713,6 +1703,61 @@ fn clamp_probability(p: Interval) -> Interval {
 mod inventory_tests;
 
 impl Artifact {
+    /// Compile enclosed suffixes of the actual release seed under the same
+    /// post-root policy used by the writer. No Core-bound action at the seed.
+    pub(crate) fn compile_paired_continuation(&self) -> Result<Option<BTreeMap<String, PairedSuffix>>> {
+        let runtime = &self.joint;
+        let window = &runtime.rooted_window;
+        let seed = &window.seed;
+        let Some(contract) = runtime.exit.as_ref() else { return Ok(None) };
+        let scope = ActionScope { source_mode: seed.known_mode, bindings: Default::default(), order: Vec::new(), omissions: Vec::new() };
+        let policy = WindowPolicy { artifact: self, runtime, contract, window, end: seed.time, scope: &scope,
+            root: (f64::NEG_INFINITY.to_bits(), Vec::new()), forced_review: None,
+            track_inventory: runtime.law.path_risk.is_some(), prefix_checks: None,
+            continuation_budget: Default::default(), root_omissions: Default::default() };
+        if policy.exit().resolved(seed)? { return Ok(None); }
+        let mut initial = seed.clone();
+        initial.branches.reset_accrued_wealth();
+        let graph = match qvi::solve_sparse(&PairedContinuation(&policy), seed.time, &initial, &contract.options) {
+            Ok(graph) => graph,
+            Err(reason) if qvi::compute_deadline(&reason) || qvi::outside_value_support(&reason)
+                || reason == EXIT_TAIL_SCOPE => return Ok(None),
+            Err(reason) => return Err(reason),
+        };
+        // Descendant scores are conditional on wealth accumulated on the way
+        // there. Certify each selected key as an independent normalized root.
+        let mut table = BTreeMap::new();
+        let mut attempted = std::collections::BTreeSet::new();
+        for (index, node) in graph.nodes.iter().enumerate() {
+            if attempted.len() >= 8 { break; }
+            if node.actions.is_empty() || policy.exit().resolved(&node.state)? { continue; }
+            let mut normalized = node.state.clone();
+            normalized.branches.reset_accrued_wealth();
+            let key = crate::journal::hex(&suffix_key(&normalized)?);
+            if !attempted.insert(key.clone()) { continue; }
+            let rerooted;
+            let solution = if index == graph.root {
+                &graph
+            } else {
+                rerooted = match qvi::solve_sparse(&PairedContinuation(&policy), normalized.time, &normalized, &contract.options) {
+                    Ok(solution) => solution,
+                    Err(reason) if qvi::compute_deadline(&reason) || qvi::outside_value_support(&reason)
+                        || reason == EXIT_TAIL_SCOPE => continue,
+                    Err(reason) => return Err(reason),
+                };
+                &rerooted
+            };
+            let root = &solution.nodes[solution.root];
+            let Some(error) = root.error else { continue };
+            let incremental = Interval::point(root.value).add(Interval { lower: -error, upper: error })?;
+            let represented_risk = if policy.track_inventory {
+                let risk = represented_root_risk(&policy, solution, false)?;
+                root.choice.as_ref().and_then(|id| risk.get(id)).copied()
+            } else { None };
+            table.insert(key, PairedSuffix { incremental, represented_risk });
+        }
+        Ok((!table.is_empty()).then_some(table))
+    }
     /// Stage of an open-loop forecast, including the pre-decision accrued
     /// component. Bundle cells share one mass across all order generations.
     pub fn forecast_bundle_stage(

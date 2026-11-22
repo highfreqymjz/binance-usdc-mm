@@ -1166,6 +1166,8 @@ struct Collection {
 }
 #[derive(Serialize, Deserialize)]
 struct Online {
+    #[serde(skip)]
+    law: Option<mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>>,
     artifact: Arc<mm_core::joint::qvi_runtime::Artifact>,
     filter: mm_core::joint::online::OnlineFilter,
     ordinal: Option<u64>,
@@ -1190,7 +1192,7 @@ impl Collection {
             .as_ref()
             .is_some_and(|online| Arc::ptr_eq(&online.artifact, artifact))
         {
-            self.online = artifact.model.physical_hawkes().and_then(|law| {
+            self.online = artifact.model.physical_hawkes_shared().and_then(|law| {
                 let saved = self.saved_online.take();
                 let filter = match saved {
                     Some(saved) => mm_core::joint::online::OnlineFilter::resume(law, ONLINE_CLOCK, saved)
@@ -1203,6 +1205,7 @@ impl Collection {
                     None => mm_core::joint::online::OnlineFilter::new(law, ONLINE_CLOCK).ok()?,
                 };
                 Some(Online {
+                    law: Some(law.clone()),
                     artifact: Arc::clone(artifact),
                     filter,
                     ordinal: None,
@@ -1214,7 +1217,7 @@ impl Collection {
         if online.failure.is_some() {
             return;
         }
-        let Some(law) = online.artifact.model.physical_hawkes() else { return };
+        let Some(law) = online.law.as_deref() else { return };
         if online.ordinal != Some(record.ordinal) {
             online.filter.interrupt();
             online.ordinal = Some(record.ordinal);

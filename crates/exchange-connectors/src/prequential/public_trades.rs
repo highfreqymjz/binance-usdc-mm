@@ -233,7 +233,9 @@ fn public_filter_recovery(p: &Parameters, batches: &[Batch], day: u64, split: u6
     for batch in batches {
         if restored.is_none() && batch.ms >= split {
             let bytes = serde_json::to_vec(&filter).map_err(|e| e.to_string())?;
-            restored = Some(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+            let checkpoint: OnlineFilter = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            checkpoint.validate_checkpoint(p, "aggtrade-bucket-end", sequence)?;
+            restored = Some(checkpoint);
         }
         let events: Vec<_> = batch.qty.iter().copied().enumerate().filter(|(_, qty)| *qty > 0).collect();
         let time = (batch.ms + 1 - day) as f64 / 1000.;

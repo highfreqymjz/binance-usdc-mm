@@ -745,6 +745,10 @@ impl ModelRelease {
             rebuilt.artifact.disposal_continuation_v1 = None;
             rebuilt.artifact_hash = rebuilt.artifact.identity()?.0;
         }
+        if self.artifact.paired_continuation_v1.is_none() && rebuilt.artifact.paired_continuation_v1.is_some() {
+            rebuilt.artifact.paired_continuation_v1 = None;
+            rebuilt.artifact_hash = rebuilt.artifact.identity()?.0;
+        }
         if rebuilt.artifact_hash != self.artifact_hash {
             return Err(
                 "release does not rebuild from its own program and error inputs (value function \
