@@ -9,7 +9,7 @@ use crate::{
     rest::Client,
 };
 use mm_core::{
-    contracts::{self, ModelRecovery, ModelRelease, SupportDomain},
+    contracts::{self, ModelRecovery, SupportDomain},
     engine::{CommandStatus, Engine, Event, Receipt, ReceiptOutcome, Work},
     handoff::{MonotonicClock, Outcome},
     input::Frame,
@@ -381,16 +381,12 @@ impl Session {
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
     /// Takes the release by reference: only the artifact (for the journaled
     /// installation) and the observation law are copied, never the program.
-    pub fn configure_model(&mut self, engine: &mut Engine, release: &ModelRelease) -> Result<()> {
-        // Only daemon::run_shadow can enable decision_shadow, after the
-        // process rejects private feeds, execution and control sockets.
-        // Real always requires production admission; no-send Shadow can
-        // inspect a structurally valid model with explicit Unknown errors.
-        if self.decision_shadow {
-            release.validate()?;
-        } else {
-            release.admit()?;
-        }
+    pub fn configure_model(
+        &mut self,
+        engine: &mut Engine,
+        release: &mm_core::contracts::CheckedRelease,
+    ) -> Result<()> {
+        self.require_mode(release)?;
         if release.artifact.contract_hash.as_ref()
             != Some(&mm_core::joint::controller::fingerprint(
                 &engine.state().config.contract,
@@ -423,6 +419,18 @@ impl Session {
         Ok(())
     }
 
+    /// Only daemon::run_shadow can enable decision_shadow, after the process
+    /// rejects private feeds, execution and control sockets. Real always
+    /// requires production admission; no-send Shadow can inspect a
+    /// structurally valid model with explicit Unknown errors. The release's
+    /// own validation ran when it was checked (`CheckedRelease`), off the
+    /// single writer for one the lifecycle built.
+    fn require_mode(&self, release: &mm_core::contracts::CheckedRelease) -> Result<()> {
+        if !self.decision_shadow && !release.is_admitted() {
+            return Err("a sending session requires a production-admitted release".into());
+        }
+        Ok(())
+    }
     /// The installed model epoch was retired (`Event::RetireContinuous`):
     /// this session no longer reads any release's observation law.
     pub(crate) fn has_model(&self) -> bool {
@@ -496,13 +504,9 @@ impl Session {
     pub(crate) fn check_replacement(
         &self,
         engine: &Engine,
-        release: &mm_core::contracts::ModelRelease,
+        release: &mm_core::contracts::CheckedRelease,
     ) -> Result<()> {
-        if self.decision_shadow {
-            release.validate()?;
-        } else {
-            release.admit()?;
-        }
+        self.require_mode(release)?;
         if let Some(old) = &self.model
             && (mm_core::joint::controller::fingerprint(&old.observation_schema)?
                 != mm_core::joint::controller::fingerprint(&release.observation_schema)?
@@ -529,7 +533,7 @@ impl Session {
     pub(crate) fn replace_model_prepared(
         &mut self,
         engine: &mut Engine,
-        release: &mm_core::contracts::ModelRelease,
+        release: &mm_core::contracts::CheckedRelease,
         refilter: mm_core::engine::Refilter,
         now_ns: u64,
     ) -> Result<u64> {

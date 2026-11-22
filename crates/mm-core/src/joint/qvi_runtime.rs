@@ -687,6 +687,11 @@ pub struct Artifact {
     /// it was built is not validated again on the single writer.
     #[serde(skip)]
     validation_cache: std::sync::OnceLock<std::result::Result<(), String>>,
+    /// [`Artifact::approved_exit_policy_identity`]: a scan of every exit
+    /// rule's physical and observation events and a hash of them, the same
+    /// for every market record under one installed model.
+    #[serde(skip)]
+    exit_identity_cache: std::sync::OnceLock<std::result::Result<String, String>>,
 }
 /// The embedded encoding of an artifact. Its own JSON repeats the same
 /// kernel rows and Hawkes parameters for every mode and observation, so a
@@ -719,6 +724,7 @@ impl Artifact {
             value_hash_cache: std::sync::OnceLock::new(),
             wire_cache: std::sync::OnceLock::new(),
             validation_cache: std::sync::OnceLock::new(),
+            exit_identity_cache: std::sync::OnceLock::new(),
         }
     }
     fn wire_form(&self) -> Result<WireForm> {
@@ -791,6 +797,7 @@ impl Artifact {
     fn invalidate(&mut self) {
         self.wire_cache.take();
         self.validation_cache.take();
+        self.exit_identity_cache.take();
         self.identity_cache.take();
         self.propagation_cache.take();
         self.action_provenance_cache.take();
@@ -2072,6 +2079,11 @@ impl Artifact {
     /// graph/capacity/tolerance. Includes fixed T and selected execution and
     /// physical laws: changing only solver resources never changes consent.
     pub fn approved_exit_policy_identity(&self) -> Result<String> {
+        self.exit_identity_cache
+            .get_or_init(|| self.exit_policy_identity_of_data())
+            .clone()
+    }
+    fn exit_policy_identity_of_data(&self) -> Result<String> {
         let runtime = &self.joint;
         let contract = self.validate_joint_exit_contract(runtime)?;
         let mut selected = Vec::with_capacity(contract.rules.len());

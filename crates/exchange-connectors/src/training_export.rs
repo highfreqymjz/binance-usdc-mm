@@ -145,7 +145,19 @@ fn validate_wire_payload(
     hash: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if crate::hash(raw) != hash || public.raw_sha256 != hash {
+    if crate::hash(raw) != hash {
+        return Err("training source raw payload hash mismatch".into());
+    }
+    validate_canonical_payload(public, hash, raw)
+}
+/// `validate_wire_payload` for bytes whose digest `hash` the caller has
+/// just computed.
+fn validate_canonical_payload(
+    public: &mm_core::input::PublicObservation,
+    hash: &str,
+    raw: &[u8],
+) -> Result<()> {
+    if public.raw_sha256 != hash {
         return Err("training source raw payload hash mismatch".into());
     }
     let wrapper: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
@@ -193,6 +205,7 @@ fn feature_sources(
     feature: &Feature,
     state: &mm_core::engine::State,
     audit: &[Arc<ReceiptEvidence>],
+    newest_by_source: &BTreeMap<String, Arc<ReceiptEvidence>>,
     current: &ReceiptEvidence,
 ) -> Vec<SourceStamp> {
     let source = match feature {
@@ -215,12 +228,15 @@ fn feature_sources(
     };
     // Match retained evidence, rather than constructing a fictitious source
     // identity from a feature timestamp. Unknown pre-export context stays so.
-    audit
-        .iter()
-        .map(Arc::as_ref)
-        .chain(std::iter::once(current))
-        .rev()
-        .find(|receipt| receipt.source == source && receipt.receive_ns == received)
+    // The value in force is almost always the source's newest packet: the
+    // current one, else the newest retained one. Only when that packet was
+    // received but did not set the value is the audit searched backwards.
+    let matches =
+        |receipt: &&ReceiptEvidence| receipt.source == source && receipt.receive_ns == received;
+    Some(current)
+        .filter(matches)
+        .or_else(|| newest_by_source.get(source).map(Arc::as_ref).filter(matches))
+        .or_else(|| audit.iter().map(Arc::as_ref).rev().find(matches))
         .map(|receipt| {
             vec![SourceStamp {
                 run_id: receipt.run_id.clone(),
@@ -482,6 +498,11 @@ pub struct Assembler {
     signatures: BTreeMap<String, u64>,
     breaks: BTreeMap<String, u64>,
     receipt_audit: Vec<Arc<ReceiptEvidence>>,
+    /// The newest receipt of each source, and the epoch of the newest
+    /// receipt of each (run, source): what `accept` and `feature_sources`
+    /// used to find by scanning the audit backwards for every packet.
+    newest_by_source: BTreeMap<String, Arc<ReceiptEvidence>>,
+    epoch_by_run_source: BTreeMap<(String, String), u64>,
     wire_payloads: BTreeMap<String, Arc<str>>,
     wire_bytes: usize,
     maximum_wire_bytes: usize,
@@ -532,6 +553,8 @@ impl Assembler {
             signatures: BTreeMap::new(),
             breaks: BTreeMap::new(),
             receipt_audit: vec![],
+            newest_by_source: BTreeMap::new(),
+            epoch_by_run_source: BTreeMap::new(),
             wire_payloads: BTreeMap::new(),
             wire_bytes: 0,
             maximum_wire_bytes,
@@ -582,14 +605,17 @@ impl Assembler {
             mm_core::input::Fact::PublicObservation(value) => Some(value.clone()),
             _ => None,
         });
-        let encoding = if let Some(raw) = raw.filter(|raw| crate::hash(raw) == frame.evidence_hash)
+        // The raw bytes are hashed once: the same digest selects them,
+        // names them and is checked against the packet's own identity.
+        let hashed = raw.map(|raw| (raw, crate::hash(raw)));
+        let encoding = if let Some((raw, sha256)) =
+            hashed.filter(|(_, sha256)| *sha256 == frame.evidence_hash)
         {
             if raw.len() > MAXIMUM_WIRE_PAYLOAD_BYTES {
                 return Err("training wire payload exceeds retained evidence capacity".into());
             }
-            let sha256 = crate::hash(raw);
             if let Some(public) = &public {
-                validate_wire_payload(public, &sha256, raw)?;
+                validate_canonical_payload(public, &sha256, raw)?;
             }
             if !self.wire_payloads.contains_key(&sha256) {
                 let bytes = self
@@ -666,11 +692,25 @@ impl Assembler {
         now_ns: u64,
         raw: Option<&[u8]>,
     ) -> Result<()> {
-        let mut receipt = self.receipt_evidence(state, batch, raw)?;
-        if let Err(reason) = self.accept(state, batch, now_ns, &mut receipt) {
+        let mut owned = Some(self.receipt_evidence(state, batch, raw)?);
+        let mut shared = None;
+        if let Err(reason) = self.accept(state, batch, now_ns, &mut owned, &mut shared) {
             self.end(&reason);
         }
-        self.receipt_audit.push(Arc::new(receipt));
+        // A record took the receipt as a shared allocation; a refused batch
+        // left it owned. Either way the audit holds the same one.
+        let receipt = match (shared, owned) {
+            (Some(shared), _) => shared,
+            (None, Some(owned)) => Arc::new(owned),
+            (None, None) => return Err("training receipt lost during acceptance".into()),
+        };
+        self.epoch_by_run_source.insert(
+            (receipt.run_id.clone(), receipt.source.clone()),
+            receipt.epoch,
+        );
+        self.newest_by_source
+            .insert(receipt.source.clone(), Arc::clone(&receipt));
+        self.receipt_audit.push(receipt);
         Ok(())
     }
     /// The session's model-ingestion gates, in its order.
@@ -679,8 +719,10 @@ impl Assembler {
         state: &mm_core::engine::State,
         batch: &crate::session::TappedBatch,
         now_ns: u64,
-        receipt: &mut ReceiptEvidence,
+        owned: &mut Option<ReceiptEvidence>,
+        shared: &mut Option<Arc<ReceiptEvidence>>,
     ) -> Result<()> {
+        let receipt = owned.as_mut().ok_or("training receipt absent")?;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));
         }
@@ -688,11 +730,9 @@ impl Assembler {
             return Err(format!("causal history gap: {reason}"));
         }
         if self
-            .receipt_audit
-            .iter()
-            .rev()
-            .find(|previous| previous.run_id == receipt.run_id && previous.source == receipt.source)
-            .is_some_and(|previous| previous.epoch != receipt.epoch)
+            .epoch_by_run_source
+            .get(&(receipt.run_id.clone(), receipt.source.clone()))
+            .is_some_and(|previous| *previous != receipt.epoch)
         {
             self.end("source_epoch_changed");
         }
@@ -730,7 +770,15 @@ impl Assembler {
                 .spec
                 .features
                 .iter()
-                .map(|feature| feature_sources(feature, state, &self.receipt_audit, receipt))
+                .map(|feature| {
+                    feature_sources(
+                        feature,
+                        state,
+                        &self.receipt_audit,
+                        &self.newest_by_source,
+                        receipt,
+                    )
+                })
                 .collect(),
         });
         let mut features = canonical_values;
@@ -748,6 +796,10 @@ impl Assembler {
             receipt.feature_received[index] = value.is_some();
         }
         receipt.validate(&features)?;
+        // Nothing changes the receipt from here: the record and the audit
+        // share it.
+        let receipt = Arc::new(owned.take().ok_or("training receipt absent")?);
+        *shared = Some(Arc::clone(&receipt));
         let note = Annotation {
             signature: batch.signature.clone(),
             content: batch.content.clone(),
@@ -765,7 +817,7 @@ impl Assembler {
                 Sequence {
                     prior_time: self.spec.prior_time,
                     initial_snapshot: initial_snapshot.ok_or("missing sequence start snapshot")?,
-                    initial_receipt: receipt.clone(),
+                    initial_receipt: Arc::clone(&receipt),
                     initial: self.spec.initial.clone(),
                     start: received.time,
                     received: vec![],
@@ -801,7 +853,7 @@ impl Assembler {
             return Ok(());
         }
         sequence.received.push(Received {
-            receipt: receipt.clone(),
+            receipt,
             end: received.time,
             flow: self.spec.initial_flow.clone(),
             label,
@@ -865,6 +917,8 @@ impl Assembler {
             signatures: self.signatures.clone(),
             breaks: self.breaks.clone(),
             receipt_audit: self.receipt_audit.clone(),
+            newest_by_source: self.newest_by_source.clone(),
+            epoch_by_run_source: self.epoch_by_run_source.clone(),
             wire_payloads: self.wire_payloads.clone(),
             wire_bytes: self.wire_bytes,
             maximum_wire_bytes: self.maximum_wire_bytes,

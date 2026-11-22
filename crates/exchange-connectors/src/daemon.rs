@@ -2015,7 +2015,12 @@ pub(crate) fn run_stoppable(
     // it as epochs are installed and retired.
     let mut active_release = config.model_release.clone();
     if let Some(release) = &active_release {
-        session.configure_model(&mut engine, release)?;
+        let checked = if decision_shadow {
+            mm_core::contracts::CheckedRelease::validated(release.clone())?
+        } else {
+            mm_core::contracts::CheckedRelease::admitted(release.clone())?
+        };
+        session.configure_model(&mut engine, &checked)?;
     }
     let mut lifecycle = match &config.model_lifecycle {
         Some(policy) => {
@@ -3382,10 +3387,12 @@ pub(crate) fn run_stoppable(
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.write_status(&state_dir(&config));
             }
-            if no_backlog
-                && shutdown_deadline.is_none()
-                && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
-            {
+            let serving = shutdown_deadline.is_none()
+                && !config.execution.as_ref().is_some_and(|e| e.emergency_only);
+            // The quiet point of this turn, if it is one: the queue is drained
+            // and no stamped frame precedes the ceiling.
+            let mut quiet = None;
+            if no_backlog && serving {
                 // Never claim silence at or after a frame a worker has
                 // stamped but not yet handed over: it would then arrive with
                 // a receipt time before the advanced posterior.
@@ -3405,32 +3412,44 @@ pub(crate) fn run_stoppable(
                     buffered = Some(record);
                 }
                 if buffered.is_none() && ceiling >= engine.state().clock_ns {
-                    let reviewed = session.tick_model(&mut engine, ceiling);
-                    emit_shadow_evaluations(
-                        &runlog,
-                        &mut session,
-                        active_release.as_ref().filter(|_| decision_shadow),
-                        shadow_exit_identity(&active_release, decision_shadow).as_deref(),
-                        None,
-                    );
-                    reviewed?;
-                    if let Some(lifecycle) = &mut lifecycle {
-                        let installed = active_release.as_ref().map(|r| r.artifact_hash.clone());
-                        let notes =
-                            lifecycle.tick(&mut engine, &mut session, &mut active_release, ceiling)?;
-                        emit_lifecycle_notes(notes, &engine);
-                        if decision_shadow
-                            && let Some(release) = &active_release
-                            && installed.as_deref() != Some(release.artifact_hash.as_str())
-                        {
-                            reserve_shadow_protection(&mut engine, release)?;
-                        }
-                        lifecycle.write_status(&state_dir(&config));
-                    }
-                    if let Some(driver) = &mut driver {
-                        driver.prepare_timed_disposal(&mut engine, ceiling)?;
-                    }
+                    quiet = Some(ceiling);
                 }
+            }
+            if let Some(ceiling) = quiet {
+                let reviewed = session.tick_model(&mut engine, ceiling);
+                emit_shadow_evaluations(
+                    &runlog,
+                    &mut session,
+                    active_release.as_ref().filter(|_| decision_shadow),
+                    shadow_exit_identity(&active_release, decision_shadow).as_deref(),
+                    None,
+                );
+                reviewed?;
+            }
+            // Installing, retiring or replacing a model is a journaled event at
+            // the committed cut and does not wait for a quiet market: under a
+            // sustained backlog a built candidate would otherwise never be
+            // installed. Away from a quiet point the lifecycle is given the
+            // kernel's own committed clock, so nothing claims silence past a
+            // frame that is stamped or queued but not yet applied; the prior
+            // and the silent posterior still form only at a quiet point above.
+            if serving && let Some(lifecycle) = &mut lifecycle {
+                let at = quiet.unwrap_or(engine.state().clock_ns);
+                let installed = active_release.as_ref().map(|r| r.artifact_hash.clone());
+                let notes = lifecycle.tick(&mut engine, &mut session, &mut active_release, at)?;
+                emit_lifecycle_notes(notes, &engine);
+                if decision_shadow
+                    && let Some(release) = &active_release
+                    && installed.as_deref() != Some(release.artifact_hash.as_str())
+                {
+                    reserve_shadow_protection(&mut engine, release)?;
+                }
+                lifecycle.write_status(&state_dir(&config));
+            }
+            if let Some(ceiling) = quiet
+                && let Some(driver) = &mut driver
+            {
+                driver.prepare_timed_disposal(&mut engine, ceiling)?;
             }
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet

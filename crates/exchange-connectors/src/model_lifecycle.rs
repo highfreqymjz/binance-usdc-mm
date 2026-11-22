@@ -277,12 +277,21 @@ pub struct Status {
     pub upgrades_refused: u64,
     /// The last replacement decision, with its prequential scores.
     pub last_upgrade: Option<String>,
+    /// Wall time (ms) the last installed candidate waited between being
+    /// built and being installed, and the installed model between its
+    /// installation and its prior forming. Diagnostic readings of this
+    /// process's monotonic clock; nothing is decided from them.
+    #[serde(default)]
+    pub candidate_wait_ms: Option<u64>,
+    #[serde(default)]
+    pub prior_wait_ms: Option<u64>,
     pub send_authorized: bool,
 }
 
 /// A built release with the evidence identity it was built from.
 pub struct Candidate {
-    pub release: ModelRelease,
+    /// Validated (Shadow) or admitted (Real) by the fit thread that built it.
+    pub release: mm_core::contracts::CheckedRelease,
     /// The release, durable on disk since the fit thread built it
     /// (`stage_release`): installing it renames this file.
     pub staged: PathBuf,
@@ -498,18 +507,9 @@ fn build(
     drop(plan);
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
-    let (release, diagnostic_only) = if shadow {
-        let release = request.build_diagnostic()?;
-        let diagnostic_only = release.admit().is_err();
-        (release, diagnostic_only)
-    } else {
-        (request.build()?, false)
-    };
-    if shadow {
-        release.validate()?;
-    } else {
-        release.admit()?;
-    }
+    // The one validation of this release: the build checks what it built.
+    let release = request.build_checked(shadow)?;
+    let diagnostic_only = !release.is_admitted();
     // Everything the installation would otherwise compute on the single
     // writer: the artifact's identity, its embedded journal encoding, and
     // the durable release file.
@@ -527,24 +527,54 @@ fn build(
     })
 }
 
-/// The evidence window: the generation being filled and the full one before
-/// it. A full generation is closed (its open sequence ends there) and the
-/// oldest is dropped, so memory is bounded by two generations and the only
-/// artificial sequence boundary is one per generation.
+/// The evidence window: closed, immutable generations and the one being
+/// filled. A generation is closed (its open sequence ends there) when it is
+/// full or when a fit is cut, and the collector then only shares it: the fit
+/// thread reads the closed generations itself while collection continues in
+/// a new one. Closed generations are kept, newest first, while their
+/// retained wire bytes fit the rotation's budget (always at least one): one
+/// capacity when a generation filled, as before, and two when a fit was cut,
+/// so that the cut does not discard the full generation the fit is about to
+/// read. Retained wire bytes are therefore bounded by three capacities, and
+/// the only artificial sequence boundaries are one per generation and one
+/// per fit.
 struct Window {
-    previous: Option<Assembler>,
+    closed: Vec<Arc<Assembler>>,
     current: Option<Assembler>,
 }
 impl Window {
+    /// Closes the generation being filled and starts the next under the same
+    /// observation contract.
+    fn rotate(&mut self, reason: &str, capacity: usize, budget: usize) -> Result<()> {
+        let Some(mut full) = self.current.take() else {
+            return Ok(());
+        };
+        let spec = full.spec().clone();
+        full.end(reason);
+        self.closed.push(Arc::new(full));
+        let mut kept = 0usize;
+        let mut first = self.closed.len();
+        while first > 0 {
+            let bytes = self.closed[first - 1].wire_bytes();
+            if first < self.closed.len() && kept.saturating_add(bytes) > budget {
+                break;
+            }
+            kept = kept.saturating_add(bytes);
+            first -= 1;
+        }
+        self.closed.drain(..first);
+        self.current = Some(Assembler::with_capacity(spec, capacity)?);
+        Ok(())
+    }
     fn records(&self) -> u64 {
-        self.previous.as_ref().map_or(0, Assembler::records)
+        self.closed.iter().map(|g| g.records()).sum::<u64>()
             + self.current.as_ref().map_or(0, Assembler::records)
     }
     /// Why batches ended a sequence instead of extending it, by reason: the
     /// most frequent ones only, so the status stays bounded.
     fn breaks(&self) -> std::collections::BTreeMap<String, u64> {
         let mut all: std::collections::BTreeMap<String, u64> = Default::default();
-        for assembler in self.previous.iter().chain(&self.current) {
+        for assembler in self.closed.iter().map(Arc::as_ref).chain(&self.current) {
             for (reason, n) in assembler.breaks() {
                 *all.entry(reason.clone()).or_default() += n;
             }
@@ -555,14 +585,18 @@ impl Window {
         ranked.into_iter().collect()
     }
     fn wire_bytes(&self) -> u64 {
-        (self.previous.as_ref().map_or(0, Assembler::wire_bytes)
+        (self.closed.iter().map(|g| g.wire_bytes()).sum::<usize>()
             + self.current.as_ref().map_or(0, Assembler::wire_bytes)) as u64
     }
-    fn dataset(
-        &self,
-        symbol: &str,
-        prior: (f64, mm_core::joint::qvi::State),
-    ) -> Result<Dataset> {
+}
+/// The dataset of closed generations, oldest first, under the prior of the
+/// model about to be built. Runs on the fit thread.
+fn window_dataset(
+    generations: &[Arc<Assembler>],
+    symbol: &str,
+    prior: (f64, mm_core::joint::qvi::State),
+) -> Result<Dataset> {
+    {
         let caveats = || {
             vec![
                 "live public window of this service's own committed batches; not verified against a live venue as an order outcome".into(),
@@ -570,26 +604,27 @@ impl Window {
                 "every record is conditioned on the release's initial flow; own-order flows need the Core WAL's decisions".into(),
             ]
         };
-        let current = self
-            .current
-            .as_ref()
-            .ok_or("evidence window is empty")?
-            .snapshot("live_window", symbol, vec![], Some(prior.clone()), caveats())?;
-        let Some(previous) = &self.previous else {
-            return Ok(current);
-        };
-        let mut merged = previous.snapshot("live_window", symbol, vec![], Some(prior), caveats())?;
-        merged.receipt_audit.extend(current.receipt_audit);
-        merged.wire_payloads.extend(current.wire_payloads);
-        merged.sequences.extend(current.sequences);
-        merged.annotations.extend(current.annotations);
-        for (key, n) in current.signatures {
-            *merged.signatures.entry(key).or_default() += n;
+        let (first, rest) = generations.split_first().ok_or("evidence window is empty")?;
+        let mut merged =
+            first.snapshot("live_window", symbol, vec![], Some(prior.clone()), caveats())?;
+        if rest.is_empty() {
+            return Ok(merged);
         }
-        for (key, n) in current.breaks {
-            *merged.breaks.entry(key).or_default() += n;
+        for generation in rest {
+            let next =
+                generation.snapshot("live_window", symbol, vec![], Some(prior.clone()), caveats())?;
+            merged.receipt_audit.extend(next.receipt_audit);
+            merged.wire_payloads.extend(next.wire_payloads);
+            merged.sequences.extend(next.sequences);
+            merged.annotations.extend(next.annotations);
+            for (key, n) in next.signatures {
+                *merged.signatures.entry(key).or_default() += n;
+            }
+            for (key, n) in next.breaks {
+                *merged.breaks.entry(key).or_default() += n;
+            }
+            merged.replayed += next.replayed;
         }
-        merged.replayed += current.replayed;
         merged.validate()?;
         Ok(merged)
     }
@@ -687,7 +722,7 @@ fn collect(
     lower_priority();
     let symbol = binding.contract.identity.instrument.clone();
     let mut window = Window {
-        previous: None,
+        closed: Vec::new(),
         current: None,
     };
     let mut refusal: Option<String> = None;
@@ -737,13 +772,25 @@ fn collect(
                     match current.push(state, &batch, batch.apply_ns, raw.as_deref()) {
                         Ok(()) => collected = collected.saturating_add(current.records() - before),
                         Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
-                            // The generation is full: close it and start the
-                            // next under the same observation contract.
-                            let spec = current.spec().clone();
-                            current.end("window_generation_full");
-                            match Assembler::with_capacity(spec, policy.window_wire_bytes) {
-                                Ok(next) => window.previous = window.current.replace(next),
+                            // The generation is full: close it, start the
+                            // next, and give it the batch that did not fit,
+                            // which the full one refused before taking it.
+                            match window.rotate(
+                                "window_generation_full",
+                                policy.window_wire_bytes,
+                                policy.window_wire_bytes,
+                            ) {
                                 Err(reason) => refusal = Some(reason),
+                                Ok(()) => {
+                                    if let Some(next) = &mut window.current {
+                                        match next.push(state, &batch, batch.apply_ns, raw.as_deref()) {
+                                            Ok(()) => collected = collected.saturating_add(next.records()),
+                                            // A single packet larger than a
+                                            // whole generation is not a record.
+                                            Err(reason) => next.end(&format!("rejected batch: {reason}")),
+                                        }
+                                    }
+                                }
                             }
                         }
                         // The batch's own evidence identity is bad: it ends
@@ -805,22 +852,24 @@ fn collect(
                     let _ = reports.send(Report::FitFailed("a fit is already running".into()));
                     continue;
                 }
-                let prepared = generator(&policy, &binding, &state).and_then(|g| {
-                    let spec = g.spec()?;
-                    let dataset = window.dataset(&symbol, (spec.prior_time, spec.initial))?;
-                    if mm_core::joint::controller::fingerprint(&dataset.spec.features)?
-                        != mm_core::joint::controller::fingerprint(&g.features())?
-                    {
-                        return Err("evidence window was collected under other features".into());
-                    }
-                    Ok((g, dataset))
-                });
-                match prepared {
+                // The collector only cuts the window: it closes the generation
+                // being filled and shares the closed ones. The seed, the copy
+                // of the window under the seed's prior and its validation are
+                // the fit thread's work, so batches keep being consumed.
+                let shared = window
+                    .rotate(
+                        "fit_cut",
+                        policy.window_wire_bytes,
+                        policy.window_wire_bytes.saturating_mul(2),
+                    )
+                    .map(|()| window.closed.clone());
+                match shared {
                     Err(reason) => {
                         let _ = reports.send(Report::FitFailed(reason));
                     }
-                    Ok((mut g, dataset)) => {
+                    Ok(generations) => {
                         let (policy, sender) = (policy.clone(), reports.clone());
+                        let (binding, symbol) = (binding.clone(), symbol.clone());
                         let directory = directory.clone();
                         let (core_wal, maximum_record_bytes) = (core_wal.clone(), maximum_record_bytes);
                         let spawned = std::thread::Builder::new()
@@ -829,6 +878,19 @@ fn collect(
                                 lower_priority();
                                 let result = std::panic::catch_unwind(
                                     std::panic::AssertUnwindSafe(|| {
+                                        let mut g = generator(&policy, &binding, &state)?;
+                                        let spec = g.spec()?;
+                                        let dataset = window_dataset(
+                                            &generations,
+                                            &symbol,
+                                            (spec.prior_time, spec.initial),
+                                        )?;
+                                        drop(generations);
+                                        if mm_core::joint::controller::fingerprint(&dataset.spec.features)?
+                                            != mm_core::joint::controller::fingerprint(&g.features())?
+                                        {
+                                            return Err("evidence window was collected under other features".into());
+                                        }
                                         if let Some(trial) = rate_trial {
                                             let artifact = state.continuous.as_ref()
                                                 .ok_or("regime trial requires an installed model")?;
@@ -954,6 +1016,10 @@ pub struct Lifecycle {
     written: Option<Status>,
     scored: Option<mm_core::engine::Refilter>,
     candidate: Option<Candidate>,
+    /// When the candidate awaiting installation was reported, and when the
+    /// installed model whose prior has not formed was installed.
+    candidate_ready: Option<std::time::Instant>,
+    installed_at: Option<std::time::Instant>,
     /// Lifetime accepted records at the last fit request, independent of window rotation.
     fit_records: u64,
     rate_trial: usize,
@@ -1085,11 +1151,15 @@ impl Lifecycle {
                 upgrades: 0,
                 upgrades_refused: 0,
                 last_upgrade: None,
+                candidate_wait_ms: None,
+                prior_wait_ms: None,
                 send_authorized: false,
             },
             written: None,
             scored: None,
             candidate: None,
+            candidate_ready: None,
+            installed_at: None,
             fit_records: 0,
             rate_trial: 0,
             broken: false,
@@ -1123,9 +1193,14 @@ impl Lifecycle {
         if release.artifact_hash != hash {
             return Err(format!("{}: stored release is not the installed model", path.display()));
         }
+        let release = if self.shadow {
+            mm_core::contracts::CheckedRelease::validated(release)?
+        } else {
+            mm_core::contracts::CheckedRelease::admitted(release)?
+        };
         session.configure_model(engine, &release)?;
         self.status.artifact_hash = Some(hash);
-        Ok(Some(release))
+        Ok(Some(release.into_release()))
     }
     fn queue_observation(&self, item: Item) -> bool {
         // There is one publisher; the collector only decrements this count.
@@ -1291,12 +1366,13 @@ impl Lifecycle {
                                 notes.push(Note {
                                     phase: self.phase(state),
                                     detail: reason,
-                                    artifact_hash: Some(candidate.release.artifact_hash),
+                                    artifact_hash: Some(candidate.release.artifact_hash.clone()),
                                 });
                             }
                         }
                     } else if state.continuous.is_none() {
                         self.candidate = Some(*candidate);
+                        self.candidate_ready = Some(std::time::Instant::now());
                     }
                 }
                 Report::Scored(refilter) => {
@@ -1400,12 +1476,20 @@ impl Lifecycle {
             if let Some(candidate) = self.candidate.take() {
                 match self.activate(engine, session, candidate) {
                     Ok(release) => {
+                        let waited = self
+                            .candidate_ready
+                            .take()
+                            .map(|ready| ready.elapsed().as_millis() as u64);
+                        self.status.candidate_wait_ms = waited;
+                        self.status.prior_wait_ms = None;
+                        self.installed_at = Some(std::time::Instant::now());
                         notes.push(Note {
                             phase: Phase::ModelReady,
                             detail: format!(
-                                "model epoch {} installed from evidence through Core sequence {}{}",
+                                "model epoch {} installed from evidence through Core sequence {} ({} ms after the candidate was ready){}",
                                 engine.state().model_epoch,
                                 self.status.evidence_watermark.unwrap_or(0),
+                                waited.unwrap_or(0),
                                 if self.status.diagnostic_only {
                                     "; diagnostic release, not production-admitted"
                                 } else {
@@ -1675,7 +1759,7 @@ impl Lifecycle {
                             detail: format!("model replaced by refiltered candidate; {verdict}"),
                             artifact_hash: Some(candidate.release.artifact_hash.clone()),
                         });
-                        *active = Some(candidate.release);
+                        *active = Some(candidate.release.into_release());
                     }
                     Err(reason) => self.refuse_upgrade(
                         engine,
@@ -1698,6 +1782,13 @@ impl Lifecycle {
             self.status.phase = phase;
         }
         self.status.epoch = state.model_epoch;
+        if state.continuous.is_none() {
+            self.installed_at = None;
+        } else if state.continuous_state.is_some()
+            && let Some(installed) = self.installed_at.take()
+        {
+            self.status.prior_wait_ms = Some(installed.elapsed().as_millis() as u64);
+        }
         if matches!(phase, Phase::Active | Phase::Recalibrating) {
             self.status.refusal = None;
         }
@@ -1742,7 +1833,7 @@ impl Lifecycle {
         self.status.evidence_watermark = Some(candidate.watermark);
         self.status.diagnostic_only = candidate.diagnostic_only;
         self.status.refusal = None;
-        Ok(candidate.release)
+        Ok(candidate.release.into_release())
     }
     /// `model_lifecycle.json` next to `status.json`, rewritten on change.
     /// Diagnostic only: a failure changes nothing in the service.

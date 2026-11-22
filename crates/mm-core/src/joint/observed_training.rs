@@ -165,7 +165,8 @@ impl ReceiptEvidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Received {
-    pub receipt: ReceiptEvidence,
+    /// Shared with the dataset's receipt audit: one allocation per packet.
+    pub receipt: std::sync::Arc<ReceiptEvidence>,
     pub end: f64,
     /// Action actually in effect on the preceding interval, not a fitted label.
     pub flow: String,
@@ -182,7 +183,7 @@ pub struct Received {
 pub struct Sequence {
     pub prior_time: f64,
     pub initial_snapshot: InitialSnapshot,
-    pub initial_receipt: ReceiptEvidence,
+    pub initial_receipt: std::sync::Arc<ReceiptEvidence>,
     /// The released prior before its first conditioning.
     pub initial: State,
     pub start: f64,
