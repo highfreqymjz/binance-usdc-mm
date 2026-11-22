@@ -327,6 +327,13 @@ fn sparse_successor_time<M: SparseInformationModel>(
     Ok(time)
 }
 
+/// Action supplying the restricted value, including the solver's tie order.
+/// Risk propagation must follow the same action as the associated value.
+pub(super) fn restricted_choice(actions: &[SparseActionValue]) -> Option<&SparseActionValue> {
+    actions.iter().filter_map(|action| Some((action, action.restricted.as_ref()?.value)))
+        .max_by(|a, b| a.1.total_cmp(&b.1)).map(|(action, _)| action)
+}
+
 fn sparse_maximum(actions: &[SparseActionValue]) -> Result<(&SparseActionValue, Option<f64>, f64)> {
     let best = actions
         .iter()
@@ -1012,18 +1019,10 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         }
         self.depths[frame.index] = remaining_depth;
         let restricted = if frame.tracks_restricted {
-            let admitted: Vec<&SparseRestricted> = frame
-                .values
-                .iter()
-                .filter_map(|action| action.restricted.as_ref())
-                .collect();
-            admitted
-                .iter()
-                .max_by(|a, b| a.value.total_cmp(&b.value))
+            restricted_choice(&frame.values).and_then(|action| action.restricted.as_ref())
                 .map(|best| SparseRestricted {
                     value: best.value,
-                    error: admitted
-                        .iter()
+                    error: frame.values.iter().filter_map(|action| action.restricted.as_ref())
                         .try_fold(0.0_f64, |bound, r| r.error.map(|e| bound.max(e)))
                         .filter(|_| frame.complete),
                 })

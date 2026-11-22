@@ -18,9 +18,12 @@ pub struct Counters {
     pub memo_hits: u64,
     /// Solves that ended at a state, action, outcome or depth capacity.
     pub compute_deadlines: u64,
-    /// Continuation cuts answered from the decision's one solved cut, and
-    /// cuts that had to be solved.
+    /// Cuts answered from a decision-local, release, or cross-event entry.
     pub continuation_reuses: u64,
+    pub continuation_release_hits: u64,
+    pub continuation_cross_event_hits: u64,
+    pub continuation_local_hits: u64,
+    pub continuation_solve_budget_misses: u64,
     pub continuation_solves: u64,
 }
 
@@ -31,6 +34,10 @@ thread_local! {
         memo_hits: 0,
         compute_deadlines: 0,
         continuation_reuses: 0,
+        continuation_release_hits: 0,
+        continuation_cross_event_hits: 0,
+        continuation_local_hits: 0,
+        continuation_solve_budget_misses: 0,
         continuation_solves: 0,
     }) };
 }

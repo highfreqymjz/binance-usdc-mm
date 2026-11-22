@@ -327,7 +327,10 @@ impl<'a> WindowPolicy<'a> {
         normalized.branches.reset_accrued_wealth();
         let key = suffix_key(&normalized)?;
         if let Some((value, _)) = self.continuation_budget.borrow().rows.get(&key) {
-            qvi::profile::count(|c| c.continuation_reuses += 1);
+            qvi::profile::count(|c| {
+                c.continuation_reuses += 1;
+                c.continuation_local_hits += 1;
+            });
             return self.value_leaf(state, value.clone()).map(Some);
         }
         let shared_key = (state.time > f64::from_bits(self.root.0) && state.time >= self.end
@@ -342,7 +345,10 @@ impl<'a> WindowPolicy<'a> {
             && let Some(value) = enclosed_leaf(row.incremental.lower, row.incremental.upper)
         {
             self.continuation_budget.borrow_mut().rows.insert(key, (value.clone(), row.represented_risk));
-            qvi::profile::count(|c| c.continuation_reuses += 1);
+            qvi::profile::count(|c| {
+                c.continuation_reuses += 1;
+                c.continuation_release_hits += 1;
+            });
             return self.value_leaf(state, value).map(Some);
         }
         if let Some(digest) = shared_key
@@ -352,10 +358,14 @@ impl<'a> WindowPolicy<'a> {
             })
         {
             self.continuation_budget.borrow_mut().rows.insert(key, (value.clone(), *risk));
-            qvi::profile::count(|c| c.continuation_reuses += 1);
+            qvi::profile::count(|c| {
+                c.continuation_reuses += 1;
+                c.continuation_cross_event_hits += 1;
+            });
             return self.value_leaf(state, value.clone()).map(Some);
         }
         if std::mem::replace(&mut self.continuation_budget.borrow_mut().spent, true) {
+            qvi::profile::count(|c| c.continuation_solve_budget_misses += 1);
             return Ok(None);
         }
         qvi::profile::count(|c| c.continuation_solves += 1);
@@ -1683,11 +1693,17 @@ fn represented_root_risk(
                 result.insert(action.id.clone(), evaluate(action)?);
             }
         } else {
-            let selected = node.actions.iter().filter_map(|action| {
-                Some((action, action.restricted.as_ref()?.value))
-            }).max_by(|a, b| a.1.total_cmp(&b.1));
+            let selected = if uses_window_cuts {
+                qvi::restricted_choice(&node.actions)
+            } else {
+                // The continuation leaf uses node.value, whose trajectory
+                // follows the recorded full choice even at an exact tie.
+                let id = node.choice.as_ref().ok_or("missing continuation action")?;
+                Some(node.actions.iter().find(|action| action.id == *id)
+                    .ok_or("continuation choice missing from its solved graph")?)
+            };
             event[index] = Some(match selected {
-                Some((action, _)) => evaluate(action)?,
+                Some(action) => evaluate(action)?,
                 None => unknown,
             });
         }
