@@ -6626,15 +6626,56 @@ impl Replay {
                 self.expected
             )));
         }
+        let event = match unwire(self.state.as_ref(), &record.payload) {
+            Ok(event) => event,
+            Err(e) => return Err(self.refuse(e)),
+        };
+        self.apply_decoded(record, &event).map(Some)
+    }
+    /// Whether the base this replay started from already covers `sequence`.
+    fn covers(&self, sequence: u64) -> bool {
+        self.base.is_some_and(|(base, _)| sequence <= base)
+    }
+    /// `visit` for a record the caller has already decoded against the
+    /// current state and that the base does not cover: the event is not
+    /// decoded a second time.
+    fn visit_decoded(
+        &mut self,
+        record: &crate::journal::Record,
+        event: &Event,
+    ) -> Result<serde_json::Value> {
+        if let Some((_, hash)) = self.base
+            && !self.linked
+        {
+            if record.previous_hash != hash {
+                return Err(self.refuse(format!(
+                    "record {} does not continue the checkpoint chain hash",
+                    record.sequence
+                )));
+            }
+            self.linked = true;
+        }
+        if record.sequence != self.expected {
+            return Err(self.refuse(format!(
+                "core journal record {} missing (archived without a covering checkpoint)",
+                self.expected
+            )));
+        }
+        self.apply_decoded(record, event)
+    }
+    fn apply_decoded(
+        &mut self,
+        record: &crate::journal::Record,
+        event: &Event,
+    ) -> Result<serde_json::Value> {
         let result = (|| {
-            let event = unwire(self.state.as_ref(), &record.payload)?;
-            check_refilter_boundary(&event, record.sequence)?;
+            check_refilter_boundary(event, record.sequence)?;
             let payload = if self.target {
-                wire(self.state.as_ref(), &event)?
+                wire(self.state.as_ref(), event)?
             } else {
                 serde_json::Value::Null
             };
-            match (&mut self.state, &event) {
+            match (&mut self.state, event) {
                 (None, Event::Initialize(config)) => {
                     self.state = Some(State::new((**config).clone())?)
                 }
@@ -6646,7 +6687,7 @@ impl Replay {
         let payload = result.map_err(|e| self.refuse(e))?;
         self.expected += 1;
         self.replayed += 1;
-        Ok(Some(payload))
+        Ok(payload)
     }
     /// The rebuilt state, given the journal head after the last record.
     fn finish(&mut self, head: (u64, [u8; 32])) -> Result<(State, ResumeOrigin)> {
@@ -8087,8 +8128,9 @@ impl Engine {
         while let Some(row) = reader.next() {
             let row = row?;
             let before = replay.state.clone();
+            // Decoded once: the visitor and the replay read the same event.
             let event = unwire(replay.state.as_ref(), &row.payload)?;
-            replay.visit(&row)?;
+            replay.visit_decoded(&row, &event)?;
             let after = replay
                 .state
                 .as_ref()
@@ -8109,6 +8151,68 @@ impl Engine {
             return Err("causal history cut is not retained in the Core WAL".into());
         }
         replay.finish(reader.head()).map(|(state, _)| state)
+    }
+    /// Read-only continuation of committed history from a known state.
+    /// `state` is the kernel state after record `after.0`, whose frame hash is
+    /// `after.1`; every later durable record through `through` (inclusive) is
+    /// applied to it and shown to `visit` with the states around it. The
+    /// first record read must continue that exact chain. A record that is not
+    /// on disk yet (accepted by the writer but not flushed), or one already
+    /// archived, is an error: nothing is skipped or invented, and the caller
+    /// may try again once the writer has committed. An incomplete final frame
+    /// still being written ends the read and is never modified.
+    pub fn inspect_history_after<F>(
+        path: &Path,
+        max_record: usize,
+        state: State,
+        after: (u64, [u8; 32]),
+        through: u64,
+        mut visit: F,
+    ) -> Result<State>
+    where
+        F: FnMut(u64, &State, &Event, &State) -> Result<()>,
+    {
+        if through <= after.0 {
+            return Ok(state);
+        }
+        let mut replay = Replay {
+            base: Some(after),
+            state: Some(state),
+            expected: after.0.checked_add(1).ok_or("journal sequence overflow")?,
+            linked: false,
+            replayed: 0,
+            mismatch: None,
+            target: false,
+        };
+        let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
+        while let Some(row) = reader.next() {
+            let row = row?;
+            if replay.covers(row.sequence) {
+                continue;
+            }
+            if row.sequence > through {
+                break;
+            }
+            let before = replay.state.clone().ok_or("history continuation has no state")?;
+            let event = unwire(Some(&before), &row.payload)?;
+            replay.visit_decoded(&row, &event)?;
+            let current = replay
+                .state
+                .as_ref()
+                .ok_or("history continuation has no state")?;
+            visit(row.sequence, &before, &event, current)?;
+            if row.sequence == through {
+                return replay.state.take().ok_or_else(|| "history continuation has no state".into());
+            }
+        }
+        Err(format!(
+            "committed history through record {through} is not on disk yet or no longer retained"
+        ))
+    }
+    /// The chain head after the last accepted record (its next sequence and
+    /// frame hash), whether or not that record has been flushed.
+    pub fn chain_head(&self) -> (u64, [u8; 32]) {
+        self.journal.head()
     }
     /// As `resume`; under `TailPolicy::RepairTorn` an incomplete final record
     /// is quarantined and dropped before replay, and reported to the caller.

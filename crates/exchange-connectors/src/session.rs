@@ -110,6 +110,107 @@ pub struct TappedBatch {
     pub content: Option<mm_core::observation::Content>,
     pub apply_ns: u64,
     pub causal_gap: Option<String>,
+    /// The Core journal record of this batch's `EvidenceApplied`.
+    pub record_sequence: u64,
+    /// The last journal record `applied_state` includes and the chain hash
+    /// after it: where a reader of the committed journal continues from
+    /// this state. Usually the batch's own record; later when applying it
+    /// made the kernel append another (a latched halt).
+    pub wal_sequence: u64,
+    pub chain_hash: [u8; 32],
+}
+/// Signature and content of a batch as the model is handed them: read from
+/// the canonical state before the batch (the book its trades hit, the queue
+/// its fills came from). A batch whose content cannot be quantized keeps a
+/// signature outside every released schema. Private source names are part
+/// of the event kind, because account and order events can carry no
+/// canonical market or fill fact and must not collapse to one empty
+/// signature.
+fn batch_content(
+    schema: &mm_core::observation::Schema,
+    before: &mm_core::engine::State,
+    frame: &Frame,
+) -> (String, Option<mm_core::observation::Content>) {
+    observation::content(before, &frame.facts)
+        .map(|mut content| {
+            if frame.source.starts_with("private/") {
+                content.kinds = if content.kinds.is_empty() {
+                    frame.source.clone()
+                } else {
+                    format!("{}+{}", frame.source, content.kinds)
+                };
+            }
+            let signature = schema.signature(&content);
+            (signature, Some(content))
+        })
+        .unwrap_or_else(|e| (format!("unquantized:{e}"), None))
+}
+/// The batch carries no new model sample: a reconstruction of depth already
+/// seen, a historical observation, or nothing but source metadata.
+fn metadata_only(before: &mm_core::engine::State, frame: &Frame) -> Result<bool> {
+    Ok(before.public_reconstruction(frame)?
+        || frame.facts.iter().any(|fact| {
+            matches!(fact,
+                mm_core::input::Fact::PublicObservation(observation) if observation.historical)
+        })
+        || frame.facts.iter().all(|f| {
+            matches!(
+                f,
+                mm_core::input::Fact::PublicObservation(_)
+                    | mm_core::input::Fact::AuthorityObservation(_)
+            )
+        }))
+}
+fn training_exclusion(unsupported_query: bool, metadata_only: bool) -> Option<String> {
+    if unsupported_query {
+        Some("historical query lacks a joint observation contract".into())
+    } else if metadata_only {
+        Some("metadata or historical reconstruction is not a new model sample".into())
+    } else {
+        None
+    }
+}
+fn causal_gap(after: &mm_core::engine::State) -> Option<String> {
+    after
+        .public_sources
+        .iter()
+        .find(|(_, cursor)| cursor.identified_gap())
+        .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap))
+}
+impl TappedBatch {
+    /// The batch the observation tap recorded for one committed
+    /// `EvidenceApplied` record, rebuilt from the journal: the states around
+    /// the record, its frame and its application time. The same functions
+    /// the live session calls, on the same inputs. None for the session's
+    /// own transport markers, which it never taps.
+    pub(crate) fn from_history(
+        schema: &mm_core::observation::Schema,
+        before: &mm_core::engine::State,
+        frame: &Frame,
+        apply_ns: u64,
+        after: &mm_core::engine::State,
+        wal: (u64, [u8; 32]),
+    ) -> Result<Option<Self>> {
+        if matches!(frame.source.as_str(), "private/transport" | "public/transport") {
+            return Ok(None);
+        }
+        let (signature, content) = batch_content(schema, before, frame);
+        Ok(Some(Self {
+            applied_state: Box::new(after.clone()),
+            frame: frame.clone(),
+            training_exclusion: training_exclusion(
+                unsupported_query(before, frame),
+                metadata_only(before, frame)?,
+            ),
+            signature,
+            content,
+            apply_ns,
+            causal_gap: causal_gap(after),
+            record_sequence: wal.0,
+            wal_sequence: wal.0,
+            chain_hash: wal.1,
+        }))
+    }
 }
 /// Halt of a Binance MARGIN_CALL. Not cleared by reconciliation.
 pub const MARGIN_CALL_HALT: &str = "margin_call";
@@ -1185,36 +1286,11 @@ impl Session {
         let schema = self.model.as_ref().map(|m| &m.observation_schema);
         let schema = schema.or_else(|| self.tap.as_ref().map(|t| &t.schema));
         let (signature, _content) = schema
-            .map(|schema| {
-                observation::content(engine.state(), &frame.facts)
-                    .map(|mut content| {
-                        if frame.source.starts_with("private/") {
-                            content.kinds = if content.kinds.is_empty() {
-                                frame.source.clone()
-                            } else {
-                                format!("{}+{}", frame.source, content.kinds)
-                            };
-                        }
-                        let signature = schema.signature(&content);
-                        (signature, Some(content))
-                    })
-                    .unwrap_or_else(|e| (format!("unquantized:{e}"), None))
-            })
+            .map(|schema| batch_content(schema, engine.state(), &frame))
             .map_or((None, None), |(signature, content)| {
                 (Some(signature), content)
             });
-        let metadata_only = engine.state().public_reconstruction(&frame)?
-            || frame.facts.iter().any(|fact| {
-                matches!(fact,
-                mm_core::input::Fact::PublicObservation(observation) if observation.historical)
-            })
-            || frame.facts.iter().all(|f| {
-                matches!(
-                    f,
-                    mm_core::input::Fact::PublicObservation(_)
-                        | mm_core::input::Fact::AuthorityObservation(_)
-                )
-            });
+        let metadata_only = metadata_only(engine.state(), &frame)?;
         let joint = if !unsupported_query
             && !metadata_only
             && (engine.state().continuous_joint.is_some()
@@ -1263,22 +1339,16 @@ impl Session {
             tap.batches.push(TappedBatch {
                 applied_state: Box::new(engine.state().clone()),
                 frame: tapped_frame.ok_or("observation tap frame missing")?,
-                training_exclusion: if unsupported_query {
-                    Some("historical query lacks a joint observation contract".into())
-                } else if metadata_only {
-                    Some("metadata or historical reconstruction is not a new model sample".into())
-                } else {
-                    None
-                },
+                training_exclusion: training_exclusion(unsupported_query, metadata_only),
                 signature: signature.clone().ok_or("observation tap schema missing")?,
                 content: _content,
                 apply_ns,
-                causal_gap: engine
-                    .state()
-                    .public_sources
-                    .iter()
-                    .find(|(_, cursor)| cursor.identified_gap())
-                    .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap)),
+                causal_gap: causal_gap(engine.state()),
+                record_sequence: sequence,
+                // Read with the state above: both are the kernel after its
+                // last accepted record.
+                wal_sequence: engine.chain_head().0.saturating_sub(1),
+                chain_hash: engine.chain_head().1,
             });
         }
         if metadata_only || unsupported_query {
