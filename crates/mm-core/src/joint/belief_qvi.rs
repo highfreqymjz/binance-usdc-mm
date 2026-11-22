@@ -1849,6 +1849,12 @@ pub struct JointLaw {
     /// Maximum absolute error of one sweep memory increment, per basis (1/s).
     pub maximum_sweep_jump_error: f64,
     pub sweep_marks: Vec<super::hawkes::MarkLaw>,
+    /// Scale of the physical Hawkes intensity under each hidden hypothesis
+    /// (a market activity regime): a sweep row out of hypothesis i carries
+    /// its quantity mass times `intensity_scales[i]`. Empty: every
+    /// hypothesis runs the fitted law itself (scale 1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intensity_scales: Vec<f64>,
     #[serde(deserialize_with = "required_joint_option")]
     pub path_risk: Option<crate::risk::PathRiskContract>,
     pub lot_atoms: i64,
@@ -2368,7 +2374,19 @@ impl JointLaw {
                 let marks = &self.sweep_marks[sweep.channel];
                 let mass = marks.quantity_interval_mass(0, sweep.lower, sweep.upper)?;
                 let mut supported = false;
-                for row in mark.kernel.iter().flatten() {
+                if !self.intensity_scales.is_empty()
+                    && (self.intensity_scales.len() != mark.kernel.len()
+                        || self
+                            .intensity_scales
+                            .iter()
+                            .any(|scale| !scale.is_finite() || *scale <= 0.0))
+                {
+                    return Err("invalid hypothesis intensity scales".into());
+                }
+                for (row, scale) in mark.kernel.iter().enumerate().flat_map(|(from, rows)| {
+                    let scale = self.intensity_scales.get(from).copied().unwrap_or(1.0);
+                    rows.iter().map(move |row| (row, scale))
+                }) {
                     if row.intercept != 0.0 || row.coefficients.iter().any(|v| *v != 0.0) {
                         return Err("sweep rate has independent additive component".into());
                     }
@@ -2400,7 +2418,7 @@ impl JointLaw {
                     } else {
                         super::hawkes::EventKind::ConsumeBid
                     };
-                    if *weight != mass
+                    if *weight != mass * scale
                         || *channel != sweep.channel
                         || source.marks != *marks
                         || source.kind != kind

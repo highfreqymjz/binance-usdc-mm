@@ -547,6 +547,10 @@ impl Assembler {
     pub fn wire_bytes(&self) -> usize {
         self.wire_bytes
     }
+    /// Sequence breaks and notes so far, by reason.
+    pub fn breaks(&self) -> &BTreeMap<String, u64> {
+        &self.breaks
+    }
     /// Model time of the last accepted record or prior.
     pub fn last_time(&self) -> Option<f64> {
         self.last_time
