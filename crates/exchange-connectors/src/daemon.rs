@@ -2020,6 +2020,8 @@ pub(crate) fn run_stoppable(
                 policy.clone(),
                 &config.binding,
                 &state_dir(&config),
+                &config.core_wal,
+                config.maximum_record_bytes,
                 decision_shadow,
             )?;
             active_release = lifecycle.restore(&mut engine, &mut session)?;

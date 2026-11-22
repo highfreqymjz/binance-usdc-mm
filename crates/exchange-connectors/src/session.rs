@@ -486,6 +486,68 @@ impl Session {
         });
         Ok(sequence)
     }
+    /// The checks `replace_model` makes before the kernel is asked: the
+    /// release's admission for this mode, an unchanged observation encoding
+    /// and the bound contract.
+    pub(crate) fn check_replacement(
+        &self,
+        engine: &Engine,
+        release: &mm_core::contracts::ModelRelease,
+    ) -> Result<()> {
+        if self.decision_shadow {
+            release.validate()?;
+        } else {
+            release.admit()?;
+        }
+        if let Some(old) = &self.model
+            && (mm_core::joint::controller::fingerprint(&old.observation_schema)?
+                != mm_core::joint::controller::fingerprint(&release.observation_schema)?
+                || old.batch_labels != release.batch_labels)
+        {
+            return Err("changed observation encoding needs canonical history relabeling".into());
+        }
+        if release.artifact.contract_hash.as_ref()
+            != Some(&mm_core::joint::controller::fingerprint(
+                &engine.state().config.contract,
+            )?)
+        {
+            return Err("release contract identity mismatch".into());
+        }
+        release
+            .support
+            .validate_release(&release.artifact, Some(&engine.state().config.contract))
+    }
+    /// `replace_model` with the historical refilter computed outside the
+    /// single writer (`Engine::refilter_through`) and continued over every
+    /// record committed since: the kernel installs model and refiltered
+    /// posterior atomically without replaying its journal here. Every
+    /// proposal and review plan of the previous model ends with it.
+    pub(crate) fn replace_model_prepared(
+        &mut self,
+        engine: &mut Engine,
+        release: mm_core::contracts::ModelRelease,
+        refilter: mm_core::engine::Refilter,
+        now_ns: u64,
+    ) -> Result<u64> {
+        self.check_replacement(engine, &release)?;
+        if refilter.artifact_hash()? != release.artifact_hash {
+            return Err("prepared refilter belongs to another candidate".into());
+        }
+        self.binding.bind_engine(engine)?;
+        let sequence = engine.replace_model_prepared(refilter, now_ns)?;
+        self.model = Some(ModelIngress {
+            initial: release.initial,
+            prior_evidence_hash: release.prior_evidence_hash,
+            support: release.support,
+            batch_labels: release.batch_labels,
+            initial_flow: release.initial_flow,
+            maximum_market_age_ns: release.maximum_market_age_ns,
+            recovery: release.recovery,
+            observation_schema: release.observation_schema,
+        });
+        self.shadow_review_ns.set(None);
+        Ok(sequence)
+    }
     /// Binance: the private transport is up.
     pub fn private_ready(&self) -> bool {
         self.last_private_transport_ns != 0

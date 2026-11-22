@@ -78,6 +78,57 @@ pub struct Policy {
     /// Default: `model/` next to the core WAL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<PathBuf>,
+    /// Misfit monitoring and automatic replacement of an active model.
+    /// Absent: an active model is only ever retired (gap, fault, restart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<UpgradePolicy>,
+}
+/// When an active model is judged misfit, and what a replacement must show.
+/// These are the instance's confidence and resource requirements: declared,
+/// not learned, and never a schedule (no model is rebuilt because time passed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradePolicy {
+    /// Evidence records after activation whose mean log predictive score is
+    /// the model's own reference level.
+    pub baseline_records: u64,
+    /// One-sided CUSUM of the shortfall of each record's log score below the
+    /// reference: `allowance` (nats per record) is the shortfall tolerated
+    /// without accumulating; at `rebuild_threshold` (nats) a candidate is
+    /// built; at `stop_threshold` the model is declared invalid and its
+    /// epoch ends, so no new risk is evaluated on a failed prediction.
+    pub allowance: f64,
+    pub rebuild_threshold: f64,
+    pub stop_threshold: f64,
+    /// Evidence records after the candidate's seed, unseen by its fit, on
+    /// which it is scored against the installed model.
+    pub scoring_records: u64,
+    /// Log score (nats, summed over those records) the candidate must gain
+    /// over the installed model to replace it.
+    pub minimum_log_score_gain: f64,
+    /// Records the single writer may refilter itself at activation; a longer
+    /// catch-up returns to the worker.
+    pub catch_up_records: usize,
+    /// Committed records retained while a candidate is scored. A candidate
+    /// whose scoring outlasts it is abandoned, never installed on a guess.
+    pub history_records: usize,
+}
+impl UpgradePolicy {
+    fn validate(&self) -> Result<()> {
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        if self.baseline_records == 0
+            || !(self.allowance.is_finite() && self.allowance >= 0.0)
+            || !positive(self.rebuild_threshold)
+            || !(self.stop_threshold.is_finite() && self.stop_threshold > self.rebuild_threshold)
+            || self.scoring_records == 0
+            || !self.minimum_log_score_gain.is_finite()
+            || self.catch_up_records == 0
+            || self.history_records < self.catch_up_records
+        {
+            return Err("invalid model upgrade policy".into());
+        }
+        Ok(())
+    }
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {
@@ -105,6 +156,9 @@ impl Policy {
                  from the bound contract and the committed Core state"
                     .into(),
             );
+        }
+        if let Some(upgrade) = &self.upgrade {
+            upgrade.validate()?;
         }
         self.schema().map(|_| ())
     }
@@ -170,6 +224,15 @@ pub struct Status {
     /// production-admitted and can never authorize a send.
     pub diagnostic_only: bool,
     pub retired_epochs: u64,
+    /// Mean log predictive score per evidence record the active model is
+    /// held to, and the accumulated shortfall below it (nats).
+    pub reference_log_score: Option<f64>,
+    pub misfit_cusum: f64,
+    /// Replacements installed, and candidates that did not earn it.
+    pub upgrades: u64,
+    pub upgrades_refused: u64,
+    /// The last replacement decision, with its prequential scores.
+    pub last_upgrade: Option<String>,
     pub send_authorized: bool,
 }
 
@@ -196,6 +259,16 @@ enum Item {
     Break(&'static str),
     /// Build a candidate at this state from the window.
     Fit(Box<State>),
+    /// Continue a candidate's historical refilter: through a journal cut
+    /// (read-only, from the Core WAL) or over records the writer retained.
+    Score(Box<ScoreJob>),
+}
+struct ScoreJob {
+    refilter: mm_core::engine::Refilter,
+    cut: Option<(u64, [u8; 32])>,
+    records: Vec<mm_core::engine::HistoryRecord>,
+    core_wal: PathBuf,
+    maximum_record_bytes: usize,
 }
 
 struct Progress {
@@ -208,6 +281,8 @@ enum Report {
     Progress(Progress),
     Candidate(Box<Candidate>),
     FitFailed(String),
+    Scored(Box<mm_core::engine::Refilter>),
+    ScoreFailed(String),
 }
 
 fn account_fingerprint(state: &State) -> Result<String> {
@@ -386,6 +461,13 @@ fn resumed_gap(source: &mm_core::input::PublicCursor) -> bool {
     )
 }
 
+fn state_has_gap(state: &State) -> bool {
+    state
+        .public_sources
+        .values()
+        .any(|source| source.identified_gap())
+}
+
 fn lower_priority() {
     // Fitting and assembly never compete with the single writer for a core
     // at equal priority. Linux applies the nice value to the calling thread.
@@ -472,6 +554,52 @@ fn collect(
                 last_receive_ns = receive_ns;
                 since_report += 1;
             }
+            Item::Score(job) => {
+                if fit.as_ref().is_some_and(|handle| !handle.is_finished()) {
+                    let _ = reports.send(Report::ScoreFailed("a model job is already running".into()));
+                    continue;
+                }
+                let sender = reports.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("model-score".into())
+                    .spawn(move || {
+                        lower_priority();
+                        let ScoreJob {
+                            mut refilter,
+                            cut,
+                            records,
+                            core_wal,
+                            maximum_record_bytes,
+                        } = *job;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || -> Result<()> {
+                                if let Some(cut) = cut {
+                                    Engine::refilter_through(
+                                        &core_wal,
+                                        maximum_record_bytes,
+                                        cut,
+                                        &mut refilter,
+                                    )?;
+                                }
+                                for (sequence, before, event, after) in &records {
+                                    refilter.visit(*sequence, before, event, after)?;
+                                }
+                                Ok(())
+                            },
+                        ))
+                        .unwrap_or_else(|_| Err("candidate refilter panicked".into()));
+                        let _ = sender.send(match result {
+                            Ok(()) => Report::Scored(Box::new(refilter)),
+                            Err(reason) => Report::ScoreFailed(reason),
+                        });
+                    });
+                match spawned {
+                    Ok(handle) => fit = Some(handle),
+                    Err(e) => {
+                        let _ = reports.send(Report::ScoreFailed(e.to_string()));
+                    }
+                }
+            }
             Item::Fit(state) => {
                 if fit.as_ref().is_some_and(|handle| !handle.is_finished()) {
                     let _ = reports.send(Report::FitFailed("a fit is already running".into()));
@@ -535,9 +663,38 @@ fn collect(
     }
 }
 
+/// Reference level and accumulated shortfall of the active model's log
+/// predictive score (`State::continuous_likelihood`).
+struct Monitor {
+    artifact_hash: String,
+    /// (evidence records, cumulative log score) at the first reading.
+    origin: (u64, f64),
+    last: (u64, f64),
+    reference: Option<f64>,
+    cusum: f64,
+}
+enum Upgrade {
+    Idle,
+    /// A candidate is being fitted; the journal record and evidence count
+    /// its seed followed.
+    Fitting { seed_record: u64, seed_batches: u64 },
+    /// Fitted; waiting for records it has not seen.
+    Waiting {
+        candidate: Box<Candidate>,
+        seed_record: u64,
+        seed_batches: u64,
+    },
+    /// Its refilter and prequential scores are being computed.
+    Scoring { candidate: Box<Candidate> },
+}
+
 pub struct Lifecycle {
     policy: Policy,
     directory: PathBuf,
+    core_wal: PathBuf,
+    maximum_record_bytes: usize,
+    monitor: Option<Monitor>,
+    upgrade: Upgrade,
     shadow: bool,
     items: SyncSender<Item>,
     reports: Receiver<Report>,
@@ -576,7 +733,14 @@ fn write_durable(path: &Path, body: &[u8]) -> Result<()> {
 }
 
 impl Lifecycle {
-    pub fn start(policy: Policy, binding: &Binding, state_dir: &Path, shadow: bool) -> Result<Self> {
+    pub fn start(
+        policy: Policy,
+        binding: &Binding,
+        state_dir: &Path,
+        core_wal: &Path,
+        maximum_record_bytes: usize,
+        shadow: bool,
+    ) -> Result<Self> {
         policy.validate()?;
         let directory = policy
             .directory
@@ -595,6 +759,10 @@ impl Lifecycle {
         Ok(Self {
             policy,
             directory,
+            core_wal: core_wal.to_path_buf(),
+            maximum_record_bytes,
+            monitor: None,
+            upgrade: Upgrade::Idle,
             shadow,
             items,
             reports,
@@ -613,6 +781,11 @@ impl Lifecycle {
                 refusal: None,
                 diagnostic_only: false,
                 retired_epochs: 0,
+                reference_log_score: None,
+                misfit_cusum: 0.0,
+                upgrades: 0,
+                upgrades_refused: 0,
+                last_upgrade: None,
                 send_authorized: false,
             },
             written: None,
@@ -707,7 +880,7 @@ impl Lifecycle {
             && state.model_fault.is_none()
             && state.model_unavailable.is_none()
         {
-            return if self.status.fit_running || self.candidate.is_some() {
+            return if !matches!(self.upgrade, Upgrade::Idle) {
                 Phase::Recalibrating
             } else {
                 Phase::Active
@@ -766,6 +939,7 @@ impl Lifecycle {
         now_ns: u64,
     ) -> Result<Vec<Note>> {
         let mut notes = Vec::new();
+        let mut scored = None;
         while let Ok(report) = self.reports.try_recv() {
             match report {
                 Report::Progress(progress) => {
@@ -787,9 +961,35 @@ impl Lifecycle {
                 }
                 Report::Candidate(candidate) => {
                     self.status.fit_running = false;
-                    self.candidate = Some(*candidate);
+                    match std::mem::replace(&mut self.upgrade, Upgrade::Idle) {
+                        Upgrade::Fitting {
+                            seed_record,
+                            seed_batches,
+                        } if engine.state().continuous.is_some() => {
+                            self.upgrade = Upgrade::Waiting {
+                                candidate,
+                                seed_record,
+                                seed_batches,
+                            };
+                        }
+                        _ => self.candidate = Some(*candidate),
+                    }
+                }
+                Report::Scored(refilter) => {
+                    self.status.fit_running = false;
+                    scored = Some(*refilter);
+                }
+                Report::ScoreFailed(reason) => {
+                    self.status.fit_running = false;
+                    if matches!(self.upgrade, Upgrade::Scoring { .. }) {
+                        self.refuse_upgrade(engine, &mut notes, format!("candidate refilter refused: {reason}"));
+                    }
                 }
             }
+        }
+        if matches!(self.upgrade, Upgrade::Fitting { .. }) && !self.status.fit_running {
+            // The fit failed (reported above): the installed model stays.
+            self.upgrade = Upgrade::Idle;
         }
         let expires_ns = self.policy.expires_ns()?;
         if now_ns >= expires_ns {
@@ -883,8 +1083,261 @@ impl Lifecycle {
                 self.status.fits_started += 1;
             }
         }
+        self.supervise(engine, session, active, scored, now_ns, &mut notes)?;
         self.finish(engine.state(), &mut notes);
         Ok(notes)
+    }
+    fn refuse_upgrade(&mut self, engine: &mut Engine, notes: &mut Vec<Note>, reason: String) {
+        engine.stop_history_tap();
+        self.upgrade = Upgrade::Idle;
+        self.status.upgrades_refused += 1;
+        self.status.last_upgrade = Some(reason.clone());
+        // The evidence that asked for a candidate has been answered: the
+        // installed model stays and its shortfall accumulates anew.
+        if let Some(monitor) = &mut self.monitor {
+            monitor.cusum = 0.0;
+        }
+        notes.push(Note {
+            phase: Phase::Active,
+            detail: reason,
+            artifact_hash: self.status.artifact_hash.clone(),
+        });
+    }
+    /// The active model's misfit monitor and the replacement it may ask for.
+    /// Nothing here reads a clock to decide: the model is rebuilt on
+    /// accumulated predictive shortfall, and replaced only by a candidate
+    /// that scored better on observations neither had seen.
+    fn supervise(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        active: &mut Option<ModelRelease>,
+        scored: Option<mm_core::engine::Refilter>,
+        now_ns: u64,
+        notes: &mut Vec<Note>,
+    ) -> Result<()> {
+        let Some(policy) = self.policy.upgrade.clone() else {
+            return Ok(());
+        };
+        let state = engine.state();
+        let live = state.continuous_state.is_some()
+            && state.model_fault.is_none()
+            && state.model_unavailable.is_none();
+        let (Some(artifact), Some(record), true) =
+            (&state.continuous, &state.continuous_likelihood, live)
+        else {
+            if !live && !matches!(self.upgrade, Upgrade::Idle) {
+                // No candidate is refiltered onto a model that is not running.
+                engine.stop_history_tap();
+                self.upgrade = Upgrade::Idle;
+            }
+            if !live {
+                self.monitor = None;
+            }
+            return Ok(());
+        };
+        let hash = artifact.identity()?.0;
+        let reading = (record.batches, record.cumulative);
+        let monitor = match &mut self.monitor {
+            Some(monitor) if monitor.artifact_hash == hash && reading.0 >= monitor.last.0 => monitor,
+            _ => self.monitor.insert(Monitor {
+                artifact_hash: hash.clone(),
+                origin: reading,
+                last: reading,
+                reference: None,
+                cusum: 0.0,
+            }),
+        };
+        let records = reading.0 - monitor.last.0;
+        match monitor.reference {
+            None if reading.0 - monitor.origin.0 >= policy.baseline_records => {
+                monitor.reference =
+                    Some((reading.1 - monitor.origin.1) / (reading.0 - monitor.origin.0) as f64);
+            }
+            Some(reference) if records > 0 => {
+                // Sum over the new records of (reference − score − allowance).
+                let shortfall =
+                    records as f64 * (reference - policy.allowance) - (reading.1 - monitor.last.1);
+                monitor.cusum = (monitor.cusum + shortfall).max(0.0);
+            }
+            _ => {}
+        }
+        monitor.last = reading;
+        self.status.reference_log_score = monitor.reference;
+        self.status.misfit_cusum = monitor.cusum;
+        let cusum = monitor.cusum;
+        if !cusum.is_finite() || cusum >= policy.stop_threshold {
+            // The prediction has failed beyond the declared bound: the epoch
+            // ends (the kernel abandons unsent quotes and halts new risk) and
+            // the next one is built from evidence.
+            engine.stop_history_tap();
+            self.upgrade = Upgrade::Idle;
+            self.monitor = None;
+            engine.apply(Event::ModelFault {
+                reason: format!(
+                    "prediction misfit {cusum:.3} nats beyond the declared stop bound {}",
+                    policy.stop_threshold
+                ),
+            })?;
+            return Ok(());
+        }
+        match std::mem::replace(&mut self.upgrade, Upgrade::Idle) {
+            Upgrade::Idle => {
+                // A refused or failed candidate is not retried on the same
+                // evidence: the window must have grown by the fit bound.
+                if cusum >= policy.rebuild_threshold
+                    && !self.status.fit_running
+                    && !state_has_gap(engine.state())
+                    && self.status.window_records
+                        >= self.fit_records.saturating_add(self.policy.minimum_records)
+                {
+                    let seed_record = engine.journal_cut()?.0;
+                    if self
+                        .items
+                        .try_send(Item::Fit(Box::new(engine.state().clone())))
+                        .is_ok()
+                    {
+                        self.fit_records = self.status.window_records;
+                        self.status.fit_running = true;
+                        self.status.fits_started += 1;
+                        self.upgrade = Upgrade::Fitting {
+                            seed_record,
+                            seed_batches: reading.0,
+                        };
+                        notes.push(Note {
+                            phase: Phase::Recalibrating,
+                            detail: format!(
+                                "prediction misfit {cusum:.3} nats reached the rebuild bound: building a candidate"
+                            ),
+                            artifact_hash: Some(hash),
+                        });
+                    }
+                }
+            }
+            fitting @ Upgrade::Fitting { .. } => self.upgrade = fitting,
+            Upgrade::Waiting {
+                candidate,
+                seed_record,
+                seed_batches,
+            } => {
+                if reading.0 < seed_batches.saturating_add(policy.scoring_records) {
+                    self.upgrade = Upgrade::Waiting {
+                        candidate,
+                        seed_record,
+                        seed_batches,
+                    };
+                } else if let Err(reason) = session.check_replacement(engine, &candidate.release) {
+                    self.refuse_upgrade(engine, notes, format!("candidate refused: {reason}"));
+                } else {
+                    let release = &candidate.release;
+                    let refilter = mm_core::engine::Refilter::new(
+                        release.artifact.clone(),
+                        release.initial.clone(),
+                        release.initial_flow.clone(),
+                        release.support.clone(),
+                        release.maximum_market_age_ns,
+                        seed_record,
+                    )?;
+                    let cut = engine.start_history_tap(policy.history_records)?;
+                    let job = ScoreJob {
+                        refilter,
+                        cut: Some(cut),
+                        records: Vec::new(),
+                        core_wal: self.core_wal.clone(),
+                        maximum_record_bytes: self.maximum_record_bytes,
+                    };
+                    if self.items.try_send(Item::Score(Box::new(job))).is_ok() {
+                        self.status.fit_running = true;
+                        self.upgrade = Upgrade::Scoring { candidate };
+                    } else {
+                        self.refuse_upgrade(engine, notes, "candidate refused: collector busy".into());
+                    }
+                }
+            }
+            Upgrade::Scoring { candidate } => {
+                let Some(mut refilter) = scored else {
+                    self.upgrade = Upgrade::Scoring { candidate };
+                    return Ok(());
+                };
+                let (scored_records, incumbent, challenger) = refilter.scores();
+                let gain = challenger - incumbent;
+                let verdict = format!(
+                    "candidate {} on {scored_records} unseen records: log score {challenger:.3} against the installed model's {incumbent:.3} (gain {gain:.3} nats, required {})",
+                    candidate.release.artifact_hash, policy.minimum_log_score_gain
+                );
+                if scored_records < policy.scoring_records
+                    || !gain.is_finite()
+                    || gain < policy.minimum_log_score_gain
+                {
+                    self.refuse_upgrade(engine, notes, format!("kept the installed model; {verdict}"));
+                    return Ok(());
+                }
+                let (records, overflowed) = engine.take_history_tap();
+                if overflowed {
+                    self.refuse_upgrade(
+                        engine,
+                        notes,
+                        format!("kept the installed model: scoring outlasted the retained history; {verdict}"),
+                    );
+                    return Ok(());
+                }
+                if records.len() > policy.catch_up_records {
+                    let job = ScoreJob {
+                        refilter,
+                        cut: None,
+                        records,
+                        core_wal: self.core_wal.clone(),
+                        maximum_record_bytes: self.maximum_record_bytes,
+                    };
+                    if self.items.try_send(Item::Score(Box::new(job))).is_ok() {
+                        self.status.fit_running = true;
+                        self.upgrade = Upgrade::Scoring { candidate };
+                    } else {
+                        self.refuse_upgrade(engine, notes, "candidate refused: collector busy".into());
+                    }
+                    return Ok(());
+                }
+                // The writer finishes the refilter over the few records
+                // committed since, then installs model and posterior in one
+                // journaled event. The release is durable on disk first.
+                let installed = (|| -> Result<()> {
+                    for (sequence, before, event, after) in &records {
+                        refilter.visit(*sequence, before, event, after)?;
+                    }
+                    let release = candidate.release.clone();
+                    write_durable(
+                        &release_path(&self.directory, engine.state().model_epoch, &release.artifact_hash),
+                        &serde_json::to_vec(&release).map_err(|e| e.to_string())?,
+                    )?;
+                    session.replace_model_prepared(engine, release, refilter, now_ns.max(engine.state().clock_ns))?;
+                    Ok(())
+                })();
+                engine.stop_history_tap();
+                match installed {
+                    Ok(()) => {
+                        self.status.upgrades += 1;
+                        self.status.last_upgrade = Some(format!("installed; {verdict}"));
+                        self.status.artifact_hash = Some(candidate.release.artifact_hash.clone());
+                        self.status.calibration_version = Some(candidate.calibration_version.clone());
+                        self.status.evidence_watermark = Some(candidate.watermark);
+                        self.status.diagnostic_only = candidate.diagnostic_only;
+                        self.monitor = None;
+                        notes.push(Note {
+                            phase: Phase::Active,
+                            detail: format!("model replaced by refiltered candidate; {verdict}"),
+                            artifact_hash: Some(candidate.release.artifact_hash.clone()),
+                        });
+                        *active = Some(candidate.release);
+                    }
+                    Err(reason) => self.refuse_upgrade(
+                        engine,
+                        notes,
+                        format!("kept the installed model: replacement refused ({reason}); {verdict}"),
+                    ),
+                }
+            }
+        }
+        Ok(())
     }
     fn finish(&mut self, state: &State, notes: &mut Vec<Note>) {
         let phase = self.phase(state);
