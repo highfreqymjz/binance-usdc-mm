@@ -40,7 +40,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC shadow --config /absolu
 
 BTCUSDC 仅示例；实际地区、账户和产品权限分别确认，451/403 不绕过。完整 Shadow 通过 canonical 请求账获取真实规则、时间、市场来源和运行状态。
 
-Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送能力。没有 model_release_file 时只做真实公开采集，报告 ModelUnavailable，没有 Proposal；不会自动启用简化报价策略。加载带 SHA 的诊断发布仍须通过结构和来源校验；只有硬无发送 Shadow 允许诊断发布。Real 必须通过 `ModelRelease::admit`，不能用诊断发布绕过准入。公共样本和 Shadow 候选不是自身 Fill 或动作因果训练证据。
+Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送能力。没有 model_release_file 也没有 model_lifecycle 时只做真实公开采集，报告 ModelUnavailable，没有 Proposal；不会自动启用简化报价策略。配置 model_lifecycle 后由服务自己预热并安装模型，见 3a。加载带 SHA 的诊断发布仍须通过结构和来源校验；只有硬无发送 Shadow 允许诊断发布。Real 必须通过 `ModelRelease::admit`，不能用诊断发布绕过准入。公共样本和 Shadow 候选不是自身 Fill 或动作因果训练证据。
 
 生成配置使用 deploy/bin/mm-mkconfig.py，并显式给出规则刷新周期/最大接受年龄、传输排空与服务器时间不确定度、请求范围独占合同。真实 rateLimits 重建每个窗口/维度/成本；模板数值不是实际保证。共享 IP/账户范围未隔离时不能声明独占。参数与完整调用见 [deploy/README.md](../deploy/README.md)。
 
@@ -61,7 +61,40 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 
 `learning-report --config config.json --dir learning/` 使用配置中的 `core_wal`，要求从 Initialize 开始完整保留、当前格式的真实 Core 历史。报告先调用原 Core 状态转移重算，再逐项核对长期记录、预测分数和后验及归档截止的 WAL 链。正常轮转段会读取，缺段、旧格式、内容变更或错账户/单位均拒绝；检查点不能替代缺失的中间证据。归档截止之后追加的 WAL 不影响该截止核验。没有已评分预测时，`joint_prediction_recomputation_verified=false`；核验记录不授予统计或经济资格。
 
+## 3a. 自动模型生命周期
+
+配置写 `model_lifecycle` 后，服务自己建模，不再需要先离线制作 Release。它与 `model_release`、`model_release_file` 互斥。
+
+|字段|含义|
+|---|---|
+|`mandate`|评估 mandate，内容与 `release-plan --mandate` 相同，但不含 `contract`、`joint.seed` 和 `joint.seed_catalog`（由绑定的合同和已提交的 Core 状态提供）。`expires_ns` 是实例的绝对 `T`。`next_funding_ns` 为 null 时取已观察到的资金费结算时刻。`depth_ahead_levels` 给出档数时，按种子时刻的订单簿实测前方市场量。|
+|`execution_latency_seconds`|生成 Hawkes 计划所声明的执行延迟。|
+|`minimum_records`|首次拟合前窗口须有的记录数，以及两次尝试之间须新增的记录数。它限制拟合线程的运行频率，不代表这么多记录就足够。|
+|`window_wire_bytes`|一代证据窗口保留的原始字节数；窗口保留当前一代和上一代。|
+|`upgrade`（可选）|失配监控与自动替换：参考水平所用记录数、每条记录的容许差额、重建界与停止界、候选评分所需记录数与最小得分增益、单写者自行追平的记录上限、评分期间保留的记录上限。不配置时，活动模型只会被退役。|
+|`own_orders`（可选）|资格计划与成熟时间。配置后每次构建都纳入本实例真实的自身订单证据。|
+
+启动与激活：
+
+- 启动时先恢复 WAL 中已安装代际对应的发布文件（`model/release-<代际>-<artifact 哈希>.json`）。重启本身是观察中断，该代际随后被退役，并从证据重建下一代。
+- 没有模型时进入 Warming。校准、构建或校验失败会留下具体原因，窗口继续增长，不会用简化模型顶替。
+- 发布文件先落盘并 fsync，再由 Core 记录安装；先验在之后的定时点形成。
+- 模型激活在进程内完成，不需要也不应打开控制 socket。
+
+只读观察：`model_lifecycle.json`（状态、代际、artifact 哈希、证据水位、窗口大小、拟合次数、拒绝原因、参考得分与失配累计、最近一次替换结论）和 runlog 的 `model_lifecycle` 事件。`send_authorized` 恒为 false；发送权限不由生命周期给出。
+
+异常与恢复：
+
+- 源缺口、模型故障或重启后，代际被退役并重新预热，同一运行目录不再永久停在 ModelUnavailable。有未决订单或命令时内核拒绝退役，先由保护路径撤回。
+- mandate 的 `T` 已过时不会再开始新代际，需要新的实例合同。
+- 候选评分期间若 WAL 段已被归档，只读回放失败，候选被放弃，在位模型保留。
+- release 构建为 `panic=abort`：后台线程中的 panic 会终止进程，按普通崩溃恢复处理。
+
+Real 仍要求 `ModelRelease::admit`，启动器仍要求 `model_release_file`；生命周期不放宽这两条。
+
 ## 4. 离线构建与资格
+
+模型构建模块现在随服务一起编译，在线生命周期与下列离线命令调用的是同一套代码。离线命令保留为独立核验入口，不再是运行前必须人工执行的步骤。
 
 离线工具以 --no-default-features --features offline-tools 构建 exchange-offline，不含发送入口：
 
@@ -117,6 +150,8 @@ JointExitContract 在同 K 下选择固定可观察 g。dispose_until=Tg 是有�
 - 重启保留 retained posterior、θ/Hawkes 记忆、交付/去重水位、模型/价值/风险身份、真实账务及已用资源；发送权限、私有健康、旧 Proposal 和 dead-man 租约不自动恢复。
 - ReactivateContinuous 已有显式校验入口，不再是“永远没有恢复入口”。恢复需要完整因果证据和当前 known projection/订单/资源/时间/模型相容，不能将停机当无消息或将晚到证据回填过去。
 - ReplaceObservedModel 从保留因果历史以新模型亲自重滤，再验证当前状态及原 T/g 后原子替换。待发普通风险命令必须先按原决策完成或撤回；现有订单/UNKNOWN、已用资源及观察身份必须迁移相容。无法相容则拒绝，保护职责继续。
+- 配置了 `model_lifecycle.upgrade` 时，替换候选的重过滤由后台按精确的 WAL 切点只读完成，单写者只追平切点之后的记录，再用同一个 ReplaceObservedModel 事件原子安装；基点仍是该代际自己记录的先验。
+- 后验无法重建时由 RetireContinuous 结束代际，公共来源取新的历史原点，下一代需要自己的安装和先验；这不是清 prior 取得资格，退役的后验不会被重新启用。
 - 不能改 checkpoint/release 的版本号、删 WAL、清 prior 或等待固定 warmup 来获得资格。旧 schema 原始证据保留；完整历史重过滤或严格有界迁移有依据后才处理升级。
 
 源码审查基线 4c17feb 中，`engine.rs::STATE_VERSION=27`、Joint law schema 检查为 4、builder 标识为 v13；其余 Release/Action Evidence schema 必须在部署前从同一版本的源码及不可变 Release 核对，不能仅依靠历史 Markdown 数字，同版本 State 由当前源码真实编码/解码并核对摘要；最终操作前须确认二进制、源码合同和制品版本一致。旧 rolling clock、held queue、缺 required nullable 字段的合同明确拒绝。Program/Artifact、训练数据和拟合配置必须声明同一固定 `time_origin_ns`；所有 T/g 数值坐标相对该原点，授权截止仍用绝对整数纳秒。禁止以每次重启重设原点或减去已经浮点化的 epoch 秒。Frame.wall_time_ns=0 仍代表没有墙钟证据，不用于交易所→本机延迟统计。

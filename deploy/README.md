@@ -27,7 +27,7 @@
 
 - 不可变 Release 目录 `/opt/mm/releases/<sha>/bin/`（全部二进制、启动器和 manifest 的 SHA 命名），并原子切换 `/opt/mm/current -> releases/<sha>/`；
 - `exchange-connectors`（live）与 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）；
-- 唯一 `mm-shadow-run` + `mm-shadow@.service`：运行 `shadow`。没有 `model_release_file` 时只读采集并在 runlog / 退出报告写 `ModelUnavailable`；有 SHA 绑定的 Release 时记录 no-send QVI 候选。启动器拒绝 private、execution、control_socket、内联 `model_release`、非 false 的交易能力、缺 runlog；
+- 唯一 `mm-shadow-run` + `mm-shadow@.service`：运行 `shadow`。没有 `model_release_file` 也没有 `model_lifecycle` 时只读采集并在 runlog / 退出报告写 `ModelUnavailable`；配置 `model_lifecycle` 后服务自己从已提交的真实行情预热、建模并安装（见[运行手册](../docs/OPERATIONS.md) 3a）；有 SHA 绑定的 Release 时记录 no-send QVI 候选。启动器拒绝 private、execution、control_socket、内联 `model_release`、非 false 的交易能力、缺 runlog；
 - `mm-real-run` + `mm-real@.service`：运行 `real`，经用户单独授权后启动，配置需含 `model_release_file` 与 `execution`（私有 feed + durable-before-send）；凭据来自 `/etc/mm/<instance>.env`（mode 0600）；
 - `mm-watchdog-run` + `mm-watchdog@.service`：独立 fenced watchdog，紧急接管后只能 cancel/reduce/reconcile，不可 post/amend，使用独立 emergency WAL；
 - `mm-mkconfig.py`、`mm-preflight.sh`、`mm-report.py`、`mm-shadow-stop`、`mm-real-stop`、`mm-watchdog-stop`。
