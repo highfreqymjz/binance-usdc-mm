@@ -3749,6 +3749,8 @@ pub struct SeedRequest {
     pub imbalance_levels: usize,
     pub loss_budget: f64,
     pub hypotheses: Vec<ExecutionHypothesis>,
+    #[serde(default)]
+    pub regime_rates: Vec<Vec<f64>>,
     pub support: SupportDomain,
     pub maximum_market_age_ns: u64,
     #[serde(default)]
@@ -3795,7 +3797,26 @@ pub fn joint_seed_from_state(
     if hidden == 0 {
         return Err("seed needs at least one execution hypothesis".into());
     }
-    let priors: Vec<f64> = request.hypotheses.iter().map(|h| h.prior).collect();
+    // Own-execution hypotheses are properties of this account's orders at
+    // this venue, not of an observation run: what a retired epoch's joint
+    // filter learned about them from own fills, no-fill survival and
+    // receipts is the next epoch's prior (Core `execution_posterior`). Market
+    // regimes are not carried: after the hole that ended the epoch the
+    // market's state is unknown, and the mandate's prior stands.
+    let carried = state.execution_posterior.as_ref().filter(|posterior| {
+        request.regime_rates.is_empty()
+            && request.hypotheses.iter().all(|h| h.intensity_multiplier == 1.0)
+            && posterior.probabilities.len() == request.hypotheses.len()
+            && posterior
+                .hypotheses
+                .iter()
+                .zip(&request.hypotheses)
+                .all(|(id, h)| *id == h.id)
+    });
+    let priors: Vec<f64> = match carried {
+        Some(posterior) => posterior.probabilities.clone(),
+        None => request.hypotheses.iter().map(|h| h.prior).collect(),
+    };
     let time = mm_core::joint::belief_qvi::model_time(request.time_origin_ns, state.clock_ns)?;
     let delivered = mm_core::contracts::delivered(
         state,

@@ -82,6 +82,20 @@ pub struct Policy {
     /// Absent: an active model is only ever retired (gap, fault, restart).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<UpgradePolicy>,
+    /// Real own-order evidence of this instance's Core WAL enters every
+    /// model build: matured attempts, fills, censored cancellations and
+    /// markouts are scored and bound into the release exactly as
+    /// `calibrate-release --action-evidence` does. Absent: builds use public
+    /// evidence only and no own action is qualified by them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_orders: Option<OwnOrderPolicy>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnOrderPolicy {
+    pub qualification: crate::action_evidence::QualificationPlan,
+    /// Time after which an own-order outcome is treated as matured (ns).
+    pub maturity_ns: u64,
 }
 /// When an active model is judged misfit, and what a replacement must show.
 /// These are the instance's confidence and resource requirements: declared,
@@ -159,6 +173,9 @@ impl Policy {
         }
         if let Some(upgrade) = &self.upgrade {
             upgrade.validate()?;
+        }
+        if self.own_orders.as_ref().is_some_and(|own| own.maturity_ns == 0) {
+            return Err("own-order evidence maturity must be positive".into());
         }
         self.schema().map(|_| ())
     }
@@ -257,8 +274,9 @@ enum Item {
     },
     /// The service could not hand over one or more batches.
     Break(&'static str),
-    /// Build a candidate at this state from the window.
-    Fit(Box<State>),
+    /// Build a candidate at this state from the window; with the durable
+    /// journal cut the state belongs to, for the own-order evidence export.
+    Fit(Box<State>, (u64, [u8; 32])),
     /// Continue a candidate's historical refilter: through a journal cut
     /// (read-only, from the Core WAL) or over records the writer retained.
     Score(Box<ScoreJob>),
@@ -349,10 +367,14 @@ fn build(
     generator: Generator,
     state: &State,
     dataset: &Dataset,
+    own_orders: Option<&[u8]>,
     shadow: bool,
 ) -> Result<Candidate> {
     let plan = Plan {
-        qualification: None,
+        qualification: policy
+            .own_orders
+            .as_ref()
+            .map(|own| own.qualification.clone()),
         paired_qualification: Vec::new(),
         paired_source_wal: None,
         template: None,
@@ -368,7 +390,7 @@ fn build(
         observed: None,
     };
     let bytes = serde_json::to_vec(dataset).map_err(|e| e.to_string())?;
-    let (request, report) = crate::release_calibration::calibrate(&plan, &bytes, None)?;
+    let (request, report) = crate::release_calibration::calibrate(&plan, &bytes, own_orders)?;
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
     let (release, diagnostic_only) = if shadow {
@@ -481,6 +503,8 @@ fn lower_priority() {
 fn collect(
     policy: Policy,
     binding: Binding,
+    core_wal: PathBuf,
+    maximum_record_bytes: usize,
     shadow: bool,
     items: Receiver<Item>,
     reports: std::sync::mpsc::Sender<Report>,
@@ -600,7 +624,7 @@ fn collect(
                     }
                 }
             }
-            Item::Fit(state) => {
+            Item::Fit(state, cut) => {
                 if fit.as_ref().is_some_and(|handle| !handle.is_finished()) {
                     let _ = reports.send(Report::FitFailed("a fit is already running".into()));
                     continue;
@@ -621,13 +645,48 @@ fn collect(
                     }
                     Ok((g, dataset)) => {
                         let (policy, sender) = (policy.clone(), reports.clone());
+                        let (core_wal, maximum_record_bytes) = (core_wal.clone(), maximum_record_bytes);
                         let spawned = std::thread::Builder::new()
                             .name("model-fit".into())
                             .spawn(move || {
                                 lower_priority();
                                 let result = std::panic::catch_unwind(
                                     std::panic::AssertUnwindSafe(|| {
-                                        build(&policy, g, &state, &dataset, shadow)
+                                        // Own-order evidence through the same
+                                        // journal cut as the seed state. An
+                                        // instance that has sent nothing has
+                                        // none, and the build says so.
+                                        let own_orders = match &policy.own_orders {
+                                            Some(own) => {
+                                                let (evidence, _) =
+                                                    crate::action_evidence::export_through(
+                                                        &core_wal,
+                                                        maximum_record_bytes,
+                                                        cut.0,
+                                                        cut.1,
+                                                        own.maturity_ns,
+                                                        usize::MAX,
+                                                        |_, _, _, _| Ok(()),
+                                                    )?;
+                                                if evidence.observations.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(
+                                                        serde_json::to_vec(&evidence)
+                                                            .map_err(|e| e.to_string())?,
+                                                    )
+                                                }
+                                            }
+                                            None => None,
+                                        };
+                                        build(
+                                            &policy,
+                                            g,
+                                            &state,
+                                            &dataset,
+                                            own_orders.as_deref(),
+                                            shadow,
+                                        )
                                     }),
                                 )
                                 .unwrap_or_else(|_| Err("model fit panicked".into()));
@@ -751,9 +810,12 @@ impl Lifecycle {
         let (sender, reports) = std::sync::mpsc::channel();
         {
             let (policy, binding) = (policy.clone(), binding.clone());
+            let core_wal = core_wal.to_path_buf();
             std::thread::Builder::new()
                 .name("model-collector".into())
-                .spawn(move || collect(policy, binding, shadow, queue, sender))
+                .spawn(move || {
+                    collect(policy, binding, core_wal, maximum_record_bytes, shadow, queue, sender)
+                })
                 .map_err(|e| e.to_string())?;
         }
         Ok(Self {
@@ -1073,9 +1135,10 @@ impl Lifecycle {
                     .public_sources
                     .values()
                     .any(|source| source.identified_gap())
+                && let Ok(cut) = engine.journal_cut()
                 && self
                     .items
-                    .try_send(Item::Fit(Box::new(engine.state().clone())))
+                    .try_send(Item::Fit(Box::new(engine.state().clone()), cut))
                     .is_ok()
             {
                 self.fit_records = self.status.window_records;
@@ -1191,10 +1254,11 @@ impl Lifecycle {
                     && self.status.window_records
                         >= self.fit_records.saturating_add(self.policy.minimum_records)
                 {
-                    let seed_record = engine.journal_cut()?.0;
+                    let cut = engine.journal_cut()?;
+                    let seed_record = cut.0;
                     if self
                         .items
-                        .try_send(Item::Fit(Box::new(engine.state().clone())))
+                        .try_send(Item::Fit(Box::new(engine.state().clone()), cut))
                         .is_ok()
                     {
                         self.fit_records = self.status.window_records;

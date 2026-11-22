@@ -26,9 +26,44 @@ pub struct PendingMarkout {
     pub trade_id: u64,
     pub side: i64,
     pub price: i64,
+    /// Receive time of the fill's private notification: the latest the fill
+    /// can have happened, and the instant every horizon is counted from.
     pub filled_ns: u64,
+    /// Earliest the fill can have happened on the same clock, from the
+    /// exchange's own transaction time and the verified clock-offset bounds.
+    /// None: the notification's arrival is all that is known of the instant.
+    pub filled_lower_ns: Option<u64>,
     /// Horizons not yet matured.
     pub remaining: Vec<u64>,
+}
+
+/// Where the exchange's transaction time of a fill lies on the local receive
+/// clock: its earliest instant, given the verified bounds of the exchange
+/// clock's offset to the local wall clock. The notification's receive time
+/// is the upper end. Without a current clock proof, or with an exchange time
+/// that would follow the receipt, nothing is claimed.
+fn fill_instant_lower(
+    state: &State,
+    exchange_time_ns: Option<u64>,
+    receive_ns: u64,
+) -> Option<u64> {
+    const ENDPOINT: &str = "/fapi/v1/time";
+    if state.authority_faults.contains_key(ENDPOINT) {
+        return None;
+    }
+    let proof = state.authority_sources.get(ENDPOINT)?;
+    if proof.valid_until_ns.is_none_or(|until| receive_ns >= until) {
+        return None;
+    }
+    // offset = exchange clock − local wall clock, within [lower, upper] ms.
+    let (_, upper_ms) = proof.clock_offset_ms?;
+    let wall_anchor = i128::from(proof.wall_time_ns?);
+    let receive_anchor = i128::from(proof.receive_ns);
+    // Local wall time of the transaction is at least exchange − upper offset;
+    // the exchange stamp is the start of its millisecond.
+    let wall = i128::from(exchange_time_ns?) - i128::from(upper_ms) * 1_000_000;
+    let lower = u64::try_from(receive_anchor + (wall - wall_anchor)).ok()?;
+    (lower <= receive_ns).then_some(lower)
 }
 
 /// Whether replaying a duplicate mark under the former derivation would
@@ -148,7 +183,7 @@ fn records_with(
             "delivered": delivered,
         })),
         Event::Fill { order_id, trade } => {
-            fill_records(before, after, *order_id, trade.id, None, pending, &mut out)
+            fill_records(before, after, *order_id, trade.id, None, None, pending, &mut out)
         }
         Event::Cash { id, .. } => cash_record(before, after, id, None, &mut out),
         Event::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
@@ -167,6 +202,7 @@ fn records_with(
                             *order_id,
                             trade.id,
                             Some(frame.receive_ns),
+                            frame.exchange_time_ns,
                             pending,
                             &mut out,
                         );
@@ -797,6 +833,7 @@ fn fill_records(
     order_id: u64,
     trade_id: u64,
     receive_ns: Option<u64>,
+    exchange_time_ns: Option<u64>,
     pending: &mut Vec<PendingMarkout>,
     out: &mut Vec<Value>,
 ) {
@@ -807,12 +844,26 @@ fn fill_records(
     if previous == Some(confirmed) {
         return;
     }
+    // The fill's physical instant is an interval on the receive clock: it
+    // ends at the notification's arrival, and starts at the exchange's own
+    // transaction time when a current clock proof places that time locally.
+    // A markout counted from the arrival alone would book the notification's
+    // delay as price impact; the interval states how much of it is unknown.
+    let filled_lower_ns =
+        receive_ns.and_then(|received| fill_instant_lower(after, exchange_time_ns, received));
     out.push(json!({
         "kind": if previous.is_none() { "fill" } else { "fill_fee" },
         "seq": after.sequence,
         "receive_ns": receive_ns.unwrap_or(after.clock_ns),
         "receive_time_basis": if receive_ns.is_some() { "canonical_frame_receive_ns" }
             else { "unknown_event_time_core_clock_for_audit_only" },
+        "exchange_time_ns": exchange_time_ns,
+        "fill_time_lower_ns": filled_lower_ns,
+        "fill_time_basis": if filled_lower_ns.is_some() {
+            "exchange_transaction_time_within_verified_clock_offset"
+        } else {
+            "notification_receive_time_upper_bound_only"
+        },
         "order_id": order_id,
         "trade": confirmed,
         "order": after.orders.get(&order_id),
@@ -844,6 +895,7 @@ fn fill_records(
         side: confirmed.side,
         price: confirmed.price,
         filled_ns,
+        filled_lower_ns,
         remaining: MARKOUT_HORIZONS_S.to_vec(),
     });
 }
@@ -899,6 +951,10 @@ fn markout_records(
                 "horizon_s": h, "due_ns": due,
                 "observation_delay_ns": mark.receive_ns - due,
                 "sampling": "first_observed_mark_at_or_after_horizon",
+                // The horizon is counted from the notification's arrival: the
+                // true elapsed time since the fill exceeds it by at most this.
+                "fill_time_lower_ns": p.filled_lower_ns,
+                "horizon_excess_upper_ns": p.filled_lower_ns.map(|lower| p.filled_ns - lower),
                 "mark_receive_ns": mark.receive_ns, "mark_price_atoms": mark.price_atoms,
                 "fill_price": p.price, "side": p.side,
             }));

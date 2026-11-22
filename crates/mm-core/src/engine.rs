@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed: v86 persists cancel protection on model outage.
-pub const STATE_VERSION: u32 = 92;
+pub const STATE_VERSION: u32 = 93;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -724,6 +724,42 @@ pub struct FilteredSources {
     pub source_sequences: BTreeMap<String, (u64, String)>,
     pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
 }
+/// Marginal of a retired epoch's joint posterior over its hypotheses, with
+/// the identity of what produced it. It is the joint filter's own
+/// conditioning on every own fill, no-fill survival and receipt of that
+/// epoch; it is not a refit and grants nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionPosterior {
+    pub artifact_sha256: String,
+    /// Hypothesis ids, in the model's order.
+    pub hypotheses: Vec<String>,
+    pub probabilities: Vec<f64>,
+    /// Own fills the ledger booked during the epoch.
+    pub own_fills: u64,
+    /// Core sequence of the posterior it was read from.
+    pub core_sequence: u64,
+}
+fn hypothesis_marginal(
+    posterior: &crate::joint::belief_qvi::JointPosterior,
+    hypotheses: usize,
+) -> Result<Vec<f64>> {
+    let mut masses = vec![0.0f64; hypotheses];
+    for branch in &posterior.branches {
+        let theta = branch.theta.probabilities()?;
+        if theta.len() != hypotheses || !branch.mass.is_finite() || branch.mass < 0.0 {
+            return Err("retired posterior does not match its hypotheses".into());
+        }
+        for (mass, probability) in masses.iter_mut().zip(theta) {
+            *mass += branch.mass * probability;
+        }
+    }
+    let total: f64 = masses.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err("retired posterior has no mass".into());
+    }
+    Ok(masses.into_iter().map(|mass| mass / total).collect())
+}
 /// Statistical evidence retained at a process boundary. It is deliberately
 /// separate from the active posterior: a restart is not proof of observation
 /// continuity, compatible execution state, elapsed model time or permission.
@@ -847,6 +883,13 @@ pub struct State {
     /// of the next installation's resources.
     #[serde(default)]
     pub retired_resources: Option<Vec<f64>>,
+    /// Ledger trades booked when the installed epoch began.
+    #[serde(default)]
+    pub epoch_trade_origin: u64,
+    /// What the last retired epoch's joint filter had learned about the
+    /// hypotheses: the prior the next epoch's seed may start from.
+    #[serde(default)]
+    pub execution_posterior: Option<ExecutionPosterior>,
     #[serde(deserialize_with = "required_option")]
     pub continuous_sources: Option<FilteredSources>,
     pub safety: crate::safety::Safety,
@@ -1441,6 +1484,8 @@ impl State {
             retained_continuous: None,
             model_epoch: 0,
             retired_resources: None,
+            epoch_trade_origin: 0,
+            execution_posterior: None,
             continuous_likelihood: None,
             joint_frame_coverage: None,
             continuous_sources: None,
@@ -4615,6 +4660,7 @@ impl State {
                     .model_epoch
                     .checked_add(1)
                     .ok_or("model epoch overflow")?;
+                self.epoch_trade_origin = self.ledger.trade_count() as u64;
                 self.continuous_resources = risk_resources.clone();
                 self.joint_frame_coverage = Some(JointFrameCoverage::new(artifact)?);
                 self.continuous = Some(Arc::from(artifact.clone()));
@@ -4665,6 +4711,32 @@ impl State {
                     );
                 }
                 self.retired_resources = Some(self.continuous_resources.clone());
+                // The frozen posterior is evidence about the hypotheses even
+                // though it can no longer be propagated: its marginal over
+                // them outlives the epoch. A posterior that cannot be read
+                // carries nothing forward.
+                if let (Some(artifact), Some(retained)) =
+                    (&self.continuous, &self.retained_continuous)
+                    && let Some(joint) = &retained.joint
+                    && let Ok(probabilities) = hypothesis_marginal(
+                        joint,
+                        artifact.model.hypotheses.len(),
+                    )
+                {
+                    self.execution_posterior = Some(ExecutionPosterior {
+                        artifact_sha256: retained.artifact_sha256.clone(),
+                        hypotheses: artifact
+                            .model
+                            .hypotheses
+                            .iter()
+                            .map(|h| h.id.clone())
+                            .collect(),
+                        probabilities,
+                        own_fills: (self.ledger.trade_count() as u64)
+                            .saturating_sub(self.epoch_trade_origin),
+                        core_sequence: retained.core_sequence,
+                    });
+                }
                 self.continuous = None;
                 self.continuous_joint = None;
                 self.continuous_time = None;
