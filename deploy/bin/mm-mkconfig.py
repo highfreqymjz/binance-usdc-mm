@@ -323,6 +323,78 @@ def unapproved_shadow_mandate(value):
     return dict(value)
 
 
+LIFECYCLE_DERIVED = ("sizing", "maximum_inventory_lots", "loss_budget", "time_origin_ns", "expires_ns")
+
+
+def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, expires_ns):
+    """The model_lifecycle policy of a full-scale instance.
+
+    The operator's policy file gives the model's structure and its declared
+    priors. What the account's evaluation scope decides is never taken from
+    it: order sizes come from capital (`sizing`, never a lot table), the
+    inventory bound from the declared absolute quantity, the path-loss budget
+    from the declared maximum loss, and the clock from the two explicit
+    instants. A policy that fixes any of those, hand-enters the market volume
+    in front of an order, supplies its own physical Hawkes law, or leaves out
+    the estimation-error grid or the replacement policy is refused: those are
+    the ways a model is made smaller than the instance it is for.
+    """
+    if not isinstance(policy, dict) or not isinstance(policy.get("mandate"), dict):
+        raise Refused("lifecycle policy must be an object with a mandate object")
+    m = policy["mandate"]
+    given = [key for key in LIFECYCLE_DERIVED if key in m]
+    if given:
+        raise Refused("lifecycle mandate must not give %s: they are derived from core.mandate and the explicit instants" % ", ".join(given))
+    if m.get("order_lots") != []:
+        raise Refused("lifecycle mandate order_lots must be []: quantities are derived from capital, never a fixed lot table")
+    if "depth_ahead_lots" in m or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1):
+        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots")
+    if m.get("next_funding_ns") is not None:
+        raise Refused("lifecycle mandate next_funding_ns must be null: the observed settlement time is used")
+    joint = m.get("joint")
+    if not isinstance(joint, dict):
+        raise Refused("lifecycle mandate needs its joint contract")
+    if joint.get("physical_hawkes") is not None:
+        raise Refused("lifecycle mandate joint.physical_hawkes must be null: the law is fitted from the instance's own evidence")
+    if joint.get("exit") is not None or not isinstance(joint.get("generated_exit"), dict):
+        raise Refused("lifecycle mandate needs joint.generated_exit and a null joint.exit")
+    hypotheses = m.get("hypotheses")
+    if (not isinstance(hypotheses, list) or len(hypotheses) < 2
+            or not any(h.get("intensity_standard_errors", 0) != 0 for h in hypotheses)):
+        raise Refused("lifecycle mandate needs at least two hypotheses, some on the fitted intensity scale's standard-error grid")
+    if not isinstance(policy.get("upgrade"), dict):
+        raise Refused("lifecycle policy needs its upgrade (misfit monitoring and replacement) policy")
+    for name, value in (("lifecycle-origin-ns", origin_ns), ("lifecycle-expires-ns", expires_ns)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= U64:
+            raise Refused("%s must be a positive u64 integer" % name)
+    if expires_ns <= origin_ns:
+        raise Refused("lifecycle-expires-ns must follow lifecycle-origin-ns")
+    lot = rules["units"]["lot"]
+    inventory = core_mandate["max_absolute_quantity_atoms"] // lot
+    if inventory < 1:
+        raise Refused("core.mandate max_absolute_quantity_atoms is below one lot")
+    out = json.loads(json.dumps(policy))
+    m = out["mandate"]
+    m["time_origin_ns"] = origin_ns
+    m["expires_ns"] = expires_ns
+    m["sizing"] = {
+        "capital_product_atoms": core_mandate["capital_product_atoms"],
+        "protected_product_atoms": core_mandate["protected_product_atoms"],
+    }
+    m["maximum_inventory_lots"] = inventory
+    # Money units, exactly: the declared loss in product atoms over the scale.
+    m["loss_budget"] = float(D(core_mandate["maximum_loss_product_atoms"]) / (D(10) ** money_decimals))
+    end = float(D(expires_ns - origin_ns) / D(10 ** 9))
+    m["joint"]["options"]["end"] = end
+    m["joint"]["generated_exit"]["options"]["end"] = end
+    support = m.get("support")
+    if not isinstance(support, dict):
+        raise Refused("lifecycle mandate needs its support domain")
+    support["maximum_inventory_lots"] = inventory
+    support["maximum_order_lots"] = inventory
+    return out
+
+
 def public_only(c, where):
     unapproved_shadow_mandate((c.get("core") or {}).get("mandate"))
     problems = []
@@ -385,9 +457,14 @@ def main(argv=None):
                     help="affirm exclusive use of every configured IP/account/WS request scope")
     ap.add_argument("--maker-fee-millibp", type=int, help="declared maker fee, 1/1000 bp (with --taker-fee-millibp)")
     ap.add_argument("--taker-fee-millibp", type=int, help="declared taker fee, 1/1000 bp (with --maker-fee-millibp)")
+    ap.add_argument("--lifecycle", help="model_lifecycle policy file (structure and declared priors); with the two instants below the service builds and installs its own full-scale model")
+    ap.add_argument("--lifecycle-origin-ns", type=int, help="fixed time origin of the model clock (ns)")
+    ap.add_argument("--lifecycle-expires-ns", type=int, help="the instance's absolute T (ns), before the next funding settlement")
     a = ap.parse_args(argv)
     if (a.maker_fee_millibp is None) != (a.taker_fee_millibp is None):
         ap.error("--maker-fee-millibp and --taker-fee-millibp go together")
+    if len({a.lifecycle is None, a.lifecycle_origin_ns is None, a.lifecycle_expires_ns is None}) != 1:
+        ap.error("--lifecycle, --lifecycle-origin-ns and --lifecycle-expires-ns go together")
     try:
         raw, body = load(a.instruments)
         body = unwrap(body, a.venue)
@@ -450,6 +527,19 @@ def main(argv=None):
         c["core"]["mandate"] = unapproved_shadow_mandate(c["core"]["mandate"])
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, os.path.basename(a.instruments), digest)
+        if a.lifecycle is not None:
+            if c.get("model_lifecycle") is not None or c.get("model_release_file") is not None:
+                raise Refused("the example already names a model: a lifecycle is given with --lifecycle only")
+            with open(a.lifecycle) as f:
+                policy = json.load(f)
+            c["model_lifecycle"] = lifecycle_policy(
+                policy, c["core"]["mandate"], rules, money, a.lifecycle_origin_ns, a.lifecycle_expires_ns)
+            # This generator never writes an evaluation scope into
+            # core.mandate; the service requires its expires_ns to equal T.
+            sys.stderr.write(
+                "mm-mkconfig: model_lifecycle written with T = %d ns. The service starts it only when the "
+                "operator has set core.mandate.expires_ns to the same T, with the other evaluation bounds "
+                "(docs/OPERATIONS.md 3a).\n" % a.lifecycle_expires_ns)
         rebuild_request_limits(c["core"]["requests"], limits)
         c["public_requests"] = public_request_policy(
             c["core"]["requests"]["budget"]["limits"],

@@ -9,6 +9,7 @@
 | 文件 | 当前用途 |
 |---|---|
 | `binance-shadow.json` | 唯一运行配置生成器模板，必须用真实官方规则生成。模板本身既没有 `model_lifecycle` 也没有模型发布：照它生成的实例**永远只采集**，启动日志写 `ModelUnavailable … public read-only collection, no candidates`，不会预热，也不会有候选 |
+| `model-lifecycle.json` | `mm-mkconfig.py --lifecycle` 的策略文件：模型结构和声明的先验。数量域、库存上限、亏损预算和时钟不在其中，由生成器从 `core.mandate` 和两个显式时刻推出；里面的队列前方量、命令延迟、回执与拒绝速率、失败退出分支、状态转移速率上界和各项容量都是**声明值**，不是测量结果。`reduce` 为 null：没有自身订单证据时不提供减仓动作 |
 | `control-status-request.json` | 唯一运维入口的只读控制请求 |
 | `binance-real.env.example` | 凭据环境变量名称说明，不包含授权或密钥 |
 
