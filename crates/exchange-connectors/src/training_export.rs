@@ -49,7 +49,7 @@ use mm_core::{
     observation::{Content, Schema},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// The observation half of a release: what the model would be bound to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,8 +115,8 @@ pub struct Dataset {
     pub format: String,
     /// Every tapped packet, including gaps and packets excluded from scoring.
     pub receipt_audit: Vec<ReceiptEvidence>,
-    /// Original UTF-8 payloads keyed by SHA-256, stored once per unique input.
-    pub wire_payloads: BTreeMap<String, String>,
+    /// Original UTF-8 payloads keyed by SHA-256, shared with fit snapshots.
+    pub wire_payloads: BTreeMap<String, Arc<str>>,
     pub source_kind: String,
     pub symbol: String,
     pub inputs: Vec<Input>,
@@ -481,7 +481,7 @@ pub struct Assembler {
     signatures: BTreeMap<String, u64>,
     breaks: BTreeMap<String, u64>,
     receipt_audit: Vec<ReceiptEvidence>,
-    wire_payloads: BTreeMap<String, String>,
+    wire_payloads: BTreeMap<String, Arc<str>>,
     wire_bytes: usize,
     maximum_wire_bytes: usize,
     records: u64,
@@ -601,9 +601,10 @@ impl Assembler {
                 self.wire_bytes = bytes;
                 self.wire_payloads.insert(
                     sha256.clone(),
-                    std::str::from_utf8(raw)
-                        .map_err(|_| "training source payload is not UTF-8")?
-                        .to_owned(),
+                    Arc::from(
+                        std::str::from_utf8(raw)
+                            .map_err(|_| "training source payload is not UTF-8")?,
+                    ),
                 );
             }
             SourceEncoding::RawJson { sha256 }
