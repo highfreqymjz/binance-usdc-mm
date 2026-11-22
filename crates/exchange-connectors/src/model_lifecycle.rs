@@ -449,7 +449,7 @@ fn build(
     policy: &Policy,
     generator: Generator,
     state: &State,
-    dataset: &Dataset,
+    dataset: Dataset,
     own_orders: Option<&[u8]>,
     shadow: bool,
 ) -> Result<Candidate> {
@@ -472,7 +472,11 @@ fn build(
         latency: vec![],
         observed: None,
     };
-    let bytes = serde_json::to_vec(dataset).map_err(|e| e.to_string())?;
+    // Calibration reads the dataset's own bytes (its identity is their
+    // hash): the assembled copy is released before it parses them, so the
+    // fit holds one copy of the evidence beside the window, not two.
+    let bytes = serde_json::to_vec(&dataset).map_err(|e| e.to_string())?;
+    drop(dataset);
     let (request, report) = crate::release_calibration::calibrate(&plan, &bytes, own_orders)?;
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
@@ -781,7 +785,7 @@ fn collect(
                                             &policy,
                                             g,
                                             &state,
-                                            &dataset,
+                                            dataset,
                                             own_orders.as_deref(),
                                             shadow,
                                         )
