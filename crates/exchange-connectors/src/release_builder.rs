@@ -902,6 +902,17 @@ pub struct Generator {
     /// rebuild, not a larger rate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regime_rates: Vec<Vec<f64>>,
+    /// Upper bounds of an estimate of `regime_rates` from this calibration's
+    /// own data (same shape; an edge with bound 0 stays 0). Given, the
+    /// calibration maximizes the hidden-regime likelihood of the recorded
+    /// aggressor stream under the physical-time Hawkes law
+    /// (`fitting::fit_regime_rates`), starting at `regime_rates`, and uses
+    /// the estimate only if it improves the training and the held-out part
+    /// of the record; the report says which. Empty: `regime_rates` are used
+    /// as declared. The service gives the mandate's rates here, and the
+    /// installed model's as the start, when it rebuilds a misfit model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regime_rate_bounds: Vec<Vec<f64>>,
     /// Cells of the posterior simplex lattice (with more than one
     /// hypothesis).
     pub posterior_cells: usize,
@@ -1052,6 +1063,25 @@ impl Generator {
         {
             return Err(
                 "invalid regime rates: one nonnegative row per hypothesis with a zero diagonal"
+                    .into(),
+            );
+        }
+        if !self.regime_rate_bounds.is_empty()
+            && (self.regime_rate_bounds.len() != self.regime_rates.len()
+                || self
+                    .regime_rate_bounds
+                    .iter()
+                    .zip(&self.regime_rates)
+                    .any(|(bounds, rates)| {
+                        bounds.len() != rates.len()
+                            || bounds
+                                .iter()
+                                .zip(rates)
+                                .any(|(bound, rate)| !bound.is_finite() || *bound < 0.0 || rate > bound)
+                    }))
+        {
+            return Err(
+                "invalid regime rate bounds: the shape of the regime rates, each rate within its bound"
                     .into(),
             );
         }
@@ -4661,8 +4691,8 @@ pub(crate) fn calibrate(
     // depth message's event time. A law supplied in the mandate is kept as
     // externally identified; null is fitted here. The delivery law's
     // physical calibration identity is bound to the law actually used.
-    let (physical_parameters, physical_fit) = match &joint.physical_hawkes {
-        Some(supplied) => (supplied.clone(), None),
+    let (physical_parameters, physical_fit, mut physical_request) = match &joint.physical_hawkes {
+        Some(supplied) => (supplied.clone(), None, None),
         None => {
             let physical =
                 physical_hawkes_request(&request, dataset, &hawkes_plan.channels, imbalance_axis)?;
@@ -4671,7 +4701,7 @@ pub(crate) fn calibrate(
                 .parameters
                 .clone()
                 .ok_or_else(|| format!("physical-time Hawkes fit: {}", fit.status))?;
-            (parameters, Some(fit))
+            (parameters, Some(fit), Some(physical))
         }
     };
     // Public delivery delay (local receive minus exchange event time) of
@@ -4708,6 +4738,50 @@ pub(crate) fn calibrate(
             return Err("NotIdentified: hypotheses on the fitted intensity scale's standard-error grid need a physical Hawkes law fitted by this calibration; a supplied law has no estimation error here".into());
         }
         _ => {}
+    }
+    // Regime transition rates (§ fast adaptation): estimated inside the
+    // declared bounds from the same exchange-clock aggressor stream, under
+    // the physical law and the hypotheses' intensity scales just fixed.
+    if !g.regime_rate_bounds.is_empty() {
+        let physical = match physical_request.take() {
+            Some(physical) => physical,
+            None => physical_hawkes_request(&request, dataset, &hawkes_plan.channels, imbalance_axis)?,
+        };
+        let law = physical_generator
+            .joint
+            .as_ref()
+            .and_then(|j| j.physical_hawkes.as_ref())
+            .ok_or("regime rate estimate needs the physical Hawkes law")?;
+        let mut streams = Vec::with_capacity(physical.windows.len());
+        for window in &physical.windows {
+            let steps = fitting::regime_steps(law, window, physical.time_resolution)?;
+            let mut time = window.start;
+            let train = steps
+                .iter()
+                .take_while(|step| {
+                    time += step.duration;
+                    time <= split
+                })
+                .count();
+            streams.push((steps, train));
+        }
+        let multipliers: Vec<f64> = (0..physical_generator.hypotheses.len())
+            .map(|theta| physical_generator.intensity_scale(theta))
+            .collect();
+        let prior: Vec<f64> = physical_generator.hypotheses.iter().map(|h| h.prior).collect();
+        let fit = fitting::fit_regime_rates(
+            &streams,
+            &multipliers,
+            &prior,
+            &g.regime_rates,
+            &g.regime_rate_bounds,
+        )?;
+        caveats.push(format!(
+            "regime transition rates: {} — hidden-regime likelihood of the exchange-clock aggressor stream under the physical Hawkes law, {} training and {} held-out steps, {} likelihood evaluations; estimate minus start: {:e} nats in training, {:e} held out. The step transition exp(QΔ − diag(m)Λ) is exact only for a constant intensity over the step (first-order otherwise), the search is a coordinate golden-section search from the start rates (local), and every stream starts at the hypotheses' prior: an estimate inside the declared bounds, not an error bound. Whether the model built on it replaces the installed one is decided by its score on records neither has seen",
+            if fit.adopted { "estimated rates used" } else { "start rates kept (the estimate did not improve both the training and the held-out part)" },
+            fit.train_steps, fit.holdout_steps, fit.evaluations, fit.train_gain, fit.holdout_gain
+        ));
+        physical_generator.regime_rates = fit.rates;
     }
     {
         let j = physical_generator

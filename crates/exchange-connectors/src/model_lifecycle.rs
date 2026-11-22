@@ -906,15 +906,15 @@ fn lower_priority() {
     }
 }
 
-/// Coordinate pattern search on the installed generator. The mandate's
-/// positive edges and rates are the permitted support and upper bounds.
-/// Only the ordinary prospective joint-likelihood comparison can install
-/// a trial. Factor two is the numerical search step, not a fitted rate.
-fn propose_regime_rates(
+/// The regime transition rates of the installed generator and the mandate's
+/// bounds for them: where a rebuild's estimate starts and what it may not
+/// exceed (`Generator::regime_rate_bounds`). The mandate's positive edges
+/// and rates are the permitted support and upper bounds. None when the
+/// mandate declares no regimes.
+fn installed_regime_rates(
     policy: &Policy,
     model: &mm_core::joint::belief_qvi::Model,
-    trial: usize,
-) -> Result<Option<Vec<Vec<f64>>>> {
+) -> Result<Option<(Vec<Vec<f64>>, Vec<Vec<f64>>)>> {
     let Some(bounds) = policy.mandate.get("regime_rates") else { return Ok(None) };
     let bounds: Vec<Vec<f64>> = serde_json::from_value(bounds.clone()).map_err(|e| e.to_string())?;
     if bounds.is_empty() { return Ok(None); }
@@ -943,15 +943,7 @@ fn propose_regime_rates(
             return Err("installed regime rates differ between flows".into());
         }
     }
-    let edges: Vec<_> = rates.iter().enumerate().flat_map(|(i,row)| row.iter().enumerate()
-        .filter(move |(j,q)| *j != i && **q > 0.0).map(move |(j,_)| (i,j))).collect();
-    if edges.is_empty() { return Ok(None); }
-    let (i,j) = edges[trial % edges.len()];
-    let old = rates[i][j];
-    rates[i][j] = if (trial / edges.len()) % 2 == 0 || old >= bounds[i][j] {
-        (old * 0.5).max(f64::MIN_POSITIVE).min(old)
-    } else { (old * 2.0).min(bounds[i][j]) };
-    Ok(Some(rates))
+    Ok(Some((rates, bounds)))
 }
 
 /// The collector's own state: the window and what it has taken into it.
@@ -1261,13 +1253,19 @@ fn collect(
                                         {
                                             return Err("evidence window was collected under other features".into());
                                         }
-                                        if let Some(trial) = rate_trial {
+                                        // A rebuild of a misfit model estimates
+                                        // the regime rates from the window,
+                                        // inside the mandate's bounds, starting
+                                        // at the installed ones. A first model
+                                        // uses the mandate's rates as declared.
+                                        if rate_trial.is_some() {
                                             let artifact = state.continuous.as_ref()
-                                                .ok_or("regime trial requires an installed model")?;
-                                            if let Some(rates) = propose_regime_rates(
-                                                &policy, &artifact.model, trial,
-                                            )? {
-                                                g.regime_rates = rates;
+                                                .ok_or("a model rebuild requires an installed model")?;
+                                            if let Some((current, bounds)) =
+                                                installed_regime_rates(&policy, &artifact.model)?
+                                            {
+                                                g.regime_rates = current;
+                                                g.regime_rate_bounds = bounds;
                                             }
                                         }
                                         // Calibration and the solve run in
