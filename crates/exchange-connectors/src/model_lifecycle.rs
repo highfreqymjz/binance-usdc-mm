@@ -273,6 +273,11 @@ pub struct Status {
     pub dropped_batches: u64,
     #[serde(default)]
     pub recovered_batches: u64,
+    /// Records of the window that carry an exchange-timed aggressor trade,
+    /// buy and sell: the events of the physical-time Hawkes fit. A fit is
+    /// not started while they cannot suffice (`Lifecycle::fit_possible`).
+    #[serde(default)]
+    pub window_aggressor_events: [u64; 2],
     pub fits_started: u64,
     pub fits_failed: u64,
     pub last_fit_failure: Option<String>,
@@ -351,6 +356,7 @@ struct Progress {
     refusal: Option<String>,
     /// Batches read back from the committed journal after a handover lag.
     recovered: u64,
+    aggressor_events: [u64; 2],
 }
 
 enum Report {
@@ -771,6 +777,15 @@ impl Window {
     fn records(&self) -> u64 {
         self.closed.iter().map(|g| g.records()).sum::<u64>()
             + self.current.as_ref().map_or(0, Assembler::records)
+    }
+    fn aggressor_events(&self) -> [u64; 2] {
+        let mut total = [0u64; 2];
+        for assembler in self.closed.iter().map(Arc::as_ref).chain(&self.current) {
+            for (sum, n) in total.iter_mut().zip(assembler.aggressor_events()) {
+                *sum += n;
+            }
+        }
+        total
     }
     /// Why batches ended a sequence instead of extending it, by reason: the
     /// most frequent ones only, so the status stays bounded.
@@ -1323,6 +1338,7 @@ fn collect(
                     breaks: c.window.breaks(),
                     refusal: c.refusal.clone(),
                     recovered,
+                    aggressor_events: c.window.aggressor_events(),
                 }))
                 .is_err()
             {
@@ -1496,6 +1512,7 @@ impl Lifecycle {
                 window_breaks: Default::default(),
                 dropped_batches: 0,
                 recovered_batches: 0,
+                window_aggressor_events: [0; 2],
                 fits_started: 0,
                 fits_failed: 0,
                 last_fit_failure: None,
@@ -1558,6 +1575,27 @@ impl Lifecycle {
         session.configure_model(engine, &release)?;
         self.status.artifact_hash = Some(hash);
         Ok(Some(release.into_release()))
+    }
+    /// Whether the window can satisfy what a fit needs in every case: the
+    /// physical-time Hawkes fit (run unless the mandate supplies that law)
+    /// returns no law with fewer than two training events per aggressor
+    /// channel or fewer than eight events in all. A window short of that
+    /// cannot yield a model, so no build is started for it; passing this is
+    /// not a claim that the fit will succeed. Err says what is short.
+    fn fit_possible(&self) -> std::result::Result<(), String> {
+        let supplied = self
+            .policy
+            .mandate
+            .get("joint")
+            .and_then(|joint| joint.get("physical_hawkes"))
+            .is_some_and(|law| !law.is_null());
+        let [buys, sells] = self.status.window_aggressor_events;
+        if supplied || (buys >= 2 && sells >= 2 && buys + sells >= 8) {
+            return Ok(());
+        }
+        Err(format!(
+            "the window holds {buys} buy and {sells} sell exchange-timed aggressor trades; the physical-time Hawkes fit needs at least two of each and eight in all"
+        ))
     }
     fn queue_observation(&self, item: Item) -> bool {
         // There is one publisher; the collector only decrements this count.
@@ -1665,6 +1703,7 @@ impl Lifecycle {
                     self.status.window_wire_bytes = progress.wire_bytes;
                     self.status.window_breaks = progress.breaks;
                     self.status.recovered_batches = progress.recovered;
+                    self.status.window_aggressor_events = progress.aggressor_events;
                     // The collector's own refusal (it could not open a
                     // window). Its absence does not clear a fit's refusal.
                     if engine.state().continuous.is_none()
@@ -1737,8 +1776,28 @@ impl Lifecycle {
             // The fit failed (reported above): the installed model stays.
             self.upgrade = Upgrade::Idle;
         }
+        let possible = self.fit_possible();
+        if let Err(short) = &possible
+            && engine.state().continuous.is_none()
+            && self.candidate.is_none()
+            && !self.status.fit_running
+            && self.status.window_records >= self.policy.minimum_records
+        {
+            // Not a failed fit: none was started.
+            self.status.refusal = Some(format!("no model build started: {short}"));
+        }
+        if possible.is_ok()
+            && self
+                .status
+                .refusal
+                .as_ref()
+                .is_some_and(|reason| reason.starts_with("no model build started: "))
+        {
+            self.status.refusal = None;
+        }
         if now_ns < self.policy.expires_ns()? && engine.state().continuous.is_none()
             && self.candidate.is_none() && !self.status.fit_running
+                && possible.is_ok()
                 && self.status.window_records >= self.policy.minimum_records
                 && self.status.collected_records
                     >= self.fit_records.saturating_add(self.policy.minimum_records)
@@ -1960,6 +2019,7 @@ impl Lifecycle {
                 // evidence: the window must have grown by the fit bound.
                 if cusum >= policy.rebuild_threshold
                     && !self.status.fit_running
+                    && self.fit_possible().is_ok()
                     && !state_has_gap(engine.state())
                     && self.status.window_records >= self.policy.minimum_records
                     && self.status.collected_records
