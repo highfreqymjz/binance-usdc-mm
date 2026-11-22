@@ -1,0 +1,258 @@
+{
+ "mandate": {
+  "joint": {
+   "seed_law": null,
+   "path_risk": null,
+   "terminal_target_receipts": {
+    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "cancel_rejection_rates_per_theta": [
+     100.0,
+     100.0,
+     100.0
+    ],
+    "amend_rejection_rates_per_theta": [
+     100.0,
+     100.0,
+     100.0
+    ]
+   },
+   "amend_cancellation": {
+    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "activation_rates_per_theta": [
+     200.0,
+     200.0,
+     200.0
+    ],
+    "receipt_label": "CANCELED",
+    "arrival_policy": "AfterFillArrivals",
+    "receipt_rates_per_second": [
+     [
+      100.0
+     ],
+     [
+      100.0
+     ],
+     [
+      100.0
+     ]
+    ]
+   },
+   "physical_hawkes": null,
+   "delivery": {
+    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "private_echo_policy": "Reject",
+    "physical_calibration_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "private_sizes": [
+     {
+      "quantity_atoms": null,
+      "weight": 1.0
+     }
+    ],
+    "hypotheses": [
+     {
+      "initial": [
+       1.0
+      ],
+      "transitions": [
+       [
+        0.0
+       ]
+      ],
+      "public_rates": [
+       20.0
+      ],
+      "private_rates": [
+       100.0
+      ]
+     },
+     {
+      "initial": [
+       1.0
+      ],
+      "transitions": [
+       [
+        0.0
+       ]
+      ],
+      "public_rates": [
+       20.0
+      ],
+      "private_rates": [
+       100.0
+      ]
+     },
+     {
+      "initial": [
+       1.0
+      ],
+      "transitions": [
+       [
+        0.0
+       ]
+      ],
+      "public_rates": [
+       20.0
+      ],
+      "private_rates": [
+       100.0
+      ]
+     }
+    ]
+   },
+   "maximum_branches": 256,
+   "maximum_pending": 16,
+   "maximum_sweep_jump_error": 0.1,
+   "maximum_observations": 256,
+   "propagation": {
+    "maximum_step": 0.125,
+    "maximum_steps": 4096,
+    "tolerance": 1e-09
+   },
+   "options": {
+    "end": 0.0,
+    "maximum_states": 200000,
+    "maximum_actions": 256,
+    "maximum_outcomes": 4096,
+    "maximum_depth": 8
+   },
+   "exit": null,
+   "generated_exit": {
+    "dispose_seconds": 600.0,
+    "options": {
+     "end": 0.0,
+     "maximum_states": 200000,
+     "maximum_actions": 256,
+     "maximum_outcomes": 4096,
+     "maximum_depth": 8
+    },
+    "tail": null
+   },
+   "reduce": null
+  },
+  "window_seconds": 600.0,
+  "time_step_seconds": 0.1,
+  "maximum_steps": 100000,
+  "maximum_review_seconds": 1.0,
+  "minimum_review_seconds": 0.25,
+  "levels": 2,
+  "maximum_commands": 4,
+  "order_lots": [],
+  "post_offsets": [
+   0,
+   -1,
+   -2,
+   -3
+  ],
+  "edge_points": 3,
+  "memory_points": 3,
+  "imbalance_levels": 5,
+  "imbalance_points": 3,
+  "maximum_nodes": 50000000,
+  "holdout_fraction": 0.3,
+  "edge_sampling_seconds": 1.0,
+  "queue_ahead_lots": [
+   200,
+   400
+  ],
+  "receipt_seconds": 0.01,
+  "activation_seconds": 0.005,
+  "depth_ahead_levels": 4,
+  "maximum_level_share": 0.5,
+  "hypotheses": [
+   {
+    "id": "scale-1se",
+    "queue_multiplier": 1.0,
+    "delay_multiplier": 1.0,
+    "mark_variance_multiplier": 1.0,
+    "imbalance_multiplier": 1.0,
+    "intensity_standard_errors": -1.0,
+    "prior": 0.25
+   },
+   {
+    "id": "scale",
+    "queue_multiplier": 1.0,
+    "delay_multiplier": 1.0,
+    "mark_variance_multiplier": 1.0,
+    "imbalance_multiplier": 1.0,
+    "prior": 0.5
+   },
+   {
+    "id": "scale+1se",
+    "queue_multiplier": 1.0,
+    "delay_multiplier": 1.0,
+    "mark_variance_multiplier": 1.0,
+    "imbalance_multiplier": 1.0,
+    "intensity_standard_errors": 1.0,
+    "prior": 0.25
+   }
+  ],
+  "regime_rates": [
+   [
+    0.0,
+    0.01,
+    0.0
+   ],
+   [
+    0.01,
+    0.0,
+    0.01
+   ],
+   [
+    0.0,
+    0.01,
+    0.0
+   ]
+  ],
+  "posterior_cells": 4,
+  "loss_points": 3,
+  "reduce_cross_ticks": 2,
+  "next_funding_ns": null,
+  "displacement_bp": -0.5,
+  "exit_ticks": 1.0,
+  "failed_exit_probability": 0.01,
+  "failed_exit_ticks": 5.0,
+  "drift_bound_ticks_per_second": 1.0,
+  "z": 2.0,
+  "recovery": {
+   "cancel_ttl_ns": 1000000000
+  },
+  "support": {
+   "minimum_spread_ticks": 1,
+   "maximum_spread_ticks": 1000,
+   "maximum_order_lots": 0,
+   "maximum_inventory_lots": 0,
+   "minimum_reference": 1,
+   "maximum_reference": 9007199254740992,
+   "minimum_official_mark": 100000,
+   "maximum_official_mark": 5000000,
+   "max_step_seconds": 0.1,
+   "max_steps": 100,
+   "tolerance": 1e-09,
+   "maximum_money_projection_error": 1e-09
+  },
+  "maximum_market_age_ns": 10000000000,
+  "schema": {
+   "version": "lifecycle-v1",
+   "trade_lots": [
+    2,
+    3,
+    4,
+    5
+   ],
+   "imbalance": []
+  }
+ },
+ "execution_latency_seconds": 0.005,
+ "minimum_records": 60000,
+ "window_wire_bytes": 33554432,
+ "upgrade": {
+  "baseline_records": 20000,
+  "allowance": 0.5,
+  "rebuild_threshold": 200.0,
+  "stop_threshold": 2000.0,
+  "scoring_records": 20000,
+  "minimum_log_score_gain": 0.0,
+  "catch_up_records": 5000,
+  "history_records": 60000
+ }
+}

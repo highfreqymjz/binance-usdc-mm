@@ -63,7 +63,7 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 
 ## 3a. 自动模型生命周期
 
-配置写 `model_lifecycle` 后，服务自己建模，不再需要先离线制作 Release。它与 `model_release`、`model_release_file` 互斥。
+配置写 `model_lifecycle` 后，服务自己建模，不再需要先离线制作 Release。生成方式：`mm-mkconfig.py … --lifecycle examples/model-lifecycle.json --lifecycle-origin-ns N --lifecycle-expires-ns T`。生成器按实例已声明的评估范围写出正式规模的 mandate：`sizing` 取 `core.mandate` 的资本与保护资本（数量由资本和交易所合法数量推出，`order_lots` 必须为空），`maximum_inventory_lots` 取声明的最大绝对数量，`loss_budget` 取声明的最大亏损；策略文件自己给出这些量、给固定手数表、手填 `depth_ahead_lots`、自带物理 Hawkes 律、没有标准误网格上的假设或没有 `upgrade` 时一律拒绝。生成器不写 `core.mandate` 的评估范围：服务要求其中的 `expires_ns` 等于 T，仍由操作者显式填写。生成的策略是否被服务接受（种子、合同、容量）只有在真实已提交的 Core 状态上才能知道，目前 NotVerified；模型在给定主机上建不出来时如实记录，不缩小这些量。它与 `model_release`、`model_release_file` 互斥。
 
 |字段|含义|
 |---|---|
