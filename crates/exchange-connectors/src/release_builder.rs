@@ -4185,21 +4185,19 @@ fn public_trade_delivery(
         ),
     }))
 }
+/// `dataset` is the parsed dataset whose serialized bytes hash to
+/// `dataset_sha256`, already validated by the caller
+/// (`release_calibration::calibrate_dataset`).
 pub fn calibrate(
     plan: &Plan,
     g: &Generator,
-    dataset_bytes: &[u8],
+    dataset: &Dataset,
+    dataset_sha256: &str,
 ) -> Result<(ReleaseBuild, Report, String)> {
     g.validate()?;
     let joint = g.joint.as_ref().ok_or(
         "production calibration requires actual joint posterior, physical calibration and notification law",
     )?;
-    let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
-    if dataset.format != crate::training_export::FORMAT {
-        return Err("unknown training dataset format".into());
-    }
-    dataset.validate()?;
-    crate::release_calibration::validate_dataset_clock(&dataset)?;
     if dataset.spec.time_origin_ns != g.time_origin_ns {
         return Err("training dataset and generator have different fixed time origins".into());
     }
@@ -4209,9 +4207,9 @@ pub fn calibrate(
     if dataset.spec.schema != g.schema {
         return Err("dataset was not exported with this generator's observation schema".into());
     }
-    let dataset_sha256 = crate::hash(dataset_bytes);
+    let dataset_sha256 = dataset_sha256.to_owned();
     let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
-    let split = split_time(&dataset, g.holdout_fraction)?
+    let split = split_time(dataset, g.holdout_fraction)?
         .ok_or("dataset too short for a train/held-out split")?;
     let mut caveats = vec![
         "own-order queue position and command delays are a finite hypothesis grid around declared priors (the hidden states; the online filter learns b(θ) from own fills, no-fill survival and receipts); the post-fill displacement is a declared prior; none is identified by public data, so the release is diagnostic and admits no new risk".to_string(),

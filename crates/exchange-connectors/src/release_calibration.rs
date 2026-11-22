@@ -848,10 +848,28 @@ pub fn calibrate(
         );
     }
     let dataset: Dataset = serde_json::from_slice(dataset_bytes).map_err(|e| e.to_string())?;
+    calibrate_dataset(plan, &dataset, &crate::hash(dataset_bytes), action_evidence_bytes)
+}
+
+/// [`calibrate`] on a dataset already in memory. `dataset_sha256` is the
+/// hash of its serialized bytes (the dataset's identity in the release);
+/// the caller that assembled the dataset computes it without keeping the
+/// bytes, so a fit holds one copy of the evidence.
+pub fn calibrate_dataset(
+    plan: &Plan,
+    dataset: &Dataset,
+    dataset_sha256: &str,
+    action_evidence_bytes: Option<&[u8]>,
+) -> Result<(ReleaseBuild, CalibrationReport)> {
+    if !plan.paired_qualification.is_empty()
+        && (plan.qualification.is_none() || action_evidence_bytes.is_none() || plan.paired_source_wal.is_none())
+    {
+        return Err("paired calibration requires the own-order plan, evidence export and original WAL cut".into());
+    }
     if dataset.format != crate::training_export::FORMAT {
         return Err("unknown training dataset format".into());
     }
-    validate_dataset_clock(&dataset)?;
+    validate_dataset_clock(dataset)?;
     if let Some(generator) = &plan.generate {
         // `hawkes` is allowed only as the deployment's execution-latency
         // declaration: `release_builder::calibrate` requires it there and
@@ -866,7 +884,7 @@ pub fn calibrate(
             return Err("a generated calibration plan declares no template or fit targets".into());
         }
         let (mut build, mut report, report_sha256) =
-            crate::release_builder::calibrate(plan, generator, dataset_bytes)?;
+            crate::release_builder::calibrate(plan, generator, dataset, dataset_sha256)?;
         // Generated and template builds use the same replay and paired
         // calibration. Component scores alone cannot qualify an action.
         let mut caveats = std::mem::take(&mut report.caveats);
@@ -917,7 +935,7 @@ pub fn calibrate(
             return Err("latency calibration ids must be non-empty and unique".into());
         }
     }
-    let dataset_sha256 = crate::hash(dataset_bytes);
+    let dataset_sha256 = dataset_sha256.to_owned();
     let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
     let mut build = plan
         .template

@@ -472,12 +472,32 @@ fn build(
         latency: vec![],
         observed: None,
     };
-    // Calibration reads the dataset's own bytes (its identity is their
-    // hash): the assembled copy is released before it parses them, so the
-    // fit holds one copy of the evidence beside the window, not two.
-    let bytes = serde_json::to_vec(&dataset).map_err(|e| e.to_string())?;
+    // The dataset's identity is the hash of its serialized bytes. They are
+    // hashed as they are written and never held: the fit keeps one copy of
+    // the evidence beside the window.
+    let dataset_sha256 = {
+        use sha2::Digest;
+        struct Hashing(sha2::Sha256);
+        impl std::io::Write for Hashing {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut hashing = Hashing(sha2::Sha256::new());
+        serde_json::to_writer(&mut hashing, &dataset).map_err(|e| e.to_string())?;
+        format!("{:x}", hashing.0.finalize())
+    };
+    let (request, report) = crate::release_calibration::calibrate_dataset(
+        &plan,
+        &dataset,
+        &dataset_sha256,
+        own_orders,
+    )?;
     drop(dataset);
-    let (request, report) = crate::release_calibration::calibrate(&plan, &bytes, own_orders)?;
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
     let (release, diagnostic_only) = if shadow {
