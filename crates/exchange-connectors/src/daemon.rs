@@ -2571,6 +2571,11 @@ pub(crate) fn run_stoppable(
     };
     let result = (|| -> Result<()> {
         loop {
+            // A pending socket write must not race this turn's facts/control.
+            // A write already past the atomic start boundary remains in flight.
+            if let Some(driver) = &mut driver {
+                driver.invalidate_pending();
+            }
             if runlog.persistence_errors() > 0
                 && !engine
                     .state()

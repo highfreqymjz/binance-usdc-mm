@@ -1817,9 +1817,7 @@ impl Session {
         let (facts, external) = next.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = v["e"].as_str();
         let requires_account_refresh = external > 0
-            // Fully identified managed-order updates are applied through the
-            // same frame and do not require a full account read. A removal
-            // carries no quantities or executions, so recovery must verify it.
+            || !evidence.orders.is_empty()
             || !evidence.removed.is_empty()
             || matches!(
                 event,
