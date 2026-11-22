@@ -512,6 +512,15 @@ pub struct Assembler {
     aggressor_events: [u64; 2],
 }
 
+/// `Assembler::last_accepted`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcceptedRecord {
+    pub exchange_time: Option<f64>,
+    pub trades: [Option<i64>; 2],
+    pub imbalance: Option<f64>,
+    pub ordinal: u64,
+}
+
 pub struct Exporter {
     _dir: tempfile_dir::Dir,
     engine: Engine,
@@ -578,6 +587,38 @@ impl Assembler {
     /// Accepted records with an exchange-timed aggressor trade, buy and sell.
     pub fn aggressor_events(&self) -> [u64; 2] {
         self.aggressor_events
+    }
+    /// The record the last successful push appended to the open sequence,
+    /// as the physical-time fits read it: its exchange event time (model
+    /// clock), the aggressor trades it carries (lots; buy, sell) and the
+    /// depth imbalance if this record observed it. `ordinal` changes when a
+    /// new sequence has started since.
+    pub fn last_accepted(&self) -> Option<AcceptedRecord> {
+        let (sequence, notes) = self.current.as_ref()?;
+        let (record, note) = sequence.received.last().zip(notes.last())?;
+        let imbalance = self
+            .spec
+            .features
+            .iter()
+            .position(|feature| matches!(feature, Feature::DepthImbalance { .. }))
+            .and_then(|index| record.features.get(index).copied().flatten());
+        let trades = note.content.as_ref().map_or([None, None], |content| {
+            [
+                content.trades[0].as_ref().map(|trade| trade.lots),
+                content.trades[1].as_ref().map(|trade| trade.lots),
+            ]
+        });
+        Some(AcceptedRecord {
+            exchange_time: record
+                .receipt
+                .exchange_time_ns
+                .and_then(|at| {
+                    mm_core::joint::belief_qvi::model_time(self.spec.time_origin_ns, at).ok()
+                }),
+            trades,
+            imbalance,
+            ordinal: self.sequences.len() as u64,
+        })
     }
     /// Sequence breaks and notes so far, by reason.
     pub fn breaks(&self) -> &BTreeMap<String, u64> {
