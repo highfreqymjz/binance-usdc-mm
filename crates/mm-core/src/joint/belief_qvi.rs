@@ -602,6 +602,21 @@ fn validate_hawkes(value: &Affine, bindings: &mut HawkesBindings) -> Result<()> 
     Ok(())
 }
 impl Model {
+    /// The Hawkes law of the model's physical rows: the parameter set of
+    /// the first Hawkes term of any observation kernel. The release builder
+    /// puts one physical law in every such row.
+    pub fn physical_hawkes(&self) -> Option<&super::hawkes::Parameters> {
+        self.modes
+            .iter()
+            .flat_map(|mode| &mode.flows)
+            .flat_map(|flow| &flow.observations)
+            .flat_map(|observation| observation.kernel.iter().flatten())
+            .flat_map(|row| &row.nonlinear)
+            .find_map(|term| match term {
+                Nonlinear::HawkesMark { parameters, .. } => Some(&**parameters),
+                _ => None,
+            })
+    }
     /// Holds every distinct observation kernel, and every distinct Hawkes
     /// parameter set inside them, once. A compiled model repeats a few
     /// kernels over thousands of observations; after this they are one

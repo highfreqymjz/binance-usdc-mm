@@ -1,0 +1,209 @@
+//! Statistics of a recorded event stream under a fixed Hawkes law, advanced
+//! one observation at a time.
+//!
+//! For a law with a declared exponential decay basis the memory h is a
+//! finite state, so the point-process likelihood of the stream accumulates
+//! exactly as it arrives: each event adds the log of its channel's
+//! intensity, each covered interval adds each channel's compensator
+//! ∫λ dt. Nothing here re-estimates the law: a change of decay, marks,
+//! covariates or structure has no finite sufficient statistic and needs the
+//! retained events (the calibration), and statistics accumulated under
+//! another law are not carried over (`parameters_sha256`).
+//!
+//! Consumers: the service reports them per model (`model_lifecycle.json`),
+//! where events over compensator per channel is the time-rescaling check of
+//! the installed law on the data since its installation, by channel and by
+//! covered exposure rather than per record.
+use super::hawkes::{Mark, Memory, Parameters};
+use crate::Result;
+use serde::{Deserialize, Serialize};
+
+pub const ONLINE_STATS_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelStats {
+    pub events: u64,
+    /// Σ ln λ_c at this channel's events (left limits).
+    pub log_intensity: f64,
+    /// ∫ λ_c dt over the covered intervals.
+    pub compensator: f64,
+}
+
+/// The serializable state: enough to continue the sums under the same law
+/// after a restart. The memory is not continued across an interruption.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnlineStats {
+    pub version: u32,
+    /// Fingerprint of the law the sums and the memory are under.
+    pub parameters_sha256: String,
+    /// Whose clock `time` is: the event stream's own, never mixed.
+    pub clock: String,
+    /// Model time of the last observation taken, and the journal record it
+    /// came from (0: none yet).
+    pub time: Option<f64>,
+    pub watermark: u64,
+    /// Covered time the compensators integrate over, and the number of
+    /// covered intervals it is made of (each starts from rest).
+    pub exposure_seconds: f64,
+    pub covered_intervals: u64,
+    pub channels: Vec<ChannelStats>,
+    /// Events whose channel had no positive finite intensity (outside the
+    /// law's support): counted, not scored.
+    pub unsupported_events: u64,
+    /// Observations whose time preceded the previous one's: taken at the
+    /// previous time, with no exposure.
+    pub reordered: u64,
+}
+impl OnlineStats {
+    /// Log-likelihood of the covered stream under the law, up to the mark
+    /// probabilities.
+    pub fn log_likelihood(&self) -> f64 {
+        self.channels
+            .iter()
+            .map(|c| c.log_intensity - c.compensator)
+            .sum()
+    }
+}
+
+/// `OnlineStats` with the live memory it is advanced through.
+#[derive(Debug, Clone)]
+pub struct OnlineFilter {
+    pub stats: OnlineStats,
+    memory: Option<Memory>,
+    /// Baseline features in force (constant and covariates); empty until
+    /// the first covariate observation, before which nothing is covered.
+    features: Vec<f64>,
+}
+impl OnlineFilter {
+    pub fn new(parameters: &Parameters, clock: &str) -> Result<Self> {
+        parameters.validate(0.0, 10000)?;
+        Ok(Self {
+            stats: OnlineStats {
+                version: ONLINE_STATS_VERSION,
+                parameters_sha256: super::controller::fingerprint(parameters)?,
+                clock: clock.into(),
+                time: None,
+                watermark: 0,
+                exposure_seconds: 0.0,
+                covered_intervals: 0,
+                channels: vec![ChannelStats::default(); parameters.channels.len()],
+                unsupported_events: 0,
+                reordered: 0,
+            },
+            memory: None,
+            features: Vec::new(),
+        })
+    }
+    /// Continues sums saved under the same law and clock. The memory is not
+    /// restored: the time since is not covered and the next interval starts
+    /// from rest. None when the saved state is of another law, clock or
+    /// version.
+    pub fn resume(parameters: &Parameters, clock: &str, saved: OnlineStats) -> Result<Option<Self>> {
+        let fresh = Self::new(parameters, clock)?;
+        if saved.version != ONLINE_STATS_VERSION
+            || saved.parameters_sha256 != fresh.stats.parameters_sha256
+            || saved.clock != clock
+            || saved.channels.len() != parameters.channels.len()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            stats: saved,
+            ..fresh
+        }))
+    }
+    /// Ends the covered interval: what follows a stream interruption is not
+    /// silence, and the excitation before it is not known to still hold.
+    pub fn interrupt(&mut self) {
+        self.memory = None;
+        self.features.clear();
+    }
+    /// One observation of the stream at model time `time`: the events at
+    /// that instant as (channel, quantity in lots), and the baseline
+    /// covariates if this observation carries them (they hold from after
+    /// its events until the next ones). `watermark` is the journal record
+    /// the observation came from.
+    pub fn observe(
+        &mut self,
+        parameters: &Parameters,
+        time: f64,
+        events: &[(usize, i64)],
+        covariates: Option<&[f64]>,
+        watermark: u64,
+    ) -> Result<()> {
+        if !time.is_finite() {
+            return Err("online statistics: observation time is not finite".into());
+        }
+        self.stats.watermark = self.stats.watermark.max(watermark);
+        if self.features.is_empty() {
+            // Not covered yet: the baseline needs its covariates.
+            if let Some(values) = covariates {
+                let mut features = Vec::with_capacity(1 + values.len());
+                features.push(1.0);
+                features.extend_from_slice(values);
+                // The law decides whether these are its covariates.
+                parameters.baseline(&features)?;
+                self.features = features;
+                self.memory = Some(Memory::empty(parameters, time)?);
+                self.stats.covered_intervals += 1;
+                self.stats.time = Some(time);
+            }
+            return Ok(());
+        }
+        let memory = self
+            .memory
+            .as_mut()
+            .ok_or("online statistics: covered interval without memory")?;
+        if time > memory.time {
+            let n = parameters.channels.len();
+            let mut only = vec![false; n];
+            for channel in 0..n {
+                only[channel] = true;
+                self.stats.channels[channel].compensator +=
+                    memory.integrated_rate_enabled(parameters, &self.features, time, &only)?;
+                only[channel] = false;
+            }
+            self.stats.exposure_seconds += time - memory.time;
+            memory.advance(parameters, time)?;
+            self.stats.time = Some(time);
+        } else if time < memory.time {
+            self.stats.reordered += 1;
+        }
+        if !events.is_empty() {
+            // Every event of this instant reads the left limit.
+            let rates = memory.rates(parameters, &self.features)?;
+            for (channel, _) in events {
+                match rates.get(*channel) {
+                    Some(rate) if rate.is_finite() && *rate > 0.0 => {
+                        self.stats.channels[*channel].events += 1;
+                        self.stats.channels[*channel].log_intensity += rate.ln();
+                    }
+                    Some(_) => self.stats.unsupported_events += 1,
+                    None => return Err("online statistics: unknown event channel".into()),
+                }
+            }
+            for (channel, quantity) in events {
+                if *quantity <= 0 {
+                    return Err("online statistics: event quantity is not positive".into());
+                }
+                memory.excite(
+                    parameters,
+                    *channel,
+                    &Mark {
+                        quantity: *quantity,
+                        offset: 0,
+                    },
+                )?;
+            }
+        }
+        if let Some(values) = covariates {
+            if values.len() + 1 != self.features.len() {
+                return Err("online statistics: covariate dimension changed".into());
+            }
+            self.features[1..].copy_from_slice(values);
+        }
+        Ok(())
+    }
+}

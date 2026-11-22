@@ -285,6 +285,18 @@ pub struct Status {
     /// not started while they cannot suffice (`Lifecycle::fit_possible`).
     #[serde(default)]
     pub window_aggressor_events: [u64; 2],
+    /// The installed model's physical Hawkes law scored on the stream since
+    /// its installation (`joint::online`): per channel the events, Σ ln λ
+    /// and the compensator over covered exchange-clock time. Events over
+    /// compensator near 1 is the law still describing that channel's rate;
+    /// the state is versioned and bound to the law, and a restarted service
+    /// continues it for the same law. A diagnostic of prediction, not a
+    /// decision input. None without an installed model that has such a law.
+    #[serde(default)]
+    pub online_statistics: Option<mm_core::joint::online::OnlineStats>,
+    /// Why the online statistics stopped, if they did.
+    #[serde(default)]
+    pub online_statistics_failure: Option<String>,
     pub fits_started: u64,
     pub fits_failed: u64,
     pub last_fit_failure: Option<String>,
@@ -364,6 +376,8 @@ struct Progress {
     /// Batches read back from the committed journal after a handover lag.
     recovered: u64,
     aggressor_events: [u64; 2],
+    online: Option<mm_core::joint::online::OnlineStats>,
+    online_failure: Option<String>,
 }
 
 enum Report {
@@ -963,6 +977,95 @@ struct Collection {
     refusal: Option<String>,
     collected: u64,
     last_receive_ns: u64,
+    /// The installed model's physical Hawkes law scored on the stream as it
+    /// arrives (`joint::online`): the artifact it belongs to, the filter,
+    /// and the sequence the last observation was in.
+    online: Option<Online>,
+    /// Statistics a previous run of this instance left in its status file,
+    /// continued if the installed model is still the same law.
+    saved_online: Option<mm_core::joint::online::OnlineStats>,
+}
+struct Online {
+    artifact: Arc<mm_core::joint::qvi_runtime::Artifact>,
+    filter: mm_core::joint::online::OnlineFilter,
+    ordinal: Option<u64>,
+    /// The first failure, kept for the status: the filter stops there.
+    failure: Option<String>,
+}
+/// The clock the online statistics are on: the venue's own event time of
+/// the trade and depth messages, as in the physical-time fit.
+const ONLINE_CLOCK: &str = "exchange-event-time";
+impl Collection {
+    /// Scores the record the window has just accepted under the installed
+    /// model's law. A new sequence, a new window generation, a record
+    /// without an exchange time or a change of model ends the covered
+    /// interval; the model's own statistics start with its installation.
+    fn score(&mut self, state: &State, record: crate::training_export::AcceptedRecord, watermark: u64) {
+        let Some(artifact) = &state.continuous else {
+            self.online = None;
+            return;
+        };
+        if !self
+            .online
+            .as_ref()
+            .is_some_and(|online| Arc::ptr_eq(&online.artifact, artifact))
+        {
+            self.online = artifact.model.physical_hawkes().and_then(|law| {
+                let saved = self.saved_online.take();
+                let filter = match saved {
+                    Some(saved) => mm_core::joint::online::OnlineFilter::resume(law, ONLINE_CLOCK, saved)
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let filter = match filter {
+                    Some(filter) => filter,
+                    None => mm_core::joint::online::OnlineFilter::new(law, ONLINE_CLOCK).ok()?,
+                };
+                Some(Online {
+                    artifact: Arc::clone(artifact),
+                    filter,
+                    ordinal: None,
+                    failure: None,
+                })
+            });
+        }
+        let Some(online) = &mut self.online else { return };
+        if online.failure.is_some() {
+            return;
+        }
+        let Some(law) = online.artifact.model.physical_hawkes() else { return };
+        if online.ordinal != Some(record.ordinal) {
+            online.filter.interrupt();
+            online.ordinal = Some(record.ordinal);
+        }
+        let Some(time) = record.exchange_time else {
+            online.filter.interrupt();
+            return;
+        };
+        // Channels by what they consume: a buy aggressor takes the ask.
+        let mut events = Vec::with_capacity(2);
+        for (side, kind) in [
+            (0, mm_core::joint::hawkes::EventKind::ConsumeAsk),
+            (1, mm_core::joint::hawkes::EventKind::ConsumeBid),
+        ] {
+            if let Some(lots) = record.trades[side]
+                && let Some(channel) = law.channels.iter().position(|c| c.kind == kind)
+            {
+                events.push((channel, lots));
+            }
+        }
+        let covariates = record.imbalance.map(|x| [x]);
+        if let Err(reason) = online.filter.observe(
+            law,
+            time,
+            &events,
+            covariates.as_ref().map(|values| values.as_slice()),
+            watermark,
+        ) {
+            online.failure = Some(reason);
+        }
+    }
 }
 impl Collection {
     /// Takes one committed batch, with the Core state it left, into the
@@ -998,6 +1101,7 @@ impl Collection {
         // export (`training_export`): a record's model time is its
         // own receipt, not the later instant the kernel applied it.
         let receive_ns = batch.frame.receive_ns;
+        let mut scored = None;
         if let Some(current) = &mut self.window.current {
             if receive_ns < self.last_receive_ns {
                 current.end("receive_clock_regressed");
@@ -1005,7 +1109,11 @@ impl Collection {
             let before = current.records();
             match current.push(state, batch, batch.apply_ns, raw) {
                 Ok(()) => {
-                    self.collected = self.collected.saturating_add(current.records() - before)
+                    let accepted = current.records() - before;
+                    self.collected = self.collected.saturating_add(accepted);
+                    if accepted > 0 {
+                        scored = current.last_accepted();
+                    }
                 }
                 Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
                     // The generation is full: close it, start the
@@ -1021,7 +1129,16 @@ impl Collection {
                             if let Some(next) = &mut self.window.current {
                                 match next.push(state, batch, batch.apply_ns, raw) {
                                     Ok(()) => {
-                                        self.collected = self.collected.saturating_add(next.records())
+                                        self.collected = self.collected.saturating_add(next.records());
+                                        // A new generation: its ordinals
+                                        // start over, so the covered
+                                        // interval ends here.
+                                        if let Some(online) = &mut self.online {
+                                            online.ordinal = None;
+                                        }
+                                        if next.records() > 0 {
+                                            scored = next.last_accepted();
+                                        }
                                     }
                                     // A single packet larger than a
                                     // whole generation is not a record.
@@ -1037,6 +1154,9 @@ impl Collection {
             }
         }
         self.last_receive_ns = receive_ns;
+        if let Some(record) = scored {
+            self.score(state, record, batch.record_sequence);
+        }
     }
 }
 
@@ -1095,9 +1215,11 @@ fn recover_batches(
     Err(last)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect(
     policy: Policy,
     binding: Binding,
+    saved_online: Option<mm_core::joint::online::OnlineStats>,
     directory: PathBuf,
     core_wal: PathBuf,
     maximum_record_bytes: usize,
@@ -1116,6 +1238,8 @@ fn collect(
         refusal: None,
         collected: 0,
         last_receive_ns: 0,
+        online: None,
+        saved_online,
     };
     // Where the committed journal continues from the last batch seen, and
     // the observation schema a batch rebuilt from it is read under.
@@ -1361,6 +1485,8 @@ fn collect(
                     refusal: c.refusal.clone(),
                     recovered,
                     aggressor_events: c.window.aggressor_events(),
+                    online: c.online.as_ref().map(|online| online.filter.stats.clone()),
+                    online_failure: c.online.as_ref().and_then(|online| online.failure.clone()),
                 }))
                 .is_err()
             {
@@ -1497,12 +1623,18 @@ impl Lifecycle {
         {
             let (policy, binding) = (policy.clone(), binding.clone());
             let directory = directory.clone();
+            // What a previous run of this instance last wrote: continued
+            // only for the same law (`OnlineFilter::resume`).
+            let saved_online = std::fs::read(state_dir.join("model_lifecycle.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok())
+                .and_then(|status| status.online_statistics);
             let core_wal = core_wal.to_path_buf();
             let pending_observations = Arc::clone(&pending_observations);
             std::thread::Builder::new()
                 .name("model-collector".into())
                 .spawn(move || {
-                    collect(policy, binding, directory, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
+                    collect(policy, binding, saved_online, directory, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
                 })
                 .map_err(|e| e.to_string())?;
         }
@@ -1535,6 +1667,8 @@ impl Lifecycle {
                 dropped_batches: 0,
                 recovered_batches: 0,
                 window_aggressor_events: [0; 2],
+                online_statistics: None,
+                online_statistics_failure: None,
                 fits_started: 0,
                 fits_failed: 0,
                 last_fit_failure: None,
@@ -1726,6 +1860,8 @@ impl Lifecycle {
                     self.status.window_breaks = progress.breaks;
                     self.status.recovered_batches = progress.recovered;
                     self.status.window_aggressor_events = progress.aggressor_events;
+                    self.status.online_statistics = progress.online;
+                    self.status.online_statistics_failure = progress.online_failure;
                     // The collector's own refusal (it could not open a
                     // window). Its absence does not clear a fit's refusal.
                     if engine.state().continuous.is_none()

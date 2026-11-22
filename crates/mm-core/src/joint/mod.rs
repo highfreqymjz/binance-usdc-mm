@@ -37,6 +37,7 @@ impl Budget {
 
 pub mod controller;
 pub mod shared;
+pub mod online;
 
 pub mod qvi;
 
