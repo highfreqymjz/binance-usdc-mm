@@ -1911,6 +1911,20 @@ pub enum JointPriceGuard {
         best_ask_axis: usize,
         crosses: bool,
     },
+    /// The resting order whose frozen price is the coordinate `price_axis`
+    /// lies between `lower_ticks` and `upper_ticks` (None: unbounded) price
+    /// levels behind its own side's best quote `best_axis`. An aggressor
+    /// trade reaches such an order only after the market volume resting at
+    /// the better levels: the physical sweep rows of each distance cell carry
+    /// that volume ahead, and exactly one cell's rows are enabled at a state.
+    /// An order at or inside the touch is zero levels behind.
+    OrderBehindTouch {
+        price_axis: usize,
+        best_axis: usize,
+        side: i8,
+        lower_ticks: i64,
+        upper_ticks: Option<i64>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

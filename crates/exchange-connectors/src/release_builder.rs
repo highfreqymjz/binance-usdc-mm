@@ -871,6 +871,18 @@ pub struct Generator {
     pub queue_ahead_lots: Vec<i64>,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
+    /// Market volume (lots, nondecreasing) resting at the price levels
+    /// strictly better than an own order: entry k is the cumulative volume
+    /// of the k+1 levels in front of an order k+1 ticks behind its touch;
+    /// the last entry also stands for every greater distance. An aggressor
+    /// trade fills an order only after this volume and the queue at the
+    /// order's own level, so a quote further from the touch is filled by
+    /// fewer trades. Empty: every order is valued as if at the touch (the
+    /// law of releases built before this field). The service's model
+    /// lifecycle measures it from the committed book at the seed state
+    /// (`depth_ahead_levels`); given by hand it is a declared prior.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depth_ahead_lots: Vec<i64>,
     /// Largest share (0..1) an own order may hold of the book level it
     /// joins inside the supported action domain (§5.3).
     pub maximum_level_share: f64,
@@ -930,6 +942,14 @@ pub struct Generator {
     /// each hypothesis.
     #[serde(default)]
     pub imbalance: (f64, f64, f64),
+    /// Relative standard error of the overall intensity scale of the
+    /// released physical Hawkes law, set by `calibrate` from the fit: for a
+    /// multiplicative scale m of a point-process intensity the Fisher
+    /// information at the fitted law is the expected event count, so
+    /// se(m) = 1/sqrt(training events). It is the estimation error of that
+    /// one direction only; the other parameters' errors are not in it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub intensity_relative_se: f64,
 }
 /// One own-execution parameter hypothesis (see `Generator::hypotheses`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -959,7 +979,20 @@ pub struct ExecutionHypothesis {
     /// declared hypothesis set, not a fitted regime model.
     #[serde(default = "unit_multiplier", skip_serializing_if = "is_unit_multiplier")]
     pub intensity_multiplier: f64,
+    /// Places this hypothesis at so many standard errors of the fitted
+    /// intensity scale: its intensity is further multiplied by
+    /// `exp(k · z · se)`, with the mandate's `z` and the relative standard
+    /// error `se` of the released Hawkes law's overall scale
+    /// (`Generator::intensity_relative_se`, from the fit's own event count).
+    /// The estimation error of the fit then enters the filter and the QVI
+    /// as weight over a grid of laws, instead of a single fitted law being
+    /// treated as exact. 0: the hypothesis sits at the fitted scale.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub intensity_standard_errors: f64,
     pub prior: f64,
+}
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 fn unit_multiplier() -> f64 {
     1.0
@@ -991,6 +1024,7 @@ impl Generator {
                     || !(h.mark_variance_multiplier.is_finite() && h.mark_variance_multiplier > 0.0)
                     || !(h.imbalance_multiplier.is_finite() && h.imbalance_multiplier > 0.0)
                     || !(h.intensity_multiplier.is_finite() && h.intensity_multiplier > 0.0)
+                    || !h.intensity_standard_errors.is_finite()
                     || !(h.prior.is_finite() && h.prior > 0.0)
             })
             || (total - 1.0).abs() > 1e-9
@@ -1031,6 +1065,8 @@ impl Generator {
             || self.queue_ahead_lots.len() != self.levels
             || self.queue_ahead_lots.windows(2).any(|w| w[0] > w[1])
             || self.queue_ahead_lots.iter().any(|a| *a < 0)
+            || self.depth_ahead_lots.iter().any(|a| *a < 0)
+            || self.depth_ahead_lots.windows(2).any(|w| w[0] > w[1])
             || self.edge_points < 2
             || self.memory_points < 2
             || self.imbalance_levels == 0
@@ -1076,6 +1112,22 @@ impl Generator {
             reduce.validate(self)?;
         }
         Ok(())
+    }
+    /// Intensity scale of hypothesis `theta`: its declared regime multiplier
+    /// and its place on the fitted scale's standard-error grid.
+    fn intensity_scale(&self, theta: usize) -> f64 {
+        let h = &self.hypotheses[theta];
+        h.intensity_multiplier
+            * (h.intensity_standard_errors * self.z * self.intensity_relative_se).exp()
+    }
+    /// Whether any hypothesis differs from the others in what public data
+    /// can tell apart (a market law), not only in own-execution priors.
+    fn has_market_hypotheses(&self) -> bool {
+        !self.regime_rates.is_empty()
+            || self
+                .hypotheses
+                .iter()
+                .any(|h| h.intensity_multiplier != 1.0 || h.intensity_standard_errors != 0.0)
     }
     /// Theta is statistical uncertainty only. Command effects live sparsely in branches.
     fn hidden(&self) -> usize {
@@ -2397,6 +2449,49 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                 }
             }
             visit_priorities(&eligible, limit, |priority| {
+                // Distance cells of each eligible order behind its touch
+                // (0, 1, ..., D−1 levels, then D or more): an aggressor
+                // trade reaches an order only after the market volume
+                // resting at the better price levels. One combination of
+                // cells is enabled at any state (`OrderBehindTouch`), and
+                // each carries its own complete partition of the trade size.
+                let cells_per_order = g.depth_ahead_lots.len() + 1;
+                let combinations = u32::try_from(priority.len())
+                    .ok()
+                    .and_then(|orders| cells_per_order.checked_pow(orders))
+                    .filter(|n| *n <= limit)
+                    .ok_or("order distance regions exceed construction capacity")?;
+                for combination in 0..combinations {
+                let mut cells = Vec::with_capacity(priority.len());
+                let mut rest = combination;
+                for _ in priority {
+                    cells.push(rest % cells_per_order);
+                    rest /= cells_per_order;
+                }
+                let depth_ahead = |cell: usize| -> i64 {
+                    cell.checked_sub(1).map_or(0, |i| g.depth_ahead_lots[i])
+                };
+                let mut distance_guard = Vec::new();
+                if cells_per_order > 1 {
+                    for (slot, cell) in priority.iter().zip(&cells) {
+                        let rank = live(mode, side)
+                            .iter()
+                            .position(|(s, _)| s == slot)
+                            .ok_or("sweep order rank absent")?;
+                        let (_, command) = physical_quantity(mode, *slot, &guard)?;
+                        distance_guard.push(
+                            mm_core::joint::belief_qvi::JointPriceGuard::OrderBehindTouch {
+                                price_axis: command
+                                    .map_or(g.price_axis(side, rank), |i| g.command_axis(i)),
+                                best_axis: g.best_price_axis(side),
+                                side,
+                                lower_ticks: *cell as i64,
+                                upper_ticks: (*cell + 1 < cells_per_order)
+                                    .then_some(*cell as i64),
+                            },
+                        );
+                    }
+                }
                 for bin in 0..=g.schema.trade_lots.len() {
                     let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>), Vec<f64>> =
                         BTreeMap::new();
@@ -2420,6 +2515,7 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                             starts.push((
                                 under.queue_ahead_lots[rank]
                                     .checked_add(ahead)
+                                    .and_then(|volume| volume.checked_add(depth_ahead(cells[rank])))
                                     .ok_or("queue volume overflow")?,
                                 quantity,
                             ));
@@ -2529,9 +2625,17 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                         }
                         transition.normalize();
                         let base = format!("{name}:v{bin}");
+                        // Without distance cells the label is the one every
+                        // earlier release of this mandate carries.
                         let label = format!(
                             "{base}:physical:{}",
-                            &fingerprint(&(&guard, &priority, &fills, lower, upper))?[..24]
+                            if cells_per_order > 1 {
+                                fingerprint(&(&guard, &priority, &fills, lower, upper, &cells))?
+                            } else {
+                                fingerprint(&(&guard, &priority, &fills, lower, upper))?
+                            }
+                            .get(..24)
+                            .ok_or("physical label fingerprint too short")?
                         );
                         bounded_push(
                             &mut out,
@@ -2553,12 +2657,13 @@ fn physical_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraf
                                 probabilities,
                                 ioc: None,
                                 amend_cancel: None,
-                                price_guard: vec![],
+                                price_guard: distance_guard.clone(),
                             },
                             limit,
                             "physical sweep outcomes",
                         )?;
                     }
+                }
                 }
                 Ok(())
             })?;
@@ -3052,7 +3157,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                         if event.ioc.is_some() || event.amend_cancel.is_some() {
                             *probability
                         } else {
-                            *probability * g.hypotheses[theta].intensity_multiplier
+                            *probability * g.intensity_scale(theta)
                         },
                     ),
                     fills: fills.clone(),
@@ -3469,14 +3574,12 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 id: theta.id.clone(),
                 // A regime has its own physical law: its intensity scale and
                 // its row of switching rates are part of its identity.
-                parameter_sha256: if theta.intensity_multiplier == 1.0
-                    && g.regime_rates.is_empty()
-                {
+                parameter_sha256: if !g.has_market_hypotheses() {
                     parameter_sha256.clone()
                 } else {
                     fingerprint(&(
                         &parameter_sha256,
-                        theta.intensity_multiplier,
+                        g.intensity_scale(index),
                         g.regime_rates.get(index),
                     ))?
                 },
@@ -3805,7 +3908,10 @@ pub fn joint_seed_from_state(
     // market's state is unknown, and the mandate's prior stands.
     let carried = state.execution_posterior.as_ref().filter(|posterior| {
         request.regime_rates.is_empty()
-            && request.hypotheses.iter().all(|h| h.intensity_multiplier == 1.0)
+            && request
+                .hypotheses
+                .iter()
+                .all(|h| h.intensity_multiplier == 1.0 && h.intensity_standard_errors == 0.0)
             && posterior.probabilities.len() == request.hypotheses.len()
             && posterior
                 .hypotheses
@@ -4116,7 +4222,12 @@ pub fn calibrate(
         "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; every reachable concurrent-order inventory requires an explicit IOC scope, and unidentified private batch laws remain unsupported".to_string(),
         "funding: the finite mandate and disposal window precede next_funding_ns. Stationary disposal waits with exposure at that settlement require a funding continuation".to_string(),
     ];
-    if g.hypotheses.iter().any(|h| h.intensity_multiplier != 1.0) || !g.regime_rates.is_empty() {
+    // A mandate without distance cells keeps the report, and with it the
+    // calibration identity, it had before the field existed.
+    if !g.depth_ahead_lots.is_empty() {
+        caveats.push(format!("quote distance: an order k ticks behind its touch is reached only after {:?} lots of market volume at the better levels (the last entry for every greater distance), on top of the queue at its own level. The volumes are the mandate's (measured from the committed book at the seed state by the model lifecycle, declared otherwise) and are not updated as the book changes inside the model's horizon", g.depth_ahead_lots));
+    }
+    if g.has_market_hypotheses() {
         caveats.push("market regimes: the hypotheses' intensity multipliers scale the pooled fitted Hawkes law and the switching rates q_ij are declared by the mandate; neither is fitted as a regime model. The online filter weighs the regimes by the likelihood of public trades and silence and propagates them with q_ij; the QVI integrates over the same kernel. Whether the declared grid and rates describe the market is scored prequentially, not assumed".to_string());
     }
     // Hawkes of aggressor trades: the generator's one fixed plan, with the
@@ -4509,6 +4620,33 @@ pub fn calibrate(
             .ok_or("joint generation contract missing")?;
         j.delivery.physical_calibration_sha256 = fingerprint(&physical_parameters)?;
         j.physical_hawkes = Some(physical_parameters);
+    }
+    // Estimation error of the released law's intensity scale, for the
+    // hypotheses placed on its standard-error grid.
+    let asks_standard_errors = g
+        .hypotheses
+        .iter()
+        .any(|h| h.intensity_standard_errors != 0.0);
+    match physical_fit.as_ref().map(|fit| fit.train_events) {
+        Some(events) if events > 0 => {
+            physical_generator.intensity_relative_se = 1.0 / (events as f64).sqrt();
+            if asks_standard_errors {
+                caveats.push(format!(
+                    "statistical error of the Hawkes intensity scale: relative standard error {:e} from {events} training events (Fisher information of a multiplicative intensity scale); hypotheses sit at exp(k·z·se) of the fitted scale with z = {}. Only this direction of the fit's uncertainty is represented; the decay, excitation shape, baseline weights and mark law are taken as fitted",
+                    physical_generator.intensity_relative_se, g.z
+                ));
+            }
+        }
+        _ if asks_standard_errors => {
+            return Err("NotIdentified: hypotheses on the fitted intensity scale's standard-error grid need a physical Hawkes law fitted by this calibration; a supplied law has no estimation error here".into());
+        }
+        _ => {}
+    }
+    {
+        let j = physical_generator
+            .joint
+            .as_mut()
+            .ok_or("joint generation contract missing")?;
         let single_phase = j.delivery.hypotheses.iter().all(|h| h.initial.len() == 1);
         match &public_delay {
             Some(d) if single_phase && d.mean_delay_seconds.0 > 0.0 => {
@@ -4536,6 +4674,9 @@ pub fn calibrate(
             ),
         }
     }
+    if joint.physical_hawkes.is_some() {
+        caveats.push("physical-time Hawkes: supplied by the mandate and not fitted here; it has no held-out score in this calibration, so the release carries no market:hawkes qualification (the receive-clock fit in the report is another clock's law and qualifies nothing)".into());
+    }
     if let Some(fit) = &physical_fit
         && let Some(p) = &fit.parameters
     {
@@ -4558,6 +4699,7 @@ pub fn calibrate(
         mean_reverting: mean_reverting.clone(),
         hawkes: Some(hawkes.clone()),
         physical_hawkes: physical_fit.clone(),
+        physical_hawkes_supplied: joint.physical_hawkes.is_some(),
         public_delivery_seconds: public_delay,
         // The generated physical kernel integrates its fitted mark law, not sample means.
         hawkes_marks: vec![],
