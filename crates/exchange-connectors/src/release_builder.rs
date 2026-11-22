@@ -881,6 +881,15 @@ pub struct Generator {
     /// b(θ) from own fills, no-fill survival and receipt times through the
     /// same kernels the QVI values (static parameters, no transitions).
     pub hypotheses: Vec<ExecutionHypothesis>,
+    /// Transition rates between hypotheses (1/s): `regime_rates[i][j]` is
+    /// the rate q_ij of θ_i → θ_j in the joint generator, so the posterior
+    /// can follow a market that changes regime inside the declared support
+    /// instead of converging once and staying. The same rates enter the
+    /// filter's propagation and the QVI's kernel. Empty: static hypotheses.
+    /// Declared by the mandate; a support the market leaves is a model
+    /// rebuild, not a larger rate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regime_rates: Vec<Vec<f64>>,
     /// Cells of the posterior simplex lattice (with more than one
     /// hypothesis).
     pub posterior_cells: usize,
@@ -940,7 +949,25 @@ pub struct ExecutionHypothesis {
     /// diffusion, capturing uncertainty in the imbalance axis that affects
     /// action ordering.
     pub imbalance_multiplier: f64,
+    /// Multiplies the whole aggressor-trade intensity (baseline and
+    /// excitation of every Hawkes channel) under this hypothesis: a market
+    /// activity regime. Unlike the queue and delay multipliers it changes
+    /// the likelihood of public trades and of public silence, so the online
+    /// filter moves its weight on every public event and interval, and the
+    /// QVI integrates fills and exits over the same regime-dependent kernel.
+    /// The fitted Hawkes is the pooled law (multiplier 1); the grid is a
+    /// declared hypothesis set, not a fitted regime model.
+    #[serde(default = "unit_multiplier", skip_serializing_if = "is_unit_multiplier")]
+    pub intensity_multiplier: f64,
     pub prior: f64,
+}
+fn unit_multiplier() -> f64 {
+    1.0
+}
+/// A unit multiplier is not written, so a mandate without regimes keeps the
+/// bytes, and with them the plan and calibration identity, it had before.
+fn is_unit_multiplier(value: &f64) -> bool {
+    *value == 1.0
 }
 impl Generator {
     fn maker_lots(&self) -> impl Iterator<Item = &i64> {
@@ -963,6 +990,7 @@ impl Generator {
                     || !(h.delay_multiplier.is_finite() && h.delay_multiplier > 0.0)
                     || !(h.mark_variance_multiplier.is_finite() && h.mark_variance_multiplier > 0.0)
                     || !(h.imbalance_multiplier.is_finite() && h.imbalance_multiplier > 0.0)
+                    || !(h.intensity_multiplier.is_finite() && h.intensity_multiplier > 0.0)
                     || !(h.prior.is_finite() && h.prior > 0.0)
             })
             || (total - 1.0).abs() > 1e-9
@@ -971,6 +999,19 @@ impl Generator {
             || self.posterior_cells == 0
         {
             return Err("invalid execution hypotheses".into());
+        }
+        if !self.regime_rates.is_empty()
+            && (self.regime_rates.len() != self.hypotheses.len()
+                || self.regime_rates.iter().enumerate().any(|(i, row)| {
+                    row.len() != self.hypotheses.len()
+                        || row[i] != 0.0
+                        || row.iter().any(|q| !q.is_finite() || *q < 0.0)
+                }))
+        {
+            return Err(
+                "invalid regime rates: one nonnegative row per hypothesis with a zero diagonal"
+                    .into(),
+            );
         }
         if self
             .hypotheses
@@ -3004,7 +3045,16 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 .map(|(theta, probability)| LocalPath {
                     source: theta,
                     destination: theta,
-                    weight: scaled(&rate, *probability),
+                    // A Hawkes channel event runs at the regime's own
+                    // intensity; an IOC or amendment outcome has no channel.
+                    weight: scaled(
+                        &rate,
+                        if event.ioc.is_some() || event.amend_cancel.is_some() {
+                            *probability
+                        } else {
+                            *probability * g.hypotheses[theta].intensity_multiplier
+                        },
+                    ),
                     fills: fills.clone(),
                     settled_cash: 0.0,
                 })
@@ -3168,7 +3218,14 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             flows: vec![FlowSpec {
                 scheduled: None,
                 id: FLOW.into(),
-                hidden_rates: zeros(h, d),
+                hidden_rates: if g.regime_rates.is_empty() {
+                    zeros(h, d)
+                } else {
+                    g.regime_rates
+                        .iter()
+                        .map(|row| row.iter().map(|q| constant(*q, d)).collect())
+                        .collect()
+                },
                 hidden_wealth: zeros(h, d),
                 drift,
                 variance,
@@ -3407,14 +3464,27 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         hypotheses: g
             .hypotheses
             .iter()
-            .map(|theta| HiddenHypothesis {
+            .enumerate()
+            .map(|(index, theta)| Ok(HiddenHypothesis {
                 id: theta.id.clone(),
-                parameter_sha256: parameter_sha256.clone(),
+                // A regime has its own physical law: its intensity scale and
+                // its row of switching rates are part of its identity.
+                parameter_sha256: if theta.intensity_multiplier == 1.0
+                    && g.regime_rates.is_empty()
+                {
+                    parameter_sha256.clone()
+                } else {
+                    fingerprint(&(
+                        &parameter_sha256,
+                        theta.intensity_multiplier,
+                        g.regime_rates.get(index),
+                    ))?
+                },
                 memory_basis_sha256: memory_basis_sha256.clone(),
                 memory_axes: vec![g.buy_memory(), g.sell_memory()],
                 support_sha256: support_sha256.clone(),
-            })
-            .collect(),
+            }))
+            .collect::<Result<Vec<_>>>()?,
         action_evidence_summaries: vec![],
         modes: specs,
         risk_budgets: vec![],
@@ -4025,6 +4095,9 @@ pub fn calibrate(
         "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; every reachable concurrent-order inventory requires an explicit IOC scope, and unidentified private batch laws remain unsupported".to_string(),
         "funding: the finite mandate and disposal window precede next_funding_ns. Stationary disposal waits with exposure at that settlement require a funding continuation".to_string(),
     ];
+    if g.hypotheses.iter().any(|h| h.intensity_multiplier != 1.0) || !g.regime_rates.is_empty() {
+        caveats.push("market regimes: the hypotheses' intensity multipliers scale the pooled fitted Hawkes law and the switching rates q_ij are declared by the mandate; neither is fitted as a regime model. The online filter weighs the regimes by the likelihood of public trades and silence and propagates them with q_ij; the QVI integrates over the same kernel. Whether the declared grid and rates describe the market is scored prequentially, not assumed".to_string());
+    }
     // Hawkes of aggressor trades: the generator's one fixed plan, with the
     // deployment latency the release plan declared.
     let declared = plan
