@@ -645,17 +645,18 @@ fn collect(
                     }
                 }
                 // The dataset's clock is the receive time, as in the replayed
-                // export (`training_export`): a record's model time is its
-                // own receipt, not the later instant the kernel applied it.
-                let mut batch = *batch;
-                let _ = now_ns;
+                // export (`training_export`): the assembler dates a record at
+                // its own receipt. The receipt keeps the instant the kernel
+                // applied it, which is what its source coverage is checked
+                // against.
+                let batch = *batch;
                 let receive_ns = batch.frame.receive_ns;
-                batch.apply_ns = receive_ns;
+                let now_ns = now_ns.max(batch.apply_ns);
                 if let Some(current) = &mut window.current {
                     if receive_ns < last_receive_ns {
                         current.end("receive_clock_regressed");
                     }
-                    match current.push(&state, &batch, receive_ns, raw.as_deref()) {
+                    match current.push(&state, &batch, now_ns, raw.as_deref()) {
                         Ok(()) => {}
                         Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
                             // The generation is full: close it and start the
@@ -1107,8 +1108,12 @@ impl Lifecycle {
                     self.status.window_records = progress.records;
                     self.status.window_wire_bytes = progress.wire_bytes;
                     self.status.window_breaks = progress.breaks;
-                    if engine.state().continuous.is_none() {
-                        self.status.refusal = progress.refusal;
+                    // The collector's own refusal (it could not open a
+                    // window). Its absence does not clear a fit's refusal.
+                    if engine.state().continuous.is_none()
+                        && let Some(refusal) = progress.refusal
+                    {
+                        self.status.refusal = Some(refusal);
                     }
                 }
                 Report::FitFailed(reason) => {

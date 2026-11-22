@@ -711,6 +711,7 @@ impl Assembler {
         // dated at its receipt, the dataset's clock. In a replayed export the
         // two are the same instant.
         let clock_ns = batch.apply_ns.max(state.clock_ns);
+        let receive_ns = batch.frame.receive_ns;
         let mut received = delivered(
             state,
             self.spec.time_origin_ns,
@@ -718,11 +719,25 @@ impl Assembler {
             &self.spec.support,
             self.spec.maximum_market_age_ns,
         )?;
-        if clock_ns != batch.apply_ns {
-            received.received_ns = batch.apply_ns;
+        if clock_ns != receive_ns {
+            // Receive stamps of different streams are not ordered with the
+            // order the kernel applied them: a record dated before evidence
+            // already in its state is not a causal sample.
+            if [
+                Some(state.book.receive_ns),
+                state.reference_price.as_ref().map(|r| r.receive_ns),
+                state.official_mark.as_ref().map(|m| m.receive_ns),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|evidence_ns| evidence_ns > receive_ns)
+            {
+                return Err("state evidence received after this record's receipt".into());
+            }
+            received.received_ns = receive_ns;
             received.time = mm_core::joint::belief_qvi::model_time(
                 self.spec.time_origin_ns,
-                batch.apply_ns,
+                receive_ns,
             )?;
         }
         let canonical_values = observed_values(&self.spec.features, state, &received)?;
