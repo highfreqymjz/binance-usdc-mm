@@ -1635,7 +1635,12 @@ impl JointExitPolicy<'_> {
     }
 
     fn finite_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
-        self.with_stationary_state(state, |policy, state| policy.stationary_disposal_value(state))
+        let own_policy = self.artifact.joint.exit.as_ref().is_some_and(|g| std::ptr::eq(g, self.contract))
+            && std::ptr::eq(&self.artifact.joint.law, self.kernel.law)
+            && std::ptr::eq(&self.artifact.model, self.kernel.model)
+            && matches!(self.artifact.validation_cache.get(), Some(Ok(())));
+        let table = own_policy.then_some(self.artifact.disposal_continuation_v1.as_ref()).flatten();
+        self.with_stationary_state(state, |policy, state| policy.stationary_disposal_value(state, table))
     }
 
     fn with_stationary_state<R>(&self, state: &JointPosterior,
@@ -1675,8 +1680,8 @@ impl JointExitPolicy<'_> {
         calculate(&projected_policy, &projected)
     }
 
-    fn stationary_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
-        if let Some(values) = &self.artifact.disposal_continuation_v1
+    fn stationary_disposal_value(&self, state: &JointPosterior, table: Option<&std::collections::BTreeMap<String, Interval>>) -> Result<Option<Interval>> {
+        if let Some(values) = table
             && let Some(canonical) = FiniteJointProof::canonical(&self.kernel, state)?
             && let Some(value) = values.get(&controller::fingerprint(&canonical)?)
         {
