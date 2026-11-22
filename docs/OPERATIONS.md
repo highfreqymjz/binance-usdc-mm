@@ -1,5 +1,10 @@
 # 运行手册：当前入口、发布与验收
 
+## 目标双核心与现行运行器：严格区分
+
+正式目标是 [双核心实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 的 **Trader + 独立常驻无交易权限 Learner**，并保留独立 fenced watchdog。**以下现有 CLI/unit 属于单服务控制学习线程和短命 model-build 进程的过渡实现**；当前没有已验收的独立常驻 Learner 启动器。不要把计划中的未来服务名称当成当前可运行命令，也不要因文档更新改变账户授权。#245/#252 的构建进程和 cgroup 已有码，#246 的落后补读、#254 的在线 Hawkes 固定律统计、#255/#258 的交接优化仍需真实目标机验收。
+
+
 ## 决策、订单与账户的核查顺序
 
 先按 Release、决策序号和 WAL 水位抽取一个时段的全部决策。统计不挂、Keep、撤改、风险拒绝与超时的分母。仅对真实 dispatch 关联生效区间、ACK、Fill、取消或删失。等待预定 Markout 窗口成熟，再核对 Funding、费用、外部资金与退出后的持仓。按时间外样本比较版本并保存回滚身份。各阶段的现有工具与运行边界见下文。
@@ -48,7 +53,7 @@ Shadow 必须配置 runlog，拒绝 private/execution/control socket 和发送�
 
 - 规则、Tick/Step、交易能力、请求限额、服务器时钟和公开行情来自真实官方 WS/REST；保留 source/epoch/实际接收时刻/原始证据/有效期。规则有效期是运维接受策略，不是交易所永久承诺。
 - 获授权账户从 commissionRate、Account/Symbol config、仓位/逐仓保证金/档位、全部适用订单、User Trades、Income/Funding 和私有流取得事实。运行中配置变化、缺口、未知或过期均使受影响新风险失效。
-- Real 首单前实际 Maker 费率必须为零，单向/单资产/ISOLATED/isAutoAddMargin=false、保证金币种、资金和全部权限均核验。公开数据不能给出账户佣金或真实队列位置。
+- **当前代码限制**：Real 新 Maker 路径仍要求已核账户 Maker Fee 恰为零（`qvi_runtime/window.rs` / `status.rs`），不是目标经济原则。目标支持账户实际有符号 Maker 手续费（正/零/返佣）及 Taker Fee，并同一净财富核估值；未有真实账户来源、新鲜度或独立资格时依旧拒绝新增风险，不允许简单删除门禁或使用假费率。其余当前已存在的单向/单资产/ISOLATED/isAutoAddMargin=false 等约束仍须保持当前真实校验，公开数据不能给出账户佣金或完整队列。
 - 凭据只通过受控环境文件/凭据引用，不写代码、Git、日志或 Incident。没有提现/转账权限。examples/binance-shadow.json 仅说明配置结构，不能改开关成为资金委托。
 
 ## 3. 因果观察、学习与固定 M
@@ -105,6 +110,14 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 Real requires `ModelRelease::admit` for every initial or replacement installation. Static mode requires a SHA-bound `model_release_file`. Adaptive mode instead requires the separately approved `mm-real-adaptive-authorization-v1` schema, both `upgrade` and `own_orders`, and releases stored under the instance directory. Core and lifecycle use the same finite absolute `T`, no later than authorization expiry. A missing production qualification leaves model admission closed; a public or Shadow sample is not own-order evidence.
 
 实时 Shadow 和已授权 Real 均从正常运行时已提交的证据学习，继续使用该实例现有的公共/私有证据 WAL、Core WAL 和 runlog。不另外录制行情或创建诊断 WAL。实时验收直接查看该实例的 `model_lifecycle.json` 和 runlog；Shadow 保持零发送，Real 的授权与准入不变。
+
+## 3b. 双进程目标的操作与验收合同（尚无对应独立 Learner CLI）
+
+Trading Core 只能在它本身的账户/资金/风险授权下发送，独占真实 Core WAL、订单 FSM 与后验。Learner 只读已提交 WAL（含 source/epoch/时间及 chain hash）、成熟标签和版本化统计状态，不持有凭据或账户写权限；独立进程通过 cgroup v2 memory.max/cpu.max 限制，不以 nice/affinity 代替内存隔离。Learner 崩溃、OOM、重启、停止或积压时，Trader 必须继续真实核账、已授权撤单与减险；旧模型失效则停止新增风险。
+
+Learner 使用持久已提交 cut 继续统计，WorkerLag 可从仍在位的 WAL 补读，SourceGap 必须结束观测区间，不能伪造沉默。模型候选写内容寻址工件，包含版本、支持域、同 T/g 的价值和风险身份、训练/重过滤 cut；Trader 核对当前实际账户、模型状态、未决订单及完整因果追平后才能 WAL 原子激活。旧提案失效，不重置亏损/仓位/预算；不兼容则拒绝并继续保护。
+
+首次双核验收必须记录冻结 Release SHA、真实行情/账户覆盖、真实 ObservedPrior/ContinuousAssessment/QVI 或明确拒绝、per-decision 计算量、Peak RSS、接收至提案 P99.9、安装/重启延迟、Learner OOM/失联时 Trader 的保护、带后验 checkpoint 的 WAL 全链重放。当前主机证据尚无这一完成记录。Shadow Send=0；真实自身订单采样须另行授权，不可用虚拟 Fill 代替。
 
 ## 4. 离线构建与资格
 
