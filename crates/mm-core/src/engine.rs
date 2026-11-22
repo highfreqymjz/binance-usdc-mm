@@ -6299,6 +6299,53 @@ pub struct CheckpointReport {
     /// Temporary files of interrupted checkpoint writes deleted first.
     pub removed_temporaries: Vec<PathBuf>,
 }
+/// The state of a checkpoint the single writer has begun
+/// (`Engine::checkpoint_begin`), to be encoded and written off it.
+pub struct CheckpointWork {
+    state: State,
+    sequence: u64,
+    hash: [u8; 32],
+    journal: PathBuf,
+    maximum_bytes: Option<u64>,
+    removed_temporaries: Vec<PathBuf>,
+}
+/// A checkpoint file written by `CheckpointWork::write`, for
+/// `Engine::checkpoint_finish`.
+pub struct CheckpointFile {
+    sequence: u64,
+    path: PathBuf,
+    bytes: u64,
+    removed_temporaries: Vec<PathBuf>,
+}
+impl CheckpointWork {
+    /// Encodes the state, verifies that it reads back as itself, and writes
+    /// it durably as the checkpoint of its journal. Touches no kernel state.
+    pub fn write(self) -> Result<CheckpointFile> {
+        self.write_with(&mut |_| Ok(()))
+    }
+    fn write_with(
+        self,
+        step: &mut dyn FnMut(crate::checkpoint::Step) -> Result<()>,
+    ) -> Result<CheckpointFile> {
+        let bytes = crate::checkpoint::encode(&self.state, self.sequence, self.hash)?;
+        if let Some(maximum) = self.maximum_bytes
+            && bytes.len() as u64 > maximum
+        {
+            return Err(format!(
+                "checkpoint of {} bytes exceeds its bound of {} bytes",
+                bytes.len(),
+                maximum
+            ));
+        }
+        let path = crate::checkpoint::write_with(&self.journal, self.sequence, &bytes, step)?;
+        Ok(CheckpointFile {
+            sequence: self.sequence,
+            path,
+            bytes: bytes.len() as u64,
+            removed_temporaries: self.removed_temporaries,
+        })
+    }
+}
 /// How a resume rebuilt the kernel state.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ResumeOrigin {
@@ -7157,29 +7204,68 @@ impl Engine {
         &mut self,
         step: &mut dyn FnMut(crate::checkpoint::Step) -> Result<()>,
     ) -> Result<CheckpointReport> {
-        use crate::checkpoint::{self, Step};
-        let retained = self.checkpoints.map(|p| p.retained);
+        let work = self.checkpoint_begin()?;
+        let written = work.write_with(step);
+        match written {
+            Ok(file) => self.checkpoint_finish_with(file, step),
+            Err(reason) => {
+                self.checkpoint_failed()?;
+                Err(reason)
+            }
+        }
+    }
+    /// The single writer's part of starting a checkpoint: every accepted
+    /// record is made durable and the state at the chain head is taken (a
+    /// structural copy). Encoding and writing it (`CheckpointWork::write`)
+    /// can then run on another thread while the writer goes on; the writer
+    /// completes it with `checkpoint_finish`, or `checkpoint_failed`. One
+    /// checkpoint at a time: the caller begins the next only after it has
+    /// finished or failed this one.
+    pub fn checkpoint_begin(&mut self) -> Result<CheckpointWork> {
         self.journal.commit()?;
         let (next, hash) = self.journal.head();
         // A failed attempt waits one interval before the next.
         self.since = (next, self.journal.appended_bytes());
         let sequence = next.checked_sub(1).ok_or("empty core journal")?;
-        let bytes = checkpoint::encode(&self.state, sequence, hash)?;
-        if let Some(policy) = self.checkpoints
-            && bytes.len() as u64 > policy.maximum_bytes
-        {
-            return Err(format!(
-                "checkpoint of {} bytes exceeds its bound of {} bytes",
-                bytes.len(),
-                policy.maximum_bytes
-            ));
-        }
         // This engine holds the writer lock: no checkpoint of its own is in
         // progress, and an offline writer's temporary file is locked.
-        let removed_temporaries = checkpoint::remove_stale_temporaries(&self.path)?;
-        let written = checkpoint::write_with(&self.path, sequence, &bytes, step);
+        let removed_temporaries = crate::checkpoint::remove_stale_temporaries(&self.path)?;
+        Ok(CheckpointWork {
+            state: self.state.clone(),
+            sequence,
+            hash,
+            journal: self.path.clone(),
+            maximum_bytes: self.checkpoints.map(|policy| policy.maximum_bytes),
+            removed_temporaries,
+        })
+    }
+    /// After `CheckpointWork::write` failed: the bytes of whatever it left
+    /// are accounted for; nothing else changes.
+    pub fn checkpoint_failed(&mut self) -> Result<()> {
+        self.update_companion_bytes()
+    }
+    /// The single writer's part of completing a checkpoint that has been
+    /// written: it becomes a verified checkpoint of this chain, checkpoints
+    /// beyond the retained ones are dropped and the core journal segments
+    /// the oldest retained one covers are archived. Without a checkpoint
+    /// policy nothing is retired.
+    pub fn checkpoint_finish(&mut self, file: CheckpointFile) -> Result<CheckpointReport> {
+        self.checkpoint_finish_with(file, &mut |_| Ok(()))
+    }
+    fn checkpoint_finish_with(
+        &mut self,
+        file: CheckpointFile,
+        step: &mut dyn FnMut(crate::checkpoint::Step) -> Result<()>,
+    ) -> Result<CheckpointReport> {
+        use crate::checkpoint::{self, Step};
+        let CheckpointFile {
+            sequence,
+            path,
+            bytes,
+            removed_temporaries,
+        } = file;
+        let retained = self.checkpoints.map(|p| p.retained);
         self.update_companion_bytes()?;
-        let path = written?;
         self.verified.retain(|v| v.0 != sequence);
         self.verified.push((sequence, path.clone()));
         // Without a policy (a manual call) nothing is retired: only a
@@ -7190,7 +7276,7 @@ impl Engine {
             return Ok(CheckpointReport {
                 sequence,
                 path,
-                bytes: bytes.len() as u64,
+                bytes,
                 removed: Vec::new(),
                 archived: Vec::new(),
                 archive_notes: Vec::new(),
@@ -7219,7 +7305,7 @@ impl Engine {
         Ok(CheckpointReport {
             sequence,
             path,
-            bytes: bytes.len() as u64,
+            bytes,
             removed,
             archived,
             archive_notes,
