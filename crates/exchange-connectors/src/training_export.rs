@@ -114,7 +114,7 @@ pub struct Input {
 pub struct Dataset {
     pub format: String,
     /// Every tapped packet, including gaps and packets excluded from scoring.
-    pub receipt_audit: Vec<ReceiptEvidence>,
+    pub receipt_audit: Vec<Arc<ReceiptEvidence>>,
     /// Original UTF-8 payloads keyed by SHA-256, shared with fit snapshots.
     pub wire_payloads: BTreeMap<String, Arc<str>>,
     pub source_kind: String,
@@ -192,7 +192,7 @@ fn packet_observes(feature: &Feature, frame: &mm_core::input::Frame) -> bool {
 fn feature_sources(
     feature: &Feature,
     state: &mm_core::engine::State,
-    audit: &[ReceiptEvidence],
+    audit: &[Arc<ReceiptEvidence>],
     current: &ReceiptEvidence,
 ) -> Vec<SourceStamp> {
     let source = match feature {
@@ -217,6 +217,7 @@ fn feature_sources(
     // identity from a feature timestamp. Unknown pre-export context stays so.
     audit
         .iter()
+        .map(Arc::as_ref)
         .chain(std::iter::once(current))
         .rev()
         .find(|receipt| receipt.source == source && receipt.receive_ns == received)
@@ -318,8 +319,8 @@ impl Dataset {
                 }
             }
             let key = (
-                receipt.run_id.clone(),
-                receipt.source.clone(),
+                receipt.run_id.as_str(),
+                receipt.source.as_str(),
                 receipt.epoch,
                 receipt.sequence,
             );
@@ -373,8 +374,8 @@ impl Dataset {
                 .chain(sequence.received.iter().map(|r| &r.receipt))
             {
                 let key = (
-                    receipt.run_id.clone(),
-                    receipt.source.clone(),
+                    receipt.run_id.as_str(),
+                    receipt.source.as_str(),
                     receipt.epoch,
                     receipt.sequence,
                 );
@@ -420,8 +421,8 @@ impl Dataset {
                         return Err("training initial feature/source semantics mismatch".into());
                     }
                     let key = (
-                        source.run_id.clone(),
-                        source.source.clone(),
+                        source.run_id.as_str(),
+                        source.source.as_str(),
                         source.epoch,
                         source.sequence,
                     );
@@ -480,7 +481,7 @@ pub struct Assembler {
     annotations: Vec<Vec<Annotation>>,
     signatures: BTreeMap<String, u64>,
     breaks: BTreeMap<String, u64>,
-    receipt_audit: Vec<ReceiptEvidence>,
+    receipt_audit: Vec<Arc<ReceiptEvidence>>,
     wire_payloads: BTreeMap<String, Arc<str>>,
     wire_bytes: usize,
     maximum_wire_bytes: usize,
@@ -669,7 +670,7 @@ impl Assembler {
         if let Err(reason) = self.accept(state, batch, now_ns, &mut receipt) {
             self.end(&reason);
         }
-        self.receipt_audit.push(receipt);
+        self.receipt_audit.push(Arc::new(receipt));
         Ok(())
     }
     /// The session's model-ingestion gates, in its order.
@@ -1146,7 +1147,7 @@ pub fn replay_evidence_wal(
                     if let Some(offset) = offset {
                         for receipt in &mut exporter.assembler.receipt_audit[before..] {
                             if receipt.source == "official/fapi/v1/time" {
-                                receipt.clock_offset_ms = Some(offset);
+                                Arc::make_mut(receipt).clock_offset_ms = Some(offset);
                             }
                         }
                     }
