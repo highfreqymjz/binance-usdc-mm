@@ -18,7 +18,7 @@ use super::hawkes::{Mark, Memory, Parameters};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 1;
+pub const ONLINE_STATS_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +75,9 @@ pub struct OnlineFilter {
     /// Baseline features in force (constant and covariates); empty until
     /// the first covariate observation, before which nothing is covered.
     features: Vec<f64>,
+    /// Predictable rates before the first change at memory.time, shared by tied packets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left_rates: Vec<f64>,
 }
 impl OnlineFilter {
     pub fn new(parameters: &Parameters, clock: &str) -> Result<Self> {
@@ -94,6 +97,7 @@ impl OnlineFilter {
             },
             memory: None,
             features: Vec::new(),
+            left_rates: Vec::new(),
         })
     }
     /// Continues sums saved under the same law and clock. The memory is not
@@ -129,10 +133,14 @@ impl OnlineFilter {
         match &self.memory {
             Some(memory) if stats.time == Some(memory.time) => {
                 memory.validate(law)?;
+                if !self.left_rates.is_empty() && (self.left_rates.len() != law.channels.len()
+                    || self.left_rates.iter().any(|rate| !rate.is_finite() || *rate < 0.0)) {
+                    return Err("invalid saved left-limit rates".into());
+                }
                 if self.features.first() != Some(&1.0) { return Err("invalid online intercept".into()); }
                 law.baseline(&self.features)?;
             }
-            None if self.features.is_empty() => {}
+            None if self.features.is_empty() && self.left_rates.is_empty() => {}
             _ => return Err("inconsistent online checkpoint memory".into()),
         }
         Ok(())
@@ -142,6 +150,7 @@ impl OnlineFilter {
     pub fn interrupt(&mut self) {
         self.memory = None;
         self.features.clear();
+        self.left_rates.clear();
     }
     /// One observation of the stream at model time `time`: the events at
     /// that instant as (channel, quantity in lots), and the baseline
@@ -158,6 +167,13 @@ impl OnlineFilter {
     ) -> Result<()> {
         if !time.is_finite() {
             return Err("online statistics: observation time is not finite".into());
+        }
+        if events.iter().any(|&(channel, lots)| channel >= self.stats.channels.len() || lots <= 0) {
+            return Err("online statistics: invalid event channel or quantity".into());
+        }
+        if let Some(values) = covariates && (values.len() + 1 != parameters.channels.first()
+            .ok_or("online statistics: missing channels")?.weights.len() || values.iter().any(|v| !v.is_finite())) {
+            return Err("online statistics: invalid baseline covariates".into());
         }
         self.stats.watermark = self.stats.watermark.max(watermark);
         if self.features.is_empty() {
@@ -186,15 +202,17 @@ impl OnlineFilter {
             }
             self.stats.exposure_seconds += time - memory.time;
             memory.advance(parameters, time)?;
+            self.left_rates.clear();
             self.stats.time = Some(time);
         } else if time < memory.time {
             self.stats.reordered += 1;
         }
+        if self.left_rates.is_empty() && (!events.is_empty() || covariates.is_some()) {
+            self.left_rates = memory.rates(parameters, &self.features)?;
+        }
         if !events.is_empty() {
-            // Every event of this instant reads the left limit.
-            let rates = memory.rates(parameters, &self.features)?;
             for (channel, _) in events {
-                match rates.get(*channel) {
+                match self.left_rates.get(*channel) {
                     Some(rate) if rate.is_finite() && *rate > 0.0 => {
                         self.stats.channels[*channel].events += 1;
                         self.stats.channels[*channel].log_intensity += rate.ln();
@@ -204,9 +222,6 @@ impl OnlineFilter {
                 }
             }
             for (channel, quantity) in events {
-                if *quantity <= 0 {
-                    return Err("online statistics: event quantity is not positive".into());
-                }
                 memory.excite(
                     parameters,
                     *channel,
@@ -218,9 +233,6 @@ impl OnlineFilter {
             }
         }
         if let Some(values) = covariates {
-            if values.len() + 1 != self.features.len() {
-                return Err("online statistics: covariate dimension changed".into());
-            }
             self.features[1..].copy_from_slice(values);
         }
         Ok(())

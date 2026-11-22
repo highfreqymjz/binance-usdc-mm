@@ -242,7 +242,13 @@ impl LearnerState {
             let installed = state.continuous.as_ref();
             if let Some(artifact) = installed && artifact.identity()?.0 == observed {
                 let law = artifact.model.physical_hawkes_shared().ok_or("missing saved Hawkes law")?;
-                online.filter.validate_checkpoint(law, ONLINE_CLOCK, *cut)?;
+                if online.filter.stats.version == 1 {
+                    // Earlier sums used packet order within exchange-time ties.
+                    online.filter = mm_core::joint::online::OnlineFilter::new(law, ONLINE_CLOCK)?;
+                    online.ordinal = None;
+                } else {
+                    online.filter.validate_checkpoint(law, ONLINE_CLOCK, *cut)?;
+                }
                 online.law = Some(law.clone());
                 online.artifact = Some(Arc::clone(artifact));
                 online.artifact_sha256 = Some(observed);

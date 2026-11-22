@@ -240,8 +240,12 @@ fn public_filter_recovery(p: &Parameters, batches: &[Batch], day: u64, split: u6
         let events: Vec<_> = batch.qty.iter().copied().enumerate().filter(|(_, qty)| *qty > 0).collect();
         let time = (batch.ms + 1 - day) as f64 / 1000.;
         sequence += batch.rows as u64;
-        for current in std::iter::once(&mut filter).chain(restored.iter_mut()) {
-            current.observe(p, time, &events, None, sequence)?;
+        filter.observe(p, time, &events, None, sequence)?;
+        if let Some(current) = restored.as_mut() {
+            // Deliver each side of the same exchange millisecond separately.
+            for event in &events {
+                current.observe(p, time, std::slice::from_ref(event), None, sequence)?;
+            }
         }
     }
     let mut restored = restored.ok_or("no holdout checkpoint")?;
