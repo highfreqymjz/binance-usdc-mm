@@ -329,6 +329,13 @@ pub enum ComputedTerm {
     /// (`qvi::ValueFunction::multi_event_bound`), for V̂, Ŵ and Û alike.
     MultiEventStep,
 }
+/// In a joint release (`Program::compile_release`) the perturbation is not a
+/// release-time re-solve: `fill_rate_relative_se` is the relative standard
+/// error of the fitted intensity scale, the released hypotheses sit at
+/// multiples of `z` standard errors of it, and each decision integrates
+/// over them. `drift_mean_se_ticks` is then empty. The text below describes
+/// the dense diagnostic form.
+///
 /// Parameter-uncertainty re-solves of the statistical error term. Each
 /// direction is one re-solve: every own-fill path weight of the edge wealth
 /// scaled by `1 ± z * fill_rate_relative_se`, and for each listed axis the
@@ -1345,6 +1352,38 @@ impl Program {
         ] {
             match estimate {
                 Estimate::Unknown { unknown } if !unknown.trim().is_empty() => {}
+                // The one term the joint release can state and this compile
+                // can check: the fit's estimation error of the intensity
+                // scale, carried by the program's own hypotheses. They sit
+                // at multiples of z standard errors of the fitted scale, so
+                // every decision's filter weighs and its QVI integrates the
+                // perturbed laws; no single fitted law is treated as exact.
+                // Checked here: a positive z, a relative standard error in
+                // (0, 1), the identity of the fit report it comes from, and
+                // that the released hypotheses really are distinct laws.
+                Estimate::Perturbation { perturbation } if term == "statistical" => {
+                    let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                    let laws: std::collections::BTreeSet<_> = self
+                        .hypotheses
+                        .iter()
+                        .map(|h| h.parameter_sha256.as_str())
+                        .collect();
+                    if !(perturbation.z.is_finite() && perturbation.z > 0.0)
+                        || !(perturbation.fill_rate_relative_se.is_finite()
+                            && perturbation.fill_rate_relative_se > 0.0
+                            && perturbation.fill_rate_relative_se < 1.0)
+                        || !perturbation.drift_mean_se_ticks.is_empty()
+                        || !hex64(&perturbation.evidence_sha256)
+                        || perturbation.description.trim().is_empty()
+                        || self.hypotheses.len() != self.hidden_states
+                        || laws.len() < 2
+                    {
+                        return Err(
+                            "release statistical term: the perturbation is not carried by distinct released hypotheses with a fit identity"
+                                .into(),
+                        );
+                    }
+                }
                 Estimate::Unknown { .. } => {
                     return Err(format!(
                         "release error term {term} is unknown without a stated reason"
