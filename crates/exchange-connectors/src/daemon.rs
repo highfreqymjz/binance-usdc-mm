@@ -33,6 +33,11 @@ fn emit_shadow_evaluations(
     for evaluation in session.take_shadow_evaluations() {
         let mut diagnostic = json!({
             "engine_sequence": evaluation.sequence,
+            "evaluation_kind": "public_shadow_qvi",
+            "input_wal_sequence": evaluation.input_cut.0,
+            "input_wal_chain_sha256": mm_core::journal::hex(&evaluation.input_cut.1),
+            "model_epoch": evaluation.model_epoch,
+            "joint_kernel_version": release.map(|r| &r.joint_kernel_version),
             "evaluated_ns": evaluation.evaluated_ns,
             "decision_elapsed_ns": evaluation.decision_elapsed_ns,
             "decision_work": evaluation.work,
@@ -60,12 +65,14 @@ fn emit_shadow_evaluations(
                 } else {
                     Reason::DecisionShadowFault
                 };
+                diagnostic["outcome"] = json!("refused");
                 runlog.emit(log(event).detail(&reason).diagnostic(diagnostic));
                 continue;
             }
         };
         let release = release.filter(|release| release.artifact_hash == proposal.artifact_hash);
         let decision = proposal.decision;
+        diagnostic["outcome"] = json!("evaluated");
         diagnostic["artifact_hash"] = json!(proposal.artifact_hash);
         diagnostic["joint_kernel_version"] = json!(release.map(|r| &r.joint_kernel_version));
         diagnostic["exit_policy_identity"] = json!(release.and(exit_identity));
@@ -75,6 +82,9 @@ fn emit_shadow_evaluations(
         diagnostic["account_version"] = json!(proposal.account_version);
         diagnostic["expires_ns"] = json!(proposal.expires_ns);
         diagnostic["choice"] = json!(format!("{:?}", decision.choice));
+        diagnostic["information_state"] = json!(decision.state);
+        diagnostic["chosen_executable_lower"] = json!(decision.error_report.chosen_executable_lower);
+        diagnostic["full_horizon_path_risk"] = json!(decision.error_report.full_horizon_path_risk);
         diagnostic["value"] = json!(decision.value);
         diagnostic["continuation_value"] = json!(decision.continuation_value);
         diagnostic["next_review"] = json!(decision.next_review);
@@ -106,7 +116,16 @@ fn emit_shadow_evaluations(
         } else {
             runlog.emit(header.detail("Shadow decision header exceeds the diagnostic limit")
                 .value("evaluated_ns", evaluation.evaluated_ns)
-                .value("diagnostic_oversize", 1));
+                .diagnostic(json!({
+                    "diagnostic_oversize": true,
+                    "input_wal_sequence": evaluation.input_cut.0,
+                    "input_wal_chain_sha256": mm_core::journal::hex(&evaluation.input_cut.1),
+                    "model_epoch": evaluation.model_epoch,
+                    "joint_solution_hash": proposal.joint_solution_hash,
+                    "information_sequence": proposal.information_sequence,
+                    "decision_elapsed_ns": evaluation.decision_elapsed_ns,
+                    "send_authorized": false,
+                })));
         }
         for (kind, rows) in details {
             for (index, row) in rows.into_iter().enumerate() {
@@ -1487,6 +1506,21 @@ impl ConfigFile {
         }
         Ok(())
     }
+    /// Enforce the same public-only boundary in preflight and at startup.
+    pub fn validate_shadow_fence(&self) -> Result<()> {
+        if self.private || self.execution.is_some() || self.control_socket.is_some() {
+            return Err("Decision Shadow requires private=false and no execution or control socket".into());
+        }
+        for caps in [&self.core.contract.capabilities, &self.binding.contract.capabilities] {
+            if caps.post_only || caps.cancel || caps.amend_loses_priority || caps.reduce_only_limit || caps.reduce_only_market {
+                return Err("Decision Shadow requires disabled transport capabilities".into());
+            }
+        }
+        if self.runlog.is_none() {
+            return Err("Decision Shadow requires a runlog".into());
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
         if let Some(storage) = &self.storage_budget {
@@ -1871,15 +1905,8 @@ pub(crate) fn run_stoppable(
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
-    if decision_shadow
-        && (config.private || config.execution.is_some() || config.control_socket.is_some())
-    {
-        return Err(
-            "Decision Shadow requires private=false and no execution or control socket".into(),
-        );
-    }
-    if decision_shadow && config.runlog.is_none() {
-        return Err("Shadow requires a runlog: it is the only candidate/model trace".into());
+    if decision_shadow {
+        config.validate_shadow_fence()?;
     }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
@@ -2544,11 +2571,6 @@ pub(crate) fn run_stoppable(
     };
     let result = (|| -> Result<()> {
         loop {
-            // A pending socket write must not race this turn's facts/control.
-            // A write already past the atomic start boundary remains in flight.
-            if let Some(driver) = &mut driver {
-                driver.invalidate_pending();
-            }
             if runlog.persistence_errors() > 0
                 && !engine
                     .state()

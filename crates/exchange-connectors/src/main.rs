@@ -301,6 +301,9 @@ enum Mode {
     /// lifecycle state. With a ModelRelease it logs no-send QVI candidates;
     /// without one it collects read-only and reports ModelUnavailable.
     Shadow {
+        /// Validate the exact service configuration and no-send boundary, then exit.
+        #[arg(long, conflicts_with_all = ["resume", "seconds"])]
+        validate_only: bool,
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -1239,6 +1242,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(&mut std::io::stdout().lock(), &outcome)
         }
         Mode::Shadow {
+            validate_only,
             config,
             resume,
             tail_policy,
@@ -1253,6 +1257,18 @@ fn run_cli(cli: Cli) -> Result<()> {
                 || config.binding.contract.identity.instrument != cli.symbol
             {
                 return Err("service CLI/config identity mismatch".into());
+            }
+            if *validate_only {
+                config.validate()?;
+                config.validate_shadow_fence()?;
+                return write_json(&mut std::io::stdout().lock(), &serde_json::json!({
+                    "validated": true,
+                    "config_sha256": exchange_connectors::watchdog::configuration_hash(&config)?,
+                    "instrument": config.binding.contract.identity.instrument,
+                    "model_lifecycle_configured": config.model_lifecycle.is_some(),
+                    "supplied_release": config.model_release.as_ref().map(|release| &release.artifact_hash),
+                    "transport_enabled": false,
+                }));
             }
             let report = exchange_connectors::daemon::run_shadow(
                 config,
