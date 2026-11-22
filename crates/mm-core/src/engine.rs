@@ -272,6 +272,7 @@ pub enum Event {
     HistoricalPublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
     ReplaceObservedModel {
+        #[serde(with = "crate::joint::qvi_runtime::wire::boxed")]
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
         initial: Box<crate::joint::qvi::State>,
         received: Box<Delivered>,
@@ -401,6 +402,7 @@ pub enum Event {
         reason: String,
     },
     InstallContinuous {
+        #[serde(with = "crate::joint::qvi_runtime::wire::boxed")]
         artifact: Box<crate::joint::qvi_runtime::Artifact>,
         risk_resources: Vec<f64>,
     },
@@ -832,7 +834,7 @@ pub struct State {
     pub health: Option<AccountHealth>,
     #[serde(deserialize_with = "required_option")]
     pub system_health: Option<crate::health::SystemHealth>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(with = "crate::joint::qvi_runtime::wire::shared_option")]
     pub continuous: Option<Arc<crate::joint::qvi_runtime::Artifact>>,
     #[serde(deserialize_with = "required_option")]
     pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
