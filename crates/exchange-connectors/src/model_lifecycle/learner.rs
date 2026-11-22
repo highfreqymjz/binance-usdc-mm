@@ -394,14 +394,31 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     }
     let mut answered = read::<Answer>(&directory.join(RESPONSE))?.map(|a| a.request);
     let mut scorer = scoring::Scorer::open(directory)?;
+    let mut fit: Option<(String, std::thread::JoinHandle<Result<BuildOutcome>>)> = None;
     let mut saved_at = Instant::now();
     let index = crate::daemon::state_dir(config).join("learning");
     loop {
+        if fit.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
+            let (id, handle) = fit.take().expect("finished fit");
+            let outcome = handle
+                .join()
+                .unwrap_or_else(|_| Err("learner fit panicked".into()));
+            publish(
+                &directory.join(RESPONSE),
+                &Answer {
+                    request: id.clone(),
+                    outcome,
+                },
+            )?;
+            answered = Some(id);
+            current.save(directory, policy, &contract)?;
+            saved_at = Instant::now();
+        }
         let request = read::<Request>(&trader.join(REQUEST))?.filter(|r| r.contract == contract);
         let request = request
             .map(|r| mm_core::joint::controller::fingerprint(&r).map(|id| (id, r)))
             .transpose()?
-            .filter(|(id, _)| Some(id) != answered.as_ref());
+            .filter(|(id, _)| fit.is_none() && Some(id) != answered.as_ref());
         let target = match &request {
             Some((_, r)) => Some(r.cut.clone()),
             None => PendingIndex::published_cut(&index)?,
@@ -420,54 +437,74 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 current.advance(config, policy, &cut)?;
             }
             if let Some((id, req)) = request {
-                let outcome = (|| {
+                let launched = (|| {
                     let (sequence, hash, state) =
-                        current.position.as_ref().ok_or("learner WAL unavailable")?;
-                    if *sequence != cut.sequence
-                        || mm_core::journal::hex(hash) != cut.chain_hash
+                        current.position.clone().ok_or("learner WAL unavailable")?;
+                    if sequence != cut.sequence
+                        || mm_core::journal::hex(&hash) != cut.chain_hash
                         || state.model_epoch != req.epoch
                     {
                         return Err(
                             "learner cannot fit the requested historical cut or model epoch".into(),
                         );
                     }
+                    // On restart this request is replayed from its original input.
+                    current.save(directory, policy, &contract)?;
                     current.collection.window.rotate(
                         "fit_cut",
                         policy.window_wire_bytes,
                         policy.window_wire_bytes.saturating_mul(2),
                         policy.receipt_capacity().saturating_mul(2),
                     )?;
-                    let c = fit_window(
+                    let own = own_evidence_at(
                         policy,
                         &config.binding,
-                        state,
-                        current.collection.window.closed.clone(),
-                        req.upgrade,
                         &config.core_wal,
                         config.maximum_record_bytes,
-                        (*sequence, *hash),
+                        (sequence, hash),
                         &mut current.own_progress,
-                        req.shadow,
-                        directory,
                     )?;
-                    Ok(BuildOutcome {
-                        staged: c.staged,
-                        artifact_hash: c.release.artifact_hash.clone(),
-                        calibration_version: c.calibration_version,
-                        dataset_sha256: c.dataset_sha256,
-                    })
+                    let generations = current.collection.window.closed.clone();
+                    let (policy, binding, directory) =
+                        (policy.clone(), config.binding.clone(), directory.clone());
+                    std::thread::Builder::new()
+                        .name("learner-fit".into())
+                        .spawn(move || {
+                            lower_priority();
+                            let c = fit_frozen_window(
+                                &policy,
+                                &binding,
+                                &state,
+                                generations,
+                                req.upgrade,
+                                own,
+                                req.shadow,
+                                &directory,
+                            )?;
+                            Ok(BuildOutcome {
+                                staged: c.staged,
+                                artifact_hash: c.release.artifact_hash.clone(),
+                                calibration_version: c.calibration_version,
+                                dataset_sha256: c.dataset_sha256,
+                            })
+                        })
+                        .map_err(|e| e.to_string())
                 })();
-                current.save(directory, policy, &contract)?;
-                publish(
-                    &directory.join(RESPONSE),
-                    &Answer {
-                        request: id.clone(),
-                        outcome,
-                    },
-                )?;
-                answered = Some(id);
+                match launched {
+                    Ok(handle) => fit = Some((id, handle)),
+                    Err(reason) => {
+                        publish(
+                            &directory.join(RESPONSE),
+                            &Answer {
+                                request: id.clone(),
+                                outcome: Err(reason),
+                            },
+                        )?;
+                        answered = Some(id);
+                    }
+                }
                 saved_at = Instant::now();
-            } else if newer && saved_at.elapsed() >= poll {
+            } else if fit.is_none() && newer && saved_at.elapsed() >= poll {
                 current.save(directory, policy, &contract)?;
                 saved_at = Instant::now();
             }

@@ -841,34 +841,13 @@ fn fit_window(policy: &Policy, binding: &Binding, state: &State, generations: Ve
     upgrade: bool, core_wal: &Path, maximum_record_bytes: usize, cut: (u64, [u8; 32]),
     own_progress: &mut crate::action_evidence::ExportProgress, shadow: bool, directory: &Path,
 ) -> Result<Candidate> {
-    let mut g = generator(policy, binding, state)?;
-    let spec = g.spec()?;
-    let dataset = window_dataset(
-        &generations,
-        &binding.contract.identity.instrument,
-        (spec.prior_time, spec.initial),
-    )?;
-    drop(generations);
-    if mm_core::joint::controller::fingerprint(&dataset.spec.features)?
-        != mm_core::joint::controller::fingerprint(&g.features())?
-    {
-        return Err("evidence window was collected under other features".into());
-    }
-    // A rebuild of a misfit model estimates
-    // the regime rates from the window,
-    // inside the mandate's bounds, starting
-    // at the installed ones. A first model
-    // uses the mandate's rates as declared.
-    if upgrade {
-        let artifact = state.continuous.as_ref()
-            .ok_or("a model rebuild requires an installed model")?;
-        if let Some((current, bounds)) =
-            installed_regime_rates(policy, &artifact.model)?
-        {
-            g.regime_rates = current;
-            g.regime_rate_bounds = bounds;
-        }
-    }
+    let own_orders = own_evidence_at(policy, binding, core_wal, maximum_record_bytes, cut, own_progress)?;
+    fit_frozen_window(policy, binding, state, generations, upgrade, own_orders, shadow, directory)
+}
+
+fn own_evidence_at(policy: &Policy, binding: &Binding, core_wal: &Path, maximum_record_bytes: usize,
+    cut: (u64, [u8; 32]), own_progress: &mut crate::action_evidence::ExportProgress,
+) -> Result<Option<crate::action_evidence::Dataset>> {
     // Own-order evidence through the same
     // journal cut as the seed state,
     // continued from where the previous
@@ -906,6 +885,40 @@ fn fit_window(policy: &Policy, binding: &Binding, state: &State, generations: Ve
         }
         None => None,
     };
+    Ok(own_orders)
+}
+
+fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generations: Vec<Arc<Assembler>>,
+    upgrade: bool, own_orders: Option<crate::action_evidence::Dataset>, shadow: bool, directory: &Path,
+) -> Result<Candidate> {
+    let mut g = generator(policy, binding, state)?;
+    let spec = g.spec()?;
+    let dataset = window_dataset(
+        &generations,
+        &binding.contract.identity.instrument,
+        (spec.prior_time, spec.initial),
+    )?;
+    drop(generations);
+    if mm_core::joint::controller::fingerprint(&dataset.spec.features)?
+        != mm_core::joint::controller::fingerprint(&g.features())?
+    {
+        return Err("evidence window was collected under other features".into());
+    }
+    // A rebuild of a misfit model estimates
+    // the regime rates from the window,
+    // inside the mandate's bounds, starting
+    // at the installed ones. A first model
+    // uses the mandate's rates as declared.
+    if upgrade {
+        let artifact = state.continuous.as_ref()
+            .ok_or("a model rebuild requires an installed model")?;
+        if let Some((current, bounds)) =
+            installed_regime_rates(policy, &artifact.model)?
+        {
+            g.regime_rates = current;
+            g.regime_rate_bounds = bounds;
+        }
+    }
     // The window is checked and identified
     // here, once; the build process gets
     // it without the raw payloads.
