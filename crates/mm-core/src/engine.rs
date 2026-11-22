@@ -731,6 +731,8 @@ pub struct FilteredSources {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionPosterior {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_coordinates: Vec<String>,
     pub artifact_sha256: String,
     /// Hypothesis ids, in the model's order.
     pub hypotheses: Vec<String>,
@@ -4713,18 +4715,21 @@ impl State {
                 self.retired_resources = Some(self.continuous_resources.clone());
                 // The frozen posterior is evidence about the hypotheses even
                 // though it can no longer be propagated: its marginal over
-                // them outlives the epoch. A posterior that cannot be read
-                // carries nothing forward.
+                // them outlives the epoch. With no newly formed joint posterior,
+                // the previous execution marginal remains the latest evidence.
                 if let (Some(artifact), Some(retained)) =
                     (&self.continuous, &self.retained_continuous)
                     && let Some(joint) = &retained.joint
-                    && let Ok(probabilities) = hypothesis_marginal(
+                {
+                    let probabilities = hypothesis_marginal(
                         joint,
                         artifact.model.hypotheses.len(),
-                    )
-                {
+                    )?;
                     self.execution_posterior = Some(ExecutionPosterior {
                         artifact_sha256: retained.artifact_sha256.clone(),
+                        execution_coordinates: artifact.model.hypotheses.iter()
+                            .map(|h| h.execution_coordinate_sha256.clone())
+                            .collect::<Option<Vec<_>>>().unwrap_or_default(),
                         hypotheses: artifact
                             .model
                             .hypotheses

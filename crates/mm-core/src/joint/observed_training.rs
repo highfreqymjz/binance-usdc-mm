@@ -53,7 +53,7 @@ pub struct ReceiptEvidence {
     pub public: Option<crate::input::PublicObservation>,
     /// Source cursors are observations about coverage, never proof that an
     /// absent source was covered. Missing source keys remain unknown.
-    pub public_coverage: std::collections::BTreeMap<String, CoverageEvidence>,
+    pub public_coverage: std::sync::Arc<std::collections::BTreeMap<String, CoverageEvidence>>,
     #[serde(deserialize_with = "required_option")]
     pub causal_gap: Option<String>,
     #[serde(deserialize_with = "required_option")]

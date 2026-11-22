@@ -46,7 +46,11 @@ use mm_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
 };
 
 /// Batches waiting for the collector. Each holds a Core state whose large
@@ -233,6 +237,10 @@ pub enum Phase {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub phase: Phase,
+    /// Declared fit resolution, scoped to this mandate and absolute horizon.
+    pub latency_assumption_seconds: f64,
+    pub latency_assumption_expires_ns: u64,
+    pub latency_source: String,
     /// Model epochs installed on this journal (Core `model_epoch`).
     pub epoch: u64,
     pub artifact_hash: Option<String>,
@@ -240,11 +248,14 @@ pub struct Status {
     /// Core sequence of the state the installed model was seeded from.
     pub evidence_watermark: Option<u64>,
     pub window_records: u64,
+    #[serde(default)]
+    pub collected_records: u64,
     pub window_wire_bytes: u64,
     /// Batches the collector could not take (its queue was full).
     pub dropped_batches: u64,
     pub fits_started: u64,
     pub fits_failed: u64,
+    pub last_fit_failure: Option<String>,
     pub fit_running: bool,
     /// Why there is no usable model now, in the builder's or kernel's words.
     pub refusal: Option<String>,
@@ -280,14 +291,13 @@ enum Item {
     Batch {
         batch: Box<TappedBatch>,
         raw: Option<Vec<u8>>,
-        state: Box<State>,
-        now_ns: u64,
+
     },
     /// The service could not hand over one or more batches.
     Break(&'static str),
     /// Build a candidate at this state from the window; with the durable
     /// journal cut the state belongs to, for the own-order evidence export.
-    Fit(Box<State>, (u64, [u8; 32])),
+    Fit(Box<State>, (u64, [u8; 32]), Option<usize>),
     /// Continue a candidate's historical refilter: through a journal cut
     /// (read-only, from the Core WAL) or over records the writer retained.
     Score(Box<ScoreJob>),
@@ -301,6 +311,7 @@ struct ScoreJob {
 }
 
 struct Progress {
+    collected: u64,
     records: u64,
     wire_bytes: u64,
     refusal: Option<String>,
@@ -308,7 +319,11 @@ struct Progress {
 
 enum Report {
     Progress(Progress),
-    Candidate(Box<Candidate>),
+    Candidate {
+        candidate: Box<Candidate>,
+        /// In-place fits may only feed the prospective upgrade for this epoch.
+        upgrade_epoch: Option<u64>,
+    },
     FitFailed(String),
     Scored(Box<mm_core::engine::Refilter>),
     ScoreFailed(String),
@@ -466,15 +481,13 @@ fn build(
         latency: vec![],
         observed: None,
     };
-    let bytes = serde_json::to_vec(dataset).map_err(|e| e.to_string())?;
-    let (request, report) = crate::release_calibration::calibrate(&plan, &bytes, own_orders)?;
+    let (request, report) = crate::release_calibration::calibrate_live_window(&plan, dataset, own_orders)?;
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
     let (release, diagnostic_only) = if shadow {
-        match request.clone().build() {
-            Ok(release) => (release, false),
-            Err(_) => (request.build_diagnostic()?, true),
-        }
+        let release = request.build_diagnostic()?;
+        let diagnostic_only = release.admit().is_err();
+        (release, diagnostic_only)
     } else {
         (request.build()?, false)
     };
@@ -518,7 +531,7 @@ impl Window {
         let caveats = || {
             vec![
                 "live public window of this service's own committed batches; not verified against a live venue as an order outcome".into(),
-                "model clock is exact integer apply time minus the fixed spec.time_origin_ns, converted to relative seconds".into(),
+                "model clock is integer receipt time minus the fixed spec.time_origin_ns; freshness and coverage are checked at application time".into(),
                 "every record is conditioned on the release's initial flow; own-order flows need the Core WAL's decisions".into(),
             ]
         };
@@ -577,6 +590,54 @@ fn lower_priority() {
     }
 }
 
+/// Coordinate pattern search on the installed generator. The mandate's
+/// positive edges and rates are the permitted support and upper bounds.
+/// Only the ordinary prospective joint-likelihood comparison can install
+/// a trial. Factor two is the numerical search step, not a fitted rate.
+fn propose_regime_rates(
+    policy: &Policy,
+    model: &mm_core::joint::belief_qvi::Model,
+    trial: usize,
+) -> Result<Option<Vec<Vec<f64>>>> {
+    let Some(bounds) = policy.mandate.get("regime_rates") else { return Ok(None) };
+    let bounds: Vec<Vec<f64>> = serde_json::from_value(bounds.clone()).map_err(|e| e.to_string())?;
+    if bounds.is_empty() { return Ok(None); }
+    let mut flows = model.modes.iter().flat_map(|mode| &mode.flows);
+    let first = flows.next().ok_or("installed regime generator has no flow")?;
+    let mut rates = Vec::new();
+    for (i, row) in first.hidden_rates.iter().enumerate() {
+        let mut values = Vec::new();
+        for (j, field) in row.iter().enumerate() {
+            let upper = bounds.get(i).and_then(|r| r.get(j)).ok_or("incompatible regime support")?;
+            if !field.nonlinear.is_empty() || field.coefficients.iter().any(|&v| v != 0.0)
+                || !(0.0..=*upper).contains(&field.intercept) {
+                return Err("installed regime rate outside declared constant-rate support".into());
+            }
+            values.push(field.intercept);
+        }
+        rates.push(values);
+    }
+    if rates.len() != bounds.len() || rates.iter().zip(&bounds).any(|(a,b)| a.len()!=b.len()) {
+        return Err("regime support dimension changed".into());
+    }
+    // A single generator is copied across modes by the release builder.
+    let source = mm_core::joint::controller::fingerprint(&first.hidden_rates)?;
+    for flow in flows {
+        if mm_core::joint::controller::fingerprint(&flow.hidden_rates)? != source {
+            return Err("installed regime rates differ between flows".into());
+        }
+    }
+    let edges: Vec<_> = rates.iter().enumerate().flat_map(|(i,row)| row.iter().enumerate()
+        .filter(move |(j,q)| *j != i && **q > 0.0).map(move |(j,_)| (i,j))).collect();
+    if edges.is_empty() { return Ok(None); }
+    let (i,j) = edges[trial % edges.len()];
+    let old = rates[i][j];
+    rates[i][j] = if (trial / edges.len()) % 2 == 0 || old >= bounds[i][j] {
+        (old * 0.5).max(f64::MIN_POSITIVE).min(old)
+    } else { (old * 2.0).min(bounds[i][j]) };
+    Ok(Some(rates))
+}
+
 fn collect(
     policy: Policy,
     binding: Binding,
@@ -585,6 +646,7 @@ fn collect(
     shadow: bool,
     items: Receiver<Item>,
     reports: std::sync::mpsc::Sender<Report>,
+    pending_observations: Arc<AtomicUsize>,
 ) {
     lower_priority();
     let symbol = binding.contract.identity.instrument.clone();
@@ -595,9 +657,13 @@ fn collect(
     let mut refusal: Option<String> = None;
     let mut fit: Option<std::thread::JoinHandle<()>> = None;
     let mut since_report = 0u64;
+    let mut collected = 0u64;
     let mut reported: Option<String> = None;
     let mut last_receive_ns = 0u64;
     for item in items {
+        if matches!(item, Item::Batch { .. } | Item::Break(_)) {
+            pending_observations.fetch_sub(1, Ordering::Relaxed);
+        }
         match item {
             Item::Break(reason) => {
                 if let Some(current) = &mut window.current {
@@ -607,9 +673,8 @@ fn collect(
             Item::Batch {
                 batch,
                 raw,
-                state,
-                now_ns,
             } => {
+                let state = &batch.applied_state;
                 if window.current.is_none() {
                     // The window's observation contract is the mandate's;
                     // its prior is provisional until a fit names the seed.
@@ -627,16 +692,14 @@ fn collect(
                 // The dataset's clock is the receive time, as in the replayed
                 // export (`training_export`): a record's model time is its
                 // own receipt, not the later instant the kernel applied it.
-                let mut batch = *batch;
-                let _ = now_ns;
                 let receive_ns = batch.frame.receive_ns;
-                batch.apply_ns = receive_ns;
                 if let Some(current) = &mut window.current {
                     if receive_ns < last_receive_ns {
                         current.end("receive_clock_regressed");
                     }
-                    match current.push(&state, &batch, receive_ns, raw.as_deref()) {
-                        Ok(()) => {}
+                    let before = current.records();
+                    match current.push(state, &batch, batch.apply_ns, raw.as_deref()) {
+                        Ok(()) => collected = collected.saturating_add(current.records() - before),
                         Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
                             // The generation is full: close it and start the
                             // next under the same observation contract.
@@ -701,7 +764,7 @@ fn collect(
                     }
                 }
             }
-            Item::Fit(state, cut) => {
+            Item::Fit(state, cut, rate_trial) => {
                 if fit.as_ref().is_some_and(|handle| !handle.is_finished()) {
                     let _ = reports.send(Report::FitFailed("a fit is already running".into()));
                     continue;
@@ -720,7 +783,7 @@ fn collect(
                     Err(reason) => {
                         let _ = reports.send(Report::FitFailed(reason));
                     }
-                    Ok((g, dataset)) => {
+                    Ok((mut g, dataset)) => {
                         let (policy, sender) = (policy.clone(), reports.clone());
                         let (core_wal, maximum_record_bytes) = (core_wal.clone(), maximum_record_bytes);
                         let spawned = std::thread::Builder::new()
@@ -729,6 +792,15 @@ fn collect(
                                 lower_priority();
                                 let result = std::panic::catch_unwind(
                                     std::panic::AssertUnwindSafe(|| {
+                                        if let Some(trial) = rate_trial {
+                                            let artifact = state.continuous.as_ref()
+                                                .ok_or("regime trial requires an installed model")?;
+                                            if let Some(rates) = propose_regime_rates(
+                                                &policy, &artifact.model, trial,
+                                            )? {
+                                                g.regime_rates = rates;
+                                            }
+                                        }
                                         // Own-order evidence through the same
                                         // journal cut as the seed state. An
                                         // instance that has sent nothing has
@@ -768,7 +840,10 @@ fn collect(
                                 )
                                 .unwrap_or_else(|_| Err("model fit panicked".into()));
                                 let _ = sender.send(match result {
-                                    Ok(candidate) => Report::Candidate(Box::new(candidate)),
+                                    Ok(candidate) => Report::Candidate {
+                                        candidate: Box::new(candidate),
+                                        upgrade_epoch: rate_trial.map(|_| state.model_epoch),
+                                    },
                                     Err(reason) => Report::FitFailed(reason),
                                 });
                             });
@@ -787,6 +862,7 @@ fn collect(
             reported = refusal.clone();
             if reports
                 .send(Report::Progress(Progress {
+                    collected,
                     records: window.records(),
                     wire_bytes: window.wire_bytes(),
                     refusal: refusal.clone(),
@@ -833,12 +909,15 @@ pub struct Lifecycle {
     upgrade: Upgrade,
     shadow: bool,
     items: SyncSender<Item>,
+    pending_observations: Arc<AtomicUsize>,
     reports: Receiver<Report>,
     status: Status,
     written: Option<Status>,
+    scored: Option<mm_core::engine::Refilter>,
     candidate: Option<Candidate>,
-    /// Window records at the last fit request.
+    /// Lifetime accepted records at the last fit request, independent of window rotation.
     fit_records: u64,
+    rate_trial: usize,
     /// A batch could not be handed over since the last one that could.
     broken: bool,
 }
@@ -883,18 +962,23 @@ impl Lifecycle {
             .clone()
             .unwrap_or_else(|| state_dir.join("model"));
         std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
-        let (items, queue) = sync_channel(COLLECTOR_QUEUE);
+        // Keep one FIFO slot available for the sole in-flight fit or score job.
+        let (items, queue) = sync_channel(COLLECTOR_QUEUE + 1);
+        let pending_observations = Arc::new(AtomicUsize::new(0));
         let (sender, reports) = std::sync::mpsc::channel();
         {
             let (policy, binding) = (policy.clone(), binding.clone());
             let core_wal = core_wal.to_path_buf();
+            let pending_observations = Arc::clone(&pending_observations);
             std::thread::Builder::new()
                 .name("model-collector".into())
                 .spawn(move || {
-                    collect(policy, binding, core_wal, maximum_record_bytes, shadow, queue, sender)
+                    collect(policy, binding, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
                 })
                 .map_err(|e| e.to_string())?;
         }
+        let latency_assumption_seconds = policy.execution_latency_seconds;
+        let latency_assumption_expires_ns = policy.expires_ns()?;
         Ok(Self {
             policy,
             directory,
@@ -904,18 +988,24 @@ impl Lifecycle {
             upgrade: Upgrade::Idle,
             shadow,
             items,
+            pending_observations,
             reports,
             status: Status {
                 phase: Phase::Bootstrapping,
+                latency_assumption_seconds,
+                latency_assumption_expires_ns,
+                latency_source: "mandate_declared_unidentified".into(),
                 epoch: 0,
                 artifact_hash: None,
                 calibration_version: None,
                 evidence_watermark: None,
                 window_records: 0,
+                collected_records: 0,
                 window_wire_bytes: 0,
                 dropped_batches: 0,
                 fits_started: 0,
                 fits_failed: 0,
+                last_fit_failure: None,
                 fit_running: false,
                 refusal: None,
                 diagnostic_only: false,
@@ -928,8 +1018,10 @@ impl Lifecycle {
                 send_authorized: false,
             },
             written: None,
+            scored: None,
             candidate: None,
             fit_records: 0,
+            rate_trial: 0,
             broken: false,
         })
     }
@@ -965,39 +1057,58 @@ impl Lifecycle {
         self.status.artifact_hash = Some(hash);
         Ok(Some(release))
     }
+    /// Host-local replay alone may wait for the collector. Production
+    /// ingress never sleeps here or waits for the model worker.
+    pub(crate) fn pace_recorded_input(&self) -> Result<()> {
+        let started = std::time::Instant::now();
+        while self.pending_observations.load(Ordering::Relaxed) >= COLLECTOR_QUEUE / 2 {
+            if started.elapsed() >= std::time::Duration::from_secs(30) {
+                return Err("recorded collector made no room within pacing deadline".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+    fn queue_observation(&self, item: Item) -> bool {
+        // There is one publisher; the collector only decrements this count.
+        if self.pending_observations.load(Ordering::Relaxed) >= COLLECTOR_QUEUE {
+            return false;
+        }
+        self.pending_observations.fetch_add(1, Ordering::Relaxed);
+        if self.items.try_send(item).is_ok() {
+            return true;
+        }
+        self.pending_observations.fetch_sub(1, Ordering::Relaxed);
+        false
+    }
     /// Hands the batches the session committed for `raw` to the collector,
     /// with the Core state they left. Never blocks the single writer: a full
     /// queue drops the batch and the window records a break.
-    pub fn observe(&mut self, engine: &Engine, session: &mut Session, raw: Option<&[u8]>, now_ns: u64) {
+    pub fn observe(&mut self, session: &mut Session, raw: Option<&[u8]>) {
         // Records received while an own order is live, and private records,
         // are conditioned on flows only the Core WAL's decisions name: they
         // are not part of the public window (as in the offline export).
-        let own_flow = engine.state().orders.values().any(|o| !o.order.terminal);
         for batch in session.take_tapped() {
+            let own_flow = batch.applied_state.orders.values().any(|o| !o.order.terminal);
             if own_flow || batch.frame.source.starts_with("private/") {
-                if self.items.try_send(Item::Break("own_order_flow")).is_err() {
+                if !self.queue_observation(Item::Break("own_order_flow")) {
                     self.broken = true;
                 }
                 continue;
             }
             if self.broken {
-                match self.items.try_send(Item::Break("collector_queue_full")) {
-                    Ok(()) => self.broken = false,
-                    Err(_) => {
-                        self.status.dropped_batches += 1;
-                        continue;
-                    }
+                if !self.queue_observation(Item::Break("collector_queue_full")) {
+                    self.status.dropped_batches += 1;
+                    continue;
                 }
+                self.broken = false;
             }
             let item = Item::Batch {
                 batch: Box::new(batch),
                 raw: raw.map(<[u8]>::to_vec),
-                state: Box::new(engine.state().clone()),
-                now_ns,
+
             };
-            if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-                self.items.try_send(item)
-            {
+            if !self.queue_observation(item) {
                 self.status.dropped_batches += 1;
                 self.broken = true;
             }
@@ -1067,22 +1178,14 @@ impl Lifecycle {
             _ => None,
         }
     }
-    /// One turn of the lifecycle on the single writer, at a quiet point of
-    /// the loop. Every state change is a journaled Core event; a refused one
-    /// leaves the kernel as it was and is reported.
-    pub fn tick(
-        &mut self,
-        engine: &mut Engine,
-        session: &mut Session,
-        active: &mut Option<ModelRelease>,
-        now_ns: u64,
-    ) -> Result<Vec<Note>> {
+    /// Poll the collector at the committed ingress cut, even while later frames queue.
+    pub fn poll_workers(&mut self, engine: &mut Engine, now_ns: u64) -> Result<Vec<Note>> {
         let mut notes = Vec::new();
-        let mut scored = None;
         while let Ok(report) = self.reports.try_recv() {
             match report {
                 Report::Progress(progress) => {
                     self.status.window_records = progress.records;
+                    self.status.collected_records = progress.collected;
                     self.status.window_wire_bytes = progress.wire_bytes;
                     if engine.state().continuous.is_none() {
                         self.status.refusal = progress.refusal;
@@ -1091,6 +1194,7 @@ impl Lifecycle {
                 Report::FitFailed(reason) => {
                     self.status.fit_running = false;
                     self.status.fits_failed += 1;
+                    self.status.last_fit_failure = Some(reason.clone());
                     self.status.refusal = Some(format!("model build refused: {reason}"));
                     notes.push(Note {
                         phase: self.phase(engine.state()),
@@ -1098,25 +1202,45 @@ impl Lifecycle {
                         artifact_hash: None,
                     });
                 }
-                Report::Candidate(candidate) => {
+                Report::Candidate { candidate, upgrade_epoch } => {
                     self.status.fit_running = false;
-                    match std::mem::replace(&mut self.upgrade, Upgrade::Idle) {
-                        Upgrade::Fitting {
-                            seed_record,
-                            seed_batches,
-                        } if engine.state().continuous.is_some() => {
-                            self.upgrade = Upgrade::Waiting {
-                                candidate,
-                                seed_record,
-                                seed_batches,
-                            };
+                    let state = engine.state();
+                    if let Some(epoch) = upgrade_epoch {
+                        match std::mem::replace(&mut self.upgrade, Upgrade::Idle) {
+                            Upgrade::Fitting { seed_record, seed_batches }
+                                if state.model_epoch == epoch
+                                    && state.continuous_state.is_some()
+                                    && state.model_fault.is_none()
+                                    && state.model_unavailable.is_none() =>
+                            {
+                                self.upgrade = Upgrade::Waiting {
+                                    candidate,
+                                    seed_record,
+                                    seed_batches,
+                                };
+                            }
+                            _ => {
+                                let reason = format!(
+                                    "discarded upgrade candidate from inactive model epoch {epoch}"
+                                );
+                                self.status.upgrades_refused += 1;
+                                self.status.last_upgrade = Some(reason.clone());
+                                notes.push(Note {
+                                    phase: self.phase(state),
+                                    detail: reason,
+                                    artifact_hash: Some(candidate.release.artifact_hash),
+                                });
+                            }
                         }
-                        _ => self.candidate = Some(*candidate),
+                    } else if state.continuous.is_none() {
+                        self.candidate = Some(*candidate);
                     }
                 }
                 Report::Scored(refilter) => {
                     self.status.fit_running = false;
-                    scored = Some(*refilter);
+                    if matches!(self.upgrade, Upgrade::Scoring { .. }) {
+                        self.scored = Some(*refilter);
+                    }
                 }
                 Report::ScoreFailed(reason) => {
                     self.status.fit_running = false;
@@ -1130,6 +1254,41 @@ impl Lifecycle {
             // The fit failed (reported above): the installed model stays.
             self.upgrade = Upgrade::Idle;
         }
+        if now_ns < self.policy.expires_ns()? && engine.state().continuous.is_none()
+            && self.candidate.is_none() && !self.status.fit_running
+                && self.status.window_records >= self.policy.minimum_records
+                && self.status.collected_records
+                    >= self.fit_records.saturating_add(self.policy.minimum_records)
+                && !engine
+                    .state()
+                    .public_sources
+                    .values()
+                    .any(|source| source.identified_gap())
+                && let Ok(cut) = engine.journal_cut()
+                && self
+                    .items
+                    .try_send(Item::Fit(Box::new(engine.state().clone()), cut, None))
+                    .is_ok()
+            {
+                self.fit_records = self.status.collected_records;
+                self.status.fit_running = true;
+                self.status.fits_started += 1;
+            }
+        self.finish(engine.state(), &mut notes);
+        Ok(notes)
+    }
+    /// One turn of the lifecycle on the single writer, at a quiet point of
+    /// the loop. Every state change is a journaled Core event; a refused one
+    /// leaves the kernel as it was and is reported.
+    pub fn tick(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        active: &mut Option<ModelRelease>,
+        now_ns: u64,
+    ) -> Result<Vec<Note>> {
+        let mut notes = Vec::new();
+        let scored = self.scored.take();
         let expires_ns = self.policy.expires_ns()?;
         if now_ns >= expires_ns {
             self.candidate = None;
@@ -1204,23 +1363,6 @@ impl Lifecycle {
                         });
                     }
                 }
-            } else if !self.status.fit_running
-                && self.status.window_records
-                    >= self.fit_records.saturating_add(self.policy.minimum_records)
-                && !engine
-                    .state()
-                    .public_sources
-                    .values()
-                    .any(|source| source.identified_gap())
-                && let Ok(cut) = engine.journal_cut()
-                && self
-                    .items
-                    .try_send(Item::Fit(Box::new(engine.state().clone()), cut))
-                    .is_ok()
-            {
-                self.fit_records = self.status.window_records;
-                self.status.fit_running = true;
-                self.status.fits_started += 1;
             }
         }
         self.supervise(engine, session, active, scored, now_ns, &mut notes)?;
@@ -1328,17 +1470,19 @@ impl Lifecycle {
                 if cusum >= policy.rebuild_threshold
                     && !self.status.fit_running
                     && !state_has_gap(engine.state())
-                    && self.status.window_records
+                    && self.status.window_records >= self.policy.minimum_records
+                    && self.status.collected_records
                         >= self.fit_records.saturating_add(self.policy.minimum_records)
                 {
                     let cut = engine.journal_cut()?;
                     let seed_record = cut.0;
                     if self
                         .items
-                        .try_send(Item::Fit(Box::new(engine.state().clone()), cut))
+                        .try_send(Item::Fit(Box::new(engine.state().clone()), cut, Some(self.rate_trial)))
                         .is_ok()
                     {
-                        self.fit_records = self.status.window_records;
+                        self.rate_trial = self.rate_trial.wrapping_add(1);
+                        self.fit_records = self.status.collected_records;
                         self.status.fit_running = true;
                         self.status.fits_started += 1;
                         self.upgrade = Upgrade::Fitting {

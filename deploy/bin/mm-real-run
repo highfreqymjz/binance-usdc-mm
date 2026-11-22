@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Start one Real Run (ExecStart of mm-real@.service): real account, real orders.
-# The instance directory must contain config.json with model_release_file and
-# execution (private feed + durable-before-send). Credentials come only from
+# The instance config must authorize exactly one model source: a static
+# model_release_file or an adaptive model_lifecycle. Both require execution
+# (private feed + durable-before-send). Credentials come only from
 # /etc/mm/INSTANCE.env (BINANCE_API_KEY, BINANCE_API_SECRET).
 #
 # usage: mm-real-run INSTANCE
@@ -79,7 +80,7 @@ if len(config_bytes) > 16 * 1024 * 1024 or hashlib.sha256(config_bytes).hexdiges
     sys.exit("config bytes changed after authorization")
 c = json.loads(config_bytes)
 problems = []
-# Real config requires execution and model_release_file.
+# Real needs execution and exactly one of the authorized model paths.
 if c.get("private") is not True:
     problems.append("private is not true")
 if c.get("execution") is None:
@@ -91,8 +92,16 @@ if c.get("model_release") is not None:
 if c.get("runlog") is None:
     problems.append("runlog is not set (the only candidate/model trace)")
 release = c.get("model_release_file")
-if release is None:
-    problems.append("model_release_file is required for Real")
+lifecycle = c.get("model_lifecycle")
+if lifecycle is not None:
+    if release is not None or not isinstance(lifecycle, dict):
+        problems.append("adaptive Real requires one model_lifecycle and no supplied release")
+    elif (not isinstance(lifecycle.get("upgrade"), dict)
+          or not isinstance(lifecycle.get("own_orders"), dict)
+          or lifecycle.get("directory") is not None):
+        problems.append("adaptive Real requires an upgrade policy, own-order evidence and instance-local releases")
+elif release is None:
+    problems.append("Real requires an approved release file or an explicitly authorized lifecycle")
 elif not isinstance(release, dict):
     problems.append("model_release_file must be an object")
 else:

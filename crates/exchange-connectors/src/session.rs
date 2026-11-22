@@ -99,6 +99,8 @@ pub struct ObservationTap {
 }
 #[derive(Clone, Debug)]
 pub struct TappedBatch {
+    /// State immediately after this exact EvidenceApplied WAL record.
+    pub applied_state: Box<mm_core::engine::State>,
     /// The actual canonical packet that produced this observation. Training
     /// must retain its source/receive/coverage identity alongside the features.
     pub frame: mm_core::input::Frame,
@@ -1253,6 +1255,7 @@ impl Session {
         }
         if let Some(tap) = &mut self.tap {
             tap.batches.push(TappedBatch {
+                applied_state: Box::new(engine.state().clone()),
                 frame: tapped_frame.ok_or("observation tap frame missing")?,
                 training_exclusion: if unsupported_query {
                     Some("historical query lacks a joint observation contract".into())
