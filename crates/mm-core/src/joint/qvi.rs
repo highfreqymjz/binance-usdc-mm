@@ -6,6 +6,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod cell_enclosure;
+pub mod profile;
 
 /// Error of an interpolation at a finite state outside the mesh range.
 pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";
@@ -276,9 +277,11 @@ pub fn solve_sparse<M: SparseInformationModel>(
         depths: Vec::new(),
         memo: std::collections::BTreeMap::new(),
     };
+    profile::count(|c| c.solves += 1);
     let root = match builder.visit(start, initial, 0) {
         Ok(root) => root,
         Err(reason) if compute_deadline(&reason.to_string()) => {
+            profile::count(|c| c.compute_deadlines += 1);
             builder.nodes.clear();
             builder.depths.clear();
             builder.memo.clear();
@@ -635,6 +638,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         self.model.validate_state(time, state)?;
         let key = self.model.state_key(time, state)?;
         if let Some(index) = self.memo.get(&key) {
+            profile::count(|c| c.memo_hits += 1);
             if self.nodes[*index].is_none() {
                 return Err("sparse Bellman causal cycle".into());
             }
@@ -724,6 +728,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         ))
     }
     fn reserve_node(&mut self, key: (u64, Vec<u8>)) -> usize {
+        profile::count(|c| c.nodes += 1);
         let index = self.nodes.len();
         self.memo.insert(key, index);
         self.nodes.push(None);

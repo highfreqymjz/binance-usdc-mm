@@ -5813,6 +5813,12 @@ pub struct JointKernel<'a> {
     pub maximum_review_seconds: f64,
     pub observation: JointObservationMap,
     pub mark_wealth: Option<&'a JointMarkWealth>,
+    /// Where this kernel's version is kept once computed. The version is a
+    /// hash of the whole model and law; an artifact's own kernel is rebuilt
+    /// for every decision and many times within one, and all of those are
+    /// the same kernel. None for a kernel that is not an artifact's own
+    /// (a projected law, a test): its version is computed when asked.
+    pub version_cache: Option<&'a std::sync::OnceLock<String>>,
 }
 /// One actual observable transition of a fully observed finite generator.
 /// Reward is incremental wealth on this transition, in the model's money unit.
@@ -7597,12 +7603,9 @@ impl JointKernel<'_> {
         Ok((result, density_scale))
     }
 }
-impl qvi::SparseInformationModel for JointKernel<'_> {
-    type State = JointPosterior;
-    fn state_key(&self, time: f64, state: &JointPosterior) -> Result<(u64, Vec<u8>)> {
-        Ok((time.to_bits(), self.value_state_key(state)?.into_bytes()))
-    }
-    fn version(&self) -> Result<String> {
+impl JointKernel<'_> {
+    /// The kernel's identity: its operators' versions and all of its data.
+    fn version_of_data(&self) -> Result<String> {
         super::controller::fingerprint(&(
             posterior::KEY_VERSION,
             "joint-normalization-neumaier-v1",
@@ -7619,6 +7622,22 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
             &self.observation,
             &self.mark_wealth,
         ))
+    }
+}
+impl qvi::SparseInformationModel for JointKernel<'_> {
+    type State = JointPosterior;
+    fn state_key(&self, time: f64, state: &JointPosterior) -> Result<(u64, Vec<u8>)> {
+        Ok((time.to_bits(), self.value_state_key(state)?.into_bytes()))
+    }
+    fn version(&self) -> Result<String> {
+        let Some(cache) = self.version_cache else {
+            return self.version_of_data();
+        };
+        if let Some(version) = cache.get() {
+            return Ok(version.clone());
+        }
+        let version = self.version_of_data()?;
+        Ok(cache.get_or_init(|| version).clone())
     }
     fn validate_state(&self, time: f64, state: &JointPosterior) -> Result<()> {
         if time != state.time {

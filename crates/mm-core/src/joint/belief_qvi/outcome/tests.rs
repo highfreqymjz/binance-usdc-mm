@@ -287,6 +287,7 @@ impl Fixture {
             propagation: &self.propagation,
             maximum_review_seconds: 1.0,
             mark_wealth: Some(&self.mark),
+            version_cache: None,
             observation: JointObservationMap {
                 source_axes: vec![JointSourceAxes {
                     label: "public:sell".into(),

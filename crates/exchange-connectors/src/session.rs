@@ -84,6 +84,8 @@ pub(crate) struct ShadowEvaluation {
     pub sequence: u64,
     pub evaluated_ns: u64,
     pub decision_elapsed_ns: u64,
+    /// What the decision's Bellman work consisted of (`qvi::profile`).
+    pub work: mm_core::joint::qvi::profile::Counters,
     pub prior_review_ns: Option<u64>,
     pub scheduled_review_ns: Option<u64>,
     pub proposal: Result<mm_core::joint::qvi_runtime::Proposal>,
@@ -971,8 +973,10 @@ impl Session {
                     let sequence = engine.state().sequence;
                     let prior_review_ns = self.shadow_review_ns.get();
                     let started = std::time::Instant::now();
+                    mm_core::joint::qvi::profile::reset();
                     let proposal = engine.observe_continuous(received, now_ns);
                     let decision_elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let work = mm_core::joint::qvi::profile::take();
                     stamp(Mark::Qvi);
                     let outcome = match &proposal {
                         Ok(proposal) => {
@@ -999,6 +1003,7 @@ impl Session {
                         sequence,
                         evaluated_ns: now_ns,
                         decision_elapsed_ns,
+                        work,
                         prior_review_ns,
                         scheduled_review_ns: self.shadow_review_ns.get(),
                         proposal,

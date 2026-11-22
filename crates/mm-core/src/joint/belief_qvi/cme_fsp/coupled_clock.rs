@@ -296,6 +296,7 @@ mod tests {
             propagation,
             maximum_review_seconds: 1.,
             mark_wealth: None,
+            version_cache: None,
             observation: JointObservationMap {
                 source_axes: vec![JointSourceAxes {
                     label: "public:idle".into(),

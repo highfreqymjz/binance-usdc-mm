@@ -326,12 +326,14 @@ impl<'a> WindowPolicy<'a> {
         let key = self.state_key(state.time, &normalized)?;
         match &*self.continuation_budget.borrow() {
             ContinuationBudget::Valued { key: cached, value, .. } if cached == &key => {
+                qvi::profile::count(|c| c.continuation_reuses += 1);
                 return self.value_leaf(state, value.clone()).map(Some);
             }
             ContinuationBudget::Available => {}
             _ => return Ok(None),
         }
         self.continuation_budget.replace(ContinuationBudget::Spent);
+        qvi::profile::count(|c| c.continuation_solves += 1);
         let graph = match qvi::solve_sparse(&PairedContinuation(self), state.time, &normalized, &self.contract.options) {
             Ok(graph) => graph,
             Err(reason) if qvi::compute_deadline(&reason)
