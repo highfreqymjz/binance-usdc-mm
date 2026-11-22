@@ -1325,9 +1325,37 @@ impl Program {
     /// zero tolerance, halts on the first real book or mark update, so it is
     /// never implied for a release.
     #[cfg(feature = "offline-model-tools")]
-    pub fn compile_release(&self, _estimation: &ErrorEstimation) -> Result<Compiled> {
+    pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
         if self.joint.is_none() {
             return Err("production release requires the causal joint kernel and joint value; dense values are diagnostics only".into());
+        }
+        // The joint value is solved at each decision on its own rooted
+        // window, with that decision's operator error; nothing here solves
+        // it, so no release-time money bound of these terms can be checked.
+        // A declared, computed or perturbation term would be recorded in the
+        // release and verified by nothing: it is refused. Parameter
+        // estimation error enters decisions through the joint belief over
+        // the hypotheses, not through this record.
+        for (term, estimate) in [
+            ("action_restriction", &estimation.action_restriction),
+            ("belief_compression", &estimation.belief_compression),
+            ("statistical", &estimation.statistical),
+            ("structural", &estimation.structural),
+            ("event_tail", &estimation.event_tail),
+        ] {
+            match estimate {
+                Estimate::Unknown { unknown } if !unknown.trim().is_empty() => {}
+                Estimate::Unknown { .. } => {
+                    return Err(format!(
+                        "release error term {term} is unknown without a stated reason"
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "release error term {term} claims a release-time bound the joint compile cannot verify; it must be stated unknown"
+                    ));
+                }
+            }
         }
         let observed = self.binding.features.iter().any(|f| {
             !matches!(

@@ -39,12 +39,34 @@ impl JointLaw {
         guards: &[JointPriceGuard],
     ) -> Result<()> {
         for guard in guards {
-            let JointPriceGuard::CommandCrossesBook {
-                command,
-                best_bid_axis,
-                best_ask_axis,
-                ..
-            } = guard;
+            let (command, best_bid_axis, best_ask_axis) = match guard {
+                JointPriceGuard::CommandCrossesBook {
+                    command,
+                    best_bid_axis,
+                    best_ask_axis,
+                    ..
+                } => (command, best_bid_axis, best_ask_axis),
+                JointPriceGuard::OrderBehindTouch {
+                    price_axis,
+                    best_axis,
+                    side,
+                    lower_ticks,
+                    upper_ticks,
+                } => {
+                    if !matches!(*side, -1 | 1)
+                        || price_axis == best_axis
+                        || *lower_ticks < 0
+                        || upper_ticks.is_some_and(|upper| upper < *lower_ticks)
+                        || [*price_axis, *best_axis].iter().any(|axis| {
+                            *axis < model.hidden_states.saturating_sub(1)
+                                || *axis >= model.dimension
+                        })
+                    {
+                        return Err("invalid physical order-distance guard".into());
+                    }
+                    continue;
+                }
+            };
             let descriptor = self
                 .catalog
                 .get(mode)
@@ -69,12 +91,41 @@ impl JointLaw {
         guards: &[JointPriceGuard],
     ) -> Result<bool> {
         for guard in guards {
-            let JointPriceGuard::CommandCrossesBook {
-                command,
-                best_bid_axis,
-                best_ask_axis,
-                crosses,
-            } = guard;
+            let (command, best_bid_axis, best_ask_axis, crosses) = match guard {
+                JointPriceGuard::CommandCrossesBook {
+                    command,
+                    best_bid_axis,
+                    best_ask_axis,
+                    crosses,
+                } => (command, best_bid_axis, best_ask_axis, crosses),
+                JointPriceGuard::OrderBehindTouch {
+                    price_axis,
+                    best_axis,
+                    side,
+                    lower_ticks,
+                    upper_ticks,
+                } => {
+                    let price = *coordinates
+                        .get(*price_axis)
+                        .ok_or("physical order price absent")?;
+                    let best = *coordinates
+                        .get(*best_axis)
+                        .ok_or("physical best price absent")?;
+                    if !price.is_finite() || !best.is_finite() {
+                        return Err("physical order distance invalid".into());
+                    }
+                    // Price coordinates are in ticks. A buy order rests below
+                    // its best bid, a sell order above its best ask.
+                    let behind = if *side > 0 { best - price } else { price - best };
+                    let levels = behind.round().max(0.0);
+                    if levels < *lower_ticks as f64
+                        || upper_ticks.is_some_and(|upper| levels > upper as f64)
+                    {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+            };
             let descriptor = self
                 .catalog
                 .get(mode)

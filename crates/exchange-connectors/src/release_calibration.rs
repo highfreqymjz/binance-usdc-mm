@@ -449,6 +449,10 @@ pub struct Report {
     /// release whose mandate left `physical_hawkes` null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_hawkes: Option<HawkesFit>,
+    /// The released physical-time Hawkes law was supplied by the mandate,
+    /// not fitted by this calibration: it has no held-out score here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub physical_hawkes_supplied: bool,
     /// Public trade delivery delay with its clock-offset enclosure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_delivery_seconds: Option<PublicDelivery>,
@@ -1127,6 +1131,7 @@ pub fn calibrate(
         mean_reverting,
         hawkes,
         physical_hawkes: None,
+        physical_hawkes_supplied: false,
         public_delivery_seconds: None,
         hawkes_marks,
         latency,
@@ -1234,9 +1239,18 @@ pub fn qualifications(
     let split_time = report
         .split_time
         .ok_or("calibration has no train/held-out split; no component can qualify")?;
-    let rescaled = report
-        .hawkes
-        .as_ref()
+    // The Hawkes qualification is of the law the release runs. A generated
+    // joint release runs the physical-time law (exchange event clock), not
+    // the receive-clock fit made beside it: qualifying the kernel by the
+    // other clock's fit would admit a law that was never scored. A law the
+    // mandate supplied has no held-out score in this calibration at all, so
+    // no market:hawkes qualification is minted and admission refuses it.
+    let released_hawkes = if report.physical_hawkes_supplied {
+        None
+    } else {
+        report.physical_hawkes.as_ref().or(report.hawkes.as_ref())
+    };
+    let rescaled = released_hawkes
         .and_then(|fit| fit.holdout_calibration.as_ref())
         .map(|c| (c.mean, c.standard_error));
     let mut out = Vec::new();
@@ -1293,7 +1307,7 @@ pub fn qualifications(
             None,
         );
     }
-    if let Some(fit) = &report.hawkes {
+    if let Some(fit) = released_hawkes {
         push(
             "market:hawkes".into(),
             fit.holdout_events,

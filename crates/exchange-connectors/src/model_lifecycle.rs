@@ -159,6 +159,17 @@ impl Policy {
                     .into(),
             );
         }
+        if self.mandate.get("depth_ahead_levels").is_some()
+            && self
+                .mandate
+                .get("depth_ahead_lots")
+                .is_some_and(|lots| lots.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err(
+                "the lifecycle mandate gives depth_ahead_levels (measured) or depth_ahead_lots (declared), not both"
+                    .into(),
+            );
+        }
         if self.mandate.get("contract").is_some()
             || self
                 .mandate
@@ -330,6 +341,19 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
                 .into(),
         );
     }
+    // Market volume in front of an order behind the touch, measured from
+    // the committed book at the seed state when the mandate asks for it.
+    if let Some(levels) = object.remove("depth_ahead_levels") {
+        let levels = levels
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or("mandate depth_ahead_levels must be a positive level count")?;
+        object.insert(
+            "depth_ahead_lots".into(),
+            serde_json::to_value(depth_ahead_lots(state, levels)?).map_err(|e| e.to_string())?,
+        );
+    }
     object.insert(
         "contract".into(),
         serde_json::to_value(&binding.contract).map_err(|e| e.to_string())?,
@@ -357,6 +381,59 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
         crate::release_builder::resolve_sizing(&mut generator, mark)?;
     }
     Ok(generator)
+}
+
+/// Cumulative resting volume (lots) of the first 1..=`levels` price ticks of
+/// the committed book, from each side's best quote inward to the book, the
+/// two sides averaged: what an aggressor trade must consume before it
+/// reaches an order that many ticks behind its touch. A measurement of the
+/// seed state's book, not a time average; refused when the book is invalid
+/// or its coverage does not reach that far.
+fn depth_ahead_lots(state: &State, levels: usize) -> Result<Vec<i64>> {
+    let book = &state.book;
+    if book.invalid.is_some() {
+        return Err("depth ahead: the committed book is invalid".into());
+    }
+    let coverage = book
+        .coverage
+        .as_ref()
+        .ok_or("depth ahead: the book has no coverage bounds")?;
+    let units = state.config.contract.units();
+    let (tick, lot) = (units.tick, units.lot);
+    let best_bid = *book.bids.iter().next_back().ok_or("depth ahead: no bid")?.0;
+    let best_ask = *book.asks.iter().next().ok_or("depth ahead: no ask")?.0;
+    let mut out = Vec::with_capacity(levels);
+    for k in 1..=levels {
+        let reach = i64::try_from(k)
+            .ok()
+            .and_then(|k| k.checked_mul(tick))
+            .ok_or("depth ahead: level overflow")?;
+        let (floor, ceiling) = (best_bid - reach, best_ask + reach);
+        if floor < coverage.bid_floor || ceiling > coverage.ask_ceiling {
+            return Err(format!(
+                "depth ahead: book coverage does not reach {k} ticks behind the touch"
+            ));
+        }
+        let bids: i128 = book
+            .bids
+            .iter()
+            .rev()
+            .take_while(|(price, _)| **price > floor)
+            .map(|(_, volume)| i128::from(*volume))
+            .sum();
+        let asks: i128 = book
+            .asks
+            .iter()
+            .take_while(|(price, _)| **price < ceiling)
+            .map(|(_, volume)| i128::from(*volume))
+            .sum();
+        // Mean of the two sides in lots, rounded up: no fill is claimed on
+        // volume that is not there.
+        let atoms = (bids + asks + 1) / 2;
+        let lots = (atoms + i128::from(lot) - 1) / i128::from(lot);
+        out.push(i64::try_from(lots).map_err(|_| "depth ahead: volume overflow")?);
+    }
+    Ok(out)
 }
 
 /// Calibrates and builds a release for the seed at `state` from `dataset`.
