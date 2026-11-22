@@ -6141,17 +6141,8 @@ impl Refilter {
             return Ok(());
         };
         let base_sequence = *base_sequence;
-        let candidate_batches = |state: &State| {
-            state
-                .continuous_likelihood
-                .as_ref()
-                .map_or((0, 0.0), |record| (record.batches, record.cumulative))
-        };
-        let scored_from = self
-            .filter
-            .as_ref()
-            .map(candidate_batches)
-            .ok_or("refilter base missing")?;
+        let batches = |state: &State| state.continuous_likelihood.as_ref().map_or(0, |r| r.batches);
+        let scored_from = self.filter.as_ref().map(batches).ok_or("refilter base missing")?;
         let filter = self.filter.as_mut().ok_or("refilter base missing")?;
         let stepped: Result<()> = (|| {
             // Canonical facts advance independently of the candidate filter.
@@ -6312,21 +6303,24 @@ impl Refilter {
         // Prequential comparison: one evidence event the installed model
         // scored when it happened and the candidate scores now, both from
         // their own state before it.
-        if sequence > self.score_after {
-            let incumbent = (candidate_batches(before), candidate_batches(after));
-            let candidate = self
-                .filter
-                .as_ref()
-                .map(candidate_batches)
-                .ok_or("refilter base missing")?;
-            if incumbent.1.0 == incumbent.0.0 + 1 && candidate.0 == scored_from.0 + 1 {
-                let (a, b) = (incumbent.1.1 - incumbent.0.1, candidate.1 - scored_from.1);
-                if a.is_finite() && b.is_finite() {
-                    self.scored_records += 1;
-                    self.incumbent_log_score += a;
-                    self.candidate_log_score += b;
-                }
+        if sequence > self.score_after
+            && matches!(event, Event::JointEvidence { .. } | Event::EvidenceApplied { .. } | Event::EvidenceFrame(_))
+            && let Some(incumbent) = &after.continuous_likelihood
+            && let Some(candidate) = self.filter.as_ref().and_then(|state| state.continuous_likelihood.as_ref())
+            && batches(before).checked_add(1) == Some(incumbent.batches)
+            && scored_from.checked_add(1) == Some(candidate.batches)
+        {
+            if incumbent.flow_id != candidate.flow_id || incumbent.label != candidate.label {
+                return Err("candidate score refers to a different flow or observation".into());
             }
+            let incumbent_total = self.incumbent_log_score + incumbent.log_likelihood;
+            let candidate_total = self.candidate_log_score + candidate.log_likelihood;
+            if !incumbent_total.is_finite() || !candidate_total.is_finite() {
+                return Err("nonfinite paired holdout score".into());
+            }
+            self.scored_records = self.scored_records.checked_add(1).ok_or("paired score count overflow")?;
+            self.incumbent_log_score = incumbent_total;
+            self.candidate_log_score = candidate_total;
         }
         Ok(())
     }

@@ -12,6 +12,8 @@ const POSTERIOR: &str = "score-posterior-v1.json.gz";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ScoreRequest {
+    #[serde(default)]
+    score_version: u32,
     contract: String,
     artifact: String,
     score_after: u64,
@@ -22,7 +24,8 @@ struct ScoreRequest {
 
 impl ScoreRequest {
     fn precedes(&self, next: &Self) -> bool {
-        self.contract == next.contract
+        self.score_version == next.score_version
+            && self.contract == next.contract
             && self.artifact == next.artifact
             && self.shadow == next.shadow
             && self.epoch == next.epoch
@@ -41,6 +44,7 @@ pub(in crate::model_lifecycle) fn request(
     filter: &mut Refilter,
 ) -> Result<()> {
     let req = ScoreRequest {
+        score_version: 1,
         contract: contract.into(),
         artifact: filter.artifact_hash()?,
         score_after: filter.score_after(),
@@ -121,7 +125,7 @@ impl Scorer {
         let Some(req) = read::<ScoreRequest>(&trader.join(SCORE))? else {
             return Ok(());
         };
-        if req.contract != contract {
+        if req.score_version != 1 || req.contract != contract {
             return Ok(());
         }
         let id = mm_core::joint::controller::fingerprint(&req)?;
