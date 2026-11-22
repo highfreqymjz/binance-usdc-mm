@@ -3457,7 +3457,6 @@ pub(crate) fn run_stoppable(
             {
                 let notes = lifecycle.poll_workers(&mut engine, now)?;
                 emit_lifecycle_notes(notes, &engine);
-                lifecycle.write_status(&state_dir(&config));
             }
             let serving = shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only);
@@ -3516,7 +3515,7 @@ pub(crate) fn run_stoppable(
                 {
                     reserve_shadow_protection(&mut engine, release)?;
                 }
-                lifecycle.write_status(&state_dir(&config));
+                lifecycle.publish_status();
             }
             if let Some(ceiling) = quiet
                 && let Some(driver) = &mut driver

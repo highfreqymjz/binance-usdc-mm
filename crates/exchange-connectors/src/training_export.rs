@@ -140,18 +140,7 @@ pub const MAXIMUM_DATASET_WIRE_BYTES: usize = 256 * 1024 * 1024;
 /// The push error of an [`Assembler`] whose retained wire bytes are full.
 pub const WIRE_CAPACITY_EXCEEDED: &str = "training dataset wire evidence capacity exceeded";
 
-fn validate_wire_payload(
-    public: &mm_core::input::PublicObservation,
-    hash: &str,
-    raw: &[u8],
-) -> Result<()> {
-    if crate::hash(raw) != hash {
-        return Err("training source raw payload hash mismatch".into());
-    }
-    validate_canonical_payload(public, hash, raw)
-}
-/// `validate_wire_payload` for bytes whose digest `hash` the caller has
-/// just computed.
+/// Bind public metadata to bytes whose raw digest was already checked.
 fn validate_canonical_payload(
     public: &mm_core::input::PublicObservation,
     hash: &str,
@@ -173,31 +162,42 @@ fn validate_canonical_payload(
 /// Only a fact carried by this packet can create a new feature measurement.
 /// Own-order/risk/memory coordinates need their explicit model/reset contract;
 /// their presence in canonical state is not an independent observation here.
-fn packet_observes(feature: &Feature, frame: &mm_core::input::Frame) -> bool {
-    use mm_core::input::Fact;
-    let mark = frame
-        .facts
-        .iter()
-        .any(|f| matches!(f, Fact::OfficialMark(_)));
-    let depth = frame
-        .facts
-        .iter()
-        .any(|f| matches!(f, Fact::BookSnapshot(_) | Fact::BookDelta(_)));
-    match feature {
-        Feature::MarkPrice | Feature::MarkReceiptAge => mark,
-        Feature::Reference => frame
-            .facts
-            .iter()
-            .any(|f| matches!(f, Fact::ReferencePrice(_))),
-        Feature::BestBid
-        | Feature::BestAsk
-        | Feature::DepthImbalance { .. }
-        | Feature::MarketAge => depth,
-        // This derived edge also uses an existing order/book anchor. It is
-        // only a receipt-derived coordinate when a new official mark arrived,
-        // consistent with the no-common-Mark feature binding.
-        Feature::QuoteEdge { .. } => mark,
-        _ => false,
+#[derive(Default)]
+struct PacketFacts {
+    mark: bool,
+    reference: bool,
+    depth: bool,
+}
+
+impl PacketFacts {
+    fn from_frame(frame: &mm_core::input::Frame) -> Self {
+        use mm_core::input::Fact;
+        let mut facts = Self::default();
+        for fact in &frame.facts {
+            match fact {
+                Fact::OfficialMark(_) => facts.mark = true,
+                Fact::ReferencePrice(_) => facts.reference = true,
+                Fact::BookSnapshot(_) | Fact::BookDelta(_) => facts.depth = true,
+                _ => (),
+            }
+        }
+        facts
+    }
+
+    fn observes(&self, feature: &Feature) -> bool {
+        match feature {
+            Feature::MarkPrice | Feature::MarkReceiptAge => self.mark,
+            Feature::Reference => self.reference,
+            Feature::BestBid
+                | Feature::BestAsk
+                | Feature::DepthImbalance { .. }
+                | Feature::MarketAge => self.depth,
+            // This derived edge also uses an existing order/book anchor. It is
+            // only a receipt-derived coordinate when a new official mark arrived,
+            // consistent with the no-common-Mark feature binding.
+            Feature::QuoteEdge { .. } => self.mark,
+            _ => false,
+        }
     }
 }
 
@@ -361,7 +361,7 @@ impl Dataset {
                     .get(sha256)
                     .ok_or("training original source bytes missing")?;
                 if let Some(public) = &receipt.public {
-                    validate_wire_payload(public, sha256, payload.as_bytes())?;
+                    validate_canonical_payload(public, sha256, payload.as_bytes())?;
                 }
             }
             if let Some(public) = &receipt.public {
@@ -398,9 +398,7 @@ impl Dataset {
                 let saved = audit
                     .get(&key)
                     .ok_or("training sequence receipt absent from audit")?;
-                if serde_json::to_value(receipt).map_err(|e| e.to_string())?
-                    != serde_json::to_value(saved).map_err(|e| e.to_string())?
-                {
+                if !Arc::ptr_eq(receipt, saved) && receipt.as_ref() != saved.as_ref() {
                     return Err("training sequence/audit evidence mismatch".into());
                 }
                 if receipt.causal_gap.is_some() || receipt.training_exclusion.is_some() {
@@ -833,14 +831,10 @@ impl Assembler {
                 .collect(),
         });
         let mut features = canonical_values;
+        let packet = PacketFacts::from_frame(&batch.frame);
+        let binds_mark = self.spec.features.iter().any(|f| matches!(f, Feature::MarkPrice));
         for (index, (feature, value)) in self.spec.features.iter().zip(&mut features).enumerate() {
-            if !packet_observes(feature, &batch.frame)
-                || matches!(feature, Feature::QuoteEdge { .. })
-                    && self
-                        .spec
-                        .features
-                        .iter()
-                        .any(|f| matches!(f, Feature::MarkPrice))
+            if !packet.observes(feature) || binds_mark && matches!(feature, Feature::QuoteEdge { .. })
             {
                 *value = None;
             }
@@ -854,7 +848,7 @@ impl Assembler {
         let note = Annotation {
             signature: batch.signature.clone(),
             content: batch.content.clone(),
-            mark_ticks: if packet_observes(&Feature::MarkPrice, &batch.frame) {
+            mark_ticks: if packet.mark {
                 state
                     .official_mark
                     .as_ref()
@@ -954,47 +948,59 @@ impl Assembler {
         dataset.validate()?;
         Ok(dataset)
     }
-    /// The dataset of everything pushed so far, leaving the assembler as it
-    /// is (its open sequence is closed in the copy only). The actual prior
-    /// (`prior_time`, `initial`) of the model about to be built replaces the
-    /// provisional one the collection started under, in the spec and in
-    /// every sequence, as an export under that model's own spec would carry.
-    pub fn snapshot(
-        &self,
-        source_kind: &str,
+    /// Merge sealed generations under the fit prior, then validate one continuous audit.
+    pub(crate) fn window_dataset(
+        generations: &[Arc<Self>],
         symbol: &str,
-        inputs: Vec<Input>,
-        prior: Option<(f64, InformationState)>,
+        prior: (f64, InformationState),
         caveats: Vec<String>,
     ) -> Result<Dataset> {
-        let mut copy = Self {
-            spec: self.spec.clone(),
-            current: self.current.clone(),
-            last_time: self.last_time,
-            sequences: self.sequences.clone(),
-            annotations: self.annotations.clone(),
-            signatures: self.signatures.clone(),
-            breaks: self.breaks.clone(),
-            receipt_audit: self.receipt_audit.clone(),
-            newest_by_source: self.newest_by_source.clone(),
-            epoch_by_run_source: self.epoch_by_run_source.clone(),
-            wire_payloads: self.wire_payloads.clone(),
-            wire_bytes: self.wire_bytes,
-            maximum_wire_bytes: self.maximum_wire_bytes,
-            records: self.records,
-            aggressor_events: self.aggressor_events,
+        let first = generations.first().ok_or("evidence window is empty")?;
+        let rebase = |generation: &Self| {
+            let mut spec = generation.spec.clone();
+            spec.prior_time = prior.0;
+            spec.initial.clone_from(&prior.1);
+            spec
         };
-        copy.end("snapshot");
-        if let Some((prior_time, initial)) = prior {
-            copy.spec.prior_time = prior_time;
-            copy.spec.initial = initial;
-            for sequence in &mut copy.sequences {
-                sequence.prior_time = prior_time;
-                sequence.initial = copy.spec.initial.clone();
+        let spec = rebase(first);
+        let contract = serde_json::to_vec(&spec).map_err(|e| e.to_string())?;
+        let mut data = Dataset {
+            format: FORMAT.into(), source_kind: "live_window".into(), symbol: symbol.into(),
+            spec_sha256: crate::hash(&contract), spec, caveats, inputs: vec![],
+            receipt_audit: vec![], sequences: vec![], annotations: vec![], replayed: 0,
+            signatures: BTreeMap::new(), breaks: BTreeMap::new(), refused: BTreeMap::new(),
+            wire_payloads: BTreeMap::new(),
+        };
+        for (i, generation) in generations.iter().enumerate() {
+            if generation.current.is_some() || generation.sequences.len() != generation.annotations.len() {
+                return Err("open or misaligned training generation".into());
+            }
+            if i != 0 && serde_json::to_vec(&rebase(generation)).map_err(|e| e.to_string())? != contract {
+                return Err("training generation specification mismatch".into());
+            }
+            for (key, value) in &generation.wire_payloads {
+                use std::collections::btree_map::Entry;
+                match data.wire_payloads.entry(key.clone()) {
+                    Entry::Vacant(e) => { e.insert(Arc::clone(value)); }
+                    Entry::Occupied(e) if e.get() != value => return Err("conflicting training wire payload".into()),
+                    Entry::Occupied(_) => (),
+                }
+            }
+            data.sequences.extend(generation.sequences.iter().map(|s| Sequence {
+                prior_time: prior.0, initial: prior.1.clone(), ..s.clone()
+            }));
+            data.annotations.extend_from_slice(&generation.annotations);
+            data.receipt_audit.extend_from_slice(&generation.receipt_audit);
+            for (k, n) in &generation.signatures {
+                *data.signatures.entry(k.clone()).or_default() += n;
+            }
+            for (k, n) in &generation.breaks {
+                *data.breaks.entry(k.clone()).or_default() += n;
             }
         }
-        let replayed = copy.receipt_audit.len() as u64;
-        copy.dataset(source_kind, symbol, inputs, replayed, BTreeMap::new(), caveats)
+        data.replayed = data.receipt_audit.len() as u64;
+        data.validate()?;
+        Ok(data)
     }
 }
 

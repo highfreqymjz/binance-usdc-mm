@@ -36,7 +36,7 @@ pub struct SourceStamp {
 
 /// Evidence for one actual received packet, independent of its fitted label.
 /// Canonical atom scales do not claim the precision of the original wire text.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptEvidence {
     pub run_id: String,
@@ -71,7 +71,7 @@ pub struct ReceiptEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_offset_ms: Option<(i64, i64)>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageEvidence {
     pub epoch: u64,
@@ -87,7 +87,7 @@ pub struct CoverageEvidence {
     pub reconstruction_started_ns: Option<u64>,
     pub missing_native_sequences: std::collections::BTreeSet<u64>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum SourceEncoding {
     /// Content-addressed original UTF-8 bytes in Dataset.wire_payloads.
