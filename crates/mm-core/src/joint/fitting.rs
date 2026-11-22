@@ -1309,3 +1309,338 @@ pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
         note: "Dense diagnostic only; not a Joint observation-law qualification".into(),
     })
 }
+
+/// One step of a recorded event stream under a fitted Hawkes law: the time
+/// to the next event (or to the end of the record), the compensator of all
+/// channels over it (∫ Σ_c λ_c dt along the recorded covariate path, with
+/// the memory the earlier events left), and whether an event ends it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegimeStep {
+    pub duration: f64,
+    pub compensator: f64,
+    pub event: bool,
+}
+
+/// The steps of `window` under `p`, with tied records imputed and the
+/// memory warmed exactly as in the Hawkes fit of the same window. The last
+/// step is the silent interval to the window's end.
+pub fn regime_steps(
+    p: &Parameters,
+    window: &EventWindow,
+    resolution: f64,
+) -> Result<Vec<RegimeStep>> {
+    let warmup = imputed(&window.warmup, resolution, window.start)?;
+    let events = imputed(&window.events, resolution, window.end)?;
+    let mut memory = super::hawkes::warmed_memory(p, window.start, &warmup)?;
+    let mut steps = Vec::with_capacity(events.len() + 1);
+    let mut step = |memory: &mut Memory, to: f64, event: bool| -> Result<()> {
+        let from = memory.time;
+        let mut compensator = 0.0;
+        let mut features = window.features_at(from);
+        for (at, next) in window.changes(from, to) {
+            if at >= to {
+                break;
+            }
+            compensator += memory.integrated_rate(p, &features, at)?;
+            memory.advance(p, at)?;
+            features = next;
+        }
+        compensator += memory.integrated_rate(p, &features, to)?;
+        memory.advance(p, to)?;
+        if !(compensator.is_finite() && compensator >= 0.0) {
+            return Err("regime step compensator is not a finite nonnegative number".into());
+        }
+        steps.push(RegimeStep {
+            duration: to - from,
+            compensator,
+            event,
+        });
+        Ok(())
+    };
+    for e in &events {
+        if e.time < memory.time || e.time > window.end {
+            return Err("regime steps: events are not time ordered inside the window".into());
+        }
+        step(&mut memory, e.time, true)?;
+        memory.excite(p, e.channel, &e.mark)?;
+    }
+    if window.end > memory.time {
+        step(&mut memory, window.end, false)?;
+    }
+    Ok(steps)
+}
+
+/// exp(A) of a small dense matrix by scaling and squaring with a Taylor
+/// series of the scaled matrix (norm at most 1/2, 18 terms: remainder below
+/// 1e-21 of the result's scale).
+fn small_matrix_exponential(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = a.len();
+    let norm = a
+        .iter()
+        .map(|row| row.iter().map(|v| v.abs()).sum::<f64>())
+        .fold(0.0, f64::max);
+    let squarings = if norm > 0.5 {
+        (norm / 0.5).log2().ceil() as i32
+    } else {
+        0
+    };
+    let scale = 0.5f64.powi(squarings);
+    let multiply = |x: &[Vec<f64>], y: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        let mut out = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            for k in 0..n {
+                let v = x[i][k];
+                if v != 0.0 {
+                    for j in 0..n {
+                        out[i][j] += v * y[k][j];
+                    }
+                }
+            }
+        }
+        out
+    };
+    let scaled: Vec<Vec<f64>> = a
+        .iter()
+        .map(|row| row.iter().map(|v| v * scale).collect())
+        .collect();
+    let mut result = vec![vec![0.0; n]; n];
+    let mut term = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        result[i][i] = 1.0;
+        term[i][i] = 1.0;
+    }
+    for k in 1..=18 {
+        term = multiply(&term, &scaled);
+        for row in &mut term {
+            for v in row.iter_mut() {
+                *v /= k as f64;
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                result[i][j] += term[i][j];
+            }
+        }
+    }
+    for _ in 0..squarings {
+        result = multiply(&result, &result);
+    }
+    result
+}
+
+/// Log-likelihood, up to a term that does not depend on `rates`, of a
+/// stream's steps when a hidden regime i multiplies the whole fitted
+/// intensity by `multipliers[i]` and moves between regimes at
+/// `rates[i][j]` (1/s). The forward weights start at `prior`. Over a step
+/// the weights move by exp(Q·Δ − diag(m)·Λ): the regime generator over the
+/// step's duration and each regime's own survival against the step's
+/// compensator. That is exact when the intensity is constant over the step
+/// and a first-order (Magnus) approximation otherwise, because the
+/// generator and the survival do not commute: an estimate, not a bound. An
+/// event multiplies regime i by m_i; the event's own intensity and mark
+/// probability are common to all regimes and left out.
+pub fn regime_log_likelihood(
+    steps: &[RegimeStep],
+    multipliers: &[f64],
+    rates: &[Vec<f64>],
+    prior: &[f64],
+) -> Result<f64> {
+    let n = multipliers.len();
+    if n == 0
+        || rates.len() != n
+        || rates.iter().any(|row| row.len() != n)
+        || prior.len() != n
+        || multipliers.iter().any(|m| !(m.is_finite() && *m > 0.0))
+        || rates
+            .iter()
+            .flatten()
+            .any(|q| !(q.is_finite() && *q >= 0.0))
+    {
+        return Err("regime likelihood: dimensions, multipliers or rates are invalid".into());
+    }
+    let total: f64 = prior.iter().sum();
+    if !(total.is_finite() && total > 0.0) || prior.iter().any(|w| !(*w >= 0.0)) {
+        return Err("regime likelihood: prior is not a distribution".into());
+    }
+    let mut weights: Vec<f64> = prior.iter().map(|w| w / total).collect();
+    let mut log_likelihood = 0.0;
+    let mut generator = vec![vec![0.0; n]; n];
+    for step in steps {
+        for i in 0..n {
+            let mut leaving = 0.0;
+            for j in 0..n {
+                if i != j {
+                    generator[i][j] = rates[i][j] * step.duration;
+                    leaving += rates[i][j];
+                }
+            }
+            generator[i][i] = -leaving * step.duration - multipliers[i] * step.compensator;
+        }
+        let transition = small_matrix_exponential(&generator);
+        let mut next = vec![0.0; n];
+        for i in 0..n {
+            if weights[i] != 0.0 {
+                for j in 0..n {
+                    next[j] += weights[i] * transition[i][j];
+                }
+            }
+        }
+        if step.event {
+            for (weight, m) in next.iter_mut().zip(multipliers) {
+                *weight *= m;
+            }
+        }
+        let mass: f64 = next.iter().sum();
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err("regime likelihood: forward mass vanished or is not finite".into());
+        }
+        log_likelihood += mass.ln();
+        for (weight, value) in weights.iter_mut().zip(&next) {
+            *weight = value / mass;
+        }
+    }
+    Ok(log_likelihood)
+}
+
+/// Estimated regime transition rates and the evidence for them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegimeRateFit {
+    /// The rates to use: the estimate when it is adopted, else `current`.
+    pub rates: Vec<Vec<f64>>,
+    pub adopted: bool,
+    /// Log-likelihood of the estimate minus that of `current`, on the
+    /// training part and on the held-out part of the record (nats).
+    pub train_gain: f64,
+    pub holdout_gain: f64,
+    pub train_steps: usize,
+    pub holdout_steps: usize,
+    pub evaluations: usize,
+}
+
+/// Maximum-likelihood regime rates inside declared bounds, from the steps
+/// of recorded streams (`regime_steps`), each with the index its held-out
+/// part starts at. Only the edges with a positive bound are free, each in
+/// (bound·1e-6, bound]; the search starts at `current` and is a cyclic
+/// golden-section search of one edge at a time in log rate (a local
+/// search: the likelihood is not known to be unimodal). The held-out
+/// log-likelihood of a stream is its whole log-likelihood minus its
+/// training part's (chain rule), so the held-out part is conditioned on
+/// the regime weights the training part leaves. The estimate is adopted
+/// only if it improves both parts; otherwise `current` is returned.
+pub fn fit_regime_rates(
+    streams: &[(Vec<RegimeStep>, usize)],
+    multipliers: &[f64],
+    prior: &[f64],
+    current: &[Vec<f64>],
+    bounds: &[Vec<f64>],
+) -> Result<RegimeRateFit> {
+    let n = multipliers.len();
+    if current.len() != n
+        || bounds.len() != n
+        || current.iter().chain(bounds).any(|row| row.len() != n)
+        || streams.iter().any(|(steps, split)| *split > steps.len())
+    {
+        return Err("regime rate fit: dimensions or split are invalid".into());
+    }
+    let edges: Vec<(usize, usize)> = (0..n)
+        .flat_map(|i| (0..n).map(move |j| (i, j)))
+        .filter(|(i, j)| i != j && bounds[*i][*j] > 0.0)
+        .collect();
+    for (i, row) in current.iter().enumerate() {
+        for (j, q) in row.iter().enumerate() {
+            if !(q.is_finite() && *q >= 0.0) || *q > bounds[i][j] {
+                return Err("regime rate fit: current rates are outside the declared bounds".into());
+            }
+        }
+    }
+    let train_steps: usize = streams.iter().map(|(_, split)| *split).sum();
+    let holdout_steps: usize = streams.iter().map(|(steps, split)| steps.len() - split).sum();
+    let mut evaluations = 0usize;
+    let mut train = |rates: &[Vec<f64>]| -> Result<f64> {
+        evaluations += 1;
+        streams.iter().try_fold(0.0, |sum, (steps, split)| {
+            Ok(sum + regime_log_likelihood(&steps[..*split], multipliers, rates, prior)?)
+        })
+    };
+    let unchanged = |rates: Vec<Vec<f64>>, evaluations: usize| RegimeRateFit {
+        rates,
+        adopted: false,
+        train_gain: 0.0,
+        holdout_gain: 0.0,
+        train_steps,
+        holdout_steps,
+        evaluations,
+    };
+    if edges.is_empty() || train_steps == 0 || holdout_steps == 0 {
+        return Ok(unchanged(current.to_vec(), 0));
+    }
+    let start = train(current)?;
+    let mut rates = current.to_vec();
+    let mut best = start;
+    const GOLDEN: f64 = 0.618_033_988_749_894_9;
+    for _sweep in 0..4 {
+        let before = best;
+        for &(i, j) in &edges {
+            let (mut low, mut high) = ((bounds[i][j] * 1e-6).ln(), bounds[i][j].ln());
+            let kept = rates[i][j];
+            let mut value = |x: f64, rates: &mut Vec<Vec<f64>>| -> Result<f64> {
+                rates[i][j] = x.exp().min(bounds[i][j]);
+                train(rates)
+            };
+            let mut a = high - GOLDEN * (high - low);
+            let mut b = low + GOLDEN * (high - low);
+            let mut fa = value(a, &mut rates)?;
+            let mut fb = value(b, &mut rates)?;
+            for _ in 0..24 {
+                if fa >= fb {
+                    high = b;
+                    b = a;
+                    fb = fa;
+                    a = high - GOLDEN * (high - low);
+                    fa = value(a, &mut rates)?;
+                } else {
+                    low = a;
+                    a = b;
+                    fa = fb;
+                    b = low + GOLDEN * (high - low);
+                    fb = value(b, &mut rates)?;
+                }
+            }
+            let (x, found) = if fa >= fb { (a, fa) } else { (b, fb) };
+            // Never worse than where this edge started.
+            if found > best {
+                rates[i][j] = x.exp().min(bounds[i][j]);
+                best = found;
+            } else {
+                rates[i][j] = kept;
+            }
+        }
+        if best - before <= 1e-9 * (1.0 + best.abs()) {
+            break;
+        }
+    }
+    let whole = |rates: &[Vec<f64>]| -> Result<f64> {
+        streams.iter().try_fold(0.0, |sum, (steps, _)| {
+            Ok(sum + regime_log_likelihood(steps, multipliers, rates, prior)?)
+        })
+    };
+    let train_gain = best - start;
+    let holdout_gain = (whole(&rates)? - best) - (whole(current)? - start);
+    if train_gain > 0.0 && holdout_gain > 0.0 {
+        Ok(RegimeRateFit {
+            rates,
+            adopted: true,
+            train_gain,
+            holdout_gain,
+            train_steps,
+            holdout_steps,
+            evaluations,
+        })
+    } else {
+        let mut kept = unchanged(current.to_vec(), evaluations);
+        kept.train_gain = train_gain;
+        kept.holdout_gain = holdout_gain;
+        Ok(kept)
+    }
+}
