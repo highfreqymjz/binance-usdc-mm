@@ -20,8 +20,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(unix)]
-pub mod recorded_shadow;
 fn emit_shadow_evaluations(
     runlog: &crate::runlog::RunLog,
     session: &mut Session,

@@ -94,7 +94,7 @@ Session 已移除 Held/Frozen 等经济等待队列。public/private/side/no-mes
 
 Real requires `ModelRelease::admit` for every initial or replacement installation. Static mode requires a SHA-bound `model_release_file`. Adaptive mode instead requires the separately approved `mm-real-adaptive-authorization-v1` schema, both `upgrade` and `own_orders`, and releases stored under the instance directory. Core and lifecycle use the same finite absolute `T`, no later than authorization expiry. A missing production qualification leaves model admission closed; a public or Shadow sample is not own-order evidence.
 
-仅在采集主机上执行 `exchange-connectors --venue binance --environment live --symbol BTCUSDC recorded-shadow --config <config> --evidence <closed-public-wal> --output <fresh-directory>` 可进行隔离诊断回放。默认在首次构建失败或首次 QVI 评价后结束；加 `--through-recording` 则继续读取已关闭的录制段，可观察真实录制中发生的重试和自然失配，并汇总提案及 ComputeDeadline。回放不使用私有流、执行驱动或控制套接字，只写独立的 Core WAL；Core 和生命周期必须绑定相同的绝对 T。回放不等于实时 Shadow 验收，也不能证明未在录制中发生的升级。
+实时 Shadow 和已授权 Real 均从正常运行时已提交的证据学习，继续使用该实例现有的公共/私有证据 WAL、Core WAL 和 runlog。不另外录制行情或创建诊断 WAL。实时验收直接查看该实例的 `model_lifecycle.json` 和 runlog；Shadow 保持零发送，Real 的授权与准入不变。
 
 ## 4. 离线构建与资格
 
