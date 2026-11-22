@@ -507,6 +507,9 @@ pub struct Assembler {
     wire_bytes: usize,
     maximum_wire_bytes: usize,
     records: u64,
+    /// Accepted records that carry an exchange-timed aggressor trade, by
+    /// side (0 buy, 1 sell): the events the physical-time Hawkes fit reads.
+    aggressor_events: [u64; 2],
 }
 
 pub struct Exporter {
@@ -559,6 +562,7 @@ impl Assembler {
             wire_bytes: 0,
             maximum_wire_bytes,
             records: 0,
+            aggressor_events: [0; 2],
         })
     }
     pub fn spec(&self) -> &Spec {
@@ -570,6 +574,10 @@ impl Assembler {
     }
     pub fn wire_bytes(&self) -> usize {
         self.wire_bytes
+    }
+    /// Accepted records with an exchange-timed aggressor trade, buy and sell.
+    pub fn aggressor_events(&self) -> [u64; 2] {
+        self.aggressor_events
     }
     /// Sequence breaks and notes so far, by reason.
     pub fn breaks(&self) -> &BTreeMap<String, u64> {
@@ -864,6 +872,13 @@ impl Assembler {
         *self.signatures.entry(batch.signature.clone()).or_default() += 1;
         self.last_time = Some(received.time);
         self.records += 1;
+        if batch.frame.exchange_time_ns.is_some()
+            && let Some(content) = &batch.content
+        {
+            for (count, trade) in self.aggressor_events.iter_mut().zip(&content.trades) {
+                *count += u64::from(trade.is_some());
+            }
+        }
         Ok(())
     }
     fn dataset(
@@ -924,6 +939,7 @@ impl Assembler {
             wire_bytes: self.wire_bytes,
             maximum_wire_bytes: self.maximum_wire_bytes,
             records: self.records,
+            aggressor_events: self.aggressor_events,
         };
         copy.end("snapshot");
         if let Some((prior_time, initial)) = prior {
