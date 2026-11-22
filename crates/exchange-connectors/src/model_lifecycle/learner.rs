@@ -210,6 +210,39 @@ pub(super) fn request(
     }
 }
 impl LearnerState {
+    fn restore(directory: &Path, contract: &str) -> Result<Self> {
+        let mut current: LearnerState =
+            match evidence_checkpoint::read_state(directory, SNAPSHOT, contract)? {
+                Some(saved) => saved,
+                None => evidence_checkpoint::read_state(directory, LEGACY_SNAPSHOT, contract)?
+                    .unwrap_or_default(),
+            };
+        if let Some(cut) = current.shared_cut.take() {
+            if current.position.is_some() {
+                return Err("ambiguous learner checkpoint position".into());
+            }
+            let state = current
+                .own_progress
+                .state_at(cut)
+                .cloned()
+                .ok_or("shared learner cut mismatch")?;
+            current.position = Some((cut.0, cut.1, state));
+        }
+        // Serialized Arc fields no longer share a pointer after recovery. Reattach
+        // the live Hawkes memory only to the exact restored artifact.
+        if let Some(online) = &mut current.collection.online {
+            let artifact = current
+                .position
+                .as_ref()
+                .and_then(|p| p.2.continuous.as_ref())
+                .ok_or("learner model absent at saved cut")?;
+            if artifact.identity()? != online.artifact.identity()? {
+                return Err("learner model changed at saved cut".into());
+            }
+            online.artifact = Arc::clone(artifact);
+        }
+        Ok(current)
+    }
     fn save(&mut self, directory: &Path, policy: &Policy, contract: &str) -> Result<()> {
         // Encode the shared replay state once. Restore the in-memory pointer even
         // when publication fails, before advancing the retention watermark.
@@ -363,36 +396,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     lock.try_lock()
         .map_err(|e| format!("learner state already in use: {e}"))?;
     let contract = identity(policy, &config.binding)?;
-    let mut current: LearnerState =
-        match evidence_checkpoint::read_state(directory, SNAPSHOT, &contract)? {
-            Some(saved) => saved,
-            None => evidence_checkpoint::read_state(directory, LEGACY_SNAPSHOT, &contract)?
-                .unwrap_or_default(),
-        };
-    if let Some(cut) = current.shared_cut.take() {
-        if current.position.is_some() {
-            return Err("ambiguous learner checkpoint position".into());
-        }
-        let state = current
-            .own_progress
-            .state_at(cut)
-            .cloned()
-            .ok_or("shared learner cut mismatch")?;
-        current.position = Some((cut.0, cut.1, state));
-    }
-    // Serialized Arc fields no longer share a pointer after recovery. Reattach
-    // the live Hawkes memory only to the exact restored artifact.
-    if let Some(online) = &mut current.collection.online {
-        let artifact = current
-            .position
-            .as_ref()
-            .and_then(|p| p.2.continuous.as_ref())
-            .ok_or("learner model absent at saved cut")?;
-        if artifact.identity()? != online.artifact.identity()? {
-            return Err("learner model changed at saved cut".into());
-        }
-        online.artifact = Arc::clone(artifact);
-    }
+    let mut current = LearnerState::restore(directory, &contract)?;
     let mut answered = read::<Answer>(&directory.join(RESPONSE))?.map(|a| a.request);
     let mut scorer = scoring::Scorer::open(directory)?;
     let mut fit: Option<(String, std::thread::JoinHandle<Result<BuildOutcome>>)> = None;
@@ -439,8 +443,35 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             }
             if let Some((id, req)) = request {
                 let launched = (|| {
+                    // The public watermark can overtake a request in transit. Replay
+                    // a separate snapshot through its exact cut, preserving live warmup.
+                    let historical = current
+                        .position
+                        .as_ref()
+                        .is_some_and(|p| p.0 > cut.sequence);
+                    let mut previous;
+                    let input = if historical {
+                        previous = LearnerState::restore(directory, &contract)?;
+                        if previous
+                            .position
+                            .as_ref()
+                            .is_some_and(|p| p.0 > cut.sequence)
+                        {
+                            return Err("fit cut predates the retained learner checkpoint".into());
+                        }
+                        if previous
+                            .position
+                            .as_ref()
+                            .is_none_or(|p| p.0 < cut.sequence)
+                        {
+                            previous.advance(config, policy, &cut)?;
+                        }
+                        &mut previous
+                    } else {
+                        &mut current
+                    };
                     let (sequence, hash, state) =
-                        current.position.clone().ok_or("learner WAL unavailable")?;
+                        input.position.clone().ok_or("learner WAL unavailable")?;
                     if sequence != cut.sequence
                         || mm_core::journal::hex(&hash) != cut.chain_hash
                         || state.model_epoch != req.epoch
@@ -450,8 +481,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         );
                     }
                     // On restart this request is replayed from its original input.
-                    current.save(directory, policy, &contract)?;
-                    current.collection.window.rotate(
+                    if !historical {
+                        input.save(directory, policy, &contract)?;
+                    }
+                    input.collection.window.rotate(
                         "fit_cut",
                         policy.window_wire_bytes,
                         policy.window_wire_bytes.saturating_mul(2),
@@ -463,9 +496,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         &config.core_wal,
                         config.maximum_record_bytes,
                         (sequence, hash),
-                        &mut current.own_progress,
+                        &mut input.own_progress,
                     )?;
-                    let generations = current.collection.window.closed.clone();
+                    let generations = input.collection.window.closed.clone();
                     let (policy, binding, directory) =
                         (policy.clone(), config.binding.clone(), directory.clone());
                     std::thread::Builder::new()
