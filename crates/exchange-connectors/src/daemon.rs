@@ -1939,6 +1939,8 @@ pub(crate) fn run_stoppable(
             config.maximum_record_bytes,
         )?
     };
+    let learner_reads_wal = config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some() || p.own_orders.as_ref().is_some_and(|own| own.checkpoint_directory.is_some()));
+    if learner_reads_wal { engine.allow_journal_reader_group()?; }
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
     engine.set_checkpoint_policy(config.core_wal_checkpoint.policy())?;
     engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
@@ -2025,10 +2027,11 @@ pub(crate) fn run_stoppable(
     }
     let mut lifecycle = match &config.model_lifecycle {
         Some(policy) => {
-            session.set_observation_tap(Some(crate::session::ObservationTap {
-                schema: policy.schema()?,
-                batches: vec![],
-            }));
+            if policy.learner_directory.is_none() {
+                session.set_observation_tap(Some(crate::session::ObservationTap {
+                    schema: policy.schema()?, batches: vec![],
+                }));
+            }
             let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
                 policy.clone(),
                 &config.binding,
@@ -2130,7 +2133,7 @@ pub(crate) fn run_stoppable(
     let mut status_written: Option<Instant> = None;
     // Own-order learning evidence (final design §9.2): its own durable store.
     let learning_dir = state_dir(&config).join("learning");
-    let opened = crate::learning_store::Store::open(learning_dir, base_ns);
+    let opened = crate::learning_store::Store::open(learning_dir, base_ns, learner_reads_wal);
     let mut learning_failure = opened.as_ref().err().cloned();
     let mut learning = opened.ok();
     if let Some(store) = &mut learning {
@@ -2446,6 +2449,7 @@ pub(crate) fn run_stoppable(
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
     let mut learning_flushed: Option<Instant> = None;
+    let mut learner_cut_published = Instant::now();
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
@@ -3340,7 +3344,14 @@ pub(crate) fn run_stoppable(
             if let (Some(result), Some((_, started, begin))) = (written, checkpoint_job.take()) {
                 let finishing = Instant::now();
                 let finished = match result {
-                    Ok(file) => engine.checkpoint_finish(file),
+                    Ok(file) => {
+                        let limit = crate::model_lifecycle::learner::archive_limit(&config).unwrap_or_else(|reason| {
+                            runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                .detail(&format!("keeping Core WAL for learner: {reason}")));
+                            0
+                        });
+                        engine.checkpoint_finish_through(file, limit)
+                    }
                     Err(reason) => {
                         let _ = engine.checkpoint_failed();
                         Err(reason)
@@ -3568,8 +3579,12 @@ pub(crate) fn run_stoppable(
                 learning_flushed = Some(Instant::now());
                 // The failure latches; report it once, not every loop turn.
                 let already_failed = learning_failure.is_some();
+                let publish_cut = learner_reads_wal && learner_cut_published.elapsed() >= Duration::from_secs(1);
+                if publish_cut {
+                    learner_cut_published = Instant::now();
+                }
                 if let Err(reason) =
-                    flush_learning(&mut engine, &mut learning, &mut learning_failure, false)
+                    flush_learning(&mut engine, &mut learning, &mut learning_failure, publish_cut)
                     && !already_failed
                 {
                     if let Some(driver) = &mut driver {

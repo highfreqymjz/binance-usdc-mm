@@ -489,6 +489,7 @@ impl Dataset {
 /// dataset's sequences, receipts and retained wire payloads. It holds no
 /// kernel: [`Exporter`] feeds it from a replay, the model lifecycle
 /// (`model_lifecycle`) from the live session's own committed batches.
+#[derive(Serialize, Deserialize)]
 pub struct Assembler {
     spec: Spec,
     current: Option<(Sequence, Vec<Annotation>)>,
@@ -502,7 +503,7 @@ pub struct Assembler {
     /// receipt of each (run, source): what `accept` and `feature_sources`
     /// used to find by scanning the audit backwards for every packet.
     newest_by_source: BTreeMap<String, Arc<ReceiptEvidence>>,
-    epoch_by_run_source: BTreeMap<(String, String), u64>,
+    epoch_by_run_source: BTreeMap<String, BTreeMap<String, u64>>,
     wire_payloads: BTreeMap<String, Arc<str>>,
     wire_bytes: usize,
     maximum_wire_bytes: usize,
@@ -580,6 +581,9 @@ impl Assembler {
     /// Records accepted into sequences (priors excluded).
     pub fn records(&self) -> u64 {
         self.records
+    }
+    pub fn receipt_count(&self) -> usize {
+        self.receipt_audit.len()
     }
     pub fn wire_bytes(&self) -> usize {
         self.wire_bytes
@@ -753,10 +757,8 @@ impl Assembler {
             (None, Some(owned)) => Arc::new(owned),
             (None, None) => return Err("training receipt lost during acceptance".into()),
         };
-        self.epoch_by_run_source.insert(
-            (receipt.run_id.clone(), receipt.source.clone()),
-            receipt.epoch,
-        );
+        self.epoch_by_run_source.entry(receipt.run_id.clone()).or_default()
+            .insert(receipt.source.clone(), receipt.epoch);
         self.newest_by_source
             .insert(receipt.source.clone(), Arc::clone(&receipt));
         self.receipt_audit.push(receipt);
@@ -780,7 +782,7 @@ impl Assembler {
         }
         if self
             .epoch_by_run_source
-            .get(&(receipt.run_id.clone(), receipt.source.clone()))
+            .get(&receipt.run_id).and_then(|sources| sources.get(&receipt.source))
             .is_some_and(|previous| *previous != receipt.epoch)
         {
             self.end("source_epoch_changed");

@@ -5955,6 +5955,26 @@ pub struct Refilter {
     incumbent_log_score: f64,
     candidate_log_score: f64,
 }
+/// Only the model-dependent result crosses the process boundary. The Trader
+/// supplies its own release, execution context and exact committed cut.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoredPosterior {
+    artifact: String,
+    base: (u64, Delivered),
+    sequence: u64,
+    evidence_records: u64,
+    score_after: u64,
+    scores: (u64, f64, f64),
+    information: crate::joint::qvi::State,
+    joint: crate::joint::belief_qvi::JointPosterior,
+    time: f64,
+    flow: String,
+    resources: Vec<f64>,
+    batch_time: Option<f64>,
+    sources: FilteredSources,
+    likelihood: Option<LikelihoodRecord>,
+}
 impl Refilter {
     pub fn new(
         artifact: crate::joint::qvi_runtime::Artifact,
@@ -5981,6 +6001,62 @@ impl Refilter {
             candidate_log_score: 0.0,
         })
     }
+    pub fn score_after(&self) -> u64 { self.score_after }
+
+    pub fn scored_posterior(&self) -> Result<ScoredPosterior> {
+        let state = self.filter.as_ref().ok_or("candidate prior unavailable")?;
+        Ok(ScoredPosterior {
+            artifact: self.artifact_hash()?, base: self.base.clone().ok_or("missing lineage prior")?,
+            sequence: self.last_sequence, evidence_records: self.evidence_records,
+            score_after: self.score_after, scores: self.scores(),
+            information: state.continuous_state.clone().ok_or("missing candidate information")?,
+            joint: state.continuous_joint.clone().ok_or("missing candidate joint posterior")?,
+            time: state.continuous_time.ok_or("missing candidate clock")?,
+            flow: state.continuous_flow.clone().ok_or("missing candidate flow")?,
+            resources: state.continuous_resources.clone(), batch_time: state.continuous_batch_time,
+            sources: state.continuous_sources.clone().ok_or("missing candidate sources")?,
+            likelihood: state.continuous_likelihood.clone(),
+        })
+    }
+
+    pub fn accept_scored(&mut self, result: ScoredPosterior, cut: u64, mut context: State) -> Result<()> {
+        if result.sequence != cut || result.artifact != self.artifact_hash()? || result.score_after != self.score_after
+            || result.base.0 == 0 || result.base.0 > cut || result.evidence_records > cut
+            || result.scores.0 > cut.saturating_sub(self.score_after)
+            || !result.scores.1.is_finite() || !result.scores.2.is_finite()
+            || result.joint.time != result.time || result.sources.source_sequences != context.source_sequences
+            || result.sources.public_sources != context.public_sources {
+            return Err("scored posterior differs from the requested model, cut or source watermarks".into());
+        }
+        use crate::joint::qvi::SparseInformationModel;
+        self.artifact.joint_kernel(&self.artifact.joint).validate_state(result.time, &result.joint)?;
+        let projected = self.artifact.model.known_projection(&result.joint)?;
+        if crate::joint::controller::fingerprint(&projected)? != crate::joint::controller::fingerprint(&result.information)? {
+            return Err("scored posterior projection mismatch".into());
+        }
+        let budgets = &self.artifact.model.risk_budgets;
+        if result.resources.len() != budgets.len() || context.continuous_resources.len() != budgets.len()
+            || budgets.iter().zip(&result.resources).zip(&context.continuous_resources).any(|((budget, resource), ceiling)| {
+                !resource.is_finite() || *resource < budget.minimum || resource > ceiling
+            }) {
+            return Err("scored posterior exceeds available risk resources".into());
+        }
+        context.continuous = Some(Arc::new(self.artifact.clone()));
+        context.continuous_state = Some(result.information);
+        context.continuous_joint = Some(result.joint);
+        context.continuous_time = Some(result.time);
+        context.continuous_flow = Some(result.flow);
+        context.continuous_resources = result.resources;
+        context.continuous_sources = Some(result.sources);
+        context.continuous_batch_time = result.batch_time;
+        context.continuous_likelihood = result.likelihood;
+        self.filter = Some(context);
+        self.base = Some(result.base);
+        self.last_sequence = cut;
+        self.evidence_records = result.evidence_records;
+        (self.scored_records, self.incumbent_log_score, self.candidate_log_score) = result.scores;
+        Ok(())
+    }
     /// Journal record this refilter has consumed through.
     pub fn last_sequence(&self) -> u64 {
         self.last_sequence
@@ -5998,6 +6074,9 @@ impl Refilter {
         Ok(self.artifact.identity()?.0)
     }
     pub fn visit(&mut self, sequence: u64, before: &State, event: &Event, after: &State) -> Result<()> {
+        if self.last_sequence != 0 && self.last_sequence.checked_add(1) != Some(sequence) {
+            return Err("refilter records are not consecutive".into());
+        }
         // Even a fact with no likelihood contribution belongs to the
         // audited causal prefix and must advance the WAL watermark.
         self.last_sequence = sequence;
@@ -6792,14 +6871,8 @@ impl Engine {
     }
     /// A durable canonical WAL boundary for an external learning batch.
     pub fn learning_watermark(&mut self) -> Result<(u64, String)> {
-        self.journal.commit()?;
-        let (sequence, hash) = self.journal.head();
-        Ok((
-            sequence
-                .checked_sub(1)
-                .ok_or("canonical WAL has no committed record")?,
-            hash.iter().map(|b| format!("{b:02x}")).collect(),
-        ))
+        let (sequence, hash) = self.journal_cut()?;
+        Ok((sequence, crate::journal::hex(&hash)))
     }
     /// Recover only learning evidence missed after a verified durable cursor.
     /// This reuses canonical WAL application and never replays external sends.
@@ -7207,7 +7280,7 @@ impl Engine {
         let work = self.checkpoint_begin()?;
         let written = work.write_with(step);
         match written {
-            Ok(file) => self.checkpoint_finish_with(file, step),
+            Ok(file) => self.checkpoint_finish_with(file, u64::MAX, step),
             Err(reason) => {
                 self.checkpoint_failed()?;
                 Err(reason)
@@ -7250,11 +7323,16 @@ impl Engine {
     /// the oldest retained one covers are archived. Without a checkpoint
     /// policy nothing is retired.
     pub fn checkpoint_finish(&mut self, file: CheckpointFile) -> Result<CheckpointReport> {
-        self.checkpoint_finish_with(file, &mut |_| Ok(()))
+        self.checkpoint_finish_through(file, u64::MAX)
+    }
+    /// Keep all records after the slowest durable external consumer.
+    pub fn checkpoint_finish_through(&mut self, file: CheckpointFile, archive_through: u64) -> Result<CheckpointReport> {
+        self.checkpoint_finish_with(file, archive_through, &mut |_| Ok(()))
     }
     fn checkpoint_finish_with(
         &mut self,
         file: CheckpointFile,
+        archive_through: u64,
         step: &mut dyn FnMut(crate::checkpoint::Step) -> Result<()>,
     ) -> Result<CheckpointReport> {
         use crate::checkpoint::{self, Step};
@@ -7295,7 +7373,7 @@ impl Engine {
         self.update_companion_bytes()?;
         step(Step::Pruned)?;
         let archived = if self.verified.len() >= retained {
-            self.journal.archive_through(oldest)
+            self.journal.archive_through(oldest.min(archive_through))
         } else {
             Ok(Vec::new())
         };
@@ -7356,6 +7434,8 @@ impl Engine {
         (self.journal.bytes_written(), self.journal.companion_bytes())
     }
     /// See `Journal::set_segment_bytes`.
+    #[cfg(unix)]
+    pub fn allow_journal_reader_group(&mut self) -> Result<()> { self.journal.allow_reader_group() }
     pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
         self.journal.set_segment_bytes(limit)
     }
@@ -7453,16 +7533,18 @@ impl Engine {
     /// journal on the single writer.
     pub fn replace_model_prepared(&mut self, refilter: Refilter, now_ns: u64) -> Result<u64> {
         self.check_refilter_candidate(&refilter)?;
-        self.journal.commit()?;
-        if refilter.last_sequence != self.journal.head().0 {
+        if refilter.last_sequence != self.journal_cut()?.0 {
             return Err("prepared refilter does not cover the committed journal head".into());
         }
         self.commit_refilter(refilter, now_ns)
     }
-    /// Durable head of the journal: the cut a read-only history pass may use.
+    /// Last committed record and its hash (inclusive replay boundary).
     pub fn journal_cut(&mut self) -> Result<(u64, [u8; 32])> {
         self.journal.commit()?;
-        Ok(self.journal.head())
+        let (next, hash) = self.journal.head();
+        let sequence = next.checked_sub(1).filter(|sequence| *sequence > 0)
+            .ok_or("canonical WAL has no committed record")?;
+        Ok((sequence, hash))
     }
     /// Starts retaining every record committed from now on, with the state
     /// before and after it, up to `capacity` records; returns the durable
@@ -8161,12 +8243,12 @@ impl Engine {
         path: &Path,
         max_record: usize,
         policy: TailPolicy,
-        visit: F,
+        mut visit: F,
     ) -> Result<State>
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_to(path, max_record, policy, None, visit)
+        Self::inspect_history_to(path, max_record, policy, None, |s, _, b, e, a| visit(s, b, e, a))
     }
     /// Inspect the same Core event path through an exact durable chain cut.
     /// The cutoff record is validated and applied, but no subsequent frame is
@@ -8177,10 +8259,16 @@ impl Engine {
         max_record: usize,
         sequence: u64,
         chain_hash: [u8; 32],
-        visit: F,
+        mut visit: F,
     ) -> Result<State>
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
+    {
+        Self::inspect_history_through_hashed(path, max_record, sequence, chain_hash, |s, _, b, e, a| visit(s, b, e, a))
+    }
+    /// Includes the verified chain hash of each visited record in the same pass.
+    pub fn inspect_history_through_hashed<F>(path: &Path, max_record: usize, sequence: u64, chain_hash: [u8; 32], visit: F) -> Result<State>
+    where F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
         if sequence == 0 {
             return Err("causal history cut precedes Core initialization".into());
@@ -8201,7 +8289,7 @@ impl Engine {
         mut visit: F,
     ) -> Result<State>
     where
-        F: FnMut(u64, &State, &Event, &State) -> Result<()>,
+        F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
         if let Some(gap) = crate::journal::gap(path)? {
             return Err(format!(
@@ -8222,7 +8310,7 @@ impl Engine {
                 .as_ref()
                 .ok_or("core journal missing initialization")?;
             if let Some(before) = before.as_ref() {
-                visit(row.sequence, before, &event, after)?;
+                visit(row.sequence, reader.head().1, before, &event, after)?;
             }
             if let Some((sequence, expected_hash)) = cut
                 && row.sequence == sequence
@@ -8259,6 +8347,37 @@ impl Engine {
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
+        Self::inspect_history_after_hashed(path, max_record, state, after, through,
+            |sequence, _, before, event, current| visit(sequence, before, event, current))
+    }
+    /// As `inspect_history_after`, with the verified hash of each visited row.
+    pub fn inspect_history_after_hashed<F>(
+        path: &Path,
+        max_record: usize,
+        state: State,
+        after: (u64, [u8; 32]),
+        through: u64,
+        visit: F,
+    ) -> Result<(State, [u8; 32])>
+    where
+        F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+    {
+        Self::inspect_history_after_position(path, max_record, state, after, through, &mut None, visit)
+    }
+    /// Resume a consumer from its physical frame boundary and update that
+    /// position only after the requested logical cut has been reached.
+    pub fn inspect_history_after_position<F>(
+        path: &Path,
+        max_record: usize,
+        state: State,
+        after: (u64, [u8; 32]),
+        through: u64,
+        position: &mut Option<crate::journal::ReadPosition>,
+        mut visit: F,
+    ) -> Result<(State, [u8; 32])>
+    where
+        F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+    {
         if through <= after.0 {
             return Ok((state, after.1));
         }
@@ -8272,6 +8391,9 @@ impl Engine {
             target: false,
         };
         let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
+        if let Some(saved) = *position {
+            reader.seek_after(saved, after)?;
+        }
         while let Some(row) = reader.next() {
             let row = row?;
             if replay.covers(row.sequence) {
@@ -8287,10 +8409,11 @@ impl Engine {
                 .state
                 .as_ref()
                 .ok_or("history continuation has no state")?;
-            visit(row.sequence, &before, &event, current)?;
+            visit(row.sequence, reader.head().1, &before, &event, current)?;
             if row.sequence == through {
                 // The chain hash after `through`, for a caller that holds
                 // the cut it asked for.
+                *position = Some(reader.position());
                 let head = reader.head().1;
                 return replay
                     .state

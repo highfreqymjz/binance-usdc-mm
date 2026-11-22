@@ -1,0 +1,502 @@
+//! Trader publishes an exact WAL cut. The learner reconstructs the observations
+//! at that cut, builds the candidate and returns its identity. Only the Trader
+//! verifies admission and installs the resulting release.
+pub(super) mod scoring;
+use super::*;
+use crate::{
+    daemon::ConfigFile,
+    learning_store::{CoreWatermark, PendingIndex},
+};
+use std::{
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    time::{Duration, Instant},
+};
+
+const REQUEST: &str = "learner-request.json";
+const RESPONSE: &str = "learner-response.json";
+const PROGRESS: &str = "learner-progress.json";
+const SNAPSHOT: &str = "window-v2.json.gz";
+const LEGACY_SNAPSHOT: &str = "window-v1.json.gz";
+const MAX_CONTROL_BYTES: u64 = 1 << 20;
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    contract: String,
+    cut: CoreWatermark,
+    epoch: u64,
+    upgrade: bool,
+    shadow: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct Answer {
+    request: String,
+    outcome: std::result::Result<BuildOutcome, String>,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct LearnerState {
+    position: Option<(u64, [u8; 32], Arc<State>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_cut: Option<(u64, [u8; 32])>,
+    #[serde(default)]
+    wal_position: Option<mm_core::journal::ReadPosition>,
+    #[serde(default)]
+    prior: Option<PriorAnchor>,
+    collection: Collection,
+    #[serde(default)]
+    own_progress: crate::action_evidence::ExportProgress,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PriorAnchor {
+    sequence: u64,
+    hash: [u8; 32],
+    state: Box<State>,
+    prior: Event,
+}
+
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > MAX_CONTROL_BYTES {
+        return Err("invalid learner control file".into());
+    }
+    let mut input = file.take(MAX_CONTROL_BYTES + 1);
+    let value = serde_json::from_reader(&mut input).map_err(|e| e.to_string())?;
+    if input.limit() == 0 {
+        return Err("learner control file exceeds bound".into());
+    }
+    Ok(Some(value))
+}
+fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("json.partial");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_CONTROL_BYTES {
+        return Err("learner control exceeds capacity".into());
+    }
+    file.write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    fs::rename(tmp, path).map_err(|e| e.to_string())?;
+    sync_directory(path.parent().ok_or("learner control directory missing")?)
+}
+type Bookmark = (u64, [u8; 32], mm_core::journal::ReadPosition);
+const RETENTION: &str = "retention-v2.json";
+
+pub(super) fn acknowledge(
+    directory: &Path,
+    contract: &str,
+    bookmark: Option<Bookmark>,
+    refilter_floor: Option<u64>,
+) -> Result<()> {
+    publish(
+        &directory.join(RETENTION),
+        &(contract, bookmark, refilter_floor),
+    )
+}
+
+pub(crate) fn archive_limit(config: &ConfigFile) -> Result<u64> {
+    let Some(policy) = &config.model_lifecycle else {
+        return Ok(u64::MAX);
+    };
+    let Some(dir) = policy
+        .learner_directory
+        .as_ref()
+        .or_else(|| policy.own_orders.as_ref()?.checkpoint_directory.as_ref())
+    else {
+        return Ok(u64::MAX);
+    };
+    let Some((contract, Some((sequence, hash, pos)), refilter_floor)) =
+        read::<(String, Option<Bookmark>, Option<u64>)>(&dir.join(RETENTION))?
+    else {
+        return Ok(0);
+    };
+    if contract != identity(policy, &config.binding)? {
+        return Err("different learner retention contract".into());
+    }
+    mm_core::journal::Journal::verify_read_position(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        pos,
+        (sequence, hash),
+    )?;
+    Ok(refilter_floor.map_or(sequence, |floor| sequence.min(floor)))
+}
+pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
+    mm_core::joint::controller::fingerprint(&("wal-learner-v1", policy, binding))
+}
+pub(super) fn progress(directory: &Path, contract: &str) -> Result<Option<Progress>> {
+    let Some((id, data)) = read::<(String, Progress)>(&directory.join(PROGRESS))? else {
+        return Ok(None);
+    };
+    if id != contract {
+        return Err("learner progress contract mismatch".into());
+    }
+    Ok(Some(data))
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn request(
+    policy: &Policy,
+    binding: &Binding,
+    directory: &Path,
+    trader: &Path,
+    state: &State,
+    cut: (u64, [u8; 32]),
+    upgrade: bool,
+    shadow: bool,
+) -> Result<Candidate> {
+    let req = Request {
+        contract: identity(policy, binding)?,
+        epoch: state.model_epoch,
+        upgrade,
+        shadow,
+        cut: CoreWatermark {
+            sequence: cut.0,
+            chain_hash: mm_core::journal::hex(&cut.1),
+        },
+    };
+    let id = mm_core::joint::controller::fingerprint(&req)?;
+    publish(&trader.join(REQUEST), &req)?;
+    let start = Instant::now();
+    loop {
+        if let Some(answer) = read::<Answer>(&directory.join(RESPONSE))?
+            && answer.request == id
+        {
+            let outcome = answer.outcome?;
+            let digest = outcome.dataset_sha256.clone();
+            let mut candidate = load_candidate(directory, outcome, &digest, shadow, state)?;
+            if candidate.release.program.contract.as_ref() != Some(&binding.contract)
+                || candidate.release.artifact.expires_ns != policy.expires_ns()?
+                || Some(candidate.release.artifact.time_origin_ns)
+                    != policy
+                        .mandate
+                        .get("time_origin_ns")
+                        .and_then(serde_json::Value::as_u64)
+            {
+                return Err("learner candidate changed contract or mandate clock".into());
+            }
+            if upgrade
+                && let Some(current) = &state.continuous
+                && candidate.release.artifact.approved_exit_policy_identity()?
+                    != current.approved_exit_policy_identity()?
+            {
+                return Err("learner candidate changed the approved disposal policy".into());
+            }
+            // Promote only a Trader-owned copy of the fully checked content.
+            candidate.staged = stage_release(trader, &candidate.release)?;
+            return Ok(candidate);
+        }
+        if start.elapsed() >= Duration::from_secs(300) {
+            return Err("learner candidate deadline elapsed".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+impl LearnerState {
+    fn save(&mut self, directory: &Path, policy: &Policy, contract: &str) -> Result<()> {
+        // Encode the shared replay state once. Restore the in-memory pointer even
+        // when publication fails, before advancing the retention watermark.
+        self.shared_cut = self.position.as_ref().and_then(|(seq, hash, state)| {
+            let cut = (*seq, *hash);
+            self.own_progress
+                .state_at(cut)
+                .filter(|other| Arc::ptr_eq(state, other))
+                .map(|_| cut)
+        });
+        let shared = self.shared_cut.and_then(|_| self.position.take());
+        let saved = evidence_checkpoint::publish_state(directory, SNAPSHOT, contract, self);
+        if let Some(position) = shared {
+            self.position = Some(position);
+        }
+        self.shared_cut = None;
+        saved?;
+        let bookmark = self
+            .position
+            .as_ref()
+            .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
+        let bookmark = if policy.own_orders.is_some() {
+            bookmark
+                .zip(self.own_progress.bookmark())
+                .map(|(a, b)| if a.0 < b.0 { a } else { b })
+        } else {
+            bookmark
+        };
+        let floor = self.prior.as_ref().map(|prior| prior.sequence);
+        acknowledge(directory, contract, bookmark, floor)
+    }
+    fn advance(&mut self, config: &ConfigFile, policy: &Policy, cut: &CoreWatermark) -> Result<()> {
+        let hash =
+            mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid learner WAL hash")?;
+        let schema = policy.schema()?;
+        let position = self.position.take();
+        let joint_maturity = policy.own_orders.as_ref().filter(|own| {
+            let expected = position
+                .as_ref()
+                .map(|(sequence, hash, _)| (*sequence, *hash, own.maturity_ns));
+            self.own_progress.cut() == expected
+        });
+        let mut visit = |sequence, chain_hash, before: &State, event: &Event, after: &State| {
+            match event {
+                Event::ObservedPrior { .. } if policy.upgrade.is_some() => {
+                    self.prior = Some(PriorAnchor {
+                        sequence,
+                        hash: chain_hash,
+                        state: Box::new(after.clone()),
+                        prior: event.clone(),
+                    });
+                }
+                Event::InstallContinuous { .. } | Event::RetireContinuous { .. } => {
+                    self.prior = None
+                }
+                _ => {}
+            }
+            if let Event::EvidenceApplied {
+                frame, applied_ns, ..
+            } = event
+                && let Some(batch) = TappedBatch::from_history(
+                    &schema,
+                    before,
+                    frame,
+                    *applied_ns,
+                    after,
+                    (sequence, chain_hash),
+                )?
+            {
+                self.collection
+                    .consume(policy, &config.binding, &batch, None);
+            }
+            Ok(())
+        };
+        let state = if let Some(own) = joint_maturity {
+            drop(position);
+            crate::action_evidence::advance_from_hashed(
+                &config.core_wal,
+                config.maximum_record_bytes,
+                cut.sequence,
+                hash,
+                own.maturity_ns,
+                own.command_capacity(),
+                &mut self.own_progress,
+                &mut visit,
+            )?;
+            self.wal_position = self.own_progress.bookmark().map(|(_, _, offset)| offset);
+            self.own_progress
+                .state_at((cut.sequence, hash))
+                .cloned()
+                .ok_or("missing shared evidence state")?
+        } else if let Some((sequence, previous, state)) = position {
+            if sequence > cut.sequence {
+                return Err("learner has already passed requested cut".into());
+            }
+            let (state, actual) = Engine::inspect_history_after_position(
+                &config.core_wal,
+                config.maximum_record_bytes,
+                Arc::unwrap_or_clone(state),
+                (sequence, previous),
+                cut.sequence,
+                &mut self.wal_position,
+                &mut visit,
+            )?;
+            if actual != hash {
+                return Err("learner WAL chain diverged".into());
+            }
+            Arc::new(state)
+        } else {
+            Arc::new(Engine::inspect_history_through_hashed(
+                &config.core_wal,
+                config.maximum_record_bytes,
+                cut.sequence,
+                hash,
+                &mut visit,
+            )?)
+        };
+        config.binding.check_state(&state)?;
+        self.position = Some((cut.sequence, hash, state));
+        Ok(())
+    }
+}
+
+pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
+    config.validate()?;
+    let policy = config
+        .model_lifecycle
+        .as_ref()
+        .ok_or("missing learner policy")?;
+    let directory = policy
+        .learner_directory
+        .as_ref()
+        .ok_or("missing learner_directory")?;
+    let trader = policy
+        .directory
+        .clone()
+        .unwrap_or_else(|| crate::daemon::state_dir(config).join("model"));
+    if directory == &trader || poll.is_zero() {
+        return Err("invalid learner directory or polling interval".into());
+    }
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("learner.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("learner state already in use: {e}"))?;
+    let contract = identity(policy, &config.binding)?;
+    let mut current: LearnerState =
+        match evidence_checkpoint::read_state(directory, SNAPSHOT, &contract)? {
+            Some(saved) => saved,
+            None => evidence_checkpoint::read_state(directory, LEGACY_SNAPSHOT, &contract)?
+                .unwrap_or_default(),
+        };
+    if let Some(cut) = current.shared_cut.take() {
+        if current.position.is_some() {
+            return Err("ambiguous learner checkpoint position".into());
+        }
+        let state = current
+            .own_progress
+            .state_at(cut)
+            .cloned()
+            .ok_or("shared learner cut mismatch")?;
+        current.position = Some((cut.0, cut.1, state));
+    }
+    // Serialized Arc fields no longer share a pointer after recovery. Reattach
+    // the live Hawkes memory only to the exact restored artifact.
+    if let Some(online) = &mut current.collection.online {
+        let artifact = current
+            .position
+            .as_ref()
+            .and_then(|p| p.2.continuous.as_ref())
+            .ok_or("learner model absent at saved cut")?;
+        if artifact.identity()? != online.artifact.identity()? {
+            return Err("learner model changed at saved cut".into());
+        }
+        online.artifact = Arc::clone(artifact);
+    }
+    let mut answered = read::<Answer>(&directory.join(RESPONSE))?.map(|a| a.request);
+    let mut scorer = scoring::Scorer::open(directory)?;
+    let mut saved_at = Instant::now();
+    let index = crate::daemon::state_dir(config).join("learning");
+    loop {
+        let request = read::<Request>(&trader.join(REQUEST))?.filter(|r| r.contract == contract);
+        let request = request
+            .map(|r| mm_core::joint::controller::fingerprint(&r).map(|id| (id, r)))
+            .transpose()?
+            .filter(|(id, _)| Some(id) != answered.as_ref());
+        let target = match &request {
+            Some((_, r)) => Some(r.cut.clone()),
+            None => PendingIndex::published_cut(&index)?,
+        };
+        if let Some(cut) = target {
+            if let Some((sequence, hash, _)) = &current.position
+                && *sequence == cut.sequence
+                && mm_core::journal::hex(hash) != cut.chain_hash
+            {
+                return Err(
+                    "learner checkpoint and target disagree at the same WAL sequence".into(),
+                );
+            }
+            let newer = current.position.as_ref().is_none_or(|p| p.0 < cut.sequence);
+            if newer {
+                current.advance(config, policy, &cut)?;
+            }
+            if let Some((id, req)) = request {
+                let outcome = (|| {
+                    let (sequence, hash, state) =
+                        current.position.as_ref().ok_or("learner WAL unavailable")?;
+                    if *sequence != cut.sequence
+                        || mm_core::journal::hex(hash) != cut.chain_hash
+                        || state.model_epoch != req.epoch
+                    {
+                        return Err(
+                            "learner cannot fit the requested historical cut or model epoch".into(),
+                        );
+                    }
+                    current.collection.window.rotate(
+                        "fit_cut",
+                        policy.window_wire_bytes,
+                        policy.window_wire_bytes.saturating_mul(2),
+                        policy.receipt_capacity().saturating_mul(2),
+                    )?;
+                    let c = fit_window(
+                        policy,
+                        &config.binding,
+                        state,
+                        current.collection.window.closed.clone(),
+                        req.upgrade,
+                        &config.core_wal,
+                        config.maximum_record_bytes,
+                        (*sequence, *hash),
+                        &mut current.own_progress,
+                        req.shadow,
+                        directory,
+                    )?;
+                    Ok(BuildOutcome {
+                        staged: c.staged,
+                        artifact_hash: c.release.artifact_hash.clone(),
+                        calibration_version: c.calibration_version,
+                        dataset_sha256: c.dataset_sha256,
+                    })
+                })();
+                current.save(directory, policy, &contract)?;
+                publish(
+                    &directory.join(RESPONSE),
+                    &Answer {
+                        request: id.clone(),
+                        outcome,
+                    },
+                )?;
+                answered = Some(id);
+                saved_at = Instant::now();
+            } else if newer && saved_at.elapsed() >= poll {
+                current.save(directory, policy, &contract)?;
+                saved_at = Instant::now();
+            }
+            if newer {
+                let c = &current.collection;
+                let info = Progress {
+                    collected: c.collected,
+                    records: c.window.records(),
+                    wire_bytes: c.window.wire_bytes(),
+                    breaks: c.window.breaks(),
+                    refusal: c.refusal.clone(),
+                    recovered: 0,
+                    aggressor_events: c.window.aggressor_events(),
+                    online: c.online.as_ref().map(|o| o.filter.stats.clone()),
+                    online_failure: c.online.as_ref().and_then(|o| o.failure.clone()),
+                };
+                publish(&directory.join(PROGRESS), &(&contract, info))?;
+            }
+        }
+        if let Some((_, _, state)) = &current.position {
+            scorer.poll(
+                &trader,
+                directory,
+                &contract,
+                config,
+                state,
+                current.prior.as_ref(),
+            )?;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}

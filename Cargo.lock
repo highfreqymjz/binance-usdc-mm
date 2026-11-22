@@ -578,6 +578,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "imbl",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

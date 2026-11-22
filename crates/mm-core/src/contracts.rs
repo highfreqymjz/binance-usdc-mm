@@ -730,11 +730,17 @@ impl ModelRelease {
     #[cfg(feature = "offline-model-tools")]
     fn verify_rebuild_mode(&self, diagnostic_only: bool) -> Result<()> {
         self.validate()?;
-        let rebuilt = if diagnostic_only {
+        let mut rebuilt = if diagnostic_only {
             self.build_request().build_diagnostic()?
         } else {
             self.build_request().build()?
         };
+        // Historical artifacts encode no released flat coefficients. Rebuild all
+        // model inputs, then compare the wire representation they actually used.
+        if self.artifact.flat_continuation_v1.is_none() && rebuilt.artifact.flat_continuation_v1.is_some() {
+            rebuilt.artifact.flat_continuation_v1 = None;
+            rebuilt.artifact_hash = rebuilt.artifact.identity()?.0;
+        }
         if rebuilt.artifact_hash != self.artifact_hash {
             return Err(
                 "release does not rebuild from its own program and error inputs (value function \

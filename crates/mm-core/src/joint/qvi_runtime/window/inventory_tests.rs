@@ -63,6 +63,7 @@ fn fixture() -> Result<(Artifact, JointPosterior)> {
         maximum_depth: 16,
     };
     let artifact = Artifact::new(ArtifactData {
+            flat_continuation_v1: None,
         time_origin_ns: 0,
         expires_ns: 500_000_000,
         maximum_review_seconds: 0.5,

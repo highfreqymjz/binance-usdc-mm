@@ -218,15 +218,21 @@ impl JointKernel<'_> {
         state: Option<&JointPosterior>,
         modes: &BTreeSet<usize>,
     ) -> Result<bool> {
-        if state.is_some_and(|state| {
-            !modes.contains(&state.known_mode)
-                || state
-                    .branches
-                    .iter()
-                    .any(|branch| !modes.contains(&branch.state.mode))
-        }) {
-            return Ok(false);
-        }
+        let Some(axes) = self.compile_nonexplosive_axes(modes)? else { return Ok(false) };
+        Ok(Self::nonexplosive_at(state, modes, &axes))
+    }
+
+    pub(crate) fn nonexplosive_at(state: Option<&JointPosterior>, modes: &BTreeSet<usize>, axes: &BTreeSet<usize>) -> bool {
+        let Some(state) = state else { return axes.is_empty() };
+        modes.contains(&state.known_mode) && state.branches.iter().all(|branch| {
+            modes.contains(&branch.state.mode) && axes.iter().all(|&h| {
+                branch.state.coordinates.get(h).is_some_and(|x| *x >= 0.0)
+                    && branch.covariance.as_ref().is_none_or(|p| p.variance(h) == 0.0)
+            })
+        })
+    }
+
+    pub(crate) fn compile_nonexplosive_axes(&self, modes: &BTreeSet<usize>) -> Result<Option<BTreeSet<usize>>> {
         let mut axes = BTreeSet::new();
         let constant =
             |f: &Affine| f.nonlinear.is_empty() && f.coefficients.iter().all(|&c| c == 0.0);
@@ -247,40 +253,28 @@ impl JointKernel<'_> {
                         .iter()
                         .any(|f| !constant(&f.variance) || f.variance.intercept < 0.0)
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 for (hidden, row) in flow.hidden_rates.iter().enumerate() {
                     for (next, field) in row.iter().enumerate() {
                         if hidden != next && rate(field, &mut axes).is_err() {
-                            return Ok(false);
+                            return Ok(None);
                         }
                     }
                 }
                 for mark in &flow.observations {
                     if !modes.contains(&mark.reset.mode) {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     for field in mark.kernel.iter().flatten() {
                         if rate(field, &mut axes).is_err() {
-                            return Ok(false);
+                            return Ok(None);
                         }
                     }
                 }
             }
         }
         for &h in &axes {
-            let Some(state) = state else {
-                return Ok(false);
-            };
-            if state.branches.iter().any(|branch| {
-                branch.state.coordinates[h] < 0.0
-                    || branch
-                        .covariance
-                        .as_ref()
-                        .is_some_and(|p| p.variance(h) != 0.0)
-            }) {
-                return Ok(false);
-            }
             for &mode in modes {
                 for flow in &self.model.modes[mode].flows {
                     let drift = &flow.drift[h];
@@ -293,7 +287,7 @@ impl JointKernel<'_> {
                             .iter()
                             .any(|f| f.loadings[h] != 0.0 && !zero(&f.variance))
                     {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     for mark in &flow.observations {
                         let reset = &mark.reset;
@@ -304,13 +298,13 @@ impl JointKernel<'_> {
                                 .get(h)
                                 .is_some_and(|row| row.iter().any(|&c| c != 0.0))
                         {
-                            return Ok(false);
+                            return Ok(None);
                         }
                     }
                 }
             }
         }
-        Ok(true)
+        Ok(Some(axes))
     }
 
     /// Uniform incremental wealth enclosure for a flow-only closure whose

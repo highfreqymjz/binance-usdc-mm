@@ -780,7 +780,57 @@ pub struct RecordReader {
     torn: Option<TornTail>,
     done: bool,
 }
+/// Physical position immediately after a verified frame. The logical cut is
+/// stored by the consumer together with its state and authenticated on resume.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ReadPosition {
+    segment: u64,
+    offset: u64,
+}
 impl RecordReader {
+    pub(crate) fn position(&self) -> ReadPosition {
+        ReadPosition {
+            segment: self.scan.segments[self.scan.current].0,
+            offset: self.scan.offset,
+        }
+    }
+
+    /// Seek using a saved position. The next frame must continue the saved
+    /// sequence and hash. An archived cursor segment uses normal replay,
+    /// which can link directly to the first retained successor.
+    pub(crate) fn seek_after(&mut self, pos: ReadPosition, cut: (u64, [u8; 32])) -> Result<()> {
+        let scan = &mut self.scan;
+        let Ok(index) = scan.segments.binary_search_by_key(&pos.segment, |entry| entry.0) else {
+            return Ok(());
+        };
+        let mut file = File::open(&scan.segments[index].1).map_err(err)?;
+        let end = file.metadata().map_err(err)?.len();
+        if pos.offset < SEGMENT_HEADER + FRAMING || pos.offset > end {
+            return Err("invalid checkpoint WAL offset".into());
+        }
+        let mut header = [0; SEGMENT_HEADER as usize];
+        file.read_exact(&mut header).map_err(err)?;
+        let magic = if pos.segment == 0 { MAGIC_V2 } else { SEGMENT_MAGIC };
+        let first = u64::from_le_bytes(header[8..16].try_into().map_err(err)?);
+        if &header[..8] != magic || first == 0 || first > cut.0 {
+            return Err("checkpoint WAL segment header mismatch".into());
+        }
+        file.seek(SeekFrom::Start(pos.offset - 32)).map_err(err)?;
+        let mut hash = [0; 32];
+        file.read_exact(&mut hash).map_err(err)?;
+        if hash != cut.1 {
+            return Err("checkpoint WAL offset does not match committed hash".into());
+        }
+        scan.current = index;
+        scan.first = first;
+        scan.file = file;
+        scan.end = end;
+        scan.offset = pos.offset;
+        scan.next = cut.0.checked_add(1).ok_or("journal sequence overflow")?;
+        scan.hash = hash;
+        Ok(())
+    }
+
     /// The incomplete final frame skipped under `TailPolicy::RepairTorn`.
     /// Known once iteration has finished; the source file is never modified.
     pub fn torn(&self) -> Option<&TornTail> {
@@ -848,6 +898,7 @@ impl Default for GroupCommit {
 pub type Barrier = Box<dyn FnMut() -> Result<()> + Send>;
 pub struct Journal {
     file: Box<dyn DurableWrite>,
+    reader_group: bool,
     /// Logical chain head, including pending (not yet durable) records.
     next: u64,
     hash: [u8; 32],
@@ -979,6 +1030,7 @@ impl Journal {
         let bytes = sealed.iter().map(|s| s.bytes).sum::<u64>() + active_bytes;
         Self {
             file,
+            reader_group: false,
             next,
             hash,
             max_record,
@@ -1059,6 +1111,20 @@ impl Journal {
     /// accepted (pending ones included).
     pub fn head(&self) -> (u64, [u8; 32]) {
         (self.next, self.hash)
+    }
+    /// Share only this writer's retained log with the instance's reader group.
+    /// Open each ordinary segment itself before changing its mode.
+    #[cfg(unix)]
+    pub fn allow_reader_group(&mut self) -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        for (_, path) in segments(&self.path)? {
+            let segment = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path).map_err(err)?;
+            if !segment.metadata().map_err(err)?.is_file() { return Err("journal segment is not regular".into()); }
+            segment.set_permissions(std::fs::Permissions::from_mode(0o640)).map_err(err)?;
+        }
+        self.reader_group = true;
+        Ok(())
     }
     /// Bytes this writer has staged; archiving does not reduce it.
     pub fn appended_bytes(&self) -> u64 {
@@ -1248,6 +1314,11 @@ impl Journal {
             options.mode(0o600);
         }
         let mut file = options.open(&temporary).map_err(err)?;
+        #[cfg(unix)]
+        if self.reader_group {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o640)).map_err(err)?;
+        }
         file.write_all(&header).map_err(err)?;
         file.sync_all().map_err(err)?;
         std::fs::rename(&temporary, &path).map_err(err)?;
@@ -1559,6 +1630,21 @@ impl Journal {
     }
     pub fn reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         Self::reader_with_policy(path, max_record, TailPolicy::Strict)
+    }
+    /// Authenticate a durable consumer bookmark before using it for archival.
+    pub fn verify_read_position(path: &Path, max_record: usize, position: ReadPosition, cut: (u64, [u8; 32])) -> Result<()> {
+        let mut reader = Self::reader(path, max_record)?;
+        reader.seek_after(position, cut)?;
+        if reader.head() != (cut.0.checked_add(1).ok_or("journal sequence overflow")?, cut.1) {
+            return Err("consumer bookmark no longer retained".into());
+        }
+        // The offset authenticates the preceding checksum. The verified
+        // successor independently binds that checksum to its sequence.
+        let next = reader.next().ok_or("awaiting committed successor for archival")??;
+        if next.sequence != cut.0 + 1 || next.previous_hash != cut.1 {
+            return Err("consumer bookmark has no matching WAL successor".into());
+        }
+        Ok(())
     }
     /// Learning replay requires the original chain from genesis. Fill a retained
     /// prefix gap only from exact, untransformed sealed files. The normal Scan

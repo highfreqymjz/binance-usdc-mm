@@ -5,7 +5,7 @@
 ## 生产和数学红线
 
 - **共用两个 Rust crates，但目标为两个计算进程**：Trader/Learner 可为两个独立二进制，不增加第二套交易数学或账务。`mm-core` 唯一持有真实 Canonical/Joint Kernel、QR-Marked Hawkes、Joint Bayesian b(Z,Θ)、净财富 Bellman/QVI、风险/账务、WAL 和订单 FSM；`exchange-connectors` 只负责真实 Binance 观察与协议/账户/请求预算/传输/服务。只有真实无发送 Shadow 与**另外取得明确用户及交易所许可的** Real 两种交易模式；Recorder、离线构建、Watchdog、Query 不是独立经济策略。
-- **一个固定绝对经济终点 T 和真实处置 g**，完全考虑在途订单、未通知成交、费用/Funding、延迟/失联/退出失败与授权资源。**现行源码 Maker=0 是待修复的实施约束，不是最终费率策略**；目标从真实账户核验有符号 Maker 费率/返佣与 Taker 费率并计入同一财富核，现行门禁未修复前不可绕过；主动成交限另外授权的减险/处置。收益目标为**可清算期望净财富**，成交量仅 KPI；不能保证盈利。
+- **一个固定绝对经济终点 T 和真实处置 g**，完全考虑在途订单、未通知成交、费用/Funding、延迟/失联/退出失败与授权资源。真实账户的有符号 Maker 费率和 Taker 费率必须与当前合同一致，财富核按每笔成交的流动性身份计费；主动成交限另外授权的减险/处置。收益目标为**可清算期望净财富**，成交量仅 KPI；不能保证盈利。
 - **保留 Hawkes+Bayesian+QVI，不新建第二策略。** Residual、Coupled Advantage、GeneratorOnPotential、Policy Bounds、结构化合法价量分组只是同一个 QVI 的候选计算/认证，不得换成 RL、固定价差/TTL/手数/现金百分比或单独库存投票器。
 - 单写者、精确整数 atoms、所有订单/请求/资源合并可达界、真实 WAL durable-before-send、Fencing/UNKNOWN、独立 watchdog/deadman/核账和撤险不可削弱。撤单请求 ≠ 撤单确认；无挂单 ≠ 无仓位；Shadow 成功 ≠ Real 已获资金授权。
 - 统计学习使用真实公共/私有因果数据；公共预测合格 ≠ 真实 Own Fill / markout / 退出的行动条件资格。缺历史/规则/误差/权限在新增风险上 **Unknown / NotVerified → 拒绝**，但合法安全撤险和核账必须继续。

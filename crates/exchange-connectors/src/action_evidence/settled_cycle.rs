@@ -85,7 +85,7 @@ pub struct UnsettledPair {
     pub reason: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Cycle {
     artifact_sha256: String,
     candidate_sha256: String,
@@ -103,7 +103,7 @@ struct Cycle {
     frozen_pair: Option<FrozenPair>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Replay {
     active: Option<Cycle>,
     pub(super) outcomes: Vec<Outcome>,

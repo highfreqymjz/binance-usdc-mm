@@ -68,7 +68,7 @@ impl OnlineStats {
 }
 
 /// `OnlineStats` with the live memory it is advanced through.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlineFilter {
     pub stats: OnlineStats,
     memory: Option<Memory>,

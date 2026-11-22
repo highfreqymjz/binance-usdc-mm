@@ -233,7 +233,7 @@ pub struct Dataset {
     pub caveats: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Episode {
     source_artifact_sha256: String,
     contract_sha256: String,
@@ -420,7 +420,7 @@ pub(crate) fn export_through(
 /// of the same journal continues from there instead of replaying it from
 /// its first record. A progress whose export failed is empty again, so the
 /// next one starts from the beginning; nothing is carried from a failure.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct ExportProgress {
     decision_scopes: BTreeMap<u64, coverage::DecisionScope>,
     dispatch: dispatch::Replay,
@@ -436,7 +436,23 @@ pub(crate) struct ExportProgress {
     ledger_cut_ns: u64,
     /// The kernel state after record `.1`, whose chain hash is `.2`, and
     /// the maturity the accumulated evidence was judged under.
-    position: Option<(Box<State>, u64, [u8; 32], u64)>,
+    #[serde(default)]
+    wal_position: Option<mm_core::journal::ReadPosition>,
+    position: Option<(std::sync::Arc<State>, u64, [u8; 32], u64)>,
+}
+
+impl ExportProgress {
+    pub(crate) fn state_at(&self, cut: (u64, [u8; 32])) -> Option<&std::sync::Arc<State>> {
+        let (state, sequence, hash, _) = self.position.as_ref()?;
+        ((*sequence, *hash) == cut).then_some(state)
+    }
+    pub(crate) fn bookmark(&self) -> Option<(u64, [u8; 32], mm_core::journal::ReadPosition)> {
+        let (sequence, hash, _) = self.cut()?;
+        Some((sequence, hash, self.wal_position?))
+    }
+    pub(crate) fn cut(&self) -> Option<(u64, [u8; 32], u64)> {
+        self.position.as_ref().map(|(_, sequence, hash, maturity)| (*sequence, *hash, *maturity))
+    }
 }
 
 /// `export_through` continuing `progress` (empty: from the journal's first
@@ -452,8 +468,76 @@ pub(crate) fn export_from(
     maturity_ns: u64,
     maximum_commands: usize,
     progress: &mut ExportProgress,
-    mut visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
+    visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
 ) -> Result<(Dataset, State)> {
+    advance_from(wal, maximum_record_bytes, cut, chain_hash, maturity_ns, maximum_commands, progress, visit)?;
+    let final_state = progress.position.as_ref().ok_or("missing export position")?.0.as_ref();
+    // The dataset is made from copies: what is accumulated stays as the
+    // replay left it, for the next export to continue.
+    let mut refused_now = progress.refused.clone();
+    if !progress.episodes.is_empty() {
+        refused_now.insert("missing_mature_official_mark".into(), progress.episodes.len() as u64);
+    }
+    let mut observations = progress.observations.clone();
+    observations.sort_by_key(|observation| observation.decision_ns);
+    let (settled, unsettled_pairs) = progress.settled_cycles.clone().finish(cut, &mut refused_now);
+    let mut dataset = Dataset {
+        format: FORMAT.into(),
+        decision_scopes: Some(progress.decision_scopes.clone()),
+        p2_evidence: None,
+        wal_path: wal.display().to_string(),
+        wal_sha256: mm_core::journal::hex(&chain_hash),
+        maturity_ns,
+        observations,
+        dispatch: progress.dispatch.clone().finish(cut, final_state),
+        settled_cycles: settled,
+        unsettled_pairs,
+        refused: refused_now,
+        last_wal_sequence: cut,
+        last_sequence: final_state.sequence,
+        last_clock_ns: final_state.clock_ns,
+        caveats: vec![
+            "Settled cycles record account cash and, for exposed starts, mark-relative trading wealth with final reconciliation. Selection, comparable baseline outcomes, intervention effects and unresolved tails still require separate coverage.".into(),
+            "Live adapter binding and Core replay verify local consistency only; authenticated live-account origin and raw venue coverage require external verification. Public marks are valuation inputs, not executions.".into(),
+            "Only private-sourced booked executions following the original durable Post attempt contribute Fill facts. Query results are reconciliation, not live notification or no-fill evidence; amended/cancelled exposure is not identified.".into(),
+            "Maturity requires a committed live public mark in the decision's clock epoch that does not precede any included execution evidence. These local cut checks do not prove a cross-source delivery watermark or a complete survival path; active-at-maturity remains an administrative category.".into(),
+            "Account marked wealth is withheld if execution evidence is incomplete or the booked ledger includes an arrival after the chosen mark. This is not action-attributed or terminal liquidatable wealth.".into(),
+            "Dispatch rows report committed local intent transitions and administrative censoring independently of markout maturity. Aggregate frequencies do not identify a counterfactual dispatch law.".into(),
+            "Each attempt forecast uses its own post-Attempt WAL state and ends at the next observation or review under the held flow. The forecast and maturity labels have different observation horizons.".into(),
+        ],
+    };
+    dataset.p2_evidence = Some(coverage::derive(&dataset)?);
+    Ok((dataset, final_state.clone()))
+}
+
+/// Advance labels and the physical WAL cursor without compiling an export.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_from<'p>(
+    wal: &Path,
+    maximum_record_bytes: usize,
+    cut: u64,
+    chain_hash: [u8; 32],
+    maturity_ns: u64,
+    maximum_commands: usize,
+    progress: &'p mut ExportProgress,
+    mut visit: impl FnMut(u64, &State, &Event, &State) -> Result<()>,
+) -> Result<&'p State> {
+    advance_from_hashed(wal, maximum_record_bytes, cut, chain_hash, maturity_ns,
+        maximum_commands, progress, |sequence, _, before, event, after| visit(sequence, before, event, after))
+}
+
+/// Update both market and execution learning from the same decoded WAL record.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_from_hashed<'p>(
+    wal: &Path,
+    maximum_record_bytes: usize,
+    cut: u64,
+    chain_hash: [u8; 32],
+    maturity_ns: u64,
+    maximum_commands: usize,
+    progress: &'p mut ExportProgress,
+    mut visit: impl FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+) -> Result<&'p State> {
     // Taken out whole: an error below leaves `progress` empty.
     let ExportProgress {
         mut decision_scopes,
@@ -468,6 +552,7 @@ pub(crate) fn export_from(
         mut live_binding,
         mut private_ws_epoch,
         mut ledger_cut_ns,
+        mut wal_position,
         position,
     } = std::mem::take(progress);
     // Evidence judged under another maturity, or a cut behind the one
@@ -476,7 +561,7 @@ pub(crate) fn export_from(
         Some((state, sequence, hash, judged)) if judged == maturity_ns && sequence <= cut => {
             Some((state, sequence, hash))
         }
-        Some(_) => return export_from(
+        Some(_) => return advance_from_hashed(
             wal,
             maximum_record_bytes,
             cut,
@@ -489,8 +574,8 @@ pub(crate) fn export_from(
         None => None,
     };
     let final_state = {
-        let mut record = |sequence: u64, before: &State, event: &Event, after: &State| -> Result<()> {
-            visit(sequence, before, event, after)?;
+        let mut record = |sequence: u64, record_hash, before: &State, event: &Event, after: &State| -> Result<()> {
+            visit(sequence, record_hash, before, event, after)?;
             settled_cycles.advance(sequence, before, event, after, live_binding, &mut refused)?;
             let durable_attempt = dispatch.advance(sequence, before, event, after)?;
             (|| -> Result<()> {
@@ -1195,7 +1280,7 @@ pub(crate) fn export_from(
             Ok(())
         };
         match position {
-            None => Engine::inspect_history_through(
+            None => Engine::inspect_history_through_hashed(
                 wal,
                 maximum_record_bytes,
                 cut,
@@ -1203,12 +1288,13 @@ pub(crate) fn export_from(
                 &mut record,
             )?,
             Some((state, sequence, hash)) => {
-                let (state, head) = Engine::inspect_history_after(
+                let (state, head) = Engine::inspect_history_after_position(
                     wal,
                     maximum_record_bytes,
-                    *state,
+                    std::sync::Arc::unwrap_or_clone(state),
                     (sequence, hash),
                     cut,
+                    &mut wal_position,
                     &mut record,
                 )?;
                 if head != chain_hash {
@@ -1218,40 +1304,6 @@ pub(crate) fn export_from(
             }
         }
     };
-    // The dataset is made from copies: what is accumulated stays as the
-    // replay left it, for the next export to continue.
-    let mut refused_now = refused.clone();
-    if !episodes.is_empty() {
-        refused_now.insert("missing_mature_official_mark".into(), episodes.len() as u64);
-    }
-    observations.sort_by_key(|observation| observation.decision_ns);
-    let (settled, unsettled_pairs) = settled_cycles.clone().finish(cut, &mut refused_now);
-    let mut dataset = Dataset {
-        format: FORMAT.into(),
-        decision_scopes: Some(decision_scopes.clone()),
-        p2_evidence: None,
-        wal_path: wal.display().to_string(),
-        wal_sha256: mm_core::journal::hex(&chain_hash),
-        maturity_ns,
-        observations: observations.clone(),
-        dispatch: dispatch.clone().finish(cut, &final_state),
-        settled_cycles: settled,
-        unsettled_pairs,
-        refused: refused_now,
-        last_wal_sequence: cut,
-        last_sequence: final_state.sequence,
-        last_clock_ns: final_state.clock_ns,
-        caveats: vec![
-            "Settled cycles record account cash and, for exposed starts, mark-relative trading wealth with final reconciliation. Selection, comparable baseline outcomes, intervention effects and unresolved tails still require separate coverage.".into(),
-            "Live adapter binding and Core replay verify local consistency only; authenticated live-account origin and raw venue coverage require external verification. Public marks are valuation inputs, not executions.".into(),
-            "Only private-sourced booked executions following the original durable Post attempt contribute Fill facts. Query results are reconciliation, not live notification or no-fill evidence; amended/cancelled exposure is not identified.".into(),
-            "Maturity requires a committed live public mark in the decision's clock epoch that does not precede any included execution evidence. These local cut checks do not prove a cross-source delivery watermark or a complete survival path; active-at-maturity remains an administrative category.".into(),
-            "Account marked wealth is withheld if execution evidence is incomplete or the booked ledger includes an arrival after the chosen mark. This is not action-attributed or terminal liquidatable wealth.".into(),
-            "Dispatch rows report committed local intent transitions and administrative censoring independently of markout maturity. Aggregate frequencies do not identify a counterfactual dispatch law.".into(),
-            "Each attempt forecast uses its own post-Attempt WAL state and ends at the next observation or review under the held flow. The forecast and maturity labels have different observation horizons.".into(),
-        ],
-    };
-    dataset.p2_evidence = Some(coverage::derive(&dataset)?);
     *progress = ExportProgress {
         decision_scopes,
         dispatch,
@@ -1265,9 +1317,10 @@ pub(crate) fn export_from(
         live_binding,
         private_ws_epoch,
         ledger_cut_ns,
-        position: Some((Box::new(final_state.clone()), cut, chain_hash, maturity_ns)),
+        wal_position,
+        position: Some((std::sync::Arc::new(final_state), cut, chain_hash, maturity_ns)),
     };
-    Ok((dataset, final_state))
+    progress.position.as_ref().map(|v| v.0.as_ref()).ok_or_else(|| "missing export position".into())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1007,9 +1007,9 @@ fn check_root_prefixes(
                     return Some("Maker execution capability is unavailable".into());
                 }
                 if core.config.contract.fee_schedule.as_ref()
-                    .is_none_or(|fees| !fees.eligible || fees.maker_fee_millibp != 0)
+                    .is_none_or(|fees| !fees.usable_at(now_ns / 1_000_000))
                 {
-                    return Some("eligible zero Maker fee is unavailable".into());
+                    return Some("eligible signed Maker fee schedule is unavailable at this cut".into());
                 }
                 for command in &plan.commands {
                     let side = match command.action {

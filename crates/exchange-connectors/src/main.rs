@@ -50,6 +50,8 @@ enum Mode {
     /// answers on standard output. No network, no credentials, no orders.
     #[command(hide = true)]
     ModelBuild,
+    /// Follow durable own-order and maturity evidence with a private recovery cursor.
+    LearnerEvidence { #[arg(long)] config: PathBuf, #[arg(long, default_value_t = 30)] poll_seconds: u64 },
     /// Offline compile and pack a fixed model release; never authenticates or sends.
     #[cfg(feature = "offline-tools")]
     BuildRelease {
@@ -1218,6 +1220,18 @@ fn run_cli(cli: Cli) -> Result<()> {
                 seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::LearnerEvidence { config, poll_seconds } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if cli.venue != config.binding.venue || cli.environment != config.binding.environment
+                || cli.symbol != config.binding.contract.identity.instrument {
+                return Err("learner deployment identity mismatch".into());
+            }
+            if config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some()) {
+                exchange_connectors::model_lifecycle::learner::serve(&config, Duration::from_secs(*poll_seconds))
+            } else {
+                exchange_connectors::model_lifecycle::evidence_checkpoint::serve(&config, Duration::from_secs(*poll_seconds))
+            }
         }
         Mode::ModelBuild => {
             let outcome =

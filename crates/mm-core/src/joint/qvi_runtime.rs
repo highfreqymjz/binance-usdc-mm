@@ -622,9 +622,23 @@ impl ActionScope {
     }
 }
 
+/// Released coefficients for the invariant, command-free flat continuation.
+/// Rates are in incremental wealth per second on the joint model clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatContinuationV1 {
+    modes: std::collections::BTreeSet<usize>,
+    rates: Option<Interval>,
+    growth_axes: Option<std::collections::BTreeSet<usize>>,
+    covers_live_wait: bool,
+    pathwise_constant: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_continuation_v1: Option<FlatContinuationV1>,
     /// Immutable absolute origin of every numerical time coordinate in this
     /// release. Authorization deadlines remain integer absolute nanoseconds.
     pub time_origin_ns: u64,
@@ -4186,10 +4200,10 @@ impl Artifact {
                 .contract
                 .fee_schedule
                 .as_ref()
-                .is_none_or(|fee| !fee.eligible || fee.maker_fee_millibp != 0)
+                .is_none_or(|fee| !fee.usable_at(now_ns / 1_000_000))
         {
             ReadinessConclusion::Blocked {
-                reason: "actual account Maker fee is not an eligible exact zero".into(),
+                reason: "account fee schedule is missing, ineligible or outside its effective interval".into(),
             }
         } else if risk_increasing && !state.requests.budget.ready {
             ReadinessConclusion::Blocked {
@@ -4533,6 +4547,11 @@ impl Artifact {
                 Some(Feature::RiskBudget { index }) if *index == i => {}
                 _ => return Err("path-risk axis is not bound to its persistent resource".into()),
             }
+        }
+        if self.flat_continuation_v1.is_some()
+            && self.compile_flat_continuation()? != self.flat_continuation_v1
+        {
+            return Err("released flat continuation differs from its joint model".into());
         }
         Ok(())
     }

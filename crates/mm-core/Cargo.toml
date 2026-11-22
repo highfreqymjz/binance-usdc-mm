@@ -11,6 +11,9 @@ imbl = { version = "7", features = ["serde"] }
 flate2 = "1"
 base64 = "0.22"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["offline-model-tools"]
 offline-model-tools = []

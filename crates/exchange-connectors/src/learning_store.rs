@@ -182,6 +182,9 @@ fn number(record: &serde_json::Value, name: &str) -> Result<u64> {
         .ok_or_else(|| format!("learning record missing or invalid {name}"))
 }
 impl PendingIndex {
+    pub(crate) fn published_cut(directory: &Path) -> Result<Option<CoreWatermark>> {
+        Ok(Self::load(directory)?.and_then(|index| index.core_watermark))
+    }
     fn load(directory: &Path) -> Result<Option<Self>> {
         let path = directory.join(INDEX_FILE);
         let file = match File::open(&path) {
@@ -241,7 +244,7 @@ impl PendingIndex {
         }
         Ok(())
     }
-    fn save(&self, directory: &Path) -> Result<()> {
+    fn save(&self, directory: &Path, reader_group: bool) -> Result<()> {
         let bytes = serde_json::to_vec(&Checkpoint {
             schema: 2,
             index: self.clone(),
@@ -260,6 +263,10 @@ impl PendingIndex {
             options.mode(0o600);
         }
         let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+        if reader_group {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o640)).map_err(|e| e.to_string())?;
+        }
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, directory.join(INDEX_FILE)).map_err(|e| e.to_string())?;
@@ -581,6 +588,7 @@ impl RecordReader {
     }
 }
 pub struct Store {
+    reader_group: bool,
     directory: PathBuf,
     started_ns: u64,
     part: u32,
@@ -597,7 +605,7 @@ pub struct Store {
     _lock: File,
 }
 impl Store {
-    pub fn open(directory: PathBuf, started_ns: u64) -> Result<Self> {
+    pub fn open(directory: PathBuf, started_ns: u64, reader_group: bool) -> Result<Self> {
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         let lock = segment::lock(&directory)?;
         let paths = files(&directory)?;
@@ -619,8 +627,9 @@ impl Store {
             return Err("learning evidence capacity exceeded".into());
         }
         let pending = recover(&directory, &paths)?;
-        pending.save(&directory)?;
+        pending.save(&directory, reader_group)?;
         Ok(Self {
+            reader_group,
             _lock: lock,
             directory,
             started_ns,
@@ -732,7 +741,7 @@ impl Store {
             bytes: self.file_bytes,
             prefix_sha256: format!("{:x}", self.file_hash.clone().finalize()),
         });
-        pending.save(&self.directory)?;
+        pending.save(&self.directory, self.reader_group)?;
         self.pending = pending;
         Ok(records.len())
     }

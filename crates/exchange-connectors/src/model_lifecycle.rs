@@ -31,6 +31,9 @@
 //! Fixed by the instance, never learned: the contract, the mandate (absolute
 //! T, capital, loss budget), the disposal policy g and the delegated risk
 //! resources. A retired epoch's remaining resources bound the next one's.
+pub mod evidence_checkpoint;
+pub mod learner;
+
 use crate::{
     Result,
     execution::Binding,
@@ -78,6 +81,13 @@ pub struct Policy {
     /// Retained wire bytes of one window generation. The window holds the
     /// current generation and the one before it.
     pub window_wire_bytes: usize,
+    /// Maximum audited receipts per generation, including canonical-only replay.
+    /// Defaults to the window needed for one fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_receipts: Option<usize>,
+    /// State directory of the independent WAL learner for this instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learner_directory: Option<PathBuf>,
     /// Where built releases are kept (`release-<epoch>-<artifact hash>.json`).
     /// Default: `model/` next to the core WAL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +125,13 @@ pub struct OwnOrderPolicy {
     pub qualification: crate::action_evidence::QualificationPlan,
     /// Time after which an own-order outcome is treated as matured (ns).
     pub maturity_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_commands: Option<usize>,
+}
+impl OwnOrderPolicy {
+    fn command_capacity(&self) -> usize { self.maximum_commands.unwrap_or(65_536) }
 }
 /// When an active model is judged misfit, and what a replacement must show.
 /// These are the instance's confidence and resource requirements: declared,
@@ -164,8 +181,11 @@ impl UpgradePolicy {
     }
 }
 impl Policy {
+    fn receipt_capacity(&self) -> usize {
+        self.window_receipts.unwrap_or_else(|| usize::try_from(self.minimum_records).unwrap_or(usize::MAX))
+    }
     pub fn validate(&self) -> Result<()> {
-        if !self.mandate.is_object()
+        if self.learner_directory.as_ref().is_some_and(|d| !d.is_absolute()) || self.receipt_capacity() == 0 || !self.mandate.is_object()
             || !(self.execution_latency_seconds.is_finite()
                 && self.execution_latency_seconds > 0.0)
             || self.minimum_records == 0
@@ -206,7 +226,7 @@ impl Policy {
         if let Some(upgrade) = &self.upgrade {
             upgrade.validate()?;
         }
-        if self.own_orders.as_ref().is_some_and(|own| own.maturity_ns == 0) {
+        if self.own_orders.as_ref().is_some_and(|own| own.maturity_ns == 0 || own.command_capacity() == 0 || own.checkpoint_directory.as_ref().is_some_and(|path| !path.is_absolute())) {
             return Err("own-order evidence maturity must be positive".into());
         }
         self.schema().map(|_| ())
@@ -360,6 +380,7 @@ enum Item {
     Score(Box<ScoreJob>),
 }
 struct ScoreJob {
+    external_state: Option<Box<State>>,
     refilter: mm_core::engine::Refilter,
     cut: Option<(u64, [u8; 32])>,
     records: Vec<mm_core::engine::HistoryRecord>,
@@ -367,6 +388,7 @@ struct ScoreJob {
     maximum_record_bytes: usize,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Progress {
     collected: u64,
     records: u64,
@@ -381,6 +403,7 @@ struct Progress {
 }
 
 enum Report {
+    LearnerUnavailable(String),
     Progress(Progress),
     Candidate {
         candidate: Box<Candidate>,
@@ -674,7 +697,9 @@ fn build_in_process(
         .arg("--symbol")
         .arg(&binding.contract.identity.instrument)
         .arg("model-build")
-        .env_remove(BUILD_CGROUP_VARIABLE)
+        // The Trader may hold signing keys and operator-specific secrets.
+        // The worker executable is absolute and needs no inherited environment.
+        .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -708,6 +733,8 @@ fn build_in_process(
     }
     let mut child = command.spawn().map_err(|e| format!("model build process: {e}"))?;
     let shadow = job.shadow;
+    let directory = job.directory.to_owned();
+    let expected_dataset = job.dataset_sha256.clone();
     // A process that ends early closes the pipe: its own report says why,
     // and a job this side could not encode is reported with it.
     let sent = match child.stdin.take() {
@@ -751,25 +778,45 @@ fn build_in_process(
     sent?;
     let outcome: BuildOutcome = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("model build process answer: {e}"))?;
+    load_candidate(&directory, outcome, &expected_dataset, shadow, state)
+}
+
+fn load_candidate(directory: &Path, outcome: BuildOutcome, expected_dataset: &str, shadow: bool, state: &State) -> Result<Candidate> {
     // The staged file is the release. It crossed a process boundary, so it
     // is read, identified and checked here as any release file is; this is
     // the fit thread, not the single writer.
-    let length = std::fs::metadata(&outcome.staged)
-        .map_err(|e| format!("{}: {e}", outcome.staged.display()))?
-        .len();
-    if length > crate::daemon::MAXIMUM_RELEASE_FILE_BYTES {
+    if outcome.dataset_sha256 != expected_dataset {
+        return Err("build result identifies a different training cut".into());
+    }
+    if mm_core::journal::parse_hex(&outcome.artifact_hash).is_none()
+        || outcome.staged != directory.join(format!("{STAGED_PREFIX}{}.json", outcome.artifact_hash))
+    {
+        return Err("build result has an invalid staged release identity".into());
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&outcome.staged).map_err(|e| format!("{}: {e}", outcome.staged.display()))?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    let limit = crate::daemon::MAXIMUM_RELEASE_FILE_BYTES;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err("built release must be a bounded regular file".into());
+    }
+    use std::io::Read;
+    let mut bounded = file.take(limit + 1);
+    let release: ModelRelease = serde_json::from_reader(std::io::BufReader::new(&mut bounded))
+        .map_err(|e| format!("{}: {e}", outcome.staged.display()))?;
+    if bounded.limit() == 0 {
         return Err("built release exceeds the release file bound".into());
     }
-    let bytes = std::fs::read(&outcome.staged)
-        .map_err(|e| format!("{}: {e}", outcome.staged.display()))?;
-    let release: ModelRelease = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("{}: {e}", outcome.staged.display()))?;
-    drop(bytes);
     let release = if shadow {
         mm_core::contracts::CheckedRelease::validated(release)?
     } else {
         mm_core::contracts::CheckedRelease::admitted(release)?
     };
+    if release.prior_evidence_hash != outcome.dataset_sha256 || release.program.calibration_version != outcome.calibration_version {
+        return Err("staged release training identity differs from build result".into());
+    }
     if release.artifact_hash != outcome.artifact_hash {
         return Err("staged release is not the one the build process reported".into());
     }
@@ -789,6 +836,100 @@ fn build_in_process(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fit_window(policy: &Policy, binding: &Binding, state: &State, generations: Vec<Arc<Assembler>>,
+    upgrade: bool, core_wal: &Path, maximum_record_bytes: usize, cut: (u64, [u8; 32]),
+    own_progress: &mut crate::action_evidence::ExportProgress, shadow: bool, directory: &Path,
+) -> Result<Candidate> {
+    let mut g = generator(policy, binding, state)?;
+    let spec = g.spec()?;
+    let dataset = window_dataset(
+        &generations,
+        &binding.contract.identity.instrument,
+        (spec.prior_time, spec.initial),
+    )?;
+    drop(generations);
+    if mm_core::joint::controller::fingerprint(&dataset.spec.features)?
+        != mm_core::joint::controller::fingerprint(&g.features())?
+    {
+        return Err("evidence window was collected under other features".into());
+    }
+    // A rebuild of a misfit model estimates
+    // the regime rates from the window,
+    // inside the mandate's bounds, starting
+    // at the installed ones. A first model
+    // uses the mandate's rates as declared.
+    if upgrade {
+        let artifact = state.continuous.as_ref()
+            .ok_or("a model rebuild requires an installed model")?;
+        if let Some((current, bounds)) =
+            installed_regime_rates(policy, &artifact.model)?
+        {
+            g.regime_rates = current;
+            g.regime_rate_bounds = bounds;
+        }
+    }
+    // Own-order evidence through the same
+    // journal cut as the seed state,
+    // continued from where the previous
+    // build's export stopped: only the
+    // records since are replayed. An
+    // instance that has sent nothing has
+    // none, and the build says so.
+    let own_orders = match &policy.own_orders {
+        Some(own) => {
+            if let Some(checkpoint) = &own.checkpoint_directory {
+                let identity = mm_core::joint::controller::fingerprint(binding)?;
+                if let Some(saved) = evidence_checkpoint::read(checkpoint, &identity)?
+                    && let Some((sequence, hash, maturity)) = saved.cut()
+                    && maturity == own.maturity_ns && sequence <= cut.0
+                    && own_progress.cut().is_none_or(|(previous, _, _)| previous < sequence)
+                {
+                    if sequence == cut.0 && hash != cut.1 { return Err("own evidence cut mismatch".into()); }
+                    *own_progress = saved;
+                }
+            }
+            let (evidence, _) =
+                crate::action_evidence::export_from(
+                    core_wal,
+                    maximum_record_bytes,
+                    cut.0,
+                    cut.1,
+                    own.maturity_ns,
+                    own.command_capacity(),
+                    own_progress,
+                    |_, _, _, _| Ok(()),
+                )?;
+            (!evidence.observations.is_empty()).then_some(evidence)
+        }
+        None => None,
+    };
+    // The window is checked and identified
+    // here, once; the build process gets
+    // it without the raw payloads.
+    let mut dataset = dataset;
+    let dataset_sha256 =
+        crate::release_calibration::prepare_live_window(&dataset)?;
+    dataset.wire_payloads.clear();
+    // Calibration and the solve run in
+    // their own process: this thread
+    // streams the job and loads the
+    // staged release.
+    build_in_process(
+        binding,
+        BuildJobRef {
+            policy,
+            generator: &g,
+            shadow,
+            directory,
+            own_orders,
+            dataset_sha256,
+            dataset,
+        },
+        state,
+    )
+}
+
 /// The evidence window: closed, immutable generations and the one being
 /// filled. A generation is closed (its open sequence ends there) when it is
 /// full or when a fit is cut, and the collector then only shares it: the fit
@@ -800,6 +941,7 @@ fn build_in_process(
 /// read. Retained wire bytes are therefore bounded by three capacities, and
 /// the only artificial sequence boundaries are one per generation and one
 /// per fit.
+#[derive(Serialize, Deserialize, Default)]
 struct Window {
     closed: Vec<Arc<Assembler>>,
     current: Option<Assembler>,
@@ -807,7 +949,7 @@ struct Window {
 impl Window {
     /// Closes the generation being filled and starts the next under the same
     /// observation contract.
-    fn rotate(&mut self, reason: &str, capacity: usize, budget: usize) -> Result<()> {
+    fn rotate(&mut self, reason: &str, capacity: usize, budget: usize, receipt_budget: usize) -> Result<()> {
         let Some(mut full) = self.current.take() else {
             return Ok(());
         };
@@ -815,12 +957,15 @@ impl Window {
         full.end(reason);
         self.closed.push(Arc::new(full));
         let mut kept = 0usize;
+        let mut receipts = 0usize;
         let mut first = self.closed.len();
         while first > 0 {
             let bytes = self.closed[first - 1].wire_bytes();
-            if first < self.closed.len() && kept.saturating_add(bytes) > budget {
+            let count = self.closed[first - 1].receipt_count();
+            if first < self.closed.len() && (kept.saturating_add(bytes) > budget || receipts.saturating_add(count) > receipt_budget) {
                 break;
             }
+            receipts = receipts.saturating_add(count);
             kept = kept.saturating_add(bytes);
             first -= 1;
         }
@@ -990,6 +1135,7 @@ fn installed_regime_rates(
 }
 
 /// The collector's own state: the window and what it has taken into it.
+#[derive(Serialize, Deserialize, Default)]
 struct Collection {
     window: Window,
     refusal: Option<String>,
@@ -1003,6 +1149,7 @@ struct Collection {
     /// continued if the installed model is still the same law.
     saved_online: Option<mm_core::joint::online::OnlineStats>,
 }
+#[derive(Serialize, Deserialize)]
 struct Online {
     artifact: Arc<mm_core::joint::qvi_runtime::Artifact>,
     filter: mm_core::joint::online::OnlineFilter,
@@ -1125,7 +1272,12 @@ impl Collection {
                 current.end("receive_clock_regressed");
             }
             let before = current.records();
-            match current.push(state, batch, batch.apply_ns, raw) {
+            let pushed = if current.receipt_count() >= policy.receipt_capacity() {
+                Err(crate::training_export::WIRE_CAPACITY_EXCEEDED.to_string())
+            } else {
+                current.push(state, batch, batch.apply_ns, raw)
+            };
+            match pushed {
                 Ok(()) => {
                     let accepted = current.records() - before;
                     self.collected = self.collected.saturating_add(accepted);
@@ -1141,6 +1293,7 @@ impl Collection {
                         "window_generation_full",
                         policy.window_wire_bytes,
                         policy.window_wire_bytes,
+                        policy.receipt_capacity(),
                     ) {
                         Err(reason) => self.refusal = Some(reason),
                         Ok(()) => {
@@ -1178,13 +1331,9 @@ impl Collection {
     }
 }
 
-/// The batches of the committed journal after `after` through record
-/// `through`, rebuilt as the observation tap recorded them
-/// (`TappedBatch::from_history`). The records were accepted by the writer
-/// before the batch that asked for them, but may not be flushed yet: the
-/// read is tried again for a bounded time, and all of it or none is
-/// returned. The original wire bytes are not in the Core journal, so these
-/// batches carry their canonical identity only.
+/// Consume each authenticated WAL record in order. Keep only the state of the
+/// latest validated prefix between read attempts. A lag can span arbitrarily
+/// many records without retaining a full State per missed observation.
 fn recover_batches(
     core_wal: &Path,
     maximum_record_bytes: usize,
@@ -1192,45 +1341,57 @@ fn recover_batches(
     state: &State,
     after: (u64, [u8; 32]),
     through: u64,
-) -> Result<Vec<TappedBatch>> {
+    mut consume: impl FnMut(&TappedBatch),
+) -> Result<()> {
     const ATTEMPTS: usize = 50;
     const PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
-    let mut last = String::new();
-    for attempt in 0..ATTEMPTS {
-        let mut batches = Vec::new();
-        let read = Engine::inspect_history_after(
-            core_wal,
-            maximum_record_bytes,
-            state.clone(),
-            after,
-            through,
-            |sequence, before, event, current| {
-                if let Event::EvidenceApplied {
-                    frame, applied_ns, ..
-                } = event
+    let mut resume_state = state.clone();
+    let mut cut = after;
+    for attempt in 1..=ATTEMPTS {
+        let mut progress = None;
+        let result = Engine::inspect_history_after_hashed(
+            core_wal, maximum_record_bytes, resume_state, cut, through,
+            |sequence, hash, before, event, current| {
+                if let Event::EvidenceApplied { frame, applied_ns, .. } = event
                     && let Some(batch) = TappedBatch::from_history(
-                        schema,
-                        before,
-                        frame,
-                        *applied_ns,
-                        current,
-                        (sequence, [0; 32]),
+                        schema, before, frame, *applied_ns, current, (sequence, hash),
                     )?
                 {
-                    batches.push(batch);
+                    consume(&batch);
                 }
+                progress = Some((sequence, hash));
                 Ok(())
             },
         );
-        match read {
-            Ok(_) => return Ok(batches),
-            Err(reason) => last = reason,
-        }
-        if attempt + 1 < ATTEMPTS {
-            std::thread::sleep(PAUSE);
+        match result {
+            Ok(_) => return Ok(()),
+            Err(reason) if attempt == ATTEMPTS => return Err(reason),
+            Err(_) => {
+                // Reconstruct the exact last consumed prefix only on a failed read.
+                // No observation is scored again while recovering its replay state.
+                resume_state = if let Some((sequence, hash)) = progress {
+                    let (resumed, actual) = Engine::inspect_history_after(
+                        core_wal, maximum_record_bytes, state.clone(), after, sequence,
+                        |_, _, _, _| Ok(()),
+                    )?;
+                    if actual != hash { return Err("worker replay prefix changed".into()); }
+                    cut = (sequence, hash);
+                    resumed
+                } else if cut == after {
+                    state.clone()
+                } else {
+                    let (resumed, hash) = Engine::inspect_history_after(
+                        core_wal, maximum_record_bytes, state.clone(), after, cut.0,
+                        |_, _, _, _| Ok(()),
+                    )?;
+                    if hash != cut.1 { return Err("worker replay prefix changed".into()); }
+                    resumed
+                };
+                std::thread::sleep(PAUSE);
+            }
         }
     }
-    Err(last)
+    unreachable!()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1247,7 +1408,6 @@ fn collect(
     pending_observations: Arc<AtomicUsize>,
 ) {
     lower_priority();
-    let symbol = binding.contract.identity.instrument.clone();
     let mut c = Collection {
         window: Window {
             closed: Vec::new(),
@@ -1272,7 +1432,24 @@ fn collect(
     let mut fit: Option<std::thread::JoinHandle<()>> = None;
     let mut since_report = 0u64;
     let mut reported: Option<String> = None;
-    for item in items {
+    let contract = learner::identity(&policy, &binding);
+    loop {
+        let item = if let Some(directory) = &policy.learner_directory {
+            match items.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(item) => item,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    match contract.as_ref().map_err(Clone::clone).and_then(|id| learner::progress(directory,id)) {
+                        Ok(Some(progress)) => { if reports.send(Report::Progress(progress)).is_err() { break; } }
+                        Ok(None) => {},
+                        Err(reason) => { if reports.send(Report::LearnerUnavailable(reason)).is_err() { break; } }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            match items.recv() { Ok(item) => item, Err(_) => break }
+        };
         if matches!(item, Item::Batch { .. }) {
             pending_observations.fetch_sub(1, Ordering::Relaxed);
         }
@@ -1295,17 +1472,16 @@ fn collect(
                             state,
                             (*sequence, *hash),
                             batch.record_sequence.saturating_sub(1),
+                            |missed| {
+                                c.consume(&policy, &binding, missed, None);
+                                recovered = recovered.saturating_add(1);
+                            },
                         ),
                         (None, _) => Err("no earlier batch to continue the journal from".into()),
                         (_, Err(reason)) => Err(reason.clone()),
                     };
                     match missed {
-                        Ok(batches) => {
-                            recovered = recovered.saturating_add(batches.len() as u64);
-                            for missed in &batches {
-                                c.consume(&policy, &binding, missed, None);
-                            }
-                        }
+                        Ok(()) => {}
                         // Evidence this thread cannot read back is a break of
                         // the sequence, named as its own lag and never as a
                         // source gap.
@@ -1326,11 +1502,13 @@ fn collect(
                     continue;
                 }
                 let sender = reports.clone();
+                let external = policy.learner_directory.clone().map(|learner| (learner, directory.clone(), contract.clone()));
                 let spawned = std::thread::Builder::new()
                     .name("model-score".into())
                     .spawn(move || {
                         lower_priority();
                         let ScoreJob {
+                            external_state,
                             mut refilter,
                             cut,
                             records,
@@ -1339,6 +1517,10 @@ fn collect(
                         } = *job;
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || -> Result<()> {
+                                if let Some((learner, trader, contract)) = external {
+                                    return learner::scoring::request(&learner, &trader, &contract?, shadow,
+                                        cut.ok_or("missing challenger cut")?, *external_state.ok_or("missing challenger context")?, &mut refilter);
+                                }
                                 if let Some(cut) = cut {
                                     Engine::refilter_through(
                                         &core_wal,
@@ -1381,6 +1563,7 @@ fn collect(
                         "fit_cut",
                         policy.window_wire_bytes,
                         policy.window_wire_bytes.saturating_mul(2),
+                        policy.receipt_capacity().saturating_mul(2),
                     )
                     .map(|()| c.window.closed.clone());
                 match shared {
@@ -1389,7 +1572,7 @@ fn collect(
                     }
                     Ok(generations) => {
                         let (policy, sender) = (policy.clone(), reports.clone());
-                        let (binding, symbol) = (binding.clone(), symbol.clone());
+                        let binding = binding.clone();
                         let directory = directory.clone();
                         let (core_wal, maximum_record_bytes) = (core_wal.clone(), maximum_record_bytes);
                         let own_progress = Arc::clone(&own_progress);
@@ -1399,85 +1582,15 @@ fn collect(
                                 lower_priority();
                                 let result = std::panic::catch_unwind(
                                     std::panic::AssertUnwindSafe(|| {
-                                        let mut g = generator(&policy, &binding, &state)?;
-                                        let spec = g.spec()?;
-                                        let dataset = window_dataset(
-                                            &generations,
-                                            &symbol,
-                                            (spec.prior_time, spec.initial),
-                                        )?;
-                                        drop(generations);
-                                        if mm_core::joint::controller::fingerprint(&dataset.spec.features)?
-                                            != mm_core::joint::controller::fingerprint(&g.features())?
-                                        {
-                                            return Err("evidence window was collected under other features".into());
+                                        if let Some(learner) = &policy.learner_directory {
+                                            return learner::request(&policy, &binding, learner, &directory,
+                                                &state, cut, rate_trial.is_some(), shadow);
                                         }
-                                        // A rebuild of a misfit model estimates
-                                        // the regime rates from the window,
-                                        // inside the mandate's bounds, starting
-                                        // at the installed ones. A first model
-                                        // uses the mandate's rates as declared.
-                                        if rate_trial.is_some() {
-                                            let artifact = state.continuous.as_ref()
-                                                .ok_or("a model rebuild requires an installed model")?;
-                                            if let Some((current, bounds)) =
-                                                installed_regime_rates(&policy, &artifact.model)?
-                                            {
-                                                g.regime_rates = current;
-                                                g.regime_rate_bounds = bounds;
-                                            }
-                                        }
-                                        // Own-order evidence through the same
-                                        // journal cut as the seed state,
-                                        // continued from where the previous
-                                        // build's export stopped: only the
-                                        // records since are replayed. An
-                                        // instance that has sent nothing has
-                                        // none, and the build says so.
-                                        let own_orders = match &policy.own_orders {
-                                            Some(own) => {
-                                                let mut progress = own_progress
-                                                    .lock()
-                                                    .map_err(|_| "own-order export state was poisoned")?;
-                                                let (evidence, _) =
-                                                    crate::action_evidence::export_from(
-                                                        &core_wal,
-                                                        maximum_record_bytes,
-                                                        cut.0,
-                                                        cut.1,
-                                                        own.maturity_ns,
-                                                        usize::MAX,
-                                                        &mut progress,
-                                                        |_, _, _, _| Ok(()),
-                                                    )?;
-                                                (!evidence.observations.is_empty()).then_some(evidence)
-                                            }
-                                            None => None,
-                                        };
-                                        // The window is checked and identified
-                                        // here, once; the build process gets
-                                        // it without the raw payloads.
-                                        let mut dataset = dataset;
-                                        let dataset_sha256 =
-                                            crate::release_calibration::prepare_live_window(&dataset)?;
-                                        dataset.wire_payloads.clear();
-                                        // Calibration and the solve run in
-                                        // their own process: this thread
-                                        // streams the job and loads the
-                                        // staged release.
-                                        build_in_process(
-                                            &binding,
-                                            BuildJobRef {
-                                                policy: &policy,
-                                                generator: &g,
-                                                shadow,
-                                                directory: &directory,
-                                                own_orders,
-                                                dataset_sha256,
-                                                dataset,
-                                            },
-                                            &state,
-                                        )
+                                        let mut progress = own_progress.lock()
+                                            .map_err(|_| "own-order export state was poisoned")?;
+                                        fit_window(&policy, &binding, &state, generations, rate_trial.is_some(),
+                                            &core_wal, maximum_record_bytes, cut, &mut progress, shadow, &directory)
+
                                     }),
                                 )
                                 .unwrap_or_else(|_| Err("model fit panicked".into()));
@@ -1600,14 +1713,11 @@ fn sync_directory(directory: &Path) -> Result<()> {
 /// removed here.
 fn stage_release(directory: &Path, release: &ModelRelease) -> Result<PathBuf> {
     let path = directory.join(format!("{STAGED_PREFIX}{}.json", release.artifact_hash));
-    for entry in std::fs::read_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_name().to_string_lossy().starts_with(STAGED_PREFIX) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    use std::os::unix::fs::OpenOptionsExt;
     let temporary = path.with_extension("json.new");
-    let file = std::fs::File::create(&temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true)
+        .mode(0o640).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
     serde_json::to_writer(&mut writer, release).map_err(|e| e.to_string())?;
     let file = writer.into_inner().map_err(|e| e.to_string())?;
@@ -1615,6 +1725,16 @@ fn stage_release(directory: &Path, release: &ModelRelease) -> Result<PathBuf> {
     drop(file);
     std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
     sync_directory(directory)?;
+    // Keep the previous candidate available until its successor is durable.
+    for entry in std::fs::read_dir(directory).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(hash) = name.to_str().and_then(|n| n.strip_prefix(STAGED_PREFIX))
+            .and_then(|n| n.strip_suffix(".json")) else { continue };
+        if hash != release.artifact_hash && mm_core::journal::parse_hex(hash).is_some() {
+            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(path)
 }
 
@@ -1879,6 +1999,7 @@ impl Lifecycle {
         let mut notes = Vec::new();
         while let Ok(report) = self.reports.try_recv() {
             match report {
+                Report::LearnerUnavailable(reason) => self.status.refusal = Some(reason),
                 Report::Progress(progress) => {
                     self.status.window_records = progress.records;
                     self.status.collected_records = progress.collected;
@@ -2260,6 +2381,7 @@ impl Lifecycle {
                     )?;
                     let cut = engine.start_history_tap(policy.history_records)?;
                     let job = ScoreJob {
+                        external_state: self.policy.learner_directory.as_ref().map(|_| Box::new(engine.state().clone())),
                         refilter,
                         cut: Some(cut),
                         records: Vec::new(),
@@ -2302,10 +2424,13 @@ impl Lifecycle {
                     return Ok(());
                 }
                 if records.len() > policy.catch_up_records {
+                    let external_state = self.policy.learner_directory.as_ref().map(|_| Box::new(engine.state().clone()));
+                    let cut = if external_state.is_some() { Some(engine.journal_cut()?) } else { None };
                     let job = ScoreJob {
+                        external_state,
                         refilter,
-                        cut: None,
-                        records,
+                        cut,
+                        records: if cut.is_some() { Vec::new() } else { records },
                         core_wal: self.core_wal.clone(),
                         maximum_record_bytes: self.maximum_record_bytes,
                     };

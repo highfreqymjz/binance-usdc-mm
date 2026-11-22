@@ -1581,7 +1581,8 @@ impl Program {
         if self.refinement.is_some() && !self.edge_taper.is_empty() {
             return Err("adaptive refinement moves the domain an edge taper is tied to".into());
         }
-        let artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
+        let mut artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
+            flat_continuation_v1: None,
             time_origin_ns: self.time_origin_ns,
             joint: self
                 .joint
@@ -1624,6 +1625,9 @@ impl Program {
             }
         }
         artifact.validate()?;
+        if let Some(coefficients) = artifact.compile_flat_continuation()? {
+            artifact.flat_continuation_v1 = Some(coefficients);
+        }
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,
             artifact,

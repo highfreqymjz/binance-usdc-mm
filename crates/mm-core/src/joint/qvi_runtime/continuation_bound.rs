@@ -278,6 +278,65 @@ fn flat_flow_envelope(
         return Ok(None);
     }
     let kernel = &policy.kernel;
+    let local;
+    let coefficients = if let Some(released) = policy.artifact.flat_continuation_v1.as_ref()
+        && matches!(policy.artifact.validation_cache.get(), Some(Ok(())))
+        && std::ptr::eq(kernel.law, &policy.artifact.joint.law)
+        && std::ptr::eq(kernel.model, &policy.artifact.model)
+    {
+        released
+    } else {
+        local = flat_coefficients(policy)?;
+        let Some(coefficients) = &local else { return Ok(None) };
+        coefficients
+    };
+    let visited = &coefficients.modes;
+    if state.known_coordinates.len() != kernel.model.dimension || !visited.contains(&state.known_mode)
+        || state.branches.iter().any(|branch| !visited.contains(&branch.state.mode)) {
+        return Ok(None);
+    }
+    // Mark wealth has a zero physical inventory coefficient. At T the same
+    // disposal rule stops immediately because there is no physical claim.
+    let seconds = remaining_seconds(policy.artifact, state.time)?;
+    let value = if let Some(rates) = coefficients.rates {
+        // Reward-free events also require global existence. Both value
+        // branches check the complete flow closure through the fixed T.
+        let Some(axes) = &coefficients.growth_axes else { return Ok(None) };
+        let supported = |state| super::JointKernel::nonexplosive_at(state, visited, axes);
+        if (require_global_existence && !supported(None)) || !supported(Some(state))
+            || filtered_support.is_some_and(|support| !supported(Some(support))) {
+            return Ok(None);
+        }
+        // Every physical state satisfies the same bounds on future
+        // incremental rewards. Any normalized posterior mixture preserves
+        // the bounds, regardless of weight/density or past wealth error.
+        rates.mul(seconds)?
+    } else {
+        if filtered_support.is_some() {
+            return Ok(None); // The quadratic bound uses nominal moments.
+        }
+        let Some(value) = kernel.quadratic_flow_wealth_bound(state, visited, seconds)? else {
+            return Ok(None);
+        };
+        value
+    };
+    Ok(Some(FlatFlowEnvelope {
+        value,
+        covers_live_wait: coefficients.covers_live_wait,
+        filtered_bellman: None,
+        wealth_is_pathwise_constant: coefficients.pathwise_constant,
+    }))
+}
+
+impl super::Artifact {
+    pub(crate) fn compile_flat_continuation(&self) -> Result<Option<super::FlatContinuationV1>> {
+        let Some(contract) = self.joint.exit.as_ref() else { return Ok(None) };
+        flat_coefficients(&JointExitPolicy { artifact: self, contract, kernel: self.joint_kernel(&self.joint) })
+    }
+}
+
+fn flat_coefficients(policy: &JointExitPolicy<'_>) -> Result<Option<super::FlatContinuationV1>> {
+    let kernel = &policy.kernel;
     let flows = |mode: usize| {
         kernel.model.modes[mode]
             .flows
@@ -285,16 +344,14 @@ fn flat_flow_envelope(
             .map(|f| f.id.as_str())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    let axes: Vec<_> = (0..state.known_coordinates.len()).collect();
+    let axes: Vec<_> = (0..kernel.model.dimension).collect();
     let points = vec![Interval::point(0.0); axes.len()];
-    let root_flows = flows(state.known_mode);
-    let mut covers_live_wait = root_flows.contains(policy.artifact.baseline_action.as_str());
+
     // Include a stopped/no-accrual interval conservatively.
     let mut rates = Interval::point(0.0);
     let mut bounded_rewards = true;
     let mut wealth_is_pathwise_constant = true;
-    let mut work = vec![state.known_mode];
-    work.extend(state.branches.iter().map(|branch| branch.state.mode));
+    let mut work = Vec::new();
     // Reconciliation can rebind the known catalog mode without a modeled
     // physical jump, so include all flat modes in the command-free scope.
     for mode in 0..kernel.model.modes.len() {
@@ -302,6 +359,9 @@ fn flat_flow_envelope(
             work.push(mode);
         }
     }
+    let Some(first) = work.first() else { return Ok(None) };
+    let root_flows = flows(*first);
+    let mut covers_live_wait = root_flows.contains(policy.artifact.baseline_action.as_str());
     let mut visited = std::collections::BTreeSet::new();
     while let Some(mode) = work.pop() {
         if !visited.insert(mode) {
@@ -353,42 +413,8 @@ fn flat_flow_envelope(
             }
         }
     }
-    // Mark wealth has a zero physical inventory coefficient. At T the same
-    // disposal rule stops immediately because there is no physical claim.
-    let seconds = remaining_seconds(policy.artifact, state.time)?;
-    let value = if bounded_rewards {
-        // Reward-free events also require global existence. Both value
-        // branches check the complete flow closure through the fixed T.
-        if require_global_existence && !kernel.nonexplosive_from(None, &visited)? {
-            return Ok(None);
-        }
-        if !kernel.nonexplosive_flow_closure(state, &visited)? {
-            return Ok(None);
-        }
-        if let Some(support) = filtered_support
-            && !kernel.nonexplosive_flow_closure(support, &visited)?
-        {
-            return Ok(None);
-        }
-        // Every physical state satisfies the same bounds on future
-        // incremental rewards. Any normalized posterior mixture preserves
-        // the bounds, regardless of weight/density or past wealth error.
-        rates.mul(seconds)?
-    } else {
-        if filtered_support.is_some() {
-            return Ok(None); // The quadratic bound uses nominal moments.
-        }
-        let Some(value) = kernel.quadratic_flow_wealth_bound(state, &visited, seconds)? else {
-            return Ok(None);
-        };
-        value
-    };
-    Ok(Some(FlatFlowEnvelope {
-        value,
-        covers_live_wait,
-        filtered_bellman: None,
-        wealth_is_pathwise_constant,
-    }))
+    let growth_axes = kernel.compile_nonexplosive_axes(&visited)?;
+    Ok(Some(super::FlatContinuationV1 { growth_axes, modes: visited, rates: bounded_rewards.then_some(rates), covers_live_wait, pathwise_constant: wealth_is_pathwise_constant }))
 }
 
 /// Zero expected drift alone cannot establish pathwise wealth invariance.
