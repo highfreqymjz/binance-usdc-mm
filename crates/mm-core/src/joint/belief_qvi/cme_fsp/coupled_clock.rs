@@ -297,7 +297,7 @@ mod tests {
             maximum_review_seconds: 1.,
             mark_wealth: None,
             version_cache: None,
-            observation: JointObservationMap {
+            observation: std::borrow::Cow::Owned(JointObservationMap {
                 source_axes: vec![JointSourceAxes {
                     label: "public:idle".into(),
                     axes: vec![],
@@ -306,7 +306,7 @@ mod tests {
                 direct_axes: vec![],
                 order_relative_axes: vec![],
                 quote_edges: vec![],
-            },
+            }),
         }
     }
     fn propagate(rate: Affine, cap: usize, steps: usize) -> Result<JointTransition> {

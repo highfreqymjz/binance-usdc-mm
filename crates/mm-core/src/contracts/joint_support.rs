@@ -252,7 +252,7 @@ impl ModelRelease {
             initial_risk_resources: &self.risk_resources,
             observation_schema: &self.observation_schema,
             batch_labels: &self.batch_labels,
-            observation_map: kernel.observation,
+            observation_map: kernel.observation.into_owned(),
             time_origin_ns: a.time_origin_ns,
             initial_flow: &self.initial_flow,
         })

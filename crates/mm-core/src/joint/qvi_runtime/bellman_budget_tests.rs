@@ -137,13 +137,13 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
         propagation: &propagation,
         maximum_review_seconds: 0.125,
         version_cache: None,
-        observation: JointObservationMap {
+        observation: std::borrow::Cow::Owned(JointObservationMap {
             source_axes: vec![],
             clock_axes: vec![],
             direct_axes: vec![],
             order_relative_axes: vec![],
             quote_edges: vec![],
-        },
+        }),
         mark_wealth: None,
     };
     let prior = model.joint_prior(
