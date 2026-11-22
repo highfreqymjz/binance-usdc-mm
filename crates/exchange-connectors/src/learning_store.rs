@@ -148,6 +148,8 @@ pub struct PendingTrade {
     pub side: i64,
     pub price: i64,
     pub filled_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled_lower_ns: Option<u64>,
     pub remaining: Vec<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +303,7 @@ impl PendingIndex {
                         .as_i64()
                         .ok_or("learning fill price missing")?,
                     filled_ns: number(record, "receive_ns")?,
+                    filled_lower_ns: record["fill_time_lower_ns"].as_u64(),
                     remaining: mm_core::learning::MARKOUT_HORIZONS_S.to_vec(),
                 };
                 if !matches!(incoming.side, -1 | 1) || incoming.price <= 0 {
@@ -346,6 +349,7 @@ impl PendingIndex {
                 side: p.side,
                 price: p.price,
                 filled_ns: p.filled_ns,
+                filled_lower_ns: p.filled_lower_ns,
                 remaining: p.remaining.clone(),
             })
             .collect()
