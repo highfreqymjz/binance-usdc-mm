@@ -241,6 +241,10 @@ pub struct Status {
     /// Core sequence of the state the installed model was seeded from.
     pub evidence_watermark: Option<u64>,
     pub window_records: u64,
+    /// Records the window has accepted since the process started. The window
+    /// is bounded and forgets old generations, so a new fit is due by this
+    /// count, not by the window's size.
+    pub accepted_records: u64,
     pub window_wire_bytes: u64,
     /// Why committed batches ended an evidence sequence instead of becoming
     /// records, by reason (the most frequent). A window that receives batches
@@ -307,6 +311,8 @@ struct ScoreJob {
 
 struct Progress {
     records: u64,
+    /// Records the window has ever accepted (it also forgets old ones).
+    accepted: u64,
     wire_bytes: u64,
     breaks: BTreeMap<String, u64>,
     refusal: Option<String>,
@@ -641,6 +647,7 @@ fn collect(
     let mut since_report = 0u64;
     let mut reported: Option<String> = None;
     let mut last_receive_ns = 0u64;
+    let mut accepted = 0u64;
     for item in items {
         match item {
             Item::Break(reason) => {
@@ -680,8 +687,9 @@ fn collect(
                     if receive_ns < last_receive_ns {
                         current.end("receive_clock_regressed");
                     }
+                    let before = current.records();
                     match current.push(&state, &batch, now_ns, raw.as_deref()) {
-                        Ok(()) => {}
+                        Ok(()) => accepted += current.records() - before,
                         Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
                             // The generation is full: close it and start the
                             // next under the same observation contract.
@@ -833,6 +841,7 @@ fn collect(
             if reports
                 .send(Report::Progress(Progress {
                     records: window.records(),
+                    accepted,
                     wire_bytes: window.wire_bytes(),
                     breaks: window.breaks(),
                     refusal: refusal.clone(),
@@ -958,6 +967,7 @@ impl Lifecycle {
                 calibration_version: None,
                 evidence_watermark: None,
                 window_records: 0,
+                accepted_records: 0,
                 window_wire_bytes: 0,
                 window_breaks: BTreeMap::new(),
                 dropped_batches: 0,
@@ -1130,6 +1140,7 @@ impl Lifecycle {
             match report {
                 Report::Progress(progress) => {
                     self.status.window_records = progress.records;
+                    self.status.accepted_records = progress.accepted;
                     self.status.window_wire_bytes = progress.wire_bytes;
                     self.status.window_breaks = progress.breaks;
                     // The collector's own refusal (it could not open a
@@ -1257,7 +1268,8 @@ impl Lifecycle {
                     }
                 }
             } else if !self.status.fit_running
-                && self.status.window_records
+                && self.status.window_records >= self.policy.minimum_records
+                && self.status.accepted_records
                     >= self.fit_records.saturating_add(self.policy.minimum_records)
                 && !engine
                     .state()
@@ -1270,7 +1282,7 @@ impl Lifecycle {
                     .try_send(Item::Fit(Box::new(engine.state().clone()), cut))
                     .is_ok()
             {
-                self.fit_records = self.status.window_records;
+                self.fit_records = self.status.accepted_records;
                 self.status.fit_running = true;
                 self.status.fits_started += 1;
             }
@@ -1380,7 +1392,8 @@ impl Lifecycle {
                 if cusum >= policy.rebuild_threshold
                     && !self.status.fit_running
                     && !state_has_gap(engine.state())
-                    && self.status.window_records
+                    && self.status.window_records >= self.policy.minimum_records
+                    && self.status.accepted_records
                         >= self.fit_records.saturating_add(self.policy.minimum_records)
                 {
                     let cut = engine.journal_cut()?;
@@ -1390,7 +1403,7 @@ impl Lifecycle {
                         .try_send(Item::Fit(Box::new(engine.state().clone()), cut))
                         .is_ok()
                     {
-                        self.fit_records = self.status.window_records;
+                        self.fit_records = self.status.accepted_records;
                         self.status.fit_running = true;
                         self.status.fits_started += 1;
                         self.upgrade = Upgrade::Fitting {
