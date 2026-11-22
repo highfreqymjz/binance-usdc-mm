@@ -17,7 +17,8 @@ use std::{
 const REQUEST: &str = "learner-request.json";
 const RESPONSE: &str = "learner-response.json";
 const PROGRESS: &str = "learner-progress.json";
-const SNAPSHOT: &str = "window-v2.json.gz";
+const SNAPSHOT: &str = "window-v3.json.gz";
+const V2_SNAPSHOT: &str = "window-v2.json.gz";
 const LEGACY_SNAPSHOT: &str = "window-v1.json.gz";
 const MAX_CONTROL_BYTES: u64 = 1 << 20;
 
@@ -211,12 +212,13 @@ pub(super) fn request(
 }
 impl LearnerState {
     fn restore(directory: &Path, contract: &str) -> Result<Self> {
-        let mut current: LearnerState =
-            match evidence_checkpoint::read_state(directory, SNAPSHOT, contract)? {
-                Some(saved) => saved,
-                None => evidence_checkpoint::read_state(directory, LEGACY_SNAPSHOT, contract)?
-                    .unwrap_or_default(),
-            };
+        let mut current = Self::default();
+        for name in [SNAPSHOT, V2_SNAPSHOT, LEGACY_SNAPSHOT] {
+            if let Some(saved) = evidence_checkpoint::read_state(directory, name, contract)? {
+                current = saved;
+                break;
+            }
+        }
         if let Some(cut) = current.shared_cut.take() {
             if current.position.is_some() {
                 return Err("ambiguous learner checkpoint position".into());
@@ -230,20 +232,26 @@ impl LearnerState {
         }
         // Serialized Arc fields no longer share a pointer after recovery. Reattach
         // the live Hawkes memory only to the exact restored artifact.
-        if let Some(online) = &mut current.collection.online {
-            let artifact = current
-                .position
-                .as_ref()
-                .and_then(|p| p.2.continuous.as_ref())
-                .ok_or("learner model absent at saved cut")?;
-            if artifact.identity()? != online.artifact.identity()? {
+        if let Some(mut online) = current.collection.online.take() {
+            let (cut, _, state) = current.position.as_ref().ok_or("missing learner WAL cut")?;
+            let observed = match (&online.artifact_sha256, &online.artifact) {
+                (Some(id), None) => id.clone(),
+                (None, Some(legacy)) => legacy.identity()?.0,
+                _ => return Err("ambiguous or missing saved online model identity".into()),
+            };
+            let installed = state.continuous.as_ref();
+            if let Some(artifact) = installed && artifact.identity()?.0 == observed {
+                let law = artifact.model.physical_hawkes_shared().ok_or("missing saved Hawkes law")?;
+                online.filter.validate_checkpoint(law, ONLINE_CLOCK, *cut)?;
+                online.law = Some(law.clone());
+                online.artifact = Some(Arc::clone(artifact));
+                online.artifact_sha256 = Some(observed);
+                current.collection.online = Some(online);
+            } else if online.artifact_sha256.is_some() {
                 return Err("learner model changed at saved cut".into());
             }
-            let law = artifact.model.physical_hawkes_shared().ok_or("missing saved Hawkes law")?;
-            let cut = current.position.as_ref().ok_or("missing learner WAL cut")?.0;
-            online.filter.validate_checkpoint(law, ONLINE_CLOCK, cut)?;
-            online.law = Some(law.clone());
-            online.artifact = Arc::clone(artifact);
+            // Old snapshots sampled the model on accepted public batches only.
+            // An intervening replacement or retirement ends those statistics.
         }
         Ok(current)
     }
@@ -290,6 +298,15 @@ impl LearnerState {
             self.own_progress.cut() == expected
         });
         let mut visit = |sequence, chain_hash, before: &State, event: &Event, after: &State| {
+            if let Some(online) = &self.collection.online
+                && !online.artifact.as_ref().zip(after.continuous.as_ref())
+                    .is_some_and(|(old, current)| Arc::ptr_eq(old, current))
+            {
+                self.collection.online = None;
+            }
+            if after.continuous.is_none() {
+                self.prior = None;
+            }
             match event {
                 Event::ObservedPrior { .. } if policy.upgrade.is_some() => {
                     self.prior = Some(Arc::new(PriorAnchor {

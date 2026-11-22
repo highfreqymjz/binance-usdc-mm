@@ -1168,7 +1168,12 @@ struct Collection {
 struct Online {
     #[serde(skip)]
     law: Option<mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>>,
-    artifact: Arc<mm_core::joint::qvi_runtime::Artifact>,
+    // v1/v2 checkpoints embedded this model. New snapshots use the model
+    // already held at the authenticated Core cut and serialize its identity.
+    #[serde(default, skip_serializing)]
+    artifact: Option<Arc<mm_core::joint::qvi_runtime::Artifact>>,
+    #[serde(default)]
+    artifact_sha256: Option<String>,
     filter: mm_core::joint::online::OnlineFilter,
     ordinal: Option<u64>,
     /// The first failure, kept for the status: the filter stops there.
@@ -1190,7 +1195,7 @@ impl Collection {
         if !self
             .online
             .as_ref()
-            .is_some_and(|online| Arc::ptr_eq(&online.artifact, artifact))
+            .is_some_and(|online| online.artifact.as_ref().is_some_and(|old| Arc::ptr_eq(old, artifact)))
         {
             self.online = artifact.model.physical_hawkes_shared().and_then(|law| {
                 let saved = self.saved_online.take();
@@ -1206,7 +1211,8 @@ impl Collection {
                 };
                 Some(Online {
                     law: Some(law.clone()),
-                    artifact: Arc::clone(artifact),
+                    artifact: Some(Arc::clone(artifact)),
+                    artifact_sha256: Some(artifact.identity().ok()?.0),
                     filter,
                     ordinal: None,
                     failure: None,
