@@ -265,6 +265,7 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
     };
     let artifact = Arc::new(Artifact::new(ArtifactData {
             flat_continuation_v1: None,
+            disposal_continuation_v1: None,
         time_origin_ns: 0,
         joint: JointRuntime {
             source_axes: vec![],

@@ -639,6 +639,10 @@ pub struct FlatContinuationV1 {
 pub struct ArtifactData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flat_continuation_v1: Option<FlatContinuationV1>,
+    /// Incremental wealth of the fixed disposal policy at each exact canonical
+    /// posterior in the certified finite closure of the release seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposal_continuation_v1: Option<std::collections::BTreeMap<String, Interval>>,
     /// Immutable absolute origin of every numerical time coordinate in this
     /// release. Authorization deadlines remain integer absolute nanoseconds.
     pub time_origin_ns: u64,
@@ -1631,8 +1635,14 @@ impl JointExitPolicy<'_> {
     }
 
     fn finite_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
+        self.with_stationary_state(state, |policy, state| policy.stationary_disposal_value(state))
+    }
+
+    fn with_stationary_state<R>(&self, state: &JointPosterior,
+        calculate: impl FnOnce(&JointExitPolicy<'_>, &JointPosterior) -> Result<Option<R>>,
+    ) -> Result<Option<R>> {
         if self.kernel.law.path_risk.is_none() {
-            return self.stationary_disposal_value(state);
+            return calculate(self, state);
         }
         // The finite calculation prices the fixed g. Its action depends on
         // the observed mode and its rates/resets/wealth do not read the path
@@ -1662,11 +1672,17 @@ impl JointExitPolicy<'_> {
         };
         let mut projected = state.clone();
         projected.branches[0].path_risk = None;
-        projected_policy.stationary_disposal_value(&projected)
+        calculate(&projected_policy, &projected)
     }
 
     fn stationary_disposal_value(&self, state: &JointPosterior) -> Result<Option<Interval>> {
-        let Some(proof) = FiniteJointProof::disposal(self, state)? else {
+        if let Some(values) = &self.artifact.disposal_continuation_v1
+            && let Some(canonical) = FiniteJointProof::canonical(&self.kernel, state)?
+            && let Some(value) = values.get(&controller::fingerprint(&canonical)?)
+        {
+            return Ok(Some(*value));
+        }
+        let Some((_, proof)) = FiniteJointProof::disposal(self, state)? else {
             return Ok(None);
         };
         Ok(proof.first().copied())
@@ -1764,7 +1780,7 @@ impl FiniteJointProof {
     fn disposal(
         policy: &JointExitPolicy<'_>,
         seed: &JointPosterior,
-    ) -> Result<Option<Vec<Interval>>> {
+    ) -> Result<Option<(Vec<JointPosterior>, Vec<Interval>)>> {
         let kernel = &policy.kernel;
         if policy.artifact.binding.features.iter().any(|feature| {
             matches!(
@@ -1941,10 +1957,31 @@ impl FiniteJointProof {
             reward.push(cash);
             live.push(Interval::point(1.0));
         }
-        disposal_bound::solve(transition, reward, live, policy.contract.tail.as_ref()).map(Some)
+        let values = disposal_bound::solve(transition, reward, live, policy.contract.tail.as_ref())?;
+        Ok(Some((states, values)))
     }
 }
 impl Artifact {
+    pub(crate) fn compile_disposal_continuation(&self) -> Result<Option<std::collections::BTreeMap<String, Interval>>> {
+        let seed = &self.joint.rooted_window.seed;
+        let Some(contract) = self.joint.exit.as_ref().filter(|contract| contract.tail.is_some()) else {
+            return Ok(None);
+        };
+        let policy = JointExitPolicy { kernel: self.joint_kernel(&self.joint), artifact: self, contract };
+        if policy.resolved(seed)? { return Ok(None); }
+        let (states, bounds) = match policy.with_stationary_state(seed, FiniteJointProof::disposal) {
+            Ok(Some(table)) => table,
+            Ok(None) => return Ok(None),
+            Err(reason) if qvi::compute_deadline(&reason) || qvi::outside_value_support(&reason)
+                || reason == EXIT_TAIL_SCOPE => return Ok(None),
+            Err(reason) => return Err(reason),
+        };
+        let mut table = std::collections::BTreeMap::new();
+        for (state, bound) in states.iter().zip(bounds) {
+            table.insert(controller::fingerprint(state)?, bound);
+        }
+        Ok(Some(table))
+    }
     /// Project an absolute causal instant onto this release's fixed clock.
     /// The origin never moves when new evidence arrives or a review occurs.
     pub fn model_time(&self, at_ns: u64) -> Result<f64> {
@@ -4547,6 +4584,11 @@ impl Artifact {
                 Some(Feature::RiskBudget { index }) if *index == i => {}
                 _ => return Err("path-risk axis is not bound to its persistent resource".into()),
             }
+        }
+        if self.disposal_continuation_v1.is_some()
+            && self.compile_disposal_continuation()? != self.disposal_continuation_v1
+        {
+            return Err("released disposal continuation differs from its fixed policy".into());
         }
         if self.flat_continuation_v1.is_some()
             && self.compile_flat_continuation()? != self.flat_continuation_v1
