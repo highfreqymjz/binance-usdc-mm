@@ -2,6 +2,21 @@
 
 本文件约束架构收敛期间的代码和文档清理。清理目标是让单一联合模型和真实执行闭环更清楚，不能以减少文件或代码行数作为正确性标准。功能消费者、持久化兼容和恢复路径必须先核对，再移除实现。
 
+## 2026-11-22：双计算核心迁移（最新规范）
+
+[双核心最终实施合同](DUAL_CORE_IMPLEMENTATION_PLAN.md) 是当前主线。目标为**两个 OS 计算进程、一套数学模型、一份交易权威**。现有交易服务内 Collector/Fit/Score 加短命 model-build/cgroup 只是过渡方案，不能当作已完成的独立常驻 Learner。先冻结 WAL cut、JointKernel/Posterior、T/g、风险和 CandidateRelease 的版本合同，再迁出学习生命周期及持久游标；新消费者能恢复后，才能删除旧消费者，不得并行保留两条模型激活路径。
+
+|当前模块|目标归属|不能丢失的合同|
+|---|---|---|
+|WS/REST、session、daemon、Core WAL、FSM、账务、硬风控|Trading Core|唯一交易入口、单写者、durable-before-send、真实 UNKNOWN/CancelPending 与保护|
+|model_lifecycle Collector/Fit/Score、training_export|独立常驻 Learning Core|只读 WAL cut 续读、WorkerLag 和 SourceGap 分别处理、独立 OOM/重启|
+|release_calibration、release_builder、model-build|Learner 管理的受限构建任务|候选预认证、版本化核/价值/后验、Trader 轻量原子激活|
+|joint::online::OnlineFilter、joint/fitting|Learner 统计/参数估计及 Trader 在位记忆|固定核似然不等于任意新参数的充分统计，真实预热不虚构静默|
+|joint/qvi、qvi_runtime/window|Trader 根动作求值、Learner 编译 continuation|同一核/T/g、未评动作上界及传播误差明确，不重算整图也不假装全域最优|
+|learning_store、action_evidence|单一真实订单成熟证据链，Learner 只读|事前动作、ACK、Fill、删失、Markout、费用、Funding 和库存退出可关联|
+
+#241–#258 已包含共享窗口/核、WAL 补读、独立构建进程及 cgroup、增量订单证据、在线固定核 Hawkes 统计和 IPC 交接去重。复用这些实现，不应为迁移而重复造新框架。原 SHA 的历史数学与真实现场日志保留不变；新目标机运行验收按 [实施状态](IMPLEMENTATION_STATUS.md) 追加，不得将编译成功写成已验收。
+
 ## 不可丢失的生产能力
 
 - 精确整数账务、费用和资金核算，账户与订单事实的来源身份及水位。
