@@ -642,6 +642,8 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         dataset,
     } = job;
     let dataset = dataset.into_dataset()?;
+    // The decoded wire form is gone; its peak is not kept for the fits.
+    return_freed_memory();
     mm_core::joint::build_stage::count("sequences", dataset.sequences.len());
     mm_core::joint::build_stage::count(
         "records",
@@ -681,6 +683,7 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     // by the solve, which is the other large allocation of a build.
     drop(dataset);
     drop(plan);
+    return_freed_memory();
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
     let release = request.build_checked(shadow)?;
@@ -774,6 +777,9 @@ fn build_in_process(
         }
     };
     drop(job);
+    // The window's copy of the job is released; what the allocator keeps of
+    // it would otherwise stay resident beside the build for its duration.
+    return_freed_memory();
     let output = child
         .wait_with_output()
         .map_err(|e| format!("model build process: {e}"))?;
@@ -1088,6 +1094,17 @@ fn state_has_gap(state: &State) -> bool {
         .any(|source| source.identified_gap())
 }
 
+/// Hands the allocator's free memory back to the operating system. A
+/// process that has just released a large allocation (a build job, a fitted
+/// window) otherwise keeps it resident: freed, but counted against the same
+/// memory limit as what runs next.
+pub(crate) fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // Only frees what is already unused.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
 fn lower_priority() {
     // Fitting and assembly never compete with the single writer for a core
     // at equal priority. Linux applies the nice value to the calling thread.
