@@ -117,9 +117,9 @@ Real requires `ModelRelease::admit` for every initial or replacement installatio
 配置写 `public_learning`（与 `model_lifecycle` 互斥；`mm-mkconfig.py --public-learning examples/public-learning.json --public-learning-origin-ns N` 生成）后，同一配置的 `learner-evidence` 入口成为只读的公共市场学习器：按 Trader 发布的已提交 WAL 切点顺序消费 Core WAL，维护滚动窗口，用现有物理 Hawkes 拟合估计买卖主动成交强度，再把新候选与在位候选在同一段后续记录上按在线对数似然比较，胜者才替换。它不需要资本、亏损、库存或 Reduce 律，也不产生这些量的任何结论。
 
 - 进程：独立单元，建议 `MemoryMax` 与 `Nice=19`；只持有自己目录的锁，不写 Core WAL、不改 Core 状态、不发单。杀掉或 OOM 不影响 Trader。
-- 状态目录 `public_learning.directory`（不得等于实例目录）：`public-learner.json`（只读状态：WAL 水位与链哈希、窗口、拟合/拒绝/替换计数、候选与挑战者的在线统计）、`market-candidate-<record>-<sha16>.json`（候选及其来源：WAL 区间、链哈希、样本数、留出集得分与泊松基线）、`public-window-v1.json.gz`（窗口与评分检查点）、`retention-v2.json`（学习器已确认的 WAL 书签）。
-- 恢复：重启从检查点继续，候选与挑战者保留，从书签之后接着读，不重复不遗漏；拟合结论、挑战者结论和开始拟合都会立即落盘。
-- WAL 留存：Trader 只归档学习器已确认书签之前的 Core 段；学习器从未确认时不归档任何段。
+- 状态目录 `public_learning.directory`（不得等于实例目录）：`public-learner.json`（只读状态：WAL 水位与链哈希、窗口、拟合/拒绝/替换计数、候选与挑战者的在线统计）、`market-candidate-<record>-<sha16>.json`（候选及其来源：WAL 区间、链哈希、样本数、留出集得分与泊松基线）、`public-state-v2.json.gz`（位置、评分与各代窗口起点的 WAL 书签；窗口本身不落盘）、`retention-v2.json`（学习器要求保留的最早 WAL 书签）。
+- 恢复：重启读回检查点，候选、挑战者和在线评分原样保留；窗口从最早一代的书签起由 Trader 的 Core WAL 重建，各代在检查点记录的同一条记录处关闭，重建的记录不再计数、不再评分，重建结果与检查点不一致即拒绝启动。之后从位置书签接着读，不重复不遗漏。拟合结论、挑战者结论和开始拟合都会立即落盘。
+- WAL 留存：Trader 只归档窗口最早一代起点之前的 Core 段；窗口仍从日志开头算起或学习器从未确认时不归档任何段。活动 Core WAL 因此至少保留一个完整窗口（`window_receipts` 的一到两倍）的记录。
 - 资格：`economic_qualification` 恒为 `none`。公共预测合格不是自身成交、排队、退出或财富的资格，也不解除 Gate 0 对真实研究资金、最大亏损、最大库存与 Reduce 律的要求。
 
 ## 3b. 双进程目标的操作与验收合同（尚无对应独立 Learner CLI）

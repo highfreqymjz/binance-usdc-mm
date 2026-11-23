@@ -27,7 +27,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SNAPSHOT: &str = "public-window-v1.json.gz";
+const SNAPSHOT: &str = "public-state-v2.json.gz";
+const GENERATION_FULL: &str = "window_generation_full";
+const FIT_CUT: &str = "fit_cut";
 const STATUS: &str = "public-learner.json";
 const CANDIDATE_VERSION: u32 = 1;
 
@@ -191,6 +193,50 @@ struct Challenge {
     collected_start: u64,
 }
 
+/// Where a window generation begins in the Trader's journal: the record
+/// before its first one, the Core state there, and what else the window
+/// carried across that boundary. The window is rebuilt from the oldest of
+/// these, so the journal from there on is what the learner asks to be kept.
+#[derive(Clone, Serialize, Deserialize)]
+struct Mark {
+    sequence: u64,
+    hash: [u8; 32],
+    position: mm_core::journal::ReadPosition,
+    state: Arc<State>,
+    /// As `PublicState::requests_ready`, of `state`.
+    requests_ready: [bool; 2],
+    last_receive_ns: u64,
+    /// Why the generation before this one was closed.
+    reason: String,
+}
+impl Mark {
+    fn new(
+        (sequence, hash, position): Bookmark,
+        state: Arc<State>,
+        last_receive_ns: u64,
+        reason: &str,
+    ) -> Self {
+        Self {
+            sequence,
+            hash,
+            position,
+            requests_ready: [
+                state.requests.budget.ready,
+                state.config.requests.budget.ready,
+            ],
+            state,
+            last_receive_ns,
+            reason: reason.into(),
+        }
+    }
+}
+type Bookmark = (u64, [u8; 32], mm_core::journal::ReadPosition);
+fn ready(state: &mut Arc<State>, [live, configured]: [bool; 2]) {
+    let state = Arc::make_mut(state);
+    state.requests.budget.ready = live;
+    Arc::make_mut(&mut state.config).requests.budget.ready = configured;
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct PublicState {
     position: Option<(u64, [u8; 32], Arc<State>)>,
@@ -202,7 +248,18 @@ struct PublicState {
     requests_ready: Option<[bool; 2]>,
     #[serde(default)]
     wal_position: Option<mm_core::journal::ReadPosition>,
+    /// Not in the checkpoint: the journal holds it, and `rebuild` reads it
+    /// back from the oldest origin.
+    #[serde(skip)]
     window: Window,
+    /// The beginning of each generation the window holds, oldest first.
+    /// None: the beginning of the journal.
+    #[serde(default)]
+    origins: std::collections::VecDeque<Option<Mark>>,
+    /// While the window is rebuilt: the later origins of the checkpoint,
+    /// where its generations are closed again.
+    #[serde(skip)]
+    rebuilding: std::collections::VecDeque<Mark>,
     collected: u64,
     last_receive_ns: u64,
     /// `collected` when the last fit was started.
@@ -270,6 +327,9 @@ impl PublicState {
         policy: &PublicLearning,
         spec: &crate::training_export::Spec,
         batch: &TappedBatch,
+        previous: Option<Bookmark>,
+        before: &State,
+        live: bool,
     ) -> Result<()> {
         let state = &batch.applied_state;
         if state.orders.values().any(|o| !o.order.terminal)
@@ -283,8 +343,14 @@ impl PublicState {
         let capacity = crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3;
         if self.window.current.is_none() {
             self.window.current = Some(Assembler::with_capacity(spec.clone(), capacity)?);
+            if self.origins.is_empty() {
+                self.origins.push_back(None);
+            }
         }
-        if self
+        if !live {
+            // The generations end where the checkpoint says they did.
+            self.reclose(previous.map_or(0, |p| p.0))?;
+        } else if self
             .window
             .current
             .as_ref()
@@ -292,19 +358,15 @@ impl PublicState {
         {
             // The generation is full: close it and start the next. Their
             // sequence ordinals start over, so a covered interval ends.
-            self.window.rotate(
-                "window_generation_full",
-                capacity,
-                capacity,
-                policy.window_receipts,
-            )?;
-            for scored in self
-                .incumbent
-                .iter_mut()
-                .chain(self.challenger.iter_mut().map(|c| &mut c.scored))
-            {
-                scored.ordinal = None;
-            }
+            let mark = Mark::new(
+                previous.ok_or("public window generation has no journal bookmark")?,
+                Arc::new(before.clone()),
+                self.last_receive_ns,
+                GENERATION_FULL,
+            );
+            self.window
+                .rotate(GENERATION_FULL, capacity, capacity, policy.window_receipts)?;
+            self.opened(mark);
         }
         let receive_ns = batch.frame.receive_ns;
         let current = self
@@ -315,13 +377,16 @@ impl PublicState {
         if receive_ns < self.last_receive_ns {
             current.end("receive_clock_regressed");
         }
-        let before = current.records();
+        let records = current.records();
         // The Core journal holds no original wire bytes: canonical identity.
         match current.push(state, batch, batch.apply_ns, None) {
             Ok(()) => {
-                let accepted = current.records() - before;
-                self.collected = self.collected.saturating_add(accepted);
-                if accepted > 0
+                let accepted = current.records() - records;
+                if live {
+                    self.collected = self.collected.saturating_add(accepted);
+                }
+                if live
+                    && accepted > 0
                     && let Some(record) = current.last_accepted()
                 {
                     if let Some(incumbent) = &mut self.incumbent {
@@ -337,23 +402,60 @@ impl PublicState {
         self.last_receive_ns = receive_ns;
         Ok(())
     }
-    /// Reads the committed journal from the last position through `cut`.
-    fn advance(
+    /// A generation was closed at `mark` and the next begins there: later
+    /// records start their sequence ordinals over, so a covered interval
+    /// ends, and the origins follow the generations the window still holds.
+    fn opened(&mut self, mark: Mark) {
+        self.origins.push_back(Some(mark));
+        while self.origins.len() > self.window.closed.len() + 1 {
+            self.origins.pop_front();
+        }
+        for scored in self
+            .incumbent
+            .iter_mut()
+            .chain(self.challenger.iter_mut().map(|c| &mut c.scored))
+        {
+            scored.ordinal = None;
+        }
+    }
+    /// While rebuilding: closes again every generation the checkpoint
+    /// closed at or before journal record `sequence`.
+    fn reclose(&mut self, sequence: u64) -> Result<()> {
+        while self
+            .rebuilding
+            .front()
+            .is_some_and(|mark| mark.sequence <= sequence)
+        {
+            let mark = self.rebuilding.pop_front().expect("checked origin");
+            // Every generation from the oldest origin on was held.
+            self.window
+                .rotate(&mark.reason, crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3, usize::MAX, usize::MAX)?;
+            self.origins.push_back(Some(mark));
+        }
+        Ok(())
+    }
+    /// Reads the committed journal after `from` (None: from its beginning)
+    /// through `cut` into the window. `live` records are new: they are
+    /// counted and scored. Otherwise the window is being rebuilt from
+    /// records already counted and scored.
+    fn read(
         &mut self,
         config: &ConfigFile,
         policy: &PublicLearning,
         spec: &crate::training_export::Spec,
-        cut: &CoreWatermark,
-    ) -> Result<()> {
-        let hash =
-            mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid public learner WAL hash")?;
-        let position = self.position.take();
-        let mut wal_position = self.wal_position.take();
+        from: Option<(u64, [u8; 32], Arc<State>, Option<mm_core::journal::ReadPosition>)>,
+        cut: (u64, [u8; 32]),
+        live: bool,
+    ) -> Result<(Arc<State>, Option<mm_core::journal::ReadPosition>)> {
+        let mut wal_position = from.as_ref().and_then(|from| from.3);
+        let mut previous: Option<Bookmark> = from
+            .as_ref()
+            .and_then(|(sequence, hash, _, position)| Some((*sequence, *hash, (*position)?)));
         let mut failure = None;
         let state = {
             let mut visit = |sequence: u64,
                              chain_hash: [u8; 32],
-                             _position: mm_core::journal::ReadPosition,
+                             position: mm_core::journal::ReadPosition,
                              before: &State,
                              event: &Event,
                              after: &State|
@@ -369,26 +471,27 @@ impl PublicState {
                         after,
                         (sequence, chain_hash),
                     )?
-                    && let Err(reason) = self.consume(policy, spec, &batch)
+                    && let Err(reason) = self.consume(policy, spec, &batch, previous, before, live)
                 {
                     failure.get_or_insert(reason);
                 }
+                previous = Some((sequence, chain_hash, position));
                 Ok(())
             };
-            if let Some((sequence, previous, state)) = position {
-                if sequence > cut.sequence {
+            if let Some((sequence, previous_hash, state, _)) = from {
+                if sequence > cut.0 {
                     return Err("public learner has already passed the published cut".into());
                 }
                 let (state, actual) = Engine::inspect_history_after_bookmarks(
                     &config.core_wal,
                     config.maximum_record_bytes,
                     Arc::unwrap_or_clone(state),
-                    (sequence, previous),
-                    cut.sequence,
+                    (sequence, previous_hash),
+                    cut.0,
                     &mut wal_position,
                     &mut visit,
                 )?;
-                if actual != hash {
+                if actual != cut.1 {
                     return Err("public learner WAL chain diverged".into());
                 }
                 Arc::new(state)
@@ -396,8 +499,8 @@ impl PublicState {
                 Arc::new(Engine::inspect_history_through_bookmarks(
                     &config.core_wal,
                     config.maximum_record_bytes,
-                    cut.sequence,
-                    hash,
+                    cut.0,
+                    cut.1,
                     &mut wal_position,
                     &mut visit,
                 )?)
@@ -406,24 +509,139 @@ impl PublicState {
         if let Some(reason) = failure {
             return Err(reason);
         }
+        Ok((state, wal_position))
+    }
+    /// Reads the committed journal from the last position through `cut`.
+    fn advance(
+        &mut self,
+        config: &ConfigFile,
+        policy: &PublicLearning,
+        spec: &crate::training_export::Spec,
+        cut: &CoreWatermark,
+    ) -> Result<()> {
+        let hash =
+            mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid public learner WAL hash")?;
+        let wal_position = self.wal_position.take();
+        let from = self
+            .position
+            .take()
+            .map(|(sequence, hash, state)| (sequence, hash, state, wal_position));
+        let (state, wal_position) =
+            self.read(config, policy, spec, from, (cut.sequence, hash), true)?;
         config.binding.check_state(&state)?;
         self.wal_position = wal_position;
         self.position = Some((cut.sequence, hash, state));
         Ok(())
     }
-    /// Reads the checkpoint and gives its state back what its encoding does
-    /// not carry.
-    fn restore(directory: &Path, contract: &str) -> Result<Self> {
+    /// Closes the window at the current position for a fit, so the fit
+    /// reads closed generations only.
+    fn fit_cut(&mut self, policy: &PublicLearning) -> Result<()> {
+        let (Some((sequence, hash, state)), Some(position)) = (&self.position, self.wal_position)
+        else {
+            return Err("public window fit cut has no journal bookmark".into());
+        };
+        if self.window.current.is_none() {
+            return Ok(());
+        }
+        let mark = Mark::new(
+            (*sequence, *hash, position),
+            state.clone(),
+            self.last_receive_ns,
+            FIT_CUT,
+        );
+        let capacity = crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3;
+        self.window.rotate(
+            FIT_CUT,
+            capacity,
+            capacity.saturating_mul(2),
+            policy.window_receipts.saturating_mul(2),
+        )?;
+        self.opened(mark);
+        Ok(())
+    }
+    /// Reads the window back from the journal: from the oldest origin of
+    /// the checkpoint through its position, closing each generation where
+    /// the checkpoint closed it. Nothing is counted or scored again.
+    fn rebuild(
+        &mut self,
+        config: &ConfigFile,
+        policy: &PublicLearning,
+        spec: &crate::training_export::Spec,
+    ) -> Result<()> {
+        let Some((through, hash)) = self.position.as_ref().map(|p| (p.0, p.1)) else {
+            if !self.origins.is_empty() {
+                return Err("public learner checkpoint has a window without a position".into());
+            }
+            return Ok(());
+        };
+        let mut saved = std::mem::take(&mut self.origins);
+        let Some(first) = saved.pop_front() else {
+            return Ok(());
+        };
+        let expected: Vec<Option<u64>> = std::iter::once(&first)
+            .chain(&saved)
+            .map(|mark| mark.as_ref().map(|m| m.sequence))
+            .collect();
+        let last_receive_ns = self.last_receive_ns;
+        self.window = Window::default();
+        self.rebuilding = saved
+            .into_iter()
+            .map(|mark| mark.ok_or("only the oldest public window origin may be the journal's beginning"))
+            .collect::<std::result::Result<_, _>>()?;
+        let from = match &first {
+            Some(mark) => {
+                self.window.current = Some(Assembler::with_capacity(
+                    spec.clone(),
+                    crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3,
+                )?);
+                self.last_receive_ns = mark.last_receive_ns;
+                Some((mark.sequence, mark.hash, mark.state.clone(), Some(mark.position)))
+            }
+            None => {
+                self.last_receive_ns = 0;
+                None
+            }
+        };
+        self.origins.push_back(first);
+        self.read(config, policy, spec, from, (through, hash), false)?;
+        // A generation closed at the position itself has no later record.
+        self.reclose(through)?;
+        let rebuilt: Vec<Option<u64>> = self
+            .origins
+            .iter()
+            .map(|mark| mark.as_ref().map(|m| m.sequence))
+            .collect();
+        if !self.rebuilding.is_empty()
+            || rebuilt != expected
+            || self.last_receive_ns != last_receive_ns
+        {
+            return Err("the journal does not rebuild the public window of the learner checkpoint".into());
+        }
+        Ok(())
+    }
+    /// Reads the checkpoint, gives its states back what their encoding does
+    /// not carry, and rebuilds the window from the journal.
+    fn restore(
+        directory: &Path,
+        contract: &str,
+        config: &ConfigFile,
+        policy: &PublicLearning,
+        spec: &crate::training_export::Spec,
+    ) -> Result<Self> {
         let mut current: Self =
             evidence_checkpoint::read_state(directory, SNAPSHOT, contract)?.unwrap_or_default();
         if let Some((_, _, state)) = &mut current.position {
-            let [live, configured] = current
-                .requests_ready
-                .ok_or("public learner checkpoint lacks the request budget readiness of its state")?;
-            let state = Arc::make_mut(state);
-            state.requests.budget.ready = live;
-            Arc::make_mut(&mut state.config).requests.budget.ready = configured;
+            ready(
+                state,
+                current
+                    .requests_ready
+                    .ok_or("public learner checkpoint lacks the request budget readiness of its state")?,
+            );
         }
+        for mark in current.origins.iter_mut().flatten() {
+            ready(&mut mark.state, mark.requests_ready);
+        }
+        current.rebuild(config, policy, spec)?;
         Ok(current)
     }
     fn save(&mut self, directory: &Path, contract: &str) -> Result<()> {
@@ -434,12 +652,13 @@ impl PublicState {
             ]
         });
         evidence_checkpoint::publish_state(directory, SNAPSHOT, contract, self)?;
-        // Only after the checkpoint is durable may the Trader archive what
-        // it covers: the window is in the checkpoint, not re-read.
-        let bookmark = self
-            .position
-            .as_ref()
-            .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
+        // The window is read back from the journal, from its oldest origin:
+        // once the checkpoint naming that origin is durable, the Trader may
+        // archive what precedes it, and nothing later.
+        let bookmark = match self.origins.front() {
+            Some(Some(mark)) => Some((mark.sequence, mark.hash, mark.position)),
+            _ => None,
+        };
         learner::acknowledge(directory, contract, bookmark, None)
     }
     fn status(&self, directory: &Path, contract: &str, fit_running: bool) -> Result<()> {
@@ -574,7 +793,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let contract = identity(policy, &config.binding)?;
     let spec = policy.spec()?;
     let instrument = config.binding.contract.identity.instrument.clone();
-    let mut current = PublicState::restore(directory, &contract)?;
+    let mut current = PublicState::restore(directory, &contract, config, policy, &spec)?;
     let mut running: Option<std::thread::JoinHandle<Result<MarketCandidate>>> = None;
     let mut saved_at = Instant::now();
     let index = crate::daemon::state_dir(config).join("learning");
@@ -678,26 +897,13 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             && buys >= 2
             && sells >= 2
             && buys + sells >= 8
-            && let Some((sequence, hash, _)) = &current.position
+            && let Some((sequence, hash)) = current.position.as_ref().map(|p| (p.0, p.1))
         {
-            let capacity = crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3;
-            current.window.rotate(
-                "fit_cut",
-                capacity,
-                capacity.saturating_mul(2),
-                policy.window_receipts.saturating_mul(2),
-            )?;
-            for scored in current
-                .incumbent
-                .iter_mut()
-                .chain(current.challenger.iter_mut().map(|c| &mut c.scored))
-            {
-                scored.ordinal = None;
-            }
+            current.fit_cut(policy)?;
             let generations = current.window.closed.clone();
             let cut = CoreWatermark {
-                sequence: *sequence,
-                chain_hash: mm_core::journal::hex(hash),
+                sequence,
+                chain_hash: mm_core::journal::hex(&hash),
             };
             let (policy, contract, instrument, spec) =
                 (policy.clone(), contract.clone(), instrument.clone(), spec.clone());
