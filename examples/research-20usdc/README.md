@@ -11,6 +11,7 @@
 | 费率 | Maker 2 bp、Taker 5 bp（`--maker-fee-millibp 2000 --taker-fee-millibp 5000`） | 声明的保守假设，不是账户费率；真实账户须用 `GET /fapi/v1/commissionRate` |
 | 截止 T | 每轮在下一次资金费结算之前 | 生成配置时给出 |
 | Reduce 律 | 声明的先验 | `docs/evidence/2026-11-23-declared-reduce-prior.md` |
+| 构建等待 | `builder_seconds` 3600 | 东京 2 vCPU 主机上完整构建超过 5 分钟（默认等待）；等待在 Trader 的拟合线程上，不占单写者 |
 
 持仓的推导（2026-11-23 04:28 UTC 的官方规则与标记价）：最小数量 0.001 BTC，最小名义金额 50 USDC，标记价 61 195.0，一手名义金额 61.2 USDC；配置的初始保证金 1/10，一手保证金 6.12 USDC。亏损 10 USDC 之后剩 10 USDC，只够一手的保证金与退出准备金，所以最大持仓是一手。模型的订单数量由 `sizing` 从资金推出，不写固定手数表。
 

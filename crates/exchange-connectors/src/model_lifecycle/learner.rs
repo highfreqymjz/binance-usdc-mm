@@ -236,7 +236,7 @@ pub(super) fn request(
             candidate.staged = stage_release(trader, &candidate.release)?;
             return Ok(candidate);
         }
-        if start.elapsed() >= Duration::from_secs(300) {
+        if start.elapsed() >= Duration::from_secs(policy.builder_seconds.unwrap_or(300)) {
             return Err("learner candidate deadline elapsed".into());
         }
         std::thread::sleep(Duration::from_millis(250));

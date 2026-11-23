@@ -482,5 +482,6 @@
     "minimum_log_score_gain": 0.0,
     "catch_up_records": 5000,
     "history_records": 60000
-  }
+  },
+  "builder_seconds": 3600
 }
