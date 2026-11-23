@@ -1230,7 +1230,12 @@ fn run_cli(cli: Cli) -> Result<()> {
                 || cli.symbol != config.binding.contract.identity.instrument {
                 return Err("learner deployment identity mismatch".into());
             }
-            if config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some()) {
+            // Three kinds of evidence, one learner: public market learning
+            // needs no economic lifecycle; the joint lifecycle and the
+            // own-order evidence checkpoint keep their own requirements.
+            if config.public_learning.is_some() {
+                exchange_connectors::model_lifecycle::public_learner::serve(&config, Duration::from_secs(*poll_seconds))
+            } else if config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some()) {
                 exchange_connectors::model_lifecycle::learner::serve(&config, Duration::from_secs(*poll_seconds))
             } else {
                 exchange_connectors::model_lifecycle::evidence_checkpoint::serve(&config, Duration::from_secs(*poll_seconds))

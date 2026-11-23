@@ -1,0 +1,33 @@
+{
+ "schema": {
+  "version": "public-market-v1",
+  "trade_lots": [
+   2,
+   3,
+   4,
+   5
+  ],
+  "imbalance": []
+ },
+ "imbalance_levels": 5,
+ "support": {
+  "minimum_spread_ticks": 1,
+  "maximum_spread_ticks": 1000,
+  "maximum_order_lots": 1,
+  "maximum_inventory_lots": 1,
+  "minimum_reference": 1,
+  "maximum_reference": 9007199254740992,
+  "minimum_official_mark": 100000,
+  "maximum_official_mark": 5000000,
+  "max_step_seconds": 0.1,
+  "max_steps": 100,
+  "tolerance": 1e-09,
+  "maximum_money_projection_error": 1e-09
+ },
+ "maximum_market_age_ns": 10000000000,
+ "window_receipts": 200000,
+ "minimum_records": 60000,
+ "scoring_records": 20000,
+ "execution_latency_seconds": 0.005,
+ "holdout_fraction": 0.3
+}

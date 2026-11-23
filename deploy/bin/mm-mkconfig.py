@@ -472,12 +472,16 @@ def main(argv=None):
                     help="affirm exclusive use of every configured IP/account/WS request scope")
     ap.add_argument("--maker-fee-millibp", type=int, help="declared maker fee, 1/1000 bp (with --taker-fee-millibp)")
     ap.add_argument("--taker-fee-millibp", type=int, help="declared taker fee, 1/1000 bp (with --maker-fee-millibp)")
+    ap.add_argument("--public-learning", help="public market learning policy file (observation contract and resource bounds; no economic scope). The learner-evidence process then learns the market from this instance's committed Core WAL; its directory defaults to DIR/public-learner")
+    ap.add_argument("--public-learning-origin-ns", type=int, help="fixed time origin of the public learner's model clock (ns); required with --public-learning")
     ap.add_argument("--lifecycle", help="model_lifecycle policy file (structure and declared priors); with the two instants below the service builds and installs its own full-scale model")
     ap.add_argument("--lifecycle-origin-ns", type=int, help="fixed time origin of the model clock (ns)")
     ap.add_argument("--lifecycle-expires-ns", type=int, help="the instance's absolute T (ns), before the next funding settlement")
     a = ap.parse_args(argv)
     if (a.maker_fee_millibp is None) != (a.taker_fee_millibp is None):
         ap.error("--maker-fee-millibp and --taker-fee-millibp go together")
+    if (a.public_learning is None) != (a.public_learning_origin_ns is None):
+        ap.error("--public-learning and --public-learning-origin-ns go together")
     if len({a.lifecycle is None, a.lifecycle_origin_ns is None, a.lifecycle_expires_ns is None}) != 1:
         ap.error("--lifecycle, --lifecycle-origin-ns and --lifecycle-expires-ns go together")
     try:
@@ -564,6 +568,22 @@ def main(argv=None):
             sys.stderr.write(
                 "mm-mkconfig: public no-send lifecycle and Core evaluation T both set to %d ns; "
                 "no order/exposure/exit authorization has been granted.\n" % a.lifecycle_expires_ns)
+        if a.public_learning is not None:
+            if a.lifecycle is not None or c.get("model_lifecycle") is not None:
+                raise Refused("public learning and a model lifecycle are exclusive")
+            with open(a.public_learning) as f:
+                public = json.load(f)
+            if not isinstance(public, dict):
+                raise Refused("public learning policy must be an object")
+            if "time_origin_ns" in public:
+                raise Refused("public learning time_origin_ns is given by --public-learning-origin-ns")
+            if isinstance(a.public_learning_origin_ns, bool) or not 0 < a.public_learning_origin_ns <= U64:
+                raise Refused("public-learning-origin-ns must be a positive u64 integer")
+            public["time_origin_ns"] = a.public_learning_origin_ns
+            public.setdefault("directory", os.path.join(out, "public-learner"))
+            if not os.path.isabs(public["directory"]):
+                raise Refused("public learning directory must be absolute")
+            c["public_learning"] = public
         rebuild_request_limits(c["core"]["requests"], limits)
         c["public_requests"] = public_request_policy(
             c["core"]["requests"]["budget"]["limits"],

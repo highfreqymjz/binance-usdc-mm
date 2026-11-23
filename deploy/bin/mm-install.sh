@@ -175,7 +175,7 @@ mkdir_if_missing 0755 "$prefix/share"
 for d in examples deploy docs; do
   mkdir_if_missing 0755 "$prefix/share/$d"
 done
-for f in binance-shadow.json model-lifecycle.json BINANCE_FIRST_CONNECT_CHECKLIST.md binance-real.env.example README.md; do
+for f in binance-shadow.json model-lifecycle.json public-learning.json BINANCE_FIRST_CONNECT_CHECKLIST.md binance-real.env.example README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"

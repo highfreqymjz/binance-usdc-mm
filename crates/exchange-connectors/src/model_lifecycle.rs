@@ -33,6 +33,7 @@
 //! resources. A retired epoch's remaining resources bound the next one's.
 pub mod evidence_checkpoint;
 pub mod learner;
+pub mod public_learner;
 
 use crate::{
     Result,

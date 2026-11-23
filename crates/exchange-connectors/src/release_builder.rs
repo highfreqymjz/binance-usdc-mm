@@ -3850,6 +3850,14 @@ fn book_edge_series(
 /// (the decay identifiability bound). `release-plan` writes it and
 /// `calibrate` requires the same plan.
 pub fn generated_hawkes_plan(g: &Generator, execution_latency_seconds: f64) -> Result<HawkesPlan> {
+    aggressor_hawkes_plan(&g.schema.trade_lots, execution_latency_seconds)
+}
+/// The Hawkes plan of the public aggressor stream: both aggressor channels,
+/// the given trade-size bins and the deployment latency that bounds the
+/// decay. A generated release and the public market learner fit this same
+/// plan, so a market law learned from public data alone is the law a joint
+/// release would fit on the same evidence.
+pub fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: f64) -> Result<HawkesPlan> {
     if !execution_latency_seconds.is_finite() || execution_latency_seconds <= 0.0 {
         return Err("execution latency must be a positive measured duration (s)".into());
     }
@@ -3865,7 +3873,7 @@ pub fn generated_hawkes_plan(g: &Generator, execution_latency_seconds: f64) -> R
                 aggressor_side: -1,
             },
         ],
-        mark_edges: g.schema.trade_lots.clone(),
+        mark_edges: trade_lots.to_vec(),
         cap_multiple: 10.0,
         options: FitOptions {
             iterations: 400,
@@ -3874,6 +3882,81 @@ pub fn generated_hawkes_plan(g: &Generator, execution_latency_seconds: f64) -> R
             objective_tolerance: 1e-9,
         },
         execution_latency_seconds,
+    })
+}
+/// The observation contract of public market learning: the market
+/// coordinates a generated release also binds (depth imbalance, official
+/// mark, best bid and ask), each conditioned on its own receipt, and no
+/// order, command, memory or resource coordinate. It names no capital, no
+/// horizon and no exit: nothing here can qualify an action.
+pub fn public_market_spec(
+    time_origin_ns: u64,
+    schema: &Schema,
+    imbalance_levels: usize,
+    support: &SupportDomain,
+    maximum_market_age_ns: u64,
+) -> Result<Spec> {
+    let features = vec![
+        Feature::DepthImbalance {
+            levels: imbalance_levels,
+        },
+        Feature::MarkPrice,
+        Feature::BestBid,
+        Feature::BestAsk,
+    ];
+    let spec = Spec {
+        time_origin_ns,
+        prior_time: 0.0,
+        observation: vec![FeatureObservation::Conditioned; features.len()],
+        initial: State {
+            mode: 0,
+            coordinates: vec![0.0; features.len()],
+        },
+        features,
+        initial_flow: FLOW.into(),
+        support: support.clone(),
+        maximum_market_age_ns,
+        schema: schema.clone(),
+        batch_labels: None,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+/// The physical-time Hawkes fit of a dataset's public aggressor stream, as
+/// `calibrate` runs it for a generated release: exchange event clock, depth
+/// imbalance as the baseline covariate, the dataset's own train/held-out
+/// split. The fit reports its held-out log-likelihood next to a Poisson
+/// baseline's on the same held-out events.
+pub struct PublicMarketFit {
+    pub fit: fitting::HawkesFit,
+    pub split_time: f64,
+    pub time_resolution: f64,
+    pub plan_sha256: String,
+}
+pub fn fit_public_market(
+    dataset: &Dataset,
+    trade_lots: &[i64],
+    execution_latency_seconds: f64,
+    holdout_fraction: f64,
+) -> Result<PublicMarketFit> {
+    let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
+    let split = split_time(dataset, holdout_fraction)?
+        .ok_or("dataset too short for a train/held-out split")?;
+    let mut request = hawkes_request(&plan, dataset, holdout_fraction)?;
+    request.split_time = Some(split);
+    let imbalance = dataset
+        .spec
+        .features
+        .iter()
+        .position(|feature| matches!(feature, Feature::DepthImbalance { .. }))
+        .ok_or("dataset observes no depth imbalance")?;
+    let physical = physical_hawkes_request(&request, dataset, &plan.channels, imbalance)?;
+    let fit = fitting::fit_hawkes(&physical)?;
+    Ok(PublicMarketFit {
+        fit,
+        split_time: split,
+        time_resolution: physical.time_resolution,
+        plan_sha256: fingerprint(&plan)?,
     })
 }
 /// The coordinate layout every generated release binds (axis order after

@@ -166,6 +166,13 @@ pub struct ConfigFile {
     /// supplied `model_release`: an instance has one source of its model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_lifecycle: Option<crate::model_lifecycle::Policy>,
+    /// Public market learning by the independent learner process
+    /// (`learner-evidence`): it reads this instance's committed Core WAL and
+    /// keeps a market model candidate. It needs and grants no economic
+    /// scope, installs no model and is exclusive with `model_lifecycle`,
+    /// whose own learner covers the same evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
     #[serde(default = "default_wal_bytes")]
     pub maximum_core_wal_bytes: u64,
     #[serde(default = "default_wal_bytes")]
@@ -1628,6 +1635,15 @@ impl ConfigFile {
                         self.maximum_core_wal_bytes - soft
                     ));
                 }
+            }
+        }
+        if let Some(public) = &self.public_learning {
+            public.validate()?;
+            if self.model_lifecycle.is_some() {
+                return Err("public_learning and model_lifecycle are exclusive: the lifecycle's own learner reads the same evidence".into());
+            }
+            if public.directory == state_dir(self) {
+                return Err("public learner directory must not be the instance directory itself".into());
             }
         }
         if let Some(policy) = &self.model_lifecycle {

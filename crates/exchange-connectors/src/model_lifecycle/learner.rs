@@ -116,6 +116,29 @@ pub(super) fn acknowledge(
 }
 
 pub(crate) fn archive_limit(config: &ConfigFile) -> Result<u64> {
+    // The public market learner reads the same journal: nothing it has not
+    // acknowledged is archived, and before its first acknowledgement
+    // nothing is.
+    if let Some(public) = &config.public_learning {
+        let Some((contract, Some((sequence, hash, pos)), _)) = read::<(
+            String,
+            Option<Bookmark>,
+            Option<u64>,
+        )>(&public.directory.join(RETENTION))?
+        else {
+            return Ok(0);
+        };
+        if contract != super::public_learner::identity(public, &config.binding)? {
+            return Err("different public learner retention contract".into());
+        }
+        mm_core::journal::Journal::verify_read_position(
+            &config.core_wal,
+            config.maximum_record_bytes,
+            pos,
+            (sequence, hash),
+        )?;
+        return Ok(sequence);
+    }
     let Some(policy) = &config.model_lifecycle else {
         return Ok(u64::MAX);
     };
