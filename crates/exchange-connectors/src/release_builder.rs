@@ -1755,14 +1755,58 @@ struct PhysicalDraft {
     amend_cancel: Option<(usize, usize)>,
     price_guard: Vec<mm_core::joint::belief_qvi::JointPriceGuard>,
 }
+/// The closure of the execution catalog: every reachable mode, in the
+/// order discovered. A mode's transitions are not kept: `drafts` derives
+/// them again, in the same order and with the same destinations, when the
+/// program is written, so the graph never holds every mode's drafts at once.
 struct ReachableGraph {
     catalog: Catalog,
     modes: Vec<CatalogMode>,
-    actions: Vec<Vec<ActionDraft>>,
-    progress: Vec<Vec<ProgressDraft>>,
-    physical: Vec<Vec<PhysicalDraft>>,
-    local: Vec<Vec<LocalDraft>>,
+    ids: BTreeMap<String, usize>,
     seed_map: Vec<usize>,
+    /// Drafts of every mode by kind (actions, progress, physical, local),
+    /// counted as the closure ran.
+    drafted: [usize; 4],
+}
+/// The transitions of one mode of a [`ReachableGraph`].
+struct ModeDrafts {
+    actions: Vec<ActionDraft>,
+    progress: Vec<ProgressDraft>,
+    physical: Vec<PhysicalDraft>,
+    local: Vec<LocalDraft>,
+}
+impl ReachableGraph {
+    fn id(&self, lot: i64, state: &CatalogState) -> Result<usize> {
+        let mode = self.catalog.derive_mode(lot, state)?;
+        self.ids
+            .get(&mode.signature)
+            .copied()
+            .ok_or_else(|| "reachable graph: a transition leaves the closure".to_string())
+    }
+    /// The drafts the closure drew from mode `index`, with destinations.
+    fn drafts(&self, g: &Generator, index: usize) -> Result<ModeDrafts> {
+        let lot = g.contract.units().lot;
+        let mode = &self.modes[index];
+        let mut out = ModeDrafts {
+            actions: action_drafts(g, &self.catalog, mode)?,
+            progress: progress_drafts(g, mode)?,
+            physical: physical_drafts(g, mode)?,
+            local: local_drafts(g, mode)?,
+        };
+        for item in &mut out.local {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        for item in &mut out.actions {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        for item in &mut out.progress {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        for item in &mut out.physical {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        Ok(out)
+    }
 }
 fn bounded_push<T>(out: &mut Vec<T>, item: T, maximum: usize, kind: &str) -> Result<()> {
     if out.len() >= maximum {
@@ -2869,10 +2913,6 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
             joint.options.maximum_states,
         )?);
     }
-    let mut actions = Vec::new();
-    let mut progress = Vec::new();
-    let mut physical = Vec::new();
-    let mut local = Vec::new();
     let mut drafted = [0usize; 4];
     let mut index = 0;
     while index < modes.len() {
@@ -2953,10 +2993,8 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         drafted[1] += c.len();
         drafted[2] += p.len();
         drafted[3] += l.len();
-        actions.push(a);
-        progress.push(c);
-        physical.push(p);
-        local.push(l);
+        // Released here; `ReachableGraph::drafts` derives them again.
+        drop((a, c, p, l));
         index += 1;
         {
             use mm_core::joint::build_stage::count;
@@ -2971,11 +3009,9 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
     Ok(ReachableGraph {
         catalog,
         modes,
-        actions,
-        progress,
-        physical,
-        local,
+        ids,
         seed_map,
+        drafted,
     })
 }
 
@@ -3041,10 +3077,10 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     {
         use mm_core::joint::build_stage::count;
         count("modes", graph.modes.len());
-        count("actions", graph.actions.iter().map(Vec::len).sum());
-        count("physical_transitions", graph.physical.iter().map(Vec::len).sum());
-        count("progress_transitions", graph.progress.iter().map(Vec::len).sum());
-        count("local_transitions", graph.local.iter().map(Vec::len).sum());
+        count("actions", graph.drafted[0]);
+        count("progress_transitions", graph.drafted[1]);
+        count("physical_transitions", graph.drafted[2]);
+        count("local_transitions", graph.drafted[3]);
     }
     mm_core::joint::build_stage::enter("ProgramBuild");
     let modes = &graph.modes;
@@ -3074,10 +3110,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let mut command_price_fields = Vec::new();
     let mut exit_rules = Vec::new();
     for (mi, mode) in modes.iter().enumerate() {
+        let drafts = graph.drafts(g, mi)?;
         exit_rules.push(mm_core::joint::qvi_runtime::JointExitRule {
             mode: mi,
             action_id: if joint.generated_exit.is_some() {
-                exit_action(mode, &graph.actions[mi])?
+                exit_action(mode, &drafts.actions)?
             } else {
                 String::new()
             },
@@ -3184,7 +3221,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 });
             }
         }
-        for event in &graph.physical[mi] {
+        for event in &drafts.physical {
             let rate = if event.ioc.is_some() || event.amend_cancel.is_some() {
                 constant(1.0, d)
             } else {
@@ -3328,7 +3365,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 });
             }
         }
-        for event in &graph.local[mi] {
+        for event in &drafts.local {
             local_execution.push(mm_core::joint::belief_qvi::JointLocalExecutionBinding {
                 mode: mi,
                 command: event.command,
@@ -3338,7 +3375,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 destination_commands: event.transition.commands.clone(),
             });
         }
-        for event in &graph.progress[mi] {
+        for event in &drafts.progress {
             let label = execution_label(&event.label, &modes[event.destination].name);
             observations.push(MarkedObservation {
                 label: label.clone(),
@@ -3356,7 +3393,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             });
         }
         let mut impulses = Vec::new();
-        for action in &graph.actions[mi] {
+        for action in &drafts.actions {
             let mut reset = action.transition.reset(g, action.destination);
             // Every command (post, amend, cancel, reduce) consumes one unit of
             // request headroom; the Core sets the unit so that any mix of
