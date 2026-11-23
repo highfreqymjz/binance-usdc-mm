@@ -1544,13 +1544,28 @@ fn mode_state(mode: &CatalogMode) -> CatalogState {
 fn order_slot(state: &CatalogState, order: &CatalogOrderRef) -> Option<usize> {
     mm_core::joint::parametric::catalog_order_slot(state, order)
 }
+/// A price the generated model carries for an order or a command: the value
+/// of one state axis plus a fixed offset in ticks. It is the affine form
+/// with coefficient 1 on `axis` and intercept `offset`, held without its
+/// dense coefficient vector: a reachable graph has one per slot and command
+/// of every drafted transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AxisPrice {
+    axis: usize,
+    offset: f64,
+}
+impl AxisPrice {
+    fn of(axis: usize) -> Self {
+        Self { axis, offset: 0.0 }
+    }
+}
 #[derive(Clone)]
 struct Transition {
     state: CatalogState,
     slots: Vec<Option<usize>>,
     commands: Vec<Option<usize>>,
-    order_prices: Vec<Option<Affine>>,
-    command_prices: Vec<Option<Affine>>,
+    order_prices: Vec<Option<AxisPrice>>,
+    command_prices: Vec<Option<AxisPrice>>,
     source_price_axes: Vec<usize>,
 }
 impl Transition {
@@ -1558,20 +1573,14 @@ impl Transition {
         let mut prices = vec![None; mode.sides.len()];
         for side in [1, -1] {
             for (rank, (slot, _)) in live(mode, side).iter().enumerate() {
-                prices[*slot] = Some(affine_axis(g, g.price_axis(side, rank)));
+                prices[*slot] = Some(AxisPrice::of(g.price_axis(side, rank)));
             }
         }
         Self {
             source_price_axes: prices
                 .iter()
                 .filter_map(Option::as_ref)
-                .flat_map(|price| {
-                    price
-                        .coefficients
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| (*v != 0.0).then_some(i))
-                })
+                .map(|price| price.axis)
                 .chain(
                     mode.commands
                         .iter()
@@ -1592,7 +1601,7 @@ impl Transition {
                 .map(|(i, c)| {
                     c.action
                         .has_price()
-                        .then(|| affine_axis(g, g.command_axis(i)))
+                        .then(|| AxisPrice::of(g.command_axis(i)))
                 })
                 .collect(),
         }
@@ -1614,10 +1623,10 @@ impl Transition {
         let resolve = |source: Option<CatalogPriceSource>| {
             source.and_then(|source| match source {
                 CatalogPriceSource::OrderSlot(index) => {
-                    self.order_prices.get(index).cloned().flatten()
+                    self.order_prices.get(index).copied().flatten()
                 }
                 CatalogPriceSource::Command(index) => {
-                    self.command_prices.get(index).cloned().flatten()
+                    self.command_prices.get(index).copied().flatten()
                 }
                 CatalogPriceSource::NewCommand(_) => None,
             })
@@ -1679,11 +1688,13 @@ impl Transition {
         for axis in &self.source_price_axes {
             reset.scale[*axis] = 0.0;
         }
-        let mut assign = |axis: usize, value: Option<&Affine>| {
+        let mut assign = |axis: usize, value: Option<&AxisPrice>| {
             let Some(value) = value else { return };
             reset.scale[axis] = 0.0;
-            reset.shift[axis] = value.intercept;
-            reset.couplings[axis] = value.coefficients.clone();
+            reset.shift[axis] = value.offset;
+            let mut coupling = vec![0.0; d];
+            coupling[value.axis] = 1.0;
+            reset.couplings[axis] = coupling;
         };
         for side in [1, -1] {
             for (rank, (slot, _)) in self
@@ -1831,11 +1842,10 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             let price = match &command.action {
                 TemplateAction::Post { price, .. }
                 | TemplateAction::Amend { price, .. }
-                | TemplateAction::Reduce { price, .. } => {
-                    let mut a = affine_axis(g, price.axis);
-                    a.intercept = price.offset_ticks as f64;
-                    Some(a)
-                }
+                | TemplateAction::Reduce { price, .. } => Some(AxisPrice {
+                    axis: price.axis,
+                    offset: price.offset_ticks as f64,
+                }),
                 _ => None,
             };
             transition.commands.push(None);
