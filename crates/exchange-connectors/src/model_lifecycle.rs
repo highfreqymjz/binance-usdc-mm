@@ -780,6 +780,12 @@ fn build_in_process(
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         let said = said.trim();
+        // The stage record of a build that did not finish (`build_stage`):
+        // where it was, and how far its memory had grown, when it ended.
+        // Kept whole in this service's log; the answer carries only a tail.
+        for line in said.lines().filter(|line| line.starts_with("build-stage")) {
+            eprintln!("model build: {line}");
+        }
         let tail = said
             .char_indices()
             .rev()
