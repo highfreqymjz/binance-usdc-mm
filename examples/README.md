@@ -10,6 +10,7 @@
 |---|---|
 | `binance-shadow.json` | 唯一运行配置生成器模板，必须用真实官方规则生成。模板本身既没有 `model_lifecycle` 也没有模型发布：照它生成的实例**永远只采集**，启动日志写 `ModelUnavailable … public read-only collection, no candidates`，不会预热，也不会有候选 |
 | `model-lifecycle.json` | **仅供结构审查，不能直接用于完整生命周期**。预设回执/执行 Hazard 等是未识别先验，不能作为现实数据。`joint.reduce=null` 且存在可达库存，生成式 `g` 找不到减仓 IOC；当前配置入口应直接拒绝，而不是等待长时间预热后才构建失败。提供真实适用的退出执行律前只能做公共市场学习，不能宣称 QVI 完整或 Real 资格。 |
+| `public-learning.json` | `mm-mkconfig.py --public-learning` 的策略文件：公共市场学习的观测合同与资源上界（成交量分箱、深度不平衡档数、行情支持域、窗口与评分记录数、声明的部署延迟）。不含资本、库存、期限或退出，也不产生任何动作资格；`support` 里的订单与库存上界在这里不被读取 |
 | `control-status-request.json` | 唯一运维入口的只读控制请求 |
 | `binance-real.env.example` | 凭据环境变量名称说明，不包含授权或密钥 |
 
