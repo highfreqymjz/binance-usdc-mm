@@ -30,6 +30,8 @@ pub struct Session {
     last_public_transport_ns: u64,
     #[serde(default)]
     last_public_connection: Option<u32>,
+    /// The public transport epoch the journal held when this session began.
+    public_epoch: u64,
     private_epoch: u64,
     last_private_connection: Option<u32>,
     market: MarketAdapter,
@@ -450,6 +452,12 @@ impl Session {
             last_private_transport_ns: 0,
             last_public_transport_ns: 0,
             last_public_connection: None,
+            public_epoch: engine
+                .state()
+                .source_epochs
+                .get("public/transport")
+                .copied()
+                .unwrap_or(0),
             private_epoch: engine
                 .state()
                 .source_epochs
@@ -1999,7 +2007,12 @@ impl Session {
                 epoch: if private {
                     self.private_epoch
                 } else {
-                    self.last_public_connection.map_or(1, |c| u64::from(c) + 1)
+                    // Connection numbers restart with the process; the
+                    // epoch continues above the one the journal holds.
+                    self.public_epoch
+                        .checked_add(self.last_public_connection.map_or(0, |c| u64::from(c) + 1))
+                        .ok_or("public transport epoch overflow")?
+                        .max(1)
                 },
                 run_id: self.binding.deployment.clone(),
                 identity: self.binding.contract.identity.clone(),
