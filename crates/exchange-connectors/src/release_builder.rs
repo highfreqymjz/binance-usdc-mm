@@ -3012,7 +3012,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         }
     }
     g.validate_joint_seed_prices()?;
+    mm_core::joint::build_stage::enter("GraphClosure");
     let graph = build_graph(g)?;
+    {
+        use mm_core::joint::build_stage::count;
+        count("modes", graph.modes.len());
+        count("actions", graph.actions.iter().map(Vec::len).sum());
+        count("physical_transitions", graph.physical.iter().map(Vec::len).sum());
+        count("progress_transitions", graph.progress.iter().map(Vec::len).sum());
+        count("local_transitions", graph.local.iter().map(Vec::len).sum());
+    }
+    mm_core::joint::build_stage::enter("ProgramBuild");
     let modes = &graph.modes;
     let d = g.dimension();
     let h = g.hidden();
@@ -4419,6 +4429,7 @@ pub(crate) fn calibrate(
     dataset: &Dataset,
     dataset_sha256: String,
 ) -> Result<(ReleaseBuild, Report, String)> {
+    mm_core::joint::build_stage::enter("HawkesFit");
     g.validate()?;
     let joint = g.joint.as_ref().ok_or(
         "production calibration requires actual joint posterior, physical calibration and notification law",
@@ -5035,6 +5046,7 @@ pub(crate) fn calibrate(
     // Missing source coverage is marginalized by the joint law; it is never
     // no-message evidence. Installation requires the actual reconstructed seed.
     let program = built.program;
+    mm_core::joint::build_stage::enter("SeedProjection");
     let model = program.model()?;
     let runtime = program
         .joint

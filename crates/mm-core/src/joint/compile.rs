@@ -1466,6 +1466,7 @@ impl Program {
         }
         self.check_adverse_selection_coverage()?;
         let compiled = self.compile()?;
+        super::build_stage::enter("ReleaseValidate");
         self.check_risk_release(&compiled.artifact)?;
         // Dense estimates cannot qualify this distinct joint operator.
         compiled.artifact.validate()?;
@@ -1480,6 +1481,7 @@ impl Program {
         {
             return Err("value terminal must equal fixed absolute authorization T".into());
         }
+        super::build_stage::enter("ArtifactAssemble");
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }
@@ -1626,12 +1628,15 @@ impl Program {
                 );
             }
         }
+        super::build_stage::enter("ArtifactValidate");
         artifact.validate()?;
+        super::build_stage::enter("CompileContinuation");
         if let Some(coefficients) = artifact.compile_flat_continuation()? {
             artifact.flat_continuation_v1 = Some(coefficients);
         }
         artifact.disposal_continuation_v1 = artifact.compile_disposal_continuation()?;
         artifact.paired_continuation_v1 = artifact.compile_paired_continuation()?;
+        super::build_stage::enter("ProgramHash");
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,
             artifact,

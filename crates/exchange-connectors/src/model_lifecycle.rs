@@ -372,6 +372,8 @@ pub struct Candidate {
     /// Fingerprint of ledger, orders and commands at the seed state.
     pub account: String,
     pub diagnostic_only: bool,
+    /// Memory and time of the build process by stage.
+    pub stages: Vec<mm_core::joint::build_stage::StageRecord>,
 }
 
 enum Item {
@@ -596,6 +598,10 @@ pub struct BuildOutcome {
     pub artifact_hash: String,
     pub calibration_version: String,
     pub dataset_sha256: String,
+    /// Memory and time of the build by stage (`build_stage`), in the order
+    /// the stages ran. Absent in answers written before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<mm_core::joint::build_stage::StageRecord>,
 }
 
 /// How the service names the cgroup of `Policy::builder_cgroup` to the build
@@ -620,6 +626,8 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         std::fs::write(&procs, std::process::id().to_string())
             .map_err(|e| format!("model build: cannot enter cgroup {}: {e}", procs.display()))?;
     }
+    mm_core::joint::build_stage::start();
+    mm_core::joint::build_stage::enter("DatasetDecode");
     let job: BuildJob =
         serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, input))
             .map_err(|e| format!("model build job: {e}"))?;
@@ -634,6 +642,12 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         dataset,
     } = job;
     let dataset = dataset.into_dataset()?;
+    mm_core::joint::build_stage::count("sequences", dataset.sequences.len());
+    mm_core::joint::build_stage::count(
+        "records",
+        dataset.sequences.iter().map(|s| s.received.len()).sum(),
+    );
+    mm_core::joint::build_stage::count("receipts", dataset.receipt_audit.len());
     // The calibration reads and identifies the evidence by its bytes.
     let own_orders = own_orders
         .map(|evidence| serde_json::to_vec(&evidence).map_err(|e| e.to_string()))
@@ -670,12 +684,14 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
     let release = request.build_checked(shadow)?;
+    mm_core::joint::build_stage::enter("StageRelease");
     let staged = stage_release(&directory, &release)?;
     Ok(BuildOutcome {
         staged,
         artifact_hash: release.artifact_hash.clone(),
         calibration_version: report.calibration_version.clone(),
         dataset_sha256: report.dataset_sha256.clone(),
+        stages: mm_core::joint::build_stage::finish(),
     })
 }
 
@@ -844,6 +860,7 @@ fn load_candidate(directory: &Path, outcome: BuildOutcome, expected_dataset: &st
         watermark: state.sequence,
         account: account_fingerprint(state)?,
         diagnostic_only,
+        stages: outcome.stages,
     })
 }
 

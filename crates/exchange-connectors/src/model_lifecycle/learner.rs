@@ -593,6 +593,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                                 artifact_hash: c.release.artifact_hash.clone(),
                                 calibration_version: c.calibration_version,
                                 dataset_sha256: c.dataset_sha256,
+                                stages: c.stages,
                             })
                         })
                         .map_err(|e| e.to_string())
