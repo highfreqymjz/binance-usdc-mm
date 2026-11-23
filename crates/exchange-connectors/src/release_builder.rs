@@ -1807,10 +1807,18 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
         }
         let state = match catalog.after(mode, &commands) {
             Ok(state) => state,
+            // Not an action of this mode: the catalog refuses it here. A
+            // reduce-only order that with the same side's outstanding orders
+            // could sell (buy) more than the confirmed position, or one with
+            // an order on the other side, is such a plan; disposal g still
+            // requires a reduce every inventory mode can execute.
             Err(error)
                 if error.contains("no empty slot")
                     || error.contains("beyond the execution catalog inventory")
-                    || error.contains("combined same-side orders") =>
+                    || error.contains("combined same-side orders")
+                    || error.contains("reduce template can cross confirmed inventory")
+                    || error.contains("reduce template is outside confirmed inventory support")
+                    || error.contains("amended reduce-only order can exceed confirmed inventory") =>
             {
                 return Ok(());
             }
