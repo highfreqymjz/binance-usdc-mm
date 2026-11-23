@@ -38,6 +38,13 @@ struct Answer {
 #[derive(Default, Serialize, Deserialize)]
 struct LearnerState {
     position: Option<(u64, [u8; 32], Arc<State>)>,
+    /// Request budget readiness of the state at `position`: a state does
+    /// not read it back from its own encoding, and a replay continued from
+    /// one without it refuses the next exclusive-window record (seen on
+    /// the first real restart of the public learner, 2026-11-23). Absent in
+    /// snapshots written before this field.
+    #[serde(default)]
+    requests_ready: Option<[bool; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_cut: Option<(u64, [u8; 32])>,
     #[serde(default)]
@@ -255,6 +262,13 @@ impl LearnerState {
                 .ok_or("shared learner cut mismatch")?;
             current.position = Some((cut.0, cut.1, state));
         }
+        if let (Some((_, _, state)), Some([live, configured])) =
+            (&mut current.position, current.requests_ready)
+        {
+            let state = Arc::make_mut(state);
+            state.requests.budget.ready = live;
+            Arc::make_mut(&mut state.config).requests.budget.ready = configured;
+        }
         // Serialized Arc fields no longer share a pointer after recovery. Reattach
         // the live Hawkes memory only to the exact restored artifact.
         if let Some(mut online) = current.collection.online.take() {
@@ -287,6 +301,12 @@ impl LearnerState {
         Ok(current)
     }
     fn save(&mut self, directory: &Path, policy: &Policy, contract: &str) -> Result<()> {
+        self.requests_ready = self.position.as_ref().map(|(_, _, state)| {
+            [
+                state.requests.budget.ready,
+                state.config.requests.budget.ready,
+            ]
+        });
         // Encode the shared replay state once. Restore the in-memory pointer even
         // when publication fails, before advancing the retention watermark.
         self.shared_cut = self.position.as_ref().and_then(|(seq, hash, state)| {

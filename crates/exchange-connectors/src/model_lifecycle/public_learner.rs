@@ -194,6 +194,12 @@ struct Challenge {
 #[derive(Default, Serialize, Deserialize)]
 struct PublicState {
     position: Option<(u64, [u8; 32], Arc<State>)>,
+    /// The request budget's readiness of the state at `position`. A state
+    /// does not read it back from its own encoding (as a Core checkpoint
+    /// carries it in its header), and a replay continued from a state
+    /// without it refuses the next exclusive-window record.
+    #[serde(default)]
+    requests_ready: Option<[bool; 2]>,
     #[serde(default)]
     wal_position: Option<mm_core::journal::ReadPosition>,
     window: Window,
@@ -405,7 +411,28 @@ impl PublicState {
         self.position = Some((cut.sequence, hash, state));
         Ok(())
     }
+    /// Reads the checkpoint and gives its state back what its encoding does
+    /// not carry.
+    fn restore(directory: &Path, contract: &str) -> Result<Self> {
+        let mut current: Self =
+            evidence_checkpoint::read_state(directory, SNAPSHOT, contract)?.unwrap_or_default();
+        if let Some((_, _, state)) = &mut current.position {
+            let [live, configured] = current
+                .requests_ready
+                .ok_or("public learner checkpoint lacks the request budget readiness of its state")?;
+            let state = Arc::make_mut(state);
+            state.requests.budget.ready = live;
+            Arc::make_mut(&mut state.config).requests.budget.ready = configured;
+        }
+        Ok(current)
+    }
     fn save(&mut self, directory: &Path, contract: &str) -> Result<()> {
+        self.requests_ready = self.position.as_ref().map(|(_, _, state)| {
+            [
+                state.requests.budget.ready,
+                state.config.requests.budget.ready,
+            ]
+        });
         evidence_checkpoint::publish_state(directory, SNAPSHOT, contract, self)?;
         // Only after the checkpoint is durable may the Trader archive what
         // it covers: the window is in the checkpoint, not re-read.
@@ -547,14 +574,17 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let contract = identity(policy, &config.binding)?;
     let spec = policy.spec()?;
     let instrument = config.binding.contract.identity.instrument.clone();
-    let mut current: PublicState =
-        evidence_checkpoint::read_state(directory, SNAPSHOT, &contract)?.unwrap_or_default();
+    let mut current = PublicState::restore(directory, &contract)?;
     let mut running: Option<std::thread::JoinHandle<Result<MarketCandidate>>> = None;
     let mut saved_at = Instant::now();
     let index = crate::daemon::state_dir(config).join("learning");
     current.status(directory, &contract, false)?;
     loop {
         let mut changed = false;
+        // A fit outcome or a decision between candidates is state that must
+        // survive this process: it is checkpointed at once, not at the next
+        // periodic save.
+        let mut decided = false;
         if running.as_ref().is_some_and(|handle| handle.is_finished()) {
             let outcome = running
                 .take()
@@ -591,6 +621,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 }
             }
             changed = true;
+            decided = true;
         }
         if let Some(cut) = PendingIndex::published_cut(&index)? {
             if let Some((sequence, hash, _)) = &current.position
@@ -635,6 +666,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     current.last_decision = Some(format!("kept the candidate: {verdict}"));
                 }
                 changed = true;
+                decided = true;
             }
         }
         // The same necessary condition as the lifecycle: the physical fit
@@ -681,8 +713,11 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             current.fitted_at = current.collected;
             current.fits_started += 1;
             changed = true;
+            // The cut the fit was started on: a restart must not start it
+            // again from an earlier window.
+            decided = true;
         }
-        if changed && saved_at.elapsed() >= poll {
+        if decided || (changed && saved_at.elapsed() >= poll) {
             current.save(directory, &contract)?;
             saved_at = Instant::now();
         }
