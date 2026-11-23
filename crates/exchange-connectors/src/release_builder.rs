@@ -3376,7 +3376,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         memory.push(MemoryAttachment {
             mode: mi,
             flow: FLOW.into(),
-            parameters: physical_hawkes.clone(),
+            parameters: shared_hawkes.clone(),
             axes: vec![vec![g.buy_memory()], vec![g.sell_memory()]],
             received_marks: received,
         });

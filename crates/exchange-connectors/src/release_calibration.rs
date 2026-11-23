@@ -274,6 +274,7 @@ fn refit_hawkes_program(
     }
     // The caller receives no partially updated model on a conflicting template.
     let mut next = program.clone();
+    let fitted_shared = mm_core::joint::shared::Shared::new(fitted.clone());
     for attachment in &mut next.memory {
         if attachment
             .axes
@@ -284,7 +285,7 @@ fn refit_hawkes_program(
             if attachment.axes != axes || fingerprint(&attachment.parameters)? != previous {
                 return Err("Hawkes refit overlaps a different memory attachment".into());
             }
-            attachment.parameters = fitted.clone();
+            attachment.parameters = fitted_shared.clone();
             for (label, _, mark) in &mut attachment.received_marks {
                 if let Some(q) = quantities
                     .iter()
