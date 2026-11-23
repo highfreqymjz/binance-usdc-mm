@@ -116,13 +116,16 @@ Real requires `ModelRelease::admit` for every initial or replacement installatio
 
 配置写 `public_learning`（与 `model_lifecycle` 互斥；`mm-mkconfig.py --public-learning examples/public-learning.json --public-learning-origin-ns N` 生成）后，同一配置的 `learner-evidence` 入口成为只读的公共市场学习器：按 Trader 发布的已提交 WAL 切点顺序消费 Core WAL，维护滚动窗口，用现有物理 Hawkes 拟合估计买卖主动成交强度，再把新候选与在位候选在同一段后续记录上按在线对数似然比较，胜者才替换。它不需要资本、亏损、库存或 Reduce 律，也不产生这些量的任何结论。
 
-- 进程：独立单元，建议 `MemoryMax` 与 `Nice=19`；只持有自己目录的锁，不写 Core WAL、不改 Core 状态、不发单。杀掉或 OOM 不影响 Trader。
-- 状态目录 `public_learning.directory`（不得等于实例目录）：`public-learner.json`（只读状态：WAL 水位与链哈希、窗口、拟合/拒绝/替换计数、候选与挑战者的在线统计）、`market-candidate-<record>-<sha16>.json`（候选及其来源：WAL 区间、链哈希、样本数、留出集得分与泊松基线）、`public-state-v2.json.gz`（位置、评分与各代窗口起点的 WAL 书签；窗口本身不落盘）、`retention-v2.json`（学习器要求保留的最早 WAL 书签）。
-- 恢复：重启读回检查点，候选、挑战者和在线评分原样保留；窗口从最早一代的书签起由 Trader 的 Core WAL 重建，各代在检查点记录的同一条记录处关闭，重建的记录不再计数、不再评分，重建结果与检查点不一致即拒绝启动。之后从位置书签接着读，不重复不遗漏。拟合结论、挑战者结论和开始拟合都会立即落盘。
-- WAL 留存：Trader 只归档窗口最早一代起点之前的 Core 段；窗口仍从日志开头算起或学习器从未确认时不归档任何段。活动 Core WAL 因此至少保留一个完整窗口（`window_receipts` 的一到两倍）的记录。
+- 进程：`mm-learner@INSTANCE.service`，用户 `mm-learner`（Trader 组内，只读其运行目录），无网络，`MemoryMax=512M`、`CPUQuota=80%`、`Nice=19`；只持有自己目录的锁，不写 Core WAL、不改 Core 状态、不发单。杀掉或 OOM 不影响 Trader。配置了 `public_learning` 的 Trader 把 WAL 写成组可读并每秒发布一次已提交切点。
+- 窗口：有界滚动流。每条被接受的记录只留拟合读取的内容（接收时刻、交易所事件时刻、买卖主动成交手数、盘口失衡、序列边界），`window_receipts` 是保留条数上限，最旧的随新记录进入而离开；完整审计证据只在 Core WAL。在线强度记忆和评分累计不随旧记录离开而重置。
+- 状态目录 `public_learning.directory`（不得等于实例目录）：`public-learner.json`（只读状态：WAL 水位与链哈希、窗口、拟合/拒绝/替换计数、候选与挑战者的在线统计）、`market-candidate-<record>-<sha16>.json`（候选及其来源：WAL 区间、链哈希、样本数、留出集得分与泊松基线）、`public-state-v3.json.gz`（位置、门控状态、滚动窗口与评分）、`retention-v2.json`（学习器已确认的 WAL 书签）。
+- 恢复：重启读回检查点，候选、挑战者、在线评分、门控状态和窗口原样保留，从位置书签接着读，不重复不遗漏，不需要重读历史。拟合结论、挑战者结论和开始拟合都会立即落盘。
+- WAL 留存：Trader 只归档学习器已确认位置之前、且被保留检查点覆盖的 Core 段；学习器从未确认时不归档任何段。归档目录的删除由 `core_archive_retention` 决定：设了上限后，本地不再支持从创世记录全量回放，恢复依据是保留的检查点及其后的 WAL，验收须写明是「检查点恢复一致」还是「创世全量回放一致」。
 - 资格：`economic_qualification` 恒为 `none`。公共预测合格不是自身成交、排队、退出或财富的资格，也不解除 Gate 0 对真实研究资金、最大亏损、最大库存与 Reduce 律的要求。
 
-## 3b. 双进程目标的操作与验收合同（尚无对应独立 Learner CLI）
+## 3b. 双进程目标的操作与验收合同（公共市场学习器已在目标机验收；联合 QVI 尚未）
+
+两阶段现状：**公共市场学习**（3a-1，`learner-evidence` + `public_learning`）已在东京主机按七项验收通过，见 `docs/evidence/2026-11-23-tokyo-public-shadow.md`；**联合模型生命周期与 QVI Shadow**（3a，`model_lifecycle`）的独立 Learner 入口代码存在，但在 #262 的真实经济输入给出之前没有目标机验收。下面的合同对两者都适用。
 
 Trading Core 只能在它本身的账户/资金/风险授权下发送，独占真实 Core WAL、订单 FSM 与后验。Learner 只读已提交 WAL（含 source/epoch/时间及 chain hash）、成熟标签和版本化统计状态，不持有凭据或账户写权限；独立进程通过 cgroup v2 memory.max/cpu.max 限制，不以 nice/affinity 代替内存隔离。Learner 崩溃、OOM、重启、停止或积压时，Trader 必须继续真实核账、已授权撤单与减险；旧模型失效则停止新增风险。
 

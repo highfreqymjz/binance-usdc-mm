@@ -509,6 +509,56 @@ pub struct Assembler {
     /// Accepted records that carry an exchange-timed aggressor trade, by
     /// side (0 buy, 1 sell): the events the physical-time Hawkes fit reads.
     aggressor_events: [u64; 2],
+    /// `take_public` already took an earlier part of the oldest sequence
+    /// still held.
+    #[serde(default)]
+    continued: bool,
+}
+
+/// What the physical-time public fits read of one accepted record: its end
+/// on the model clock (receive time, s), its exchange event time, the
+/// aggressor trades it carries (lots; buy, sell) and the depth imbalance if
+/// this record observed it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PublicEvent {
+    pub end: f64,
+    pub exchange_time_ns: Option<u64>,
+    pub trades: [Option<i64>; 2],
+    pub imbalance: Option<f64>,
+}
+impl PublicEvent {
+    pub fn of(record: &Received, note: &Annotation, imbalance_axis: usize) -> Self {
+        Self {
+            end: record.end,
+            exchange_time_ns: record.receipt.exchange_time_ns,
+            trades: note.content.as_ref().map_or([None, None], |content| {
+                [
+                    content.trades[0].as_ref().map(|trade| trade.lots),
+                    content.trades[1].as_ref().map(|trade| trade.lots),
+                ]
+            }),
+            imbalance: record.features.get(imbalance_axis).copied().flatten(),
+        }
+    }
+    /// Whether the physical-time fit reads an aggressor trade on each side.
+    pub fn aggressors(&self) -> [bool; 2] {
+        let timed = self.exchange_time_ns.is_some();
+        [timed && self.trades[0].is_some(), timed && self.trades[1].is_some()]
+    }
+}
+/// One uninterrupted observed sequence as the public fits read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicRun {
+    pub start: f64,
+    pub events: Vec<PublicEvent>,
+}
+/// Accepted records leaving an assembler (`Assembler::take_public`).
+/// `continues`: they extend the sequence the previous piece ended in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicPiece {
+    pub start: f64,
+    pub continues: bool,
+    pub events: Vec<PublicEvent>,
 }
 
 /// `Assembler::last_accepted`.
@@ -571,7 +621,46 @@ impl Assembler {
             maximum_wire_bytes,
             records: 0,
             aggressor_events: [0; 2],
+            continued: false,
         })
+    }
+    /// Hands over every accepted record as the public fits read it and
+    /// stops holding them: the records, annotations, receipts and payloads
+    /// are dropped, while what the gates read of the past (the open
+    /// sequence, the last time, each source's newest receipt and epoch)
+    /// stays. A consumer that calls this after every push holds a stream,
+    /// not a dataset; the audit of what was taken is the journal it came
+    /// from.
+    pub fn take_public(&mut self, imbalance_axis: usize) -> Vec<PublicPiece> {
+        let piece = |sequence: &Sequence, notes: &[Annotation]| PublicPiece {
+            start: sequence.start,
+            continues: false,
+            events: sequence
+                .received
+                .iter()
+                .zip(notes)
+                .map(|(record, note)| PublicEvent::of(record, note, imbalance_axis))
+                .collect(),
+        };
+        let mut pieces: Vec<PublicPiece> = self
+            .sequences
+            .drain(..)
+            .zip(self.annotations.drain(..))
+            .map(|(sequence, notes)| piece(&sequence, &notes))
+            .collect();
+        if let Some((sequence, notes)) = &mut self.current {
+            pieces.push(piece(sequence, notes));
+            Arc::make_mut(&mut sequence.received).clear();
+            notes.clear();
+        }
+        if let Some(first) = pieces.first_mut() {
+            first.continues = self.continued;
+        }
+        self.continued = self.current.is_some();
+        self.receipt_audit.clear();
+        self.wire_payloads.clear();
+        self.wire_bytes = 0;
+        pieces
     }
     pub fn spec(&self) -> &Spec {
         &self.spec
@@ -637,7 +726,14 @@ impl Assembler {
         count(&mut self.breaks, reason);
         if let Some((sequence, notes)) = self.current.take() {
             if sequence.received.is_empty() {
-                count(&mut self.breaks, "sequence_without_records_dropped");
+                // A sequence whose records were all taken is not one without
+                // records.
+                if !(self.continued && self.sequences.is_empty()) {
+                    count(&mut self.breaks, "sequence_without_records_dropped");
+                }
+                if self.sequences.is_empty() {
+                    self.continued = false;
+                }
             } else {
                 self.sequences.push(sequence);
                 self.annotations.push(Arc::new(notes));

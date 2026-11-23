@@ -474,6 +474,8 @@ def main(argv=None):
     ap.add_argument("--taker-fee-millibp", type=int, help="declared taker fee, 1/1000 bp (with --maker-fee-millibp)")
     ap.add_argument("--public-learning", help="public market learning policy file (observation contract and resource bounds; no economic scope). The learner-evidence process then learns the market from this instance's committed Core WAL; its directory defaults to DIR/public-learner")
     ap.add_argument("--public-learning-origin-ns", type=int, help="fixed time origin of the public learner's model clock (ns); required with --public-learning")
+    ap.add_argument("--core-archive-max-bytes", type=int, help="delete the oldest archived Core WAL segments beyond this many bytes (core_archive_retention). Omitted: every archived segment is kept. With it, recovery rests on the retained checkpoints and the WAL after them, not on a replay from the first record")
+    ap.add_argument("--evidence-archive-max-bytes", type=int, help="as --core-archive-max-bytes, for the evidence WAL archive (evidence_archive_retention)")
     ap.add_argument("--lifecycle", help="model_lifecycle policy file (structure and declared priors); with the two instants below the service builds and installs its own full-scale model")
     ap.add_argument("--lifecycle-origin-ns", type=int, help="fixed time origin of the model clock (ns)")
     ap.add_argument("--lifecycle-expires-ns", type=int, help="the instance's absolute T (ns), before the next funding settlement")
@@ -568,6 +570,12 @@ def main(argv=None):
             sys.stderr.write(
                 "mm-mkconfig: public no-send lifecycle and Core evaluation T both set to %d ns; "
                 "no order/exposure/exit authorization has been granted.\n" % a.lifecycle_expires_ns)
+        for field, limit in (("core_archive_retention", a.core_archive_max_bytes),
+                             ("evidence_archive_retention", a.evidence_archive_max_bytes)):
+            if limit is not None:
+                if isinstance(limit, bool) or not 0 < limit <= U64:
+                    raise Refused(f"{field}: maximum bytes must be a positive u64 integer")
+                c[field] = {"maximum_bytes": limit, "maximum_segments": None}
         if a.public_learning is not None:
             if a.lifecycle is not None or c.get("model_lifecycle") is not None:
                 raise Refused("public learning and a model lifecycle are exclusive")

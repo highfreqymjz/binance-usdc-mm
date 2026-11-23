@@ -45,7 +45,7 @@ def require_stopped():
     if not Path('/run/systemd/system').is_dir():
         raise ValueError('activation requires a systemd host; install without --switch for staging')
     result = subprocess.run([
-        'systemctl', 'list-units', 'mm-real@*', 'mm-watchdog@*', 'mm-shadow@*',
+        'systemctl', 'list-units', 'mm-real@*', 'mm-watchdog@*', 'mm-shadow@*', 'mm-learner@*',
         '--state=active,activating,reloading,deactivating', '--no-legend', '--plain', '--no-pager',
     ], check=True, capture_output=True, text=True)
     if result.stdout.strip():

@@ -36,6 +36,7 @@
 - `exchange-connectors`（live）与 `exchange-offline`（`--no-default-features --features offline-tools`，不含发送入口）；
 - 唯一 `mm-shadow-run` + `mm-shadow@.service`：运行 `shadow`。没有 `model_release_file` 也没有 `model_lifecycle` 时只读采集并在 runlog / 退出报告写 `ModelUnavailable`；配置 `model_lifecycle` 后服务自己从已提交的真实行情预热、建模并安装（见[运行手册](../docs/OPERATIONS.md) 3a）；有 SHA 绑定的 Release 时记录 no-send QVI 候选。启动器拒绝 private、execution、control_socket、内联 `model_release`、非 false 的交易能力、缺 runlog；
 - `mm-real-run` + `mm-real@.service`：运行 `real`，经用户单独授权后启动；当前可选 SHA-bound `model_release_file` 静态模式或另外获批的 `model_lifecycle` adaptive 模式（必须具备 upgrade、own_orders 和实例内模型保存），并要求真实私有 feed、execution、durable-before-send 和完整生产准入。凭据来自 `/etc/mm/<instance>.env`（mode 0600）；模型自动学习不等于自动取得真实交易权限；
+- `mm-learner@.service`：同一配置的 `learner-evidence` 入口，独立用户 `mm-learner`（Trader 的组内成员，只读其运行目录），自己的状态目录 `/var/lib/mm-learner/INSTANCE`（配置里的 `public_learning.directory` 或 `learner_directory` 指向它），无网络、无凭据、有内存与 CPU 上限；被杀或 OOM 不影响 Trader。先建用户：`sudo useradd --system --gid mm --home-dir /var/lib/mm-learner --shell /usr/sbin/nologin mm-learner`；
 - `mm-watchdog-run` + `mm-watchdog@.service`：独立 fenced watchdog，紧急接管后只能 cancel/reduce/reconcile，不可 post/amend，使用独立 emergency WAL；
 - `mm-mkconfig.py`、`mm-preflight.sh`、`mm-report.py`、`mm-shadow-stop`、`mm-real-stop`、`mm-watchdog-stop`。
 
