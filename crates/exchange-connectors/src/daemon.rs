@@ -866,7 +866,13 @@ impl ClockWatch {
             pending: None,
         }
     }
-    /// At a turn's start: the jump to handle now, if any.
+    /// After startup work that is not a turn of the loop: the time it took
+    /// is not a stall, a divergence of the two clocks during it still is.
+    pub(crate) fn settle(&mut self, mono_ns: u64, wall_ns: u64) {
+        let gap_ns = std::mem::replace(&mut self.gap_ns, u64::MAX);
+        self.pending = self.sample(mono_ns, wall_ns);
+        self.gap_ns = gap_ns;
+    }
     pub(crate) fn turn(&mut self, mono_ns: u64, wall_ns: u64) -> Option<ClockJump> {
         self.pending
             .take()
@@ -2523,6 +2529,12 @@ pub(crate) fn run_stoppable(
     let mut clock = ClockWatch::new(config.clock_jump);
     // Anchor the first turn to the same wall sample as the reactor epoch.
     clock.turn(0, startup_wall_ns);
+    // Journal replay and learning recovery ran since that sample. They are
+    // not a stalled loop: only the two clocks diverging during them counts.
+    clock.settle(
+        u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
+        wall(),
+    );
     let mut clock_jumps = 0u64;
     let mut authority_minimum_request_ns = base_ns;
     // Latest connections a record came from.
@@ -3373,7 +3385,13 @@ pub(crate) fn run_stoppable(
                 },
                 None => None,
             };
-            if let (Some(result), Some((_, started, begin))) = (written, checkpoint_job.take()) {
+            // The job is taken only once its result has arrived: taking it
+            // while the thread still writes would drop the receiver, and
+            // the written checkpoint would never be completed (nothing
+            // pruned, nothing archived).
+            if let Some(result) = written
+                && let Some((_, started, begin)) = checkpoint_job.take()
+            {
                 let finishing = Instant::now();
                 let finished = match result {
                     Ok(file) => {

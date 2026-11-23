@@ -112,6 +112,16 @@ Real requires `ModelRelease::admit` for every initial or replacement installatio
 
 实时 Shadow 和已授权 Real 均从正常运行时已提交的证据学习，继续使用该实例现有的公共/私有证据 WAL、Core WAL 和 runlog。不另外录制行情或创建诊断 WAL。实时验收直接查看该实例的 `model_lifecycle.json` 和 runlog；Shadow 保持零发送，Real 的授权与准入不变。
 
+## 3a-1. 公共市场学习器（没有经济生命周期时）
+
+配置写 `public_learning`（与 `model_lifecycle` 互斥；`mm-mkconfig.py --public-learning examples/public-learning.json --public-learning-origin-ns N` 生成）后，同一配置的 `learner-evidence` 入口成为只读的公共市场学习器：按 Trader 发布的已提交 WAL 切点顺序消费 Core WAL，维护滚动窗口，用现有物理 Hawkes 拟合估计买卖主动成交强度，再把新候选与在位候选在同一段后续记录上按在线对数似然比较，胜者才替换。它不需要资本、亏损、库存或 Reduce 律，也不产生这些量的任何结论。
+
+- 进程：独立单元，建议 `MemoryMax` 与 `Nice=19`；只持有自己目录的锁，不写 Core WAL、不改 Core 状态、不发单。杀掉或 OOM 不影响 Trader。
+- 状态目录 `public_learning.directory`（不得等于实例目录）：`public-learner.json`（只读状态：WAL 水位与链哈希、窗口、拟合/拒绝/替换计数、候选与挑战者的在线统计）、`market-candidate-<record>-<sha16>.json`（候选及其来源：WAL 区间、链哈希、样本数、留出集得分与泊松基线）、`public-window-v1.json.gz`（窗口与评分检查点）、`retention-v2.json`（学习器已确认的 WAL 书签）。
+- 恢复：重启从检查点继续，候选与挑战者保留，从书签之后接着读，不重复不遗漏；拟合结论、挑战者结论和开始拟合都会立即落盘。
+- WAL 留存：Trader 只归档学习器已确认书签之前的 Core 段；学习器从未确认时不归档任何段。
+- 资格：`economic_qualification` 恒为 `none`。公共预测合格不是自身成交、排队、退出或财富的资格，也不解除 Gate 0 对真实研究资金、最大亏损、最大库存与 Reduce 律的要求。
+
 ## 3b. 双进程目标的操作与验收合同（尚无对应独立 Learner CLI）
 
 Trading Core 只能在它本身的账户/资金/风险授权下发送，独占真实 Core WAL、订单 FSM 与后验。Learner 只读已提交 WAL（含 source/epoch/时间及 chain hash）、成熟标签和版本化统计状态，不持有凭据或账户写权限；独立进程通过 cgroup v2 memory.max/cpu.max 限制，不以 nice/affinity 代替内存隔离。Learner 崩溃、OOM、重启、停止或积压时，Trader 必须继续真实核账、已授权撤单与减险；旧模型失效则停止新增风险。
