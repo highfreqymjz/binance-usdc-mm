@@ -1544,13 +1544,28 @@ fn mode_state(mode: &CatalogMode) -> CatalogState {
 fn order_slot(state: &CatalogState, order: &CatalogOrderRef) -> Option<usize> {
     mm_core::joint::parametric::catalog_order_slot(state, order)
 }
+/// A price the generated model carries for an order or a command: the value
+/// of one state axis plus a fixed offset in ticks. It is the affine form
+/// with coefficient 1 on `axis` and intercept `offset`, held without its
+/// dense coefficient vector: a reachable graph has one per slot and command
+/// of every drafted transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AxisPrice {
+    axis: usize,
+    offset: f64,
+}
+impl AxisPrice {
+    fn of(axis: usize) -> Self {
+        Self { axis, offset: 0.0 }
+    }
+}
 #[derive(Clone)]
 struct Transition {
     state: CatalogState,
     slots: Vec<Option<usize>>,
     commands: Vec<Option<usize>>,
-    order_prices: Vec<Option<Affine>>,
-    command_prices: Vec<Option<Affine>>,
+    order_prices: Vec<Option<AxisPrice>>,
+    command_prices: Vec<Option<AxisPrice>>,
     source_price_axes: Vec<usize>,
 }
 impl Transition {
@@ -1558,20 +1573,14 @@ impl Transition {
         let mut prices = vec![None; mode.sides.len()];
         for side in [1, -1] {
             for (rank, (slot, _)) in live(mode, side).iter().enumerate() {
-                prices[*slot] = Some(affine_axis(g, g.price_axis(side, rank)));
+                prices[*slot] = Some(AxisPrice::of(g.price_axis(side, rank)));
             }
         }
         Self {
             source_price_axes: prices
                 .iter()
                 .filter_map(Option::as_ref)
-                .flat_map(|price| {
-                    price
-                        .coefficients
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| (*v != 0.0).then_some(i))
-                })
+                .map(|price| price.axis)
                 .chain(
                     mode.commands
                         .iter()
@@ -1592,7 +1601,7 @@ impl Transition {
                 .map(|(i, c)| {
                     c.action
                         .has_price()
-                        .then(|| affine_axis(g, g.command_axis(i)))
+                        .then(|| AxisPrice::of(g.command_axis(i)))
                 })
                 .collect(),
         }
@@ -1614,10 +1623,10 @@ impl Transition {
         let resolve = |source: Option<CatalogPriceSource>| {
             source.and_then(|source| match source {
                 CatalogPriceSource::OrderSlot(index) => {
-                    self.order_prices.get(index).cloned().flatten()
+                    self.order_prices.get(index).copied().flatten()
                 }
                 CatalogPriceSource::Command(index) => {
-                    self.command_prices.get(index).cloned().flatten()
+                    self.command_prices.get(index).copied().flatten()
                 }
                 CatalogPriceSource::NewCommand(_) => None,
             })
@@ -1679,11 +1688,13 @@ impl Transition {
         for axis in &self.source_price_axes {
             reset.scale[*axis] = 0.0;
         }
-        let mut assign = |axis: usize, value: Option<&Affine>| {
+        let mut assign = |axis: usize, value: Option<&AxisPrice>| {
             let Some(value) = value else { return };
             reset.scale[axis] = 0.0;
-            reset.shift[axis] = value.intercept;
-            reset.couplings[axis] = value.coefficients.clone();
+            reset.shift[axis] = value.offset;
+            let mut coupling = vec![0.0; d];
+            coupling[value.axis] = 1.0;
+            reset.couplings[axis] = coupling;
         };
         for side in [1, -1] {
             for (rank, (slot, _)) in self
@@ -1744,14 +1755,58 @@ struct PhysicalDraft {
     amend_cancel: Option<(usize, usize)>,
     price_guard: Vec<mm_core::joint::belief_qvi::JointPriceGuard>,
 }
+/// The closure of the execution catalog: every reachable mode, in the
+/// order discovered. A mode's transitions are not kept: `drafts` derives
+/// them again, in the same order and with the same destinations, when the
+/// program is written, so the graph never holds every mode's drafts at once.
 struct ReachableGraph {
     catalog: Catalog,
     modes: Vec<CatalogMode>,
-    actions: Vec<Vec<ActionDraft>>,
-    progress: Vec<Vec<ProgressDraft>>,
-    physical: Vec<Vec<PhysicalDraft>>,
-    local: Vec<Vec<LocalDraft>>,
+    ids: BTreeMap<String, usize>,
     seed_map: Vec<usize>,
+    /// Drafts of every mode by kind (actions, progress, physical, local),
+    /// counted as the closure ran.
+    drafted: [usize; 4],
+}
+/// The transitions of one mode of a [`ReachableGraph`].
+struct ModeDrafts {
+    actions: Vec<ActionDraft>,
+    progress: Vec<ProgressDraft>,
+    physical: Vec<PhysicalDraft>,
+    local: Vec<LocalDraft>,
+}
+impl ReachableGraph {
+    fn id(&self, lot: i64, state: &CatalogState) -> Result<usize> {
+        let mode = self.catalog.derive_mode(lot, state)?;
+        self.ids
+            .get(&mode.signature)
+            .copied()
+            .ok_or_else(|| "reachable graph: a transition leaves the closure".to_string())
+    }
+    /// The drafts the closure drew from mode `index`, with destinations.
+    fn drafts(&self, g: &Generator, index: usize) -> Result<ModeDrafts> {
+        let lot = g.contract.units().lot;
+        let mode = &self.modes[index];
+        let mut out = ModeDrafts {
+            actions: action_drafts(g, &self.catalog, mode)?,
+            progress: progress_drafts(g, mode)?,
+            physical: physical_drafts(g, mode)?,
+            local: local_drafts(g, mode)?,
+        };
+        for item in &mut out.local {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        for item in &mut out.actions {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        for item in &mut out.progress {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        for item in &mut out.physical {
+            item.destination = self.id(lot, &item.transition.state)?;
+        }
+        Ok(out)
+    }
 }
 fn bounded_push<T>(out: &mut Vec<T>, item: T, maximum: usize, kind: &str) -> Result<()> {
     if out.len() >= maximum {
@@ -1831,11 +1886,10 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             let price = match &command.action {
                 TemplateAction::Post { price, .. }
                 | TemplateAction::Amend { price, .. }
-                | TemplateAction::Reduce { price, .. } => {
-                    let mut a = affine_axis(g, price.axis);
-                    a.intercept = price.offset_ticks as f64;
-                    Some(a)
-                }
+                | TemplateAction::Reduce { price, .. } => Some(AxisPrice {
+                    axis: price.axis,
+                    offset: price.offset_ticks as f64,
+                }),
                 _ => None,
             };
             transition.commands.push(None);
@@ -2859,10 +2913,9 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
             joint.options.maximum_states,
         )?);
     }
-    let mut actions = Vec::new();
-    let mut progress = Vec::new();
-    let mut physical = Vec::new();
-    let mut local = Vec::new();
+    let mut drafted = [0usize; 4];
+    let mut origins = [0usize; 5];
+    let mut by_commands = [0usize; 6];
     let mut index = 0;
     while index < modes.len() {
         let mode = modes[index].clone();
@@ -2870,6 +2923,11 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         let mut c = progress_drafts(g, &mode)?;
         let mut p = physical_drafts(g, &mode)?;
         let mut l = local_drafts(g, &mode)?;
+        let mut before = modes.len();
+        let mut found_by = |origin: usize, now: usize| {
+            origins[origin] += now - before;
+            before = now;
+        };
         visit_terminal_targets(g, &mode, |state| {
             intern(
                 &mut catalog,
@@ -2881,6 +2939,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
             )?;
             Ok(())
         })?;
+        found_by(0, modes.len());
         for item in &mut l {
             item.destination = intern(
                 &mut catalog,
@@ -2891,6 +2950,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 joint.options.maximum_states,
             )?;
         }
+        found_by(1, modes.len());
         for item in &mut a {
             item.destination = intern(
                 &mut catalog,
@@ -2901,6 +2961,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 joint.options.maximum_states,
             )?;
         }
+        found_by(2, modes.len());
         for item in &mut c {
             item.destination = intern(
                 &mut catalog,
@@ -2911,6 +2972,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 joint.options.maximum_states,
             )?;
         }
+        found_by(3, modes.len());
         for item in &mut p {
             item.destination = intern(
                 &mut catalog,
@@ -2938,20 +3000,48 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 )?;
             }
         }
-        actions.push(a);
-        progress.push(c);
-        physical.push(p);
-        local.push(l);
+        found_by(4, modes.len());
+        by_commands[mode.commands.len().min(by_commands.len() - 1)] += 1;
+        drafted[0] += a.len();
+        drafted[1] += c.len();
+        drafted[2] += p.len();
+        drafted[3] += l.len();
+        // Released here; `ReachableGraph::drafts` derives them again.
+        drop((a, c, p, l));
         index += 1;
+        {
+            use mm_core::joint::build_stage::count;
+            count("modes_found", modes.len());
+            count("modes_expanded", index);
+            count("actions", drafted[0]);
+            count("progress_transitions", drafted[1]);
+            count("physical_transitions", drafted[2]);
+            count("local_transitions", drafted[3]);
+            // Where each mode was first found, and the expanded modes by
+            // the number of commands they carry.
+            for (name, n) in [
+                "found_by_terminal_target",
+                "found_by_local",
+                "found_by_action",
+                "found_by_progress",
+                "found_by_physical",
+            ]
+            .iter()
+            .zip(origins)
+            {
+                count(name, n);
+            }
+            for (k, n) in by_commands.iter().enumerate() {
+                count(&format!("expanded_with_{k}_commands"), *n);
+            }
+        }
     }
     Ok(ReachableGraph {
         catalog,
         modes,
-        actions,
-        progress,
-        physical,
-        local,
+        ids,
         seed_map,
+        drafted,
     })
 }
 
@@ -3012,7 +3102,17 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         }
     }
     g.validate_joint_seed_prices()?;
+    mm_core::joint::build_stage::enter("GraphClosure");
     let graph = build_graph(g)?;
+    {
+        use mm_core::joint::build_stage::count;
+        count("modes", graph.modes.len());
+        count("actions", graph.drafted[0]);
+        count("progress_transitions", graph.drafted[1]);
+        count("physical_transitions", graph.drafted[2]);
+        count("local_transitions", graph.drafted[3]);
+    }
+    mm_core::joint::build_stage::enter("ProgramBuild");
     let modes = &graph.modes;
     let d = g.dimension();
     let h = g.hidden();
@@ -3040,10 +3140,11 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
     let mut command_price_fields = Vec::new();
     let mut exit_rules = Vec::new();
     for (mi, mode) in modes.iter().enumerate() {
+        let drafts = graph.drafts(g, mi)?;
         exit_rules.push(mm_core::joint::qvi_runtime::JointExitRule {
             mode: mi,
             action_id: if joint.generated_exit.is_some() {
-                exit_action(mode, &graph.actions[mi])?
+                exit_action(mode, &drafts.actions)?
             } else {
                 String::new()
             },
@@ -3150,7 +3251,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 });
             }
         }
-        for event in &graph.physical[mi] {
+        for event in &drafts.physical {
             let rate = if event.ioc.is_some() || event.amend_cancel.is_some() {
                 constant(1.0, d)
             } else {
@@ -3294,7 +3395,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 });
             }
         }
-        for event in &graph.local[mi] {
+        for event in &drafts.local {
             local_execution.push(mm_core::joint::belief_qvi::JointLocalExecutionBinding {
                 mode: mi,
                 command: event.command,
@@ -3304,7 +3405,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
                 destination_commands: event.transition.commands.clone(),
             });
         }
-        for event in &graph.progress[mi] {
+        for event in &drafts.progress {
             let label = execution_label(&event.label, &modes[event.destination].name);
             observations.push(MarkedObservation {
                 label: label.clone(),
@@ -3322,7 +3423,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
             });
         }
         let mut impulses = Vec::new();
-        for action in &graph.actions[mi] {
+        for action in &drafts.actions {
             let mut reset = action.transition.reset(g, action.destination);
             // Every command (post, amend, cancel, reduce) consumes one unit of
             // request headroom; the Core sets the unit so that any mix of
@@ -3366,7 +3467,7 @@ fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<
         memory.push(MemoryAttachment {
             mode: mi,
             flow: FLOW.into(),
-            parameters: physical_hawkes.clone(),
+            parameters: shared_hawkes.clone(),
             axes: vec![vec![g.buy_memory()], vec![g.sell_memory()]],
             received_marks: received,
         });
@@ -4419,6 +4520,7 @@ pub(crate) fn calibrate(
     dataset: &Dataset,
     dataset_sha256: String,
 ) -> Result<(ReleaseBuild, Report, String)> {
+    mm_core::joint::build_stage::enter("HawkesFit");
     g.validate()?;
     let joint = g.joint.as_ref().ok_or(
         "production calibration requires actual joint posterior, physical calibration and notification law",
@@ -5035,6 +5137,7 @@ pub(crate) fn calibrate(
     // Missing source coverage is marginalized by the joint law; it is never
     // no-message evidence. Installation requires the actual reconstructed seed.
     let program = built.program;
+    mm_core::joint::build_stage::enter("SeedProjection");
     let model = program.model()?;
     let runtime = program
         .joint

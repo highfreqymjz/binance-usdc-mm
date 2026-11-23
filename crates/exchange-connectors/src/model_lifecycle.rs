@@ -372,6 +372,8 @@ pub struct Candidate {
     /// Fingerprint of ledger, orders and commands at the seed state.
     pub account: String,
     pub diagnostic_only: bool,
+    /// Memory and time of the build process by stage.
+    pub stages: Vec<mm_core::joint::build_stage::StageRecord>,
 }
 
 enum Item {
@@ -596,6 +598,10 @@ pub struct BuildOutcome {
     pub artifact_hash: String,
     pub calibration_version: String,
     pub dataset_sha256: String,
+    /// Memory and time of the build by stage (`build_stage`), in the order
+    /// the stages ran. Absent in answers written before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<mm_core::joint::build_stage::StageRecord>,
 }
 
 /// How the service names the cgroup of `Policy::builder_cgroup` to the build
@@ -620,6 +626,8 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         std::fs::write(&procs, std::process::id().to_string())
             .map_err(|e| format!("model build: cannot enter cgroup {}: {e}", procs.display()))?;
     }
+    mm_core::joint::build_stage::start();
+    mm_core::joint::build_stage::enter("DatasetDecode");
     let job: BuildJob =
         serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, input))
             .map_err(|e| format!("model build job: {e}"))?;
@@ -634,6 +642,14 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         dataset,
     } = job;
     let dataset = dataset.into_dataset()?;
+    // The decoded wire form is gone; its peak is not kept for the fits.
+    return_freed_memory();
+    mm_core::joint::build_stage::count("sequences", dataset.sequences.len());
+    mm_core::joint::build_stage::count(
+        "records",
+        dataset.sequences.iter().map(|s| s.received.len()).sum(),
+    );
+    mm_core::joint::build_stage::count("receipts", dataset.receipt_audit.len());
     // The calibration reads and identifies the evidence by its bytes.
     let own_orders = own_orders
         .map(|evidence| serde_json::to_vec(&evidence).map_err(|e| e.to_string()))
@@ -667,15 +683,18 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     // by the solve, which is the other large allocation of a build.
     drop(dataset);
     drop(plan);
+    return_freed_memory();
     // Real requires production admission. Shadow may inspect a structurally
     // valid release whose error terms are explicitly Unknown; it says so.
     let release = request.build_checked(shadow)?;
+    mm_core::joint::build_stage::enter("StageRelease");
     let staged = stage_release(&directory, &release)?;
     Ok(BuildOutcome {
         staged,
         artifact_hash: release.artifact_hash.clone(),
         calibration_version: report.calibration_version.clone(),
         dataset_sha256: report.dataset_sha256.clone(),
+        stages: mm_core::joint::build_stage::finish(),
     })
 }
 
@@ -758,12 +777,21 @@ fn build_in_process(
         }
     };
     drop(job);
+    // The window's copy of the job is released; what the allocator keeps of
+    // it would otherwise stay resident beside the build for its duration.
+    return_freed_memory();
     let output = child
         .wait_with_output()
         .map_err(|e| format!("model build process: {e}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         let said = said.trim();
+        // The stage record of a build that did not finish (`build_stage`):
+        // where it was, and how far its memory had grown, when it ended.
+        // Kept whole in this service's log; the answer carries only a tail.
+        for line in said.lines().filter(|line| line.starts_with("build-stage")) {
+            eprintln!("model build: {line}");
+        }
         let tail = said
             .char_indices()
             .rev()
@@ -844,6 +872,7 @@ fn load_candidate(directory: &Path, outcome: BuildOutcome, expected_dataset: &st
         watermark: state.sequence,
         account: account_fingerprint(state)?,
         diagnostic_only,
+        stages: outcome.stages,
     })
 }
 
@@ -1065,6 +1094,17 @@ fn state_has_gap(state: &State) -> bool {
         .any(|source| source.identified_gap())
 }
 
+/// Hands the allocator's free memory back to the operating system. A
+/// process that has just released a large allocation (a build job, a fitted
+/// window) otherwise keeps it resident: freed, but counted against the same
+/// memory limit as what runs next.
+pub(crate) fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // Only frees what is already unused.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
 fn lower_priority() {
     // Fitting and assembly never compete with the single writer for a core
     // at equal priority. Linux applies the nice value to the calling thread.

@@ -81,9 +81,24 @@ pub struct AdverseSelection {
 pub struct MemoryAttachment {
     pub mode: usize,
     pub flow: String,
-    pub parameters: Parameters,
+    /// One allocation for every mode of a program: the physical law is the
+    /// same in each. Serialized as the parameters themselves.
+    pub parameters: super::shared::Shared<Parameters>,
     pub axes: Vec<Vec<usize>>,
     pub received_marks: Vec<(String, usize, Mark)>,
+}
+impl Program {
+    /// Holds the Hawkes parameters of every memory attachment once, as the
+    /// builder made them: a program read from a release file otherwise has
+    /// one copy per mode. Equal values are equal serialized bytes, so the
+    /// program's identity and every reader see the same program.
+    pub fn share_repeated(&mut self) -> Result<()> {
+        let mut parameters = super::shared::Interner::new();
+        for attachment in &mut self.memory {
+            parameters.intern(&mut attachment.parameters)?;
+        }
+        Ok(())
+    }
 }
 /// One fill leg of an [`EdgeWealthAttachment`]: `lots` of the order on
 /// `side` fill at the order's own price. Its gain against the official
@@ -1466,6 +1481,7 @@ impl Program {
         }
         self.check_adverse_selection_coverage()?;
         let compiled = self.compile()?;
+        super::build_stage::enter("ReleaseValidate");
         self.check_risk_release(&compiled.artifact)?;
         // Dense estimates cannot qualify this distinct joint operator.
         compiled.artifact.validate()?;
@@ -1480,6 +1496,7 @@ impl Program {
         {
             return Err("value terminal must equal fixed absolute authorization T".into());
         }
+        super::build_stage::enter("ArtifactAssemble");
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }
@@ -1626,12 +1643,15 @@ impl Program {
                 );
             }
         }
+        super::build_stage::enter("ArtifactValidate");
         artifact.validate()?;
+        super::build_stage::enter("CompileContinuation");
         if let Some(coefficients) = artifact.compile_flat_continuation()? {
             artifact.flat_continuation_v1 = Some(coefficients);
         }
         artifact.disposal_continuation_v1 = artifact.compile_disposal_continuation()?;
         artifact.paired_continuation_v1 = artifact.compile_paired_continuation()?;
+        super::build_stage::enter("ProgramHash");
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,
             artifact,

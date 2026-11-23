@@ -1038,13 +1038,15 @@ pub struct CheckedRelease {
 }
 impl CheckedRelease {
     /// Structurally valid: enough for a no-send Shadow.
-    pub fn validated(release: ModelRelease) -> Result<Self> {
+    pub fn validated(mut release: ModelRelease) -> Result<Self> {
+        release.program.share_repeated()?;
         release.validate()?;
         let admitted = release.admission_of_validated().is_ok();
         Ok(Self { release, admitted })
     }
     /// Production admission, required outside a no-send Shadow.
-    pub fn admitted(release: ModelRelease) -> Result<Self> {
+    pub fn admitted(mut release: ModelRelease) -> Result<Self> {
+        release.program.share_repeated()?;
         release.admit()?;
         Ok(Self {
             release,
