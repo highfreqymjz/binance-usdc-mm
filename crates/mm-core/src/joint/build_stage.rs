@@ -78,18 +78,26 @@ pub fn start() {
             while ACTIVE.load(Ordering::Acquire) {
                 let rss = resident_bytes();
                 STAGE_PEAK.fetch_max(rss, Ordering::AcqRel);
-                let current = RECORDER
+                let (current, counts) = RECORDER
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .and_then(|r| r.open.as_ref().map(|open| open.stage))
-                    .unwrap_or("");
+                    .and_then(|r| {
+                        r.open.as_ref().map(|open| {
+                            (open.stage, serde_json::to_string(&open.counts).unwrap_or_default())
+                        })
+                    })
+                    .unwrap_or(("", String::new()));
                 if current != stage {
                     stage = current;
                     reported = rss;
                 } else if rss >= reported.saturating_add(GROWTH_STEP_BYTES) {
                     reported = rss;
-                    eprintln!("build-stage-growth {{\"stage\":\"{stage}\",\"rss_bytes\":{rss}}}");
+                    // The stage's counts so far: how far it had got when its
+                    // memory reached this.
+                    eprintln!(
+                        "build-stage-growth {{\"stage\":\"{stage}\",\"rss_bytes\":{rss},\"counts\":{counts}}}"
+                    );
                 }
                 std::thread::sleep(SAMPLE);
             }

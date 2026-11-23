@@ -2863,6 +2863,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
     let mut progress = Vec::new();
     let mut physical = Vec::new();
     let mut local = Vec::new();
+    let mut drafted = [0usize; 4];
     let mut index = 0;
     while index < modes.len() {
         let mode = modes[index].clone();
@@ -2938,11 +2939,24 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 )?;
             }
         }
+        drafted[0] += a.len();
+        drafted[1] += c.len();
+        drafted[2] += p.len();
+        drafted[3] += l.len();
         actions.push(a);
         progress.push(c);
         physical.push(p);
         local.push(l);
         index += 1;
+        {
+            use mm_core::joint::build_stage::count;
+            count("modes_found", modes.len());
+            count("modes_expanded", index);
+            count("actions", drafted[0]);
+            count("progress_transitions", drafted[1]);
+            count("physical_transitions", drafted[2]);
+            count("local_transitions", drafted[3]);
+        }
     }
     Ok(ReachableGraph {
         catalog,
