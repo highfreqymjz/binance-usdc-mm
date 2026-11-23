@@ -119,6 +119,15 @@ pub struct Policy {
     /// then on resident memory and are the kernel's, not this program's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_cgroup: Option<PathBuf>,
+    /// How long the Trader waits for the independent Learner's answer to
+    /// one build request (s). The wait runs on the fit thread, never on the
+    /// single writer; the Learner itself waits for its build process to
+    /// end. A full-scale build on a small host takes longer than the
+    /// default, and a deadline shorter than the build means no candidate is
+    /// ever installed: each request is abandoned and the next starts over.
+    /// Absent: 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_seconds: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,11 +202,12 @@ impl Policy {
             || self.window_wire_bytes == 0
             || self.window_wire_bytes > crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3
             || self.builder_memory_bytes == Some(0)
+            || self.builder_seconds == Some(0)
         {
             return Err(
                 "invalid model lifecycle policy: mandate object, positive latency and record \
                  bound, a window generation of at most a third of the dataset wire bound, and \
-                 a positive builder memory limit when one is given"
+                 a positive builder memory limit and build wait when one is given"
                     .into(),
             );
         }
