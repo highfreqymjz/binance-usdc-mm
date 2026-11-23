@@ -3934,23 +3934,37 @@ pub struct PublicMarketFit {
     pub plan_sha256: String,
 }
 pub fn fit_public_market(
-    dataset: &Dataset,
+    runs: &[crate::training_export::PublicRun],
+    time_origin_ns: u64,
     trade_lots: &[i64],
     execution_latency_seconds: f64,
     holdout_fraction: f64,
 ) -> Result<PublicMarketFit> {
     let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
-    let split = split_time(dataset, holdout_fraction)?
-        .ok_or("dataset too short for a train/held-out split")?;
-    let mut request = hawkes_request(&plan, dataset, holdout_fraction)?;
-    request.split_time = Some(split);
-    let imbalance = dataset
-        .spec
-        .features
+    let split = crate::release_calibration::split_of(
+        runs.iter()
+            .flat_map(|run| run.events.iter().map(|event| event.end))
+            .collect(),
+        holdout_fraction,
+    )?
+    .ok_or("window too short for a train/held-out split")?;
+    // As a dataset's sequences: one without records is not one.
+    let times: Vec<u64> = runs
         .iter()
-        .position(|feature| matches!(feature, Feature::DepthImbalance { .. }))
-        .ok_or("dataset observes no depth imbalance")?;
-    let physical = physical_hawkes_request(&request, dataset, &plan.channels, imbalance)?;
+        .filter(|run| !run.events.is_empty())
+        .flat_map(|run| std::iter::once(run.start).chain(run.events.iter().map(|event| event.end)))
+        .map(|time| mm_core::joint::belief_qvi::model_instant_ns(time_origin_ns, time))
+        .collect::<Result<_>>()?;
+    // The physical request replaces the windows: none are built here.
+    let mut request =
+        crate::release_calibration::hawkes_base(&plan, Vec::new(), &times, holdout_fraction)?;
+    request.split_time = Some(split);
+    let physical = physical_request(
+        &request,
+        time_origin_ns,
+        &mut runs.iter().map(|run| run.events.as_slice().into()),
+        &plan.channels,
+    )?;
     let fit = fitting::fit_hawkes(&physical)?;
     Ok(PublicMarketFit {
         fit,
@@ -4242,27 +4256,52 @@ fn physical_hawkes_request(
     channels: &[HawkesChannelPlan],
     imbalance_axis: usize,
 ) -> Result<fitting::HawkesRequest> {
-    let origin = dataset.spec.time_origin_ns;
+    physical_request(
+        base,
+        dataset.spec.time_origin_ns,
+        &mut dataset
+            .sequences
+            .iter()
+            .zip(&dataset.annotations)
+            .map(|(sequence, notes)| {
+                sequence
+                    .received
+                    .iter()
+                    .zip(notes.iter())
+                    .map(|(record, note)| {
+                        crate::training_export::PublicEvent::of(record, note, imbalance_axis)
+                    })
+                    .collect()
+            }),
+        channels,
+    )
+}
+/// As `physical_hawkes_request`, of sequences already reduced to what it
+/// reads of each record. One computation for a dataset and for a stream.
+fn physical_request(
+    base: &fitting::HawkesRequest,
+    origin: u64,
+    sequences: &mut dyn Iterator<Item = std::borrow::Cow<'_, [crate::training_export::PublicEvent]>>,
+    channels: &[HawkesChannelPlan],
+) -> Result<fitting::HawkesRequest> {
     let mut windows = Vec::new();
     let mut exchange_ns = Vec::new();
-    for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
+    for sequence in sequences {
         let mut events = Vec::new();
         let mut covariates = Vec::new();
-        for (record, note) in sequence.received.iter().zip(notes.iter()) {
-            let Some(at_ns) = record.receipt.exchange_time_ns else {
+        for record in sequence.iter() {
+            let Some(at_ns) = record.exchange_time_ns else {
                 continue;
             };
             let at = mm_core::joint::belief_qvi::model_time(origin, at_ns)?;
             exchange_ns.push(at_ns);
-            if let Some(content) = &note.content {
-                for (c, plan) in channels.iter().enumerate() {
-                    let side = if plan.aggressor_side > 0 { 0 } else { 1 };
-                    if let Some(trade) = &content.trades[side] {
-                        events.push((at, c, trade.lots));
-                    }
+            for (c, plan) in channels.iter().enumerate() {
+                let side = if plan.aggressor_side > 0 { 0 } else { 1 };
+                if let Some(lots) = record.trades[side] {
+                    events.push((at, c, lots));
                 }
             }
-            if let Some(x) = record.features.get(imbalance_axis).copied().flatten() {
+            if let Some(x) = record.imbalance {
                 covariates.push((at, vec![x]));
             }
         }

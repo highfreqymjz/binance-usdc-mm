@@ -1988,7 +1988,9 @@ pub(crate) fn run_stoppable(
             config.maximum_record_bytes,
         )?
     };
-    let learner_reads_wal = config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some() || p.own_orders.as_ref().is_some_and(|own| own.checkpoint_directory.is_some()));
+    // The public market learner follows the same journal as a reader of
+    // its own.
+    let learner_reads_wal = config.public_learning.is_some() || config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some() || p.own_orders.as_ref().is_some_and(|own| own.checkpoint_directory.is_some()));
     if learner_reads_wal { engine.allow_journal_reader_group()?; }
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
     engine.set_checkpoint_policy(config.core_wal_checkpoint.policy())?;

@@ -156,7 +156,7 @@ fi
 
 # Never replace launchers underneath an active primary/watchdog.
 if ((!dry)) && [[ -d /run/systemd/system ]]; then
-  running=$(systemctl list-units 'mm-shadow@*' 'mm-real@*' 'mm-watchdog@*' --state=active,activating,reloading,deactivating --no-legend --plain --no-pager)
+  running=$(systemctl list-units 'mm-shadow@*' 'mm-real@*' 'mm-watchdog@*' 'mm-learner@*' --state=active,activating,reloading,deactivating --no-legend --plain --no-pager)
   if [[ -n $running ]]; then
     echo "mm-install: stop/reconcile mm services before changing current" >&2
     exit 1
@@ -186,7 +186,7 @@ done
 mkdir_if_missing 0755 "$unit_dir"
 tmp_units=$(mktemp -d)
 trap 'rm -rf "$tmp_units" "$manifest_dir"' EXIT
-for unit in mm-shadow@.service mm-real@.service mm-watchdog@.service; do
+for unit in mm-shadow@.service mm-real@.service mm-watchdog@.service mm-learner@.service; do
   sed -e "s#/opt/mm#$prefix#g" -e "s#/var/lib/mm#$state_root#g" -e "s#/etc/mm#$config_dir#g" \
     -e "s#^User=mm\$#User=$user#" -e "s#^Group=mm\$#Group=$user#" \
     "$repo/deploy/systemd/$unit" >"$tmp_units/$unit"
@@ -219,7 +219,7 @@ mkdir_if_missing 0750 "$state_root/logs/incidents" owned
 mkdir_if_missing 0750 "$state_root/logs/reports" owned
 
 if command -v systemctl >/dev/null 2>&1; then
-  running=$(systemctl list-units 'mm-shadow@*' 'mm-real@*' 'mm-watchdog@*' --state=active --no-legend --plain 2>/dev/null | awk '{print $1}' || true)
+  running=$(systemctl list-units 'mm-shadow@*' 'mm-real@*' 'mm-watchdog@*' 'mm-learner@*' --state=active --no-legend --plain 2>/dev/null | awk '{print $1}' || true)
   if [[ -n $running ]]; then
     echo
     echo "mm-install: running instances keep the old binary until restarted:"

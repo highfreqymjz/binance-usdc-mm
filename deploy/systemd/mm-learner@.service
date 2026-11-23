@@ -1,0 +1,83 @@
+# Learning Core of one instance: the `learner-evidence` entry of the same
+# config. It reads the Trader's committed Core WAL and published cut, and
+# writes only its own state directory. No account, no credentials, no
+# network, no control socket: it cannot send an order or change the Core.
+# Killing it, or its memory limit doing so, leaves the Trader running; the
+# Trader keeps the WAL the learner has not acknowledged.
+#
+# Instance name = run directory under /var/lib/mm, e.g.
+#   mm-learner@binance-BTCUSDC.service reads /var/lib/mm/binance-BTCUSDC
+# with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/binance-BTCUSDC.env, and owns
+#   /var/lib/mm-learner/binance-BTCUSDC
+# which the config names as `public_learning.directory` (or the lifecycle's
+# `learner_directory`). It runs as user mm-learner in the Trader's group:
+# the Trader writes its WAL group-readable for a configured learner, and
+# reads the learner's retention acknowledgement through the same group.
+#   sudo useradd --system --gid mm --home-dir /var/lib/mm-learner --shell /usr/sbin/nologin mm-learner
+[Unit]
+Description=Learning Core %i (reads the Trader's WAL; no account, no network, no orders)
+Documentation=file:///opt/mm/share/deploy/README.md
+# At most 5 starts in 30 minutes, then the unit stays failed until
+# `systemctl reset-failed`.
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mm-learner
+Group=mm
+EnvironmentFile=/etc/mm/%i.env
+UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET
+Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_LEARNER_POLL_S=30
+ExecStart=/bin/sh -c 'exec "$MM_BIN" --venue "$VENUE" --environment "${ENVIRONMENT:-live}" --symbol "$SYMBOL" learner-evidence --config "$MM_STATE_ROOT/%i/config.json" --poll-seconds "$MM_LEARNER_POLL_S"'
+KillMode=control-group
+TimeoutStopSec=30
+# Its checkpoint is durable before the Trader archives what it covers: a
+# restart continues from it. 78: config refused.
+Restart=on-failure
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+RestartPreventExitStatus=78
+UMask=0027
+
+# Resources: learning never competes with the Trader. The window is a
+# bounded stream (`window_receipts` records of a few dozen bytes); the
+# limit is a guard, not the expected size.
+Nice=19
+CPUWeight=20
+CPUQuota=80%
+MemoryHigh=384M
+MemoryMax=512M
+OOMPolicy=stop
+
+# Hardening. Writable: its own state directory only. The Trader's run
+# directory is read-only here.
+StateDirectory=mm-learner/%i
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/mm/%i
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -27,7 +27,8 @@ Learner 恢复在线 Hawkes 记忆时核对固定参数、时钟、统计水位�
 - **手续费（CodePresent）**：旧的 `maker_fee_millibp==0` 硬门槛已移除。入口检查已绑定的有符号费率表，成交携带精确剩余费用与币种待核账处理；**真实账户 Funding、退出、完整库存周期未验收**。
 - **正式生命周期配置（CodePresent；Runtime NotVerified）**：`#260` 把公开无发送评估的 Core T 与模型 T 对齐，并拒绝 `PLACEHOLDER` 资本/库存及 `joint.reduce=null` 的完整生成式退出；这些是正确的前置拒绝，不是已经提供真实资本参数或 Reduce IOC Law。
 - **历史数值实验（LocalExecuted）**：2024-01-15 BTCUSDC 官方 aggTrades 留出 12 小时，冻结公共 Hawkes 占用 NLL `137297.0740178043`，同桶 Poisson `155441.1501084276`。同一序列的 `OnlineFilter` 中途序列化恢复与不中断终态一致。**没有重测 2026 生产联合 ModelRelease、自身订单执行或 net PnL**。
-- **实际 Shadow（TargetLinuxVerified：未达）**：此前东京诊断模型安装后 8 秒内退役，没有 ObservedPrior/QVI。当前双核心没有最新同 SHA 连续 Active/QVI、完整 WAL replay、RSS/P99.9/中断/OOM 的目标机证据。Maker Real 资格保持 NotVerified。
+- **公共数据 Shadow 与公共市场学习器（TargetLinuxVerified：公共侧已达）**：东京主机上公开采集（S0/S1）与独立 `learner-evidence` 公共学习的七项验收通过（顺序消费、带来源的 Hawkes 估计、前瞻评分、挑战者再评估、kill 后不重不漏、kill/OOM 不影响 Trader、不作经济结论），记录见 `docs/evidence/2026-11-23-tokyo-public-shadow.md`。这不含模型安装、QVI 决策或任何自身成交/收益资格。
+- **联合 QVI Shadow（TargetLinuxVerified：未达）**：此前东京诊断模型安装后 8 秒内退役，没有 ObservedPrior/QVI。当前双核心没有最新同 SHA 连续 Active/QVI、完整 WAL replay、RSS/P99.9/中断/OOM 的目标机证据。Maker Real 资格保持 NotVerified。
 
 如需旧版本逐文件描述，可查看 Git 历史中的 `#259` 状态或 `docs/evidence/` 的原始记录。**不再在“当前实施状态”保留费率为零、独立 Learner 不存在、跨事件 continuation 全无等已失效的旧表格；没有证据时按 Unknown 拒绝新增风险。**
 

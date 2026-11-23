@@ -606,15 +606,25 @@ pub fn hawkes_request(
         .flat_map(|s| std::iter::once(s.start).chain(s.received.iter().map(|r| r.end)))
         .map(|time| mm_core::joint::belief_qvi::model_instant_ns(dataset.spec.time_origin_ns, time))
         .collect::<Result<_>>()?;
+    hawkes_base(h, hawkes_windows(dataset, &h.channels), &times, holdout_fraction)
+}
+/// The request of a plan over `windows`, with the timestamp resolution of
+/// the exact integer sequence starts and record ends `times` (ns).
+pub fn hawkes_base(
+    h: &HawkesPlan,
+    windows: Vec<EventWindow>,
+    times: &[u64],
+    holdout_fraction: f64,
+) -> Result<HawkesRequest> {
     Ok(HawkesRequest {
         kinds: h.channels.iter().map(|c| c.kind).collect(),
-        windows: hawkes_windows(dataset, &h.channels),
+        windows,
         mark_edges: h.mark_edges.clone(),
         cap_multiple: h.cap_multiple,
         holdout_fraction,
         options: h.options.clone(),
         split_time: None,
-        time_resolution: timestamp_resolution_ns(&times)?,
+        time_resolution: timestamp_resolution_ns(times)?,
         covariates: 0,
         execution_latency: h.execution_latency_seconds,
     })
@@ -703,14 +713,20 @@ pub fn label_mark_quantities(
 /// The calibration's time split: the `holdout_fraction` quantile of every
 /// record's end time over all sequences (`None` without records).
 pub fn split_time(dataset: &Dataset, holdout_fraction: f64) -> Result<Option<f64>> {
+    split_of(
+        dataset
+            .sequences
+            .iter()
+            .flat_map(|s| s.received.iter().map(|r| r.end))
+            .collect(),
+        holdout_fraction,
+    )
+}
+/// The `holdout_fraction` quantile of the record end times `times`.
+pub fn split_of(mut times: Vec<f64>, holdout_fraction: f64) -> Result<Option<f64>> {
     if !(holdout_fraction > 0.0 && holdout_fraction < 1.0) {
         return Err("holdout fraction must be in (0, 1)".into());
     }
-    let mut times: Vec<f64> = dataset
-        .sequences
-        .iter()
-        .flat_map(|s| s.received.iter().map(|r| r.end))
-        .collect();
     if times.is_empty() {
         return Ok(None);
     }
