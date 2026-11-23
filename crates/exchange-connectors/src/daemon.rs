@@ -3569,6 +3569,24 @@ pub(crate) fn run_stoppable(
                 }
                 lifecycle.publish_status();
             }
+            // Without a lifecycle nothing else gives a public source whose
+            // stream resumed after a hole its new history origin, and every
+            // later batch would carry that gap: a public learner would never
+            // accept a record again. With no model installed there is no
+            // posterior the hole could invalidate (the lifecycle applies the
+            // same event under the same condition).
+            if serving
+                && lifecycle.is_none()
+                && engine.state().continuous.is_none()
+                && engine
+                    .state()
+                    .public_sources
+                    .values()
+                    .any(crate::model_lifecycle::resumed_gap)
+            {
+                let now_ns = quiet.unwrap_or(0).max(engine.state().clock_ns);
+                engine.apply(Event::PublicHistoryOrigin { now_ns })?;
+            }
             if let Some(ceiling) = quiet
                 && let Some(driver) = &mut driver
             {

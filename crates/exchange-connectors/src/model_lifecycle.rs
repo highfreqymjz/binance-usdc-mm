@@ -1037,7 +1037,7 @@ fn window_dataset(
 
 /// A gap `PublicCursor::rebase_origin` gives a new history origin: the
 /// stream is live again at a known position.
-fn resumed_gap(source: &mm_core::input::PublicCursor) -> bool {
+pub(crate) fn resumed_gap(source: &mm_core::input::PublicCursor) -> bool {
     matches!(
         source.gap,
         Some(
