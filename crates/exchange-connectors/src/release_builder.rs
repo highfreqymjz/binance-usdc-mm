@@ -2914,6 +2914,8 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         )?);
     }
     let mut drafted = [0usize; 4];
+    let mut origins = [0usize; 5];
+    let mut by_commands = [0usize; 6];
     let mut index = 0;
     while index < modes.len() {
         let mode = modes[index].clone();
@@ -2921,6 +2923,11 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
         let mut c = progress_drafts(g, &mode)?;
         let mut p = physical_drafts(g, &mode)?;
         let mut l = local_drafts(g, &mode)?;
+        let mut before = modes.len();
+        let mut found_by = |origin: usize, now: usize| {
+            origins[origin] += now - before;
+            before = now;
+        };
         visit_terminal_targets(g, &mode, |state| {
             intern(
                 &mut catalog,
@@ -2932,6 +2939,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
             )?;
             Ok(())
         })?;
+        found_by(0, modes.len());
         for item in &mut l {
             item.destination = intern(
                 &mut catalog,
@@ -2942,6 +2950,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 joint.options.maximum_states,
             )?;
         }
+        found_by(1, modes.len());
         for item in &mut a {
             item.destination = intern(
                 &mut catalog,
@@ -2952,6 +2961,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 joint.options.maximum_states,
             )?;
         }
+        found_by(2, modes.len());
         for item in &mut c {
             item.destination = intern(
                 &mut catalog,
@@ -2962,6 +2972,7 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 joint.options.maximum_states,
             )?;
         }
+        found_by(3, modes.len());
         for item in &mut p {
             item.destination = intern(
                 &mut catalog,
@@ -2989,6 +3000,8 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
                 )?;
             }
         }
+        found_by(4, modes.len());
+        by_commands[mode.commands.len().min(by_commands.len() - 1)] += 1;
         drafted[0] += a.len();
         drafted[1] += c.len();
         drafted[2] += p.len();
@@ -3004,6 +3017,23 @@ fn build_graph(g: &Generator) -> Result<ReachableGraph> {
             count("progress_transitions", drafted[1]);
             count("physical_transitions", drafted[2]);
             count("local_transitions", drafted[3]);
+            // Where each mode was first found, and the expanded modes by
+            // the number of commands they carry.
+            for (name, n) in [
+                "found_by_terminal_target",
+                "found_by_local",
+                "found_by_action",
+                "found_by_progress",
+                "found_by_physical",
+            ]
+            .iter()
+            .zip(origins)
+            {
+                count(name, n);
+            }
+            for (k, n) in by_commands.iter().enumerate() {
+                count(&format!("expanded_with_{k}_commands"), *n);
+            }
         }
     }
     Ok(ReachableGraph {
