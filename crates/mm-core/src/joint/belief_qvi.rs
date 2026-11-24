@@ -7226,13 +7226,6 @@ impl JointKernel<'_> {
         let outcomes = self.wait_action_raw_on_mesh(state, flow, dt, &mut escaped, &mesh)?;
         Ok((outcomes, escaped))
     }
-    /// The first-arrival clock: the adaptive step of the root state, which
-    /// bounds the hazard over the whole no-event path (memory only decays),
-    /// held for the interval. A deterministic function of the posterior.
-    fn first_arrival_mesh(&self, state: &JointPosterior, flow: &str, dt: f64) -> Result<Vec<f64>> {
-        let step = self.adaptive_step(state, flow)?;
-        self.propagation_mesh_with(state.time, state.time + dt, dt, step)
-    }
     /// Moment-preserving compression of the cubature atoms of each context.
     ///
     /// A context is the atoms that agree on everything except their
@@ -7788,9 +7781,9 @@ impl JointKernel<'_> {
                     outcomes.extend(self.project_first_arrival(&survivor, flow, emissions)?);
                 }
             }
-            if outcomes.len() > self.law.maximum_observations {
-                return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-            }
+            // The count of outcomes is the Bellman solver's resource
+            // (`SparseOptions::maximum_outcomes`, a budget leaf when it is
+            // exceeded), not the filter's observation-history capacity.
             elapsed = next_elapsed;
         }
         if elapsed != dt || survivor.time != end {
@@ -7801,9 +7794,6 @@ impl JointKernel<'_> {
         }
         let silent = vec![("silent".to_string(), std::mem::take(&mut survivor.branches))];
         outcomes.extend(self.project_first_arrival(&survivor, flow, silent)?);
-        if outcomes.len() > self.law.maximum_observations {
-            return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
-        }
         Ok(outcomes)
     }
     fn project_first_arrival<B: Into<JointBelief>>(

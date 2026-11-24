@@ -202,17 +202,25 @@ impl JointKernel<'_> {
             .ok_or("forecast needs the release mark coordinate")?
             .mark_axis;
         let duration = model_time(0, horizon_ns)?;
-        let mesh = self.first_arrival_mesh(root, flow, duration)?;
         let mut groups = BTreeMap::from([(
             vec![OrderPath::default(); orders.len()],
             root.branches.clone(),
         )]);
         let mut elapsed = 0.0;
-        let mut step_end_times = Vec::with_capacity(mesh.len());
+        let mut step_end_times = Vec::new();
         let mut known = root.clone();
-        for dt in mesh {
-            elapsed += dt;
-            let end = root.time + elapsed;
+        // Each step's bound is recomputed from the whole current measure
+        // (every path group): a hidden activation or fill on the way can
+        // raise the hazard without any message.
+        while elapsed < duration {
+            if step_end_times.len() >= self.propagation.maximum_steps {
+                return Err(format!("{}: forecast steps exceed the released step count", qvi::COMPUTE_DEADLINE));
+            }
+            let current = known.with_branches(groups.values().flatten().cloned().collect::<Vec<JointBranch>>());
+            let bound = self.adaptive_step(&current, flow)?;
+            let (dt, next_elapsed) = self.mesh_step(root.time, root.time + duration, duration, elapsed, bound)?;
+            elapsed = next_elapsed;
+            let end = if elapsed == duration { root.time + duration } else { root.time + elapsed };
             step_end_times.push(end);
             let mut rows = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
             let mut count = 0usize;
