@@ -700,6 +700,10 @@ pub struct ArtifactData {
 pub struct ArtifactLineage {
     pub release_sha256: String,
     pub release_model_version: String,
+    /// The release's joint kernel version. Compiled rows are rows of the
+    /// same kernel K (the recipe's) and existing rows never change, so a
+    /// filter proof, learning record or proposal bound to K stays bound.
+    pub release_kernel_version: String,
     /// Frontier addresses compiled online, in the order they were compiled.
     pub compiled: Vec<usize>,
 }
@@ -792,6 +796,16 @@ impl Artifact {
     /// online extension's rows are already shared with the artifact it was
     /// grown from, and re-sharing would copy every one of them.
     fn with_data(data: ArtifactData) -> Self {
+        let artifact = Self::bare(data);
+        artifact.pin_lineage_kernel();
+        artifact
+    }
+    fn pin_lineage_kernel(&self) {
+        if let Some(lineage) = &self.data.lineage {
+            let _ = self.kernel_version_cache.set(lineage.release_kernel_version.clone());
+        }
+    }
+    fn bare(data: ArtifactData) -> Self {
         Self {
             data,
             continuation_cache: Default::default(),
@@ -888,6 +902,7 @@ impl Artifact {
         self.kernel_version_cache.take();
         self.paired_policy_cache.take();
         self.value_hash_cache.take();
+        self.pin_lineage_kernel();
     }
     /// Scope of the paired Bellman comparison. Excluding the calibration
     /// report label lets an offline report bind the fitted policy it qualifies.
@@ -2047,6 +2062,7 @@ impl Artifact {
         }
         let extension = generated::extend_frontier(recipe, catalog, &requested, capacity)?;
         let (release_sha256, release_model_version) = self.identity()?;
+        let release_kernel_version = self.current_joint_kernel_version()?;
         let mut data = self.data.clone();
         let zero_loss = generated::terminal_loss(&recipe.generator);
         let ArtifactData { joint, execution, model, binding, lineage, .. } = &mut data;
@@ -2103,6 +2119,7 @@ impl Artifact {
         let lineage = lineage.get_or_insert_with(|| ArtifactLineage {
             release_sha256,
             release_model_version,
+            release_kernel_version,
             compiled: vec![],
         });
         lineage.compiled.extend(&requested);
