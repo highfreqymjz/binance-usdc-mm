@@ -905,8 +905,14 @@ impl JointKernel<'_> {
                 // a whole-panel enclosure. Gaussian axes are never clipped to it.
                 let axis_endpoint = |axis: usize, t: f64| -> Result<Interval> {
                     let x = point.state.coordinates[axis];
-                    if axis < self.model.hidden_states - 1 || gaussian_axes.contains(&axis) {
-                        return Ok(Interval::point(x)); // placeholder for unbounded axes in rate queries
+                    if axis < self.model.hidden_states - 1 {
+                        return Ok(Interval::point(x));
+                    }
+                    if gaussian_axes.contains(&axis) {
+                        return Err(
+                            "PDMP silence lacks a certified path enclosure for a diffusive axis"
+                                .into(),
+                        );
                     }
                     let drift = &f.drift[axis];
                     let slope = drift
