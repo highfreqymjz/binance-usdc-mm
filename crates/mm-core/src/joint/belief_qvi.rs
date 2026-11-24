@@ -7060,7 +7060,8 @@ impl JointKernel<'_> {
     ) -> Result<qvi::SparseAction<JointPosterior>> {
         let before = joint_wealth(state);
         let mut outcomes = Vec::new();
-        for (_, mut posterior) in self.wait_action_raw(state, flow, dt)? {
+        let (raw, escaped) = self.wait_action_raw(state, flow, dt)?;
+        for (_, mut posterior) in raw {
             let probability = normalize_joint(&mut posterior)?;
             self.model.validate_joint(self.law, &posterior)?;
             let reward = joint_wealth(&posterior) - before;
@@ -7080,8 +7081,22 @@ impl JointKernel<'_> {
             });
         }
         let total: f64 = outcomes.iter().map(|o| o.probability).sum();
-        if !total.is_finite() || (total - 1.0).abs() > 1e-9 {
+        if !total.is_finite() || total <= 0.0 || (total + escaped - 1.0).abs() > 1e-9 {
             return Err("joint observable transition does not conserve probability".into());
+        }
+        if escaped > 0.0 {
+            // The retained rows are the projection of the first-arrival law
+            // on the represented states; the omitted mass is its L1 error.
+            // No value range is proved for it, so the local error is Unknown.
+            for outcome in &mut outcomes {
+                outcome.probability /= total;
+            }
+            return Ok(qvi::SparseAction {
+                id: flow.into(),
+                outcomes,
+                local_error: None,
+                first_arrival_numerical_error: Some(escaped),
+            });
         }
         // The mesh remains the production transition. An unsupported or
         // failed proof cannot certify it or disable an existing safe wait.
@@ -7110,9 +7125,11 @@ impl JointKernel<'_> {
         state: &JointPosterior,
         flow: &str,
         dt: f64,
-    ) -> Result<Vec<(String, JointPosterior)>> {
+    ) -> Result<(Vec<(String, JointPosterior)>, f64)> {
         let mesh = self.first_arrival_mesh(state, flow, dt)?;
-        self.wait_action_raw_on_mesh(state, flow, dt, &mesh)
+        let mut escaped = 0.0;
+        let outcomes = self.wait_action_raw_on_mesh(state, flow, dt, &mut escaped, &mesh)?;
+        Ok((outcomes, escaped))
     }
     /// The first-arrival clock: the adaptive step of the root state, which
     /// bounds the hazard over the whole no-event path (memory only decays),
@@ -7252,6 +7269,7 @@ impl JointKernel<'_> {
         state: &JointPosterior,
         flow: &str,
         dt: f64,
+        escaped_mass: &mut f64,
         mesh: &[f64],
     ) -> Result<Vec<(String, JointPosterior)>> {
         if !dt.is_finite()
@@ -7295,12 +7313,17 @@ impl JointKernel<'_> {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
             let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
-            let mut silent = self.model.joint_silent_step_with(
+            // The silent submeasure is projected onto at most
+            // `maximum_branches` states (FSP): mass that would enter a
+            // further state is not renormalized into the rest; it is the
+            // row's L1 projection error.
+            let (mut silent, escaped) = self.model.bounded_joint_point_step(
                 self.law,
                 &endpoint,
                 flow,
                 step,
                 endpoint.time,
+                true,
             )?;
             let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
             let emitted_mass: f64 = emissions
@@ -7311,10 +7334,13 @@ impl JointKernel<'_> {
             let silent_mass = normalize_joint(&mut silent)?;
             if !emitted_mass.is_finite()
                 || emitted_mass < 0.0
-                || (silent_mass + emitted_mass - 1.0).abs() > 1e-9
+                || !escaped.upper.is_finite()
+                || escaped.lower < 0.0
+                || (silent_mass + emitted_mass + escaped.upper - 1.0).abs() > 1e-9
             {
                 return Err("first-arrival split does not conserve probability".into());
             }
+            *escaped_mass += escaped.upper * survival_mass;
             for (_, branches) in &mut emissions {
                 for branch in branches {
                     branch.mass =

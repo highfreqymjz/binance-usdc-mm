@@ -1894,6 +1894,21 @@ impl State {
         {
             return Err("directional exposure-time budget exhausted: no new risk".into());
         }
+        self.check_evaluation_horizon(now)?;
+        if let (Some(since), Some(limit)) = (self.position_since_ns, mandate.max_holding_ns)
+            && now.saturating_sub(since) > limit
+        {
+            return Err("position held beyond the mandate's holding limit: no new risk".into());
+        }
+        Ok(())
+    }
+    /// The valuation horizon alone: a finite absolute T, before the venue's
+    /// next funding settlement on a valid server-clock conversion. This is
+    /// what a no-send valuation of a hypothetical Maker action needs; it
+    /// grants no quote side, exposure, holding or exit authorization, which
+    /// `check_risk_horizon` adds for an action that may be sent.
+    pub(crate) fn check_evaluation_horizon(&self, now: u64) -> Result<()> {
+        let mandate = &self.config.mandate;
         if mandate.expires_ns.is_none_or(|t| now >= t) {
             return Err("risk mandate expired at its absolute T: no new risk".into());
         }
@@ -1941,11 +1956,6 @@ impl State {
                 );
             }
             None => return Err("funding schedule unknown: no new risk".into()),
-        }
-        if let (Some(since), Some(limit)) = (self.position_since_ns, mandate.max_holding_ns)
-            && now.saturating_sub(since) > limit
-        {
-            return Err("position held beyond the mandate's holding limit: no new risk".into());
         }
         Ok(())
     }
