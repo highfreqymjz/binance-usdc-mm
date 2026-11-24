@@ -2495,6 +2495,9 @@ pub struct JointTransition {
     #[serde(deserialize_with = "required_joint_option")]
     pub support_projection: Option<JointSupportProjection>,
 }
+/// A state reached inside a uniformized step has a jump hazard above the
+/// step's uniformization rate (the caller raises the rate and recomputes).
+const UNIFORMIZATION_BELOW_HAZARD: &str = "uniformization rate below a reached hazard";
 /// Why a posterior on a frontier execution state has no modeled successor.
 /// The refusal names the states: `<FRONTIER_SUPPORT> at <m>,<m>,...`.
 pub const FRONTIER_SUPPORT: &str =
@@ -4645,6 +4648,21 @@ impl Model {
         Ok((result, escaped))
     }
 
+    /// The point part of one propagation step of `dt`, by uniformization:
+    /// with Λ at least the jump hazard of every state the step reaches,
+    /// e^{dt Q} = Σ_n Pois(n; Λ dt) Pⁿ with P = I + Q/Λ, a stochastic (for
+    /// silence, substochastic) one-jump row. Every term is positive at any
+    /// step, and the sum is exact for the rates of the step's endpoint
+    /// coordinates up to the Poisson tail where it is cut. So the step
+    /// length controls only the accuracy of freezing the continuous
+    /// coordinates (`JointKernel::adaptive_step`), not positivity.
+    ///
+    /// Time-continuous transforms of the step (the anonymous public count
+    /// law) are applied once over `dt` before the jumps, per θ, as the
+    /// first-order row did. A reached state whose hazard exceeds Λ doubles
+    /// Λ and the step is recomputed. The tail is cut where its mass is below
+    /// the rounding of the measure's own sums (1e-15); on a bounded measure
+    /// it is recorded as escaped mass.
     fn accumulate_joint_point_row(
         &self,
         law: &JointLaw,
@@ -4655,19 +4673,132 @@ impl Model {
         observed_silence: bool,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
-        self.visit_joint_point_row(law, prior, flow, dt, end, observed_silence, |_, next| {
-            if next.pending.len() > law.maximum_pending {
-                return measure.escape(qvi::cell_enclosure::Interval::point(next.mass));
+        const TAIL: f64 = 1e-15;
+        const UNIFORMIZATION_RESTARTS: usize = 16;
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err("invalid joint point step".into());
+        }
+        // Per-θ atoms with their counts advanced over the whole step.
+        let mut start = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
+        let mut rate = 0.0_f64;
+        for branch in &prior.branches {
+            for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
+                if pi == 0.0 {
+                    continue;
+                }
+                let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
+                let public_rate = law.delivery.hypotheses[i].public_rates[0];
+                source.advance_public_counts(public_rate, dt, observed_silence)?;
+                rate = rate.max(self.joint_hazard(law, &source, flow, i)?);
+                start.insert(source)?;
             }
-            measure.insert(next)
-        })
+        }
+        let start_escaped = start.escaped();
+        let start = prior.with_branches(start.into_belief());
+        if start_escaped.upper > 0.0 {
+            measure.escape(start_escaped)?;
+        }
+        if rate == 0.0 {
+            for branch in start.branches.iter().cloned() {
+                measure.insert(branch)?;
+            }
+            return Ok(());
+        }
+        let mut uniform = rate;
+        'restart: for _ in 0..UNIFORMIZATION_RESTARTS {
+            let lambda_dt = positive_product(uniform, dt)?;
+            if !lambda_dt.is_finite() || lambda_dt > 700.0 {
+                return Err(format!(
+                    "{}: uniformization rate times step {lambda_dt:e} leaves the representable Poisson weights",
+                    qvi::COMPUTE_DEADLINE
+                ));
+            }
+            let mut result = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
+            let mut current = start.clone();
+            let mut weight = (-lambda_dt).exp();
+            let mut cumulative = 0.0_f64;
+            let mut n = 0usize;
+            loop {
+                for branch in &current.branches {
+                    let mut term = branch.clone();
+                    term.mass = positive_product(term.mass, weight)?;
+                    if term.mass > 0.0 {
+                        result.insert(term)?;
+                    }
+                }
+                cumulative += weight;
+                if 1.0 - cumulative <= TAIL || current.branches.is_empty() {
+                    break;
+                }
+                n += 1;
+                if n > 4 * (lambda_dt.ceil() as usize) + 64 {
+                    return Err(format!("{}: uniformization terms exceed their bound", qvi::COMPUTE_DEADLINE));
+                }
+                let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
+                let mut exceeded = false;
+                self.visit_joint_point_row_with(law, &current, flow, 1.0 / uniform, end, observed_silence, true, |_, next_branch| {
+                    if next_branch.pending.len() > law.maximum_pending {
+                        return next.escape(qvi::cell_enclosure::Interval::point(next_branch.mass));
+                    }
+                    next.insert(next_branch)
+                }).or_else(|reason| {
+                    if reason == UNIFORMIZATION_BELOW_HAZARD {
+                        exceeded = true;
+                        Ok(())
+                    } else {
+                        Err(reason)
+                    }
+                })?;
+                if exceeded {
+                    uniform *= 2.0;
+                    continue 'restart;
+                }
+                let escaped = next.escaped();
+                if escaped.upper > 0.0 {
+                    // Omitted mass of this term, weighted by the remaining
+                    // Poisson terms it would have fed.
+                    result.escape(qvi::cell_enclosure::Interval {
+                        lower: 0.0,
+                        upper: escaped.upper * (1.0 - cumulative),
+                    })?;
+                }
+                current = current.with_branches(next.into_belief());
+                weight *= lambda_dt / n as f64;
+            }
+            let tail = (1.0 - cumulative).max(0.0);
+            let result_escaped = result.escaped();
+            for branch in result.into_belief() {
+                measure.insert(branch)?;
+            }
+            if result_escaped.upper > 0.0 {
+                measure.escape(result_escaped)?;
+            }
+            if tail > 0.0 {
+                // At or below rounding: recorded where the measure keeps an
+                // account, and otherwise lost in the sums' own rounding.
+                let _ = measure.escape(qvi::cell_enclosure::Interval { lower: 0.0, upper: tail });
+            }
+            return Ok(());
+        }
+        Err(format!("{}: uniformization rate did not bound the reached hazards", qvi::COMPUTE_DEADLINE))
     }
 
     /// Visit each physical row before posterior compaction discards event history.
     #[allow(clippy::too_many_arguments)]
     fn visit_joint_point_row(
         &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, end: f64,
-        observed_silence: bool, mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
+        observed_silence: bool, visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_joint_point_row_with(law, prior, flow, dt, end, observed_silence, false, visit)
+    }
+    /// `uniform`: one row of the uniformized chain (`dt` = 1/Λ): no
+    /// time-continuous transform (applied once per step by the caller) and
+    /// a stay probability 1 − dt·hazard that only has to be nonnegative.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_joint_point_row_with(
+        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, end: f64,
+        observed_silence: bool, uniform: bool,
+        mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
     ) -> Result<()> {
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
@@ -4676,15 +4807,20 @@ impl Model {
                     continue;
                 }
                 let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
-                let public_rate = law.delivery.hypotheses[i].public_rates[0];
-                source.advance_public_counts(public_rate, dt, observed_silence)?;
+                if !uniform {
+                    let public_rate = law.delivery.hypotheses[i].public_rates[0];
+                    source.advance_public_counts(public_rate, dt, observed_silence)?;
+                }
                 let mut emit =
                     |next: JointBranch, _: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
                         visit(&source, next)
                     };
                 let hazard = self.joint_hazard(law, &source, flow, i)?;
                 let exit = positive_product(dt, hazard)?;
-                if exit > 0.5 {
+                if uniform && exit > 1.0 {
+                    return Err(UNIFORMIZATION_BELOW_HAZARD.into());
+                }
+                if !uniform && exit > 0.5 {
                     return Err(
                         "released propagation mesh violates positivity; refine model maximum_step"
                             .into(),
@@ -7545,8 +7681,12 @@ impl JointKernel<'_> {
 
     /// The step bound of the propagation from `state`: the released maximum
     /// step, shortened so that the hazard envelope times the step is at
-    /// most one half (the positivity of every point row). Filter and
-    /// control use this one rule.
+    /// most one half. The point rows are uniformized
+    /// (`Model::accumulate_joint_point_row`), positive at any step; this
+    /// bound limits how far the rates move while the step freezes the
+    /// continuous coordinates (Hawkes memory, imbalance) at its endpoint,
+    /// at most one expected jump per two steps. Filter and control use
+    /// this one rule.
     pub(super) fn adaptive_step(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
         let hazard = self.hazard_envelope(state, flow)?;
         let mut step = self.propagation.maximum_step;
