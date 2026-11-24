@@ -7191,8 +7191,54 @@ impl JointKernel<'_> {
     /// control use this one rule.
     pub(super) fn adaptive_step(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
         let hazard = self.hazard_envelope(state, flow)?;
-        let step = self.propagation.maximum_step;
-        Ok(if hazard > 0.0 { step.min(0.5 / hazard) } else { step })
+        let mut step = self.propagation.maximum_step;
+        if hazard > 0.0 {
+            step = step.min(0.5 / hazard);
+        }
+        Ok(step.min(self.diffusion_step_bound(state, flow)?))
+    }
+
+    /// The largest step whose cubature points stay inside every bounded
+    /// diffusing coordinate: with k cubature factors a point moves by
+    /// √(k h v(x)) on an axis of variance v(x), and the two-point pair of
+    /// `bounded_pair` exists while k h v(x) ≤ (x − low)(high − x)
+    /// (Bhatia–Davis). For σ²(1 − x²) on [−1, 1] this is h ≤ 1 / (k σ²).
+    fn diffusion_step_bound(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
+        let n = self.model.dimension;
+        let prefix = self.model.hidden_states.saturating_sub(1);
+        let mut bound = f64::INFINITY;
+        for branch in state.branches.iter() {
+            if branch.mass == 0.0 {
+                continue;
+            }
+            let f = self.model.joint_flow(&branch.state, flow)?;
+            let x = &branch.state.coordinates;
+            let mut count = 0usize;
+            for field in &f.variance {
+                if field.at(x)? > 0.0 {
+                    count += 1;
+                }
+            }
+            for factor in &f.factors {
+                if factor.variance.at(x)? > 0.0 && factor.loadings.iter().any(|v| *v != 0.0) {
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            for axis in prefix..n {
+                let Some((low, high)) = support_ends(&f.variance[axis], x, axis)? else {
+                    continue;
+                };
+                let variance = f.variance[axis].at(x)?;
+                if variance > 0.0 {
+                    let room = (x[axis] - low) * (high - x[axis]);
+                    bound = bound.min(room / (count as f64 * variance) * (1.0 - 1e-9));
+                }
+            }
+        }
+        Ok(bound)
     }
 
     /// One step of a mesh on [start, end] (`duration` long) after `elapsed`
@@ -7312,7 +7358,20 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            let endpoint = self.latent_continuous_endpoint(&survivor, flow, next_time, step)?;
+            // The continuous step is projected onto at most
+            // `maximum_branches` atoms as well; its omitted mass joins the
+            // row's L1 error, and the represented endpoint is renormalized.
+            let mut diffused = qvi::cell_enclosure::Interval::point(0.0);
+            let (mut endpoint, _) =
+                self.latent_endpoint(&survivor, flow, next_time, step, Some(&mut diffused))?;
+            if diffused.upper > 0.0 {
+                if !diffused.upper.is_finite() || diffused.upper >= 1.0 {
+                    return Err(format!("{}: first-arrival diffusion lost its support", qvi::COMPUTE_DEADLINE).into());
+                }
+                normalize_joint(&mut endpoint)?;
+                *escaped_mass += diffused.upper * survival_mass;
+                survival_mass = positive_product(survival_mass, 1.0 - diffused.upper)?;
+            }
             // The silent submeasure is projected onto at most
             // `maximum_branches` states (FSP): mass that would enter a
             // further state is not renormalized into the rest; it is the

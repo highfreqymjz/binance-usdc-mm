@@ -348,7 +348,7 @@ impl JointKernel<'_> {
             .map(|v| v.0)
     }
 
-    fn latent_endpoint(
+    pub(super) fn latent_endpoint(
         &self,
         prior: &JointPosterior,
         flow: &str,
