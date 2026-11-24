@@ -515,7 +515,60 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
             .map(mm_core::joint::generated::AccountResources::of);
         crate::release_builder::resolve_sizing(&mut generator, mark, account)?;
     }
+    // A mandate without its own fitted reduce-only law gets the one the
+    // seed book implies (`reduce_from_book`, NotIdentified), so disposal of
+    // every supported inventory is valued from the market as it is.
+    let derive_reduce = generator
+        .joint
+        .as_ref()
+        .is_some_and(|joint| joint.reduce.is_none())
+        && generator.maximum_inventory_lots > 0;
+    if derive_reduce {
+        let cross = usize::try_from(generator.reduce_cross_ticks)
+            .map_err(|_| "reduce_cross_ticks must be nonnegative")?;
+        let [bids, asks] = side_levels(state, cross + 1)?;
+        let reduce = mm_core::joint::generated::reduce_from_book(&generator, [&bids, &asks])?;
+        if let Some(joint) = generator.joint.as_mut() {
+            joint.reduce = Some(reduce);
+        }
+    }
     Ok(generator)
+}
+
+/// Displayed lots of the committed book at 0, 1, ..., `levels`−1 ticks
+/// behind each touch, bid side then ask side, rounded down to whole lots:
+/// what a crossing order can actually take there.
+fn side_levels(state: &State, levels: usize) -> Result<[Vec<i64>; 2]> {
+    let book = &state.book;
+    if book.invalid.is_some() {
+        return Err("book levels: the committed book is invalid".into());
+    }
+    let coverage = book
+        .coverage
+        .as_ref()
+        .ok_or("book levels: the book has no coverage bounds")?;
+    let units = state.config.contract.units();
+    let (tick, lot) = (units.tick, units.lot);
+    let best_bid = *book.bids.iter().next_back().ok_or("book levels: no bid")?.0;
+    let best_ask = *book.asks.iter().next().ok_or("book levels: no ask")?.0;
+    let mut bids = Vec::with_capacity(levels);
+    let mut asks = Vec::with_capacity(levels);
+    for k in 0..levels {
+        let reach = i64::try_from(k)
+            .ok()
+            .and_then(|k| k.checked_mul(tick))
+            .ok_or("book levels: level overflow")?;
+        let (bid, ask) = (best_bid - reach, best_ask + reach);
+        if bid <= coverage.bid_floor || ask >= coverage.ask_ceiling {
+            return Err(format!("book levels: coverage does not reach {k} ticks behind the touch"));
+        }
+        let lots = |volume: Option<&i64>| -> Result<i64> {
+            Ok(volume.copied().unwrap_or(0).max(0) / lot)
+        };
+        bids.push(lots(book.bids.get(&bid))?);
+        asks.push(lots(book.asks.get(&ask))?);
+    }
+    Ok([bids, asks])
 }
 
 /// Cumulative resting volume (lots) of the first 1..=`levels` price ticks of

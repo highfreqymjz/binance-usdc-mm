@@ -317,6 +317,113 @@ pub fn resolve_sizing(
     Ok(())
 }
 
+/// The reduce-only IOC law of a generated mandate from the displayed book.
+///
+/// `levels[0]` and `levels[1]` are the displayed lots of the bid and ask
+/// side at 0, 1, ..., `reduce_cross_ticks` ticks behind each touch (the
+/// model lifecycle measures them from the committed seed book, rounded
+/// down: no fill is claimed on volume that is not there). For every
+/// supported inventory, the closing IOC takes the largest released lot
+/// size not above the inventory; limited `reduce_cross_ticks` beyond the
+/// closing side's touch, it takes the displayed volume up to its limit at
+/// its activation, and its fill price improves on the limit by the
+/// volume-weighted levels it reaches (rounded down). Activation and
+/// receipt rates are the generator's own command delays scaled by each
+/// θ. Latency movement of the book, hidden liquidity and venue rejection
+/// are not identified by a snapshot, so the law is NotIdentified.
+pub fn reduce_from_book(g: &Generator, levels: [&[i64]; 2]) -> Result<ReduceGeneration> {
+    use crate::joint::belief_qvi::{CompletionArrivalPolicy, LawProvenance};
+    let joint = g.joint.as_ref().ok_or("joint generation contract missing")?;
+    let phases = joint
+        .delivery
+        .hypotheses
+        .first()
+        .ok_or("IOC law requires explicit notification phases")?
+        .initial
+        .len();
+    let cross = usize::try_from(g.reduce_cross_ticks)
+        .map_err(|_| "reduce_cross_ticks must be nonnegative")?;
+    if levels.iter().any(|side| side.len() != cross + 1 || side.iter().any(|v| *v < 0)) {
+        return Err("reduce law needs the displayed lots of every level within the cross".into());
+    }
+    let activation: Vec<f64> = g
+        .hypotheses
+        .iter()
+        .map(|theta| 1.0 / (g.activation_seconds * theta.delay_multiplier))
+        .collect();
+    let receipt: Vec<Vec<f64>> = g
+        .hypotheses
+        .iter()
+        .map(|theta| vec![1.0 / (g.receipt_seconds * theta.delay_multiplier); phases])
+        .collect();
+    let mut scopes = Vec::new();
+    for inventory in (-g.maximum_inventory_lots..=g.maximum_inventory_lots).filter(|i| *i != 0) {
+        let Some(&order_lots) = g
+            .order_lots
+            .iter()
+            .filter(|lots| **lots <= inventory.abs())
+            .max()
+        else {
+            continue;
+        };
+        // A long position sells into the bids; a short one buys the asks.
+        let (side, book) = if inventory > 0 { (-1, levels[0]) } else { (1, levels[1]) };
+        let mut filled = 0i64;
+        let mut improvement = 0i128;
+        for (distance, &displayed) in book.iter().enumerate() {
+            let take = displayed.min(order_lots - filled);
+            filled += take;
+            improvement += i128::from(take) * (cross - distance) as i128;
+            if filled == order_lots {
+                break;
+            }
+        }
+        let (id, label) = if filled == order_lots {
+            ("filled", "FILLED")
+        } else if filled > 0 {
+            ("partial", "EXPIRED")
+        } else {
+            ("expired", "EXPIRED")
+        };
+        let price_improvement_ticks = if filled > 0 {
+            i64::try_from(improvement / i128::from(filled)).map_err(|_| "IOC improvement overflow")?
+        } else {
+            0
+        };
+        let probability = if filled > 0 { 1.0 } else { 0.0 };
+        scopes.push(ReduceScope {
+            inventory_lots: inventory,
+            side,
+            order_lots,
+            outcomes: vec![ReduceOutcome {
+                id: id.into(),
+                filled_lots: filled,
+                price_improvement_ticks,
+                intensity_per_second: activation.clone(),
+                receipt_label: label.into(),
+                arrival_policy: CompletionArrivalPolicy::AfterFillArrivals,
+                receipt_rates_per_second: receipt.clone(),
+                fill_probability: vec![vec![probability; phases]; g.hypotheses.len()],
+                public_label: None,
+            }],
+        });
+    }
+    let law = ReduceGeneration {
+        provenance: LawProvenance::NotIdentified {
+            reason: format!(
+                "reduce-only IOC outcomes from the seed book's displayed depth within {} ticks and the own-execution delay prior; book movement during activation, hidden liquidity and rejection are not identified",
+                g.reduce_cross_ticks
+            ),
+        },
+        scopes,
+    };
+    if law.scopes.is_empty() {
+        return Err("no supported inventory to reduce".into());
+    }
+    law.validate(g)?;
+    Ok(law)
+}
+
 /// Horizon and capacities of the generated disposal policy g.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

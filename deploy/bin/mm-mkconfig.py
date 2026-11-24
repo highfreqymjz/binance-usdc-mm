@@ -366,8 +366,8 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
         raise Refused("lifecycle mandate joint.physical_hawkes must be null: the law is fitted from the instance's own evidence")
     if joint.get("exit") is not None or not isinstance(joint.get("generated_exit"), dict):
         raise Refused("lifecycle mandate needs joint.generated_exit and a null joint.exit")
-    if joint.get("reduce") is None:
-        raise Refused("unidentified disposal: generated_exit reaches inventory but joint.reduce is null; provide an identified reduce-only IOC law, never synthetic fills")
+    # A null joint.reduce is derived by the model lifecycle from the seed
+    # book's displayed depth within reduce_cross_ticks (NotIdentified).
     hypotheses = m.get("hypotheses")
     if (not isinstance(hypotheses, list) or len(hypotheses) < 2
             or not any(h.get("intensity_standard_errors", 0) != 0 for h in hypotheses)):

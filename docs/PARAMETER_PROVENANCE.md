@@ -22,7 +22,7 @@
 | `receipt_seconds`（10 ms）、`activation_seconds`（5 ms）、私有通知速率（100/s） | 自身命令的真实回执；没有时，以实测网络往返为下界的不确定性 | 命令生效与回执 | 已标注：`own_execution` 与 `delivery.provenance` 为 NotIdentified，阻止新增风险；θ 网格表示其不确定性；以实测往返为下界的区间待自身订单拟合 |
 | 公开通知速率（20/s） | 交易所时间与本地接收时间的联合统计（已有时钟偏差估计） | 公开投递律 | 已有估计路径，须替换声明值 |
 | `displacement_bp`（−0.5） | 自身成交的 Fill–Markout 联合分布 | 逆向选择 | 已标注 NotIdentified（`own_execution`），阻止新增风险 |
-| `exit_ticks`、`failed_exit_probability`、`failed_exit_ticks`、`reduce_cross_ticks`、Reduce 结果律（196/3/1 每秒，98%） | 实时盘口的可执行深度，加自身退出的真实统计 | 处置与带仓续值 | 待实现；`evidence_sha256` 全零的声明律删除 |
+| `exit_ticks`、`failed_exit_probability`、`failed_exit_ticks`、`reduce_cross_ticks`、Reduce 结果律（196/3/1 每秒，98%） | 实时盘口的可执行深度，加自身退出的真实统计 | 处置与带仓续值 | Reduce 律已改为由种子盘口推出（`reduce_from_book`）：成交量为对侧在穿越范围内的可见深度，价格改善按成交量加权；生效和回执速率取自身执行先验；整体 NotIdentified。全零哈希的声明律已删除。`exit_ticks`、`failed_exit_*` 仍是 `own_execution` 先验，待自身退出拟合 |
 | 终结目标与改单撤单速率（100/s、200/s） | 自身命令证据 | 命令竞态 | 已标注：`provenance: not_identified`，全零哈希的「已识别」声明一律拒绝 |
 | `maximum_level_share`（50%） | 真实市场冲击与风险约束 | 数量域 | 待实现 |
 | `minimum/maximum_review_seconds`（0.25/1 s） | 复核时刻作为优化变量；由信息有效期和计算时限确定搜索域 | QVI 动作 | 待实现 |
