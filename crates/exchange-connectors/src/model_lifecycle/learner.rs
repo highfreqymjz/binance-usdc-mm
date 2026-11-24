@@ -18,8 +18,6 @@ const REQUEST: &str = "learner-request.json";
 const RESPONSE: &str = "learner-response.json";
 const PROGRESS: &str = "learner-progress.json";
 const SNAPSHOT: &str = "window-v3.json.gz";
-const V2_SNAPSHOT: &str = "window-v2.json.gz";
-const LEGACY_SNAPSHOT: &str = "window-v1.json.gz";
 const MAX_CONTROL_BYTES: u64 = 1 << 20;
 
 #[derive(Serialize, Deserialize)]
@@ -245,11 +243,8 @@ pub(super) fn request(
 impl LearnerState {
     fn restore(directory: &Path, contract: &str) -> Result<Self> {
         let mut current = Self::default();
-        for name in [SNAPSHOT, V2_SNAPSHOT, LEGACY_SNAPSHOT] {
-            if let Some(saved) = evidence_checkpoint::read_state(directory, name, contract)? {
-                current = saved;
-                break;
-            }
+        if let Some(saved) = evidence_checkpoint::read_state(directory, SNAPSHOT, contract)? {
+            current = saved;
         }
         if let Some(cut) = current.shared_cut.take() {
             if current.position.is_some() {
@@ -273,30 +268,18 @@ impl LearnerState {
         // the live Hawkes memory only to the exact restored artifact.
         if let Some(mut online) = current.collection.online.take() {
             let (cut, _, state) = current.position.as_ref().ok_or("missing learner WAL cut")?;
-            let observed = match (&online.artifact_sha256, &online.artifact) {
-                (Some(id), None) => id.clone(),
-                (None, Some(legacy)) => legacy.identity()?.0,
-                _ => return Err("ambiguous or missing saved online model identity".into()),
-            };
-            let installed = state.continuous.as_ref();
-            if let Some(artifact) = installed && artifact.identity()?.0 == observed {
+            let observed = &online.artifact_sha256;
+            if let Some(artifact) = state.continuous.as_ref()
+                && artifact.identity()?.0 == *observed
+            {
                 let law = artifact.model.physical_hawkes_shared().ok_or("missing saved Hawkes law")?;
-                if online.filter.stats.version == 1 {
-                    // Earlier sums used packet order within exchange-time ties.
-                    online.filter = mm_core::joint::online::OnlineFilter::new(law, ONLINE_CLOCK)?;
-                    online.ordinal = None;
-                } else {
-                    online.filter.validate_checkpoint(law, ONLINE_CLOCK, *cut)?;
-                }
+                online.filter.validate_checkpoint(law, ONLINE_CLOCK, *cut)?;
                 online.law = Some(law.clone());
                 online.artifact = Some(Arc::clone(artifact));
-                online.artifact_sha256 = Some(observed);
                 current.collection.online = Some(online);
-            } else if online.artifact_sha256.is_some() {
+            } else {
                 return Err("learner model changed at saved cut".into());
             }
-            // Old snapshots sampled the model on accepted public batches only.
-            // An intervening replacement or retirement ends those statistics.
         }
         Ok(current)
     }

@@ -1188,12 +1188,10 @@ struct Collection {
 struct Online {
     #[serde(skip)]
     law: Option<mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>>,
-    // v1/v2 checkpoints embedded this model. New snapshots use the model
-    // already held at the authenticated Core cut and serialize its identity.
-    #[serde(default, skip_serializing)]
+    // The artifact pointer is rebound from the authenticated Core cut.
+    #[serde(skip)]
     artifact: Option<Arc<mm_core::joint::qvi_runtime::Artifact>>,
-    #[serde(default)]
-    artifact_sha256: Option<String>,
+    artifact_sha256: String,
     filter: mm_core::joint::online::OnlineFilter,
     ordinal: Option<u64>,
     /// The first failure, kept for the status: the filter stops there.
@@ -1232,7 +1230,7 @@ impl Collection {
                 Some(Online {
                     law: Some(law.clone()),
                     artifact: Some(Arc::clone(artifact)),
-                    artifact_sha256: Some(artifact.identity().ok()?.0),
+                    artifact_sha256: artifact.identity().ok()?.0,
                     filter,
                     ordinal: None,
                     failure: None,
