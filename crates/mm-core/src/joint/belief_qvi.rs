@@ -7872,8 +7872,19 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            let step_start_survival = survival_mass;
-            let mut step_escaped = 0.0;
+            // Observable first arrivals of this grid step, by label: the
+            // marked first-arrival measure mu_j(dt, ds') = p_silent(t, ds)
+            // K_j(s, ds') dt summed over the adaptive substeps. Each
+            // substep's arrival mass (the survival it lost, less what its
+            // projection omitted) is placed on the labels and successors in
+            // proportion to the jump rates of that substep's surviving
+            // measure, so an arrival is never attributed to a state the
+            // silent path only reached later. The outcome is reported at the
+            // grid step's end (the time bin); the bin and the within-substep
+            // allocation are an O(substep) approximation without a
+            // certified bound.
+            let mut arrivals: std::collections::BTreeMap<String, Vec<JointBranch>> =
+                std::collections::BTreeMap::new();
             let grid_start = survivor.time;
             let grid = next_time - grid_start;
             let mut inner = 0.0;
@@ -7886,6 +7897,8 @@ impl JointKernel<'_> {
                     )
                     .into());
                 }
+                let sub_start_survival = survival_mass;
+                let mut sub_escaped = 0.0;
                 let bound = self.adaptive_step(&survivor, flow)?;
                 let (sub, inner_next) = self.mesh_step(grid_start, next_time, grid, inner, bound)?;
                 let sub_end = if inner_next == grid { next_time } else { grid_start + inner_next };
@@ -7900,7 +7913,7 @@ impl JointKernel<'_> {
                         return Err(format!("{}: first-arrival diffusion lost its support", qvi::COMPUTE_DEADLINE).into());
                     }
                     normalize_joint(&mut endpoint)?;
-                    step_escaped += diffused.upper * survival_mass;
+                    sub_escaped += diffused.upper * survival_mass;
                     survival_mass = positive_product(survival_mass, 1.0 - diffused.upper)?;
                 }
                 // The silent submeasure is projected onto at most
@@ -7921,36 +7934,43 @@ impl JointKernel<'_> {
                 if !silent_mass.is_finite() || silent_mass < 0.0 || silent_mass + escaped.upper > 1.0 + 1e-9 {
                     return Err("first-arrival split does not conserve probability".into());
                 }
-                step_escaped += escaped.upper * survival_mass;
+                sub_escaped += escaped.upper * survival_mass;
                 survival_mass = positive_product(survival_mass, silent_mass)?;
                 self.model.validate_joint(self.law, &silent)?;
+                let arrival = sub_start_survival - survival_mass - sub_escaped;
+                if !arrival.is_finite() || arrival < -1e-12 {
+                    return Err("first-arrival split does not conserve probability".into());
+                }
+                if arrival > 0.0 {
+                    // Rates of the measure that survived into this substep,
+                    // at its endpoint coordinates (the same frozen-coordinate
+                    // splitting as the silent row).
+                    let emissions = self.predicted_emissions(&endpoint, flow, Some(sub))?;
+                    let rates: f64 = emissions
+                        .iter()
+                        .flat_map(|(_, branches)| branches)
+                        .map(|branch| branch.mass)
+                        .sum();
+                    if !rates.is_finite() || rates <= 0.0 {
+                        if arrival > 1e-12 {
+                            return Err("first-arrival mass has no observable label in its substep".into());
+                        }
+                    } else {
+                        for (label, branches) in emissions {
+                            let rows = arrivals.entry(label).or_default();
+                            for mut branch in branches {
+                                branch.mass = positive_product(branch.mass, arrival / rates)?;
+                                rows.push(branch);
+                            }
+                        }
+                    }
+                }
+                *escaped_mass += sub_escaped;
                 survivor = silent;
                 inner = inner_next;
             }
-            *escaped_mass += step_escaped;
-            let arrival = step_start_survival - survival_mass - step_escaped;
-            if !arrival.is_finite() || arrival < -1e-12 {
-                return Err("first-arrival split does not conserve probability".into());
-            }
-            if arrival > 0.0 {
-                let mut emissions = self.predicted_emissions(&survivor, flow, Some(step))?;
-                let rates: f64 = emissions
-                    .iter()
-                    .flat_map(|(_, branches)| branches)
-                    .map(|branch| branch.mass)
-                    .sum();
-                if !rates.is_finite() || rates <= 0.0 {
-                    if arrival > 1e-12 {
-                        return Err("first-arrival mass has no observable label at the step's end".into());
-                    }
-                } else {
-                    for (_, branches) in &mut emissions {
-                        for branch in branches {
-                            branch.mass = positive_product(branch.mass, arrival / rates)?;
-                        }
-                    }
-                    outcomes.extend(self.project_first_arrival(&survivor, flow, emissions)?);
-                }
+            if !arrivals.is_empty() {
+                outcomes.extend(self.project_first_arrival(&survivor, flow, arrivals.into_iter().collect())?);
             }
             // The count of outcomes is the Bellman solver's resource
             // (`SparseOptions::maximum_outcomes`, a budget leaf when it is
