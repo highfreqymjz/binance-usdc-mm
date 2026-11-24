@@ -5,11 +5,10 @@ use super::belief_qvi::Affine;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinearWealth {
     pub tick_lot_value: f64,
     pub mark_axis: usize,
-    /// Hidden inventories by discrete execution/resource mode and joint state.
-    pub inventory: Vec<Vec<i64>>,
 }
 /// Liquidity role of a fill, which selects its rate in the contract's fee
 /// schedule.
@@ -55,51 +54,6 @@ impl LinearWealth {
             nonlinear: Vec::new(),
         })
     }
-    /// ΔW = q Δm + Σσ f (m'−p) − fee + settled cash.
-    pub fn transition(
-        &self,
-        dimension: usize,
-        source: (usize, usize),
-        destination: (usize, usize),
-        mark_shift: f64,
-        fills: &[FillLeg],
-        settled_cash: f64,
-    ) -> Result<Affine> {
-        let mut mark_after = self.affine(dimension, mark_shift, 1.0)?;
-        mark_after.nonlinear.clear();
-        self.transition_affine(
-            dimension,
-            source,
-            destination,
-            &mark_after,
-            fills,
-            settled_cash,
-        )
-    }
-    /// Same self-financing identity for coordinate-dependent execution prices
-    /// and official mark resets. Fill quantities are exact local path integers.
-    pub fn transition_affine(
-        &self,
-        dimension: usize,
-        source: (usize, usize),
-        destination: (usize, usize),
-        mark_after: &Affine,
-        fills: &[FillLeg],
-        settled_cash: f64,
-    ) -> Result<Affine> {
-        let q = *self
-            .inventory
-            .get(source.0)
-            .and_then(|r| r.get(source.1))
-            .ok_or("missing source inventory law")?;
-        let q_next = *self
-            .inventory
-            .get(destination.0)
-            .and_then(|r| r.get(destination.1))
-            .ok_or("missing destination inventory law")?;
-        self.transition_at_inventory(dimension, (q, q_next), mark_after, fills, settled_cash)
-    }
-
     /// Compile a physical path from the inventory of its two execution states.
     pub(crate) fn transition_at_inventory(
         &self,
@@ -154,27 +108,6 @@ impl LinearWealth {
             return Err("wealth compiler overflow".into());
         }
         Ok(reward)
-    }
-    pub fn funding(
-        &self,
-        dimension: usize,
-        mode: usize,
-        hidden: usize,
-        settled_rate: f64,
-    ) -> Result<Affine> {
-        let q = *self
-            .inventory
-            .get(mode)
-            .and_then(|r| r.get(hidden))
-            .ok_or("funding inventory law missing")?;
-        if !settled_rate.is_finite() {
-            return Err("invalid settled funding".into());
-        }
-        self.affine(
-            dimension,
-            0.0,
-            -q as f64 * settled_rate * self.tick_lot_value,
-        )
     }
 }
 

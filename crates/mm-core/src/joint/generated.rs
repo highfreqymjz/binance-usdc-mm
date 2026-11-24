@@ -3241,7 +3241,6 @@ impl<'a> GeneratedOperator<'a> {
         let wealth = LinearWealth {
             tick_lot_value: tick_lot,
             mark_axis: g.mark_axis(),
-            inventory: vec![],
         };
         let mut joint_wealth = Vec::new();
         let mut fill_labels = Vec::new();

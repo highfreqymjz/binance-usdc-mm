@@ -158,31 +158,16 @@ impl Compiler<'_> {
         {
             return Err("joint physical transition defined twice".into());
         }
-        let inventory = if attachment.wealth.inventory.is_empty() {
-            Some((inventory(attachment.mode)?, inventory(mark.reset.mode)?))
-        } else {
-            None
-        };
+        let inventory = (inventory(attachment.mode)?, inventory(mark.reset.mode)?);
         for path in &attachment.paths {
             let fills = contract_fills(contract, &path.fills)?;
-            let reward = if let Some(inventory) = inventory {
-                attachment.wealth.transition_at_inventory(
-                    self.dimension,
-                    inventory,
-                    &mark_after,
-                    &fills,
-                    path.settled_cash,
-                )
-            } else {
-                attachment.wealth.transition_affine(
-                    self.dimension,
-                    (attachment.mode, path.source),
-                    (mark.reset.mode, path.destination),
-                    &mark_after,
-                    &fills,
-                    path.settled_cash,
-                )
-            }?;
+            let reward = attachment.wealth.transition_at_inventory(
+                self.dimension,
+                inventory,
+                &mark_after,
+                &fills,
+                path.settled_cash,
+            )?;
             let rate = mark
                 .kernel
                 .get_mut(path.source)

@@ -49,9 +49,7 @@ pub struct JointWealthAttachment {
     pub mode: usize,
     pub flow: String,
     pub label: String,
-    /// Generated joint rows leave the inventory table empty and resolve
-    /// inventories through the joint execution catalog. Legacy tables remain
-    /// checked against that catalog when supplied.
+    /// The execution catalog supplies the source and destination inventories.
     pub wealth: super::wealth::LinearWealth,
     pub paths: Vec<LocalPath>,
 }
@@ -604,15 +602,6 @@ impl Program {
                     for attachment in &self.joint_wealth {
                         if attachment.wealth.mark_axis != mark.mark_axis
                             || attachment.wealth.tick_lot_value != mark.tick_lot_value
-                            || (!attachment.wealth.inventory.is_empty()
-                                && (attachment.wealth.inventory.len() != joint.law.catalog.len()
-                                    || attachment.wealth.inventory
-                                        .iter()
-                                        .zip(&joint.law.catalog)
-                                        .any(|(row, physical)| {
-                                            row.len() != self.hidden_states
-                                                || row.iter().any(|q| *q != physical.inventory_lots)
-                                        })))
                         {
                             return Err(
                                 "point and continuous physical inventory wealth contracts differ"
@@ -1415,44 +1404,6 @@ impl Program {
                         "scheduled batch law drifts a price axis: the holding value change is not booked"
                             .into(),
                     );
-                }
-            }
-        }
-        // Joint atoms book physical q * (m_next - m_source) * units through
-        // the validated mark_wealth contract, including both drift and noise.
-        // wealth_rate is then only independent operating/funding cash flow.
-        // Dense diagnostics have no pathwise mark accounting; retain their
-        // refusal to silently drop a held position's continuous mark drift.
-        for attachment in &self.joint_wealth {
-            if self
-                .joint
-                .as_ref()
-                .is_some_and(|joint| joint.mark_wealth.is_some())
-            {
-                continue;
-            }
-            let axis = attachment.wealth.mark_axis;
-            for (k, mode) in model.modes.iter().enumerate() {
-                let held = attachment
-                    .wealth
-                    .inventory
-                    .get(k)
-                    .is_some_and(|row| row.iter().any(|q| *q != 0));
-                if !held {
-                    continue;
-                }
-                for flow in mode.flows.iter().filter(|f| f.scheduled.is_none()) {
-                    let drifts = flow.drift.get(axis).is_some_and(|b| {
-                        b.intercept != 0.0
-                            || b.coefficients.iter().any(|c| *c != 0.0)
-                            || !b.nonlinear.is_empty()
-                    });
-                    if drifts {
-                        return Err(
-                            "continuous flow drifts the mark axis of a held position: the holding value change q*b_m*u is not booked"
-                                .into(),
-                        );
-                    }
                 }
             }
         }
