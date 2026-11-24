@@ -4401,6 +4401,48 @@ fn bounded_pair(
     let total = low + high;
     Ok(Some(((low, mass * high / total), (high, mass * low / total))))
 }
+/// The ends of the support {v >= 0} of a one-axis variance field `v`
+/// around `coordinates[axis]`, if both are finite (a bounded diffusion);
+/// None for a field without an end within 2^40 of the coordinate.
+fn support_ends(variance: &Affine, coordinates: &[f64], axis: usize) -> Result<Option<(f64, f64)>> {
+    if variance.nonlinear.is_empty() {
+        return Ok(None);
+    }
+    let mut at = coordinates.to_vec();
+    let centre = coordinates[axis];
+    let mut value = |x: f64| -> Result<f64> {
+        at[axis] = x;
+        variance.at(&at)
+    };
+    if !(value(centre)? >= 0.0) {
+        return Ok(None);
+    }
+    let mut end = |sign: f64| -> Result<Option<f64>> {
+        let (mut inner, mut outer) = (0.0_f64, 1.0_f64);
+        while value(centre + sign * outer)? >= 0.0 {
+            outer *= 2.0;
+            if outer > (1u64 << 40) as f64 {
+                return Ok(None);
+            }
+        }
+        for _ in 0..200 {
+            let middle = 0.5 * (inner + outer);
+            if middle <= inner || middle >= outer {
+                break;
+            }
+            if value(centre + sign * middle)? >= 0.0 {
+                inner = middle;
+            } else {
+                outer = middle;
+            }
+        }
+        Ok(Some(centre + sign * inner))
+    };
+    Ok(match (end(-1.0)?, end(1.0)?) {
+        (Some(low), Some(high)) => Some((low, high)),
+        _ => None,
+    })
+}
 fn nonnegative_joint(value: f64) -> Result<f64> {
     if !value.is_finite() || value < 0.0 {
         Err("invalid joint generator rate".into())
@@ -7072,14 +7114,110 @@ impl JointKernel<'_> {
         let mesh = self.first_arrival_mesh(state, flow, dt)?;
         self.wait_action_raw_on_mesh(state, flow, dt, &mesh)
     }
-    /// The released numerical clock is independent of hidden support and
-    /// posterior weights. Failed positivity requires a finer maximum_step;
-    /// it cannot silently create source-dependent receipt times.
-    fn first_arrival_mesh(&self, state: &JointPosterior, _flow: &str, dt: f64) -> Result<Vec<f64>> {
-        self.propagation_mesh(state.time, state.time + dt, dt)
+    /// The first-arrival clock: the adaptive step of the root state, which
+    /// bounds the hazard over the whole no-event path (memory only decays),
+    /// held for the interval. A deterministic function of the posterior.
+    fn first_arrival_mesh(&self, state: &JointPosterior, flow: &str, dt: f64) -> Result<Vec<f64>> {
+        let step = self.adaptive_step(state, flow)?;
+        self.propagation_mesh_with(state.time, state.time + dt, dt, step)
     }
-    fn propagation_mesh(&self, start: f64, end: f64, duration: f64) -> Result<Vec<f64>> {
+    /// Upper bound of the total jump hazard of `state` over a step without
+    /// an event: on such a path Hawkes memory only decays, command and
+    /// receipt rates are constant, and a coordinate with a bounded diffusion
+    /// (the depth imbalance in [-1, 1]) stays inside the support of its own
+    /// variance field, so the hazard is bounded by its value at the step's
+    /// start with each bounded coordinate at the worse end of its support
+    /// (the queue-reactive baseline is monotone in it).
+    pub(super) fn hazard_envelope(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
+        let n = self.model.dimension;
+        let prefix = self.model.hidden_states.saturating_sub(1);
+        let mut top = 0.0_f64;
+        for branch in state.branches.iter() {
+            if branch.mass == 0.0 {
+                continue;
+            }
+            let f = self.model.joint_flow(&branch.state, flow)?;
+            let mut corners: Vec<Vec<f64>> = vec![branch.state.coordinates.clone()];
+            for axis in prefix..n {
+                if let Some((low, high)) =
+                    support_ends(&f.variance[axis], &branch.state.coordinates, axis)?
+                {
+                    corners = corners
+                        .into_iter()
+                        .flat_map(|c| {
+                            let mut a = c.clone();
+                            a[axis] = low;
+                            let mut b = c;
+                            b[axis] = high;
+                            [a, b]
+                        })
+                        .collect();
+                }
+            }
+            for (i, probability) in branch.theta.probabilities()?.into_iter().enumerate() {
+                if probability == 0.0 {
+                    continue;
+                }
+                for corner in &corners {
+                    let mut point = self.model.joint_point(branch, i, branch.mass)?;
+                    point.state.coordinates.clone_from(corner);
+                    top = top.max(self.model.joint_hazard(self.law, &point, flow, i)?);
+                }
+            }
+        }
+        Ok(top)
+    }
+
+    /// The step bound of the propagation from `state`: the released maximum
+    /// step, shortened so that the hazard envelope times the step is at
+    /// most one half (the positivity of every point row). Filter and
+    /// control use this one rule.
+    pub(super) fn adaptive_step(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
+        let hazard = self.hazard_envelope(state, flow)?;
         let step = self.propagation.maximum_step;
+        Ok(if hazard > 0.0 { step.min(0.5 / hazard) } else { step })
+    }
+
+    /// One step of a mesh on [start, end] (`duration` long) after `elapsed`
+    /// with step bound `step`: the step and the elapsed time after it.
+    pub(super) fn mesh_step(
+        &self,
+        start: f64,
+        end: f64,
+        duration: f64,
+        elapsed: f64,
+        step: f64,
+    ) -> Result<(f64, f64)> {
+        if !step.is_finite() || step <= 0.0 {
+            return Err("invalid propagation step bound".into());
+        }
+        let dt = step.min(duration - elapsed);
+        // The last step lands on `duration` exactly: elapsed + (duration
+        // - elapsed) can round one ulp short, and at model times of 1e5 s
+        // start + that sum already rounds to `end`. A remainder the
+        // timestamps cannot resolve is not a further step: it joins this
+        // one, so `dt` may exceed `step` by less than one timestamp ulp.
+        let next_elapsed = if dt >= duration - elapsed || start + (elapsed + dt) >= end {
+            duration
+        } else {
+            elapsed + dt
+        };
+        let dt = next_elapsed - elapsed;
+        let now = if elapsed == 0.0 { start } else { start + elapsed };
+        let next = if next_elapsed == duration { end } else { start + next_elapsed };
+        if !dt.is_finite()
+            || dt <= 0.0
+            || next_elapsed <= elapsed
+            || next <= now
+            || next > end
+            || (next_elapsed < duration && next == end)
+        {
+            return Err("released propagation mesh exceeds timestamp precision".into());
+        }
+        Ok((dt, next_elapsed))
+    }
+
+    fn propagation_mesh_with(&self, start: f64, end: f64, duration: f64, step: f64) -> Result<Vec<f64>> {
         if !start.is_finite()
             || !end.is_finite()
             || !duration.is_finite()
@@ -7098,41 +7236,7 @@ impl JointKernel<'_> {
             if elapsed == duration {
                 return Ok(mesh);
             }
-            let dt = step.min(duration - elapsed);
-            // The last step lands on `duration` exactly: elapsed + (duration
-            // - elapsed) can round one ulp short, and at model times of 1e5 s
-            // start + that sum already rounds to `end`, which the check below
-            // would refuse as a precision failure.
-            // Accumulated steps drift from `duration` by rounding (six steps
-            // of 1 ms sum to one ulp short of 7 ms - 1 ms). A remainder the
-            // timestamps cannot resolve is not a further step: it joins this
-            // one, so `dt` may exceed `maximum_step` by less than one
-            // timestamp ulp.
-            let next_elapsed = if dt >= duration - elapsed || start + (elapsed + dt) >= end {
-                duration
-            } else {
-                elapsed + dt
-            };
-            let dt = next_elapsed - elapsed;
-            let now = if elapsed == 0.0 {
-                start
-            } else {
-                start + elapsed
-            };
-            let next = if next_elapsed == duration {
-                end
-            } else {
-                start + next_elapsed
-            };
-            if !dt.is_finite()
-                || dt <= 0.0
-                || next_elapsed <= elapsed
-                || next <= now
-                || next > end
-                || (next_elapsed < duration && next == end)
-            {
-                return Err("released propagation mesh exceeds timestamp precision".into());
-            }
+            let (dt, next_elapsed) = self.mesh_step(start, end, duration, elapsed, step)?;
             mesh.try_reserve(1).map_err(|_| qvi::COMPUTE_DEADLINE)?;
             mesh.push(dt);
             elapsed = next_elapsed;
