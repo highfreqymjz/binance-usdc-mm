@@ -19,11 +19,11 @@
 | `max_absolute_quantity_atoms`、`maximum_inventory_lots`（1） | 授权上限与账户可承担保证金的交集；决策时按实时保证金和在途敞口过滤 | 数量域 | 已实现：构建时取交集并覆盖种子库存；决策时由 Core 过滤 |
 | `order_lots`、`levels`（2）、`post_offsets`（0…−3）、`maximum_commands`（4） | 当前合法价格与数量域，按需生成的执行状态 | 动作域、执行状态生成 | `order_lots` 已由账户推出；`post_offsets` 已改为实测盘口覆盖的每个距离格（0 到 −D 档，生命周期拒绝手填）；执行状态由动态物理核按需编译。`levels` 与 `maximum_commands` 是状态坐标的维度，须配合稀疏命令表示，待实现 |
 | `queue_ahead_lots`（200/400）、`depth_ahead_lots` | 种子状态已提交盘口的实测：订单前方各价位累计量，以及订单所在价位的挂单量（按距离格，两侧平均）；θ 的 `queue_multiplier` 表示实际队列位置的不确定性 | 成交强度 | 已实现：声明值 `queue_ahead_lots` 删除，改为实测 `queue_level_lots`，生命周期拒绝手填；队列位置作为在线状态坐标尚未实现 |
-| `receipt_seconds`（10 ms）、`activation_seconds`（5 ms）、私有通知速率（100/s） | 自身命令的真实回执；没有时，以实测网络往返为下界的不确定性 | 命令生效与回执 | 已标注：`own_execution` 与 `delivery.provenance` 为 NotIdentified，阻止新增风险；θ 网格表示其不确定性；以实测往返为下界的区间待自身订单拟合 |
+| `receipt_seconds`（10 ms）、`activation_seconds`（5 ms）、私有通知速率（100/s） | 自身命令的真实回执；没有时，以实测网络往返为下界的不确定性 | 命令生效与回执 | 已实现下界：`calibrate-release` 用数据集服务器时钟查询的实测 REST 往返（中位数）设回执延迟为一次往返、生效延迟为半次；未识别的私有通知、终态拒绝、改单生效/回执与 Reduce 速率同样由它推出（Reduce 竞争结果保持相对概率）；θ 的延迟倍数表示下界之上的不确定性；仍为 NotIdentified，待自身订单拟合 |
 | 公开通知速率（20/s） | 交易所时间与本地接收时间的联合统计（已有时钟偏差估计） | 公开投递律 | 已有估计路径，须替换声明值 |
 | `displacement_bp`（−0.5） | 自身成交的 Fill–Markout 联合分布；没有自身成交时，用公开触及成交后的 Mark 位移 | 逆向选择 | 已实现：`calibrate-release` 用数据集里打到或穿过最优价的公开成交，在一个复核间隔后的 Mark 位移（对被动方有利为正），按 300 秒时间块求聚类标准误，取均值减 z 倍标准误的下界发布，并记录证据哈希；它不是自身成交证据，`own_execution` 仍为 NotIdentified |
 | `exit_ticks`、`failed_exit_probability`、`failed_exit_ticks`、`reduce_cross_ticks`、Reduce 结果律（196/3/1 每秒，98%） | 实时盘口的可执行深度，加自身退出的真实统计 | 处置与带仓续值 | Reduce 律已改为由种子盘口推出（`reduce_from_book`）：成交量为对侧在穿越范围内的可见深度，价格改善按成交量加权；生效和回执速率取自身执行先验；整体 NotIdentified。全零哈希的声明律已删除。`exit_ticks`、`failed_exit_*` 仍是 `own_execution` 先验，待自身退出拟合 |
-| 终结目标与改单撤单速率（100/s、200/s） | 自身命令证据 | 命令竞态 | 已标注：`provenance: not_identified`，全零哈希的「已识别」声明一律拒绝 |
+| 终结目标与改单撤单速率（100/s、200/s） | 自身命令证据；没有时以实测往返为下界 | 命令竞态 | 已实现：未识别时由实测往返推出（见上行）；全零哈希的「已识别」声明一律拒绝 |
 | `maximum_level_share`（50%） | 真实市场冲击与风险约束 | 数量域 | 待实现 |
 | `minimum/maximum_review_seconds`（0.25/1 s） | 复核时刻作为优化变量；由信息有效期和计算时限确定搜索域 | QVI 动作 | 待实现 |
 | `drift_bound_ticks_per_second`（1） | 拟合的价格过程与有依据的模型域 | 边界误差 | 待实现 |
