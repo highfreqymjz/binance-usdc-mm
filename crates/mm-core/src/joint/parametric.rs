@@ -762,7 +762,7 @@ impl CatalogTransport {
                 return Err("priced command lost its destination field".into());
             }
         }
-        Ok(reset)
+        Ok(reset.canonical())
     }
     pub fn remove_order(&mut self, slot: usize) -> Result<()> {
         let side = self.state.sides[slot].0;

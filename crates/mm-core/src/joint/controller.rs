@@ -4,10 +4,22 @@ use serde::{Deserialize, Serialize};
 
 pub fn fingerprint(value: &impl Serialize) -> Result<String> {
     use sha2::{Digest, Sha256};
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(value).map_err(|e| e.to_string())?)
-    ))
+    // The digest of the same serialized bytes, streamed: a release-sized
+    // value is never held a second time as one buffer.
+    struct Hashing(Sha256);
+    impl std::io::Write for Hashing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hashing = Hashing(Sha256::new());
+    serde_json::to_writer(std::io::BufWriter::with_capacity(1 << 16, &mut hashing), value)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", hashing.0.finalize()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
