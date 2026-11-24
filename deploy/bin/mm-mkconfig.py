@@ -337,8 +337,9 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
 
     The operator's policy file gives the model's structure and its declared
     priors. What the account's evaluation scope decides is never taken from
-    it: order sizes come from capital (`sizing`, never a lot table), the
-    inventory bound from the declared absolute quantity, the path-loss budget
+    it: order sizes come from the reconciled account (`sizing`, never a lot
+    table or a declared capital), the inventory ceiling from the declared
+    absolute quantity, the path-loss budget
     from the declared maximum loss, and the clock from the two explicit
     instants. A policy that fixes any of those, hand-enters the market volume
     in front of an order, supplies its own physical Hawkes law, or leaves out
@@ -385,8 +386,11 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     m = out["mandate"]
     m["time_origin_ns"] = origin_ns
     m["expires_ns"] = expires_ns
+    # Order sizes come from the account the seed state reconciled (the
+    # model build reads its equity and free margin); public Shadow has no
+    # account and values the venue's smallest legal order alone. Only the
+    # mandate's protected floor is taken from the operator.
     m["sizing"] = {
-        "capital_product_atoms": core_mandate["capital_product_atoms"],
         "protected_product_atoms": core_mandate["protected_product_atoms"],
     }
     m["maximum_inventory_lots"] = inventory

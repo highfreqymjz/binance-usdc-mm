@@ -1160,7 +1160,6 @@ impl Catalog {
             || self.reference_maker_lot_range.is_some_and(|[min, max]| {
                 min <= 0 || max < min
             })
-            || self.order_lots.is_empty()
             || lots.len() != self.order_lots.len()
             || self.order_lots.iter().any(|l| *l <= 0)
             || self.minimum_inventory_lots > self.maximum_inventory_lots

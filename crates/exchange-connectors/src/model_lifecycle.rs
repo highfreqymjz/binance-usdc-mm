@@ -492,7 +492,13 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
             .as_ref()
             .ok_or("a capital-sized mandate needs the official mark")?
             .price_atoms;
-        crate::release_builder::resolve_sizing(&mut generator, mark)?;
+        // The account snapshot of the seed state: present only where an
+        // account is reconciled (Real). Public Shadow has none.
+        let account = state
+            .health
+            .as_ref()
+            .map(mm_core::joint::generated::AccountResources::of);
+        crate::release_builder::resolve_sizing(&mut generator, mark, account)?;
     }
     Ok(generator)
 }

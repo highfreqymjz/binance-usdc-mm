@@ -101,91 +101,180 @@ fn default_materialized_transitions() -> usize {
     8000
 }
 
-/// Capital and compact lot domain at the recorded reference mark.
-/// Actual price, inventory and margin are checked by Core at decision time.
+/// The verified account resources a lot domain is sized from: the seed
+/// state's reconciled account snapshot (`engine::AccountHealth`), in money
+/// and quantity atoms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountResources {
+    pub equity: i128,
+    pub free_margin: i128,
+    pub position_atoms: i64,
+    pub observed_ns: u64,
+}
+
+impl AccountResources {
+    pub fn of(health: &crate::engine::AccountHealth) -> Self {
+        Self {
+            equity: health.equity,
+            free_margin: health.free_margin,
+            position_atoms: health.reconciled_position,
+            observed_ns: health.observed_ns,
+        }
+    }
+}
+
+/// The lot domain at the recorded reference mark, sized from the account.
+/// Actual price, inventory and margin are checked again by Core at every
+/// decision (the action menu's margin and exposure filters).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteSizing {
-    pub capital_product_atoms: i128,
-    pub protected_product_atoms: i128,
-    /// Retained release-plan output: (catalog candidate, reference notional / capital).
+    /// The account the domain is sized from. None in public Shadow, which
+    /// has no account and so no capital fact: the domain is then the
+    /// venue's smallest legal order alone, a size the model values with no
+    /// economic qualification (it never sends).
     #[serde(default)]
-    pub resolved: Vec<(i64, f64)>,
+    pub account: Option<AccountResources>,
+    /// Equity the mandate protects: never committed as margin.
+    pub protected_product_atoms: i128,
+    /// Every integer Maker lot of the resolved domain.
+    #[serde(default)]
+    pub resolved: Vec<i64>,
     #[serde(default)]
     pub mark_price_atoms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_lot_range: Option<[i64; 2]>,
 }
 
-/// Seed the finite execution catalog at integer subdivisions of the legal
-/// domain. The catalog is model support, not a claim of quantity optimality.
-pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
+/// The largest inventory (lots, at most `ceiling`) whose margin the
+/// account can carry at `price`: the requirement of the whole inventory
+/// (initial or maintenance, plus the exit reserve) within equity above the
+/// protected floor, and its part beyond what the held position already
+/// allocates within free margin. Monotone in the lots, so bisected.
+fn marginable_lots(
+    contract: &crate::contracts::Contract,
+    account: &AccountResources,
+    protected: i128,
+    price: i64,
+    ceiling: i64,
+) -> Result<i64> {
+    let lot = contract.units().lot;
+    let held = account
+        .position_atoms
+        .checked_abs()
+        .ok_or("account position overflow")?;
+    let existing = if held == 0 {
+        0
+    } else {
+        contract.required_margin(contract.notional(price, held)?)?
+    };
+    let usable = account
+        .equity
+        .checked_sub(protected)
+        .ok_or("account equity overflow")?;
+    let fits = |lots: i64| -> Result<bool> {
+        if lots == 0 {
+            return Ok(true);
+        }
+        let quantity = lots.checked_mul(lot).ok_or("sizing quantity overflow")?;
+        let margin = contract.required_margin(contract.notional(price, quantity)?)?;
+        Ok(margin <= usable && margin.saturating_sub(existing) <= account.free_margin)
+    };
+    if !fits(0)? || usable < 0 {
+        return Ok(0);
+    }
+    let (mut lo, mut hi) = (0_i64, ceiling.max(0));
+    if fits(hi)? {
+        return Ok(hi);
+    }
+    // Invariant: fits(lo) and !fits(hi).
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+/// Resolve the Maker lot domain: every integer lot from the venue's
+/// minimum legal order up to the inventory the account can margin (and
+/// the mandate authorizes), at the recorded mark. With no account (public
+/// Shadow) the domain is the minimum legal order alone. A domain with no
+/// legal Maker order is empty: the model then has no Post action and keeps
+/// observing and learning; it is not refused. The inventory bound is the
+/// same domain, widened to the seed's own inventory, which must stay
+/// representable for disposal.
+pub fn resolve_sizing(
+    g: &mut Generator,
+    mark_price_atoms: i64,
+    account: Option<AccountResources>,
+) -> Result<()> {
     let Some(sizing) = g.sizing.as_mut() else {
         return Ok(());
     };
     if !g.order_lots.is_empty() {
         return Err("a sized mandate derives order_lots; leave them empty".into());
     }
-    let base = sizing
-        .capital_product_atoms
-        .checked_sub(sizing.protected_product_atoms)
-        .ok_or("sizing capital overflow")?
-        .max(0);
+    sizing.account = account;
     let contract = &g.contract;
     contract.validate()?;
     let tick = contract.units().tick;
     let price = mark_price_atoms - mark_price_atoms % tick;
+    if price <= 0 {
+        return Err("sizing needs a positive recorded mark".into());
+    }
     let lot = contract.units().lot;
+    let authorized = g.maximum_inventory_lots;
     let mut reference_lot_range = None;
     if let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? {
-        let per_lot = contract.notional(price, lot)?;
-        // Lots C_base can margin: notional ≤ C_base / initial-margin rate.
-        let (numerator, denominator) = contract.initial_margin_rate();
-        let marginable = base
-            .checked_mul(denominator)
-            .ok_or("sizing overflow")?
-            / numerator
-                .checked_mul(per_lot)
-                .filter(|d| *d > 0)
-                .ok_or("invalid initial margin or notional")?;
-        let maximum = i128::from(venue_maximum)
-            .min(i128::from(g.maximum_inventory_lots))
-            .min(marginable);
-        if i128::from(minimum) <= maximum {
-            let maximum = i64::try_from(maximum).map_err(|_| "sizing overflow")?;
+        let ceiling = venue_maximum.min(authorized);
+        let maximum = match &sizing.account {
+            None => minimum.min(ceiling),
+            Some(account) => {
+                marginable_lots(contract, account, sizing.protected_product_atoms, price, ceiling)?
+            }
+        };
+        if minimum <= maximum {
             reference_lot_range = Some([minimum, maximum]);
         }
     }
-    let candidates = match reference_lot_range {
+    let candidates: Vec<i64> = match reference_lot_range {
         Some([minimum, maximum]) => {
-            // Keep every integer lot in the legal account and venue domain.
-            // The explicit state budget is a computation limit, not a
-            // quantity-model limit.
+            // Every integer lot of the legal account and venue domain. The
+            // state budget is a computation limit, not a quantity limit.
             let width = maximum
                 .checked_sub(minimum)
                 .and_then(|span| span.checked_add(1))
                 .ok_or("sizing lot-domain width overflow")?;
-            let budget = usize::try_from(width).map_err(|_| "sizing lot-domain width overflow")?;
+            let width = usize::try_from(width).map_err(|_| "sizing lot-domain width overflow")?;
             let state_budget = g
                 .joint
                 .as_ref()
                 .map(|joint| joint.options.maximum_states)
                 .unwrap_or(usize::MAX);
-            if budget > state_budget {
+            if width > state_budget {
                 return Err(
                     "ComputeDeadline: sizing lot-domain exceeds configured state budget".into(),
                 );
             }
-            Catalog::maker_lot_seeds([minimum, maximum], budget.max(2))?
+            (minimum..=maximum).collect()
         }
         None => Vec::new(),
     };
 
     let mut catalog_lots: std::collections::BTreeSet<_> = candidates.iter().copied().collect();
+    let mut held_lots = sizing
+        .account
+        .map_or(0, |account| account.position_atoms.unsigned_abs() / lot.unsigned_abs());
     if let Some(joint) = &g.joint {
         // The actual seed and independently identified reduce-only laws must
         // remain representable even when their sizes are not Maker candidates.
         for state in &joint.seed_catalog {
+            held_lots = held_lots.max(state.inventory_lots.unsigned_abs());
             for (_, side) in &state.sides {
                 if let SideState::Order {
                     total_lots,
@@ -219,18 +308,9 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
     if catalog_lots.iter().any(|lots| *lots <= 0) {
         return Err("NoFeasibleModelOrder: seed or protection quantity is non-positive".into());
     }
-    if catalog_lots.is_empty() {
-        return Err(
-            "NoFeasibleModelOrder: no legal Maker seed or released protection quantity".into(),
-        );
-    }
-    sizing.resolved = candidates
-        .into_iter()
-        .map(|q| {
-            let quantity = q.checked_mul(lot).ok_or("sizing quantity overflow")?;
-            Ok((q, contract.notional(price, quantity)? as f64 / base as f64))
-        })
-        .collect::<Result<_>>()?;
+    let held_lots = i64::try_from(held_lots).map_err(|_| "seed inventory overflow")?;
+    g.maximum_inventory_lots = reference_lot_range.map_or(0, |[_, maximum]| maximum).max(held_lots);
+    sizing.resolved = candidates;
     sizing.mark_price_atoms = Some(price);
     sizing.reference_lot_range = reference_lot_range;
     g.order_lots = catalog_lots.into_iter().collect();
@@ -1053,7 +1133,7 @@ impl Generator {
         explicit.into_iter().flatten().chain(
             self.sizing
                 .iter()
-                .flat_map(|sizing| sizing.resolved.iter().map(|(lots, _)| lots)),
+                .flat_map(|sizing| sizing.resolved.iter()),
         )
     }
 
@@ -1122,10 +1202,12 @@ impl Generator {
         let positive = |x: f64| x.is_finite() && x > 0.0;
         if self.levels == 0
             || self.maximum_commands == 0
-            || self.order_lots.is_empty()
+            // A sized domain may be empty: no legal Maker order fits.
+            || (self.order_lots.is_empty() && self.sizing.is_none())
             || self.order_lots.iter().any(|l| *l <= 0)
             || self.order_lots.windows(2).any(|w| w[0] >= w[1])
-            || self.maximum_inventory_lots <= 0
+            || self.maximum_inventory_lots < 0
+            || (self.maximum_inventory_lots == 0 && self.sizing.is_none())
             || self.post_offsets.is_empty()
             || self.queue_ahead_lots.len() != self.levels
             || self.queue_ahead_lots.windows(2).any(|w| w[0] > w[1])
@@ -4198,7 +4280,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         }),
         edge_taper: vec![],
         action_support: Some(crate::joint::qvi_runtime::ActionSupportManifest {
-            maximum_order_lots: *g.order_lots.last().ok_or("no order sizes")?,
+            maximum_order_lots: g.maker_lots().copied().max().unwrap_or(0),
             kinds: if joint.reduce.is_some() {
                 vec![
                     "post".into(),
