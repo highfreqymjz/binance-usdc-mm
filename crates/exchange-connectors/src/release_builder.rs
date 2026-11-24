@@ -469,6 +469,24 @@ fn public_trade_delivery(
 /// counts. Trades whose horizon runs past their sequence's end are
 /// censored and left out. These are hypothetical touch fills: they say
 /// nothing about the queue position or toxicity of our own fills.
+/// Round trip of the dataset's own REST requests to the venue: the width
+/// of each `/fapi/v1/time` query's offset bracket (local send to local
+/// receive around the server stamp), at the stamp's millisecond resolution.
+/// The median, in seconds, with its sample count.
+fn rest_round_trip(dataset: &Dataset) -> Option<(f64, u64)> {
+    let mut widths: Vec<i64> = dataset
+        .receipt_audit
+        .iter()
+        .filter_map(|receipt| receipt.clock_offset_ms)
+        .map(|(lo, hi)| (hi - lo).max(1))
+        .collect();
+    if widths.is_empty() {
+        return None;
+    }
+    widths.sort_unstable();
+    let median = widths[widths.len() / 2];
+    Some((median as f64 / 1e3, widths.len() as u64))
+}
 pub(crate) struct PublicMarkout {
     pub mean_bp: f64,
     pub standard_error_bp: f64,
@@ -977,6 +995,85 @@ pub(crate) fn calibrate(
     // own-order evidence here and stays the mandate's Θ prior.
     let public_delay = public_trade_delivery(dataset)?;
     let mut physical_generator = g.clone();
+    // Own command delays, until own-order evidence identifies them: a
+    // command cannot take effect before its request reaches the venue (half
+    // a measured round trip) nor be acknowledged before a full one. The
+    // measured REST round trip sets these lower bounds; θ's delay
+    // multipliers carry the uncertainty above them.
+    if !g.own_execution.identified() {
+        match rest_round_trip(dataset) {
+            Some((rtt, samples)) => {
+                physical_generator.receipt_seconds = rtt;
+                physical_generator.activation_seconds = rtt / 2.0;
+                // The unidentified own-command laws are rates of these same
+                // delays: their receipts at one round trip, their effects at
+                // half, per θ's delay multiplier.
+                let multipliers: Vec<f64> = g.hypotheses.iter().map(|h| h.delay_multiplier).collect();
+                let receipt = |m: f64| 1.0 / (rtt * m);
+                let activation = |m: f64| 2.0 / (rtt * m);
+                if let Some(joint) = physical_generator.joint.as_mut() {
+                    if !joint.delivery.provenance.identified() {
+                        for (phases, &m) in joint.delivery.hypotheses.iter_mut().zip(&multipliers) {
+                            for rate in &mut phases.private_rates {
+                                if *rate > 0.0 {
+                                    *rate = receipt(m);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(law) = joint.terminal_target_receipts.as_mut()
+                        && !law.provenance.identified()
+                    {
+                        for (rate, &m) in law.cancel_rejection_rates_per_theta.iter_mut().zip(&multipliers) {
+                            *rate = receipt(m);
+                        }
+                        for (rate, &m) in law.amend_rejection_rates_per_theta.iter_mut().zip(&multipliers) {
+                            *rate = receipt(m);
+                        }
+                    }
+                    if let Some(law) = joint.amend_cancellation.as_mut()
+                        && !law.provenance.identified()
+                    {
+                        for (rate, &m) in law.activation_rates_per_theta.iter_mut().zip(&multipliers) {
+                            *rate = activation(m);
+                        }
+                        for (row, &m) in law.receipt_rates_per_second.iter_mut().zip(&multipliers) {
+                            for rate in row.iter_mut().filter(|r| **r > 0.0) {
+                                *rate = receipt(m);
+                            }
+                        }
+                    }
+                    if let Some(law) = joint.reduce.as_mut()
+                        && !law.provenance.identified()
+                    {
+                        for scope in &mut law.scopes {
+                            // Competing results keep their relative
+                            // probabilities; their total is the effect rate.
+                            for (i, &m) in multipliers.iter().enumerate() {
+                                let total: f64 = scope.outcomes.iter().map(|o| o.intensity_per_second[i]).sum();
+                                if total > 0.0 {
+                                    for outcome in &mut scope.outcomes {
+                                        outcome.intensity_per_second[i] *= activation(m) / total;
+                                    }
+                                }
+                            }
+                            for outcome in &mut scope.outcomes {
+                                for (row, &m) in outcome.receipt_rates_per_second.iter_mut().zip(&multipliers) {
+                                    for rate in row.iter_mut().filter(|r| **r > 0.0) {
+                                        *rate = receipt(m);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                caveats.push(format!(
+                    "own command delays: lower bounds from the measured REST round trip, median {rtt:e} s over {samples} server-time queries (receipt one round trip, activation half); still NotIdentified above them"
+                ));
+            }
+            None => caveats.push("own command delays: NotIdentified — the dataset has no server-time query to measure a round trip; the mandate's prior is kept".into()),
+        }
+    }
     // The post-fill displacement from the market's own markouts after
     // touch-reaching trades over one review interval, at its lower
     // confidence bound (z standard errors): never more favourable than
