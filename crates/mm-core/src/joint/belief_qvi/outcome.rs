@@ -202,7 +202,7 @@ impl JointKernel<'_> {
             .ok_or("forecast needs the release mark coordinate")?
             .mark_axis;
         let duration = model_time(0, horizon_ns)?;
-        let mesh = self.propagation_mesh(root.time, root.time + duration, duration)?;
+        let mesh = self.first_arrival_mesh(root, flow, duration)?;
         let mut groups = BTreeMap::from([(
             vec![OrderPath::default(); orders.len()],
             root.branches.clone(),

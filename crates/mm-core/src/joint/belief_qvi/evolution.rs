@@ -587,13 +587,22 @@ impl JointKernel<'_> {
         let mut elapsed = 0.0;
         let mut log_likelihood: f64 = 0.0;
         let mut likelihood_correction: f64 = 0.0;
-        // Same released clock as first-arrival control, independent of support.
-        for dt in self.propagation_mesh(prior.time, end, duration)? {
-            let next_elapsed = if dt >= duration - elapsed {
-                duration
-            } else {
-                elapsed + dt
-            };
+        // The adaptive step of the current posterior, the rule first-arrival
+        // control uses: recomputed after each step, since an event inside
+        // the interval can raise the hazard (Hawkes memory jumps).
+        let mut steps = 0usize;
+        while elapsed < duration {
+            steps += 1;
+            if steps > options.maximum_steps {
+                return Err(format!(
+                    "{}: adaptive propagation exceeds its released step count",
+                    qvi::COMPUTE_DEADLINE
+                )
+                .into());
+            }
+            let bound = self.adaptive_step(&posterior, flow)?;
+            let (dt, next_elapsed) =
+                self.mesh_step(prior.time, end, duration, elapsed, bound)?;
             let next_time = if next_elapsed == duration {
                 end
             } else {
