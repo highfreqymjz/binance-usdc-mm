@@ -1696,7 +1696,7 @@ impl Transition {
                 self.command_prices.get(i).and_then(Option::as_ref),
             );
         }
-        reset
+        reset.canonical()
     }
 }
 #[derive(Clone)]
@@ -3047,6 +3047,9 @@ pub struct GeneratedOperator<'a> {
     queue_ahead_by_theta: Vec<Vec<i64>>,
     tick_lot: f64,
     end: f64,
+    /// The h × h zero matrix every mark starts its kernel and wealth from,
+    /// held once (a write through it copies first).
+    zero: crate::joint::shared::Shared<Vec<Vec<Affine>>>,
 }
 
 impl<'a> GeneratedOperator<'a> {
@@ -3101,6 +3104,7 @@ impl<'a> GeneratedOperator<'a> {
             queue_ahead_by_theta,
             tick_lot,
             end,
+            zero: crate::joint::shared::Shared::new(zeros(g.hidden(), g.dimension())),
         })
     }
 
@@ -3426,8 +3430,8 @@ impl<'a> GeneratedOperator<'a> {
             });
             observations.push(MarkedObservation {
                 label: label.clone(),
-                kernel: zeros(h, d).into(),
-                wealth: zeros(h, d),
+                kernel: self.zero.clone(),
+                wealth: self.zero.clone(),
                 reset,
             });
             if let Some(interval) = event.sweep {
@@ -3512,7 +3516,7 @@ impl<'a> GeneratedOperator<'a> {
             observations.push(MarkedObservation {
                 label: label.clone(),
                 kernel: diagonal(h, d, |theta| constant(event.rates[theta], d)).into(),
-                wealth: zeros(h, d),
+                wealth: self.zero.clone(),
                 reset: event.transition.reset(g, destination),
             });
             others.push(JointOtherBinding {

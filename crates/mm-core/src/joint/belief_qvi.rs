@@ -284,6 +284,31 @@ pub struct Reset {
     pub shift: Vec<f64>,
 }
 impl Reset {
+    /// The one form of an identical map: an axis copied from itself by its
+    /// coupling row (scale 0, coefficient 1 on itself) becomes scale 1
+    /// without a row, and a map with no remaining coupling holds none. The
+    /// image of every point is the same; producers and the validators that
+    /// recompute a reset use this form, so they compare equal.
+    pub fn canonical(mut self) -> Self {
+        let d = self.scale.len();
+        if self.couplings.len() != d {
+            return self;
+        }
+        for (i, row) in self.couplings.iter_mut().enumerate() {
+            if self.scale[i] == 0.0
+                && row.len() == d
+                && row[i] == 1.0
+                && row.iter().enumerate().all(|(j, v)| j == i || *v == 0.0)
+            {
+                self.scale[i] = 1.0;
+                row[i] = 0.0;
+            }
+        }
+        if self.couplings.iter().all(|row| row.iter().all(|v| *v == 0.0)) {
+            self.couplings = vec![];
+        }
+        self
+    }
     fn apply(&self, state: &State) -> Result<State> {
         if self.scale.len() != state.coordinates.len() || self.shift.len() != self.scale.len() {
             return Err("reset dimension mismatch".into());
@@ -331,7 +356,8 @@ pub struct MarkedObservation {
     /// Held once per distinct kernel of the model (`Model::share_repeated`).
     pub kernel: super::shared::Shared<Vec<Vec<Affine>>>,
     /// Wealth on the SAME i→j transition, integrated under its conditional law.
-    pub wealth: Vec<Vec<Affine>>,
+    /// Held once per distinct matrix, like `kernel`: most marks carry none.
+    pub wealth: super::shared::Shared<Vec<Vec<Affine>>>,
     pub reset: Reset,
 }
 /// One scheduled delivery interval. Kernel entries are categorical joint
@@ -630,6 +656,7 @@ impl Model {
     pub fn share_repeated(&mut self) -> Result<()> {
         let mut parameters = super::shared::Interner::new();
         let mut kernels = super::shared::Interner::new();
+        let mut wealth = super::shared::Interner::new();
         for mode in &mut self.modes {
             for flow in &mut mode.flows {
                 let scheduled = flow
@@ -637,6 +664,7 @@ impl Model {
                     .iter_mut()
                     .flat_map(|law| law.observations.iter_mut());
                 for observation in flow.observations.iter_mut().chain(scheduled) {
+                    wealth.intern(&mut observation.wealth)?;
                     let key = super::shared::Interner::key(&*observation.kernel)?;
                     if let Some(first) = kernels.first(&key) {
                         observation.kernel = first;

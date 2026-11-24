@@ -325,13 +325,18 @@ fn refit_hawkes_program(
                 .iter_mut()
                 .chain(flow.scheduled.iter_mut().flat_map(|s| &mut s.observations))
             {
-                for value in observation
-                    .kernel
-                    .iter_mut()
-                    .chain(&mut observation.wealth)
-                    .flatten()
-                {
-                    found += replace(value)?;
+                // A matrix without a nonlinear term holds no Hawkes law; a
+                // write through a shared matrix would copy it for nothing.
+                let linear = |m: &[Vec<Affine>]| m.iter().flatten().all(|a| a.nonlinear.is_empty());
+                if !linear(&observation.kernel) {
+                    for value in observation.kernel.iter_mut().flatten() {
+                        found += replace(value)?;
+                    }
+                }
+                if !linear(&observation.wealth) {
+                    for value in observation.wealth.iter_mut().flatten() {
+                        found += replace(value)?;
+                    }
                 }
             }
         }
