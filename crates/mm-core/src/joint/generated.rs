@@ -157,20 +157,26 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
         }
     }
     let candidates = match reference_lot_range {
-        Some([minimum, maximum]) if maximum <= Catalog::MAX_SUPPORTED_ORDER_LOTS => {
-            // Keep every integer lot in the bounded catalog domain.  The
-            // runtime action scope still searches this domain on demand, but
-            // the release must not silently collapse a legal account range to
-            // five representative seeds.
+        Some([minimum, maximum]) => {
+            // Keep every integer lot in the legal account and venue domain.
+            // The explicit state budget is a computation limit, not a
+            // quantity-model limit.
             let width = maximum
                 .checked_sub(minimum)
                 .and_then(|span| span.checked_add(1))
                 .ok_or("sizing lot-domain width overflow")?;
             let budget = usize::try_from(width).map_err(|_| "sizing lot-domain width overflow")?;
+            let state_budget = g
+                .joint
+                .as_ref()
+                .map(|joint| joint.options.maximum_states)
+                .unwrap_or(usize::MAX);
+            if budget > state_budget {
+                return Err(
+                    "ComputeDeadline: sizing lot-domain exceeds configured state budget".into(),
+                );
+            }
             Catalog::maker_lot_seeds([minimum, maximum], budget.max(2))?
-        }
-        Some(_) => {
-            return Err("NoFeasibleModelOrder: sizing order-lot range exceeds catalog capacity".into());
         }
         None => Vec::new(),
     };
@@ -210,11 +216,8 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
             catalog_lots.extend(reduce.scopes.iter().map(|scope| scope.order_lots));
         }
     }
-    if catalog_lots
-        .iter()
-        .any(|lots| *lots <= 0 || *lots > Catalog::MAX_SUPPORTED_ORDER_LOTS)
-    {
-        return Err("NoFeasibleModelOrder: seed or protection quantity exceeds catalog capacity".into());
+    if catalog_lots.iter().any(|lots| *lots <= 0) {
+        return Err("NoFeasibleModelOrder: seed or protection quantity is non-positive".into());
     }
     if catalog_lots.is_empty() {
         return Err(

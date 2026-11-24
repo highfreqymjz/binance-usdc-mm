@@ -1132,8 +1132,6 @@ fn encode(
     super::controller::fingerprint(&(inventory, slots, commands))
 }
 impl Catalog {
-    pub const MAX_SUPPORTED_ORDER_LOTS: i64 = 1_000;
-
     pub fn structured(&self) -> bool {
         !self.structured_modes.is_empty()
     }
@@ -1164,7 +1162,7 @@ impl Catalog {
             })
             || self.order_lots.is_empty()
             || lots.len() != self.order_lots.len()
-            || self.order_lots.iter().any(|l| *l <= 0 || *l > Self::MAX_SUPPORTED_ORDER_LOTS)
+            || self.order_lots.iter().any(|l| *l <= 0)
             || self.minimum_inventory_lots > self.maximum_inventory_lots
         {
             return Err("invalid execution mode catalog".into());
