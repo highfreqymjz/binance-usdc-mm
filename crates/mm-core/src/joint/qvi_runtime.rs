@@ -1589,7 +1589,7 @@ impl JointExitPolicy<'_> {
                             .nth(slot.index)
                         {
                             if physical.key != key.key {
-                                return Err(qvi::OUTSIDE_SUPPORT.into());
+                                return Err(format!("{}: qvi_runtime:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
                             }
                         }
                     }
@@ -2549,7 +2549,7 @@ impl Artifact {
             // known projection carries the Engine's continuous_resources,
             // which ObservedPrior checks against the installation (§4.3).
             if hidden_execution || time < seed.time {
-                return Err(qvi::OUTSIDE_SUPPORT.into());
+                return Err(format!("{}: qvi_runtime:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
             }
             let mut p = seed.clone();
             p.time = time;
@@ -3697,7 +3697,7 @@ impl Artifact {
         now_ns: u64,
     ) -> Result<RuntimeActionBinding> {
         if !self.joint_kernel(&self.joint).supports_action(prior, id)? {
-            return Err(qvi::OUTSIDE_SUPPORT.into());
+            return Err(format!("{}: qvi_runtime:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
         }
         let is_flow = self.model.modes[prior.known_mode].flows.iter().any(|flow| flow.id == id);
         if is_flow {

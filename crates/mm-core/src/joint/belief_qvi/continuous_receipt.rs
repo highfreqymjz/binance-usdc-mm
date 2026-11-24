@@ -17,6 +17,11 @@ fn unsupported() -> String {
     qvi::OUTSIDE_SUPPORT.into()
 }
 
+/// The same refusal with where and why, for the service's model record.
+fn unsupported_at(detail: impl std::fmt::Display) -> String {
+    format!("{}: {detail}", qvi::OUTSIDE_SUPPORT)
+}
+
 fn reset_axis_is(reset: &Reset, axis: usize, scale: f64, shift: f64) -> bool {
     reset.scale.get(axis) == Some(&scale)
         && reset.shift.get(axis) == Some(&shift)
@@ -660,7 +665,7 @@ impl JointKernel<'_> {
         observed: &[(usize, f64)],
     ) -> Result<f64> {
         if posterior.branches.iter().any(|b| b.covariance.is_some()) {
-            return Err(unsupported());
+            return Err(unsupported_at("visible receipt on a Gaussian-covariance branch"));
         }
         // A receipt clock (the age of the source's own last packet) is set
         // by the receipt itself: a deterministic reset, not evidence.
@@ -701,7 +706,7 @@ impl JointKernel<'_> {
             diffusing.insert(axis);
         }
         if diffusing.iter().any(|&axis| axis < prefix) {
-            return Err(unsupported());
+            return Err(unsupported_at("visible receipt on a posterior simplex axis"));
         }
         // Continuous vector of a context: its diffusing axes, then wealth.
         let axes: Vec<usize> = diffusing.into_iter().collect();
@@ -712,7 +717,7 @@ impl JointKernel<'_> {
             .map(|&(axis, value)| {
                 position(axis)
                     .map(|i| (i, value, self.observation.tick_axes.contains(&axis)))
-                    .ok_or_else(unsupported)
+                    .ok_or_else(|| unsupported_at(format!("visible axis {axis} outside the diffusing axes")))
             })
             .collect::<Result<_>>()?;
         let vector = |branch: &JointBranch| -> Vec<f64> {
@@ -741,6 +746,7 @@ impl JointKernel<'_> {
         // Per context: its atoms with their continuous vectors, the gains
         // of the sequential conditioning and the log likelihood.
         let mut conditioned = Vec::new();
+        let mut first_failure: Option<String> = None;
         for (_, atoms) in contexts {
             let mass: f64 = atoms.iter().map(|b| b.mass).sum();
             let points: Vec<Vec<f64>> = atoms.iter().map(vector).collect();
@@ -790,6 +796,12 @@ impl JointKernel<'_> {
                 };
                 log_likelihood += term;
                 if !log_likelihood.is_finite() {
+                    if first_failure.is_none() {
+                        first_failure = Some(format!(
+                            "axis {} reported {y} against predicted mean {mu} sd {sd} ({} atoms)",
+                            axes[i], atoms.len()
+                        ));
+                    }
                     break;
                 }
                 let gain: Vec<f64> = if sd == 0.0 {
@@ -831,7 +843,10 @@ impl JointKernel<'_> {
             .map(|c| c.4)
             .fold(f64::NEG_INFINITY, f64::max);
         if !top.is_finite() {
-            return Err(unsupported());
+            return Err(unsupported_at(format!(
+                "no context supports the visible receipt; first: {}",
+                first_failure.as_deref().unwrap_or("no positive-mass context")
+            )));
         }
         let mut branches = Vec::new();
         let mut relative = 0.0_f64;
@@ -864,7 +879,7 @@ impl JointKernel<'_> {
         }
         let evidence_log = top + relative.ln();
         if branches.is_empty() || !(relative > 0.0) || !evidence_log.is_finite() {
-            return Err(unsupported());
+            return Err(unsupported_at(format!("visible receipt evidence {evidence_log} on {} atoms", branches.len())));
         }
         let mut measure = JointBranchMeasure::new(self.law.maximum_branches).at_stage("visible", posterior.time);
         for branch in branches {

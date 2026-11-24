@@ -5421,7 +5421,7 @@ impl Model {
                     }
                     posterior.branches = branches;
                     if !reset_payload.is_empty() && posterior.branches.is_empty() {
-                        return Err(qvi::OUTSIDE_SUPPORT.into());
+                        return Err(format!("{}: belief_qvi:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
                     }
                     transition.log_likelihood += normalize_joint(posterior)?.ln();
                 }
@@ -6986,7 +6986,7 @@ impl JointKernel<'_> {
             return Err("joint selected action clock mismatch".into());
         }
         if !self.supports_action(state, id)? {
-            return Err(qvi::OUTSIDE_SUPPORT.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
         }
         let known = &self.model.modes[state.known_mode];
         if known.flows.iter().any(|flow| flow.id == id) {
@@ -7093,7 +7093,7 @@ impl JointKernel<'_> {
                     .any(|f| f.id == flow)
             })
         {
-            return Err(qvi::OUTSIDE_SUPPORT.into());
+            return Err(format!("{}: belief_qvi:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
         }
         let dt = remaining.min(review);
         if state.time + dt <= state.time {
@@ -7196,6 +7196,204 @@ impl JointKernel<'_> {
         let step = self.adaptive_step(state, flow)?;
         self.propagation_mesh_with(state.time, state.time + dt, dt, step)
     }
+    /// Moment-preserving compression of the cubature atoms of each context.
+    ///
+    /// A context is the atoms that agree on everything except their
+    /// diffusing coordinates and accrued wealth (execution, hidden mode,
+    /// pending and unnotified events, theta); different contexts are never
+    /// merged. Repeated cubature multiplies a context's atoms by 2k each
+    /// step; a capacity projection would then keep an arbitrary subset and
+    /// understate the predictive spread. A context with more atoms than its
+    /// sigma set is replaced by points with the same mean and covariance of
+    /// its diffusing coordinates and wealth: symmetric pairs along the
+    /// Cholesky columns of the unbounded block, and for a bounded
+    /// coordinate uncorrelated with the rest the two-point pair inside its
+    /// support of `bounded_pair`. A context where neither applies keeps its
+    /// atoms. Closing the law at two moments is an approximation without a
+    /// certified error (the propagation already reports it Unknown).
+    fn compress_context_atoms(&self, atoms: Vec<JointBranch>, flow: &str) -> Result<Vec<JointBranch>> {
+        if atoms.iter().any(|b| b.covariance.is_some() || b.path_risk.is_some()) {
+            return Ok(atoms);
+        }
+        let prefix = self.model.hidden_states.saturating_sub(1);
+        let supports = self.bounded_supports(flow)?;
+        let mut diffusing = std::collections::BTreeSet::new();
+        for branch in &atoms {
+            let f = self.model.joint_flow(&branch.state, flow)?;
+            for (axis, field) in f.variance.iter().enumerate() {
+                if !(field.coefficients.iter().all(|c| *c == 0.0) && field.nonlinear.is_empty() && field.intercept == 0.0) {
+                    diffusing.insert(axis);
+                }
+            }
+            for factor in &f.factors {
+                for (axis, loading) in factor.loadings.iter().enumerate() {
+                    if *loading != 0.0 {
+                        diffusing.insert(axis);
+                    }
+                }
+            }
+        }
+        if diffusing.iter().any(|&axis| axis < prefix) {
+            return Ok(atoms);
+        }
+        let axes: Vec<usize> = diffusing.into_iter().collect();
+        let k = axes.len() + 1;
+        let mut contexts: std::collections::BTreeMap<Vec<u8>, Vec<JointBranch>> = std::collections::BTreeMap::new();
+        for branch in atoms {
+            if branch.mass == 0.0 {
+                continue;
+            }
+            let mut key = branch.clone();
+            key.mass = 0.0;
+            for &axis in &axes {
+                key.state.coordinates[axis] = 0.0;
+            }
+            key.accrued_wealth = 0.0;
+            key.accrued_wealth_bounds = qvi::cell_enclosure::Interval::point(0.0);
+            let key = serde_json::to_vec(&key).map_err(|e| e.to_string())?;
+            contexts.entry(key).or_default().push(branch);
+        }
+        let mut out = Vec::new();
+        for (_, group) in contexts {
+            if group.len() <= 2 * k {
+                out.extend(group);
+                continue;
+            }
+            let mass: f64 = group.iter().map(|b| b.mass).sum();
+            let point = |b: &JointBranch| -> Vec<f64> {
+                axes.iter().map(|&a| b.state.coordinates[a]).chain(std::iter::once(b.accrued_wealth)).collect()
+            };
+            let mut mean = vec![0.0; k];
+            for b in &group {
+                for (m, x) in mean.iter_mut().zip(point(b)) {
+                    *m += b.mass / mass * x;
+                }
+            }
+            let mut cov = vec![0.0; k * k];
+            for b in &group {
+                let x = point(b);
+                let w = b.mass / mass;
+                for i in 0..k {
+                    for j in 0..k {
+                        cov[i * k + j] += w * (x[i] - mean[i]) * (x[j] - mean[j]);
+                    }
+                }
+            }
+            // A bounded coordinate is handled alone, if uncorrelated.
+            let bounded: Vec<(usize, f64, f64)> = axes.iter().enumerate().filter_map(|(slot, &axis)| {
+                supports.as_ref().and_then(|list| list.iter().find(|(a, _, _)| *a == axis)).map(|&(_, lo, hi)| (slot, lo, hi))
+            }).collect();
+            let scale = |i: usize| cov[i * k + i].abs().max(1e-300);
+            let separable = bounded.iter().all(|&(b, _, _)| {
+                (0..k).all(|j| j == b || cov[b * k + j].abs() <= 1e-9 * (scale(b) * scale(j)).sqrt())
+            });
+            if supports.is_none() && !bounded.is_empty() || !separable {
+                out.extend(group);
+                continue;
+            }
+            let free: Vec<usize> = (0..k).filter(|i| !bounded.iter().any(|(b, _, _)| b == i)).collect();
+            // Cholesky of the free block, skipping null pivots.
+            let f = free.len();
+            let mut l = vec![0.0; f * f];
+            let mut columns = Vec::new();
+            for c in 0..f {
+                let mut d = cov[free[c] * k + free[c]];
+                for t in 0..c {
+                    d -= l[c * f + t] * l[c * f + t];
+                }
+                let tolerance = 1e-12 * scale(free[c]);
+                if d <= tolerance {
+                    continue;
+                }
+                let root = d.sqrt();
+                l[c * f + c] = root;
+                for r in c + 1..f {
+                    let mut v = cov[free[r] * k + free[c]];
+                    for t in 0..c {
+                        v -= l[r * f + t] * l[c * f + t];
+                    }
+                    l[r * f + c] = v / root;
+                }
+                columns.push(c);
+            }
+            let directions = columns.len() + bounded.iter().filter(|(b, _, _)| cov[b * k + b] > 0.0).count();
+            if directions == 0 {
+                let mut base = group[0].clone();
+                base.mass = mass;
+                for (slot, &axis) in axes.iter().enumerate() {
+                    base.state.coordinates[axis] = mean[slot];
+                }
+                base.accrued_wealth = mean[k - 1];
+                out.push(base);
+                continue;
+            }
+            let r = directions as f64;
+            let template = group[0].clone();
+            let bounds = group.iter().fold(None::<qvi::cell_enclosure::Interval>, |acc, b| {
+                Some(match acc {
+                    None => b.accrued_wealth_bounds,
+                    Some(a) => qvi::cell_enclosure::Interval { lower: a.lower.min(b.accrued_wealth_bounds.lower), upper: a.upper.max(b.accrued_wealth_bounds.upper) },
+                })
+            }).unwrap_or(template.accrued_wealth_bounds);
+            let make = |x: &[f64], weight: f64| -> Result<JointBranch> {
+                let mut b = template.clone();
+                b.mass = positive_product(mass, weight)?;
+                for (slot, &axis) in axes.iter().enumerate() {
+                    b.state.coordinates[axis] = x[slot];
+                }
+                b.accrued_wealth = x[k - 1];
+                b.accrued_wealth_bounds = bounds;
+                Ok(b)
+            };
+            let mut points = Vec::new();
+            for &c in &columns {
+                for sign in [-1.0, 1.0] {
+                    let mut x = mean.clone();
+                    for (row, &slot) in free.iter().enumerate() {
+                        x[slot] += sign * r.sqrt() * l[row * f + c];
+                    }
+                    points.push((x, 1.0 / (2.0 * r)));
+                }
+            }
+            let mut feasible = true;
+            for &(b, lo, hi) in &bounded {
+                let v = cov[b * k + b];
+                if v <= 0.0 {
+                    continue;
+                }
+                let step = (r * v).sqrt();
+                let m = mean[b];
+                let (low, high) = if m - step >= lo && m + step <= hi {
+                    (step, step)
+                } else {
+                    let room_low = (m - lo) * (1.0 - 1e-12);
+                    let room_high = (hi - m) * (1.0 - 1e-12);
+                    if !(room_low > 0.0 && room_high > 0.0) || room_low * room_high < step * step {
+                        feasible = false;
+                        break;
+                    }
+                    let low = step.clamp(step * step / room_high, room_low);
+                    (low, step * step / low)
+                };
+                let total = low + high;
+                let mut a = mean.clone();
+                a[b] = m - low;
+                points.push((a, high / total / r));
+                let mut c = mean.clone();
+                c[b] = m + high;
+                points.push((c, low / total / r));
+            }
+            if !feasible {
+                out.extend(group);
+                continue;
+            }
+            for (x, w) in points {
+                out.push(make(&x, w)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Upper bound of the total jump hazard of `state` over a step without
     /// an event: on such a path Hawkes memory only decays, command and
     /// receipt rates are constant, and a coordinate with a bounded diffusion
@@ -7914,6 +8112,8 @@ impl JointKernel<'_> {
                         .is_some_and(|c| axes.iter().any(|&axis| c.variance(axis) > 0.0))
                 }));
         let mut predictive = Vec::new();
+        // Pure propagation atoms, compressed per context before placement.
+        let mut latent: Vec<JointBranch> = Vec::new();
         let mut scored: Vec<(JointBranch, Vec<usize>, f64)> = Vec::new();
         let mut accept = |mut branch: JointBranch,
                           scored: &mut Vec<(JointBranch, Vec<usize>, f64)>|
@@ -7941,6 +8141,10 @@ impl JointKernel<'_> {
             }
             if mixed_prediction {
                 predictive.push(branch);
+                return Ok(());
+            }
+            if axes.is_empty() && receipt.is_empty() && dt > 0.0 {
+                latent.push(branch);
                 return Ok(());
             }
             place(branch)
@@ -8127,7 +8331,7 @@ impl JointKernel<'_> {
                             || before_mark <= 0.0
                             || after_mark <= 0.0
                         {
-                            return Err(qvi::OUTSIDE_SUPPORT.into());
+                            return Err(format!("{}: belief_qvi:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
                         }
                         let change = after_mark - before_mark;
                         let marked_delta = inventory as f64 * change * mark.tick_lot_value;
@@ -8154,6 +8358,11 @@ impl JointKernel<'_> {
                     }
                     accept(candidate, &mut scored)?;
                 }
+            }
+        }
+        if !latent.is_empty() {
+            for branch in self.compress_context_atoms(std::mem::take(&mut latent), flow)? {
+                place(branch)?;
             }
         }
         if !predictive.is_empty() {
@@ -8331,7 +8540,7 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
                         || b.state.coordinates[mark.mark_axis] <= 0.0
                 })
             {
-                return Err(qvi::OUTSIDE_SUPPORT.into());
+                return Err(format!("{}: belief_qvi:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
             }
         }
         self.observation.allowed_axes(self.model)?;
