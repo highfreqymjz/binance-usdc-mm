@@ -27,7 +27,7 @@
 | `maximum_level_share`（50%） | 真实市场冲击与风险约束 | 数量域 | 待实现 |
 | `minimum/maximum_review_seconds`（0.25/1 s） | 复核时刻作为优化变量；由信息有效期和计算时限确定搜索域 | QVI 动作 | 待实现 |
 | `drift_bound_ticks_per_second`（1） | 拟合的价格过程与有依据的模型域 | 边界误差 | 待实现 |
-| `hypotheses`、`regime_rates`、`z` | 拟合的统计误差；市场状态只能经时间外预测改善后加入 | 联合后验 | 统计误差部分已由拟合给出 |
+| `hypotheses`、`regime_rates`、`z` | 拟合的统计误差；市场状态只能经时间外预测改善后加入 | 联合后验 | 统计误差部分已由拟合给出；`regime_rates` 在首次构建与重建时都在 mandate 上界内由窗口数据极大似然估计，训练段与留出段都改善才采用 |
 | `maximum_branches`（256）、`maximum_pending`、`maximum_observations`、`materialized_*`、`maximum_states`、`maximum_actions`、`maximum_outcomes`、`maximum_depth`、`propagation.maximum_step` | 计算资源预算（内存、延迟、积压），按价值驱动精化 | 后验、FSP、QVI | 部分实现：`maximum_states`（求解与目录容量）由生命周期按进程 cgroup 内存余量 /2 / 实测每状态字节推出，替换 mandate 值；动作结果按概率降序精化；已编译行按 `materialized_states` 预算淘汰；一次决策的重试共享最短复核时限。分支、观测、动作、深度上限仍为 mandate 值 |
 
 每一项实现时都要写明：真实来源、样本身份、实际消费者、未识别时的行为。

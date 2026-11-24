@@ -1078,11 +1078,14 @@ fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generati
     {
         return Err("evidence window was collected under other features".into());
     }
-    // A rebuild of a misfit model estimates
-    // the regime rates from the window,
-    // inside the mandate's bounds, starting
-    // at the installed ones. A first model
-    // uses the mandate's rates as declared.
+    // The regime rates are estimated from the window inside the mandate's
+    // bounds (its rates are the permitted support and upper bounds), and
+    // adopted only where they improve the training and the held-out part:
+    // a first model starts the estimate at those bounds, a rebuild of a
+    // misfit model at the installed rates.
+    if !upgrade && g.regime_rate_bounds.is_empty() && !g.regime_rates.is_empty() {
+        g.regime_rate_bounds = g.regime_rates.clone();
+    }
     if upgrade {
         let artifact = state.continuous.as_ref()
             .ok_or("a model rebuild requires an installed model")?;
