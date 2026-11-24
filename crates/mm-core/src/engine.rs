@@ -118,27 +118,42 @@ pub struct AccountHealth {
     pub book_epoch: u64,
     pub book_sequence: u64,
 }
-/// The exact Core margin predicate evaluated against one marked account
-/// snapshot. The part already allocated to the held position may be reused
-/// in the total requirement.
+/// The Core margin predicate against one marked account snapshot. The
+/// venue funds an increase of the position from the account's free margin
+/// (Binance `availableBalance`, already net of the open orders' margin);
+/// what the held position has allocated (an isolated wallet) is the
+/// position's own and is never treated as reusable for new exposure: a
+/// theoretical requirement of the held quantity is not an amount the venue
+/// would release. So every reachable quantity beyond the held one must have
+/// its whole requirement covered by free margin, and the requirement of the
+/// whole reachable quantity must stay within equity.
 pub(crate) struct AccountMargin {
     equity: i128,
     free_margin: i128,
-    existing_margin: i128,
+    held_atoms: i64,
 }
 
 impl AccountMargin {
-    fn at_position(contract: &Contract, health: &AccountHealth, notional: i128) -> Result<Self> {
-        Ok(Self {
+    fn at_position(health: &AccountHealth, held_atoms: i64) -> Self {
+        Self {
             equity: health.equity,
             free_margin: health.free_margin,
-            existing_margin: contract.required_margin(notional)?,
-        })
+            held_atoms: held_atoms.saturating_abs(),
+        }
     }
 
-    pub(crate) fn check(&self, contract: &Contract, notional: i128) -> Result<()> {
-        let margin = contract.required_margin(notional)?;
-        if margin > self.equity || margin.saturating_sub(self.existing_margin) > self.free_margin {
+    /// `reachable_atoms`: the largest absolute position any execution
+    /// prefix reaches, at `price` (the most expensive open price).
+    pub(crate) fn check(&self, contract: &Contract, price: i64, reachable_atoms: i64) -> Result<()> {
+        let reachable = reachable_atoms.saturating_abs();
+        let margin = contract.required_margin(contract.notional(price, reachable)?)?;
+        let added = reachable.saturating_sub(self.held_atoms);
+        let added_margin = if added == 0 {
+            0
+        } else {
+            contract.required_margin(contract.notional(price, added)?)?
+        };
+        if margin > self.equity || added_margin > self.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
         Ok(())
@@ -2064,10 +2079,7 @@ impl State {
             return Ok(None);
         }
         let health = self.marked(self.reconciled(now)?)?;
-        let contract = &self.config.contract;
-        let position = self.ledger.position.checked_abs().ok_or("position overflow")?;
-        let notional = contract.notional(health.mark_price, position)?;
-        let margin = AccountMargin::at_position(contract, &health, notional)?;
+        let margin = AccountMargin::at_position(&health, self.ledger.position);
         let worst_price = self.orders.values()
             .filter(|order| !order.order.terminal)
             .map(|order| order.price)
@@ -2085,7 +2097,6 @@ impl State {
             .ok_or("exposure overflow")?
             .max(high.checked_abs().ok_or("exposure overflow")?);
         let price = active.map(|o| o.price).fold(h.mark_price, i64::max);
-        let notional = self.config.contract.notional(price, quantity)?;
         let position_notional = self.config.contract.notional(
             h.mark_price,
             self.ledger
@@ -2093,8 +2104,8 @@ impl State {
                 .checked_abs()
                 .ok_or("position overflow")?,
         )?;
-        AccountMargin::at_position(&self.config.contract, &h, position_notional)?
-            .check(&self.config.contract, notional)?;
+        AccountMargin::at_position(&h, self.ledger.position)
+            .check(&self.config.contract, price, quantity)?;
         let (own, needed) = self.position_margin(&h, position_notional)?;
         if own < needed {
             return Err("position equity below its margin requirement".into());
