@@ -2139,7 +2139,9 @@ impl Artifact {
             .iter()
             .enumerate()
             .filter_map(|(i, feature)| {
-                matches!(feature, Feature::MarkPrice | Feature::BestBid | Feature::BestAsk)
+                // The official mark is computed by the venue to finer than a
+                // tick; only the book's best prices lie on the tick grid.
+                matches!(feature, Feature::BestBid | Feature::BestAsk)
                     .then_some(offset + i)
             })
             .collect();

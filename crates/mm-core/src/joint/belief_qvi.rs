@@ -2045,6 +2045,44 @@ pub struct JointLawCache {
         std::sync::OnceLock<std::collections::BTreeSet<(String, Option<SweepQuantity>)>>,
     /// Whether `catalog` equals the execution catalog's own modes at `lot`.
     catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
+    /// Per flow: the bounded diffusing axes and their supports, when every
+    /// mode's variance field on the axis is the same function of that axis
+    /// alone (computed once, not on the propagation's hot path).
+    bounded_supports:
+        std::sync::Mutex<std::collections::BTreeMap<String, Option<Vec<(usize, f64, f64)>>>>,
+    /// (model address, whether any flow of the model can diffuse).
+    potential_diffusion: std::sync::OnceLock<(usize, bool)>,
+}
+impl JointLaw {
+    /// Whether some flow of `model` has a non-constant-zero variance or a
+    /// loaded common factor: an immutable property of the installed model.
+    pub(super) fn has_potential_diffusion(&self, model: &Model) -> bool {
+        let address = model as *const Model as usize;
+        if let Some(&(cached, value)) = self.cache.potential_diffusion.get()
+            && cached == address
+        {
+            return value;
+        }
+        let dim = model.dimension;
+        let constant = |field: &Affine| {
+            (field.coefficients.len() == dim
+                && field.coefficients.iter().all(|c| *c == 0.0)
+                && field.nonlinear.is_empty())
+            .then_some(field.intercept)
+        };
+        let value = model.modes.iter().flat_map(|m| &m.flows).any(|f| {
+            f.variance.iter().any(|v| constant(v) != Some(0.0))
+                || f.factors.iter().any(|factor| match constant(&factor.variance) {
+                    Some(0.0) => false,
+                    Some(v) if v > 0.0 => {
+                        factor.loadings.len() != dim || factor.loadings.iter().any(|l| *l != 0.0)
+                    }
+                    _ => true,
+                })
+        });
+        let _ = self.cache.potential_diffusion.set((address, value));
+        value
+    }
 }
 /// A compact secondary index. Entries retain wire ordinals for persisted
 /// notifications and preserve each source's original joint row order.
@@ -4401,6 +4439,16 @@ fn bounded_pair(
     let total = low + high;
     Ok(Some(((low, mass * high / total), (high, mass * low / total))))
 }
+/// Whether `field` reads coordinate `axis` only (constant, linear and
+/// product terms in it), so its support does not depend on other state.
+fn single_axis(field: &Affine, axis: usize) -> bool {
+    field.coefficients.iter().enumerate().all(|(j, c)| j == axis || *c == 0.0)
+        && field.nonlinear.iter().all(|term| match term {
+            Nonlinear::Product { left, right } => single_axis(left, axis) && single_axis(right, axis),
+            _ => false,
+        })
+}
+
 /// The ends of the support {v >= 0} of a one-axis variance field `v`
 /// around `coordinates[axis]`, if both are finite (a bounded diffusion);
 /// None for a field without an end within 2^40 of the coordinate.
@@ -5911,8 +5959,9 @@ pub struct JointObservationMap {
     pub clock_axes: Vec<usize>,
     pub direct_axes: Vec<usize>,
     /// Direct axes whose received value is an integer number of price
-    /// ticks (official mark, best bid and ask): the venue reports the tick
-    /// cell, not a point of the latent continuous coordinate.
+    /// ticks (best bid and ask): the venue reports the tick cell of the
+    /// latent continuous coordinate, not a point of it. The official mark
+    /// is computed finer than a tick and is an exact observation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tick_axes: Vec<usize>,
     pub order_relative_axes: Vec<(usize, i8, usize)>,
@@ -7086,8 +7135,10 @@ impl JointKernel<'_> {
         }
         if escaped > 0.0 {
             // The retained rows are the projection of the first-arrival law
-            // on the represented states; the omitted mass is its L1 error.
-            // No value range is proved for it, so the local error is Unknown.
+            // on the represented states. Renormalizing after omitting mass
+            // e is at total variation e, hence at L1 distance 2e, from the
+            // complete law; the field is an L1 bound. No value range is
+            // proved for the omitted mass, so the local error is Unknown.
             for outcome in &mut outcomes {
                 outcome.probability /= total;
             }
@@ -7095,7 +7146,7 @@ impl JointKernel<'_> {
                 id: flow.into(),
                 outcomes,
                 local_error: None,
-                first_arrival_numerical_error: Some(escaped),
+                first_arrival_numerical_error: Some(2.0 * escaped),
             });
         }
         // The mesh remains the production transition. An unsupported or
@@ -7126,7 +7177,14 @@ impl JointKernel<'_> {
         flow: &str,
         dt: f64,
     ) -> Result<(Vec<(String, JointPosterior)>, f64)> {
-        let mesh = self.first_arrival_mesh(state, flow, dt)?;
+        // The outcome grid is the released mesh; positivity is kept by the
+        // adaptive substeps inside each of its steps.
+        let mesh = self.propagation_mesh_with(
+            state.time,
+            state.time + dt,
+            dt,
+            self.propagation.maximum_step,
+        )?;
         let mut escaped = 0.0;
         let outcomes = self.wait_action_raw_on_mesh(state, flow, dt, &mut escaped, &mesh)?;
         Ok((outcomes, escaped))
@@ -7146,6 +7204,7 @@ impl JointKernel<'_> {
     /// start with each bounded coordinate at the worse end of its support
     /// (the queue-reactive baseline is monotone in it).
     pub(super) fn hazard_envelope(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
+        let cached = self.bounded_supports(flow)?;
         let n = self.model.dimension;
         let prefix = self.model.hidden_states.saturating_sub(1);
         let mut top = 0.0_f64;
@@ -7156,8 +7215,11 @@ impl JointKernel<'_> {
             let f = self.model.joint_flow(&branch.state, flow)?;
             let mut corners: Vec<Vec<f64>> = vec![branch.state.coordinates.clone()];
             for axis in prefix..n {
-                if let Some((low, high)) =
-                    support_ends(&f.variance[axis], &branch.state.coordinates, axis)?
+                let found = match &cached {
+                    Some(list) => list.iter().find(|(a, _, _)| *a == axis).map(|&(_, l, h)| (l, h)),
+                    None => support_ends(&f.variance[axis], &branch.state.coordinates, axis)?,
+                };
+                if let Some((low, high)) = found
                 {
                     corners = corners
                         .into_iter()
@@ -7185,6 +7247,43 @@ impl JointKernel<'_> {
         Ok(top)
     }
 
+    /// The bounded diffusing axes of `flow` with their supports, computed
+    /// once per law: None when some mode's variance field on such an axis
+    /// is not one common function of that axis alone (callers then search
+    /// each state's own field).
+    fn bounded_supports(&self, flow: &str) -> Result<Option<Vec<(usize, f64, f64)>>> {
+        if let Some(found) = self.law.cache.bounded_supports.lock().map_err(|_| "support cache poisoned")?.get(flow) {
+            return Ok(found.clone());
+        }
+        let n = self.model.dimension;
+        let prefix = self.model.hidden_states.saturating_sub(1);
+        let flows: Vec<&FlowSpec> = self.model.modes.iter().flat_map(|m| &m.flows).filter(|f| f.id == flow).collect();
+        let mut supports = Some(Vec::new());
+        if let Some(first) = flows.first() {
+            for axis in prefix..n {
+                let field = &first.variance[axis];
+                if field.nonlinear.is_empty() {
+                    continue;
+                }
+                let key = serde_json::to_vec(field).map_err(|e| e.to_string())?;
+                let common = single_axis(field, axis)
+                    && flows.iter().all(|f| serde_json::to_vec(&f.variance[axis]).is_ok_and(|other| other == key));
+                if !common {
+                    supports = None;
+                    break;
+                }
+                let origin = vec![0.0; n];
+                if let Some((low, high)) = support_ends(field, &origin, axis)? {
+                    if let Some(list) = supports.as_mut() {
+                        list.push((axis, low, high));
+                    }
+                }
+            }
+        }
+        self.law.cache.bounded_supports.lock().map_err(|_| "support cache poisoned")?.insert(flow.to_owned(), supports.clone());
+        Ok(supports)
+    }
+
     /// The step bound of the propagation from `state`: the released maximum
     /// step, shortened so that the hazard envelope times the step is at
     /// most one half (the positivity of every point row). Filter and
@@ -7204,6 +7303,7 @@ impl JointKernel<'_> {
     /// `bounded_pair` exists while k h v(x) ≤ (x − low)(high − x)
     /// (Bhatia–Davis). For σ²(1 − x²) on [−1, 1] this is h ≤ 1 / (k σ²).
     fn diffusion_step_bound(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
+        let cached = self.bounded_supports(flow)?;
         let n = self.model.dimension;
         let prefix = self.model.hidden_states.saturating_sub(1);
         let mut bound = f64::INFINITY;
@@ -7228,7 +7328,11 @@ impl JointKernel<'_> {
                 continue;
             }
             for axis in prefix..n {
-                let Some((low, high)) = support_ends(&f.variance[axis], x, axis)? else {
+                let found = match &cached {
+                    Some(list) => list.iter().find(|(a, _, _)| *a == axis).map(|&(_, l, h)| (l, h)),
+                    None => support_ends(&f.variance[axis], x, axis)?,
+                };
+                let Some((low, high)) = found else {
                     continue;
                 };
                 let variance = f.variance[axis].at(x)?;
@@ -7341,6 +7445,17 @@ impl JointKernel<'_> {
         let mut survival_mass = 1.0;
         let mut elapsed = 0.0;
         let mut outcomes = Vec::new();
+        let mut substeps = 0usize;
+        // The released mesh is the grid of arrival outcomes: an observable
+        // first arrival inside a grid step is the outcome at its end, as
+        // before. Inside each grid step the silent path (silence and every
+        // unobserved hidden transition) advances by adaptive substeps,
+        // whose bound is recomputed from the surviving posterior after
+        // each one: a hidden activation or fill can raise the hazard
+        // without any message. The step's observable arrival mass is what
+        // survival lost minus what the projection omitted, shared among the
+        // labels in proportion to their rates at the step's end, so it is
+        // nonnegative and conserves probability at any substep size.
         for step in mesh.iter().copied() {
             if !step.is_finite() || step <= 0.0 || elapsed >= dt {
                 return Err("invalid frozen first-arrival mesh".into());
@@ -7358,61 +7473,89 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            // The continuous step is projected onto at most
-            // `maximum_branches` atoms as well; its omitted mass joins the
-            // row's L1 error, and the represented endpoint is renormalized.
-            let mut diffused = qvi::cell_enclosure::Interval::point(0.0);
-            let (mut endpoint, _) =
-                self.latent_endpoint(&survivor, flow, next_time, step, Some(&mut diffused))?;
-            if diffused.upper > 0.0 {
-                if !diffused.upper.is_finite() || diffused.upper >= 1.0 {
-                    return Err(format!("{}: first-arrival diffusion lost its support", qvi::COMPUTE_DEADLINE).into());
+            let step_start_survival = survival_mass;
+            let mut step_escaped = 0.0;
+            let grid_start = survivor.time;
+            let grid = next_time - grid_start;
+            let mut inner = 0.0;
+            while inner < grid {
+                substeps += 1;
+                if substeps > self.propagation.maximum_steps {
+                    return Err(format!(
+                        "{}: first-arrival substeps exceed the released step count",
+                        qvi::COMPUTE_DEADLINE
+                    )
+                    .into());
                 }
-                normalize_joint(&mut endpoint)?;
-                *escaped_mass += diffused.upper * survival_mass;
-                survival_mass = positive_product(survival_mass, 1.0 - diffused.upper)?;
+                let bound = self.adaptive_step(&survivor, flow)?;
+                let (sub, inner_next) = self.mesh_step(grid_start, next_time, grid, inner, bound)?;
+                let sub_end = if inner_next == grid { next_time } else { grid_start + inner_next };
+                // The continuous step is projected onto at most
+                // `maximum_branches` atoms; its omitted mass joins the
+                // row's projection error, and the endpoint is renormalized.
+                let mut diffused = qvi::cell_enclosure::Interval::point(0.0);
+                let (mut endpoint, _) =
+                    self.latent_endpoint(&survivor, flow, sub_end, sub, Some(&mut diffused))?;
+                if diffused.upper > 0.0 {
+                    if !diffused.upper.is_finite() || diffused.upper >= 1.0 {
+                        return Err(format!("{}: first-arrival diffusion lost its support", qvi::COMPUTE_DEADLINE).into());
+                    }
+                    normalize_joint(&mut endpoint)?;
+                    step_escaped += diffused.upper * survival_mass;
+                    survival_mass = positive_product(survival_mass, 1.0 - diffused.upper)?;
+                }
+                // The silent submeasure is projected onto at most
+                // `maximum_branches` states (FSP): mass that would enter a
+                // further state is not renormalized into the rest.
+                let (mut silent, escaped) = self.model.bounded_joint_point_step(
+                    self.law,
+                    &endpoint,
+                    flow,
+                    sub,
+                    endpoint.time,
+                    true,
+                )?;
+                if !escaped.upper.is_finite() || escaped.lower < 0.0 {
+                    return Err("first-arrival projection mass is invalid".into());
+                }
+                let silent_mass = normalize_joint(&mut silent)?;
+                if !silent_mass.is_finite() || silent_mass < 0.0 || silent_mass + escaped.upper > 1.0 + 1e-9 {
+                    return Err("first-arrival split does not conserve probability".into());
+                }
+                step_escaped += escaped.upper * survival_mass;
+                survival_mass = positive_product(survival_mass, silent_mass)?;
+                self.model.validate_joint(self.law, &silent)?;
+                survivor = silent;
+                inner = inner_next;
             }
-            // The silent submeasure is projected onto at most
-            // `maximum_branches` states (FSP): mass that would enter a
-            // further state is not renormalized into the rest; it is the
-            // row's L1 projection error.
-            let (mut silent, escaped) = self.model.bounded_joint_point_step(
-                self.law,
-                &endpoint,
-                flow,
-                step,
-                endpoint.time,
-                true,
-            )?;
-            let mut emissions = self.predicted_emissions(&endpoint, flow, Some(step))?;
-            let emitted_mass: f64 = emissions
-                .iter()
-                .flat_map(|(_, branches)| branches)
-                .map(|branch| branch.mass * step)
-                .sum();
-            let silent_mass = normalize_joint(&mut silent)?;
-            if !emitted_mass.is_finite()
-                || emitted_mass < 0.0
-                || !escaped.upper.is_finite()
-                || escaped.lower < 0.0
-                || (silent_mass + emitted_mass + escaped.upper - 1.0).abs() > 1e-9
-            {
+            *escaped_mass += step_escaped;
+            let arrival = step_start_survival - survival_mass - step_escaped;
+            if !arrival.is_finite() || arrival < -1e-12 {
                 return Err("first-arrival split does not conserve probability".into());
             }
-            *escaped_mass += escaped.upper * survival_mass;
-            for (_, branches) in &mut emissions {
-                for branch in branches {
-                    branch.mass =
-                        positive_product(branch.mass, positive_product(step, survival_mass)?)?;
+            if arrival > 0.0 {
+                let mut emissions = self.predicted_emissions(&survivor, flow, Some(step))?;
+                let rates: f64 = emissions
+                    .iter()
+                    .flat_map(|(_, branches)| branches)
+                    .map(|branch| branch.mass)
+                    .sum();
+                if !rates.is_finite() || rates <= 0.0 {
+                    if arrival > 1e-12 {
+                        return Err("first-arrival mass has no observable label at the step's end".into());
+                    }
+                } else {
+                    for (_, branches) in &mut emissions {
+                        for branch in branches {
+                            branch.mass = positive_product(branch.mass, arrival / rates)?;
+                        }
+                    }
+                    outcomes.extend(self.project_first_arrival(&survivor, flow, emissions)?);
                 }
             }
-            outcomes.extend(self.project_first_arrival(&endpoint, flow, emissions)?);
             if outcomes.len() > self.law.maximum_observations {
                 return Err(format!("{}: belief_qvi:{}", qvi::COMPUTE_DEADLINE, line!()).into());
             }
-            survival_mass = positive_product(survival_mass, silent_mass)?;
-            self.model.validate_joint(self.law, &silent)?;
-            survivor = silent;
             elapsed = next_elapsed;
         }
         if elapsed != dt || survivor.time != end {
