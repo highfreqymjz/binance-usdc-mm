@@ -44,8 +44,12 @@
         "reduce_only_limit": false,
         "reduce_only_market": false
       },
-      "initial_margin_numerator": 1,
-      "initial_margin_denominator": 10,
+      "account_policy": {
+        "leverage": 5,
+        "margin_mode": "isolated",
+        "position_mode": "one_way",
+        "auto_add_margin": false
+      },
       "maintenance": [
         {
           "floor": 0,
@@ -101,8 +105,12 @@
         "reduce_only_limit": false,
         "reduce_only_market": false
       },
-      "initial_margin_numerator": 1,
-      "initial_margin_denominator": 10,
+      "account_policy": {
+        "leverage": 5,
+        "margin_mode": "isolated",
+        "position_mode": "one_way",
+        "auto_add_margin": false
+      },
       "maintenance": [
         {
           "floor": 0,

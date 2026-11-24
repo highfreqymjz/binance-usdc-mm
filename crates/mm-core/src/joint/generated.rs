@@ -140,11 +140,11 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
     if let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? {
         let per_lot = contract.notional(price, lot)?;
         // Lots C_base can margin: notional ≤ C_base / initial-margin rate.
+        let (numerator, denominator) = contract.initial_margin_rate();
         let marginable = base
-            .checked_mul(contract.initial_margin_denominator)
+            .checked_mul(denominator)
             .ok_or("sizing overflow")?
-            / contract
-                .initial_margin_numerator
+            / numerator
                 .checked_mul(per_lot)
                 .filter(|d| *d > 0)
                 .ok_or("invalid initial margin or notional")?;
