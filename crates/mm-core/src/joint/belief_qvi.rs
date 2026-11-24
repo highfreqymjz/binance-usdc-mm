@@ -14,6 +14,8 @@ mod slot_growth;
 use delivery_evidence::{DeliveryPacket, PublicOwner};
 pub mod enclosure;
 mod evolution;
+mod event_reference;
+pub use event_reference::{PhysicalEventAddress, PhysicalEventReference};
 mod first_arrival;
 pub use first_arrival::{
     CoordinateBarrier, FirstHitClock, MarkedBoundaryEvidence, MarkedPacketDensity,
@@ -1948,6 +1950,9 @@ pub const SWEEP_MASS_ENVELOPE: f64 = 1e-12;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointLaw {
+    /// Persist pending deliveries by source state and physical event label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structural_event_references: bool,
     /// Maximum absolute error of one sweep memory increment, per basis (1/s).
     pub maximum_sweep_jump_error: f64,
     pub sweep_marks: Vec<super::hawkes::MarkLaw>,
@@ -2000,12 +2005,71 @@ pub struct JointLaw {
 pub struct JointLawCache {
     /// Address of the model this law instance was fully validated against.
     validated: std::sync::OnceLock<usize>,
+    /// Look up the rows of one validated execution state.
+    rows: std::sync::OnceLock<JointRowIndex>,
     /// Anonymous public labels in the immutable receipt contract.
     anonymous_public_labels:
         std::sync::OnceLock<std::collections::BTreeSet<(String, Option<SweepQuantity>)>>,
     /// Whether `catalog` equals the execution catalog's own modes at `lot`.
     catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
 }
+/// A compact secondary index. Entries retain wire ordinals for persisted
+/// notifications and preserve each source's original joint row order.
+#[derive(Debug)]
+struct RowIndex<K>(Vec<(K, usize)>);
+
+impl<K: Copy + Ord> RowIndex<K> {
+    fn from_keys(keys: impl Iterator<Item = K>) -> Self {
+        let mut entries = keys.enumerate().map(|(i, key)| (key, i)).collect::<Vec<_>>();
+        entries.sort_unstable();
+        Self(entries)
+    }
+
+    fn get(&self, key: K) -> &[(K, usize)] {
+        let start = self.0.partition_point(|&(entry, _)| entry < key);
+        let rows = &self.0[start..];
+        &rows[..rows.partition_point(|&(entry, _)| entry == key)]
+    }
+}
+
+#[derive(Debug)]
+struct JointRowIndex {
+    events: RowIndex<usize>,
+    receipts: RowIndex<usize>,
+    interventions: RowIndex<usize>,
+    activations: RowIndex<usize>,
+    local: RowIndex<usize>,
+    structure: RowIndex<u64>,
+    event_addresses: event_reference::AddressCache,
+}
+
+fn execution_state_hash(
+    inventory: i64,
+    sides: &[(i8, super::parametric::SideState)],
+    commands: &[super::parametric::CatalogCommand],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (inventory, sides, commands).hash(&mut hasher);
+    hasher.finish()
+}
+
+impl JointRowIndex {
+    fn new(law: &JointLaw) -> Self {
+        Self {
+            events: RowIndex::from_keys(law.events.iter().map(|row| row.mode)),
+            receipts: RowIndex::from_keys(law.other_events.iter().map(|row| row.mode)),
+            interventions: RowIndex::from_keys(law.interventions.iter().map(|row| row.mode)),
+            activations: RowIndex::from_keys(law.command_activations.iter().map(|row| row.mode)),
+            local: RowIndex::from_keys(law.local_execution.iter().map(|row| row.mode)),
+            structure: RowIndex::from_keys(law.catalog.iter().map(|row| {
+                execution_state_hash(row.inventory_lots, &row.sides, &row.commands)
+            })),
+            event_addresses: event_reference::AddressCache::new(law),
+        }
+    }
+}
+
 impl Clone for JointLawCache {
     fn clone(&self) -> Self {
         Self::default()
@@ -2152,7 +2216,7 @@ pub struct PendingCommandCompletion {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingNotification {
-    pub event: usize,
+    pub event: PhysicalEventReference,
     pub phase: usize,
     /// Diagnostic physical occurrence time. Delivery uses the current phase,
     /// with age represented by that phase rather than this historical stamp.
@@ -2309,13 +2373,93 @@ pub struct JointTransition {
     pub support_projection: Option<JointSupportProjection>,
 }
 impl JointLaw {
+    pub(crate) fn prepare_row_index(&self) {
+        self.cache.rows.get_or_init(|| JointRowIndex::new(self));
+    }
+
+    fn mode_rows<'a, T>(
+        &'a self,
+        rows: &'a [T],
+        mode: usize,
+        select: fn(&JointRowIndex) -> &RowIndex<usize>,
+        source: fn(&T) -> usize,
+    ) -> impl Iterator<Item = (usize, &'a T)> + 'a {
+        let index = self.cache.rows.get();
+        let cached = index.map(|index| select(index).get(mode));
+        let scan = index.is_none().then_some(0..rows.len());
+        cached.into_iter().flatten().map(|&(_, i)| i).chain(scan.into_iter().flatten())
+            .filter_map(move |i| rows.get(i).filter(|row| source(row) == mode).map(|row| (i, row)))
+    }
+
     /// Physical events whose source mode is `mode`, with their law index.
     pub fn events_of(&self, mode: usize) -> impl Iterator<Item = (usize, &PhysicalEventBinding)> {
-        self.events
-            .iter()
-            .enumerate()
-            .filter(move |(_, binding)| binding.mode == mode)
+        self.mode_rows(&self.events, mode, |rows| &rows.events, |row| row.mode)
     }
+
+    /// Resolve a physical event within its source mode. Labels are unique
+    /// per flow of a validated mode.
+    pub(crate) fn physical_event(
+        &self, mode: usize, flow: &str, label: &str,
+    ) -> Option<(usize, &PhysicalEventBinding)> {
+        self.events_of(mode).find(|(_, row)| row.flow == flow && row.label == label)
+    }
+
+    pub(super) fn receipts_of(&self, mode: usize) -> impl Iterator<Item = &JointOtherBinding> {
+        self.mode_rows(&self.other_events, mode, |rows| &rows.receipts, |row| row.mode)
+            .map(|(_, row)| row)
+    }
+
+    fn intervention_binding(&self, mode: usize, id: &str) -> Option<&JointInterventionBinding> {
+        self.mode_rows(&self.interventions, mode, |rows| &rows.interventions, |row| row.mode)
+            .map(|(_, row)| row)
+            .find(|row| row.action == id)
+    }
+
+    pub(super) fn activations_of(&self, mode: usize) -> impl Iterator<Item = &CommandActivationBinding> {
+        self.mode_rows(&self.command_activations, mode, |rows| &rows.activations, |row| row.mode)
+            .map(|(_, row)| row)
+    }
+
+    pub(super) fn local_execution_of(
+        &self,
+        mode: usize,
+    ) -> impl Iterator<Item = &JointLocalExecutionBinding> {
+        self.mode_rows(&self.local_execution, mode, |rows| &rows.local, |row| row.mode)
+            .map(|(_, row)| row)
+    }
+
+    fn local_binding(
+        &self,
+        mode: usize,
+        command: usize,
+        status: crate::engine::CommandStatus,
+    ) -> Option<&JointLocalExecutionBinding> {
+        self.local_execution_of(mode)
+            .find(|row| row.command == command && row.status == status)
+    }
+
+    /// Look up the exact image of a transport. The hash selects candidates
+    /// only: the retained inventory, order states and command DAG must match.
+    fn transport_destinations<'a>(
+        &'a self,
+        state: &'a super::parametric::CatalogState,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let index = self.cache.rows.get();
+        let cached = index.map(|index| {
+            let key = execution_state_hash(state.inventory_lots, &state.sides, &state.commands);
+            index.structure.get(key)
+        });
+        let scan = index.is_none().then_some(0..self.catalog.len());
+        cached.into_iter().flatten().map(|&(_, i)| i).chain(scan.into_iter().flatten())
+            .filter(move |&i| {
+                self.catalog.get(i).is_some_and(|row| {
+                    row.inventory_lots == state.inventory_lots
+                        && row.sides == state.sides
+                        && row.commands == state.commands
+                })
+            })
+    }
+
     /// Whether this law's materialized `catalog` equals `execution`'s modes
     /// at `lot`, computed once per (law instance, catalog instance, lot).
     pub fn catalog_is(&self, execution: &super::parametric::Catalog, lot: i64) -> bool {
@@ -2340,6 +2484,7 @@ impl JointLaw {
             return Ok(());
         }
         self.validate_uncached(model)?;
+        self.prepare_row_index();
         let _ = self.cache.validated.set(identity);
         Ok(())
     }
@@ -3081,8 +3226,8 @@ impl Model {
             let mut branch_records = std::collections::BTreeSet::new();
             let mut print_endpoints = std::collections::BTreeSet::new();
             for (index, pending) in b.pending.iter().enumerate() {
-                if pending.event >= law.events.len()
-                    || pending.phase >= law.delivery.hypotheses[0].initial.len()
+                let (_, event) = law.resolve_event(&pending.event)?;
+                if pending.phase >= law.delivery.hypotheses[0].initial.len()
                     || !pending.occurred_at.is_finite()
                     || pending.occurred_at > p.time
                     || pending.public_received && pending.public_lost
@@ -3103,7 +3248,6 @@ impl Model {
                 {
                     return Err("invalid pending joint notification".into());
                 }
-                let event = &law.events[pending.event];
                 if pending.completion.is_some() != event.completion.is_some()
                     || event.public_label.is_none()
                         && (!pending.public_received
@@ -3123,7 +3267,7 @@ impl Model {
                     if completion.order.side
                         != law.catalog[event.mode].sides[contract.source_slot].0
                         || (completion.total_atoms, completion.filled_atoms)
-                            != completion_quantities(law, pending.event)?
+                            != completion_quantities(law, event)?
                     {
                         return Err(
                             "pending IOC completion side differs from its physical source".into(),
@@ -3206,7 +3350,7 @@ impl Model {
                                 index,
                                 record.trade_id,
                                 b.print_owner(record.trade_id),
-                            )
+                            )?
                             || !branch_records.insert((record.order.clone(), record.trade_id))
                         {
                             return Err("conflicting joint pending fill identity".into());
@@ -3466,6 +3610,7 @@ impl Model {
             // wealth, Hawkes memory and execution transport have already run.
             return Ok(vec![base]);
         }
+        let event_reference = law.event_reference(event)?;
         let mut result = vec![];
         for (phase, weight) in law.delivery.hypotheses[j].initial.iter().enumerate() {
             if *weight == 0.0 {
@@ -3474,7 +3619,7 @@ impl Model {
             let mut next = base.clone();
             next.mass = positive_product(next.mass, *weight)?;
             next.pending.push(PendingNotification {
-                event,
+                event: event_reference.clone(),
                 phase,
                 occurred_at: time,
                 public_range: None,
@@ -3484,6 +3629,7 @@ impl Model {
                     .completion
                     .as_ref()
                     .map(|completion| {
+                        let (total_atoms, filled_atoms) = completion_quantities(law, e)?;
                         Ok::<PendingCommandCompletion, String>(PendingCommandCompletion {
                             order: if let Some(command) = completion.source_command {
                                 b.commands
@@ -3499,8 +3645,8 @@ impl Model {
                                     .and_then(Clone::clone)
                                     .ok_or("IOC completion lacks stable order identity")?
                             },
-                            total_atoms: completion_quantities(law, event)?.0,
-                            filled_atoms: completion_quantities(law, event)?.1,
+                            total_atoms,
+                            filled_atoms,
                             queried: false,
                             received: false,
                             lost: false,
@@ -3543,8 +3689,12 @@ impl Model {
         Ok(())
     }
     fn joint_flow<'a>(&'a self, state: &State, id: &str) -> Result<&'a FlowSpec> {
+        self.joint_mode_flow(state.mode, id)
+    }
+
+    fn joint_mode_flow(&self, mode: usize, id: &str) -> Result<&FlowSpec> {
         self.modes
-            .get(state.mode)
+            .get(mode)
             .and_then(|m| m.flows.iter().find(|f| f.id == id))
             .ok_or_else(|| "common joint flow absent in a physical branch".into())
     }
@@ -3578,10 +3728,7 @@ impl Model {
                 hazard += nonnegative_joint(rate.at(&b.state.coordinates)?)?;
             }
         }
-        for activation in law
-            .command_activations
-            .iter()
-            .filter(|a| a.mode == b.state.mode)
+        for activation in law.activations_of(b.state.mode)
         {
             if b.command_effects[activation.command] == CommandEffect::NotEffective
                 && law.price_guards_match(
@@ -3634,8 +3781,7 @@ fn final_private_arrival(p: &PendingNotification, leg: usize, quantity: i64) -> 
             == Some(fill.quantity_atoms)
     })
 }
-fn completion_quantities(law: &JointLaw, event: usize) -> Result<(i64, i64)> {
-    let binding = &law.events[event];
+fn completion_quantities(law: &JointLaw, binding: &PhysicalEventBinding) -> Result<(i64, i64)> {
     let contract = binding.completion.as_ref().ok_or("completion law absent")?;
     let super::parametric::SideState::Order {
         total_lots,
@@ -3707,7 +3853,7 @@ fn eligible_completion<'a>(
     {
         return Ok(None);
     }
-    let contract = law.events[pending.event]
+    let contract = law.resolve_event(&pending.event)?.1
         .completion
         .as_ref()
         .ok_or("completion law absent")?;
@@ -3854,7 +4000,7 @@ fn apply_private_receipt(
             .ok_or("completion state absent")?;
         terminal.received = true;
         if !terminal.queried {
-            let (event, order) = (pending.event, terminal.order.clone());
+            let (event, order) = (law.resolve_event(&pending.event)?.1, terminal.order.clone());
             next.confirm_completion_command(law, event, &order)?;
         }
     }
@@ -3866,15 +4012,15 @@ fn completion_matches(
     pending: &PendingNotification,
     law: &JointLaw,
     receipt: &DeliveredCommandCompletion,
-) -> bool {
-    pending.completion.as_ref().is_some_and(|c| {
+) -> Result<bool> {
+    Ok(pending.completion.as_ref().is_some_and(|c| {
         c.order.key == JointOrderIdentity::Canonical(receipt.order.clone())
             && c.total_atoms == receipt.total_atoms
             && c.filled_atoms == receipt.filled_atoms
-    }) && law.events[pending.event]
+    }) && law.resolve_event(&pending.event)?.1
         .completion
         .as_ref()
-        .is_some_and(|c| c.label == receipt.label)
+        .is_some_and(|c| c.label == receipt.label))
 }
 
 fn apply_terminal_query(
@@ -3883,17 +4029,16 @@ fn apply_terminal_query(
     receipt: &DeliveredCommandCompletion,
     require_exact: bool,
 ) -> Result<bool> {
-    let mut owners = branch.pending.iter().enumerate()
-        .filter(|(_, pending)| completion_matches(pending, law, receipt));
-    let Some((index, pending)) = owners.next() else {
-        return Ok(false);
-    };
-    if owners.next().is_some() {
-        return Err("terminal query has ambiguous physical-event association".into());
+    let mut owner = None;
+    for (index, pending) in branch.pending.iter().enumerate() {
+        if completion_matches(pending, law, receipt)? && owner.replace((index, pending)).is_some() {
+            return Err("terminal query has ambiguous physical-event association".into());
+        }
     }
+    let Some((index, pending)) = owner else { return Ok(false) };
     let completion = pending.completion.as_ref().ok_or("completion state absent")?;
     if !completion.queried {
-        let (event, order) = (pending.event, completion.order.clone());
+        let (event, order) = (law.resolve_event(&pending.event)?.1, completion.order.clone());
         branch.confirm_completion_command_with_reset(law, event, &order, require_exact)?;
     }
     branch.pending[index].completion.as_mut().ok_or("completion state absent")?.queried = true;
@@ -4286,9 +4431,7 @@ impl Model {
                     }
                 }
                 for mark in &f.observations {
-                    if law
-                        .events_of(source.state.mode)
-                        .any(|(_, e)| e.flow == flow && e.label == mark.label)
+                    if law.physical_event(source.state.mode, flow, &mark.label).is_some()
                     {
                         continue;
                     }
@@ -4372,10 +4515,7 @@ impl Model {
                 }
             }
         }
-        for activation in law
-            .command_activations
-            .iter()
-            .filter(|a| a.mode == source.state.mode)
+        for activation in law.activations_of(source.state.mode)
         {
             let rate = activation.rates_per_theta[i];
             if source.command_effects[activation.command] == CommandEffect::NotEffective
@@ -4432,13 +4572,13 @@ impl JointBranch {
         index: usize,
         id: u64,
         owner: Option<usize>,
-    ) -> bool {
+    ) -> Result<bool> {
         let pending = &self.pending[index];
-        law.events[pending.event].public_label.is_none()
+        Ok(law.resolve_event(&pending.event)?.1.public_label.is_none()
             || (owner.is_none_or(|k| k == index)
                 && pending
                     .public_range
-                    .is_none_or(|(first, last)| first <= id && id <= last))
+                    .is_none_or(|(first, last)| first <= id && id <= last)))
     }
 }
 
@@ -4508,18 +4648,16 @@ impl Model {
             if branch.print_owner(range.0).is_some() || branch.print_owner(range.1).is_some() {
                 return Ok(());
             }
-            let mut owners = branch.pending.iter().enumerate().filter(|(_, p)| {
-                law.events[p.event].public_label.is_some()
-                    && p.fills
-                        .iter()
+            let mut required = None;
+            for (index, pending) in branch.pending.iter().enumerate() {
+                let owns_print = law.resolve_event(&pending.event)?.1.public_label.is_some()
+                    && pending.fills.iter()
                         .flat_map(|f| f.deliveries.iter().chain(&f.reconciliations))
-                        .any(|leg| is_print_endpoint(leg.trade_id, range))
-            });
-            let required = owners.next().map(|(k, _)| k);
-            if owners.next().is_some() {
-                // This released row emits one aggregate from one physical
-                // event. Two distinct owners cannot produce this receipt.
-                return Ok(());
+                        .any(|leg| is_print_endpoint(leg.trade_id, range));
+                if owns_print && required.replace(index).is_some() {
+                    // A released row emits one aggregate from one physical event.
+                    return Ok(());
+                }
             }
             required
         };
@@ -4539,10 +4677,11 @@ impl Model {
             emit(PublicOwner::Anonymous(index, group), weight)?;
         }
         for (k, pending) in branch.pending.iter().enumerate() {
+            let (_, event) = law.resolve_event(&pending.event)?;
             if required.is_some_and(|owner| owner != k)
                 || pending.public_received
                 || pending.public_lost
-                || law.events[pending.event].public_label.as_deref() != Some(label)
+                || event.public_label.as_deref() != Some(label)
             {
                 continue;
             }
@@ -4550,7 +4689,7 @@ impl Model {
             // are a subset of that print, not independent market volume.
             let mut remaining = trade.quantity;
             let mut compatible = true;
-            let taker = law.events[pending.event]
+            let taker = event
                 .completion
                 .as_ref()
                 .is_some_and(|c| matches!(c.kind, CommandCompletionKind::Reduce));
@@ -4589,8 +4728,7 @@ impl Model {
                 continue;
             }
             let Some(weight) = mark(
-                law.events[pending.event]
-                    .sweep
+                event.sweep
                     .ok_or("exact aggregate quantity lacks execution mark law")?,
             )?
             else {
@@ -4621,13 +4759,13 @@ impl Model {
                 .any(|r| r.order == leg.order && r.trade_id == leg.trade_id)
         });
         for (k, pending) in branch.pending.iter().enumerate() {
-            if !branch.possible_fill_owner(law, k, leg.trade_id, owner) || pending.fills.is_empty()
+            if !branch.possible_fill_owner(law, k, leg.trade_id, owner)? || pending.fills.is_empty()
             {
                 continue;
             }
             if pending.public_received
                 && pending.public_range.is_none()
-                && law.events[pending.event].public_label.is_some()
+                && law.resolve_event(&pending.event)?.1.public_label.is_some()
             {
                 return Err("private correlation requires public trade range".into());
             }
@@ -4648,7 +4786,7 @@ impl Model {
                 {
                     continue;
                 }
-                if completion.is_some_and(|receipt| !completion_matches(pending, law, receipt)) {
+                if let Some(receipt) = completion && !completion_matches(pending, law, receipt)? {
                     continue;
                 }
                 visit(k, l, pending)?;
@@ -4705,7 +4843,7 @@ impl Model {
         let mut branches = Vec::new();
         for branch in &prior.branches {
             for (index, pending) in branch.pending.iter().enumerate() {
-                if !completion_matches(pending, law, received) {
+                if !completion_matches(pending, law, received)? {
                     continue;
                 }
                 let Some(contract) = eligible_completion(law, pending, None)? else {
@@ -5364,10 +5502,7 @@ impl Model {
     ) -> Result<JointPosterior> {
         self.validate_joint(law, prior)?;
         let mut posterior = prior.clone();
-        let known_binding = law
-            .interventions
-            .iter()
-            .find(|b| b.mode == prior.known_mode && b.action == id)
+        let known_binding = law.intervention_binding(prior.known_mode, id)
             .ok_or("known impulse has no slot transport")?;
         posterior.known_order_keys = known_binding
             .destination_slots
@@ -5461,10 +5596,7 @@ impl Model {
                     return Err("joint impulse replenishes path risk".into());
                 }
             }
-            let binding = law
-                .interventions
-                .iter()
-                .find(|b| b.mode == branch.state.mode && b.action == id)
+            let binding = law.intervention_binding(branch.state.mode, id)
                 .ok_or("joint impulse lacks stable order slot transport")?;
             let mut order_keys = binding
                 .destination_slots
@@ -6029,9 +6161,8 @@ impl JointKernel<'_> {
         let mut labels = std::collections::BTreeSet::new();
         let mut rates = Vec::new();
         let mut total_rate = 0.0;
-        if self.law.command_activations.iter().any(|a| {
-            a.mode == branch.state.mode
-                && branch.command_effects[a.command] == CommandEffect::NotEffective
+        if self.law.activations_of(branch.state.mode).any(|a| {
+            branch.command_effects[a.command] == CommandEffect::NotEffective
                 && a.rates_per_theta[0] > 0.0
         }) {
             return Ok(None);
@@ -6048,9 +6179,7 @@ impl JointKernel<'_> {
             };
             let rate = nonnegative_joint(rate)?;
             let physical =
-                self.law.events.iter().any(|e| {
-                    e.mode == branch.state.mode && e.flow == flow && e.label == mark.label
-                });
+                self.law.physical_event(branch.state.mode, flow, &mark.label).is_some();
             if physical {
                 if rate > 0.0 {
                     return Ok(None);
@@ -6299,7 +6428,7 @@ impl JointKernel<'_> {
             }
             for pending in &branch.pending {
                 if !pending.public_received && !pending.public_lost {
-                    let event = &self.law.events[pending.event];
+                    let event = self.law.resolve_event(&pending.event)?.1;
                     if let Some(label) = &event.public_label {
                         register(label, event.sweep)?;
                     }
@@ -6387,7 +6516,7 @@ impl JointKernel<'_> {
                     if let Some(mut next) = self.model.joint_reweight(branch, &weights)? {
                         next.pending[k].public_received = true;
                         next.pending.retain(pending_notification_unresolved);
-                        let event = &self.law.events[pending.event];
+                        let event = self.law.resolve_event(&pending.event)?.1;
                         public(
                             groups,
                             event
@@ -6408,7 +6537,7 @@ impl JointKernel<'_> {
                             .completion
                             .as_ref()
                             .ok_or("completion state absent")?;
-                        let label = &self.law.events[pending.event]
+                        let label = &self.law.resolve_event(&pending.event)?.1
                             .completion
                             .as_ref()
                             .ok_or("completion law absent")?
@@ -6457,7 +6586,7 @@ impl JointKernel<'_> {
                     {
                         next.confirm_completion_command(
                             self.law,
-                            pending.event,
+                            self.law.resolve_event(&pending.event)?.1,
                             &pending
                                 .completion
                                 .as_ref()
@@ -6650,6 +6779,17 @@ impl JointKernel<'_> {
             first_arrival_numerical_error: None,
         }
     }
+    /// Observable candidates paired with their flow/impulse kind. A plan
+    /// must also be supported by the posterior before it can enter a menu.
+    pub(super) fn action_candidates(
+        &self,
+        state: &JointPosterior,
+    ) -> Result<impl Iterator<Item = (&str, bool)>> {
+        let mode = self.model.modes.get(state.known_mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+        Ok(mode.flows.iter().map(|flow| (flow.id.as_str(), true))
+            .chain(mode.interventions.iter().map(|action| (action.id.as_str(), false))))
+    }
+
     /// Check availability in the current observable mode and its physical
     /// support before running an expensive transition. Command interventions
     /// transport one common bundle even across distinct hidden modes.
@@ -7706,23 +7846,35 @@ impl qvi::SparseInformationModel for JointKernel<'_> {
         remaining: f64,
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        let known = self
-            .model
-            .modes
-            .get(state.known_mode)
-            .ok_or("unknown canonical control mode")?;
+        let ids = self.action_ids(time, remaining, state)?
+            .ok_or("joint kernel omitted its action menu")?;
+        ids.iter()
+            .map(|id| self.selected_action(time, remaining, state, id)).collect()
+    }
+
+    fn action_ids(
+        &self,
+        _time: f64,
+        _remaining: f64,
+        state: &JointPosterior,
+    ) -> Result<Option<Vec<String>>> {
         let mut actions = Vec::new();
-        for id in known
-            .flows
-            .iter()
-            .map(|flow| &flow.id)
-            .chain(known.interventions.iter().map(|action| &action.id))
-        {
+        for (id, _) in self.action_candidates(state)? {
             if self.supports_action(state, id)? {
-                actions.push(self.selected_action(time, remaining, state, id)?);
+                actions.push(id.to_owned());
             }
         }
-        Ok(actions)
+        Ok(Some(actions))
+    }
+
+    fn expand_action(
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        id: &str,
+    ) -> Result<qvi::SparseAction<JointPosterior>> {
+        self.selected_action(time, remaining, state, id)
     }
 }
 
@@ -7780,10 +7932,7 @@ fn transport_other_orders(
     label: &str,
     branch: &mut JointBranch,
 ) -> Result<()> {
-    let binding = law
-        .other_events
-        .iter()
-        .find(|e| e.mode == source && e.flow == flow && e.label == label)
+    let binding = law.receipts_of(source).find(|e| e.flow == flow && e.label == label)
         .ok_or("command event lacks physical order transport")?;
     let before = branch.clone();
     branch.transport_commands(&before, &binding.destination_commands)?;
@@ -7906,10 +8055,7 @@ fn update_known_other(
     for mark in f.observations.iter().filter(|m| {
         observed_joint_label(&m.label) == label && matches_reset_payload(m, reset_payload)
     }) {
-        let binding = law
-            .other_events
-            .iter()
-            .find(|e| e.mode == source.mode && e.flow == flow && e.label == mark.label)
+        let binding = law.receipts_of(source.mode).find(|e| e.flow == flow && e.label == mark.label)
             .ok_or("known command lacks transport")?;
         let state = mark.reset.apply(&source)?;
         let commands = binding
@@ -8409,7 +8555,7 @@ impl Model {
             let owner = branch.print_owner(leg.trade_id);
             let mut candidates = Vec::new();
             for (k, pending) in branch.pending.iter().enumerate() {
-                if !branch.possible_fill_owner(law, k, leg.trade_id, owner) {
+                if !branch.possible_fill_owner(law, k, leg.trade_id, owner)? {
                     continue;
                 }
                 for (l, fill) in pending.fills.iter().enumerate() {

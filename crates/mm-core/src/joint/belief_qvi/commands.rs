@@ -155,9 +155,7 @@ impl JointLaw {
         Ok(true)
     }
     pub(super) fn command_intervention(&self, mode: usize, id: &str) -> bool {
-        self.interventions
-            .iter()
-            .find(|b| b.mode == mode && b.action == id)
+        self.intervention_binding(mode, id)
             .is_some_and(|b| b.destination_commands.iter().any(Option::is_none))
     }
     pub(super) fn validate_commands(&self, model: &Model) -> Result<()> {
@@ -738,9 +736,7 @@ impl Model {
         flow: &str,
         label: &str,
     ) -> Result<bool> {
-        if let Some((_, event)) = law
-            .events_of(branch.state.mode)
-            .find(|(_, e)| e.flow == flow && e.label == label)
+        if let Some((_, event)) = law.physical_event(branch.state.mode, flow, label)
         {
             return Ok(branch.effect_matches(&event.effect_guard)?
                 && branch.priority_matches(law, &event.priority_guard)?
@@ -750,10 +746,7 @@ impl Model {
                     &event.price_guard,
                 )?);
         }
-        if let Some(event) = law
-            .other_events
-            .iter()
-            .find(|e| e.mode == branch.state.mode && e.flow == flow && e.label == label)
+        if let Some(event) = law.receipts_of(branch.state.mode).find(|e| e.flow == flow && e.label == label)
         {
             if !branch.effect_matches(&event.effect_guard)? {
                 return Ok(false);
@@ -798,10 +791,7 @@ impl Model {
                 .iter()
                 .position(|c| &c.identity == identity)
                 .ok_or("local command absent from physical branch")?;
-            let binding = law
-                .local_execution
-                .iter()
-                .find(|b| b.mode == source.state.mode && b.command == index && b.status == status)
+            let binding = law.local_binding(source.state.mode, index, status)
                 .ok_or("local command transition outside released support")?;
             branch.state = binding.reset.apply(&source.state)?;
             branch.transform_covariance(&binding.reset)?;
@@ -825,10 +815,7 @@ impl Model {
             .iter()
             .position(|c| &c.identity == identity)
             .ok_or("local command absent from known state")?;
-        let binding = law
-            .local_execution
-            .iter()
-            .find(|b| b.mode == prior.known_mode && b.command == index && b.status == status)
+        let binding = law.local_binding(prior.known_mode, index, status)
             .ok_or("known local command transition outside released support")?;
         let known = binding.reset.apply(&State {
             mode: prior.known_mode,
@@ -867,7 +854,7 @@ impl JointBranch {
     pub(super) fn confirm_completion_command(
         &mut self,
         law: &JointLaw,
-        event: usize,
+        event: &PhysicalEventBinding,
         order: &JointOrderBinding,
     ) -> Result<()> {
         self.confirm_completion_command_with_reset(law, event, order, false)
@@ -876,14 +863,11 @@ impl JointBranch {
     pub(super) fn confirm_completion_command_with_reset(
         &mut self,
         law: &JointLaw,
-        event: usize,
+        event: &PhysicalEventBinding,
         order: &JointOrderBinding,
         require_exact: bool,
     ) -> Result<()> {
-        let contract = law
-            .events
-            .get(event)
-            .and_then(|e| e.completion.as_ref())
+        let contract = event.completion.as_ref()
             .ok_or("terminal receipt completion contract absent")?;
         if contract.source_command.is_none() {
             return Ok(());
@@ -916,14 +900,7 @@ impl JointBranch {
         let mut transport =
             super::super::parametric::CatalogTransport::from_mode(&law.catalog[source.state.mode]);
         transport.confirm(index)?;
-        let mode = law
-            .catalog
-            .iter()
-            .position(|m| {
-                m.inventory_lots == transport.state.inventory_lots
-                    && m.sides == transport.state.sides
-                    && m.commands == transport.state.commands
-            })
+        let mode = law.transport_destinations(&transport.state).next()
             .ok_or("physical completion lifecycle leaves released catalog")?;
         let reset =
             transport.price_reset(law, source.state.mode, mode, source.state.coordinates.len())?;
@@ -1321,24 +1298,12 @@ pub(super) fn common_command_transport(
     }
     let mut transport = CatalogTransport::from_mode(source_catalog);
     transport.append_commands(&appended)?;
-    let modes = law
-        .catalog
-        .iter()
-        .enumerate()
-        .filter(|(index, m)| {
-            model.modes[*index].resource_rank == rank
-                && m.inventory_lots == transport.state.inventory_lots
-                && m.sides == transport.state.sides
-                && m.commands == transport.state.commands
-        })
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    if modes.len() != 1 {
-        return Err(
-            "common command bundle lacks a unique released physical catalog destination".into(),
-        );
-    }
-    let destination = modes[0];
+    let destination = {
+        let mut modes = law.transport_destinations(&transport.state)
+            .filter(|&index| model.modes[index].resource_rank == rank);
+        let unique = modes.next().filter(|_| modes.next().is_none());
+        unique.ok_or("common command bundle lacks a unique released physical catalog destination")?
+    };
     let mut reset = transport.price_reset_with_new(
         law,
         source_mode,

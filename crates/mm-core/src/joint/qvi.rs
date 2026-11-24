@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod cell_enclosure;
 pub mod profile;
+#[cfg(test)]
+mod sparse_tests;
 
 /// Error of an interpolation at a finite state outside the mesh range.
 pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";
@@ -120,13 +122,26 @@ pub trait SparseInformationModel {
     fn omit_root_action(&self, _id: &str, _reason: &str) -> bool {
         false
     }
-    /// A diagnostic root may enumerate cheap action IDs before expanding the
-    /// joint outcomes. Every continuation still uses its complete action set.
+    /// An optional cheap legal menu. The solver asks for one row at a
+    /// time, including at continuation states, and keeps the continuation
+    /// menu complete unless a certified value enclosure replaces it.
+    fn action_ids(
+        &self, _time: f64, _remaining: f64, _state: &Self::State,
+    ) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+    fn expand_action(
+        &self, _time: f64, _remaining: f64, _state: &Self::State, _id: &str,
+    ) -> Result<SparseAction<Self::State>> {
+        Err("sparse model supplied action IDs without an expansion operator".into())
+    }
+    /// A root menu eligible for partial evaluation. Models that do not
+    /// opt in use the same complete menu contract as continuation states.
     fn root_action_ids(&self, _time: f64, _remaining: f64, _state: &Self::State) -> Result<Option<Vec<String>>> {
         Ok(None)
     }
-    fn expand_root_action(&self, _time: f64, _remaining: f64, _state: &Self::State, _id: &str) -> Result<SparseAction<Self::State>> {
-        Err("sparse model supplied root IDs without an expansion operator".into())
+    fn expand_root_action(&self, time: f64, remaining: f64, state: &Self::State, id: &str) -> Result<SparseAction<Self::State>> {
+        self.expand_action(time, remaining, state, id)
     }
     /// Reorder pending IDs using already evaluated rows. The selected ID is
     /// expanded against the same kernel, state and continuation contract.
@@ -609,7 +624,7 @@ fn sparse_nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
 }
 enum SparseMenu<S> {
     Eager(std::vec::IntoIter<SparseAction<S>>),
-    Root(std::vec::IntoIter<String>),
+    Lazy { ids: std::vec::IntoIter<String>, root: bool },
 }
 
 struct SparseFrame<S> {
@@ -624,11 +639,13 @@ struct SparseFrame<S> {
     current: Option<SparseEvaluation<S>>,
     values: Vec<SparseActionValue>,
     tracks_restricted: bool,
+    restricted_incomplete: bool,
 }
 struct SparseEvaluation<S> {
     /// Restricted accumulator when the action is admitted; None otherwise,
     /// or once a successor has no restricted value.
     restricted: Option<SparseRestricted>,
+    admitted: bool,
     action: SparseAction<S>,
     weights: SparseWeights,
     node_checkpoint: usize,
@@ -678,21 +695,29 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             return self.store_budget_leaf(key, time, state);
         }
         let remaining = self.options.end - time;
-        let root_ids = if depth == 0 {
-            self.model.root_action_ids(time, remaining, state)?
-        } else {
-            None
+        let ids = (|| {
+            if depth == 0 && let Some(ids) = self.model.root_action_ids(time, remaining, state)? {
+                return Ok(Some((ids, true)));
+            }
+            self.model.action_ids(time, remaining, state).map(|ids| ids.map(|ids| (ids, false)))
+        })();
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(reason) if compute_deadline(&reason) => {
+                return self.store_budget_leaf(key, time, state);
+            }
+            Err(reason) => return Err(reason),
         };
         let mut seen = std::collections::BTreeSet::new();
-        let (menu, capacity) = if let Some(ids) = root_ids {
-            if ids.is_empty() {
+        let (menu, capacity) = if let Some((ids, root)) = ids {
+            if ids.is_empty() || (!root && ids.len() > self.options.maximum_actions) {
                 return self.store_budget_leaf(key, time, state);
             }
             if ids.iter().any(|id| id.is_empty() || !seen.insert(id)) {
-                return Err("invalid sparse root action identity".into());
+                return Err("invalid sparse action identity".into());
             }
             let capacity = ids.len().min(self.options.maximum_actions);
-            (SparseMenu::Root(ids.into_iter()), capacity)
+            (SparseMenu::Lazy { ids: ids.into_iter(), root }, capacity)
         } else {
             let actions = match self.model.actions(time, remaining, state) {
                 Ok(actions) => actions,
@@ -727,6 +752,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                 rank,
                 values: Vec::with_capacity(capacity),
                 tracks_restricted: false,
+                restricted_incomplete: false,
                 remaining: menu,
                 root_attempts: 0,
                 complete: true,
@@ -805,23 +831,33 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             if frame.current.is_none() {
                 let action = match &mut frame.remaining {
                     SparseMenu::Eager(rows) => rows.next(),
-                    SparseMenu::Root(ids) => {
-                        if frame.root_attempts == self.options.maximum_actions && ids.len() != 0 {
+                    SparseMenu::Lazy { ids, root } => {
+                        if *root
+                            && frame.root_attempts == self.options.maximum_actions
+                            && ids.len() != 0
+                        {
                             let reason = format!(
                                 "{COMPUTE_DEADLINE}: {} root action/review rows outside the expansion budget", ids.len(),
                             );
                             if !self.model.omit_root_action("root menu", &reason) {
-                                return Err(reason.into());
+                                if self.finish_partial_root(frame)? {
+                                    continue;
+                                }
+                                return Err(reason);
                             }
                             frame.complete = false;
                             None
                         } else if let Some(id) = ids.next() {
-                            frame.root_attempts += 1;
-                            let row = self.model.expand_root_action(
-                                frame.time, self.options.end - frame.time, &frame.state, &id,
-                            ).and_then(|row| {
+                            let remaining = self.options.end - frame.time;
+                            let row = if *root {
+                                frame.root_attempts += 1;
+                                self.model.expand_root_action(frame.time, remaining, &frame.state, &id)
+                            } else {
+                                self.model.expand_action(frame.time, remaining, &frame.state, &id)
+                            };
+                            let row = row.and_then(|row| {
                                 if row.id != id || row.outcomes.is_empty() {
-                                    Err("invalid expanded root action identity/outcome domain".into())
+                                    Err("invalid expanded sparse action identity/outcome domain".into())
                                 } else if row.outcomes.len() > self.options.maximum_outcomes {
                                     Err(COMPUTE_DEADLINE.into())
                                 } else {
@@ -830,12 +866,21 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                             });
                             match row {
                                 Ok(row) => Some(row),
-                                Err(reason) if self.model.omit_root_action(&id, &reason.to_string()) => {
+                                Err(reason) if frame.depth != 0 => {
+                                    self.recover(frame, &mut stack, reason)?;
+                                    continue;
+                                }
+                                Err(reason) if *root && self.model.omit_root_action(&id, &reason) => {
                                     frame.complete = false;
                                     stack.push(frame);
                                     continue;
                                 }
-                                Err(reason) => return Err(reason),
+                                Err(reason) => {
+                                    if compute_deadline(&reason) && self.finish_partial_root(frame)? {
+                                        continue;
+                                    }
+                                    return Err(reason);
+                                }
                             }
                         } else {
                             None
@@ -852,6 +897,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                         .restricted_allows(frame.time, &frame.state, &action.id)?;
                 frame.tracks_restricted |= admitted.is_some();
                 frame.current = Some(SparseEvaluation {
+                    admitted: admitted == Some(true),
                     restricted: (admitted == Some(true)).then(|| SparseRestricted {
                         value: 0.0,
                         error: action.local_error,
@@ -869,13 +915,23 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let Some(outcome) = current.action.outcomes.get(current.outcome) else {
                 let evaluated = frame.current.take().ok_or("missing sparse action")?;
                 let mut value = evaluated.accumulation.finish(evaluated.action.id)?;
+                frame.restricted_incomplete |= evaluated.admitted && evaluated.restricted.is_none();
                 value.restricted = evaluated.restricted;
                 frame.values.push(value);
-                if let SparseMenu::Root(ids) = &mut frame.remaining
+                if let SparseMenu::Lazy { ids, root: true } = &mut frame.remaining
                     && ids.len() > 1
                     && frame.root_attempts < self.options.maximum_actions
+                    && let Err(reason) = self.model.refine_root_order(&frame.values, ids.as_mut_slice())
                 {
-                    self.model.refine_root_order(&frame.values, ids.as_mut_slice())?;
+                    if !compute_deadline(&reason) || !self.model.omit_root_action("root menu", &reason) {
+                        if compute_deadline(&reason) && self.finish_partial_root(frame)? {
+                            continue;
+                        }
+                        return Err(reason);
+                    }
+                    frame.complete = false;
+                    self.finish(frame)?;
+                    continue;
                 }
                 stack.push(frame);
                 continue;
@@ -900,36 +956,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             let (next, pending) = match successor {
                 Ok(successor) => successor,
                 Err(reason) => {
-                    let diagnostic = reason.to_string();
-                    if compute_deadline(&diagnostic) {
-                        // A certified continuation may replace a complete
-                        // subtree, but it never certifies a root choice.
-                        loop {
-                            if frame.depth == 0 && self.omit_failed_root_row(&mut frame, &diagnostic)? {
-                                stack.push(frame);
-                                break;
-                            }
-                            match self.model.budget_leaf(frame.time, &frame.state) {
-                                Ok(Some(value)) if value.error.is_some() => {
-                                    self.finish_leaf(frame.index, frame.time, &frame.state, value)?;
-                                    self.rollback_nodes(frame.index + 1);
-                                    break;
-                                }
-                                Ok(_) => (),
-                                Err(e) if compute_deadline(&e) => (),
-                                Err(e) => return Err(e),
-                            }
-                            frame = stack.pop().ok_or(COMPUTE_DEADLINE)?;
-                        }
-                    } else {
-                        while let Some(parent) = stack.pop() {
-                            frame = parent;
-                        }
-                        if frame.depth != 0 || !self.omit_failed_root_row(&mut frame, &diagnostic)? {
-                            return Err(reason);
-                        }
-                        stack.push(frame);
-                    }
+                    self.recover(frame, &mut stack, reason)?;
                     continue;
                 }
             };
@@ -973,6 +1000,71 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         }
         Ok(root)
     }
+    /// At a numerical cut, try the closest certified enclosure first. An
+    /// incomplete continuation may not be treated as a complete action menu.
+    /// A root row may instead be omitted by an explicitly partial solve.
+    fn recover(
+        &mut self,
+        mut frame: SparseFrame<M::State>,
+        stack: &mut Vec<SparseFrame<M::State>>,
+        mut reason: String,
+    ) -> Result<()> {
+        if compute_deadline(&reason) {
+            loop {
+                if frame.depth == 0 && !frame.values.is_empty() {
+                    if self.finish_partial_root(frame)? {
+                        return Ok(());
+                    }
+                    return Err(reason);
+                }
+                if frame.depth == 0 && self.omit_failed_root_row(&mut frame, &reason)? {
+                    stack.push(frame);
+                    return Ok(());
+                }
+                match self.model.budget_leaf(frame.time, &frame.state) {
+                    Ok(Some(value)) if value.error.is_some() => {
+                        self.finish_leaf(frame.index, frame.time, &frame.state, value)?;
+                        self.rollback_nodes(frame.index + 1);
+                        return Ok(());
+                    }
+                    Ok(_) => (),
+                    Err(error) if compute_deadline(&error) => (),
+                    Err(error) if outside_value_support(&error) => {
+                        reason = error;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+                let Some(parent) = stack.pop() else { return Err(reason) };
+                frame = parent;
+            }
+        }
+
+        while let Some(parent) = stack.pop() {
+            frame = parent;
+        }
+        if frame.depth != 0 || !self.omit_failed_root_row(&mut frame, &reason)? {
+            return Err(reason);
+        }
+        stack.push(frame);
+        Ok(())
+    }
+    /// Commit the root's completed action rows when a later row cannot be
+    /// certified within the current budget. The unfinished action and all
+    /// nodes it allocated are rolled back. The resulting root remains usable
+    /// with an unknown global error, so callers cannot mistake a partial menu
+    /// for a complete optimum.
+    fn finish_partial_root(&mut self, mut frame: SparseFrame<M::State>) -> Result<bool> {
+        if frame.depth != 0 || frame.values.is_empty() {
+            return Ok(false);
+        }
+        if let Some(current) = frame.current.take() {
+            self.rollback_nodes(current.node_checkpoint);
+        }
+        frame.complete = false;
+        self.finish(frame)?;
+        Ok(true)
+    }
     fn rollback_nodes(&mut self, keep: usize) {
         self.nodes.truncate(keep);
         self.depths.truncate(keep);
@@ -981,7 +1073,9 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
 
     fn omit_failed_root_row(&mut self, frame: &mut SparseFrame<M::State>, reason: &str) -> Result<bool> {
         let row = frame.current.as_ref().ok_or("missing sparse root action")?;
-        if !self.model.omit_root_action(&row.action.id, reason) {
+        if !matches!(frame.remaining, SparseMenu::Lazy { root: true, .. })
+            || !self.model.omit_root_action(&row.action.id, reason)
+        {
             return Ok(false);
         }
         self.rollback_nodes(row.node_checkpoint);
@@ -1024,7 +1118,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                     value: best.value,
                     error: frame.values.iter().filter_map(|action| action.restricted.as_ref())
                         .try_fold(0.0_f64, |bound, r| r.error.map(|e| bound.max(e)))
-                        .filter(|_| frame.complete),
+                        .filter(|_| frame.complete && !frame.restricted_incomplete),
                 })
         } else {
             None

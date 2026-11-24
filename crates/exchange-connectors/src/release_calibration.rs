@@ -758,10 +758,15 @@ fn feature_series(dataset: &Dataset, feature: usize) -> Vec<Vec<(f64, f64)>> {
 /// Scores causal own-order evidence and attaches diagnostic summaries only.
 /// Empirical predictive scores do not certify joint economic action values.
 /// Returns the actual evidence hash and component scores for the report.
+enum ActionEvidence<'a> {
+    Encoded(&'a [u8]),
+    Prepared(&'a crate::action_evidence::Dataset),
+}
+
 fn summarize_action_evidence(
     plan: &Plan,
     build: &mut ReleaseBuild,
-    action_evidence_bytes: Option<&[u8]>,
+    action_evidence_bytes: Option<ActionEvidence<'_>>,
     caveats: &mut Vec<String>,
 ) -> Result<(
     Option<String>,
@@ -776,12 +781,18 @@ fn summarize_action_evidence(
     // Discard inherited summaries; evidence identity alone grants no action.
     build.program.action_evidence_summaries.clear();
     match (&plan.qualification, action_evidence_bytes) {
-        (Some(qualification_plan), Some(bytes)) => {
-            let evidence: crate::action_evidence::Dataset =
-                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-            action_evidence_sha256 = Some(crate::hash(bytes));
+        (Some(qualification_plan), Some(input)) => {
+            let decoded;
+            let (evidence, identity) = match input {
+                ActionEvidence::Encoded(bytes) => {
+                    decoded = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                    (&decoded, crate::hash(bytes))
+                }
+                ActionEvidence::Prepared(dataset) => (dataset, serialized_sha256(dataset)?),
+            };
+            action_evidence_sha256 = Some(identity);
             let (scores, coverage, paired) = crate::action_evidence::score_release(
-                &evidence,
+                evidence,
                 plan.holdout_fraction,
                 qualification_plan,
             )?;
@@ -818,7 +829,7 @@ fn summarize_action_evidence(
                 let contract = build.program.contract.as_ref().ok_or("missing paired contract")?;
                 let artifact = build.program.compile()?.artifact;
                 let wal = plan.paired_source_wal.as_ref().ok_or("missing paired source WAL")?;
-                let replayed = crate::action_evidence::paired_calibration::replay_source(wal, &evidence)?;
+                let replayed = crate::action_evidence::paired_calibration::replay_source(wal, evidence)?;
                 build.program.action_evidence_summaries = crate::action_evidence::paired_calibration::qualify(
                     &plan.paired_qualification, qualification_plan, &replayed, &artifact,
                     &contract_sha256, contract.money_decimals,
@@ -853,7 +864,7 @@ fn calibrate_generated(
     generator: &crate::release_builder::Generator,
     dataset: &Dataset,
     dataset_sha256: String,
-    action_evidence_bytes: Option<&[u8]>,
+    action_evidence_bytes: Option<ActionEvidence<'_>>,
 ) -> Result<(ReleaseBuild, CalibrationReport)> {
     // `hawkes` is allowed only as the deployment's execution-latency
     // declaration: `release_builder::calibrate` requires it there and
@@ -919,6 +930,14 @@ fn calibrate_generated(
 /// encoding. This is the identity
 /// `calibrate_prepared_window` is then given.
 pub(crate) fn prepare_live_window(dataset: &Dataset) -> Result<String> {
+    if dataset.format != crate::training_export::FORMAT {
+        return Err("unknown training dataset format".into());
+    }
+    check_dataset_clock(dataset)?;
+    serialized_sha256(dataset)
+}
+
+fn serialized_sha256(dataset: &impl serde::Serialize) -> Result<String> {
     use sha2::{Digest, Sha256};
     struct HashWriter(Sha256);
     impl std::io::Write for HashWriter {
@@ -930,10 +949,6 @@ pub(crate) fn prepare_live_window(dataset: &Dataset) -> Result<String> {
             Ok(())
         }
     }
-    if dataset.format != crate::training_export::FORMAT {
-        return Err("unknown training dataset format".into());
-    }
-    check_dataset_clock(dataset)?;
     let mut writer = HashWriter(Sha256::new());
     serde_json::to_writer(&mut writer, dataset).map_err(|e| e.to_string())?;
     Ok(format!("{:x}", writer.0.finalize()))
@@ -947,7 +962,7 @@ pub(crate) fn calibrate_prepared_window(
     plan: &Plan,
     dataset: &Dataset,
     dataset_sha256: String,
-    action_evidence_bytes: Option<&[u8]>,
+    evidence: Option<&crate::action_evidence::Dataset>,
 ) -> Result<(ReleaseBuild, CalibrationReport)> {
     if dataset.format != crate::training_export::FORMAT
         || !plan.paired_qualification.is_empty()
@@ -957,7 +972,7 @@ pub(crate) fn calibrate_prepared_window(
         return Err("expected an identified live-window calibration without paired targets".into());
     }
     let generator = plan.generate.as_ref().ok_or("live-window generator absent")?;
-    calibrate_generated(plan, generator, dataset, dataset_sha256, action_evidence_bytes)
+    calibrate_generated(plan, generator, dataset, dataset_sha256, evidence.map(ActionEvidence::Prepared))
 }
 
 /// Runs the plan on the recorded dataset and returns a ReleaseBuild and report.
@@ -988,7 +1003,7 @@ pub fn calibrate(
     validate_dataset_clock(&dataset)?;
     if let Some(generator) = &plan.generate {
         return calibrate_generated(
-            plan, generator, &dataset, crate::hash(dataset_bytes), action_evidence_bytes,
+            plan, generator, &dataset, crate::hash(dataset_bytes), action_evidence_bytes.map(ActionEvidence::Encoded),
         );
     }
     check_contract(plan, &dataset)?;
@@ -1193,7 +1208,7 @@ pub fn calibrate(
     }
 
     let (action_evidence_sha256, action_scores, p2_evidence, paired_wealth_coverage) =
-        summarize_action_evidence(plan, &mut build, action_evidence_bytes, &mut caveats)?;
+        summarize_action_evidence(plan, &mut build, action_evidence_bytes.map(ActionEvidence::Encoded), &mut caveats)?;
 
     if !no_data.is_empty() {
         return Err(format!(

@@ -1,13 +1,15 @@
 //! Compile an observed-mark/local-execution law and its continuation artifact.
 //! No full-market latent event or L3 queue reconstruction is accepted here.
 use super::{
-    belief_qvi::{self, Affine, FlowSpec, Mode, Model, RiskBudget},
+    belief_qvi::{self, Affine, FlowSpec, Model, RiskBudget},
     controller::Identity,
     hawkes::{Mark, Parameters},
     qvi, qvi_runtime,
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
+
+pub(super) mod mode;
 
 fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
@@ -47,6 +49,9 @@ pub struct JointWealthAttachment {
     pub mode: usize,
     pub flow: String,
     pub label: String,
+    /// Generated joint rows leave the inventory table empty and resolve
+    /// inventories through the joint execution catalog. Legacy tables remain
+    /// checked against that catalog when supplied.
     pub wealth: super::wealth::LinearWealth,
     pub paths: Vec<LocalPath>,
 }
@@ -541,6 +546,11 @@ impl Program {
                 return Err("local model contract identity mismatch".into());
             }
         }
+        let compiler = mode::Compiler {
+            dimension: self.dimension,
+            hidden_states: self.hidden_states,
+            features: &self.binding.features,
+        };
         let mut model = Model {
             execution_hash: self
                 .execution
@@ -560,13 +570,7 @@ impl Program {
             modes: self
                 .modes
                 .iter()
-                .map(|mode| Mode {
-                    resource_rank: mode.resource_rank,
-                    interventions: mode.interventions.clone(),
-                    terminal: mode.terminal.clone(),
-                    resolved_boundary: mode.resolved_boundary.clone(),
-                    flows: mode.flows.clone(),
-                })
+                .map(ModeSpec::materialize)
                 .collect(),
         };
         if let Some(joint) = &self.joint {
@@ -600,16 +604,15 @@ impl Program {
                     for attachment in &self.joint_wealth {
                         if attachment.wealth.mark_axis != mark.mark_axis
                             || attachment.wealth.tick_lot_value != mark.tick_lot_value
-                            || attachment.wealth.inventory.len() != joint.law.catalog.len()
-                            || attachment
-                                .wealth
-                                .inventory
-                                .iter()
-                                .zip(&joint.law.catalog)
-                                .any(|(row, physical)| {
-                                    row.len() != self.hidden_states
-                                        || row.iter().any(|q| *q != physical.inventory_lots)
-                                })
+                            || (!attachment.wealth.inventory.is_empty()
+                                && (attachment.wealth.inventory.len() != joint.law.catalog.len()
+                                    || attachment.wealth.inventory
+                                        .iter()
+                                        .zip(&joint.law.catalog)
+                                        .any(|(row, physical)| {
+                                            row.len() != self.hidden_states
+                                                || row.iter().any(|q| *q != physical.inventory_lots)
+                                        })))
                         {
                             return Err(
                                 "point and continuous physical inventory wealth contracts differ"
@@ -633,131 +636,57 @@ impl Program {
             }
         }
         let (displacement, edge_displacement) = self.adverse_selection_factors(&model)?;
+        let mut attachments = (0..model.modes.len())
+            .map(|_| mode::Attachments::default())
+            .collect::<Vec<_>>();
         let mut economic_labels = std::collections::BTreeSet::new();
         for attachment in &self.joint_wealth {
-            let contract = self
-                .contract
-                .as_ref()
-                .ok_or("local economics requires explicit contract units")?;
-            let tick_lot = contract.notional(contract.units().tick, contract.units().lot)? as f64
-                / 10_f64.powi(i32::from(contract.money_decimals));
-            if attachment.wealth.tick_lot_value != tick_lot {
-                return Err("local economics multiplier or money units mismatch".into());
-            }
-            if attachment.paths.is_empty()
-                || !economic_labels.insert((attachment.mode, &attachment.flow, &attachment.label))
-            {
-                return Err("empty or duplicate local economics attachment".into());
-            }
-            let axis = attachment.wealth.mark_axis;
-            if axis < self.hidden_states - 1
-                || !matches!(
-                    self.binding.features.get(axis - (self.hidden_states - 1)),
-                    Some(qvi_runtime::Feature::MarkPrice)
-                )
-            {
-                return Err(
-                    "self-financing mark axis must bind authoritative official mark evidence"
-                        .into(),
-                );
-            }
-            let flow = flow_mut(&mut model, attachment.mode, &attachment.flow)?;
-            let observations = if let Some(batch) = &mut flow.scheduled {
-                &mut batch.observations
-            } else {
-                &mut flow.observations
-            };
-            let mark = observations
-                .iter_mut()
-                .find(|m| m.label == attachment.label)
-                .ok_or("local economics label missing")?;
-            let mut mark_after = Affine {
-                intercept: *mark
-                    .reset
-                    .shift
-                    .get(axis)
-                    .ok_or("official mark reset missing")?,
-                coefficients: vec![0.0; self.dimension],
-                nonlinear: vec![],
-            };
-            mark_after.coefficients[axis] = *mark
-                .reset
-                .scale
-                .get(axis)
-                .ok_or("official mark scaling missing")?;
-            if !mark.reset.couplings.is_empty() {
-                let row = mark
-                    .reset
-                    .couplings
-                    .get(axis)
-                    .ok_or("official mark reset coupling row missing")?;
-                if row.len() != self.dimension {
-                    return Err("official mark reset coupling dimension mismatch".into());
-                }
-                for (v, a) in mark_after.coefficients.iter_mut().zip(row) {
-                    *v += a;
-                }
-            }
-            // Adverse selection: the fill is valued against the displaced
-            // mark (see `AdverseSelectionReset`).
-            if let Some(factor) = displacement.get(&(
+            let key = (
                 attachment.mode,
                 attachment.flow.as_str(),
                 attachment.label.as_str(),
-            )) {
-                mark_after.intercept *= factor;
-                for v in &mut mark_after.coefficients {
-                    *v *= factor;
-                }
+            );
+            if !economic_labels.insert(key) {
+                return Err("duplicate local economics attachment".into());
             }
-            let zero = |f: &Affine| {
-                f.intercept == 0.0
-                    && f.coefficients.iter().all(|v| *v == 0.0)
-                    && f.nonlinear.is_empty()
-            };
-            if mark
-                .kernel
-                .iter()
-                .flatten()
-                .chain(mark.wealth.iter().flatten())
-                .any(|f| !zero(f))
-            {
-                return Err("joint physical transition defined twice".into());
-            }
-            for path in &attachment.paths {
-                let fills = contract_fills(contract, &path.fills)?;
-                let reward = attachment.wealth.transition_affine(
-                    self.dimension,
-                    (attachment.mode, path.source),
-                    (mark.reset.mode, path.destination),
-                    &mark_after,
-                    &fills,
-                    path.settled_cash,
-                )?;
-                let rate = mark
-                    .kernel
-                    .get_mut(path.source)
-                    .and_then(|r| r.get_mut(path.destination))
-                    .ok_or("local path source/destination outside joint schema")?;
-                let wealth = mark
-                    .wealth
-                    .get_mut(path.source)
-                    .and_then(|r| r.get_mut(path.destination))
-                    .ok_or("local reward source/destination outside joint schema")?;
-                belief_qvi::combine_transition(rate, wealth, path.weight.clone(), reward)?;
-            }
+            attachments
+                .get_mut(attachment.mode)
+                .ok_or("local economics mode absent")?
+                .wealth
+                .push((attachment, displacement.get(&key).copied()));
         }
-        self.attach_edge_wealth(&mut model, &edge_displacement)?;
-        if self.joint.is_some() {
-            self.attach_joint_mark_displacements(&mut model)?;
+        drop(economic_labels);
+        if self.joint.is_some() && let Some(adverse) = &self.adverse_selection {
+            let axis = compiler
+                .mark_axis()
+                .ok_or("joint adverse price reset requires official MarkPrice")?;
+            for reset in &adverse.resets {
+                attachments
+                    .get_mut(reset.mode)
+                    .ok_or("joint adverse mark mode absent")?
+                    .displacements
+                    .push((reset, axis));
+            }
         }
         for attachment in &self.memory {
-            belief_qvi::attach_hawkes_memory(
-                flow_mut(&mut model, attachment.mode, &attachment.flow)?,
-                &attachment.parameters,
-                &attachment.axes,
-                &attachment.received_marks,
-            )?;
+            attachments
+                .get_mut(attachment.mode)
+                .ok_or("Hawkes attachment mode absent")?
+                .memory
+                .push(attachment);
+        }
+        // The separate mark-relative format may attach disjoint observations,
+        // running scenario costs and terminal costs before local compilation.
+        self.attach_edge_wealth(&mut model, &edge_displacement)?;
+        let inventory = |index| {
+            self.joint.as_ref()
+                .filter(|joint| joint.mark_wealth.is_some())
+                .and_then(|joint| joint.law.catalog.get(index))
+                .map(|state: &super::parametric::CatalogMode| state.inventory_lots)
+                .ok_or_else(|| "local wealth path outside joint execution catalog".into())
+        };
+        for (mode, rows) in model.modes.iter_mut().zip(attachments) {
+            compiler.compile(mode, self.contract.as_ref(), rows, &inventory)?;
         }
         for &axis in &self.edge_taper {
             let values = domain
@@ -1135,20 +1064,20 @@ impl Program {
             .features
             .iter()
             .position(|f| matches!(f, qvi_runtime::Feature::MarkPrice));
+        let joint_labels = self.joint_wealth.iter()
+            .map(|a| (a.mode, a.flow.as_str(), a.label.as_str()))
+            .collect::<std::collections::BTreeSet<_>>();
+        let edge_labels = self.edge_wealth.iter()
+            .map(|a| (a.mode, a.flow.as_str(), a.label.as_str()))
+            .collect::<std::collections::BTreeSet<_>>();
         for reset in &adverse.resets {
             let factor = 1.0 + super::adverse_selection::fill_mark_displacement(
                 reset.side, reset.displacement_bp,
             )?;
-            if self
-                .edge_wealth
-                .iter()
-                .any(|a| a.mode == reset.mode && a.flow == reset.flow && a.label == reset.label)
-            {
+            let key = (reset.mode, reset.flow.as_str(), reset.label.as_str());
+            if edge_labels.contains(&key) {
                 if edge
-                    .insert(
-                        (reset.mode, reset.flow.as_str(), reset.label.as_str()),
-                        (reset.side, reset.displacement_bp),
-                    )
+                    .insert(key, (reset.side, reset.displacement_bp))
                     .is_some()
                 {
                     return Err("duplicate adverse selection reset".into());
@@ -1157,11 +1086,7 @@ impl Program {
             }
             let axis = self.hidden_states - 1
                 + feature.ok_or("adverse selection needs the official mark feature")?;
-            if !self
-                .joint_wealth
-                .iter()
-                .any(|a| a.mode == reset.mode && a.flow == reset.flow && a.label == reset.label)
-            {
+            if !joint_labels.contains(&key) {
                 return Err("adverse selection reset names a label without joint wealth".into());
             }
             let flow = model
@@ -1192,71 +1117,13 @@ impl Program {
                 );
             }
             if factors
-                .insert(
-                    (reset.mode, reset.flow.as_str(), reset.label.as_str()),
-                    factor,
-                )
+                .insert(key, factor)
                 .is_some()
             {
                 return Err("duplicate adverse selection reset".into());
             }
         }
         Ok((factors, edge))
-    }
-    /// The price used for wealth must also become the successor's physical
-    /// price. Preserve each edge reset's slot transport, then add the common
-    /// side*(new_mark-old_mark) displacement; no second markout penalty.
-    fn attach_joint_mark_displacements(&self, model: &mut Model) -> Result<()> {
-        let Some(adverse) = &self.adverse_selection else {
-            return Ok(());
-        };
-        let offset = self.hidden_states - 1;
-        let mark_axis = offset
-            + self
-                .binding
-                .features
-                .iter()
-                .position(|f| matches!(f, qvi_runtime::Feature::MarkPrice))
-                .ok_or("joint adverse price reset requires official MarkPrice")?;
-        for reset in &adverse.resets {
-            let flow = flow_mut(model, reset.mode, &reset.flow)?;
-            let observations = if let Some(batch) = &mut flow.scheduled {
-                &mut batch.observations
-            } else {
-                &mut flow.observations
-            };
-            let mark = observations
-                .iter_mut()
-                .find(|m| m.label == reset.label)
-                .ok_or("joint adverse mark label missing")?;
-            if mark.reset.scale[mark_axis] != 1.0
-                || mark.reset.shift[mark_axis] != 0.0
-                || mark
-                    .reset
-                    .couplings
-                    .get(mark_axis)
-                    .is_some_and(|row| row.iter().any(|v| *v != 0.0))
-            {
-                return Err(
-                    "joint adverse mark displacement is already in the physical reset".into(),
-                );
-            }
-            let delta = super::adverse_selection::fill_mark_displacement(
-                reset.side, reset.displacement_bp,
-            )?;
-            mark.reset.scale[mark_axis] += delta;
-            if delta != 0.0 {
-                if mark.reset.couplings.is_empty() {
-                    mark.reset.couplings = vec![vec![0.0; self.dimension]; self.dimension];
-                }
-                for (i, feature) in self.binding.features.iter().enumerate() {
-                    if let qvi_runtime::Feature::QuoteEdge { side, .. } = feature {
-                        mark.reset.couplings[offset + i][mark_axis] += f64::from(*side) * delta;
-                    }
-                }
-            }
-        }
-        Ok(())
     }
     /// A release that can send commands books adverse selection for every
     /// maker fill: each joint wealth attachment with a maker leg needs a
@@ -1266,11 +1133,13 @@ impl Program {
         if self.modes.iter().all(|m| m.interventions.is_empty()) {
             return Ok(());
         }
-        let resets = self
-            .adverse_selection
-            .as_ref()
-            .map(|a| a.resets.as_slice())
-            .unwrap_or_default();
+        let mut resets = std::collections::BTreeMap::new();
+        if let Some(adverse) = &self.adverse_selection {
+            for reset in &adverse.resets {
+                resets.entry((reset.mode, reset.flow.as_str(), reset.label.as_str()))
+                    .or_insert(reset);
+            }
+        }
         let joint = self.joint_wealth.iter().map(|a| {
             let sides: std::collections::BTreeSet<i8> = a
                 .paths
@@ -1295,9 +1164,7 @@ impl Program {
             if sides.is_empty() {
                 continue;
             }
-            let reset = resets
-                .iter()
-                .find(|r| r.mode == mode && &r.flow == flow && &r.label == label);
+            let reset = resets.get(&(mode, flow.as_str(), label.as_str()));
             match reset {
                 Some(r) if sides.len() == 1 && sides.contains(&r.side) => {}
                 Some(_) => {

@@ -486,6 +486,15 @@ pub fn loads(
     renewal_interval_ms: u64,
     pools: &[Pool],
 ) -> Vec<Load> {
+    scheduler_loads(binding, policy, Some(renewal_interval_ms), pools)
+}
+
+fn scheduler_loads(
+    binding: &Binding,
+    policy: &Policy,
+    renewal_interval_ms: Option<u64>,
+    pools: &[Pool],
+) -> Vec<Load> {
     let commission = crate::auto_recovery::reads_commission(binding);
     pools
         .iter()
@@ -520,11 +529,9 @@ pub fn loads(
                     }
                 }
             }
-            parts.push((
-                Work::Deadman,
-                per_window(window, renewal_interval_ms),
-                cost(Work::Deadman, pool),
-            ));
+            if let Some(interval) = renewal_interval_ms {
+                parts.push((Work::Deadman, per_window(window, interval), cost(Work::Deadman, pool)));
+            }
             let total = parts
                 .iter()
                 .map(|(_, n, c)| n.saturating_mul(*c))
@@ -541,10 +548,19 @@ pub fn check(
     renewal_interval_ms: u64,
     pools: &[Pool],
 ) -> Result<()> {
+    check_scheduler(binding, policy, Some(renewal_interval_ms), pools)
+}
+
+pub(crate) fn check_scheduler(
+    binding: &Binding,
+    policy: &Policy,
+    renewal_interval_ms: Option<u64>,
+    pools: &[Pool],
+) -> Result<()> {
     if pools.is_empty() || pools.iter().any(|p| p.capacity == 0 || p.window_ms == 0) {
         return Err("request load requires nonzero current limits".into());
     }
-    for load in loads(binding, policy, renewal_interval_ms, pools) {
+    for load in scheduler_loads(binding, policy, renewal_interval_ms, pools) {
         if load.total > load.allowed() {
             return Err(format!(
                 "execution.recovery against Binance's documented request costs: {}; \

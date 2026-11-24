@@ -4,6 +4,7 @@
 pub mod action_domain;
 pub mod adverse_selection;
 pub mod control;
+pub mod generated;
 pub mod hawkes;
 pub mod latency;
 pub mod market;

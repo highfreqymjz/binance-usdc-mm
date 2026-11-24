@@ -97,6 +97,18 @@ impl LinearWealth {
             .get(destination.0)
             .and_then(|r| r.get(destination.1))
             .ok_or("missing destination inventory law")?;
+        self.transition_at_inventory(dimension, (q, q_next), mark_after, fills, settled_cash)
+    }
+
+    /// Compile a physical path from the inventory of its two execution states.
+    pub(crate) fn transition_at_inventory(
+        &self,
+        dimension: usize,
+        (q, q_next): (i64, i64),
+        mark_after: &Affine,
+        fills: &[FillLeg],
+        settled_cash: f64,
+    ) -> Result<Affine> {
         if mark_after.coefficients.len() != dimension
             || !mark_after.nonlinear.is_empty()
             || !settled_cash.is_finite()

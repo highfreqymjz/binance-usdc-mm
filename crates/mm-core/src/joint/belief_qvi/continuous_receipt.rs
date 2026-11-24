@@ -461,8 +461,7 @@ impl JointKernel<'_> {
             }
             let mode = branch.state.mode;
             let f = self.model.joint_flow(&branch.state, flow)?;
-            if f.scheduled.is_some() || self.law.command_activations.iter().any(|a| a.mode == mode)
-            {
+            if f.scheduled.is_some() || self.law.activations_of(mode).next().is_some() {
                 return Err(unsupported());
             }
             let mut advanced = branch.clone();

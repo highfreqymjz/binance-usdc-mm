@@ -196,6 +196,11 @@ pub trait Io {
         binding: &Binding,
         pager: &mut Pager,
     ) -> Result<Vec<Value>>;
+    /// Expected deadman traffic of this scheduler. Account observers
+    /// share recovery but do not renew the venue protection timer.
+    fn observes_only(&self) -> bool {
+        false
+    }
     fn now_ns(&mut self) -> Result<u64>;
     /// Starts the reads staged by `query`/`page` in this step, after one
     /// commit makes their attempts durable (`service::AsyncReads::launch`).
@@ -829,12 +834,9 @@ impl Recovery {
                             &engine.state().requests,
                         )?;
                         let pools = crate::binance_request_load::pools_from_limits(&limits)?;
-                        crate::binance_request_load::check(
-                            binding,
-                            &self.policy,
-                            engine.state().safety.policy.renewal_interval_ms(),
-                            &pools,
-                        )?;
+                        let renewal = (!io.observes_only())
+                            .then(|| engine.state().safety.policy.renewal_interval_ms());
+                        crate::binance_request_load::check_scheduler(binding, &self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow
                         // parallel response cannot extend an older rules reply.
                         let ttl_ms = self

@@ -157,7 +157,7 @@ impl CommandSupport {
                 });
             }
             if unobserved {
-                for event in kernel.law.other_events.iter().filter(|e| e.mode == mode && e.flow == flow) {
+                for event in kernel.law.receipts_of(mode).filter(|e| e.flow == flow) {
                     let mark = spec.observations.iter().find(|m| m.label == event.label)
                         .ok_or("command support unobserved reset missing")?;
                     if insert(&mut self.modes, mark.reset.mode) {
@@ -175,9 +175,9 @@ impl CommandSupport {
             }
         }
         // Activation can install an amended generation without changing mode.
-        for activation in &kernel.law.command_activations {
-            if self.modes.contains(&activation.mode) {
-                let mut edge = Edge::identity(kernel.law, activation.mode)?;
+        for &mode in &self.modes {
+            for activation in kernel.law.activations_of(mode) {
+                let mut edge = Edge::identity(kernel.law, mode)?;
                 edge.activation = Some(activation.command);
                 edges.push(edge);
             }
@@ -243,8 +243,8 @@ impl CommandSupport {
             let spec = kernel.model.modes.get(mode)
                 .and_then(|m| m.flows.iter().find(|f| f.id == flow))
                 .ok_or("command support receipt flow missing")?;
-            for event in kernel.law.other_events.iter().filter(|e| {
-                e.mode == mode && e.flow == flow
+            for event in kernel.law.receipts_of(mode).filter(|e| {
+                e.flow == flow
                     && observed_joint_label(&e.label) == observed_joint_label(label)
             }) {
                 let mark = spec.observations.iter().find(|m| m.label == event.label)
@@ -287,11 +287,7 @@ impl CommandSupport {
                     if transport.confirm(index).is_err() {
                         continue;
                     }
-                    if let Some(destination) = law.catalog.iter().position(|m| {
-                        m.inventory_lots == transport.state.inventory_lots
-                            && m.sides == transport.state.sides
-                            && m.commands == transport.state.commands
-                    }) {
+                    if let Some(destination) = law.transport_destinations(&transport.state).next() {
                         edges.push(Edge {
                             source: mode,
                             destination,
@@ -327,10 +323,7 @@ impl CommandSupport {
         let Some(configurations) = &self.configurations else {
             return Ok(None);
         };
-        let binding = law
-            .interventions
-            .iter()
-            .find(|binding| binding.mode == prior.known_mode && binding.action == *id)
+        let binding = law.intervention_binding(prior.known_mode, id)
             .ok_or("prepared support intervention transport missing")?;
         let action = model.modes[prior.known_mode]
             .interventions
@@ -444,10 +437,7 @@ impl CommandSupport {
         }
         let mut edges = Vec::new();
         for &(mode, index) in &active.locations {
-            let binding = law
-                .local_execution
-                .iter()
-                .find(|b| b.mode == mode && b.command == index && b.status == status)
+            let binding = law.local_binding(mode, index, status)
                 .ok_or("omitted local command phase map is incomplete")?;
             edges.push(Edge {
                 source: mode,

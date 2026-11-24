@@ -38,10 +38,10 @@ pub mod public_learner;
 use crate::{
     Result,
     execution::Binding,
-    release_builder::{Generator, SeedRequest},
+    release_builder::{Generator, SeedRequest, training_spec},
     release_calibration::Plan,
     session::{Session, TappedBatch},
-    training_export::{Assembler, Dataset},
+    training_export::{Assembler, Dataset, handoff},
 };
 use mm_core::{
     contracts::ModelRelease,
@@ -550,10 +550,8 @@ fn depth_ahead_lots(state: &State, levels: usize) -> Result<Vec<i64>> {
     Ok(out)
 }
 
-/// What the fit thread writes to the build process's standard input, and
-/// what that process reads: the mandate completed by the contract and the
-/// seed, the window's dataset under the seed's prior, and the own-order
-/// evidence exported through the seed's journal cut.
+/// Build job header. The window follows it as a stream of audit receipts
+/// and annotated records under the seed's prior.
 #[derive(Serialize)]
 struct BuildJobRef<'a> {
     policy: &'a Policy,
@@ -562,21 +560,11 @@ struct BuildJobRef<'a> {
     directory: &'a Path,
     /// Own-order evidence of the Core journal through the seed's cut, when
     /// the policy asks for it and the instance has any.
+    #[serde(skip)]
     own_orders: Option<crate::action_evidence::Dataset>,
     /// SHA-256 of the dataset's full encoding, taken where it was assembled
     /// and checked (`prepare_live_window`).
     dataset_sha256: String,
-    /// Owned: once the job is written the window's copy is released, so the
-    /// service does not hold it for the duration of the build. Sent without
-    /// its retained wire payloads, which no fit reads, and with each receipt
-    /// written once (`training_export::handoff`).
-    #[serde(serialize_with = "handed_off")]
-    dataset: Dataset,
-}
-fn handed_off<S: serde::Serializer>(dataset: &Dataset, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-    crate::training_export::handoff::Outgoing::of(dataset)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(serializer)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -585,9 +573,9 @@ struct BuildJob {
     generator: Generator,
     shadow: bool,
     directory: PathBuf,
+    #[serde(skip)]
     own_orders: Option<crate::action_evidence::Dataset>,
     dataset_sha256: String,
-    dataset: crate::training_export::handoff::Incoming,
 }
 /// What the build process answers on its standard output. The release
 /// itself is the staged file: the service reads and checks it again.
@@ -628,9 +616,9 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     }
     mm_core::joint::build_stage::start();
     mm_core::joint::build_stage::enter("DatasetDecode");
-    let job: BuildJob =
-        serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, input))
-            .map_err(|e| format!("model build job: {e}"))?;
+    let mut stream = handoff::Reader::new(std::io::BufReader::with_capacity(1 << 20, input));
+    let mut job: BuildJob = stream.read_frame("job header")?;
+    job.own_orders = stream.read_own_orders()?;
     job.policy.validate()?;
     let BuildJob {
         policy,
@@ -639,21 +627,14 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         directory,
         own_orders,
         dataset_sha256,
-        dataset,
     } = job;
-    let dataset = dataset.into_dataset()?;
-    // The decoded wire form is gone; its peak is not kept for the fits.
-    return_freed_memory();
+    let dataset = stream.read_dataset()?;
     mm_core::joint::build_stage::count("sequences", dataset.sequences.len());
     mm_core::joint::build_stage::count(
         "records",
         dataset.sequences.iter().map(|s| s.received.len()).sum(),
     );
     mm_core::joint::build_stage::count("receipts", dataset.receipt_audit.len());
-    // The calibration reads and identifies the evidence by its bytes.
-    let own_orders = own_orders
-        .map(|evidence| serde_json::to_vec(&evidence).map_err(|e| e.to_string()))
-        .transpose()?;
     let plan = Plan {
         qualification: policy
             .own_orders
@@ -677,8 +658,9 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         &plan,
         &dataset,
         dataset_sha256,
-        own_orders.as_deref(),
+        own_orders.as_ref(),
     )?;
+    drop(own_orders);
     // The fits are done: the window and the plan's generator are not read
     // by the solve, which is the other large allocation of a build.
     drop(dataset);
@@ -706,7 +688,8 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
 /// with the model it has.
 fn build_in_process(
     binding: &Binding,
-    job: BuildJobRef<'_>,
+    mut job: BuildJobRef<'_>,
+    dataset: Dataset,
     state: &State,
 ) -> Result<Candidate> {
     use std::io::Write;
@@ -768,11 +751,16 @@ fn build_in_process(
     // A process that ends early closes the pipe: its own report says why,
     // and a job this side could not encode is reported with it.
     let sent = match child.stdin.take() {
-        None => Err("model build process has no input".to_string()),
+        None => {
+            drop(dataset);
+            Err("model build process has no input".to_string())
+        }
         Some(stdin) => {
             let mut writer = std::io::BufWriter::with_capacity(1 << 20, stdin);
-            serde_json::to_writer(&mut writer, &job)
-                .map_err(|e| e.to_string())
+            let own_orders = job.own_orders.take();
+            handoff::write_frame(&mut writer, &job)
+                .and_then(|()| handoff::write_own_orders(&mut writer, own_orders))
+                .and_then(|()| handoff::write_dataset(&mut writer, dataset))
                 .and_then(|()| writer.flush().map_err(|e| e.to_string()))
         }
     };
@@ -932,7 +920,7 @@ fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generati
     upgrade: bool, own_orders: Option<crate::action_evidence::Dataset>, shadow: bool, directory: &Path,
 ) -> Result<Candidate> {
     let mut g = generator(policy, binding, state)?;
-    let spec = g.spec()?;
+    let spec = training_spec(&g)?;
     let dataset = window_dataset(
         &generations,
         &binding.contract.identity.instrument,
@@ -979,8 +967,8 @@ fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generati
             directory,
             own_orders,
             dataset_sha256,
-            dataset,
         },
+        dataset,
         state,
     )
 }
@@ -1299,7 +1287,7 @@ impl Collection {
         if self.window.current.is_none() {
             // The window's observation contract is the mandate's;
             // its prior is provisional until a fit names the seed.
-            match generator(policy, binding, state).and_then(|g| g.spec()) {
+            match generator(policy, binding, state).and_then(|g| training_spec(&g)) {
                 Ok(spec) => match Assembler::with_capacity(spec, policy.window_wire_bytes) {
                     Ok(assembler) => {
                         self.window.current = Some(assembler);

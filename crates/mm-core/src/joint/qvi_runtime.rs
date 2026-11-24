@@ -3459,6 +3459,33 @@ impl Artifact {
                 .map_or(room, |cap| i128::from(cap) - (high - low + position.abs()));
             i64::try_from(room.min(gross_room).max(0) / i128::from(lot)).unwrap_or(i64::MAX)
         };
+        // A direct Post can only add to one end of the current filled-order
+        // exposure. When a previous Maker intent may be withdrawn, let the
+        // exact prepared state determine that end instead.
+        let direct_margin = if unsent_maker {
+            Ok(None)
+        } else {
+            state.direct_post_margin(now_ns)
+        };
+        let check_direct_margin = |side: i8, price: i64, lots: i64| -> Result<()> {
+            let Some((margin, worst_price)) = direct_margin.as_ref().map_err(Clone::clone)? else {
+                return Ok(());
+            };
+            let &(lo, hi) = exposure.as_ref().map_err(Clone::clone)?;
+            let quantity = lots.checked_mul(lot).ok_or("Maker quantity atoms overflow")?;
+            let price = price.checked_mul(tick).ok_or("Maker price atoms overflow")?;
+            let (lo, hi) = match side {
+                1 => (Some(lo), hi.checked_add(quantity)),
+                -1 => (lo.checked_sub(quantity), Some(hi)),
+                _ => return Err("invalid Maker side".into()),
+            };
+            let magnitude = |end: Option<i64>| {
+                end.and_then(i64::checked_abs).ok_or("direct-Post exposure overflow")
+            };
+            let reachable = magnitude(lo)?.max(magnitude(hi)?);
+            let contract = &state.config.contract;
+            margin.check(contract, contract.notional(price.max(*worst_price), reachable)?)
+        };
         // Amend specifies total size. The smallest valid lot-aligned total
         // must strictly exceed actual cumulative fills at this decision.
         let minimum_total = |target: u64| {
@@ -3480,10 +3507,10 @@ impl Artifact {
                 continue;
             }
             let quantity_check = plan.commands.iter().try_for_each(|command| {
-                let (price, lots, minimum_total, prefix_cap) = match &command.action {
+                let (price, lots, minimum_total, direct_side) = match &command.action {
                     Action::Post { price, lots, side, .. } => {
                         let direct = plan.commands.len() == 1 && command.after_ack.is_empty();
-                        (*price, *lots, 1, direct.then(|| direct_post_cap(*side)))
+                        (*price, *lots, 1, direct.then_some(*side))
                     }
                     Action::Amend { key, price, total_lots, .. } => {
                         (*price, *total_lots, minimum_total(key.id)?, None)
@@ -3497,16 +3524,23 @@ impl Artifact {
                 match domain {
                     Ok(Some((minimum, maximum))) => {
                         let minimum = (*minimum).max(minimum_total);
-                        if let Some(cap) = prefix_cap && lots > cap {
-                            return Err(format!("{lots} lots exceed direct-Post reachable exposure cap {cap} at price {price}"));
+                        if let Some(side) = direct_side {
+                            let cap = direct_post_cap(side);
+                            if lots > cap {
+                                return Err(format!("{lots} lots exceed direct-Post reachable exposure cap {cap} at price {price}"));
+                            }
                         }
-                        if (minimum..=*maximum).contains(&lots) {
-                            Ok(())
-                        } else if minimum > *maximum {
-                            Err(format!("no legal total lots at price {price} after cumulative fills"))
-                        } else {
-                            Err(format!("{lots} lots outside current quantity range [{minimum}, {maximum}] at price {price}"))
+                        if !(minimum..=*maximum).contains(&lots) {
+                            return Err(if minimum > *maximum {
+                                format!("no legal total lots at price {price} after cumulative fills")
+                            } else {
+                                format!("{lots} lots outside current quantity range [{minimum}, {maximum}] at price {price}")
+                            });
                         }
+                        if let Some(side) = direct_side {
+                            check_direct_margin(side, price, lots)?;
+                        }
+                        Ok(())
                     }
                     Ok(None) => Err(format!("no legal venue lots at price {price}")),
                     Err(reason) => Err(reason.to_string()),
@@ -3548,19 +3582,11 @@ impl Artifact {
         for tier in &mut maker {
             let mut groups: Vec<_> = tier.iter_mut().collect();
             let mut intervals = VecDeque::new();
-            for (index, ((side, target, price, topology), group)) in groups.iter_mut().enumerate() {
+            for (index, (_, group)) in groups.iter_mut().enumerate() {
                 group.sort_unstable_by_key(|&(lots, id, _)| (lots, id));
-                let (lower, upper) = match venue_domains.get(price) {
-                    Some(Ok(Some((lower, upper)))) if *side == 0 => {
-                        ((*lower).max(minimum_total(*target)?), *upper)
-                    }
-                    Some(Ok(Some((lower, upper)))) if topology.is_empty() => {
-                        (*lower, (*upper).min(direct_post_cap(*side)))
-                    }
-                    Some(Ok(Some(bounds))) => *bounds,
-                    _ => (group[0].0, group[group.len() - 1].0),
-                };
-                intervals.push_back((index, 0, group.len(), lower, upper));
+                if let (Some(first), Some(last)) = (group.first(), group.last()) {
+                    intervals.push_back((index, 0, group.len(), first.0, last.0));
+                }
             }
             while budget > 0 {
                 let Some((index, lo, hi, lower, upper)) = intervals.pop_front() else { break };

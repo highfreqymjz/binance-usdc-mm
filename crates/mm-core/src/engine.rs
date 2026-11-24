@@ -118,7 +118,34 @@ pub struct AccountHealth {
     pub book_epoch: u64,
     pub book_sequence: u64,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The exact Core margin predicate evaluated against one marked account
+/// snapshot. The part already allocated to the held position may be reused
+/// in the total requirement.
+pub(crate) struct AccountMargin {
+    equity: i128,
+    free_margin: i128,
+    existing_margin: i128,
+}
+
+impl AccountMargin {
+    fn at_position(contract: &Contract, health: &AccountHealth, notional: i128) -> Result<Self> {
+        Ok(Self {
+            equity: health.equity,
+            free_margin: health.free_margin,
+            existing_margin: contract.required_margin(notional)?,
+        })
+    }
+
+    pub(crate) fn check(&self, contract: &Contract, notional: i128) -> Result<()> {
+        let margin = contract.required_margin(notional)?;
+        if margin > self.equity || margin.saturating_sub(self.existing_margin) > self.free_margin {
+            return Err("reachable prefix violates account margin".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CommandStatus {
     Waiting,
     Prepared,
@@ -1945,6 +1972,24 @@ impl State {
         Ok((low, high))
     }
 
+    /// Marked account resources and the most expensive existing open price.
+    /// Public Shadow has no private snapshot and uses its public scope.
+    pub(crate) fn direct_post_margin(&self, now: u64) -> Result<Option<(AccountMargin, i64)>> {
+        if self.health.is_none() {
+            return Ok(None);
+        }
+        let health = self.marked(self.reconciled(now)?)?;
+        let contract = &self.config.contract;
+        let position = self.ledger.position.checked_abs().ok_or("position overflow")?;
+        let notional = contract.notional(health.mark_price, position)?;
+        let margin = AccountMargin::at_position(contract, &health, notional)?;
+        let worst_price = self.orders.values()
+            .filter(|order| !order.order.terminal)
+            .map(|order| order.price)
+            .fold(health.mark_price, i64::max);
+        Ok(Some((margin, worst_price)))
+    }
+
     pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
         self.check_risk_horizon(now)?;
         let h = self.marked(self.healthy(now)?)?;
@@ -1956,7 +2001,6 @@ impl State {
             .max(high.checked_abs().ok_or("exposure overflow")?);
         let price = active.map(|o| o.price).fold(h.mark_price, i64::max);
         let notional = self.config.contract.notional(price, quantity)?;
-        let margin = self.config.contract.required_margin(notional)?;
         let position_notional = self.config.contract.notional(
             h.mark_price,
             self.ledger
@@ -1964,10 +2008,8 @@ impl State {
                 .checked_abs()
                 .ok_or("position overflow")?,
         )?;
-        let existing_margin = self.config.contract.required_margin(position_notional)?;
-        if margin > h.equity || margin.saturating_sub(existing_margin) > h.free_margin {
-            return Err("reachable prefix violates account margin".into());
-        }
+        AccountMargin::at_position(&self.config.contract, &h, position_notional)?
+            .check(&self.config.contract, notional)?;
         let (own, needed) = self.position_margin(&h, position_notional)?;
         if own < needed {
             return Err("position equity below its margin requirement".into());

@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v6-stopped-mark";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v7-held-flow-scope";
 mod mark_gain;
 
 struct DeterministicTimer {
@@ -360,7 +360,6 @@ enum ReceiptWeight<'a> {
     Immediate {
         label: &'a str,
         payload: &'a [(usize, f64)],
-        global_cap: Option<f64>,
     },
     Delivery {
         packet: super::DeliveryPacket<'a>,
@@ -690,17 +689,11 @@ impl JointKernel<'_> {
                 if !payload.is_empty() {
                     self.validate_atomic_mark_rows(flow, label, payload)?;
                 }
-                let cap = super::JointSupportProjection {
-                    upper_odds: None,
-                    public_count_ceiling: None,
-                }
-                .observation_upper(self.model, self.law, flow, observation)?;
                 (
                     label.as_str(),
                     ReceiptWeight::Immediate {
                         label: super::observed_joint_label(label),
                         payload,
-                        global_cap: cap,
                     },
                 )
             } else {
@@ -833,10 +826,28 @@ impl JointKernel<'_> {
         let zero = Interval::point(0.0);
         let one = Interval::point(1.0);
         let prior_mass = super::evolution::represented_mass(&prior.branches)?;
+        let mode_scope = std::cell::OnceCell::new();
+        let held_modes = || mode_scope.get_or_init(|| self.held_flow_modes(prior, flow));
         let slot_birth_rate = std::cell::OnceCell::new();
+        let births_per_second = || {
+            slot_birth_rate.get_or_init(|| {
+                self.delivery_slot_birth_rate_on(flow, held_modes().as_ref().ok()?.iter().copied())
+            })
+        };
+        let immediate_rate = std::cell::OnceCell::new();
+        let immediate_cap = |label| {
+            *immediate_rate.get_or_init(|| {
+                super::projection::immediate_mark_rate_on(
+                    self.model,
+                    flow,
+                    label,
+                    held_modes().as_ref().ok()?.iter().copied(),
+                )
+            })
+        };
         let unseen_jump = std::cell::OnceCell::new();
-        let global_activity = std::cell::OnceCell::new();
-        let global_mark = std::cell::OnceCell::new();
+        let tail_activity = std::cell::OnceCell::new();
+        let tail_mark = std::cell::OnceCell::new();
         let max_slot_burst = std::cell::OnceCell::new();
         let slot_growth = std::cell::OnceCell::new();
         let mut mixture = zero;
@@ -1012,12 +1023,7 @@ impl JointKernel<'_> {
                             }
                         }
                     }
-                    for a in self
-                        .law
-                        .command_activations
-                        .iter()
-                        .filter(|a| a.mode == point.state.mode)
-                    {
+                    for a in self.law.activations_of(point.state.mode) {
                         if point.command_effects[a.command] == super::CommandEffect::NotEffective {
                             hidden = hidden.add(Interval {
                                 lower: if a.price_guard.is_empty() {
@@ -1149,9 +1155,10 @@ impl JointKernel<'_> {
                     };
                     let tail = match weight {
                         _ if chance.upper == 0.0 => zero,
-                        ReceiptWeight::Immediate { global_cap, .. } => {
+                        ReceiptWeight::Immediate { label, .. } => {
                             chance.mul(Interval::point(
-                                global_cap.ok_or("unbounded marked intensity after hidden jump")?,
+                                immediate_cap(label)
+                                    .ok_or("unbounded marked intensity after hidden jump")?,
                             ))?
                         }
                         ReceiptWeight::Delivery { slot_cap, .. } => {
@@ -1162,13 +1169,15 @@ impl JointKernel<'_> {
                                 .delivery_slot_ceiling()
                                 .and_then(|n| u32::try_from(n).ok())
                                 .ok_or("initial delivery-slot ceiling not representable")?;
-                            let births = match slot_birth_rate
-                                .get_or_init(|| self.global_delivery_slot_birth_rate(flow))
-                            {
+                            let births = match births_per_second() {
                                 Some(rate) => rate.mul(duration)?,
                                 None => slot_growth
                                     .get_or_init(|| {
-                                        super::slot_growth::SlotGrowth::for_flow(self, flow)
+                                        super::slot_growth::SlotGrowth::for_flow(
+                                            self,
+                                            flow,
+                                            held_modes().as_ref().map_err(Clone::clone)?,
+                                        )
                                     })
                                     .as_ref()
                                     .map_err(Clone::clone)?
@@ -1260,30 +1269,28 @@ impl JointKernel<'_> {
                             }
                         }
                     } else if packet_mass.upper > 0.0 {
-                        let (regular, amount) = *global_activity.get_or_init(|| {
-                            let modes = (0..self.model.modes.len()).collect();
+                        let (regular, amount) = *tail_activity.get_or_init(|| {
+                            let Ok(modes) = held_modes() else {
+                                return (false, None);
+                            };
                             let regular = self
-                                .nonexplosive_flow_closure(prior, &modes)
+                                .nonexplosive_held_flow(Some(prior), modes, flow)
                                 .unwrap_or(false);
-                            (
-                                regular,
-                                regular
-                                    .then(|| self.global_abs_reward_rate(flow)?.mul(duration).ok())
-                                    .flatten(),
-                            )
+                            let amount = if regular {
+                                self.abs_reward_rate_on(flow, false, modes.iter().copied())
+                                    .and_then(|rate| rate.mul(duration).ok())
+                            } else {
+                                None
+                            };
+                            (regular, amount)
                         });
                         let cap = (|| {
                             Some(match weight {
-                                ReceiptWeight::Immediate { global_cap, .. } => {
-                                    Interval::point((*global_cap)?)
+                                ReceiptWeight::Immediate { label, .. } => {
+                                    Interval::point(immediate_cap(*label)?)
                                 }
                                 ReceiptWeight::Delivery { slot_cap, .. } => {
-                                    if slot_birth_rate
-                                        .get_or_init(|| self.global_delivery_slot_birth_rate(flow))
-                                        .as_ref()?
-                                        .upper
-                                        != 0.0
-                                    {
+                                    if births_per_second().as_ref()?.upper != 0.0 {
                                         return None;
                                     }
                                     crate::risk::integer_interval(
@@ -1295,8 +1302,10 @@ impl JointKernel<'_> {
                             })
                         })();
                         let burst = || *max_slot_burst.get_or_init(|| {
-                            self.law.events.iter().filter(|e| e.flow == flow)
-                                .try_fold(0usize, |n, e| Some(n.max(e.delivery_slot_births()?)))
+                            self.delivery_slot_burst_on(
+                                flow,
+                                held_modes().as_ref().ok()?.iter().copied(),
+                            )
                         });
                         let activity = amount.and_then(|v| {
                             if v.upper == 0.0 {
@@ -1306,7 +1315,7 @@ impl JointKernel<'_> {
                                 // With compensator caps R, B and jump size <= k for J,
                                 // d(JA) = J_- dA + A_- dJ + d[J,A] gives
                                 // E[JA] <= BR t^2 + k R t. No independent-fill assumption.
-                                let births = (*slot_birth_rate.get_or_init(|| self.global_delivery_slot_birth_rate(flow)))?
+                                let births = (*births_per_second())?
                                     .mul(duration).ok()?;
                                 let initial = crate::risk::integer_interval(point.delivery_slot_ceiling()? as i128);
                                 let k = crate::risk::integer_interval(burst()? as i128);
@@ -1320,7 +1329,13 @@ impl JointKernel<'_> {
                         // The compensator covers the whole stopped leg; do NOT
                         // multiply it by the chance of a hidden jump again.
                         let whole = self.mark_wealth.is_none()
-                            || self.law.catalog.iter().all(|m| m.inventory_lots == 0);
+                            || held_modes().as_ref().is_ok_and(|modes| {
+                                modes.iter().all(|&mode| {
+                                    self.law.catalog
+                                        .get(mode)
+                                        .is_some_and(|mode| mode.inventory_lots == 0)
+                                })
+                            });
                         add_weighted_moment(
                             &mut destination.pre_wealth,
                             mass,
@@ -1334,11 +1349,17 @@ impl JointKernel<'_> {
                             let stopped = (|| {
                                 regular.then_some(())?;
                                 let mark = self.mark_wealth?;
-                                let rates = (*global_mark
-                                    .get_or_init(|| mark_gain::Rates::global(self, flow, mark)))?;
+                                let rates = (*tail_mark.get_or_init(|| {
+                                    mark_gain::Rates::on_modes(
+                                        self,
+                                        flow,
+                                        mark,
+                                        held_modes().as_ref().ok()?.iter().copied(),
+                                    )
+                                }))?;
                                 if cap.is_none() && let ReceiptWeight::Delivery { slot_cap, .. } = weight {
                                     return rates.weighted_delivery(dt, point.delivery_slot_ceiling()?, burst()?,
-                                        (*slot_birth_rate.get_or_init(|| self.global_delivery_slot_birth_rate(flow)))?,
+                                        (*births_per_second())?,
                                         *slot_cap, evidence);
                                 }
                                 rates.weighted(
@@ -1362,7 +1383,12 @@ impl JointKernel<'_> {
                     if unresolved.upper > 0.0 && destination.jump_wealth_density.is_some() {
                         let reward = *unseen_jump.get_or_init(|| match weight {
                             ReceiptWeight::Immediate { label, payload, .. } => {
-                                self.global_packet_jump(flow, label, payload)
+                                self.packet_jump_on(
+                                    flow,
+                                    label,
+                                    payload,
+                                    held_modes().as_ref().ok()?.iter().copied(),
+                                )
                             }
                             ReceiptWeight::Delivery { .. } => Some(zero),
                         });

@@ -228,6 +228,9 @@ pub struct ConfigFile {
     pub status_socket: Option<PathBuf>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
+    /// Explicit authenticated account reads for the no-send Shadow command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_observation: Option<crate::driver::AccountObservation>,
     /// Local maximum accepted rule age; the exchange does not promise a TTL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub official_rules: Option<stream::OfficialRulesPolicy>,
@@ -1161,6 +1164,14 @@ pub fn validate_execution_timing(
     config: &ConfigFile,
     execution: &crate::driver::Config,
 ) -> Result<()> {
+    validate_scheduler_timing(config, execution, false)
+}
+
+fn validate_scheduler_timing(
+    config: &ConfigFile,
+    execution: &crate::driver::Config,
+    account_observation: bool,
+) -> Result<()> {
     let admission = execution.maximum_admission_ms;
     let timeout = config.timeout_ms;
     if admission < timeout {
@@ -1178,7 +1189,7 @@ pub fn validate_execution_timing(
     }
     let recovery = &execution.recovery;
     let ttl = recovery.health_ttl_ms;
-    if admission >= ttl {
+    if !account_observation && admission >= ttl {
         return Err(format!(
             "execution.maximum_admission_ms ({admission}) is not below \
              execution.recovery.health_ttl_ms ({ttl}): no deadman renewal could complete \
@@ -1204,7 +1215,7 @@ pub fn validate_execution_timing(
         .saturating_add(recovery.maximum_cycle_ms.saturating_mul(2))
         .saturating_add(ping)
         .saturating_add(admission.saturating_mul(2));
-    if needed >= ttl {
+    if !account_observation && needed >= ttl {
         return Err(format!(
             "execution.recovery.health_ttl_ms ({ttl}) must exceed recovery.refresh_ms ({}) + \
              2 × recovery.maximum_cycle_ms ({}) + ping_interval_ms ({ping}) + 2 × \
@@ -1235,13 +1246,9 @@ pub fn validate_execution_timing(
             ));
         }
     }
-    let interval = core.safety_policy.renewal_interval_ms();
-    {
-        // Startup checks the configured ceiling; a fresh exchangeInfo response
-        // independently validates it against current venue capacities.
-        let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits)?;
-        crate::binance_request_load::check(&config.binding, recovery, interval, &pools)?;
-    }
+    let interval = (!account_observation).then(|| core.safety_policy.renewal_interval_ms());
+    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits)?;
+    crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
     // (what, queries each, period): the cycles that start at most once per
     // period.
     let binding = &config.binding;
@@ -1284,11 +1291,10 @@ pub fn validate_execution_timing(
         .command_costs
         .get("query")
         .ok_or("missing query request costs")?;
-    let deadman_costs = core
-        .requests
-        .command_costs
-        .get(mm_core::service::Kind::Deadman.cost_key())
-        .ok_or("missing deadman request costs")?;
+    let deadman_costs = interval.map(|_| {
+        core.requests.command_costs.get(Kind::Deadman.cost_key())
+            .ok_or("missing deadman request costs")
+    }).transpose()?;
     for (dimension, limit) in &core.requests.budget.limits {
         let query = query_costs.get(dimension).copied().unwrap_or(0);
         let mut parts = Vec::new();
@@ -1314,8 +1320,8 @@ pub fn validate_execution_timing(
                 "{count} {what} of at least {queries} queries ({cost})"
             ));
         }
-        let renewals = (limit.window_ms / interval.max(1)).saturating_add(1);
-        let mut deadman_each = deadman_costs.get(dimension).copied().unwrap_or(0);
+        let renewals = interval.map_or(0, |interval| (limit.window_ms / interval.max(1)).saturating_add(1));
+        let mut deadman_each = deadman_costs.and_then(|costs| costs.get(dimension)).copied().unwrap_or(0);
         if dimension.starts_with("x-mbx-used-weight-") {
             deadman_each = work_cost_with_floor(Work::Deadman, deadman_each);
         }
@@ -1417,6 +1423,7 @@ pub struct Report {
     pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
     pub decision_shadow_no_send: bool,
+    pub account_observation: bool,
     pub compute_deadlines: u64,
     /// Maximum receive-to-apply lag sampled on admitted ingress.
     pub maximum_ingress_lag_ns: u64,
@@ -1519,10 +1526,13 @@ impl ConfigFile {
         }
         Ok(())
     }
-    /// Enforce the same public-only boundary in preflight and at startup.
+    /// Shared fence for public and authenticated decision Shadow.
     pub fn validate_shadow_fence(&self) -> Result<()> {
-        if self.private || self.execution.is_some() || self.control_socket.is_some() {
-            return Err("Decision Shadow requires private=false and no execution or control socket".into());
+        if self.execution.is_some() || self.control_socket.is_some() {
+            return Err("Decision Shadow requires no execution or control socket".into());
+        }
+        if self.private != self.account_observation.is_some() {
+            return Err("Shadow private evidence requires an explicit account_observation policy".into());
         }
         for caps in [&self.core.contract.capabilities, &self.binding.contract.capabilities] {
             if caps.post_only || caps.cancel || caps.amend_loses_priority || caps.reduce_only_limit || caps.reduce_only_market {
@@ -1534,8 +1544,27 @@ impl ConfigFile {
         }
         Ok(())
     }
+    fn observation_scheduler(&self) -> Option<crate::driver::Config> {
+        self.account_observation.as_ref().map(|policy| {
+            policy.scheduler(state_dir(self).join("account-shadow.authority.json"))
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
+        if let Some(observation) = self.observation_scheduler() {
+            self.validate_shadow_fence()?;
+            if [&self.core_wal, &self.evidence_wal, &self.stop_file].iter().any(|path| {
+                same_file(&observation.authority, path)
+            }) {
+                return Err("account Shadow lease path overlaps the instance's evidence or stop path".into());
+            }
+            observation.recovery.validate()?;
+            if observation.clock_check_interval_ms == 0 || observation.server_uncertainty_ms == 0 {
+                return Err("account Shadow requires positive clock-check interval and uncertainty".into());
+            }
+            validate_scheduler_timing(self, &observation, true)?;
+        }
         if let Some(storage) = &self.storage_budget {
             storage.validate()?;
         }
@@ -1550,7 +1579,7 @@ impl ConfigFile {
         if let Some(policy) = self.official_rules {
             policy.validate(self.timeout_ms)?;
         }
-        if self.execution.is_none() {
+        if self.execution.is_none() && self.account_observation.is_none() {
             self.official_rules
                 .ok_or("public run requires explicit official_rules policy")?;
             let policy = self
@@ -1769,8 +1798,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
     run_claimed(config, resume, duration, None, false)
 }
-/// Run the explicit public-data decision diagnostic. The process is fenced
-/// from private feeds, command sockets and venue execution before startup.
+/// Run the no-send decision diagnostic with the configured evidence sources.
 pub fn run_shadow(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
     run_claimed(config, resume, duration, None, true)
 }
@@ -1926,6 +1954,15 @@ pub(crate) fn run_stoppable(
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
+    let observation_scheduler = config.observation_scheduler();
+    let account_observation = observation_scheduler.is_some();
+    if account_observation && !decision_shadow {
+        return Err("account_observation is available only through the no-send Shadow command".into());
+    }
+    if account_observation && (injected_exit.is_some() || claimed.is_some()) {
+        return Err("account Shadow cannot use an execution exit or trading authority".into());
+    }
+    let scheduler = config.execution.as_ref().or(observation_scheduler.as_ref());
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     if decision_shadow {
         config.validate_shadow_fence()?;
@@ -2062,7 +2099,7 @@ pub(crate) fn run_stoppable(
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
     if decision_shadow {
-        session.enable_decision_shadow();
+        session.enable_decision_shadow(account_observation);
     }
     // The model in force: the configured release, or the one the lifecycle
     // built for the epoch the journal has installed. The lifecycle replaces
@@ -2118,8 +2155,7 @@ pub(crate) fn run_stoppable(
             "execution requires private evidence and a model release or model lifecycle".into(),
         );
     }
-    // Shadow without a release is public read-only collection: the model
-    // is reported unavailable, never replaced by another decision path.
+    // Shadow can collect evidence before a release is available.
     let model_status = match (&active_release, &lifecycle) {
         (Some(release), _) => format!(
             "ModelConfigured {}; readiness requires current facts and action certificates",
@@ -2140,6 +2176,7 @@ pub(crate) fn run_stoppable(
             ("resume", i128::from(resume)),
             ("private", i128::from(config.private)),
             ("execution", i128::from(config.execution.is_some())),
+            ("account_observation", i128::from(account_observation)),
         ],
     );
     // A failed configured logger must not look like healthy disabled logging.
@@ -2236,9 +2273,9 @@ pub(crate) fn run_stoppable(
     if decision_shadow && config.model_release.is_none() && lifecycle.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
-                .detail("ModelUnavailable: shadow has no ModelRelease; public read-only collection, no candidates"),
+                .detail("ModelUnavailable: shadow has no ModelRelease; read-only collection, no candidates"),
         );
-        eprintln!("shadow: {model_status}; public read-only collection");
+        eprintln!("shadow: {model_status}; read-only collection");
     }
     if let Some(origin) = &resumed_from {
         for reason in &origin.rejected {
@@ -2315,7 +2352,7 @@ pub(crate) fn run_stoppable(
         .map_err(|e| e.to_string())?;
     // Nothing may reach the venue during a persisted rate-limit cooldown,
     // and the driver's startup requests are outside the request budget.
-    if let Some(execution) = &config.execution {
+    if let Some(execution) = scheduler {
         crate::driver::refuse_while_cooling_down(
             engine.state().requests.budget.blocked_until_ms,
             wall() / 1_000_000,
@@ -2331,9 +2368,7 @@ pub(crate) fn run_stoppable(
     // right after it.
     let startup_stop = || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst));
     let mut startup_interrupted = startup_stop();
-    let mut driver = config
-        .execution
-        .clone()
+    let mut driver = scheduler.cloned()
         .filter(|_| !startup_interrupted)
         .map(|c| {
             let link = io.link(
@@ -2351,6 +2386,7 @@ pub(crate) fn run_stoppable(
                 config.core.safety_policy.delivery_budget_ms,
                 claimed,
                 link,
+                account_observation,
             )
         })
         .transpose()?;
@@ -2361,7 +2397,7 @@ pub(crate) fn run_stoppable(
     // Clock measurement is a budgeted, durable driver operation. Observe
     // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
-    let mut public_requests = if config.execution.is_none() && io.public_authorities {
+    let mut public_requests = if scheduler.is_none() && io.public_authorities {
         Some(PublicRequests::new(
             &mut engine,
             config
@@ -2377,10 +2413,10 @@ pub(crate) fn run_stoppable(
         None
     };
     let gate = Arc::new(AtomicBool::new(
-        config.execution.is_none() && public_requests.is_none(),
+        scheduler.is_none() && public_requests.is_none(),
     ));
     let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
-    let broker = if config.execution.is_some() || public_requests.is_some() {
+    let broker = if scheduler.is_some() || public_requests.is_some() {
         Some(crate::broker::Broker::new(
             budget_tx,
             Duration::from_millis(config.timeout_ms),
@@ -2546,9 +2582,7 @@ pub(crate) fn run_stoppable(
         config.public_overload.maximum,
         Duration::from_millis(config.public_overload.window_ms),
     );
-    let backlog_ns = config
-        .execution
-        .as_ref()
+    let backlog_ns = scheduler
         .map_or(config.public_overload.maximum_backlog_ms, |e| {
             e.recovery.health_ttl_ms
         })
@@ -2561,6 +2595,9 @@ pub(crate) fn run_stoppable(
                      session: &mut Session,
                      driver: &mut Option<crate::driver::Driver>,
                      injected: &mut Option<Box<dyn StopExit>>| {
+        if decision_shadow {
+            return;
+        }
         let exit: &mut dyn StopExit = match (driver.as_mut(), injected.as_deref_mut()) {
             (Some(driver), _) => driver,
             (None, Some(exit)) => exit,
@@ -3090,7 +3127,7 @@ pub(crate) fn run_stoppable(
                             );
                             continue;
                         }
-                        if let Some(execution) = &config.execution
+                        if let Some(execution) = scheduler
                             && record.kind.starts_with("private")
                             && now.saturating_sub(record.receive_ns)
                                 > execution
@@ -3773,6 +3810,7 @@ pub(crate) fn run_stoppable(
             repaired_tails,
             clean_shutdown,
             decision_shadow_no_send: decision_shadow,
+            account_observation,
             compute_deadlines: session.compute_deadlines(),
             maximum_ingress_lag_ns,
             peak_rss_bytes: crate::runlog::peak_rss_bytes(),

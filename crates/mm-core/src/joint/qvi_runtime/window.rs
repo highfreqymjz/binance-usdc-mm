@@ -128,6 +128,27 @@ fn suffix_key(state: &JointPosterior) -> Result<[u8; 32]> {
     crate::joint::shared::Interner::key(state)
 }
 
+#[derive(Default)]
+struct RootOmissions {
+    diagnostics: Vec<String>,
+    compute_deadline: bool,
+}
+
+impl RootOmissions {
+    fn record_action(&mut self, id: &str, reason: &str) {
+        self.compute_deadline |= qvi::compute_deadline(reason);
+        self.diagnostics.push(format!("{id}: {reason}"));
+    }
+
+    fn missing_baseline(&self) -> String {
+        if self.compute_deadline {
+            format!("{}: no valued no-new-risk baseline; protective handling required", qvi::COMPUTE_DEADLINE)
+        } else {
+            "no modeled no-new-risk baseline; protective handling required".into()
+        }
+    }
+}
+
 struct WindowPolicy<'a> {
     artifact: &'a Artifact,
     runtime: &'a JointRuntime,
@@ -142,7 +163,7 @@ struct WindowPolicy<'a> {
     track_inventory: bool,
     prefix_checks: Option<RootPrefixChecks>,
     continuation_budget: std::cell::RefCell<ContinuationBudget>,
-    root_omissions: std::cell::RefCell<Vec<String>>,
+    root_omissions: std::cell::RefCell<RootOmissions>,
 }
 
 impl<'a> WindowPolicy<'a> {
@@ -215,8 +236,13 @@ impl<'a> WindowPolicy<'a> {
         row
     }
 
+    fn review_remaining(&self, time: f64, remaining: f64) -> f64 {
+        // Keep the originally offered review at W on the extended graph.
+        let cut = if time < self.end { self.end } else { self.business_end() };
+        remaining.min(cut - time)
+    }
+
     fn paired_menu(&self, state: &JointPosterior, remaining: f64, root: bool) -> Result<Vec<String>> {
-        let mode = self.artifact.model.modes.get(state.known_mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
         let kernel = self.kernel();
         let mut menu = Vec::new();
         if root {
@@ -225,12 +251,11 @@ impl<'a> WindowPolicy<'a> {
                 menu.push((id.as_str(), binding.successor.is_none(), Artifact::adds_risk(&binding.plan)));
             }
         } else {
-            menu.extend(mode.flows.iter().map(|flow| (flow.id.as_str(), true, false)));
-            for command in &mode.interventions {
-                if !self.artifact.adds_risk_offline(state.known_mode, &command.id)?
-                    && kernel.supports_action(state, &command.id)?
+            for (id, flow) in kernel.action_candidates(state)? {
+                if (flow || !self.artifact.adds_risk_offline(state.known_mode, id)?)
+                    && kernel.supports_action(state, id)?
                 {
-                    menu.push((command.id.as_str(), false, false));
+                    menu.push((id, flow, false));
                 }
             }
             menu.sort_unstable_by_key(|&(id, flow, _)| (!flow, id != self.artifact.baseline_action, id));
@@ -383,7 +408,7 @@ impl<'a> WindowPolicy<'a> {
             match represented_root_risk(self, &graph, false) {
                 Ok(risk) => root.choice.as_ref().and_then(|id| risk.get(id)).copied(),
                 Err(reason) => {
-                    self.root_omissions.borrow_mut().push(format!("represented continuation risk: {reason}"));
+                    self.root_omissions.borrow_mut().diagnostics.push(format!("represented continuation risk: {reason}"));
                     None
                 }
             }
@@ -428,7 +453,7 @@ impl qvi::SparseInformationModel for PairedContinuation<'_, '_> {
     type State = JointPosterior;
 
     fn version(&self) -> Result<String> {
-        controller::fingerprint(&(self.0.version()?, "paired-continuation-v1"))
+        controller::fingerprint(&(self.0.version()?, "paired-continuation-v2"))
     }
 
     fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
@@ -453,6 +478,16 @@ impl qvi::SparseInformationModel for PairedContinuation<'_, '_> {
 
     fn actions(&self, time: f64, remaining: f64, state: &JointPosterior) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
         self.0.actions(time, remaining, state)
+    }
+
+    fn action_ids(&self, time: f64, remaining: f64, state: &JointPosterior) -> Result<Option<Vec<String>>> {
+        self.0.action_ids(time, remaining, state)
+    }
+
+    fn expand_action(
+        &self, time: f64, remaining: f64, state: &JointPosterior, id: &str,
+    ) -> Result<qvi::SparseAction<JointPosterior>> {
+        self.0.expand_action(time, remaining, state, id)
     }
 
     fn budget_leaf(&self, time: f64, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
@@ -481,7 +516,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
     fn version(&self) -> Result<String> {
         let version = controller::fingerprint(&(
-            "joint-rooted-window-v17",
+            "joint-rooted-window-v18",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -554,9 +589,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         if time >= self.business_end() {
             return Ok(vec![self.modeled_disposal_row(time, remaining, state)?]);
         }
-        // Keep the originally offered review at W on the extended graph.
-        let cut = if time < self.end { self.end } else { self.business_end() };
-        let remaining = remaining.min(cut - time);
+        let remaining = self.review_remaining(time, remaining);
         let at_root = self.at_root(time, state)?;
         let menu = self.paired_menu(state, remaining, at_root)?;
         if menu.len() > self.window.options.maximum_actions {
@@ -565,17 +598,33 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         menu.iter().map(|id| self.paired_action(time, remaining, state, at_root, id)).collect()
     }
 
-    fn root_action_ids(&self, time: f64, remaining: f64, state: &JointPosterior) -> Result<Option<Vec<String>>> {
-        if !self.at_root(time, state)? || time >= self.business_end() {
+    fn action_ids(&self, time: f64, remaining: f64, state: &JointPosterior) -> Result<Option<Vec<String>>> {
+        if time >= self.business_end()
+            || (self.forced_review.is_some() && time.to_bits() == self.root.0)
+        {
             return Ok(None);
         }
-        self.paired_menu(state, remaining.min(self.end - time), true).map(Some)
+        self.paired_menu(state, self.review_remaining(time, remaining), false).map(Some)
+    }
+
+    fn root_action_ids(&self, time: f64, remaining: f64, state: &JointPosterior) -> Result<Option<Vec<String>>> {
+        if time < self.business_end() && self.at_root(time, state)? {
+            self.paired_menu(state, self.review_remaining(time, remaining), true).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn expand_action(
+        &self, time: f64, remaining: f64, state: &JointPosterior, id: &str,
+    ) -> Result<qvi::SparseAction<JointPosterior>> {
+        self.paired_action(time, self.review_remaining(time, remaining), state, false, id)
     }
 
     fn expand_root_action(
         &self, time: f64, remaining: f64, state: &JointPosterior, id: &str,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
-        self.paired_action(time, remaining.min(self.end - time), state, true, id)
+        self.paired_action(time, self.review_remaining(time, remaining), state, true, id)
     }
 
     fn refine_root_order(
@@ -682,7 +731,7 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         if self.scope.bindings.is_empty() {
             return false; // Offline forecasts must not drop their forced row.
         }
-        self.root_omissions.borrow_mut().push(format!("{id}: {reason}"));
+        self.root_omissions.borrow_mut().record_action(id, reason);
         true
     }
 
@@ -958,7 +1007,7 @@ fn check_root_prefixes(
         ) {
             Ok(risk) => risk,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().push(format!("prefix path risk: {reason}"));
+                policy.root_omissions.borrow_mut().diagnostics.push(format!("prefix path risk: {reason}"));
                 None
             }
         }
@@ -1005,7 +1054,7 @@ fn check_root_prefixes(
         match checked {
             Ok(()) => true,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().push(format!("public Shadow prefix: {reason}"));
+                policy.root_omissions.borrow_mut().diagnostics.push(format!("public Shadow prefix: {reason}"));
                 false
             }
         }
@@ -1096,7 +1145,7 @@ fn root_comparison(
         match represented_root_risk(policy, graph, true) {
             Ok(risk) => risk,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().push(format!("represented path risk: {reason}"));
+                policy.root_omissions.borrow_mut().diagnostics.push(format!("represented path risk: {reason}"));
                 BTreeMap::new()
             }
         }
@@ -1116,7 +1165,7 @@ fn root_comparison(
         ) {
             Ok(budget) => budget,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().push(format!("root posterior budget: {reason}"));
+                policy.root_omissions.borrow_mut().diagnostics.push(format!("root posterior budget: {reason}"));
                 None
             }
         }
@@ -1129,7 +1178,7 @@ fn root_comparison(
         match continuation_bound::flat_path_risk_bound(&policy.exit(), core, current, now_ns) {
             Ok(risk) => risk,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().push(format!("command-free path risk: {reason}"));
+                policy.root_omissions.borrow_mut().diagnostics.push(format!("command-free path risk: {reason}"));
                 None
             }
         }
@@ -1196,14 +1245,7 @@ fn root_comparison(
             baseline_key = Some(key);
         }
     }
-    let baseline = baseline.ok_or_else(|| {
-        let omissions = policy.root_omissions.borrow();
-        if omissions.iter().any(|reason| qvi::compute_deadline(reason)) {
-            format!("{}: no valued no-new-risk baseline; protective handling required", qvi::COMPUTE_DEADLINE)
-        } else {
-            "no modeled no-new-risk baseline; protective handling required".into()
-        }
-    })?;
+    let baseline = baseline.ok_or_else(|| policy.root_omissions.borrow().missing_baseline())?;
     let baseline_executable = candidates[baseline].2.prefix_risk_refusal.is_none();
     let baseline_id = candidates[baseline].0.id.clone();
     let baseline_value = candidates[baseline].0.restricted.as_ref().ok_or("baseline value missing")?;
@@ -1242,7 +1284,7 @@ fn root_comparison(
             candidate.paired_coordinates = Some(pair.coordinates.clone());
             candidate.paired_payoff_range = Some(pair.payoff_range);
             if pair.path_risk.is_some() {
-                policy.root_omissions.borrow_mut().push(format!(
+                policy.root_omissions.borrow_mut().diagnostics.push(format!(
                     "{}: released path-risk report has no verified live suffix through T/g",
                     candidate.action,
                 ));
@@ -1263,7 +1305,7 @@ fn root_comparison(
             _ => None,
         };
         if let Some(reason) = unavailable {
-            policy.root_omissions.borrow_mut().push(format!("{} vs {baseline_id}: {reason}", candidate.action));
+            policy.root_omissions.borrow_mut().diagnostics.push(format!("{} vs {baseline_id}: {reason}", candidate.action));
         }
         if let Some(qualified) = candidate.qualified_delta {
             if qualified.lower > economic_best {
@@ -1380,7 +1422,7 @@ fn paired_decision(
             continue;
         }
         let comparable = selectable.contains(candidate.action.as_str());
-        let mut omissions = policy.root_omissions.borrow().clone();
+        let mut omissions = policy.root_omissions.borrow().diagnostics.clone();
         omissions.push(policy.scope.paired_scope_summary());
         omissions.extend(policy.scope.omissions.iter().cloned());
         omissions.push("represented rows use the released activation and receipt law with conditional attempts; paired calibration must cover the numerical mesh and actual dispatch and feedback through fixed T/g".into());
@@ -1442,7 +1484,7 @@ fn paired_decision(
             }
             Ok(readiness) => {
                 let reason = format!("{}: {}", candidate.action, readiness.refusal());
-                policy.root_omissions.borrow_mut().push(reason.clone());
+                policy.root_omissions.borrow_mut().diagnostics.push(reason.clone());
                 if refused.is_none() {
                     let mut decision = decision;
                     decision.error_report.omissions.push(reason);
@@ -1450,7 +1492,7 @@ fn paired_decision(
                     refused = Some((decision, plan, hash));
                 }
             }
-            Err(reason) => policy.root_omissions.borrow_mut().push(format!("{}: {reason}", candidate.action)),
+            Err(reason) => policy.root_omissions.borrow_mut().diagnostics.push(format!("{}: {reason}", candidate.action)),
         }
     }
     refused.ok_or_else(|| "no usable QVI review; protective handling required".into())
@@ -1512,12 +1554,12 @@ pub(super) fn decision(
                     &policy, state, information, posterior, &rooted, now_ns, &reason,
                 )?
             {
-                decision.error_report.omissions.extend(policy.root_omissions.into_inner());
+                decision.error_report.omissions.extend(policy.root_omissions.into_inner().diagnostics);
                 decision.error_report.omissions.extend(scope.omissions.iter().cloned());
                 let hash = controller::fingerprint(&(hash, &decision.error_report))?;
                 return Ok((decision, plan, hash));
             }
-            let mut omissions = policy.root_omissions.into_inner();
+            let mut omissions = policy.root_omissions.into_inner().diagnostics;
             omissions.extend(scope.omissions.iter().cloned());
             // Callers classify the refusal by its text: a support or compute
             // refusal is its constant, optionally followed by ": <where>".

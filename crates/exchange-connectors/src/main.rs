@@ -297,9 +297,8 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
-    /// Shadow Run on public Binance data; never submits or creates order
-    /// lifecycle state. With a ModelRelease it logs no-send QVI candidates;
-    /// without one it collects read-only and reports ModelUnavailable.
+    /// No-send decision Shadow on public data or explicitly configured account evidence.
+    /// With a ModelRelease it logs QVI candidates, otherwise it collects evidence.
     Shadow {
         /// Validate the exact service configuration and no-send boundary, then exit.
         #[arg(long, conflicts_with_all = ["resume", "seconds"])]
@@ -882,7 +881,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 exchange_connectors::release_builder::resolve_sizing(&mut generator, mark)?;
             }
             let capacity = generator.size()?;
-            write_new_json(spec, &generator.spec()?)?;
+            write_new_json(spec, &exchange_connectors::release_builder::training_spec(&generator)?)?;
             write_new_json(
                 plan,
                 &Plan {
@@ -1273,6 +1272,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "model_lifecycle_configured": config.model_lifecycle.is_some(),
                     "supplied_release": config.model_release.as_ref().map(|release| &release.artifact_hash),
                     "transport_enabled": false,
+                    "account_observation": config.account_observation.is_some(),
                 }));
             }
             let report = exchange_connectors::daemon::run_shadow(

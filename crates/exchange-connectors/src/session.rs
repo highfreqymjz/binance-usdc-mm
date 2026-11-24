@@ -43,6 +43,7 @@ pub struct Session {
     /// Set only by the dedicated daemon entry point, never by service JSON.
     #[serde(skip)]
     decision_shadow: bool,
+    account_observation: bool,
     /// Drained by the daemon after each ingress record or timer review.
     #[serde(skip)]
     shadow_evaluations: RefCell<Vec<ShadowEvaluation>>,
@@ -474,6 +475,7 @@ impl Session {
             last_managed_trade_ms: None,
             model: None,
             decision_shadow: false,
+            account_observation: false,
             shadow_evaluations: RefCell::new(Vec::new()),
             shadow_review_ns: std::cell::Cell::new(None),
             reactivation_attempt_ns: std::cell::Cell::new(0),
@@ -487,8 +489,13 @@ impl Session {
             tap: None,
         })
     }
-    pub(crate) fn enable_decision_shadow(&mut self) {
+    fn public_shadow(&self) -> bool {
+        self.decision_shadow && !self.account_observation
+    }
+
+    pub(crate) fn enable_decision_shadow(&mut self, account_observation: bool) {
         self.decision_shadow = true;
+        self.account_observation = account_observation;
     }
     pub(crate) fn take_shadow_evaluations(&mut self) -> impl Iterator<Item = ShadowEvaluation> + '_ {
         self.shadow_evaluations.get_mut().drain(..)
@@ -752,12 +759,9 @@ impl Session {
         // period from the prior. One recovery transition: verify identity
         // and causal coverage, reconcile the actual state, refilter the
         // recorded evidence, then reactivate atomically
-        // (`reactivate_retained`). Shadow has only public facts to reconcile,
-        // so it attempts it here, on every batch until it succeeds; Real
-        // attempts it only after a clean account reconciliation
-        // (`reconcile`), never on public data alone. Until then: keep
-        // collecting authoritative facts, protect orders, never restart from
-        // the prior.
+        // (`reactivate_retained`). Public Shadow can attempt it on the
+        // public stream. Account-observing and execution runs first reconcile
+        // the private history through `recover`.
         if engine.state().retained_continuous.is_some() && engine.state().continuous_state.is_none()
         {
             // The refilter walks the journal after the retained watermark:
@@ -766,7 +770,7 @@ impl Session {
             // as ModelUnavailable), not an error of the market feed.
             let due = now_ns.saturating_sub(self.reactivation_attempt_ns.get()) >= 1_000_000_000;
             let reactivated =
-                if self.decision_shadow && due && engine.state().authority_faults.is_empty() {
+                if self.public_shadow() && due && engine.state().authority_faults.is_empty() {
                     self.reactivation_attempt_ns.set(now_ns);
                     match self.reactivate_retained(engine, now_ns) {
                         Ok(reactivated) => reactivated,
@@ -816,6 +820,9 @@ impl Session {
         }
         if engine.state().model_unavailable.is_some() {
             let recoverable = engine.state().retained_continuous.is_some()
+                && (!self.account_observation
+                    || engine.state().system_health.as_ref().is_some_and(|h| h.private.is_healthy(now_ns))
+                        && engine.state().health.as_ref().is_some_and(|h| now_ns < h.valid_until_ns))
                 && engine.state().authority_faults.is_empty()
                 && !engine
                     .state()
@@ -929,7 +936,7 @@ impl Session {
                         engine.state().system_health.as_ref().is_some_and(|health| {
                             health.book.is_healthy(now_ns)
                                 && health.trade.is_healthy(now_ns)
-                                && (self.decision_shadow || health.private.is_healthy(now_ns))
+                                && (self.public_shadow() || health.private.is_healthy(now_ns))
                         });
                     engine.apply(Event::JointEvidence {
                         observation: Box::new(mm_core::input::JointFrame {
@@ -2385,7 +2392,7 @@ impl Session {
             let coverage_complete = context.system_health.as_ref().is_some_and(|h| {
                 h.book.is_healthy(now_ns)
                     && h.trade.is_healthy(now_ns)
-                    && (self.decision_shadow || h.private.is_healthy(now_ns))
+                    && (self.public_shadow() || h.private.is_healthy(now_ns))
             });
             context.apply_joint_evidence(
                 &mm_core::input::JointFrame {

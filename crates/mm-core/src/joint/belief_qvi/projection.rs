@@ -1259,36 +1259,48 @@ impl JointSupportProjection {
                         .upper,
                 ))
             }
-            JointObservation::Other { label, .. } => {
-                let mut upper = 0.0_f64;
-                let mut domain = enclosure::GlobalPhysicalDomain::new(model);
-                for mode in &model.modes {
-                    for spec in mode.flows.iter().filter(|f| f.id == flow) {
-                        for theta in 0..model.hidden_states {
-                            domain.select(theta);
-                            let mut sum = Interval::point(0.0);
-                            for mark in spec.observations.iter().filter(|m| {
-                                observed_joint_label(&m.label) == observed_joint_label(label)
-                            }) {
-                                for rate in &mark.kernel[theta] {
-                                    let Some(cap) = domain.rate_cap(rate) else {
-                                        return Ok(None);
-                                    };
-                                    let Ok(next) = sum.add(cap) else {
-                                        return Ok(None);
-                                    };
-                                    sum = next;
-                                }
-                            }
-                            upper = upper.max(sum.upper);
-                        }
-                    }
-                }
-                Ok(Some(upper))
-            }
+            JointObservation::Other { label, .. } => Ok(immediate_mark_rate_on(
+                model,
+                flow,
+                label,
+                0..model.modes.len(),
+            )),
             _ => Ok(None),
         }
     }
+}
+
+/// Upper likelihood rate over the complete physical mode scope, including
+/// all guarded variants of this observable mark and all hidden hypotheses.
+pub(super) fn immediate_mark_rate_on(
+    model: &Model,
+    flow: &str,
+    label: &str,
+    modes: impl Iterator<Item = usize>,
+) -> Option<f64> {
+    let mut upper = 0.0_f64;
+    let mut domain = enclosure::GlobalPhysicalDomain::new(model);
+    for mode in modes {
+        let Some(spec) = model.joint_mode_flow(mode, flow).ok() else {
+            // The legacy global scan may include modes where this flow is
+            // unavailable. A held-flow scope already checked that its own
+            // reachable modes all have the selected flow.
+            continue;
+        };
+        for theta in 0..model.hidden_states {
+            domain.select(theta);
+            let mut sum = Interval::point(0.0);
+            for mark in spec.observations.iter().filter(|mark| {
+                observed_joint_label(&mark.label) == observed_joint_label(label)
+            }) {
+                for rate in &mark.kernel[theta] {
+                    sum = sum.add(domain.rate_cap(rate)?).ok()?;
+                }
+            }
+            upper = upper.max(sum.upper);
+        }
+    }
+    Some(upper)
 }
 
 #[cfg(test)]

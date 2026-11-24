@@ -123,15 +123,16 @@ pub(super) fn tighter(left: Option<f64>, right: Option<f64>) -> Option<f64> {
 /// is a physical row's slot birth count. For g=|W|h, Lg <= k g +
 /// exp(aB) C h; C bounds absolute jump and running reward rates.
 /// Integrating gives E[g_t] <= exp(kt)(g_0+t exp(aB) C h_0).
+/// A positive-duration leg requires a closed, nonexplosive mode scope.
 pub(super) fn propagate(
     kernel: &JointKernel<'_>,
-    prior: &JointPosterior,
     flow: &str,
     duration: f64,
     incoming: Option<&projection::FilteredFspEnclosure>,
     escape: Interval,
     new_frontier: Option<(Option<usize>, Option<f64>)>,
     unobserved: bool,
+    modes: Option<&std::collections::BTreeSet<usize>>,
 ) -> Option<SlotMoment> {
     if escape.upper == 0.0 {
         return Some(SlotMoment::zero(1.0));
@@ -145,13 +146,11 @@ pub(super) fn propagate(
     };
     let (slots, frontier_abs) = new_frontier.unwrap_or((Some(0), Some(0.0)));
     let slots = slots?;
-    let burst = kernel
-        .law
-        .events
-        .iter()
-        .filter(|e| e.flow == flow)
-        .map(|e| e.delivery_slot_births())
-        .try_fold(0usize, |n, b| Some(n.max(b?)))?;
+    let burst = if duration == 0.0 {
+        0
+    } else {
+        kernel.delivery_slot_burst_on(flow, modes?.iter().copied())?
+    };
     // Only a choice of evaluation point. Shrinking a positive exponent
     // preserves an upper envelope because N >= 0.
     let a = (1.0 / slots.max(burst).max(1) as f64).min(inherited.map_or(1.0, |p| p.exponent));
@@ -166,25 +165,7 @@ pub(super) fn propagate(
     if duration == 0.0 {
         return Some(frontier);
     }
-    let modes = (0..kernel.model.modes.len()).collect();
-    // A complete filtered FSP supplies the physical support even when its
-    // nominal posterior omits cells with zero lower weight. Once any mass was
-    // omitted, those cells cannot anchor the unrepresented physical paths.
-    let retained_anchor = incoming.filter(|p| p.omitted_weight.upper == 0.0).map(|p| {
-        prior.with_branches(
-            p.retained
-                .iter()
-                .filter(|cell| cell.mass.upper > 0.0)
-                .cloned()
-                .map(|cell| cell.into_branch(1.0, prior.time))
-                .collect::<Vec<_>>(),
-        )
-    });
-    let anchor = match incoming {
-        None => Some(prior),
-        Some(_) => retained_anchor.as_ref(),
-    };
-    kernel.nonexplosive_from(anchor, &modes).ok()?.then_some(())?;
+    let modes = modes?;
     let dt = Interval::point(duration);
     let jump_factor = enclosure::exp_endpoint(
         Interval::point(a)
@@ -194,14 +175,14 @@ pub(super) fn propagate(
     )
     .ok()?;
     let k = kernel
-        .global_delivery_slot_birth_rate(flow)?
+        .delivery_slot_birth_rate_on(flow, modes.iter().copied())?
         .mul(Interval::point(a))
         .ok()?
         .mul(jump_factor)
         .ok()?;
     let growth = enclosure::exp_endpoint(k.mul(dt).ok()?.upper).ok()?;
     let reward = kernel
-        .global_abs_reward_rate_with_coverage(flow, unobserved)
+        .abs_reward_rate_on(flow, unobserved, modes.iter().copied())
         .and_then(|c| c.mul(jump_factor).ok()?.mul(dt).ok());
     frontier.add_reward(reward).scale(growth)
 }

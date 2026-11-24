@@ -674,3 +674,14 @@ fn stochastic_disposal_with_inventory_needs_funding_beyond_numerical_cut() -> Re
     assert_eq!(artifact.forecast_endpoint_value(&hash, &version, &posterior)?.incremental_estimate, 0.);
     Ok(())
 }
+
+#[test]
+fn omitted_root_row_with_an_action_id_keeps_the_compute_classification() {
+    let mut omissions = RootOmissions::default();
+    omissions.record_action("post@review1", qvi::OUTSIDE_SUPPORT);
+    assert!(!qvi::compute_deadline(&omissions.missing_baseline()));
+    let reason = format!("{}: state budget", qvi::COMPUTE_DEADLINE);
+    omissions.record_action("keep@review1", &reason);
+    assert!(qvi::compute_deadline(&omissions.missing_baseline()));
+    assert_eq!(omissions.diagnostics[1], format!("keep@review1: {reason}"));
+}

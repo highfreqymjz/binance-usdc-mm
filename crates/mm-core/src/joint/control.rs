@@ -147,6 +147,40 @@ impl Plan {
         }
         super::controller::fingerprint(&bound)
     }
+
+    /// Return a concrete copy with the quantity of exactly one Maker leg
+    /// replaced. The command graph and all order identities remain intact.
+    pub(crate) fn with_maker_lots(&self, lots: i64) -> Result<Self> {
+        if lots <= 0 {
+            return Err("Maker quantity must be positive".into());
+        }
+        let mut plan = self.clone();
+        let mut found = false;
+        for command in &mut plan.commands {
+            match &mut command.action {
+                Action::Post { lots: current, .. } => {
+                    if found {
+                        return Err("plan contains multiple Maker legs".into());
+                    }
+                    *current = lots;
+                    found = true;
+                }
+                Action::Amend { total_lots, .. } => {
+                    if found {
+                        return Err("plan contains multiple Maker legs".into());
+                    }
+                    *total_lots = lots;
+                    found = true;
+                }
+                Action::Cancel { .. } | Action::Reduce { .. } => {}
+            }
+        }
+        if !found {
+            return Err("plan has no Maker leg".into());
+        }
+        plan.validate()?;
+        Ok(plan)
+    }
     pub(crate) fn validate_after(&self, prior: &BTreeSet<u64>) -> Result<()> {
         let mut seen = prior.clone();
         for c in &self.commands {

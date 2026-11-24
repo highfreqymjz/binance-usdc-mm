@@ -79,7 +79,7 @@ fn common_bernoulli(p: Interval) -> Result<(f64, Interval)> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionalCmeNotification {
-    pub event: usize,
+    pub event: PhysicalEventReference,
     pub phase: usize,
     pub public_range: Option<(u64, u64)>,
     pub public_received: bool,
@@ -558,22 +558,32 @@ impl ConditionalCmeFsp {
             }
             .mul(Interval::point(cap))?
         } else {
-            let projection = JointSupportProjection {
-                upper_odds: None,
-                public_count_ceiling: None,
+            // Command support covers the retained and omitted pre-receipt
+            // physical paths. Legacy enclosures without it need all modes.
+            let modes = || {
+                self.command_support
+                    .as_ref()
+                    .map(|support| support.possible_modes().iter().copied())
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        self.command_support
+                            .is_none()
+                            .then_some(0..kernel.model.modes.len())
+                            .into_iter()
+                            .flatten(),
+                    )
             };
-            let cap = projection
-                .observation_upper(kernel.model, kernel.law, flow, observation)?
+            let cap = projection::immediate_mark_rate_on(kernel.model, flow, label, modes())
                 .ok_or("unbounded marked density after CME escape")?;
-            // An immediate command mark transports orders but creates no
-            // pending delivery slots. Its predictable likelihood is <= cap on
-            // every omitted path. Bound the absolute jump on that same mark.
+            // An immediate command mark transports orders without creating
+            // pending delivery slots.
             let cap = Interval::point(cap);
             delivery_slots = self
                 .escaped_delivery_slots_upper
                 .and_then(|n| cap.mul(Interval::point(n)).ok())
                 .map(|v| v.upper);
-            let jump = kernel.global_packet_jump(flow, label, payload);
+            let jump = kernel.packet_jump_on(flow, label, payload, modes());
             marked_moment = source_moment.and_then(|m| m.scale(cap)).map(|m| {
                 m.add_reward(jump.map(|j| Interval::point(j.lower.abs().max(j.upper.abs()))))
             });
@@ -1090,16 +1100,17 @@ impl projection::FilteredFspEnclosure {
 impl JointKernel<'_> {
     /// Range of the actual selected immediate jump on paths whose physical
     /// coordinates were not retained. Only the source theta is fixed.
-    pub(super) fn global_packet_jump(
+    pub(super) fn packet_jump_on(
         &self,
         flow: &str,
         label: &str,
         payload: &[(usize, f64)],
+        modes: impl Iterator<Item = usize>,
     ) -> Option<Interval> {
         let mut domain = enclosure::GlobalPhysicalDomain::new(self.model);
         let mut range: Option<Interval> = None;
-        for (mode, spec) in self.model.modes.iter().enumerate() {
-            let f = spec.flows.iter().find(|f| f.id == flow)?;
+        for mode in modes {
+            let f = self.model.joint_mode_flow(mode, flow).ok()?;
             if f.scheduled.is_some() {
                 return None;
             }
@@ -1132,19 +1143,23 @@ impl JointKernel<'_> {
         }
         range
     }
-    /// Global predictable rate of absolute wealth increments on a silent leg.
-    /// A physical event is counted once before its delivery phases; activation
-    /// and phase transitions have zero reward. Ignoring guards only increases
-    /// this bound. The continuous inventory-price integral is separate.
     pub(crate) fn global_abs_reward_rate(&self, flow: &str) -> Option<Interval> {
-        self.global_abs_reward_rate_with_coverage(flow, false)
+        self.abs_reward_rate_on(flow, false, 0..self.model.modes.len())
     }
 
-    fn global_abs_reward_rate_with_coverage(&self, flow: &str, unobserved: bool) -> Option<Interval> {
+    /// Predictable rate of absolute wealth variation over a closed set of modes.
+    /// A physical event is counted once. Activations and delivery phases have
+    /// zero reward. The continuous inventory-price integral is separate.
+    pub(super) fn abs_reward_rate_on(
+        &self,
+        flow: &str,
+        unobserved: bool,
+        modes: impl Iterator<Item = usize>,
+    ) -> Option<Interval> {
         let mut domain = enclosure::GlobalPhysicalDomain::new(self.model);
         let mut bound = 0.0_f64;
-        for (mode, spec) in self.model.modes.iter().enumerate() {
-            let f = spec.flows.iter().find(|f| f.id == flow)?;
+        for mode in modes {
+            let f = self.model.joint_mode_flow(mode, flow).ok()?;
             if f.scheduled.is_some() {
                 return None;
             }
@@ -1181,14 +1196,21 @@ impl JointKernel<'_> {
         Some(Interval::point(bound))
     }
 
-    /// Bound the compensator of slot births even outside the enumerated graph.
-    /// Ignore enabling guards; phase changes, activation and notification
-    /// delivery cannot create new physical fill legs or terminal claims.
     pub(crate) fn global_delivery_slot_birth_rate(&self, flow: &str) -> Option<Interval> {
+        self.delivery_slot_birth_rate_on(flow, 0..self.model.modes.len())
+    }
+
+    /// Bound the compensator of slot births over a closed set of modes.
+    /// Only a physical event can create new fill legs or terminal claims.
+    pub(super) fn delivery_slot_birth_rate_on(
+        &self,
+        flow: &str,
+        modes: impl Iterator<Item = usize>,
+    ) -> Option<Interval> {
         let mut domain = enclosure::GlobalPhysicalDomain::new(self.model);
         let mut cap = 0.0_f64;
-        for (mode, model) in self.model.modes.iter().enumerate() {
-            let f = model.flows.iter().find(|f| f.id == flow)?;
+        for mode in modes {
+            let f = self.model.joint_mode_flow(mode, flow).ok()?;
             if f.scheduled.is_some() {
                 return None;
             }
@@ -1216,6 +1238,19 @@ impl JointKernel<'_> {
             }
         }
         Some(Interval::point(cap))
+    }
+
+    pub(super) fn delivery_slot_burst_on(
+        &self,
+        flow: &str,
+        modes: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
+        modes
+            .flat_map(|mode| self.law.events_of(mode))
+            .filter(|(_, event)| event.flow == flow)
+            .try_fold(0usize, |bound, (_, event)| {
+                Some(bound.max(event.delivery_slot_births()?))
+            })
     }
 
     /// Solve the finite killed CME until `duration`, retaining at most
@@ -1722,25 +1757,61 @@ impl JointKernel<'_> {
             });
             index += 1;
         }
-        if (unobserved || factor_anonymous) && duration > 0.0 && (initial_escape.upper > 0.0 || has_frontier) {
-            let modes = (0..self.model.modes.len()).collect();
-            let anchor = if fsp_seed.is_some_and(|seed| seed.omitted_weight.upper > 0.0) {
-                None
-            } else {
-                Some(prior)
-            };
-            // Include zero-lower predecessor cells in the support check.
-            let complete_seed = fsp_seed.filter(|seed| seed.omitted_weight.upper == 0.0).map(|seed| {
-                prior.with_branches(seed.retained.iter().filter(|cell| cell.mass.upper > 0.0)
-                    .cloned().map(|cell| cell.into_branch(1.0, prior.time)).collect::<Vec<_>>())
-            });
-            if !self.nonexplosive_from(complete_seed.as_ref().or(anchor), &modes)? {
-                return Ok(None);
-            }
+        let tail_scope = std::cell::OnceCell::new();
+        let tail_modes = || {
+            tail_scope.get_or_init(|| {
+                if let Some(support) = &command_support {
+                    self.held_flow_modes_from(
+                        std::iter::once(prior.known_mode)
+                            .chain(support.possible_modes().iter().copied()),
+                        flow,
+                    )
+                } else {
+                    // Omitted paths can have no structural support witness
+                    // in an older enclosure. Retain the full-domain bound.
+                    Ok((0..self.model.modes.len()).collect())
+                }
+            })
+        };
+        let regular = std::cell::OnceCell::new();
+        let nonexplosive_tail = || {
+            regular.get_or_init(|| {
+                let modes = tail_modes().as_ref().map_err(Clone::clone)?;
+                // Anchor every positive-upper source cell. An inherited
+                // omitted mode gives no witness for its initial memory.
+                let complete_seed = fsp_seed
+                    .filter(|seed| seed.omitted_weight.upper == 0.0)
+                    .map(|seed| {
+                        prior.with_branches(
+                            seed.retained
+                                .iter()
+                                .filter(|cell| cell.mass.upper > 0.0)
+                                .cloned()
+                                .map(|cell| cell.into_branch(1.0, prior.time))
+                                .collect::<Vec<_>>(),
+                        )
+                    });
+                let anchor = if fsp_seed.is_none() {
+                    Some(prior)
+                } else {
+                    complete_seed.as_ref()
+                };
+                if command_support.is_some() {
+                    self.nonexplosive_held_flow(anchor, modes, flow)
+                } else {
+                    self.nonexplosive_from(anchor, modes)
+                }
+            })
+        };
+        if (unobserved || factor_anonymous)
+            && duration > 0.0
+            && (initial_escape.upper > 0.0 || has_frontier)
+            && !nonexplosive_tail().as_ref().is_ok_and(|proved| *proved)
+        {
+            return Ok(None);
         }
-        // After first exit the retained rows no longer describe the process.
-        // Bound future absolute reward by the compensator on the *whole* model,
-        // not by the largest rate among the enumerated rows.
+        // A truncated numerical frontier cannot bound its own future
+        // compensator. Use the complete physical support proved above.
         let slot_tail = |escape: Interval| -> Option<f64> {
             if escape.upper == 0.0 {
                 return Some(0.0);
@@ -1749,7 +1820,10 @@ impl JointKernel<'_> {
             let births = if duration == 0.0 {
                 Interval::point(0.0)
             } else {
-                self.global_delivery_slot_birth_rate(flow)?
+                self.delivery_slot_birth_rate_on(
+                    flow,
+                    tail_modes().as_ref().ok()?.iter().copied(),
+                )?
                     .mul(Interval::point(duration))
                     .ok()?
             };
@@ -1771,7 +1845,11 @@ impl JointKernel<'_> {
             let future = if duration == 0.0 {
                 Interval::point(0.0)
             } else {
-                self.global_abs_reward_rate_with_coverage(flow, unobserved)?
+                self.abs_reward_rate_on(
+                    flow,
+                    unobserved,
+                    tail_modes().as_ref().ok()?.iter().copied(),
+                )?
                     .mul(Interval::point(duration))
                     .ok()?
             };
@@ -1786,16 +1864,21 @@ impl JointKernel<'_> {
                     .upper,
             )
         };
-        let tilted = |escape| {
+        let tilted = |escape: Interval| {
+            let modes = if duration > 0.0 && escape.upper > 0.0 {
+                (*nonexplosive_tail().as_ref().ok()?).then_some(tail_modes().as_ref().ok()?)
+            } else {
+                None
+            };
             slot_moment::propagate(
                 self,
-                prior,
                 flow,
                 duration,
                 fsp_seed,
                 escape,
                 has_frontier.then_some((frontier_slots, frontier_abs)),
                 unobserved,
+                modes,
             )
         };
         let rate = rows
@@ -1992,6 +2075,9 @@ impl JointKernel<'_> {
         } else {
             result[size]
         };
+        let escaped_silent_wealth_abs = wealth_tail(escaped);
+        let escaped_delivery_slots_upper = slot_tail(escaped);
+        let escaped_slot_moment = tilted(escaped);
         Ok(Some(ConditionalCmeFsp {
             kernel_version: qvi::SparseInformationModel::version(self)?,
             command_support,
@@ -2001,9 +2087,9 @@ impl JointKernel<'_> {
                 .map(|(branch, mass)| ConditionalCmeState::from_branch(branch, mass))
                 .collect(),
             escaped,
-            escaped_silent_wealth_abs: wealth_tail(escaped),
-            escaped_delivery_slots_upper: slot_tail(escaped),
-            escaped_slot_moment: tilted(escaped),
+            escaped_silent_wealth_abs,
+            escaped_delivery_slots_upper,
+            escaped_slot_moment,
             first_arrival: probability(first_arrival)?,
             first_arrival_by_state,
             first_arrival_by_source,

@@ -225,7 +225,7 @@ impl<'a> DeliveryPacket<'a> {
             ),
             Self::Private(None, Some(c)) => {
                 for (k, p) in b.pending.iter().enumerate() {
-                    if completion_matches(p, law, c)
+                    if completion_matches(p, law, c)?
                         && let Some(contract) = eligible_completion(law, p, None)?
                     {
                         emit(

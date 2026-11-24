@@ -88,6 +88,7 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
         other_events: vec![],
         interventions: vec![],
         schema: JOINT_LAW_SCHEMA,
+        structural_event_references: false,
         maximum_branches: 1,
         maximum_pending: 8,
         maximum_observations: 8,

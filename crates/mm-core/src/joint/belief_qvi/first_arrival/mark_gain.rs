@@ -54,15 +54,16 @@ impl Rates {
     }
 
     /// Ranges over the hidden inventory and all physically unbounded axes.
-    pub(super) fn global(
+    pub(super) fn on_modes(
         kernel: &JointKernel<'_>,
         flow: &str,
         mark: &JointMarkWealth,
+        modes: impl Iterator<Item = usize>,
     ) -> Option<Self> {
         let mut domain = GlobalPhysicalDomain::new(kernel.model);
         let mut all = Self::zero();
-        for (mode, spec) in kernel.model.modes.iter().enumerate() {
-            let f = spec.flows.iter().find(|f| f.id == flow)?;
+        for mode in modes {
+            let f = kernel.model.joint_mode_flow(mode, flow).ok()?;
             if f.scheduled.is_some() {
                 return None;
             }

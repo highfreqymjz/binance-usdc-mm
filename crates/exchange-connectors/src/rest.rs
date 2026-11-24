@@ -194,6 +194,7 @@ pub struct Client {
     pub environment: Environment,
     timeout: Duration,
     maximum_body: usize,
+    reads_only: bool,
     agent: ureq::Agent,
     egress: Arc<crate::network::Egress>,
 }
@@ -252,10 +253,16 @@ impl Client {
             environment,
             timeout,
             maximum_body,
+            reads_only: false,
             agent: transport.agent,
             egress: transport.egress,
         })
     }
+    pub(crate) fn into_reads_only(mut self) -> Self {
+        self.reads_only = true;
+        self
+    }
+
     /// Session management only; never submits, changes or cancels orders.
     pub fn binance_listen_key(&self, c: &Credentials, existing: Option<&str>) -> Result<String> {
         self.egress.check()?;
@@ -465,6 +472,9 @@ impl Client {
         credentials: Option<&Credentials>,
         timestamp_ms: u64,
     ) -> Result<Response> {
+        if self.reads_only && method != "GET" {
+            return Err("account Shadow REST transport admits only GET".into());
+        }
         // After a compliance signal nothing leaves this process, cancels included.
         self.egress.check()?;
         let (encoded, headers) = self.signed_parts(path, params, credentials, timestamp_ms)?;

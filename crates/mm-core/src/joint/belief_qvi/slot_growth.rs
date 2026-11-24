@@ -70,9 +70,14 @@ pub(super) struct SlotGrowth {
     slots: u32,
 }
 impl SlotGrowth {
-    /// Outer maxima include every mode and hidden regime, ignoring guards.
-    /// Nonphysical hidden transitions do not change memory or add slots.
-    pub(super) fn for_flow(kernel: &JointKernel<'_>, flow: &str) -> Result<Self> {
+    /// Outer maxima include every mode in the held-flow closure and every
+    /// hidden regime, ignoring guards. Nonphysical hidden transitions do
+    /// not change memory or add slots.
+    pub(super) fn for_flow(
+        kernel: &JointKernel<'_>,
+        flow: &str,
+        modes: &BTreeSet<usize>,
+    ) -> Result<Self> {
         let mut bound = Self {
             axes: BTreeSet::new(),
             base: 0.0,
@@ -80,12 +85,8 @@ impl SlotGrowth {
             jump: 0.0,
             slots: 0,
         };
-        for (mode, m) in kernel.model.modes.iter().enumerate() {
-            let f = m
-                .flows
-                .iter()
-                .find(|f| f.id == flow)
-                .ok_or("slot growth: missing reachable flow")?;
+        for &mode in modes {
+            let f = kernel.model.joint_mode_flow(mode, flow)?;
             if f.scheduled.is_some() {
                 return Err("slot growth excludes scheduled jumps".into());
             }
@@ -114,12 +115,8 @@ impl SlotGrowth {
                 bound.coupling = bound.coupling.max(b.upper);
             }
         }
-        for (mode, m) in kernel.model.modes.iter().enumerate() {
-            let f = m
-                .flows
-                .iter()
-                .find(|f| f.id == flow)
-                .ok_or("slot growth: missing flow")?;
+        for &mode in modes {
+            let f = kernel.model.joint_mode_flow(mode, flow)?;
             for &h in &bound.axes {
                 let zero = |v: &Affine| {
                     v.intercept == 0.0
@@ -194,6 +191,72 @@ impl SlotGrowth {
 }
 
 impl JointKernel<'_> {
+    /// Close a complete prior under resets of the held flow. Including all
+    /// marks, even the ones that stop a leg or have disabled guards, gives a
+    /// superset of its physically reachable modes. A prepared intervention
+    /// starts a new leg with its own prior. Activation, hidden regime changes
+    /// and pending delivery phase changes keep their physical mode.
+    pub(super) fn held_flow_modes(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+    ) -> Result<BTreeSet<usize>> {
+        self.held_flow_modes_from(
+            std::iter::once(prior.known_mode).chain(
+                prior
+                    .branches
+                    .iter()
+                    .filter(|branch| branch.mass > 0.0)
+                    .map(|branch| branch.state.mode),
+            ),
+            flow,
+        )
+    }
+
+    pub(super) fn held_flow_modes_from(
+        &self,
+        roots: impl IntoIterator<Item = usize>,
+        flow: &str,
+    ) -> Result<BTreeSet<usize>> {
+        let mut modes = BTreeSet::new();
+        let mut pending = Vec::new();
+        let mut enqueue = |mode, pending: &mut Vec<usize>| -> Result<()> {
+            if modes.insert(mode) {
+                if modes.len() > self.law.maximum_branches {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                pending.push(mode);
+            }
+            Ok(())
+        };
+        for root in roots {
+            enqueue(root, &mut pending)?;
+        }
+        while let Some(mode) = pending.pop() {
+            let spec = self.model.joint_mode_flow(mode, flow)?;
+            for mark in spec
+                .observations
+                .iter()
+                .chain(spec.scheduled.iter().flat_map(|batch| &batch.observations))
+            {
+                enqueue(mark.reset.mode, &mut pending)?;
+            }
+        }
+        Ok(modes)
+    }
+
+    pub(super) fn nonexplosive_held_flow(
+        &self,
+        state: Option<&JointPosterior>,
+        modes: &BTreeSet<usize>,
+        flow: &str,
+    ) -> Result<bool> {
+        let Some(axes) = self.nonexplosive_axes(modes, Some(flow))? else {
+            return Ok(false);
+        };
+        Ok(Self::nonexplosive_at(state, modes, &axes))
+    }
+
     /// Sufficient global existence check for predictable switching among the
     /// supplied modes and all their flows. Initial Gaussian coordinates may
     /// be unbounded. Only the Hawkes memory must have anchored finite support.
@@ -233,13 +296,21 @@ impl JointKernel<'_> {
     }
 
     pub(crate) fn compile_nonexplosive_axes(&self, modes: &BTreeSet<usize>) -> Result<Option<BTreeSet<usize>>> {
+        self.nonexplosive_axes(modes, None)
+    }
+
+    fn nonexplosive_axes(
+        &self,
+        modes: &BTreeSet<usize>,
+        held_flow: Option<&str>,
+    ) -> Result<Option<BTreeSet<usize>>> {
         let mut axes = BTreeSet::new();
         let constant =
             |f: &Affine| f.nonlinear.is_empty() && f.coefficients.iter().all(|&c| c == 0.0);
         let zero = |f: &Affine| constant(f) && f.intercept == 0.0;
         for &mode in modes {
             let spec = self.model.modes.get(mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
-            for flow in &spec.flows {
+            for flow in spec.flows.iter().filter(|flow| held_flow.is_none_or(|id| flow.id == id)) {
                 // Scheduled clocks under arbitrary switching require a separate
                 // lower bound on successive clock times.
                 if flow.scheduled.is_some()
@@ -276,7 +347,8 @@ impl JointKernel<'_> {
         }
         for &h in &axes {
             for &mode in modes {
-                for flow in &self.model.modes[mode].flows {
+                let spec = self.model.modes.get(mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+                for flow in spec.flows.iter().filter(|flow| held_flow.is_none_or(|id| flow.id == id)) {
                     let drift = &flow.drift[h];
                     if h < self.model.hidden_states - 1
                         || drift.intercept != 0.0

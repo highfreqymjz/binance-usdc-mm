@@ -225,17 +225,20 @@ pub struct Catalog {
     #[serde(skip)]
     pub derived: DerivedModes,
 }
-/// Derived only from the released necessary execution states. The signature
-/// index keeps runtime lookups independent of the size of that state table.
+/// Derived from the released execution states. The index uses the same
+/// inventory, slot and command projection as the wire signature.
 #[derive(Debug, Default)]
-pub struct DerivedModes(std::sync::OnceLock<DerivedCatalog>);
+pub struct DerivedModes(std::sync::OnceLock<std::sync::Arc<DerivedCatalog>>);
 
-#[derive(Debug, Clone)]
+type ExecutionModeIndex = std::collections::HashMap<ExecutionModeKey, usize>;
+type TemplateIndex<'a> = std::collections::HashMap<(usize, &'a str), &'a Template>;
+
+#[derive(Debug)]
 struct DerivedCatalog {
     lot: i64,
     shape: [usize; 3],
     modes: std::sync::Arc<[CatalogMode]>,
-    by_signature: std::collections::BTreeMap<String, usize>,
+    by_state: ExecutionModeIndex,
 }
 
 impl Clone for DerivedModes {
@@ -250,7 +253,7 @@ impl PartialEq for DerivedModes {
 }
 impl Eq for DerivedModes {}
 /// Kind of an unresolved command in an execution mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Hash)]
 pub enum CommandKind {
     Post,
     Cancel,
@@ -270,13 +273,13 @@ impl CommandKind {
 /// Order identity relative to the current execution state. Active ranks follow
 /// authoritative order identity within a side; absent identities are ranked
 /// among the distinct non-active orders named by unresolved commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(deny_unknown_fields)]
 pub enum CatalogOrderRef {
     Active { side: i8, index: usize },
     Absent { index: usize },
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(deny_unknown_fields)]
 pub enum CatalogCommandAction {
     Post {
@@ -330,7 +333,7 @@ impl CatalogCommandAction {
 /// Unresolved commands in ascending original command-identity order. Absolute
 /// identities are discarded; their relative creation order and dependency DAG
 /// remain. A confirmed dependency is already satisfied and is omitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogCommand {
     pub action: CatalogCommandAction,
@@ -354,7 +357,7 @@ impl Template {
     }
 }
 /// Pending command of an active order in an execution mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum OrderPending {
     Resting,
     Place(CommandStatus),
@@ -366,7 +369,7 @@ pub enum OrderPending {
     Reduce(CommandStatus),
 }
 /// Execution state of one side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(deny_unknown_fields)]
 pub enum SideState {
     Empty,
@@ -1102,6 +1105,20 @@ impl CatalogMode {
     }
 }
 type SlotKey = (i64, usize, i64, i64, crate::orders::Pending, bool);
+/// Structural identity of an execution mode in venue atoms. Inactive slots
+/// are represented by their unresolved commands, as in the wire signature.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct ExecutionModeKey {
+    inventory_atoms: Option<i64>,
+    slots: Vec<SlotKey>,
+    commands: Vec<CatalogCommand>,
+}
+
+impl ExecutionModeKey {
+    fn signature(&self) -> Result<String> {
+        encode(self.inventory_atoms, &self.slots, &self.commands)
+    }
+}
 /// The one encoding of an execution mode, shared by the engine state
 /// ([`Execution::signature`]) and the catalog. Every unresolved command
 /// carries the side it acts on (a post's side, the side of the order a
@@ -1233,6 +1250,17 @@ impl Catalog {
         sides: &[(i8, SideState)],
         commands: &[CatalogCommand],
     ) -> Result<String> {
+        self.execution_key(lot, inventory_lots, sides, commands)?
+            .signature()
+    }
+
+    fn execution_key(
+        &self,
+        lot: i64,
+        inventory_lots: i64,
+        sides: &[(i8, SideState)],
+        commands: &[CatalogCommand],
+    ) -> Result<ExecutionModeKey> {
         self.validate_commands(sides, commands)?;
         let atoms = |lots: i64| lots.checked_mul(lot).ok_or("catalog quantity overflow");
         let mut slots = Vec::new();
@@ -1291,7 +1319,11 @@ impl Catalog {
                 ));
             }
         }
-        encode(Some(atoms(inventory_lots)?), &slots, commands)
+        Ok(ExecutionModeKey {
+            inventory_atoms: Some(atoms(inventory_lots)?),
+            slots,
+            commands: commands.to_vec(),
+        })
     }
     fn name(
         inventory_lots: i64,
@@ -1350,26 +1382,35 @@ impl Catalog {
         self.derived_catalog(lot).map(|catalog| catalog.modes.clone())
     }
 
-    fn derived_catalog(&self, lot: i64) -> Result<std::borrow::Cow<'_, DerivedCatalog>> {
-        let shape = [self.sides.len(), self.order_lots.len(), self.structured_modes.len()];
+    fn derived_catalog(&self, lot: i64) -> Result<std::sync::Arc<DerivedCatalog>> {
+        let shape = [
+            self.sides.len(),
+            self.order_lots.len(),
+            self.structured_modes.len(),
+        ];
         if let Some(cached) = self.derived.0.get()
-            && cached.lot == lot && cached.shape == shape
+            && cached.lot == lot
+            && cached.shape == shape
         {
-            return Ok(std::borrow::Cow::Borrowed(cached));
+            return Ok(cached.clone());
         }
-        let modes: std::sync::Arc<[CatalogMode]> = self.modes(lot)?.into();
-        let by_signature = modes.iter().enumerate()
-            .map(|(index, mode)| (mode.signature.clone(), index)).collect();
-        let catalog = DerivedCatalog { lot, shape, modes, by_signature };
-        match self.derived.0.set(catalog) {
-            Ok(()) => Ok(std::borrow::Cow::Borrowed(self.derived.0.get().expect("installed catalog"))),
-            Err(catalog) => Ok(std::borrow::Cow::Owned(catalog)),
-        }
+        let (modes, by_state) = self.indexed_modes(lot)?;
+        let catalog = std::sync::Arc::new(DerivedCatalog {
+            lot,
+            shape,
+            modes: modes.into(),
+            by_state,
+        });
+        let _ = self.derived.0.set(catalog.clone());
+        Ok(catalog)
     }
 
-    fn signature_mode(&self, lot: i64, signature: &str) -> Result<Option<(usize, String)>> {
+    fn state_mode(&self, lot: i64, key: &ExecutionModeKey) -> Result<Option<(usize, String)>> {
         let catalog = self.derived_catalog(lot)?;
-        Ok(catalog.by_signature.get(signature).map(|&index| (index, catalog.modes[index].name.clone())))
+        Ok(catalog
+            .by_state
+            .get(key)
+            .map(|&index| (index, catalog.modes[index].name.clone())))
     }
 
     /// Integer candidate seeds for a reference lot domain. The endpoints
@@ -1393,6 +1434,13 @@ impl Catalog {
     }
 
     pub fn modes(&self, lot: i64) -> Result<Vec<CatalogMode>> {
+        self.indexed_modes(lot).map(|(modes, _)| modes)
+    }
+
+    fn indexed_modes(
+        &self,
+        lot: i64,
+    ) -> Result<(Vec<CatalogMode>, ExecutionModeIndex)> {
         self.validate()?;
         if lot <= 0 {
             return Err("invalid catalog lot".into());
@@ -1401,20 +1449,26 @@ impl Catalog {
             return Err("execution catalog requires explicit reachable structured_modes".into());
         }
         let mut modes = Vec::with_capacity(self.structured_modes.len());
-        let mut seen = std::collections::BTreeSet::new();
+        let mut keys = std::collections::HashMap::with_capacity(self.structured_modes.len());
         for declared in &self.structured_modes {
-            let mode = self.derive_mode(lot, declared)?;
-            if !seen.insert(mode.signature.clone()) {
+            let key = self.mode_key(lot, declared)?;
+            let mode = self.describe_mode(declared, &key)?;
+            if keys.insert(key, modes.len()).is_some() {
                 return Err("duplicate structured execution catalog mode".into());
             }
             modes.push(mode);
         }
-        Ok(modes)
+        Ok((modes, keys))
     }
 
     /// Derive a single reached successor without rebuilding the catalog.
     /// The caller validates the fixed catalog metadata before expanding it.
     pub fn derive_mode(&self, lot: i64, declared: &CatalogState) -> Result<CatalogMode> {
+        let key = self.mode_key(lot, declared)?;
+        self.describe_mode(declared, &key)
+    }
+
+    pub(super) fn mode_key(&self, lot: i64, declared: &CatalogState) -> Result<ExecutionModeKey> {
         if lot <= 0 {
             return Err("invalid catalog lot".into());
         }
@@ -1458,10 +1512,25 @@ impl Catalog {
         {
             return Err("invalid structured execution catalog mode".into());
         }
+        // The projection visits active slots in relative rank order. Moving
+        // inactive slots to the end cannot change the key.
+        self.execution_key(
+            lot,
+            declared.inventory_lots,
+            &declared.sides,
+            &declared.commands,
+        )
+    }
+
+    pub(super) fn describe_mode(
+        &self,
+        declared: &CatalogState,
+        key: &ExecutionModeKey,
+    ) -> Result<CatalogMode> {
         let sides = self.canonical_slots(&declared.sides);
         Ok(CatalogMode {
             name: Self::name(declared.inventory_lots, &sides, &declared.commands)?,
-            signature: self.signature(lot, declared.inventory_lots, &sides, &declared.commands)?,
+            signature: key.signature()?,
             inventory_lots: declared.inventory_lots,
             sides,
             commands: declared.commands.clone(),
@@ -2078,6 +2147,7 @@ impl Execution {
         if self.maximum_slots == 0 || self.maximum_commands == 0 || self.templates.is_empty() {
             return Err("missing finite execution template domain".into());
         }
+        let templates = self.template_index();
         if let Some(joint) = program.joint.as_ref() {
             let offset = program
                 .hidden_states
@@ -2158,10 +2228,8 @@ impl Execution {
                     if destination.inventory_lots != joint.law.catalog[index].inventory_lots {
                         return Err("local command impulse cannot change physical inventory".into());
                     }
-                    let template = self
-                        .templates
-                        .iter()
-                        .find(|template| template.mode == index && template.action_id == action.id)
+                    let template = templates
+                        .get(&(index, action.id.as_str()))
                         .ok_or("joint command impulse lacks exact template")?;
                     if let Some(axis) = request_axis
                         && (action.reset.scale[axis] != 1.0
@@ -2363,15 +2431,36 @@ impl Execution {
             }
         }
         if self.catalog.is_some() {
-            self.validate_catalog(program)?;
+            self.validate_catalog_with_templates(program, &templates)?;
         }
         Ok(())
     }
+
+    fn template_index(&self) -> TemplateIndex<'_> {
+        let mut templates = TemplateIndex::with_capacity(self.templates.len());
+        for template in &self.templates {
+            templates
+                .entry((template.mode, template.action_id.as_str()))
+                .or_insert(template);
+        }
+        templates
+    }
+
     /// The catalog's modes for `program`, checked against it: the binding
     /// names exactly these modes in this order, every intervention is a
     /// template that moves to the mode its commands prepare, and every
     /// observation keeps its mode unless its label names the destination.
     pub fn validate_catalog(&self, program: &Program) -> Result<Vec<CatalogMode>> {
+        Ok(self
+            .validate_catalog_with_templates(program, &self.template_index())?
+            .to_vec())
+    }
+
+    fn validate_catalog_with_templates(
+        &self,
+        program: &Program,
+        templates: &TemplateIndex<'_>,
+    ) -> Result<std::sync::Arc<[CatalogMode]>> {
         let catalog = self.catalog.as_ref().ok_or("execution catalog missing")?;
         let lot = program
             .contract
@@ -2393,48 +2482,55 @@ impl Execution {
         if self.maximum_slots != catalog.sides.len() {
             return Err("execution slot count differs from catalog".into());
         }
-        let modes = catalog.modes(lot)?;
+        let derived = catalog.derived_catalog(lot)?;
+        let modes = &derived.modes;
         if modes
             .iter()
             .any(|mode| mode.commands.len() > self.maximum_commands)
         {
             return Err("catalog pending command count exceeds execution capacity".into());
         }
-        let signatures: Vec<_> = modes.iter().map(|m| m.signature.clone()).collect();
-        if program.binding.mode_signatures != signatures || program.modes.len() != modes.len() {
+        if program.modes.len() != modes.len()
+            || program
+                .binding
+                .mode_signatures
+                .iter()
+                .map(String::as_str)
+                .ne(modes.iter().map(|mode| mode.signature.as_str()))
+        {
             return Err(
                 "binding mode signatures are not the execution catalog (count, order or content)"
                     .into(),
             );
         }
-        let index = |next: &CatalogState| -> Result<usize> {
-            let signature =
-                catalog.signature(lot, next.inventory_lots, &next.sides, &next.commands)?;
-            signatures
-                .iter()
-                .position(|s| *s == signature)
-                .ok_or_else(|| "template destination outside the execution catalog".into())
-        };
+        let mut by_name = std::collections::HashMap::with_capacity(modes.len());
+        for (index, mode) in modes.iter().enumerate() {
+            by_name.entry(mode.name.as_str()).or_insert(index);
+        }
         for (m, mode) in program.modes.iter().enumerate() {
             for intervention in &mode.interventions {
-                let template = self
-                    .templates
-                    .iter()
-                    .find(|t| t.mode == m && t.action_id == intervention.id)
+                let template = templates
+                    .get(&(m, intervention.id.as_str()))
                     .ok_or("catalog intervention without an execution template")?;
                 let next = catalog.after(&modes[m], &template.commands)?;
-                if intervention.reset.mode != index(&next)? {
+                let key = catalog.execution_key(
+                    lot,
+                    next.inventory_lots,
+                    &next.sides,
+                    &next.commands,
+                )?;
+                let destination = *derived
+                    .by_state
+                    .get(&key)
+                    .ok_or("template destination outside the execution catalog")?;
+                if intervention.reset.mode != destination {
                     return Err(
                         "intervention does not reset to the mode its template prepares".into(),
                     );
                 }
             }
             for flow in &mode.flows {
-                if self
-                    .templates
-                    .iter()
-                    .any(|t| t.mode == m && t.action_id == flow.id)
-                {
+                if templates.contains_key(&(m, flow.id.as_str())) {
                     return Err("a flow cannot carry an execution template".into());
                 }
                 for observation in flow
@@ -2444,9 +2540,8 @@ impl Execution {
                 {
                     let destination = match observation.label.split_once(EXECUTION_LABEL_SEPARATOR)
                     {
-                        Some((_, name)) => modes
-                            .iter()
-                            .position(|c| c.name == name)
+                        Some((_, name)) => *by_name
+                            .get(name)
                             .ok_or("execution label names a mode outside the catalog")?,
                         None => m,
                     };
@@ -2459,7 +2554,7 @@ impl Execution {
                 }
             }
         }
-        Ok(modes)
+        Ok(modes.clone())
     }
     /// The same command order used by catalog signatures and CommandPrice.
     /// Only absolute identities are removed. Unknown execution phases remain
@@ -2627,6 +2722,10 @@ impl Execution {
         Ok(price.map(|p| p as f64))
     }
     pub fn signature(&self, state: &State, features: &[Feature]) -> Result<String> {
+        self.state_key(state, features)?.signature()
+    }
+
+    fn state_key(&self, state: &State, features: &[Feature]) -> Result<ExecutionModeKey> {
         let active: Vec<_> = state
             .orders
             .iter()
@@ -2683,14 +2782,11 @@ impl Execution {
                 return Err("unresolved priced command lacks its frozen price coordinate".into());
             }
         }
-        encode(
-            inventory,
-            &slots,
-            &commands
-                .into_iter()
-                .map(|(_, command)| command)
-                .collect::<Vec<_>>(),
-        )
+        Ok(ExecutionModeKey {
+            inventory_atoms: inventory,
+            slots,
+            commands: commands.into_iter().map(|(_, command)| command).collect(),
+        })
     }
     /// Index and name of the catalog mode of the authoritative execution
     /// state, or None without a catalog.
@@ -2702,8 +2798,9 @@ impl Execution {
         let Some(catalog) = &self.catalog else {
             return Ok(None);
         };
-        let signature = self.signature(state, features)?;
-        let mode = catalog.signature_mode(state.config.contract.units().lot, &signature)?
+        let key = self.state_key(state, features)?;
+        let mode = catalog
+            .state_mode(state.config.contract.units().lot, &key)?
             .ok_or("authoritative execution state outside the execution catalog")?;
         Ok(Some(mode))
     }
