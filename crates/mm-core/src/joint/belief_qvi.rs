@@ -4313,6 +4313,97 @@ fn recorded_fill_quantity(records: &[DeliveredFillLeg]) -> Result<i64> {
             .ok_or_else(|| "authoritative fill quantity overflow".into())
     })
 }
+/// The two points of a one-axis diffusion factor whose symmetric points
+/// `mean[axis] ± step` would leave the support {v ≥ 0} of the axis' own
+/// variance field `v` (a bounded diffusion such as σ²(1 − x²) near ±1).
+/// None: both symmetric points are inside and the cubature is unchanged.
+/// Otherwise ((low, low_mass), (high, high_mass)) with low·high = step²,
+/// masses summing to `mass` in the ratio high : low, so the pair has the
+/// same mean and variance as the symmetric one, and both points inside the
+/// support (Bhatia–Davis: possible when step² is below the product of the
+/// two distances to its ends). A step beyond that is a mesh too coarse for
+/// the bounded axis: a compute refusal, never a point outside it.
+fn bounded_pair(
+    variance: &Affine,
+    mean: &[f64],
+    axis: usize,
+    step: f64,
+    mass: f64,
+) -> Result<Option<((f64, f64), (f64, f64))>> {
+    let mut at = mean.to_vec();
+    let mut value = |x: f64| -> Result<f64> {
+        at[axis] = x;
+        variance.at(&at)
+    };
+    let centre = mean[axis];
+    if !(value(centre)? >= 0.0) {
+        return Err(format!(
+            "{}: diffusion mean outside its variance support",
+            qvi::COMPUTE_DEADLINE
+        ));
+    }
+    let inside = |v: f64| v >= 0.0;
+    let low_ok = inside(value(centre - step)?);
+    let high_ok = inside(value(centre + step)?);
+    if low_ok && high_ok {
+        return Ok(None);
+    }
+    // Distance from the centre to the end of the support towards `sign`,
+    // by bisection between an inside and an outside point.
+    let mut room = |sign: f64| -> Result<f64> {
+        let (mut inner, mut outer) = (0.0_f64, step);
+        while inside(value(centre + sign * outer)?) {
+            outer *= 2.0;
+            if !outer.is_finite() || outer > 1e300 {
+                return Ok(f64::INFINITY);
+            }
+        }
+        for _ in 0..200 {
+            let middle = 0.5 * (inner + outer);
+            if middle <= inner || middle >= outer {
+                break;
+            }
+            if inside(value(centre + sign * middle)?) {
+                inner = middle;
+            } else {
+                outer = middle;
+            }
+        }
+        Ok(inner)
+    };
+    let shrink = 1.0 - f64::EPSILON * 1024.0;
+    let (low, high) = if !low_ok && !high_ok {
+        let (lo, hi) = (room(-1.0)? * shrink, room(1.0)? * shrink);
+        // Both ends are near: the product of the distances bounds step².
+        if lo * hi < step * step {
+            return Err(format!(
+                "{}: diffusion step exceeds the bounded axis' moment bound; refine model maximum_step",
+                qvi::COMPUTE_DEADLINE
+            ));
+        }
+        // Any low in [step²/hi, lo] puts both points inside; the one
+        // nearest the symmetric step.
+        let low = step.clamp(step * step / hi, lo);
+        (low, step * step / low)
+    } else if !low_ok {
+        let low = room(-1.0)? * shrink;
+        (low, step * step / low)
+    } else {
+        let high = room(1.0)? * shrink;
+        (step * step / high, high)
+    };
+    if !(low > 0.0 && high > 0.0 && low.is_finite() && high.is_finite())
+        || !inside(value(centre - low)?)
+        || !inside(value(centre + high)?)
+    {
+        return Err(format!(
+            "{}: diffusion step exceeds the bounded axis' moment bound; refine model maximum_step",
+            qvi::COMPUTE_DEADLINE
+        ));
+    }
+    let total = low + high;
+    Ok(Some(((low, mass * high / total), (high, mass * low / total))))
+}
 fn nonnegative_joint(value: f64) -> Result<f64> {
     if !value.is_finite() || value < 0.0 {
         Err("invalid joint generator rate".into())
@@ -7537,6 +7628,9 @@ impl JointKernel<'_> {
                 )?;
                 let f = self.model.joint_flow(&source.state, flow)?;
                 let mut factors = Vec::new();
+                // The axis of a factor that moves one coordinate by its own
+                // variance field; common factors have none.
+                let mut own_axis: Vec<Option<usize>> = Vec::new();
                 for (axis, field) in f.variance.iter().enumerate() {
                     let variance = nonnegative_joint(field.at(&source.state.coordinates)?)?;
                     if variance == 0.0 {
@@ -7551,6 +7645,7 @@ impl JointKernel<'_> {
                     let mut factor = vec![0.0; n];
                     factor[axis] = variance.sqrt();
                     factors.push(factor);
+                    own_axis.push(Some(axis));
                 }
                 for factor in &f.factors {
                     let variance =
@@ -7575,6 +7670,7 @@ impl JointKernel<'_> {
                             .map(|v| v * variance.sqrt())
                             .collect(),
                     );
+                    own_axis.push(None);
                 }
                 if source
                     .path_risk
@@ -7624,12 +7720,41 @@ impl JointKernel<'_> {
                     }
                     mean.covariance = covariance;
                     factors.clear();
+                    own_axis.clear();
                 }
                 let count = factors.len() as f64;
-                let directions = factors.iter().flat_map(|factor| {
-                    [-1.0, 1.0]
-                        .into_iter()
-                        .map(move |sign| Some((factor, sign)))
+                // Each factor's two points: displacement multiples of the
+                // factor and their masses. Symmetric (±√(dt·count), equal
+                // mass) unless a point of a one-axis factor leaves the
+                // support of that axis' own variance field; then the pair
+                // keeps the same mean and variance inside it.
+                let pairs = factors
+                    .iter()
+                    .zip(&own_axis)
+                    .map(|(factor, axis)| {
+                        let symmetric = (dt * count).sqrt();
+                        let half = 1.0 / (2.0 * count);
+                        match axis {
+                            Some(axis) => bounded_pair(
+                                &f.variance[*axis],
+                                &mean.state.coordinates,
+                                *axis,
+                                symmetric * factor[*axis],
+                                1.0 / count,
+                            )
+                            .map(|pair| {
+                                pair.map(|((low, low_mass), (high, high_mass))| {
+                                    let unit = factor[*axis];
+                                    [(-low / unit, low_mass), (high / unit, high_mass)]
+                                })
+                                .unwrap_or([(-symmetric, half), (symmetric, half)])
+                            }),
+                            None => Ok([(-symmetric, half), (symmetric, half)]),
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let directions = factors.iter().zip(&pairs).flat_map(|(factor, pair)| {
+                    pair.iter().map(move |&(displacement, weight)| Some((factor, displacement, weight)))
                 });
                 // One candidate at a time. Keep the positive cubature's
                 // mutually exclusive directions, including their joint dependence.
@@ -7640,9 +7765,8 @@ impl JointKernel<'_> {
                     .chain(directions)
                 {
                     let mut candidate = mean.clone();
-                    if let Some((factor, sign)) = step {
-                        candidate.mass = positive_product(candidate.mass, 1.0 / (2.0 * count))?;
-                        let displacement = sign * (dt * count).sqrt();
+                    if let Some((factor, displacement, weight)) = step {
+                        candidate.mass = positive_product(candidate.mass, weight)?;
                         for (coordinate, loading) in
                             candidate.state.coordinates.iter_mut().zip(factor)
                         {
