@@ -244,24 +244,29 @@ pub fn resolve_sizing(
     }
     let candidates: Vec<i64> = match reference_lot_range {
         Some([minimum, maximum]) => {
-            // Every integer lot of the legal account and venue domain. The
-            // state budget is a computation limit, not a quantity limit.
+            // The whole integer domain when the solver's root action budget
+            // can hold every lot at every released price on both sides;
+            // otherwise both ends and the bisection points between them, as
+            // many as the budget holds. The rest of the domain is reported
+            // unsearched with every decision (the reference range and the
+            // catalog lots), never claimed valued.
             let width = maximum
                 .checked_sub(minimum)
                 .and_then(|span| span.checked_add(1))
                 .ok_or("sizing lot-domain width overflow")?;
             let width = usize::try_from(width).map_err(|_| "sizing lot-domain width overflow")?;
-            let state_budget = g
+            let actions = g
                 .joint
                 .as_ref()
-                .map(|joint| joint.options.maximum_states)
+                .map(|joint| joint.options.maximum_actions)
                 .unwrap_or(usize::MAX);
-            if width > state_budget {
-                return Err(
-                    "ComputeDeadline: sizing lot-domain exceeds configured state budget".into(),
-                );
+            let per_lot = 2 * g.post_offsets.len().max(1);
+            let budget = (actions / per_lot).max(2);
+            if width <= budget {
+                (minimum..=maximum).collect()
+            } else {
+                Catalog::maker_lot_seeds([minimum, maximum], budget)?
             }
-            (minimum..=maximum).collect()
         }
         None => Vec::new(),
     };
