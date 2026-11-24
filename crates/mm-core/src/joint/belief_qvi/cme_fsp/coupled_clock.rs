@@ -298,6 +298,7 @@ mod tests {
             mark_wealth: None,
             version_cache: None,
             observation: std::borrow::Cow::Owned(JointObservationMap {
+                tick_axes: vec![],
                 source_axes: vec![JointSourceAxes {
                     label: "public:idle".into(),
                     axes: vec![],

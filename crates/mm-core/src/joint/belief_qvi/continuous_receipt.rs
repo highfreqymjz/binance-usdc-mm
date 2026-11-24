@@ -198,6 +198,12 @@ impl JointKernel<'_> {
                         })
                 }));
         let coordinate_law = match atomic {
+            Some(Err(_))
+                if (has_potential_diffusion || uncertain)
+                    && self.visible_receipt(observation, observed) =>
+            {
+                super::evolution::ReceivedCoordinateLaw::Anchored
+            }
             Some(check) if check.is_ok() || has_potential_diffusion || uncertain => {
                 super::evolution::ReceivedCoordinateLaw::PointReset(check)
             }
@@ -571,5 +577,289 @@ impl JointKernel<'_> {
             operator_error: JointOperatorError::from_projection(None),
             support_projection: None,
         })
+    }
+}
+
+/// ln P(round(X) = y) for X ~ N(mean, sd²) and an integer tick cell
+/// [y − ½, y + ½]. A point law (sd = 0) is the cell indicator. Far tails
+/// whose difference of complementary error functions underflows use the
+/// density at the cell centre times its unit width.
+fn log_tick_cell(y: f64, mean: f64, sd: f64) -> f64 {
+    if sd == 0.0 {
+        return if (y - mean).abs() <= 0.5 { 0.0 } else { f64::NEG_INFINITY };
+    }
+    let r = std::f64::consts::SQRT_2;
+    let a = (y - 0.5 - mean) / sd;
+    let b = (y + 0.5 - mean) / sd;
+    let p = if a > 0.0 {
+        0.5 * (libm::erfc(a / r) - libm::erfc(b / r))
+    } else if b < 0.0 {
+        0.5 * (libm::erfc(-b / r) - libm::erfc(-a / r))
+    } else {
+        1.0 - 0.5 * libm::erfc(b / r) - 0.5 * libm::erfc(-a / r)
+    };
+    if p > 1e-300 {
+        p.min(1.0).ln()
+    } else {
+        log_density(y, mean, sd)
+    }
+}
+
+fn log_density(y: f64, mean: f64, sd: f64) -> f64 {
+    let z = (y - mean) / sd;
+    -0.5 * z * z - sd.ln() - 0.5 * std::f64::consts::TAU.ln()
+}
+
+impl JointKernel<'_> {
+    /// Whether `observed` are directly visible market coordinates (official
+    /// mark, best bid and ask, depth imbalance) of a source packet without
+    /// its own event: `anchor_visible` is their measurement law.
+    pub(super) fn visible_receipt(
+        &self,
+        observation: &JointObservation,
+        observed: &[(usize, f64)],
+    ) -> bool {
+        let prefix = self.model.hidden_states.saturating_sub(1);
+        let mut seen = std::collections::BTreeSet::new();
+        matches!(observation, JointObservation::Side { .. })
+            && !observed.is_empty()
+            && observed.iter().all(|&(axis, value)| {
+                value.is_finite()
+                    && seen.insert(axis)
+                    && axis >= prefix
+                    && axis < self.model.dimension
+                    && (self.observation.direct_axes.contains(&axis)
+                        || self.observation.clock_axes.contains(&axis))
+            })
+            && observed
+                .iter()
+                .any(|(axis, _)| !self.observation.clock_axes.contains(axis))
+    }
+
+    /// Condition the endpoint posterior on directly visible coordinates.
+    ///
+    /// Branches that agree on everything except their diffusing coordinates
+    /// and accrued wealth are one context: their atoms are the context's
+    /// predictive law of those coordinates, with its first two moments. Each
+    /// observed axis is conditioned in turn: a tick axis by the probability
+    /// of the reported tick cell, another axis by its density, both under
+    /// the context's Gaussian moment law. Every atom then moves by the
+    /// Gaussian gain, x' = x + K (y − x_O) with K = C_·O C_OO⁻¹: the
+    /// context's mean and covariance become exactly the conditional ones,
+    /// the observed axes become the reported values, and an axis without
+    /// covariance with the observed ones does not move. Returns the log
+    /// likelihood of the packet. Moment matching of a non-Gaussian
+    /// predictive is an approximation without a certified error.
+    pub(super) fn anchor_visible(
+        &self,
+        posterior: &mut JointPosterior,
+        flow: &str,
+        observed: &[(usize, f64)],
+    ) -> Result<f64> {
+        if posterior.branches.iter().any(|b| b.covariance.is_some()) {
+            return Err(unsupported());
+        }
+        // A receipt clock (the age of the source's own last packet) is set
+        // by the receipt itself: a deterministic reset, not evidence.
+        let (clocks, observed): (Vec<(usize, f64)>, Vec<(usize, f64)>) = observed
+            .iter()
+            .partition(|(axis, _)| self.observation.clock_axes.contains(axis));
+        let observed = observed.as_slice();
+        for branch in &mut posterior.branches {
+            for &(axis, value) in &clocks {
+                branch.state.coordinates[axis] = value;
+            }
+        }
+        for &(axis, value) in &clocks {
+            posterior.known_coordinates[axis] = value;
+        }
+        let n = self.model.dimension;
+        let prefix = self.model.hidden_states.saturating_sub(1);
+        // Axes moved by a diffusion in any flow the branches are in.
+        let mut diffusing = std::collections::BTreeSet::new();
+        for branch in posterior.branches.iter() {
+            let f = self.model.joint_flow(&branch.state, flow)?;
+            for (axis, field) in f.variance.iter().enumerate() {
+                if constant_field(field, n) != Some(0.0) {
+                    diffusing.insert(axis);
+                }
+            }
+            for factor in &f.factors {
+                if constant_field(&factor.variance, n) != Some(0.0) {
+                    for (axis, loading) in factor.loadings.iter().enumerate() {
+                        if *loading != 0.0 {
+                            diffusing.insert(axis);
+                        }
+                    }
+                }
+            }
+        }
+        for &(axis, _) in observed {
+            diffusing.insert(axis);
+        }
+        if diffusing.iter().any(|&axis| axis < prefix) {
+            return Err(unsupported());
+        }
+        // Continuous vector of a context: its diffusing axes, then wealth.
+        let axes: Vec<usize> = diffusing.into_iter().collect();
+        let k = axes.len() + 1;
+        let position = |axis: usize| axes.iter().position(|a| *a == axis);
+        let observed_at: Vec<(usize, f64, bool)> = observed
+            .iter()
+            .map(|&(axis, value)| {
+                position(axis)
+                    .map(|i| (i, value, self.observation.tick_axes.contains(&axis)))
+                    .ok_or_else(unsupported)
+            })
+            .collect::<Result<_>>()?;
+        let vector = |branch: &JointBranch| -> Vec<f64> {
+            axes.iter()
+                .map(|&axis| branch.state.coordinates[axis])
+                .chain(std::iter::once(branch.accrued_wealth))
+                .collect()
+        };
+        let mut contexts: std::collections::BTreeMap<Vec<u8>, Vec<JointBranch>> =
+            std::collections::BTreeMap::new();
+        for branch in posterior.branches.iter() {
+            if branch.mass == 0.0 {
+                continue;
+            }
+            let mut key = branch.clone();
+            key.mass = 0.0;
+            for &axis in &axes {
+                key.state.coordinates[axis] = 0.0;
+            }
+            key.accrued_wealth = 0.0;
+            key.accrued_wealth_bounds = qvi::cell_enclosure::Interval::point(0.0);
+            let key = serde_json::to_vec(&key).map_err(|e| e.to_string())?;
+            contexts.entry(key).or_default().push(branch.clone());
+        }
+        let prior_mass: f64 = contexts.values().flatten().map(|b| b.mass).sum();
+        // Per context: its atoms with their continuous vectors, the gains
+        // of the sequential conditioning and the log likelihood.
+        let mut conditioned = Vec::new();
+        for (_, atoms) in contexts {
+            let mass: f64 = atoms.iter().map(|b| b.mass).sum();
+            let points: Vec<Vec<f64>> = atoms.iter().map(vector).collect();
+            let mut mean = vec![0.0; k];
+            for (atom, point) in atoms.iter().zip(&points) {
+                for (m, x) in mean.iter_mut().zip(point) {
+                    *m += atom.mass / mass * x;
+                }
+            }
+            let mut cov = vec![0.0; k * k];
+            for (atom, point) in atoms.iter().zip(&points) {
+                let w = atom.mass / mass;
+                for i in 0..k {
+                    for j in 0..k {
+                        cov[i * k + j] += w * (point[i] - mean[i]) * (point[j] - mean[j]);
+                    }
+                }
+            }
+            // Sequential conditioning: the gain of each step and the
+            // likelihood of its axis given the axes before it.
+            let mut gains: Vec<(usize, f64, Vec<f64>)> = Vec::new();
+            let mut log_likelihood = 0.0;
+            let mut current = mean.clone();
+            for &(i, y, tick) in &observed_at {
+                let variance = cov[i * k + i];
+                let scale = 1e-24 * current[i].abs().max(1.0).powi(2);
+                let sd = if variance > scale { variance.sqrt() } else { 0.0 };
+                log_likelihood += if tick {
+                    log_tick_cell(y, current[i], sd)
+                } else if sd == 0.0 {
+                    if (y - current[i]).abs() <= 1e-12 * y.abs().max(1.0) {
+                        0.0
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } else {
+                    log_density(y, current[i], sd)
+                };
+                if !log_likelihood.is_finite() {
+                    break;
+                }
+                let gain: Vec<f64> = if sd == 0.0 {
+                    (0..k).map(|j| if j == i { 1.0 } else { 0.0 }).collect()
+                } else {
+                    (0..k).map(|j| cov[j * k + i] / variance).collect()
+                };
+                let innovation = y - current[i];
+                for j in 0..k {
+                    current[j] += gain[j] * innovation;
+                }
+                if sd > 0.0 {
+                    let row: Vec<f64> = (0..k).map(|j| cov[i * k + j]).collect();
+                    for a in 0..k {
+                        for b in 0..k {
+                            cov[a * k + b] -= gain[a] * row[b];
+                        }
+                    }
+                }
+                gains.push((i, y, gain));
+            }
+            if !log_likelihood.is_finite() {
+                continue;
+            }
+            conditioned.push((mass, atoms, points, gains, log_likelihood));
+        }
+        // Relative evidence in log space: a stale or badly predicted packet
+        // can have a log likelihood far below the f64 range of exp, the
+        // same for every context.
+        let top = conditioned
+            .iter()
+            .map(|c| c.4)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !top.is_finite() {
+            return Err(unsupported());
+        }
+        let mut branches = Vec::new();
+        let mut relative = 0.0_f64;
+        for (mass, atoms, points, gains, log_likelihood) in conditioned {
+            let likelihood = (log_likelihood - top).exp();
+            relative += mass / prior_mass * likelihood;
+            for (mut atom, mut point) in atoms.into_iter().zip(points) {
+                for (i, y, gain) in &gains {
+                    let innovation = y - point[*i];
+                    for j in 0..k {
+                        point[j] += gain[j] * innovation;
+                    }
+                    point[*i] = *y;
+                }
+                for (slot, &axis) in axes.iter().enumerate() {
+                    atom.state.coordinates[axis] = point[slot];
+                }
+                for &(axis, value) in observed {
+                    atom.state.coordinates[axis] = value;
+                }
+                let moved = point[k - 1] - atom.accrued_wealth;
+                atom.accrued_wealth = point[k - 1];
+                atom.accrued_wealth_bounds = atom.accrued_wealth_bounds
+                    .add(qvi::cell_enclosure::Interval::point(moved))?;
+                if likelihood > 0.0 {
+                    atom.mass = positive_product(atom.mass, likelihood)?;
+                    branches.push(atom);
+                }
+            }
+        }
+        let evidence_log = top + relative.ln();
+        if branches.is_empty() || !(relative > 0.0) || !evidence_log.is_finite() {
+            return Err(unsupported());
+        }
+        let mut measure = JointBranchMeasure::new(self.law.maximum_branches).at_stage("visible", posterior.time);
+        for branch in branches {
+            measure.insert(branch)?;
+        }
+        posterior.branches = measure.into_belief();
+        for &(axis, value) in observed {
+            posterior.known_coordinates[axis] = value;
+        }
+        // Keep the endpoint's own total (its survival is already in the
+        // transition): only the packet's relative evidence reweights it.
+        normalize_joint(posterior)?;
+        for branch in &mut posterior.branches {
+            branch.mass = positive_product(branch.mass, prior_mass)?;
+        }
+        Ok(evidence_log)
     }
 }

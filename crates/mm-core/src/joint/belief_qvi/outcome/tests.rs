@@ -290,6 +290,7 @@ impl Fixture {
             mark_wealth: Some(&self.mark),
             version_cache: None,
             observation: std::borrow::Cow::Owned(JointObservationMap {
+                tick_axes: vec![],
                 source_axes: vec![JointSourceAxes {
                     label: "public:sell".into(),
                     axes: vec![],
