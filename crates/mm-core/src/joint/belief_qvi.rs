@@ -1983,6 +1983,14 @@ pub struct JointLaw {
     #[serde(deserialize_with = "required_joint_option")]
     pub request_headroom_axis: Option<usize>,
     pub catalog: Vec<super::parametric::CatalogMode>,
+    /// Catalog addresses of execution states that a compiled row reaches
+    /// but whose own rows were not compiled (ascending). A frontier row
+    /// carries the continuous dynamics only, so no transition out of it is
+    /// modeled: a posterior with mass there is outside the materialized
+    /// support, and a solver must close it with a certified enclosure or
+    /// refuse. Empty: every catalog state is compiled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontier: Vec<usize>,
     pub other_events: Vec<JointOtherBinding>,
     pub interventions: Vec<JointInterventionBinding>,
     pub schema: u32,
@@ -2372,7 +2380,16 @@ pub struct JointTransition {
     #[serde(deserialize_with = "required_joint_option")]
     pub support_projection: Option<JointSupportProjection>,
 }
+/// Why a posterior on a frontier execution state has no modeled successor.
+pub const FRONTIER_SUPPORT: &str =
+    "posterior reaches an execution state outside the materialized joint support";
+
 impl JointLaw {
+    /// Whether `mode` is addressed but not compiled (see `frontier`).
+    pub fn is_frontier(&self, mode: usize) -> bool {
+        self.frontier.binary_search(&mode).is_ok()
+    }
+
     pub(crate) fn prepare_row_index(&self) {
         self.cache.rows.get_or_init(|| JointRowIndex::new(self));
     }
@@ -2489,6 +2506,17 @@ impl JointLaw {
         Ok(())
     }
     fn validate_uncached(&self, model: &Model) -> Result<()> {
+        if self.frontier.windows(2).any(|w| w[0] >= w[1])
+            || self.frontier.last().is_some_and(|&m| m >= self.catalog.len())
+            || self.events.iter().map(|r| r.mode)
+                .chain(self.other_events.iter().map(|r| r.mode))
+                .chain(self.interventions.iter().map(|r| r.mode))
+                .chain(self.command_activations.iter().map(|r| r.mode))
+                .chain(self.local_execution.iter().map(|r| r.mode))
+                .any(|m| self.is_frontier(m))
+        {
+            return Err("joint frontier is unordered, outside the catalog or has compiled rows".into());
+        }
         if let Some(contract) = &self.path_risk {
             contract.validate()?;
         }
@@ -3135,6 +3163,9 @@ impl Model {
         p: &JointPosterior,
         maximum_branches: Option<usize>,
     ) -> Result<()> {
+        if law.is_frontier(p.known_mode) || p.branches.iter().any(|b| law.is_frontier(b.state.mode)) {
+            return Err(format!("{}: {FRONTIER_SUPPORT}", qvi::COMPUTE_DEADLINE).into());
+        }
         if p.known_mode >= self.modes.len()
             || p.known_coordinates.len() != self.dimension
             || p.known_coordinates.iter().any(|v| !v.is_finite())

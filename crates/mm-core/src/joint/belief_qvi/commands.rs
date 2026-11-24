@@ -219,6 +219,10 @@ impl JointLaw {
             }
         }
         for (mode, catalog) in self.catalog.iter().enumerate() {
+            // A frontier state has no modeled transition, activation included.
+            if self.is_frontier(mode) {
+                continue;
+            }
             for (index, command) in catalog.commands.iter().enumerate() {
                 if matches!(
                     command.status,

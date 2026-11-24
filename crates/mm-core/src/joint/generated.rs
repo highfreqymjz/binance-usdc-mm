@@ -80,6 +80,18 @@ pub struct JointGeneration {
     /// Explicit IOC outcome law from identified own-action evidence; null offers no Reduce action.
     #[serde(deserialize_with = "required_nullable")]
     pub reduce: Option<ReduceGeneration>,
+    /// Compute budget, not a model term: how many execution states the
+    /// release compiles, in breadth-first order from the actual seed. States
+    /// reached but not compiled form the law's frontier; no modeled
+    /// transition leaves them, so decisions close them with certified
+    /// enclosures or refuse. The kernel of every compiled state is the same
+    /// as in a complete closure.
+    #[serde(default = "default_materialized_states")]
+    pub materialized_states: usize,
+}
+
+fn default_materialized_states() -> usize {
+    256
 }
 
 /// Capital and compact lot domain at the recorded reference mark.
@@ -1754,6 +1766,8 @@ struct ReachableGraph {
     seed_map: Vec<usize>,
     /// Drafts counted during eager graph closure, for the legacy artifact.
     drafted: [usize; 4],
+    /// Addresses below this are compiled; the rest are the frontier.
+    expanded: usize,
 }
 
 /// Outgoing transitions of one execution state before assigning storage keys.
@@ -2885,15 +2899,21 @@ fn build_graph(operator: &GeneratedOperator<'_>) -> Result<ReachableGraph> {
         addresses: ModeAddresses::new(catalog, g.contract.units().lot, joint.options.maximum_states),
         seed_map: Vec::with_capacity(seed_states.len()),
         drafted: [0; 4],
+        expanded: 0,
     };
     for state in &seed_states {
         let id = graph.addresses.intern(state)?;
         graph.seed_map.push(id);
     }
+    if joint.materialized_states < seed_states.len() {
+        return Err("materialized state budget below the seed's own execution states".into());
+    }
     let mut origins = [0usize; 5];
     let mut by_commands = [0usize; 6];
     let mut index = 0;
-    while index < graph.addresses.modes.len() {
+    // Breadth-first from the actual seed: every seed state is compiled, and
+    // the states nearest the seed in transitions come before farther ones.
+    while index < graph.addresses.modes.len() && index < joint.materialized_states {
         let mode = graph.addresses.modes[index].clone();
         let drafts = operator.drafts(&mode)?;
         let mut before = graph.addresses.modes.len();
@@ -2960,6 +2980,8 @@ fn build_graph(operator: &GeneratedOperator<'_>) -> Result<ReachableGraph> {
             }
         }
     }
+    graph.expanded = index;
+    crate::joint::build_stage::count("frontier", graph.addresses.modes.len() - index);
     Ok(graph)
 }
 
@@ -3118,7 +3140,7 @@ impl<'a> GeneratedOperator<'a> {
             (source, descriptor.name.clone()),
         )]);
         let mut inventory = HashMap::from([(source, state.inventory_lots)]);
-        let row = self.emit(source, &descriptor, drafts, |state| {
+        let row = self.emit(source, &descriptor, drafts, false, |state| {
             let key = self.catalog.mode_key(lot, state)?;
             if let Some(address) = addresses.get(&key) {
                 return Ok(address.clone());
@@ -3183,6 +3205,7 @@ impl<'a> GeneratedOperator<'a> {
         mi: usize,
         mode: &CatalogMode,
         drafts: ModeDrafts,
+        frontier: bool,
         mut resolve: impl FnMut(&CatalogState) -> Result<(usize, String)>,
     ) -> Result<ModeRows> {
         use crate::joint::belief_qvi::{
@@ -3216,7 +3239,8 @@ impl<'a> GeneratedOperator<'a> {
         let mut adverse_resets = Vec::new();
         let exit_rule = crate::joint::qvi_runtime::JointExitRule {
             mode: mi,
-            action_id: if joint.generated_exit.is_some() {
+            // A frontier state has no compiled action, hence no exit rule.
+            action_id: if joint.generated_exit.is_some() && !frontier {
                 exit_action(mode, &drafts.actions)?
             } else {
                 String::new()
@@ -3282,7 +3306,7 @@ impl<'a> GeneratedOperator<'a> {
             })
             .collect();
         for (index, command) in mode.commands.iter().enumerate() {
-            if matches!(
+            if !frontier && matches!(
                 command.status,
                 CommandStatus::Attempted | CommandStatus::Unknown
             ) {
@@ -3707,8 +3731,17 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
     let mut order_price_fields = Vec::new();
     let mut command_price_fields = Vec::new();
     let mut exit_rules = Vec::new();
+    let expanded = graph.expanded;
     for (mi, mode) in modes.iter().enumerate() {
-        let row = operator.emit(mi, mode, operator.drafts(mode)?, |state| {
+        // A frontier state keeps its continuous dynamics and Hawkes memory
+        // and has no compiled transition, action or exit rule.
+        let frontier = mi >= expanded;
+        let drafts = if frontier {
+            ModeDrafts { actions: vec![], progress: vec![], physical: vec![], local: vec![] }
+        } else {
+            operator.drafts(mode)?
+        };
+        let row = operator.emit(mi, mode, drafts, frontier, |state| {
             let destination = graph.addresses.id(state)?;
             Ok((destination, modes[destination].name.clone()))
         })?;
@@ -3725,7 +3758,9 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         adverse_resets.extend(row.adverse_resets);
         order_price_fields.push(row.bindings.order_price_fields);
         command_price_fields.push(row.bindings.command_price_fields);
-        exit_rules.push(row.bindings.exit_rule);
+        if !frontier {
+            exit_rules.push(row.bindings.exit_rule);
+        }
     }
     let ReachableGraph {
         addresses,
@@ -3735,6 +3770,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
     let ModeAddresses { catalog, modes, ids, .. } = addresses;
     drop(ids);
     let mode_signatures = modes.iter().map(|mode| mode.signature.clone()).collect();
+    let mode_count = modes.len();
     let maximum_actions = specs
         .iter()
         .map(|m| m.interventions.len() + m.flows.len())
@@ -3881,6 +3917,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 lot_atoms: lot,
                 request_headroom_axis: Some(g.request_axis()),
                 catalog: modes,
+                frontier: (expanded..mode_count).collect(),
                 other_events: others,
                 interventions,
                 schema: crate::joint::belief_qvi::JOINT_LAW_SCHEMA,
