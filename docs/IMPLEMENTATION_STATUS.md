@@ -20,6 +20,19 @@ Learner 恢复在线 Hawkes 记忆时核对固定参数、时钟、统计水位�
 
 外部 Learner 用独立工作线程处理历史评分，WAL 主循环继续消费。带仓或有在途订单的局部 QVI 在业务窗口末端以后，可按绝对时间和完整规范化后验复用同一不可变 Release 已求得的价值、误差和路径风险。命中率和带仓决策延迟需要从真实联合后验测量。
 
+## 2026-11-24 动态核、账户政策与参数来源（`feat/dynamic-kernel`；CodePresent，Runtime NotVerified）
+
+依据 Jacky 在 #mm-status 2026-11-24 的三篇审查和 16:28 的固定 5× 合同。只做了 `cargo check` 和 Linux 交叉编译，未部署。
+
+|项|实现|仍缺|
+|---|---|---|
+|动态物理核|Release 带生成配方；滤波和求解触及边界时按配方编译那些行（`Artifact::extend_frontier`），证据步在状态转移内扩展，决策记 `ExtendContinuous` 后重解；扩展保留发布身份和核版本；重过滤安装扩展后的发布|可重算行的淘汰；扩展时的整体校验耗时需实测；真实到达新状态的现场验收|
+|账户政策|合同唯一的 `account_policy`（5×、逐仓、单向、关闭自动追加），保证金率由它派生；账户核对改为严格相等|Real 下的现场核对|
+|数量域|从种子状态已核账的账户快照推出，与授权上限取交集；公开 Shadow 只取最小合法订单；域为空时无 Post 动作、继续学习；宽域按动作预算取两端和二分点，未搜索部分随决策报告|决策时按实时余额的增量搜索|
+|盘口参数|`queue_level_lots`、`depth_ahead_lots`、`post_offsets` 都由种子盘口实测或推出，生命周期拒绝手填|队列位置作为在线状态坐标|
+|律的来源|`LawProvenance`（fitted / not_identified），全零哈希被拒绝；未识别律阻止新增风险；逆向选择位移取公开触及成交 markout 下界；Reduce 律由盘口可见深度推出|自身订单拟合；`levels`、`maximum_commands` 的稀疏命令表示；复核时间、盘口占比、漂移界|
+|首达与预测|首达结果数量由求解器的结果预算管理；订单预测每步按整个当前测度重算强度界|Uniformization / CTMC 解析传播；按价值精化的资源预算|
+
 ## 当前权威交付与仍待验收
 
 - **独立 Learner（CodePresent）**：已有 `learner-evidence` 常驻进程入口、精确 Core WAL 游标/检查点、候选生成与重过滤、在线 Hawkes 固定律统计的状态恢复校验。Trader 仍有协调线程，`model-build` 仍是独立短命构建进程。**目标 Linux 双进程 systemd/ACL/cgroup/OOM 还未验收**。
