@@ -68,15 +68,11 @@ pub struct JointGeneration {
     pub maximum_observations: usize,
     pub propagation: crate::joint::belief_qvi::Propagation,
     pub options: crate::joint::qvi::SparseOptions,
-    /// Explicit same-kernel disposal policy; absence never invents an exit law.
-    #[serde(deserialize_with = "required_nullable")]
-    pub exit: Option<crate::joint::qvi_runtime::JointExitContract>,
     /// The mandate's disposal policy g generated on the generated catalog
-    /// (exactly one of `exit` and this): at and after T cancel every quoting
+    /// at and after T cancel every quoting
     /// order, then close inventory with the identified reduce-only IOC,
     /// waiting for receipts while commands are unresolved (final design §4.2).
-    #[serde(default)]
-    pub generated_exit: Option<GeneratedExit>,
+    pub generated_exit: GeneratedExit,
     /// Explicit IOC outcome law from identified own-action evidence; null offers no Reduce action.
     #[serde(deserialize_with = "required_nullable")]
     pub reduce: Option<ReduceGeneration>,
@@ -3038,8 +3034,7 @@ pub struct GeneratedModeBindings {
     pub local_execution: Vec<crate::joint::belief_qvi::JointLocalExecutionBinding>,
     pub order_price_fields: Vec<Affine>,
     pub command_price_fields: Vec<Option<Affine>>,
-    /// Disposal action of a generated exit policy. Legacy explicit exit
-    /// policies retain their own rules and have an empty action here.
+    /// Disposal action for this generated execution state.
     pub exit_rule: crate::joint::qvi_runtime::JointExitRule,
 }
 
@@ -3260,7 +3255,7 @@ impl<'a> GeneratedOperator<'a> {
         let exit_rule = crate::joint::qvi_runtime::JointExitRule {
             mode: mi,
             // A frontier state has no compiled action, hence no exit rule.
-            action_id: if joint.generated_exit.is_some() && !frontier {
+            action_id: if !frontier {
                 exit_action(mode, &drafts.actions)?
             } else {
                 String::new()
@@ -3958,55 +3953,37 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 tick_lot_value: tick_lot,
             }),
             options: joint.options.clone(),
-            exit: match (&joint.exit, &joint.generated_exit) {
-                (Some(exit), None) => {
-                    if exit.dispose_until
-                        >= crate::joint::belief_qvi::model_time(
-                            g.time_origin_ns,
-                            g.next_funding_ns,
-                        )?
-                    {
-                        return Err("disposal g would run past the next funding settlement".into());
-                    }
-                    let mut exit = exit.clone();
-                    if let Some(tail) = &mut exit.tail {
+            exit: {
+                let generated = &joint.generated_exit;
+                let dispose_until = end + generated.dispose_seconds;
+                if !generated.dispose_seconds.is_finite()
+                    || generated.dispose_seconds <= 0.0
+                    || dispose_until <= end
+                {
+                    return Err("invalid generated disposal horizon".into());
+                }
+                // Disposal is inside the solved problem and must finish before
+                // the next funding settlement.
+                if dispose_until
+                    >= crate::joint::belief_qvi::model_time(
+                        g.time_origin_ns,
+                        g.next_funding_ns,
+                    )?
+                {
+                    return Err("disposal g would run past the next funding settlement".into());
+                }
+                Some(crate::joint::qvi_runtime::JointExitContract {
+                    dispose_until,
+                    rules: exit_rules,
+                    options: crate::joint::qvi::SparseOptions {
+                        end: dispose_until,
+                        ..generated.options.clone()
+                    },
+                    tail: generated.tail.clone().map(|mut tail| {
                         tail.first_unmodeled_funding_ns = Some(g.next_funding_ns);
-                    }
-                    Some(exit)
-                }
-                (None, Some(generated)) => {
-                    let dispose_until = end + generated.dispose_seconds;
-                    if !generated.dispose_seconds.is_finite()
-                        || generated.dispose_seconds <= 0.0
-                        || dispose_until <= end
-                    {
-                        return Err("invalid generated disposal horizon".into());
-                    }
-                    // The disposal after T is inside the solved problem: it
-                    // must end before the next funding settlement, or a
-                    // funding cash flow would be unmodelled (§4.2).
-                    if dispose_until
-                        >= crate::joint::belief_qvi::model_time(
-                            g.time_origin_ns,
-                            g.next_funding_ns,
-                        )?
-                    {
-                        return Err("disposal g would run past the next funding settlement".into());
-                    }
-                    Some(crate::joint::qvi_runtime::JointExitContract {
-                        dispose_until,
-                        rules: exit_rules,
-                        options: crate::joint::qvi::SparseOptions {
-                            end: dispose_until,
-                            ..generated.options.clone()
-                        },
-                        tail: generated.tail.clone().map(|mut tail| {
-                            tail.first_unmodeled_funding_ns = Some(g.next_funding_ns);
-                            tail
-                        }),
-                    })
-                }
-                _ => return Err("exactly one of joint.exit and joint.generated_exit".into()),
+                        tail
+                    }),
+                })
             },
             // The one online control path: every decision is solved from
             // the live posterior (#107 item 1). The seed is replaced by the

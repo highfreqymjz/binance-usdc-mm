@@ -115,7 +115,6 @@
         "maximum_outcomes": 4096,
         "maximum_depth": 8
       },
-      "exit": null,
       "generated_exit": {
         "dispose_seconds": 600.0,
         "options": {
