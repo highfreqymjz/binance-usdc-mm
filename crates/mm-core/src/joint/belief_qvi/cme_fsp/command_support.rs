@@ -10,10 +10,7 @@ pub struct CommandSupport {
     modes: Vec<usize>,
     commands: Vec<IdentitySupport>,
     /// Joint configurations retain order identity and command correlations.
-    /// Legacy support can still prove local phase maps. New command bundles
-    /// require this complete, inductively transported configuration set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    configurations: Option<Vec<ExecutionConfiguration>>,
+    configurations: Vec<ExecutionConfiguration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,9 +46,6 @@ impl CommandSupport {
         if let Some(proof) = proof {
             if let Some(support) = &proof.command_support {
                 support.covers(&proof.retained)?;
-                if support.configurations.is_none() && proof.omitted_weight.upper == 0.0 {
-                    return Self::from_cells(prior, &proof.retained).map(Some);
-                }
                 return Ok(Some(support.clone()));
             }
             if proof.omitted_weight.upper > 0.0 {
@@ -79,7 +73,7 @@ impl CommandSupport {
         let mut support = Self {
             modes: Vec::new(),
             commands: Vec::new(),
-            configurations: Some(Vec::new()),
+            configurations: Vec::new(),
         };
         for binding in prior
             .known_commands
@@ -104,7 +98,7 @@ impl CommandSupport {
         }
         for cell in live {
             let configuration = ExecutionConfiguration::from_cell(cell);
-            let configurations = support.configurations.as_mut().unwrap();
+            let configurations = &mut support.configurations;
             if !configurations.contains(&configuration) {
                 configurations.push(configuration);
             }
@@ -182,7 +176,8 @@ impl CommandSupport {
                 edges.push(edge);
             }
         }
-        if let Some(configurations) = &mut self.configurations {
+        {
+            let configurations = &mut self.configurations;
             let mut keys = configurations
                 .iter()
                 .map(serde_json::to_vec)
@@ -320,9 +315,6 @@ impl CommandSupport {
         let qvi::Choice::Intervene(id) = choice else {
             return Ok(Some(self.clone()));
         };
-        let Some(configurations) = &self.configurations else {
-            return Ok(None);
-        };
         let binding = law.intervention_binding(prior.known_mode, id)
             .ok_or("prepared support intervention transport missing")?;
         let action = model.modes[prior.known_mode]
@@ -341,7 +333,7 @@ impl CommandSupport {
             return Ok(None);
         }
         let mut images = Vec::new();
-        for configuration in configurations {
+        for configuration in &self.configurations {
             let (transport, reset) = commands::common_command_transport(
                 model,
                 law,
@@ -383,9 +375,9 @@ impl CommandSupport {
         let mut next = Self {
             modes: Vec::new(),
             commands: Vec::new(),
-            configurations: Some(images),
+            configurations: images,
         };
-        for configuration in next.configurations.as_ref().unwrap() {
+        for configuration in &next.configurations {
             insert(&mut next.modes, configuration.mode);
             for (index, binding) in configuration.commands.iter().enumerate() {
                 if let Some(command) = next
@@ -409,8 +401,6 @@ impl CommandSupport {
         for command in &mut next.commands {
             command.may_be_absent = next
                 .configurations
-                .as_ref()
-                .unwrap()
                 .iter()
                 .any(|configuration| !configuration.commands.contains(&command.binding));
         }
@@ -457,11 +447,11 @@ impl CommandSupport {
         let mut next = Self {
             modes: Vec::new(),
             commands: Vec::new(),
-            configurations: self.configurations.as_ref().map(|_| Vec::new()),
+            configurations: Vec::new(),
         };
-        if let (Some(source), Some(destination)) = (&self.configurations, &mut next.configurations)
         {
-            for configuration in source {
+            let destination = &mut next.configurations;
+            for configuration in &self.configurations {
                 for edge in edges
                     .iter()
                     .filter(|edge| edge.source == configuration.mode)
@@ -513,7 +503,8 @@ impl CommandSupport {
         {
             return Err("invalid command support modes".into());
         }
-        if let Some(configurations) = &self.configurations {
+        {
+            let configurations = &self.configurations;
             if configurations.is_empty() || configurations.len() > law.maximum_branches {
                 return Err("invalid complete execution support size".into());
             }
@@ -582,9 +573,7 @@ impl CommandSupport {
 
     pub(crate) fn covers(&self, cells: &[ConditionalCmeState]) -> Result<()> {
         for cell in cells.iter().filter(|c| c.mass.upper > 0.0) {
-            if self.configurations.as_ref().is_some_and(|configurations| {
-                !configurations.contains(&ExecutionConfiguration::from_cell(cell))
-            }) {
+            if !self.configurations.contains(&ExecutionConfiguration::from_cell(cell)) {
                 return Err("complete execution support omits a retained configuration".into());
             }
             if !self.modes.contains(&cell.state.mode) {
