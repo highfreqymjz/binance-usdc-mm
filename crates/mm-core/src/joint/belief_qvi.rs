@@ -697,9 +697,14 @@ impl Model {
                 .all(|h| h.validate(self.dimension, self.hidden_states - 1).is_ok())
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_modes(0..self.modes.len())
+    }
+    /// `validate` with the per-mode checks restricted to `modes`: the
+    /// model-wide checks always run.
+    pub(crate) fn validate_modes(&self, modes: impl IntoIterator<Item = usize>) -> Result<()> {
         self.identity.validate()?;
         let mut bindings = HawkesBindings::default();
-        for mode in &self.modes {
+        for mode in modes.into_iter().map(|m| self.modes.get(m).ok_or_else(|| "validated mode outside the model".to_string())).collect::<Result<Vec<_>>>()? {
             for flow in &mode.flows {
                 let marks = flow
                     .observations
@@ -2627,6 +2632,19 @@ impl JointLaw {
     /// The full structural validation, once per (law instance, model
     /// instance): both are immutable inside a released artifact, and this
     /// ran on every received frame (about 0.8 ms each on the Tokyo release).
+    /// Validate only the rows of `scope` (`validate_scoped`) and record the
+    /// law as validated against `model`: for an extension of a law that was
+    /// validated whole.
+    pub(crate) fn validate_extension(
+        &self,
+        model: &Model,
+        scope: &std::collections::BTreeSet<usize>,
+    ) -> Result<()> {
+        self.validate_scoped(model, Some(scope))?;
+        self.prepare_row_index();
+        let _ = self.cache.validated.set(model as *const Model as usize);
+        Ok(())
+    }
     pub fn validate(&self, model: &Model) -> Result<()> {
         let identity = model as *const Model as usize;
         if self.cache.validated.get() == Some(&identity) {
@@ -2638,6 +2656,20 @@ impl JointLaw {
         Ok(())
     }
     fn validate_uncached(&self, model: &Model) -> Result<()> {
+        self.validate_scoped(model, None)
+    }
+    /// The structural validation of the rows of the modes in `scope` (all
+    /// modes when None), with every law-wide check. An online extension
+    /// (`Artifact::extend_frontier`) changes only the rows of the modes it
+    /// compiled or appended, and every row-level check is keyed by its
+    /// mode, so validating those modes keeps the law's invariants where the
+    /// rest was validated before.
+    pub(crate) fn validate_scoped(
+        &self,
+        model: &Model,
+        scope: Option<&std::collections::BTreeSet<usize>>,
+    ) -> Result<()> {
+        let skip = |mode: usize| scope.is_some_and(|s| !s.contains(&mode));
         if self.frontier.windows(2).any(|w| w[0] >= w[1])
             || self.frontier.last().is_some_and(|&m| m >= self.catalog.len())
             || self.events.iter().map(|r| r.mode)
@@ -2694,7 +2726,7 @@ impl JointLaw {
         {
             return Err("incomplete joint notification contract".into());
         }
-        self.validate_commands(model)?;
+        self.validate_commands(model, scope)?;
         let phases = self.delivery.hypotheses[0].initial.len();
         for law in &self.delivery.hypotheses {
             if phases == 0
@@ -2764,6 +2796,9 @@ impl JointLaw {
             return Err("committed sweep masses are not parallel to the physical events".into());
         }
         for (event_index, e) in self.events.iter().enumerate() {
+            if skip(e.mode) {
+                continue;
+            }
             if let Some(sweep) = e.sweep {
                 let marks = self
                     .sweep_marks
@@ -3133,7 +3168,7 @@ impl JointLaw {
                 }
             }
         }
-        for e in &self.other_events {
+        for e in self.other_events.iter().filter(|e| !skip(e.mode)) {
             if !seen.insert((e.mode, e.flow.clone(), e.label.clone())) {
                 return Err("duplicate joint event transport".into());
             }
@@ -3147,7 +3182,7 @@ impl JointLaw {
             self.command_transport(e.mode, mark.reset.mode, &e.destination_commands)?;
             self.validate_effect_guard(e.mode, &e.effect_guard)?;
         }
-        for (mode, m) in model.modes.iter().enumerate() {
+        for (mode, m) in model.modes.iter().enumerate().filter(|(mode, _)| !skip(*mode)) {
             for f in &m.flows {
                 for mark in &f.observations {
                     if !seen.contains(&(mode, f.id.clone(), mark.label.clone())) {
@@ -3157,7 +3192,7 @@ impl JointLaw {
             }
         }
         let mut actions = std::collections::BTreeSet::new();
-        for e in &self.interventions {
+        for e in self.interventions.iter().filter(|e| !skip(e.mode)) {
             if !actions.insert((e.mode, e.action.clone())) {
                 return Err("duplicate joint intervention transport".into());
             }
@@ -3179,7 +3214,7 @@ impl JointLaw {
                 }
             }
         }
-        for (mode, m) in model.modes.iter().enumerate() {
+        for (mode, m) in model.modes.iter().enumerate().filter(|(mode, _)| !skip(*mode)) {
             for a in &m.interventions {
                 if !actions.contains(&(mode, a.id.clone())) {
                     return Err("unbound joint intervention".into());

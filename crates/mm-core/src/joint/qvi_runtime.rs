@@ -2056,6 +2056,9 @@ impl Artifact {
             .ok_or("generation recipe lacks its joint contract")?
             .options
             .maximum_states;
+        // The extension validates only what it changes: the base must be
+        // valid as a whole (cached after the first check).
+        self.validate()?;
         let law = &self.joint.law;
         let mut requested = frontier.to_vec();
         requested.sort_unstable();
@@ -2137,8 +2140,14 @@ impl Artifact {
             compiled: vec![],
         });
         lineage.compiled.extend(&requested);
+        let first_appended = self.model.modes.len();
+        let changed: std::collections::BTreeSet<usize> = requested
+            .iter()
+            .copied()
+            .chain(first_appended..data.model.modes.len())
+            .collect();
         let artifact = Self::with_data(data);
-        artifact.validate()?;
+        artifact.validate_extension(&changed)?;
         Ok(artifact)
     }
     pub(crate) fn compile_disposal_continuation(&self) -> Result<Option<std::collections::BTreeMap<String, Interval>>> {
@@ -4618,6 +4627,37 @@ impl Artifact {
         self.validation_cache
             .get_or_init(|| self.validate_data())
             .clone()
+    }
+    /// The local invariants of an online extension of an artifact that
+    /// validated whole (`extend_frontier`): the rows of the `changed` modes
+    /// (model and law), their exit rules and baseline flow, the exit
+    /// contract and the execution identity. Every other part is unchanged
+    /// and was validated with the base; the verdict is cached as this
+    /// artifact's own.
+    fn validate_extension(&self, changed: &std::collections::BTreeSet<usize>) -> Result<()> {
+        let verdict = (|| -> Result<()> {
+            self.model.validate_modes(changed.iter().copied())?;
+            if self.binding.mode_signatures.len() != self.model.modes.len()
+                || self.joint.law.catalog.len() != self.model.modes.len()
+            {
+                return Err("extension: catalog, signatures and model disagree".into());
+            }
+            for &mode in changed {
+                if !self.model.modes[mode].flows.iter().any(|f| f.id == self.baseline_action) {
+                    return Err("extension: a compiled row lacks the released baseline flow".into());
+                }
+            }
+            self.joint.law.validate_extension(&self.model, changed)?;
+            self.validate_joint_exit_contract(&self.joint)?;
+            if self.model.execution_hash
+                != self.execution.as_ref().map(controller::fingerprint).transpose()?
+            {
+                return Err("extension: execution identity differs".into());
+            }
+            Ok(())
+        })();
+        let _ = self.validation_cache.set(verdict.clone());
+        verdict
     }
     fn validate_data(&self) -> Result<()> {
         self.model_time(self.expires_ns)?;

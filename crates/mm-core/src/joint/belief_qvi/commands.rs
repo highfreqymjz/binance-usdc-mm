@@ -158,13 +158,18 @@ impl JointLaw {
         self.intervention_binding(mode, id)
             .is_some_and(|b| b.destination_commands.iter().any(Option::is_none))
     }
-    pub(super) fn validate_commands(&self, model: &Model) -> Result<()> {
+    pub(super) fn validate_commands(
+        &self,
+        model: &Model,
+        scope: Option<&std::collections::BTreeSet<usize>>,
+    ) -> Result<()> {
+        let skip = |mode: usize| scope.is_some_and(|s| !s.contains(&mode));
         if self.order_price_fields.len() != self.catalog.len()
             || self.command_price_fields.len() != self.catalog.len()
         {
             return Err("joint physical price field modes differ".into());
         }
-        for (mode, catalog) in self.catalog.iter().enumerate() {
+        for (mode, catalog) in self.catalog.iter().enumerate().filter(|(mode, _)| !skip(*mode)) {
             if self.order_price_fields[mode].len() != catalog.sides.len()
                 || self.command_price_fields[mode].len() != catalog.commands.len()
             {
@@ -183,7 +188,7 @@ impl JointLaw {
             }
         }
         let mut seen = BTreeSet::new();
-        for activation in &self.command_activations {
+        for activation in self.command_activations.iter().filter(|a| !skip(a.mode)) {
             self.validate_price_guards(model, activation.mode, &activation.price_guard)?;
             let command = self
                 .catalog
@@ -218,7 +223,7 @@ impl JointLaw {
                 return Err("invalid command activation law".into());
             }
         }
-        for (mode, catalog) in self.catalog.iter().enumerate() {
+        for (mode, catalog) in self.catalog.iter().enumerate().filter(|(mode, _)| !skip(*mode)) {
             // A frontier state has no modeled transition, activation included.
             if self.is_frontier(mode) {
                 continue;
