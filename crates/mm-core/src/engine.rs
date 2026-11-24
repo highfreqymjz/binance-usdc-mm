@@ -487,6 +487,13 @@ pub enum Event {
     ExtendContinuous {
         frontier: Vec<usize>,
     },
+    /// Return compiled rows the live posterior does not occupy to frontier
+    /// stubs (`Artifact::evict_rows`): a cache eviction when the compiled
+    /// rows exceed the release's budget. Replay evicts the same rows; the
+    /// states keep their addresses and are recompiled when reached again.
+    EvictContinuous {
+        states: Vec<usize>,
+    },
     /// A live feedback computation exhausted its budget. Replay revokes the
     /// previous dispatch certificate and review timer before protection runs.
     ContinuousComputeDeadline {
@@ -5170,6 +5177,29 @@ impl State {
             Event::ExtendContinuous { frontier } => {
                 self.extend_continuous(frontier)?;
             }
+            Event::EvictContinuous { states } => {
+                let artifact = self
+                    .continuous
+                    .clone()
+                    .ok_or("row eviction without an installed artifact")?;
+                if let Some(posterior) = &self.continuous_joint {
+                    let law = &artifact.joint.law;
+                    for branch in &posterior.branches {
+                        for pending in &branch.pending {
+                            if states.contains(&law.resolve_event(&pending.event)?.0) {
+                                return Err("row eviction names the source of a pending notification".into());
+                            }
+                        }
+                    }
+                    if std::iter::once(posterior.known_mode)
+                        .chain(posterior.branches.iter().map(|b| b.state.mode))
+                        .any(|mode| states.contains(&mode))
+                    {
+                        return Err("row eviction names a state the posterior occupies".into());
+                    }
+                }
+                self.continuous = Some(Arc::new(artifact.evict_rows(states)?));
+            }
             Event::ContinuousComputeDeadline { delivered, now_ns } => {
                 self.check_delivered(delivered, *now_ns)?;
                 self.clock(*now_ns)?;
@@ -8198,6 +8228,45 @@ impl Engine {
         self.apply(Event::ExtendContinuous { frontier })?;
         Ok(true)
     }
+    /// Journals the eviction of compiled rows beyond the release's compute
+    /// budget (`Artifact::compiled_row_budget`): the rows the live posterior
+    /// does not occupy, highest addresses (latest compiled) first, until the
+    /// compiled rows are back within the budget.
+    fn evict_cold_rows(&mut self) -> Result<()> {
+        let Some(artifact) = self.state.continuous.as_ref() else {
+            return Ok(());
+        };
+        let Some(budget) = artifact.compiled_row_budget() else {
+            return Ok(());
+        };
+        let excess = artifact.compiled_rows().saturating_sub(budget);
+        if excess == 0 {
+            return Ok(());
+        }
+        let law = &artifact.joint.law;
+        // Kept: every state the posterior occupies, and every source state
+        // of a still-pending notification (its row resolves the delivery).
+        let mut occupied = std::collections::BTreeSet::new();
+        if let Some(posterior) = &self.state.continuous_joint {
+            occupied.insert(posterior.known_mode);
+            for branch in &posterior.branches {
+                occupied.insert(branch.state.mode);
+                for pending in &branch.pending {
+                    occupied.insert(law.resolve_event(&pending.event)?.0);
+                }
+            }
+        }
+        let states: Vec<usize> = (0..law.catalog.len())
+            .rev()
+            .filter(|mode| !law.is_frontier(*mode) && !occupied.contains(mode))
+            .take(excess)
+            .collect();
+        if states.is_empty() {
+            return Ok(());
+        }
+        self.apply(Event::EvictContinuous { states })?;
+        Ok(())
+    }
     /// Runs a decision solve until it reaches no uncompiled state. Each
     /// round compiles at least one row of a bounded catalog; the capacity
     /// ends it with a compute deadline.
@@ -8209,15 +8278,31 @@ impl Engine {
             // Demand left by evidence steps was compiled where it arose.
             artifact.joint.law.take_frontier_demand();
         }
-        loop {
+        // One deadline for the whole decision, every retry included: the
+        // earliest review the release can choose (`minimum_review_seconds`).
+        // Past it the last solve's result stands; the rows its demand
+        // compiled stay for the next decision.
+        let started = std::time::Instant::now();
+        let deadline = self
+            .state
+            .continuous
+            .as_ref()
+            .map(|a| a.joint.rooted_window.minimum_review_seconds)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(std::time::Duration::from_secs_f64);
+        let result = loop {
             let result = solve(self);
             match self.extend_demanded_frontier() {
-                Ok(true) => continue,
-                Ok(false) => return result,
-                Err(reason) if crate::joint::qvi::compute_deadline(&reason) => return result,
+                Ok(true) if deadline.is_none_or(|d| started.elapsed() < d) => continue,
+                Ok(_) => break result,
+                Err(reason) if crate::joint::qvi::compute_deadline(&reason) => break result,
                 Err(reason) => return Err(reason),
             }
-        }
+        };
+        // After the decision, not inside it: the solve keeps every row it
+        // used, and the next one recompiles what it reaches again.
+        self.evict_cold_rows()?;
+        result
     }
     pub fn decide_continuous(
         &mut self,
