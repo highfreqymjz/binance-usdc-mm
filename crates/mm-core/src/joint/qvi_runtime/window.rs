@@ -1106,7 +1106,10 @@ fn check_root_prefixes(
                         Action::Amend { ref key, .. } => core.orders.get(&key.id).map(|o| o.order.side),
                         _ => continue,
                     };
-                    if !side.is_some_and(|side| core.config.mandate.allows_side(side)) {
+                    let Some(side @ (-1 | 1)) = side else {
+                        return Some("Maker command lacks a valid quote side".into());
+                    };
+                    if !observation_only && !core.config.mandate.allows_side(side) {
                         return Some("Maker side is outside the current mandate".into());
                     }
                     if let Err(reason) = core.passive_quote_eligibility(&command.action, now_ns) {
