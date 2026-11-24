@@ -1090,7 +1090,7 @@ pub(crate) fn calibrate(
     // confidence bound (z standard errors): never more favourable than
     // the data. It replaces the mandate's declared value; it is still not
     // own-fill evidence (the own-execution law stays NotIdentified).
-    match public_markout(dataset, g.maximum_review_seconds, 300.0)? {
+    match (!g.markout.identified()).then(|| public_markout(dataset, g.maximum_review_seconds, 300.0)).transpose()?.flatten() {
         Some(markout) if markout.blocks >= 2 => {
             let lower = markout.mean_bp - g.z * markout.standard_error_bp;
             physical_generator.displacement_bp = lower;

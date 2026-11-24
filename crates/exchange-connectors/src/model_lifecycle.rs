@@ -603,6 +603,63 @@ fn fit_command_delays(
     Ok(())
 }
 
+/// The post-fill displacement from real own fills: for every fill of a
+/// matured decision, the official mark at maturity against the fill price,
+/// signed in the order's favour, in basis points of the fill price. Fills
+/// of one decision are one cluster (they share the path). Identified with
+/// at least two decisions and a finite cluster standard error; the release
+/// then takes the lower bound mean − z·se, never more favourable than the
+/// evidence, with the provenance naming it.
+fn fit_own_markout(g: &mut Generator, own: &crate::action_evidence::Dataset) -> Result<()> {
+    let mut clusters: Vec<(f64, f64)> = Vec::new(); // (sum of bp, fills)
+    for observation in &own.observations {
+        let mark = observation.mature_mark_atoms as f64;
+        if !(mark > 0.0) {
+            continue;
+        }
+        let mut sum = 0.0;
+        let mut count = 0.0;
+        for fill in &observation.fills {
+            let price = fill.trade.price as f64;
+            if !(price > 0.0) || fill.trade.side == 0 {
+                continue;
+            }
+            sum += fill.trade.side as f64 * (mark - price) / price * 1e4;
+            count += 1.0;
+        }
+        if count > 0.0 {
+            clusters.push((sum, count));
+        }
+    }
+    if clusters.len() < 2 {
+        return Ok(());
+    }
+    let fills: f64 = clusters.iter().map(|(_, n)| n).sum();
+    let mean = clusters.iter().map(|(s, _)| s).sum::<f64>() / fills;
+    let variance = clusters
+        .iter()
+        .map(|(s, n)| (s - n * mean).powi(2))
+        .sum::<f64>()
+        / (fills * fills);
+    let se = variance.sqrt();
+    if !(mean.is_finite() && se.is_finite()) {
+        return Ok(());
+    }
+    let evidence = mm_core::joint::controller::fingerprint(&(
+        "own-fill-markout-v1",
+        &own.wal_sha256,
+        own.last_wal_sequence,
+        own.maturity_ns,
+        clusters.len(),
+        mean,
+        se,
+    ))?;
+    g.displacement_bp = mean - g.z * se;
+    g.displacement_evidence_sha256 = Some(evidence.clone());
+    g.markout = mm_core::joint::belief_qvi::LawProvenance::Fitted { evidence_sha256: evidence };
+    Ok(())
+}
+
 /// States the decision solver may hold: (memory limit − resident memory)
 /// / 2 / bytes per state. The limit is the process's cgroup `memory.max`,
 /// or the host's MemTotal without one; None where neither can be read
@@ -820,6 +877,7 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     let mut generator = generator;
     if let Some(own) = own_orders.as_ref() {
         fit_command_delays(&mut generator, own)?;
+        fit_own_markout(&mut generator, own)?;
     }
     let plan = Plan {
         qualification: policy
