@@ -1281,12 +1281,7 @@ pub(super) fn immediate_mark_rate_on(
     let mut upper = 0.0_f64;
     let mut domain = enclosure::GlobalPhysicalDomain::new(model);
     for mode in modes {
-        let Some(spec) = model.joint_mode_flow(mode, flow).ok() else {
-            // The legacy global scan may include modes where this flow is
-            // unavailable. A held-flow scope already checked that its own
-            // reachable modes all have the selected flow.
-            continue;
-        };
+        let spec = model.joint_mode_flow(mode, flow).ok()?;
         for theta in 0..model.hidden_states {
             domain.select(theta);
             let mut sum = Interval::point(0.0);

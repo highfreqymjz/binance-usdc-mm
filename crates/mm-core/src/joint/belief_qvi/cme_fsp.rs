@@ -559,22 +559,15 @@ impl ConditionalCmeFsp {
             .mul(Interval::point(cap))?
         } else {
             // Command support covers the retained and omitted pre-receipt
-            // physical paths. Legacy enclosures without it need all modes.
+            // physical paths. Without it, the escaped likelihood is unknown.
             let modes = || {
                 self.command_support
                     .as_ref()
                     .map(|support| support.possible_modes().iter().copied())
-                    .into_iter()
-                    .flatten()
-                    .chain(
-                        self.command_support
-                            .is_none()
-                            .then_some(0..kernel.model.modes.len())
-                            .into_iter()
-                            .flatten(),
-                    )
+                    .ok_or_else(|| "missing execution support after CME escape".to_string())
             };
-            let cap = projection::immediate_mark_rate_on(kernel.model, flow, label, modes())
+            let modes = modes()?;
+            let cap = projection::immediate_mark_rate_on(kernel.model, flow, label, modes.clone())
                 .ok_or("unbounded marked density after CME escape")?;
             // An immediate command mark transports orders without creating
             // pending delivery slots.
@@ -583,7 +576,7 @@ impl ConditionalCmeFsp {
                 .escaped_delivery_slots_upper
                 .and_then(|n| cap.mul(Interval::point(n)).ok())
                 .map(|v| v.upper);
-            let jump = kernel.packet_jump_on(flow, label, payload, modes());
+            let jump = kernel.packet_jump_on(flow, label, payload, modes);
             marked_moment = source_moment.and_then(|m| m.scale(cap)).map(|m| {
                 m.add_reward(jump.map(|j| Interval::point(j.lower.abs().max(j.upper.abs()))))
             });
