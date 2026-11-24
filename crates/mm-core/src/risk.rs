@@ -46,6 +46,22 @@ pub struct RiskMandate {
     /// Identity of the approved terminal/exit policy g (what happens at T).
     #[serde(deserialize_with = "required_nullable")]
     pub exit_policy: Option<String>,
+    /// The explicit authorization to obtain own-order execution evidence
+    /// (final production contract §10): until `expires_ns` (at most the
+    /// mandate's T), passive post-only Maker orders of the venue's smallest
+    /// legal size may be sent while the release's own-execution laws are
+    /// still NotIdentified, each funded by the experiment budget
+    /// (`experiment_loss_product_atoms`) at its worst-case exit cost, and
+    /// only where observation, belief, full-horizon path risk and every
+    /// hard authorization check are ready. These are identification orders,
+    /// never economically qualified market making. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification: Option<IdentificationScope>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentificationScope {
+    pub expires_ns: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +92,13 @@ impl RiskMandate {
                 .is_some_and(|p| p.trim().is_empty())
         {
             return Err("invalid externally supplied risk mandate".into());
+        }
+        if let Some(scope) = &self.identification
+            && (self.experiment_loss_product_atoms <= 0
+                || scope.expires_ns == 0
+                || self.expires_ns.is_none_or(|t| scope.expires_ns > t))
+        {
+            return Err("identification needs an experiment budget and an end within the mandate's T".into());
         }
         Ok(())
     }

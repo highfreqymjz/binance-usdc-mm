@@ -152,6 +152,13 @@ pub struct Safety {
     pub consumed_experiment: i128,
     pub experiment_charges: OrdMap<String, i128>,
     pub emergency_reason: Option<String>,
+    /// Open identification cycles (`RiskMandate::identification`), by their
+    /// reservation id: the command that opened each and the trading wealth
+    /// when it did. A cycle closes when its order is terminal and the
+    /// position is flat; its realized loss is then charged to the
+    /// experiment budget and its reservation released.
+    #[serde(default)]
+    pub identification_cycles: OrdMap<String, (u64, i128)>,
 }
 impl Safety {
     pub fn new(policy: Policy) -> Result<Self> {
@@ -168,6 +175,7 @@ impl Safety {
             consumed_experiment: 0,
             experiment_charges: OrdMap::new(),
             emergency_reason: None,
+            identification_cycles: OrdMap::new(),
         })
     }
     pub fn tick(&mut self, now: u64) -> Result<()> {
@@ -309,6 +317,9 @@ impl Safety {
             return Err("shared loss/experiment/margin budget exceeded".into());
         }
         Ok(())
+    }
+    pub fn release(&mut self, id: &str) {
+        self.reservations.remove(id);
     }
     pub fn charge_experiment(&mut self, id: &str, loss: i128) -> Result<()> {
         if id.is_empty() || loss < 0 {

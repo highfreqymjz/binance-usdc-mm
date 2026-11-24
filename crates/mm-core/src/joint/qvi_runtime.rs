@@ -1250,6 +1250,11 @@ pub struct ReadinessCertificate {
     #[serde(default)]
     pub path_risk: ReadinessConclusion,
     pub authorized: ReadinessConclusion,
+    /// An authorized identification order (`RiskMandate::identification`):
+    /// new risk whose only refusals are the economic and own-execution
+    /// qualifications it exists to obtain, funded by the experiment budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identification: bool,
 }
 impl ReadinessCertificate {
     /// Whether the candidate may go to the send path (review of 2026-11-15
@@ -1268,16 +1273,12 @@ impl ReadinessCertificate {
     /// never blocked by it.
     pub fn admits_send(&self) -> bool {
         if self.risk_increasing {
-            [
-                &self.observation,
-                &self.belief,
-                &self.value,
-                &self.action,
-                &self.path_risk,
-                &self.authorized,
-            ]
-            .into_iter()
-            .all(ReadinessConclusion::ready)
+            let safe = [&self.observation, &self.belief, &self.path_risk, &self.authorized]
+                .into_iter()
+                .all(ReadinessConclusion::ready);
+            // An identification order needs every safety conclusion; the
+            // value and action qualifications are what it is for.
+            safe && (self.identification || (self.value.ready() && self.action.ready()))
         } else {
             self.authorized.ready()
         }
@@ -4600,7 +4601,14 @@ impl Artifact {
         } else {
             ReadinessConclusion::Ready
         };
+        // The execution domain is still required: the released catalog must
+        // carry this action's template (`structured`).
+        let identification = risk_increasing
+            && !observation_only
+            && structured
+            && self.identification_order(state, plan, now_ns)?.is_some();
         Ok(ReadinessCertificate {
+            identification,
             artifact_hash: artifact_hash.to_owned(),
             value_hash: self.value_hash()?,
             posterior_hash: controller::fingerprint(information)?,
@@ -4637,6 +4645,56 @@ impl Artifact {
             path_risk,
             authorized,
         })
+    }
+    /// The experiment reservation of `plan` when it is an authorized
+    /// identification order (`RiskMandate::identification`), or None: one
+    /// post of the venue's smallest legal size at its price, at or behind
+    /// the side's touch (passive; the venue's post-only semantics apply to
+    /// every Post), before the scope's end, whose worst-case exit cost (the
+    /// contract's maintenance and exit reserve of the filled lot) fits the
+    /// experiment budget left after what is consumed and reserved.
+    pub(crate) fn identification_order(
+        &self,
+        state: &EngineState,
+        plan: &Plan,
+        now_ns: u64,
+    ) -> Result<Option<i128>> {
+        use super::control::Action;
+        let mandate = &state.config.mandate;
+        let Some(scope) = &mandate.identification else { return Ok(None) };
+        if now_ns >= scope.expires_ns {
+            return Ok(None);
+        }
+        let [command] = plan.commands.as_slice() else { return Ok(None) };
+        let Action::Post { side, price, lots, .. } = &command.action else { return Ok(None) };
+        let contract = &state.config.contract;
+        let units = contract.units();
+        let price_atoms = price.checked_mul(units.tick).ok_or("identification price overflow")?;
+        let Some((minimum, _)) = contract.limits.quantity_domain(price_atoms, false)? else {
+            return Ok(None);
+        };
+        if *lots != minimum {
+            return Ok(None);
+        }
+        let touch = if *side > 0 {
+            state.book.bids.last_key_value().map(|(p, _)| *p)
+        } else {
+            state.book.asks.first_key_value().map(|(p, _)| *p)
+        };
+        let Some(touch) = touch else { return Ok(None) };
+        if (*side > 0 && price_atoms > touch) || (*side < 0 && price_atoms < touch) {
+            return Ok(None);
+        }
+        let quantity = lots.checked_mul(units.lot).ok_or("identification quantity overflow")?;
+        let reserve = contract.maintenance_and_exit(contract.notional(price_atoms, quantity)?)?;
+        let reserved: i128 = state.safety.reservations.values().map(|r| r.experiment).sum();
+        let used = state
+            .safety
+            .consumed_experiment
+            .checked_add(reserved)
+            .and_then(|v| v.checked_add(reserve))
+            .ok_or("experiment budget overflow")?;
+        Ok((used <= mandate.experiment_loss_product_atoms).then_some(reserve))
     }
     /// Inputs that must be supplied by the release itself. The numerical
     /// error of a rooted decision is evaluated at its causal posterior.

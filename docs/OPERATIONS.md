@@ -268,3 +268,22 @@ exchange-connectors --venue binance --environment live --symbol BTCUSDC shadow -
 ```
 
 A successful preflight prints the normalized configuration hash and release or lifecycle selection. Target acceptance additionally requires the approved research limits, same-contract rules and fee evidence, a release covering reachable inventory, continuous evaluated decisions, and independent WAL and fault-isolation evidence. Candidate diagnostics identify the accepted Core WAL input by sequence and frame hash. Group commit may still be pending at evaluation time. Retain the complete WAL when using these fields for verification. Missing or oversized diagnostics leave the corresponding assessment incomplete for acceptance.
+
+
+### 真实执行识别（Identification）
+
+用于解决冷启动循环：自身执行律在取得真实证据之前一直是 NotIdentified，阻止一切正常新增风险。识别阶段的授权写在 mandate 的 `identification: {"expires_ns": …}` 中，截止时间不能晚于 mandate 的 T。实验损失上限就是 mandate 已有的 `experiment_loss_product_atoms`。整份配置的 SHA 由 Real 启动授权文件绑定，不另设第二套授权。
+
+满足以下全部条件时，准入证书才把一个新增风险的方案标为识别订单（`identification=true`）：
+
+- 观测、后验、全程路径风险和硬授权四项都已就绪。
+- 方案只有一笔 Post，数量是交易所在该价位的最小合法手数，价格在本侧最优价上或其后（被动 Post-only）。
+- 发布目录里有这条动作模板。
+- 最坏退出成本（成交后该手数的维持保证金加退出储备）放得进实验预算里扣除已消耗和已预留后的余量。
+
+识别订单豁免价值资格和动作资格，不豁免其余任何检查。动作在这些识别候选中按 QVI 排序选择。
+
+- **提交时**：Core 按最坏退出成本建立实验预留，并记下当时的交易财富。
+- **周期结束时**：订单终结、仓位回到零且没有活动订单，就按实际亏损扣实验预算并释放预留。这一步是状态的函数，重放结果一致。
+
+识别订单不代表有经济优势。正常做市仍须所有资格（包括已识别的执行律）独立通过。

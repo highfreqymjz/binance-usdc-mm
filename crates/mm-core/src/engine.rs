@@ -3351,7 +3351,49 @@ impl State {
     /// holding clock, the directional exposure-time consumed, and the
     /// latched margin first crossing (final design §4.3, §6.5).
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
-        self.apply_scoped(event, false)
+        self.apply_scoped(event, false)?;
+        self.settle_identification()
+    }
+    /// Close the identification cycles whose order is terminal (or whose
+    /// command never became an order) while the position is flat with no
+    /// live order: charge each cycle's realized trading loss to the
+    /// experiment budget and release its reservation. A function of the
+    /// state, so replay settles the same cycles.
+    fn settle_identification(&mut self) -> Result<()> {
+        if self.safety.identification_cycles.is_empty()
+            || self.ledger.position != 0
+            || self.orders.values().any(|o| !o.order.terminal)
+        {
+            return Ok(());
+        }
+        let Some(mark) = self.official_mark.as_ref().map(|m| m.price_atoms) else {
+            return Ok(());
+        };
+        let closed: Vec<(String, (u64, i128))> = self
+            .safety
+            .identification_cycles
+            .iter()
+            .filter(|(_, (command, _))| {
+                self.commands.get(command).is_none_or(|intent| {
+                    !matches!(
+                        intent.status,
+                        CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown
+                    )
+                })
+            })
+            .map(|(id, cycle)| (id.clone(), *cycle))
+            .collect();
+        if closed.is_empty() {
+            return Ok(());
+        }
+        let wealth = self.ledger.trading_wealth(mark, self.config.contract.money_decimals)?;
+        for (id, (_, start)) in closed {
+            let loss = start.checked_sub(wealth).ok_or("identification loss overflow")?.max(0);
+            self.safety.charge_experiment(&id, loss)?;
+            self.safety.release(&id);
+            self.safety.identification_cycles.remove(&id);
+        }
+        Ok(())
     }
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         // A transport ACK/query is not a private-stream observation. Retain
@@ -5106,6 +5148,23 @@ impl State {
                 }
                 let review_deadline = artifact.model_deadline_ns(proposal.decision.next_review)?;
                 self.check_delivered(delivered, proposal.now_ns)?;
+                // An identification order is funded by the experiment budget
+                // at its worst-case exit cost before it can be prepared.
+                if proposal.readiness.identification {
+                    let reserve = state_snapshot
+                        .continuous
+                        .as_ref()
+                        .ok_or("continuous value artifact missing")?
+                        .identification_order(&state_snapshot, &proposal.plan, proposal.now_ns)?
+                        .ok_or("identification order outside its authorization")?;
+                    let command = proposal.plan.commands.first().ok_or("identification order without a command")?;
+                    let id = format!("identification:{}", command.id);
+                    let mark = self.official_mark.as_ref().ok_or("identification without the official mark")?.price_atoms;
+                    let wealth = self.ledger.trading_wealth(mark, self.config.contract.money_decimals)?;
+                    self.safety.reserve(&id, crate::safety::Reservation { loss: reserve, experiment: reserve, margin: 0 })?;
+                    self.safety.check_budget(&self.config.mandate)?;
+                    self.safety.identification_cycles.insert(id, (command.id, wealth));
+                }
                 self.prepare(&proposal.plan, proposal.now_ns, proposal.expires_ns)?;
                 for command in &proposal.plan.commands {
                     if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
