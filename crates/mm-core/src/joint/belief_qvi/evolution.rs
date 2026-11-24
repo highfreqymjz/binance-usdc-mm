@@ -148,6 +148,10 @@ pub(super) fn independent_gaussian_generator(
 pub(super) enum ReceivedCoordinateLaw {
     FiniteEndpoint,
     PointReset(Result<()>),
+    /// Directly visible market coordinates of a packet without its own
+    /// event: the endpoint diffuses them as usual and `anchor_visible`
+    /// conditions it on the reported values.
+    Anchored,
 }
 
 impl JointKernel<'_> {
@@ -274,6 +278,21 @@ impl JointKernel<'_> {
                     );
                 }
                 if observed.is_empty() {
+                    return Ok(transition);
+                }
+                if matches!(coordinate_law, ReceivedCoordinateLaw::Anchored) {
+                    let log_likelihood =
+                        self.anchor_visible(&mut transition.posterior, flow, observed)?;
+                    transition.log_likelihood += log_likelihood;
+                    self.refresh_known_quote_edges(&mut transition.posterior)?;
+                    transition.expected_wealth = super::joint_wealth(&transition.posterior);
+                    transition.operator_error = transition.operator_error.clone().with_unknown_reason(
+                        "visible coordinates: Gaussian moment law of the endpoint atoms, tick-cell and density likelihood",
+                    );
+                    transition.support_projection = transition.support_projection.map(|mut projection| {
+                        projection.upper_odds = None;
+                        projection
+                    });
                     return Ok(transition);
                 }
                 if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset(_)) {

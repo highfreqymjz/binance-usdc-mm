@@ -10,6 +10,7 @@ sha2 = "0.10"
 imbl = { version = "7", features = ["serde"] }
 flate2 = "1"
 base64 = "0.22"
+libm = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

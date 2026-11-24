@@ -139,6 +139,7 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
         maximum_review_seconds: 0.125,
         version_cache: None,
         observation: std::borrow::Cow::Owned(JointObservationMap {
+                tick_axes: vec![],
             source_axes: vec![],
             clock_axes: vec![],
             direct_axes: vec![],

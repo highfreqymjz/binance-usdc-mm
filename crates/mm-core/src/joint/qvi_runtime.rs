@@ -2133,7 +2133,18 @@ impl Artifact {
                 | Feature::RiskBudget { .. } => {}
             }
         }
+        let tick_axes = self
+            .binding
+            .features
+            .iter()
+            .enumerate()
+            .filter_map(|(i, feature)| {
+                matches!(feature, Feature::MarkPrice | Feature::BestBid | Feature::BestAsk)
+                    .then_some(offset + i)
+            })
+            .collect();
         JointObservationMap {
+            tick_axes,
             source_axes: runtime.source_axes.clone(),
             clock_axes: self
                 .binding

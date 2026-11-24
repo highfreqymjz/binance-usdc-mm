@@ -5868,6 +5868,11 @@ pub struct JointObservationMap {
     pub source_axes: Vec<JointSourceAxes>,
     pub clock_axes: Vec<usize>,
     pub direct_axes: Vec<usize>,
+    /// Direct axes whose received value is an integer number of price
+    /// ticks (official mark, best bid and ask): the venue reports the tick
+    /// cell, not a point of the latent continuous coordinate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tick_axes: Vec<usize>,
     pub order_relative_axes: Vec<(usize, i8, usize)>,
     /// Known order edges are derived from common market coordinates and
     /// canonical/planned price anchors; physical order existence stays latent.
@@ -5994,6 +5999,7 @@ impl JointObservationMap {
         let selected = Self {
             source_axes: vec![],
             clock_axes: vec![],
+            tick_axes: vec![],
             direct_axes: self
                 .direct_axes
                 .iter()
@@ -7418,6 +7424,7 @@ impl JointKernel<'_> {
         let selected = JointObservationMap {
             clock_axes: vec![],
             source_axes: vec![],
+            tick_axes: vec![],
             direct_axes: self
                 .observation
                 .direct_axes
