@@ -21,7 +21,9 @@ const FILE: &str = "own-evidence-v1.json.gz";
 
 // Limits apply to the serialized stream, independently of the service RSS limit.
 const MAX_COMPRESSED: u64 = 256 << 20;
-const MAX_PLAIN: u64 = 512 << 20;
+// A full-lifecycle window of ~110k records is over 512 MiB of plain JSON
+// (Tokyo, 2026-11-24); the stream is never held whole.
+const MAX_PLAIN: u64 = 2 << 30;
 
 struct LimitedWriter<W> {
     writer: W,
