@@ -480,6 +480,13 @@ pub enum Event {
         proposal: Box<crate::joint::qvi_runtime::Proposal>,
         delivered: Delivered,
     },
+    /// A decision's solve reached frontier states of the installed
+    /// generated kernel: compile them with the release's recipe
+    /// (`Artifact::extend_frontier`). Replay compiles the same rows; the
+    /// posterior, the release identity and every authorization are kept.
+    ExtendContinuous {
+        frontier: Vec<usize>,
+    },
     /// A live feedback computation exhausted its budget. Replay revokes the
     /// previous dispatch certificate and review timer before protection runs.
     ContinuousComputeDeadline {
@@ -1264,7 +1271,51 @@ impl State {
         Ok(())
     }
 
+    /// Runs `step` on the installed artifact; when it is refused because the
+    /// posterior reached frontier states (`FRONTIER_SUPPORT`), compiles
+    /// those rows with the release's own recipe and runs it again. The
+    /// extension is a function of the state alone, so a journal replay
+    /// compiles the same rows. Each round compiles at least one row and the
+    /// catalog is bounded, so a compute deadline ends it.
+    fn with_frontier_rows<T>(&mut self, mut step: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        loop {
+            let reason = match step(self) {
+                Err(reason) => reason,
+                done => return done,
+            };
+            let Some(modes) = crate::joint::belief_qvi::frontier_demand(&reason) else {
+                return Err(reason);
+            };
+            self.extend_continuous(&modes)?;
+        }
+    }
+    /// Replace the installed artifact with its extension by `modes`
+    /// (`Artifact::extend_frontier`); states no longer on the frontier are
+    /// skipped. The extension keeps the release identity.
+    fn extend_continuous(&mut self, modes: &[usize]) -> Result<()> {
+        let artifact = self
+            .continuous
+            .clone()
+            .ok_or("frontier extension without an installed artifact")?;
+        let pending: Vec<usize> = modes
+            .iter()
+            .copied()
+            .filter(|&m| artifact.joint.law.is_frontier(m))
+            .collect();
+        if pending.is_empty() {
+            return Err("frontier extension names no frontier state".into());
+        }
+        self.continuous = Some(Arc::new(artifact.extend_frontier(&pending)?));
+        Ok(())
+    }
     pub fn apply_joint_evidence(
+        &mut self,
+        input: &crate::input::JointFrame,
+        now_ns: u64,
+    ) -> Result<()> {
+        self.with_frontier_rows(|state| state.apply_joint_evidence_once(input, now_ns))
+    }
+    fn apply_joint_evidence_once(
         &mut self,
         input: &crate::input::JointFrame,
         now_ns: u64,
@@ -1424,6 +1475,13 @@ impl State {
     }
     /// Apply an observable command to every hidden branch after preparation.
     fn apply_joint_choice(
+        &mut self,
+        choice: &crate::joint::qvi::Choice,
+        delivered: Option<&crate::joint::control::Delivered>,
+    ) -> Result<()> {
+        self.with_frontier_rows(|state| state.apply_joint_choice_once(choice, delivered))
+    }
+    fn apply_joint_choice_once(
         &mut self,
         choice: &crate::joint::qvi::Choice,
         delivered: Option<&crate::joint::control::Delivered>,
@@ -3416,32 +3474,35 @@ impl State {
             )
             && self.model_fault.is_none()
             && self.model_unavailable.is_none()
-            && let (Some(artifact), Some(prior)) =
-                (self.continuous.clone(), self.continuous_joint.as_ref())
+            && self.continuous.is_some()
+            && self.continuous_joint.is_some()
         {
-            let update = (|| -> Result<_> {
+            let update = self.with_frontier_rows(|this| {
+                let artifact = this.continuous.clone().ok_or("joint lifecycle artifact missing")?;
+                let prior = this.continuous_joint.as_ref().ok_or("joint lifecycle posterior missing")?;
+                let state: &Self = this;
                 let law = &artifact.joint.law;
                 let mode = law.catalog.get(prior.known_mode).ok_or("joint lifecycle mode missing")?;
                 let changed = mode.commands.len() != prior.known_commands.len()
                     || mode.commands.iter().zip(&prior.known_commands).any(|(catalog, known)| {
                     let crate::joint::belief_qvi::JointCommandIdentity::Canonical(id) = known.identity else { return true };
-                    self.commands.get(&id).is_none_or(|actual| actual.status != catalog.status)
+                    state.commands.get(&id).is_none_or(|actual| actual.status != catalog.status)
                 });
                 if !changed { return Ok(None); }
                 // A local event cannot manufacture coverage of the interval
                 // since the latest source-aware filter watermark.
-                if prior.time != artifact.model_time(self.clock_ns)? {
+                if prior.time != artifact.model_time(state.clock_ns)? {
                     return Err("local execution needs causal filtering through its durable timestamp".into());
                 }
                 let mut posterior = prior.clone();
-                artifact.apply_local_execution(self, &mut posterior)?;
+                artifact.apply_local_execution(state, &mut posterior)?;
                 artifact.execution.as_ref().ok_or("joint lifecycle catalog missing")?
-                    .bind_joint_execution(self, &artifact.binding.features, &mut posterior)?;
+                    .bind_joint_execution(state, &artifact.binding.features, &mut posterior)?;
                 artifact.model.validate_live_joint(law, &posterior)?;
                 let information = artifact.model.known_projection(&posterior)?;
-                let likelihood = artifact.local_execution_likelihood(self, prior, &posterior)?;
+                let likelihood = artifact.local_execution_likelihood(state, prior, &posterior)?;
                 Ok(Some((posterior, information, likelihood)))
-            })();
+            });
             match update {
                 Ok(Some((posterior, information, likelihood))) => {
                     self.continuous_likelihood = likelihood;
@@ -5105,6 +5166,9 @@ impl State {
                 self.last_continuous_execution_signature = None;
                 self.last_continuous_dispatch_watermark_hash = None;
                 self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
+            }
+            Event::ExtendContinuous { frontier } => {
+                self.extend_continuous(frontier)?;
             }
             Event::ContinuousComputeDeadline { delivered, now_ns } => {
                 self.check_delivered(delivered, *now_ns)?;
@@ -7735,6 +7799,18 @@ impl Engine {
             batch_time: filter.continuous_batch_time,
             likelihood: filter.continuous_likelihood.clone(),
         };
+        // The refilter compiles the frontier rows its history reached
+        // (`State::with_frontier_rows`): install that same release, grown,
+        // so the refiltered posterior's states are all compiled rows.
+        let artifact = match filter.continuous.as_deref() {
+            Some(grown) if grown.lineage.is_some() => {
+                if grown.identity()? != artifact.identity()? {
+                    return Err("refilter grew another release".into());
+                }
+                grown.clone()
+            }
+            _ => artifact,
+        };
         self.commit(Event::ReplaceObservedModel {
             artifact: Box::new(artifact),
             initial: Box::new(initial),
@@ -8107,19 +8183,57 @@ impl Engine {
             now_ns,
         })
     }
+    /// Journals the compilation of the frontier states the installed
+    /// kernel's last solves reached (`JointLaw::take_frontier_demand`).
+    /// Whether rows were compiled: the solve that reached them must run
+    /// again, since it omitted every action whose outcome reached them.
+    fn extend_demanded_frontier(&mut self) -> Result<bool> {
+        let Some(artifact) = self.state.continuous.as_ref() else {
+            return Ok(false);
+        };
+        let frontier = artifact.joint.law.take_frontier_demand();
+        if frontier.is_empty() {
+            return Ok(false);
+        }
+        self.apply(Event::ExtendContinuous { frontier })?;
+        Ok(true)
+    }
+    /// Runs a decision solve until it reaches no uncompiled state. Each
+    /// round compiles at least one row of a bounded catalog; the capacity
+    /// ends it with a compute deadline.
+    fn solve_compiling_frontier<T>(
+        &mut self,
+        mut solve: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(artifact) = self.state.continuous.as_ref() {
+            // Demand left by evidence steps was compiled where it arose.
+            artifact.joint.law.take_frontier_demand();
+        }
+        loop {
+            let result = solve(self);
+            match self.extend_demanded_frontier() {
+                Ok(true) => continue,
+                Ok(false) => return result,
+                Err(reason) if crate::joint::qvi::compute_deadline(&reason) => return result,
+                Err(reason) => return Err(reason),
+            }
+        }
+    }
     pub fn decide_continuous(
         &mut self,
         delivered: Delivered,
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         let result = (|| -> Result<crate::joint::qvi_runtime::Proposal> {
-            let state = self.state.clone();
-            let artifact = self
-                .state
-                .continuous
-                .as_ref()
-                .ok_or("continuous value artifact missing")?;
-            let proposal = artifact.propose(&state, &delivered, now_ns)?;
+            let proposal = self.solve_compiling_frontier(|engine| {
+                let state = engine.state.clone();
+                engine
+                    .state
+                    .continuous
+                    .as_ref()
+                    .ok_or("continuous value artifact missing")?
+                    .propose(&state, &delivered, now_ns)
+            })?;
             self.apply(Event::ContinuousDecision {
                 proposal: Box::new(proposal.clone()),
                 delivered: delivered.clone(),
@@ -8142,13 +8256,15 @@ impl Engine {
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         self.state.check_delivered(delivered, now_ns)?;
-        let state = self.state.clone();
-        let result = self
-            .state
-            .continuous
-            .as_ref()
-            .ok_or("continuous value artifact missing")?
-            .assess(&state, delivered, now_ns);
+        let result = self.solve_compiling_frontier(|engine| {
+            let state = engine.state.clone();
+            engine
+                .state
+                .continuous
+                .as_ref()
+                .ok_or("continuous value artifact missing")?
+                .assess(&state, delivered, now_ns)
+        });
         if let Err(reason) = &result
             && crate::joint::qvi::compute_deadline(reason)
         {
@@ -8216,17 +8332,23 @@ impl Engine {
     /// Compute a released-policy proposal from the current public information
     /// state without applying an action or touching command/order state.
     /// The returned plan is diagnostic only and is never journaled as a send.
+    /// Frontier states the solve reaches are compiled and journaled first
+    /// (`Event::ExtendContinuous`), so the proposal is solved on the
+    /// release's whole kernel as far as it reaches.
     pub fn observe_continuous(
-        &self,
+        &mut self,
         delivered: Delivered,
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         self.state.check_delivered(&delivered, now_ns)?;
-        self.state
-            .continuous
-            .as_ref()
-            .ok_or("continuous value artifact missing")?
-            .propose_observation(&self.state, &delivered, now_ns)
+        self.solve_compiling_frontier(|engine| {
+            engine
+                .state
+                .continuous
+                .as_ref()
+                .ok_or("continuous value artifact missing")?
+                .propose_observation(&engine.state, &delivered, now_ns)
+        })
     }
     /// The command part of [`State::exit_plan`] at the kernel clock; empty
     /// when no emergency is latched or nothing can be sent yet.

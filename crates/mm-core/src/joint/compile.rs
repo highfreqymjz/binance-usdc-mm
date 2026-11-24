@@ -568,7 +568,7 @@ impl Program {
             modes: self
                 .modes
                 .iter()
-                .map(ModeSpec::materialize)
+                .map(|spec| spec.materialize().into())
                 .collect(),
         };
         if let Some(joint) = &self.joint {
@@ -1442,6 +1442,7 @@ impl Program {
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             action_support: self.action_support.clone(),
+            lineage: None,
         });
         match &self.joint_seed {
             Some(seed) => {

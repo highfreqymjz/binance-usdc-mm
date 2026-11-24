@@ -506,6 +506,12 @@ pub struct JointRuntime {
     /// the live posterior (`window`). Every decision is solved from the
     /// actual b(Z,Θ), X and r over [t, min(t + seconds, T)].
     pub rooted_window: RootedWindowContract,
+    /// The generation rules of a generated release: the same validated
+    /// generator and fitted market law that compiled every row, so a
+    /// frontier state reached online is compiled by the same kernel
+    /// (`Artifact::extend_frontier`), not by a new model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<super::generated::GenerationRecipe>,
 }
 /// The rooted-window contract (#107 item 1; final design §4.2, §7).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -681,6 +687,21 @@ pub struct ArtifactData {
     /// §5.3): absent, no new-risk action is in the certified domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_support: Option<ActionSupportManifest>,
+    /// Present only on an artifact grown online from a generated release
+    /// (`Artifact::extend_frontier`). The release's recipe defines every
+    /// row of the kernel; compiling a frontier row materializes the same
+    /// law, so the artifact keeps the release's identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<ArtifactLineage>,
+}
+/// The release an online-extended artifact was grown from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactLineage {
+    pub release_sha256: String,
+    pub release_model_version: String,
+    /// Frontier addresses compiled online, in the order they were compiled.
+    pub compiled: Vec<usize>,
 }
 /// Serialized model data with derived caches owned by the same parent.
 /// Any mutable borrow invalidates all derived identities and validation data.
@@ -765,6 +786,12 @@ impl Artifact {
         // only be one of serialization and leaves the model as it was,
         // complete and merely unshared.
         let _ = data.model.share_repeated();
+        Self::with_data(data)
+    }
+    /// The artifact of `data` as it is, without re-sharing its kernels: an
+    /// online extension's rows are already shared with the artifact it was
+    /// grown from, and re-sharing would copy every one of them.
+    fn with_data(data: ArtifactData) -> Self {
         Self {
             data,
             continuation_cache: Default::default(),
@@ -1977,6 +2004,112 @@ impl FiniteJointProof {
     }
 }
 impl Artifact {
+    /// Compile the frontier states `frontier` with the release's own
+    /// generator and fitted market law (`JointRuntime::recipe`): each
+    /// becomes a full row (transitions, actions, activations, exit rule),
+    /// and every state those rows reach for the first time is appended as
+    /// a new frontier row. Existing addresses keep their meaning, so the
+    /// live posterior stays valid. Deterministic in (artifact, frontier),
+    /// so a journal replays it exactly. The catalog capacity is the
+    /// generator's state budget; beyond it the extension is refused as a
+    /// compute deadline.
+    pub fn extend_frontier(&self, frontier: &[usize]) -> Result<Self> {
+        use super::generated;
+        let recipe = self
+            .joint
+            .recipe
+            .as_ref()
+            .ok_or("artifact carries no generation recipe; its frontier cannot be compiled")?;
+        let capacity = recipe
+            .generator
+            .joint
+            .as_ref()
+            .ok_or("generation recipe lacks its joint contract")?
+            .options
+            .maximum_states;
+        let law = &self.joint.law;
+        let mut requested = frontier.to_vec();
+        requested.sort_unstable();
+        requested.dedup();
+        if requested.is_empty() || requested.iter().any(|&m| !law.is_frontier(m)) {
+            return Err("frontier extension names a state that is not on the frontier".into());
+        }
+        let catalog = self
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.catalog.as_ref())
+            .ok_or("generated artifact lacks its execution catalog")?;
+        if catalog.structured_modes.len() != law.catalog.len()
+            || law.catalog.len() != self.model.modes.len()
+            || self.binding.mode_signatures.len() != self.model.modes.len()
+        {
+            return Err("execution catalog, joint law and model disagree on the states".into());
+        }
+        let extension = generated::extend_frontier(recipe, catalog, &requested, capacity)?;
+        let (release_sha256, release_model_version) = self.identity()?;
+        let mut data = self.data.clone();
+        let zero_loss = generated::terminal_loss(&recipe.generator);
+        let ArtifactData { joint, execution, model, binding, lineage, .. } = &mut data;
+        let execution = execution.as_mut().ok_or("generated artifact lacks its execution")?;
+        let exit = joint.exit.as_mut().ok_or("generated artifact lacks its exit contract")?;
+        let law = &mut joint.law;
+        for (mode, row, masses) in extension.compiled {
+            if binding.mode_signatures[mode] != row.descriptor.signature {
+                return Err("frontier state compiled to another execution state".into());
+            }
+            let rows = row.bindings;
+            if masses.len() != rows.physical.len() {
+                return Err("sweep masses do not match the compiled physical rows".into());
+            }
+            model.modes[mode] = row.kernel.into();
+            law.catalog[mode] = row.descriptor;
+            law.events.extend(rows.physical);
+            law.sweep_masses.extend(masses);
+            law.other_events.extend(rows.others);
+            law.interventions.extend(rows.interventions);
+            law.command_activations.extend(rows.activations);
+            law.local_execution.extend(rows.local_execution);
+            law.order_price_fields[mode] = rows.order_price_fields;
+            law.command_price_fields[mode] = rows.command_price_fields;
+            execution.templates.retain(|template| template.mode != mode);
+            execution.templates.extend(rows.templates);
+            exit.rules.push(rows.exit_rule);
+        }
+        law.frontier.retain(|mode| requested.binary_search(mode).is_err());
+        let first = law.catalog.len();
+        for (offset, row) in extension.appended.into_iter().enumerate() {
+            let rows = row.bindings;
+            if !(rows.physical.is_empty()
+                && rows.others.is_empty()
+                && rows.interventions.is_empty()
+                && rows.activations.is_empty()
+                && rows.local_execution.is_empty())
+            {
+                return Err("a new frontier row carries compiled transitions".into());
+            }
+            binding.mode_signatures.push(row.descriptor.signature.clone());
+            law.catalog.push(row.descriptor);
+            law.order_price_fields.push(rows.order_price_fields);
+            law.command_price_fields.push(rows.command_price_fields);
+            execution.templates.extend(rows.templates);
+            model.modes.push(row.kernel.into());
+            for budget in &mut model.risk_budgets {
+                budget.terminal_loss.push(zero_loss.clone());
+            }
+            law.frontier.push(first + offset);
+        }
+        execution.catalog = Some(extension.catalog);
+        model.execution_hash = Some(controller::fingerprint(&*execution)?);
+        let lineage = lineage.get_or_insert_with(|| ArtifactLineage {
+            release_sha256,
+            release_model_version,
+            compiled: vec![],
+        });
+        lineage.compiled.extend(&requested);
+        let artifact = Self::with_data(data);
+        artifact.validate()?;
+        Ok(artifact)
+    }
     pub(crate) fn compile_disposal_continuation(&self) -> Result<Option<std::collections::BTreeMap<String, Interval>>> {
         let seed = &self.joint.rooted_window.seed;
         let Some(contract) = self.joint.exit.as_ref().filter(|contract| contract.tail.is_some()) else {
@@ -2471,6 +2604,12 @@ impl Artifact {
     pub fn identity(&self) -> Result<(String, String)> {
         if let Some(cached) = self.identity_cache.get() {
             return Ok(cached.clone());
+        }
+        // An online extension materializes rows of the release's own
+        // kernel: it is the release.
+        if let Some(lineage) = &self.lineage {
+            let identity = (lineage.release_sha256.clone(), lineage.release_model_version.clone());
+            return Ok(self.identity_cache.get_or_init(|| identity).clone());
         }
         // All caches are serde-skipped, so hashing the immutable artifact
         // directly preserves its wire identity without cloning its values.
@@ -4608,7 +4747,7 @@ impl Artifact {
         if self.model.truncated_axes != truncated_axes(&self.binding, self.model.hidden_states) {
             return Err("truncated axes differ from the binding's feature types".into());
         }
-        if self.value_model_version()? != self.model.version()?
+        if (self.lineage.is_none() && self.value_model_version()? != self.model.version()?)
             || self.binding.mode_signatures.len() != self.model.modes.len()
             || self.binding.features.len() + self.model.hidden_states - 1 != self.model.dimension
         {

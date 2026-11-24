@@ -1413,6 +1413,17 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
     ))
 }
 
+/// The rules a generated release was compiled from: its generator (with
+/// the fitted values it was built with), the fitted market law and the
+/// calibration identity. Compiling a state from these is deterministic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationRecipe {
+    pub generator: Generator,
+    pub market: MarketLaw,
+    pub calibration_version: String,
+}
+
 /// What the generator takes from the fits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3636,6 +3647,104 @@ impl<'a> GeneratedOperator<'a> {
     }
 }
 
+impl GeneratedOperator<'_> {
+    /// A frontier row: the continuous dynamics and Hawkes memory of the
+    /// state, with no transition, action, activation or exit rule.
+    pub fn compile_frontier_row(&self, address: usize, state: &CatalogState) -> Result<GeneratedMode> {
+        use super::compile::mode::{Attachments, Compiler};
+        let g = self.generator;
+        let descriptor = self.describe(state)?;
+        let empty = ModeDrafts { actions: vec![], progress: vec![], physical: vec![], local: vec![] };
+        let row = self.emit(address, &descriptor, empty, true, |_| {
+            Err("a frontier row has no successor".into())
+        })?;
+        let features = g.features();
+        let compiler = Compiler {
+            dimension: g.dimension(),
+            hidden_states: g.hidden(),
+            features: &features,
+        };
+        let mut kernel = row.spec.into_mode();
+        compiler.compile(
+            &mut kernel,
+            Some(&g.contract),
+            Attachments {
+                wealth: vec![],
+                displacements: vec![],
+                memory: vec![&row.memory],
+            },
+            |_| Err("a frontier row has no destination".into()),
+        )?;
+        Ok(GeneratedMode { descriptor, kernel, bindings: row.bindings })
+    }
+
+    /// The committed quantity mass of each sweep row (`JointLaw::sweep_masses`).
+    pub fn sweep_masses(&self, rows: &[crate::joint::belief_qvi::PhysicalEventBinding]) -> Result<Vec<f64>> {
+        rows.iter()
+            .map(|event| match event.sweep {
+                None => Ok(0.0),
+                Some(sweep) => self.hawkes
+                    .channels
+                    .get(sweep.channel)
+                    .ok_or("sweep channel absent from the physical Hawkes")?
+                    .marks
+                    .quantity_interval_mass(0, sweep.lower, sweep.upper),
+            })
+            .collect()
+    }
+}
+
+/// The rows a set of frontier states compiles to under a release's recipe.
+pub struct FrontierExtension {
+    /// The requested frontier addresses, compiled.
+    pub compiled: Vec<(usize, GeneratedMode, Vec<f64>)>,
+    /// States first reached by those rows, appended at the next addresses
+    /// in order, as new frontier rows.
+    pub appended: Vec<GeneratedMode>,
+    /// The execution catalog with the appended states.
+    pub catalog: Catalog,
+}
+
+/// Compile `frontier` (addresses of `catalog`'s structured states) with
+/// the release's own generator and market law. Existing addresses keep
+/// their meaning: the structured states are re-interned in their order,
+/// and every new successor takes the next address.
+pub fn extend_frontier(
+    recipe: &GenerationRecipe,
+    catalog: &Catalog,
+    frontier: &[usize],
+    capacity: usize,
+) -> Result<FrontierExtension> {
+    let g = &recipe.generator;
+    let operator = GeneratedOperator::new(g, &recipe.market)?;
+    let lot = g.contract.units().lot;
+    let mut shell = catalog.clone();
+    let states = std::mem::take(&mut shell.structured_modes);
+    let mut addresses = ModeAddresses::new(shell, lot, capacity.max(states.len()));
+    for (index, state) in states.iter().enumerate() {
+        if addresses.intern(state)? != index {
+            return Err("release catalog repeats an execution state".into());
+        }
+    }
+    let base = addresses.modes.len();
+    let mut compiled = Vec::with_capacity(frontier.len());
+    for &address in frontier {
+        let state = states.get(address).ok_or("frontier address outside the catalog")?.clone();
+        let row = operator.compile_row(address, &state, |next| {
+            let id = addresses.intern(next)?;
+            Ok((id, addresses.modes[id].name.clone()))
+        })?;
+        let masses = operator.sweep_masses(&row.bindings.physical)?;
+        compiled.push((address, row, masses));
+    }
+    let mut appended = Vec::new();
+    for address in base..addresses.modes.len() {
+        let state = addresses.catalog.structured_modes[address].clone();
+        appended.push(operator.compile_frontier_row(address, &state)?);
+    }
+    Ok(FrontierExtension { compiled, appended, catalog: addresses.catalog })
+}
+
 /// Bounded store for a demand-driven consumer of the generated joint kernel.
 /// Visiting a row interns only its direct structural successors. Their
 /// kernels are compiled only when subsequently requested.
@@ -3934,16 +4043,16 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 request_headroom_axis: Some(g.request_axis()),
                 catalog: modes,
                 frontier: (expanded..mode_count).collect(),
-                other_events: others,
-                interventions,
+                other_events: others.into(),
+                interventions: interventions.into(),
                 schema: crate::joint::belief_qvi::JOINT_LAW_SCHEMA,
                 maximum_branches: joint.maximum_branches,
                 maximum_pending: joint.maximum_pending,
                 maximum_observations: joint.maximum_observations,
                 delivery: joint.delivery.clone(),
-                events: physical,
-                command_activations: activations,
-                local_execution,
+                events: physical.into(),
+                command_activations: activations.into(),
+                local_execution: local_execution.into(),
                 order_price_fields,
                 command_price_fields,
                 cache: Default::default(),
@@ -3996,6 +4105,11 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 seed,
                 minimum_review_seconds: g.minimum_review_seconds,
             },
+            recipe: Some(GenerationRecipe {
+                generator: g.clone(),
+                market: law.clone(),
+                calibration_version: calibration_version.into(),
+            }),
         }),
         execution: Some(Execution {
             maximum_slots: 2 * g.levels,
@@ -4103,7 +4217,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
     };
     program.risk_budgets = vec![RiskBudget {
         axis: g.loss_axis(),
-        terminal_loss: vec![vec![constant(0.0, d); h]; program.modes.len()],
+        terminal_loss: vec![terminal_loss(g); program.modes.len()],
         minimum: 0.0,
         maximum: g.loss_budget,
     }];
@@ -4120,6 +4234,12 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         program,
         fill_labels,
     })
+}
+/// The path-loss resource's terminal loss of a generated execution state:
+/// the generated contract charges no terminal path loss in any state, so
+/// every row (compiled at build or online) carries the same zero row.
+pub fn terminal_loss(g: &Generator) -> Vec<Affine> {
+    vec![constant(0.0, g.dimension()); g.hidden()]
 }
 /// An h × h matrix of affines with `f(i)` on the diagonal, 0 elsewhere.
 fn diagonal(h: usize, d: usize, f: impl Fn(usize) -> Affine) -> Vec<Vec<Affine>> {

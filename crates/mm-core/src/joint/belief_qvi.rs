@@ -514,7 +514,7 @@ pub struct Model {
     pub hypotheses: Vec<HiddenHypothesis>,
     /// First hidden_states-1 coordinates are p_i; the last mass is 1−Σp_i.
     pub dimension: usize,
-    pub modes: Vec<Mode>,
+    pub modes: Vec<super::shared::Shared<Mode>>,
     pub risk_budgets: Vec<RiskBudget>,
     /// Axes whose mesh ends are an artificial truncation (price-like and
     /// Hawkes memory coordinates): a move beyond an end is an exit valued
@@ -2016,16 +2016,16 @@ pub struct JointLaw {
     /// refuse. Empty: every catalog state is compiled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frontier: Vec<usize>,
-    pub other_events: Vec<JointOtherBinding>,
-    pub interventions: Vec<JointInterventionBinding>,
+    pub other_events: imbl::Vector<JointOtherBinding>,
+    pub interventions: imbl::Vector<JointInterventionBinding>,
     pub schema: u32,
     pub maximum_branches: usize,
     pub maximum_pending: usize,
     pub maximum_observations: usize,
     pub delivery: NotificationLaw,
-    pub events: Vec<PhysicalEventBinding>,
-    pub command_activations: Vec<CommandActivationBinding>,
-    pub local_execution: Vec<JointLocalExecutionBinding>,
+    pub events: imbl::Vector<PhysicalEventBinding>,
+    pub command_activations: imbl::Vector<CommandActivationBinding>,
+    pub local_execution: imbl::Vector<JointLocalExecutionBinding>,
     pub order_price_fields: Vec<Vec<Affine>>,
     pub command_price_fields: Vec<Vec<Option<Affine>>>,
     /// Derived, never serialized: see `JointLawCache`.
@@ -2052,8 +2052,24 @@ pub struct JointLawCache {
         std::sync::Mutex<std::collections::BTreeMap<String, Option<Vec<(usize, f64, f64)>>>>,
     /// (model address, whether any flow of the model can diffuse).
     potential_diffusion: std::sync::OnceLock<(usize, bool)>,
+    /// Frontier states a filter or solver step of this law reached and was
+    /// refused at (`FRONTIER_SUPPORT`): the rows the owner compiles next
+    /// (`Artifact::extend_frontier`). A record of demand, never a value.
+    frontier_demand: std::sync::Mutex<std::collections::BTreeSet<usize>>,
 }
 impl JointLaw {
+    /// Takes the frontier states reached since the last call, ascending.
+    pub fn take_frontier_demand(&self) -> Vec<usize> {
+        let mut demand = self.cache.frontier_demand.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *demand).into_iter().filter(|&m| self.is_frontier(m)).collect()
+    }
+    fn record_frontier_demand(&self, modes: &[usize]) {
+        self.cache
+            .frontier_demand
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(modes.iter().copied());
+    }
     /// Whether some flow of `model` has a non-constant-zero variance or a
     /// loaded common factor: an immutable property of the installed model.
     pub(super) fn has_potential_diffusion(&self, model: &Model) -> bool {
@@ -2444,8 +2460,22 @@ pub struct JointTransition {
     pub support_projection: Option<JointSupportProjection>,
 }
 /// Why a posterior on a frontier execution state has no modeled successor.
+/// The refusal names the states: `<FRONTIER_SUPPORT> at <m>,<m>,...`.
 pub const FRONTIER_SUPPORT: &str =
     "posterior reaches an execution state outside the materialized joint support";
+/// The frontier states a `FRONTIER_SUPPORT` refusal names, wherever in a
+/// (possibly prefixed) error it occurs.
+pub fn frontier_demand(error: &str) -> Option<Vec<usize>> {
+    let rest = &error[error.find(FRONTIER_SUPPORT)? + FRONTIER_SUPPORT.len()..];
+    let list = rest.strip_prefix(" at ")?;
+    let end = list.find(|c: char| !(c.is_ascii_digit() || c == ',')).unwrap_or(list.len());
+    let modes = list[..end]
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<usize>, _>>()
+        .ok()?;
+    (!modes.is_empty()).then_some(modes)
+}
 
 impl JointLaw {
     /// Whether `mode` is addressed but not compiled (see `frontier`).
@@ -2457,9 +2487,9 @@ impl JointLaw {
         self.cache.rows.get_or_init(|| JointRowIndex::new(self));
     }
 
-    fn mode_rows<'a, T>(
+    fn mode_rows<'a, T: Clone>(
         &'a self,
-        rows: &'a [T],
+        rows: &'a imbl::Vector<T>,
         mode: usize,
         select: fn(&JointRowIndex) -> &RowIndex<usize>,
         source: fn(&T) -> usize,
@@ -3226,8 +3256,15 @@ impl Model {
         p: &JointPosterior,
         maximum_branches: Option<usize>,
     ) -> Result<()> {
-        if law.is_frontier(p.known_mode) || p.branches.iter().any(|b| law.is_frontier(b.state.mode)) {
-            return Err(format!("{}: {FRONTIER_SUPPORT}", qvi::COMPUTE_DEADLINE).into());
+        let reached: std::collections::BTreeSet<usize> = std::iter::once(p.known_mode)
+            .chain(p.branches.iter().map(|b| b.state.mode))
+            .filter(|&m| law.is_frontier(m))
+            .collect();
+        if !reached.is_empty() {
+            let reached: Vec<usize> = reached.into_iter().collect();
+            law.record_frontier_demand(&reached);
+            let list = reached.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+            return Err(format!("{}: {FRONTIER_SUPPORT} at {list}", qvi::COMPUTE_DEADLINE));
         }
         if p.known_mode >= self.modes.len()
             || p.known_coordinates.len() != self.dimension
