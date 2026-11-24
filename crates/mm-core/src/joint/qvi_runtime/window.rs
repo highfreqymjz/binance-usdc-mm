@@ -1047,7 +1047,10 @@ fn check_root_prefixes(
         Err("official source unavailable".into())
     };
     let conditional_public_reference = if public_shadow {
-        let checked = core.check_risk_horizon(now_ns)
+        // Valuation of a hypothetical Maker action: the horizon only. The
+        // public Shadow mandate holds no quote, exposure or exit authority
+        // and never sends; that stays with check_risk_horizon.
+        let checked = core.check_evaluation_horizon(now_ns)
             .and_then(|()| market_authority.clone())
             .and_then(|()| core.official_mark.as_ref().map(|_| ())
                 .ok_or_else(|| "public Shadow lacks an official mark for exit support".into()));
