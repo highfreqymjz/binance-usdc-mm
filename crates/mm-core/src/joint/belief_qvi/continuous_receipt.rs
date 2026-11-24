@@ -185,10 +185,8 @@ impl JointKernel<'_> {
         // Even an exactly Gaussian latent transition is not a measurement
         // contract for a rounded Binance wire price or derived L2 coordinate.
         // Only explicit exact-endpoint callers may request a Lebesgue score.
-        let atomic = !observed.is_empty()
-            && self
-                .validate_canonical_point_reset(flow, observation, observed)
-                .is_ok();
+        let atomic = (!observed.is_empty())
+            .then(|| self.validate_canonical_point_reset(flow, observation, observed));
         // A nominal atom list need not contain every positive-upper FSP cell.
         // The escape ledger does not describe the omitted coordinate law.
         let uncertain = !observed.is_empty()
@@ -199,10 +197,11 @@ impl JointKernel<'_> {
                             cell.mass.upper > 0.0 && cell.covariance.is_some()
                         })
                 }));
-        let coordinate_law = if atomic || has_potential_diffusion || uncertain {
-            super::evolution::ReceivedCoordinateLaw::PointReset
-        } else {
-            super::evolution::ReceivedCoordinateLaw::FiniteEndpoint
+        let coordinate_law = match atomic {
+            Some(check) if check.is_ok() || has_potential_diffusion || uncertain => {
+                super::evolution::ReceivedCoordinateLaw::PointReset(check)
+            }
+            _ => super::evolution::ReceivedCoordinateLaw::FiniteEndpoint,
         };
         self.condition_received_with_coordinate_law(
             prior,

@@ -145,10 +145,9 @@ pub(super) fn independent_gaussian_generator(
     Ok(true)
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum ReceivedCoordinateLaw {
     FiniteEndpoint,
-    PointReset,
+    PointReset(Result<()>),
 }
 
 impl JointKernel<'_> {
@@ -202,7 +201,7 @@ impl JointKernel<'_> {
             observation,
             time_origin_ns,
             known_mode,
-            if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
+            if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset(_)) {
                 observed
             } else {
                 &[]
@@ -211,8 +210,8 @@ impl JointKernel<'_> {
             |end, duration_ns, unobserved| {
                 // The shared receipt handler checks evidence identity and
                 // returns duplicates before this fresh-receipt check.
-                if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
-                    self.validate_canonical_point_reset(flow, observation, observed)?;
+                if let ReceivedCoordinateLaw::PointReset(Err(reason)) = &coordinate_law {
+                    return Err(reason.clone());
                 }
                 self.evolve_hybrid_with_projection(
                     prior,
@@ -237,7 +236,7 @@ impl JointKernel<'_> {
                     )
                     .then_some((
                         observation,
-                        if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
+                        if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset(_)) {
                             observed
                         } else {
                             &[]
@@ -277,7 +276,7 @@ impl JointKernel<'_> {
                 if observed.is_empty() {
                     return Ok(transition);
                 }
-                if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset) {
+                if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset(_)) {
                     let p = &mut transition.posterior;
                     if observed.iter().any(|&(axis, value)| {
                         p.known_coordinates.get(axis) != Some(&value)
