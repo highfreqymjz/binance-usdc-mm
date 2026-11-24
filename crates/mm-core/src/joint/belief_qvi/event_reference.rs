@@ -15,18 +15,13 @@ pub struct PhysicalEventAddress {
     pub label: String,
 }
 
-/// Old releases preserve their integer encoding on replay. Generated
-/// releases route a notification using the state in which its physical
-/// event occurred, even after the branch moves to another state.
+/// Route a notification using the state in which its physical event occurred,
+/// even after the branch moves to another state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum PhysicalEventReference {
-    Ordinal(usize),
-    Address(Arc<PhysicalEventAddress>),
-}
+#[serde(deny_unknown_fields)]
+pub struct PhysicalEventReference(Arc<PhysicalEventAddress>);
 
 /// Each materialized source and address is shared by all posterior paths.
-/// Legacy laws allocate no address cells.
 #[derive(Debug, Default)]
 pub(super) struct AddressCache {
     modes: Vec<OnceLock<Arc<CatalogState>>>,
@@ -35,12 +30,10 @@ pub(super) struct AddressCache {
 
 impl AddressCache {
     pub(super) fn new(law: &JointLaw) -> Self {
-        let mut cache = Self::default();
-        if law.structural_event_references {
-            cache.modes.resize_with(law.catalog.len(), OnceLock::new);
-            cache.events.resize_with(law.events.len(), OnceLock::new);
+        Self {
+            modes: (0..law.catalog.len()).map(|_| OnceLock::new()).collect(),
+            events: (0..law.events.len()).map(|_| OnceLock::new()).collect(),
         }
-        cache
     }
 
     fn address(
@@ -75,9 +68,6 @@ impl PhysicalEventAddress {
 impl JointLaw {
     pub(crate) fn event_reference(&self, index: usize) -> Result<PhysicalEventReference> {
         let row = self.events.get(index).ok_or("physical event row absent")?;
-        if !self.structural_event_references {
-            return Ok(PhysicalEventReference::Ordinal(index));
-        }
         let mode = self
             .catalog
             .get(row.mode)
@@ -93,28 +83,20 @@ impl JointLaw {
                     row,
                 ))
             });
-        Ok(PhysicalEventReference::Address(address))
+        Ok(PhysicalEventReference(address))
     }
 
     pub(crate) fn resolve_event(
         &self,
         reference: &PhysicalEventReference,
     ) -> Result<(usize, &PhysicalEventBinding)> {
-        match reference {
-            PhysicalEventReference::Ordinal(index) if !self.structural_event_references => {
-                let row = self.events.get(*index).ok_or("physical event row absent")?;
-                Ok((*index, row))
-            }
-            PhysicalEventReference::Address(address) if self.structural_event_references => {
-                let mut modes = self.transport_destinations(&address.source);
-                let mode = modes.next().ok_or("pending physical event source absent")?;
-                if modes.next().is_some() {
-                    return Err("pending physical event source is ambiguous".into());
-                }
-                self.physical_event(mode, &address.flow, &address.label)
-                    .ok_or_else(|| "pending physical event address absent".into())
-            }
-            _ => Err("pending physical event reference differs from the release format".into()),
+        let address = &reference.0;
+        let mut modes = self.transport_destinations(&address.source);
+        let mode = modes.next().ok_or("pending physical event source absent")?;
+        if modes.next().is_some() {
+            return Err("pending physical event source is ambiguous".into());
         }
+        self.physical_event(mode, &address.flow, &address.label)
+            .ok_or_else(|| "pending physical event address absent".into())
     }
 }

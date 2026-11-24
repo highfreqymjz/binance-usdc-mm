@@ -3918,7 +3918,6 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         joint: Some(crate::joint::qvi_runtime::JointRuntime {
             source_axes,
             law: crate::joint::belief_qvi::JointLaw {
-                structural_event_references: true,
                 maximum_sweep_jump_error: joint.maximum_sweep_jump_error,
                 intensity_scales: if g.has_market_hypotheses() {
                     (0..g.hypotheses.len())

@@ -1968,7 +1968,7 @@ pub struct PhysicalEventBinding {
     pub priority_guard: Vec<usize>,
     pub price_guard: Vec<JointPriceGuard>,
 }
-pub const JOINT_LAW_SCHEMA: u32 = 8;
+pub const JOINT_LAW_SCHEMA: u32 = 9;
 /// Relative bound between a committed sweep mass and its evaluation on the
 /// validating platform: the rounding of three elementary functions and a few
 /// products is a handful of units in the last place (about 1e-15); no other
@@ -1978,9 +1978,6 @@ pub const SWEEP_MASS_ENVELOPE: f64 = 1e-12;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointLaw {
-    /// Persist pending deliveries by source state and physical event label.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub structural_event_references: bool,
     /// Maximum absolute error of one sweep memory increment, per basis (1/s).
     pub maximum_sweep_jump_error: f64,
     pub sweep_marks: Vec<super::hawkes::MarkLaw>,

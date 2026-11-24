@@ -153,7 +153,6 @@ impl Fixture {
             .collect();
         let law = JointLaw {
             schema: JOINT_LAW_SCHEMA,
-            structural_event_references: false,
             catalog,
             frontier: vec![],
             lot_atoms: LOT,
