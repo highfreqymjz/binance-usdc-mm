@@ -1026,8 +1026,12 @@ pub struct Generator {
     /// venue, and the post-fill mark displacement (bp, positive in the
     /// order's favour).
     pub queue_level_lots: Vec<i64>,
-    /// Provenance of the own-execution and exit economics: the post-fill
-    /// displacement (`displacement_bp`), the exit costs (`exit_ticks`,
+    /// Provenance of the post-fill displacement (`displacement_bp`): fitted
+    /// from the markouts of real own fills, or NotIdentified (then the
+    /// calibration's public touch markout bound is used).
+    #[serde(default = "markout_not_identified")]
+    pub markout: crate::joint::belief_qvi::LawProvenance,
+    /// Provenance of the own-execution and exit economics: the exit costs (`exit_ticks`,
     /// `failed_exit_probability`, `failed_exit_ticks`, `reduce_cross_ticks`)
     /// and `maximum_level_share`. Public market data does not identify
     /// them; own-order evidence does. Until fitted they are a stated prior.
@@ -1200,6 +1204,11 @@ fn execution_coordinate(
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
+fn markout_not_identified() -> crate::joint::belief_qvi::LawProvenance {
+    crate::joint::belief_qvi::LawProvenance::NotIdentified {
+        reason: "no own fill markout has been fitted".into(),
+    }
+}
 fn command_delays_not_identified() -> crate::joint::belief_qvi::LawProvenance {
     crate::joint::belief_qvi::LawProvenance::NotIdentified {
         reason: "no own command round trip has been fitted".into(),
@@ -1223,6 +1232,7 @@ impl Generator {
         };
         note("own execution and exit economics", &self.own_execution);
         note("own command delays", &self.command_delays);
+        note("own fill markout", &self.markout);
         if let Some(joint) = &self.joint {
             note("notification delivery", &joint.delivery.provenance);
             if let Some(law) = &joint.terminal_target_receipts {
@@ -1259,6 +1269,7 @@ impl Generator {
     pub fn validate(&self) -> Result<()> {
         self.own_execution.validate()?;
         self.command_delays.validate()?;
+        self.markout.validate()?;
         let terminal_time =
             crate::joint::belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?;
         let mut ids = std::collections::BTreeSet::new();
