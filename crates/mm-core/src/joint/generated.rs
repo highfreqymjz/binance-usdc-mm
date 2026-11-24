@@ -1031,6 +1031,10 @@ pub struct Generator {
     /// calibration's public touch markout bound is used).
     #[serde(default = "markout_not_identified")]
     pub markout: crate::joint::belief_qvi::LawProvenance,
+    /// Provenance of the ordinary exit cost (`exit_ticks`): fitted from the
+    /// realized costs of real own disposal cycles, or NotIdentified.
+    #[serde(default = "exit_cost_not_identified")]
+    pub exit_cost: crate::joint::belief_qvi::LawProvenance,
     /// Provenance of the own-execution and exit economics: the exit costs (`exit_ticks`,
     /// `failed_exit_probability`, `failed_exit_ticks`, `reduce_cross_ticks`)
     /// and `maximum_level_share`. Public market data does not identify
@@ -1204,6 +1208,11 @@ fn execution_coordinate(
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
+fn exit_cost_not_identified() -> crate::joint::belief_qvi::LawProvenance {
+    crate::joint::belief_qvi::LawProvenance::NotIdentified {
+        reason: "no own disposal cycle has been fitted".into(),
+    }
+}
 fn markout_not_identified() -> crate::joint::belief_qvi::LawProvenance {
     crate::joint::belief_qvi::LawProvenance::NotIdentified {
         reason: "no own fill markout has been fitted".into(),
@@ -1233,6 +1242,7 @@ impl Generator {
         note("own execution and exit economics", &self.own_execution);
         note("own command delays", &self.command_delays);
         note("own fill markout", &self.markout);
+        note("own exit cost", &self.exit_cost);
         if let Some(joint) = &self.joint {
             note("notification delivery", &joint.delivery.provenance);
             if let Some(law) = &joint.terminal_target_receipts {
@@ -1270,6 +1280,7 @@ impl Generator {
         self.own_execution.validate()?;
         self.command_delays.validate()?;
         self.markout.validate()?;
+        self.exit_cost.validate()?;
         let terminal_time =
             crate::joint::belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?;
         let mut ids = std::collections::BTreeSet::new();
