@@ -955,13 +955,19 @@ pub struct Generator {
     pub holdout_fraction: f64,
     /// Sampling scale (s) of the edges' mean-reverting fit.
     pub edge_sampling_seconds: f64,
-    /// Declared priors, not identified by public data: market volume ahead
-    /// of the order of each rank (lots, nondecreasing; own orders at better
-    /// ranks are added on top), command delays (s), the one-way delay
-    /// (s, at most the receipt delay) after which a sent command takes
-    /// effect at the venue, and the post-fill mark displacement (bp,
-    /// positive in the order's favour).
-    pub queue_ahead_lots: Vec<i64>,
+    /// Market volume resting at an own order's own price level, by the
+    /// order's distance cell behind its touch (0, 1, ..., D−1 ticks, then D
+    /// or more; D = `depth_ahead_lots.len()`): an order joins the back of
+    /// its level, so this volume is in front of it at that level (own
+    /// orders at better ranks are added on top). The service's model
+    /// lifecycle measures it from the committed book at the seed state
+    /// (`depth_ahead_levels`), the two sides averaged; θ's
+    /// `queue_multiplier` carries the uncertainty of the actual position.
+    /// Then the command delays (s), the one-way delay (s, at most the
+    /// receipt delay) after which a sent command takes effect at the
+    /// venue, and the post-fill mark displacement (bp, positive in the
+    /// order's favour).
+    pub queue_level_lots: Vec<i64>,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
     /// Market volume (lots, nondecreasing) resting at the price levels
@@ -1209,9 +1215,8 @@ impl Generator {
             || self.maximum_inventory_lots < 0
             || (self.maximum_inventory_lots == 0 && self.sizing.is_none())
             || self.post_offsets.is_empty()
-            || self.queue_ahead_lots.len() != self.levels
-            || self.queue_ahead_lots.windows(2).any(|w| w[0] > w[1])
-            || self.queue_ahead_lots.iter().any(|a| *a < 0)
+            || self.queue_level_lots.len() != self.depth_ahead_lots.len() + 1
+            || self.queue_level_lots.iter().any(|a| *a < 0)
             || self.depth_ahead_lots.iter().any(|a| *a < 0)
             || self.depth_ahead_lots.windows(2).any(|w| w[0] > w[1])
             || self.edge_points < 2
@@ -2732,7 +2737,7 @@ fn physical_drafts(
                                 quantity = quantity.min(reducible);
                                 reducible -= quantity;
                             }
-                            let volume = queue_ahead[rank]
+                            let volume = queue_ahead[cells[rank]]
                                 .checked_add(ahead)
                                 .and_then(|volume| volume.checked_add(depth_ahead(cells[rank])))
                                 .ok_or("queue volume overflow")?;
@@ -3197,7 +3202,7 @@ impl<'a> GeneratedOperator<'a> {
             .hypotheses
             .iter()
             .map(|theta| {
-                g.queue_ahead_lots
+                g.queue_level_lots
                     .iter()
                     .map(|&lots| (lots as f64 * theta.queue_multiplier).round() as i64)
                     .collect()

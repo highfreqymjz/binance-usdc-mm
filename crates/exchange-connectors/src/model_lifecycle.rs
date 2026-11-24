@@ -463,10 +463,25 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or("mandate depth_ahead_levels must be a positive level count")?;
+        // One level further than the depth in front, so the queue at an
+        // order's own level is measured for every distance cell 0..=D.
+        let cumulative = depth_ahead_lots(state, levels + 1)?;
+        let queue: Vec<i64> = std::iter::once(0)
+            .chain(cumulative.iter().copied())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1] - w[0]).max(0))
+            .collect();
         object.insert(
             "depth_ahead_lots".into(),
-            serde_json::to_value(depth_ahead_lots(state, levels)?).map_err(|e| e.to_string())?,
+            serde_json::to_value(&cumulative[..levels]).map_err(|e| e.to_string())?,
         );
+        object.insert(
+            "queue_level_lots".into(),
+            serde_json::to_value(queue).map_err(|e| e.to_string())?,
+        );
+    } else {
+        return Err("lifecycle mandate needs depth_ahead_levels: the book in front of and at an order's level is measured from the seed state".into());
     }
     object.insert(
         "contract".into(),

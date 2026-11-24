@@ -354,8 +354,9 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
         raise Refused("lifecycle mandate must not give %s: they are derived from core.mandate and the explicit instants" % ", ".join(given))
     if m.get("order_lots") != []:
         raise Refused("lifecycle mandate order_lots must be []: quantities are derived from capital, never a fixed lot table")
-    if "depth_ahead_lots" in m or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1):
-        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots")
+    if ("depth_ahead_lots" in m or "queue_level_lots" in m or "queue_ahead_lots" in m
+            or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1)):
+        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots, queue_level_lots or queue_ahead_lots")
     if m.get("next_funding_ns") is not None:
         raise Refused("lifecycle mandate next_funding_ns must be null: the observed settlement time is used")
     joint = m.get("joint")
