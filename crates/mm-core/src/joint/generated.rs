@@ -88,10 +88,21 @@ pub struct JointGeneration {
     /// as in a complete closure.
     #[serde(default = "default_materialized_states")]
     pub materialized_states: usize,
+    /// The same budget counted in compiled transitions (actions, receipt
+    /// progress, physical events and local execution): the release grows
+    /// with these, and the number per state depends on the fitted mark
+    /// law. Expansion stops at whichever bound is reached first, after the
+    /// seed's own states.
+    #[serde(default = "default_materialized_transitions")]
+    pub materialized_transitions: usize,
 }
 
 fn default_materialized_states() -> usize {
     256
+}
+
+fn default_materialized_transitions() -> usize {
+    8000
 }
 
 /// Capital and compact lot domain at the recorded reference mark.
@@ -2913,7 +2924,12 @@ fn build_graph(operator: &GeneratedOperator<'_>) -> Result<ReachableGraph> {
     let mut index = 0;
     // Breadth-first from the actual seed: every seed state is compiled, and
     // the states nearest the seed in transitions come before farther ones.
-    while index < graph.addresses.modes.len() && index < joint.materialized_states {
+    let seeds = graph.addresses.modes.len();
+    while index < graph.addresses.modes.len()
+        && (index < seeds
+            || (index < joint.materialized_states
+                && graph.drafted.iter().sum::<usize>() < joint.materialized_transitions))
+    {
         let mode = graph.addresses.modes[index].clone();
         let drafts = operator.drafts(&mode)?;
         let mut before = graph.addresses.modes.len();

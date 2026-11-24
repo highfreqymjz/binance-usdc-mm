@@ -207,7 +207,7 @@
   "stop_file": "/tmp/binance-shadow/stop",
   "queue_capacity": 65536,
   "maximum_batch_records": 4096,
-  "maximum_record_bytes": 4194304,
+  "maximum_record_bytes": 33554432,
   "timeout_ms": 10000,
   "official_rules": {
     "refresh_ms": 60000,
@@ -249,7 +249,7 @@
     "every_records": 200000,
     "every_bytes": 67108864,
     "retained": 2,
-    "maximum_bytes": 16777216
+    "maximum_bytes": 67108864
   },
   "evidence_wal_segment_bytes": 67108864,
   "evidence_wal_retained_segments": 1,
