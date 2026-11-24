@@ -1147,6 +1147,10 @@ pub struct Generator {
     /// funding cash flow falls inside the solved problem.
     pub next_funding_ns: u64,
     pub displacement_bp: f64,
+    /// The estimate `displacement_bp` was released from (the calibration's
+    /// public touch markout), or None for the mandate's own prior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_evidence_sha256: Option<String>,
     pub exit_ticks: f64,
     /// Declared failure branch of the terminal exit: its probability and
     /// the ticks from the mark the position is closed at after a failed or
@@ -1503,7 +1507,10 @@ impl Generator {
     /// Identity of the declared post-fill displacement prior the release
     /// books its own fills with (`compile::AdverseSelection`).
     pub fn displacement_estimate_sha256(&self) -> Result<String> {
-        fingerprint(&("declared-displacement-prior", self.displacement_bp))
+        match &self.displacement_evidence_sha256 {
+            Some(evidence) => fingerprint(&("public-touch-markout", self.displacement_bp, evidence)),
+            None => fingerprint(&("declared-displacement-prior", self.displacement_bp)),
+        }
     }
     /// Validate the observed seed and report configured capacities without
     /// compiling the future execution graph.

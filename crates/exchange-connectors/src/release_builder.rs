@@ -461,6 +461,94 @@ fn public_trade_delivery(
         ),
     }))
 }
+/// Public post-fill markout: what the official mark did, within one review
+/// interval, after each public aggressor trade that reached or went
+/// through the touch (the trades that fill a resting order at the touch).
+/// Signed in the passive side's favour, in basis points of the mark at the
+/// trade. Mean, time-block (cluster) standard error, sample and block
+/// counts. Trades whose horizon runs past their sequence's end are
+/// censored and left out. These are hypothetical touch fills: they say
+/// nothing about the queue position or toxicity of our own fills.
+pub(crate) struct PublicMarkout {
+    pub mean_bp: f64,
+    pub standard_error_bp: f64,
+    pub samples: u64,
+    pub blocks: u64,
+    pub horizon_seconds: f64,
+}
+fn public_markout(dataset: &Dataset, horizon_seconds: f64, block_seconds: f64) -> Result<Option<PublicMarkout>> {
+    if !(horizon_seconds.is_finite() && horizon_seconds > 0.0 && block_seconds > 0.0) {
+        return Err("invalid markout horizon".into());
+    }
+    let horizon_ns = (horizon_seconds * 1e9).round() as u64;
+    let block_ns = (block_seconds * 1e9).round() as u64;
+    // (block, displacement)
+    let mut samples: Vec<(u64, f64)> = Vec::new();
+    for (sequence, notes) in dataset.sequences.iter().zip(&dataset.annotations) {
+        let records: Vec<(u64, Option<f64>, Option<&mm_core::observation::Content>)> = sequence
+            .received
+            .iter()
+            .zip(notes.iter())
+            .map(|(record, note)| (record.receipt.receive_ns, note.mark_ticks, note.content.as_ref()))
+            .collect();
+        let mut later = 0usize;
+        for (index, &(at, mark, content)) in records.iter().enumerate() {
+            let (Some(mark), Some(content)) = (mark, content) else { continue };
+            if !(mark.is_finite() && mark > 0.0) {
+                continue;
+            }
+            // Index 0 is a buy aggressor (it fills a resting sell), 1 a sell
+            // aggressor (it fills a resting buy).
+            let passive: Vec<f64> = content
+                .trades
+                .iter()
+                .enumerate()
+                .filter_map(|(i, flow)| {
+                    flow.as_ref()
+                        .filter(|flow| flow.lots > 0 && flow.position.is_some_and(|p| p >= 1))
+                        .map(|_| if i == 0 { -1.0 } else { 1.0 })
+                })
+                .collect();
+            if passive.is_empty() {
+                continue;
+            }
+            let until = at.saturating_add(horizon_ns);
+            later = later.max(index);
+            while later + 1 < records.len() && records[later + 1].0 <= until {
+                later += 1;
+            }
+            if later + 1 >= records.len() {
+                // The sequence ends before the horizon: censored.
+                continue;
+            }
+            let Some(end_mark) = records[..=later].iter().rev().find_map(|r| r.1) else { continue };
+            for side in passive {
+                let bp = side * (end_mark - mark) / mark * 1e4;
+                if bp.is_finite() {
+                    samples.push((at / block_ns, bp));
+                }
+            }
+        }
+    }
+    if samples.is_empty() {
+        return Ok(None);
+    }
+    let n = samples.len() as f64;
+    let mean = samples.iter().map(|(_, x)| x).sum::<f64>() / n;
+    let mut clusters: BTreeMap<u64, f64> = BTreeMap::new();
+    for (block, x) in &samples {
+        *clusters.entry(*block).or_default() += x - mean;
+    }
+    let blocks = clusters.len() as u64;
+    let variance = clusters.values().map(|s| s * s).sum::<f64>() / (n * n);
+    Ok(Some(PublicMarkout {
+        mean_bp: mean,
+        standard_error_bp: variance.sqrt(),
+        samples: samples.len() as u64,
+        blocks,
+        horizon_seconds,
+    }))
+}
 pub(crate) fn calibrate(
     plan: &Plan,
     g: &Generator,
@@ -889,6 +977,37 @@ pub(crate) fn calibrate(
     // own-order evidence here and stays the mandate's Θ prior.
     let public_delay = public_trade_delivery(dataset)?;
     let mut physical_generator = g.clone();
+    // The post-fill displacement from the market's own markouts after
+    // touch-reaching trades over one review interval, at its lower
+    // confidence bound (z standard errors): never more favourable than
+    // the data. It replaces the mandate's declared value; it is still not
+    // own-fill evidence (the own-execution law stays NotIdentified).
+    match public_markout(dataset, g.maximum_review_seconds, 300.0)? {
+        Some(markout) if markout.blocks >= 2 => {
+            let lower = markout.mean_bp - g.z * markout.standard_error_bp;
+            physical_generator.displacement_bp = lower;
+            physical_generator.displacement_evidence_sha256 = Some(fingerprint(&(
+                "public-touch-markout-v1",
+                &dataset_sha256,
+                markout.mean_bp,
+                markout.standard_error_bp,
+                markout.samples,
+                markout.blocks,
+                markout.horizon_seconds,
+                g.z,
+            ))?);
+            caveats.push(format!(
+                "post-fill displacement: public touch markout over {} s, mean {:.4} bp, cluster SE {:.4} bp ({} trades, {} blocks of 300 s); released at the lower bound {:.4} bp (z = {}). Hypothetical touch fills, not own fills",
+                markout.horizon_seconds, markout.mean_bp, markout.standard_error_bp,
+                markout.samples, markout.blocks, lower, g.z
+            ));
+        }
+        Some(markout) => caveats.push(format!(
+            "post-fill displacement: NotIdentified — {} public touch markouts in {} time block(s) give no standard error; the mandate's prior is kept",
+            markout.samples, markout.blocks
+        )),
+        None => caveats.push("post-fill displacement: NotIdentified — no uncensored public touch markout in the dataset; the mandate's prior is kept".into()),
+    }
     {
         let j = physical_generator
             .joint
