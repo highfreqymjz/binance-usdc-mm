@@ -4302,21 +4302,6 @@ pub fn joint_seed_from_state(
         for (prior, key) in priors.iter_mut().zip(&keys) {
             *prior = (*prior / totals[key]) * masses[key];
         }
-    } else if let Some(legacy) = &state.execution_posterior
-        && legacy.execution_coordinates.is_empty()
-        && request.regime_rates.is_empty()
-        && request
-            .hypotheses
-            .iter()
-            .all(|h| h.intensity_multiplier == 1.0 && h.intensity_standard_errors == 0.0)
-        && legacy.probabilities.len() == hidden
-        && legacy
-            .hypotheses
-            .iter()
-            .eq(request.hypotheses.iter().map(|h| &h.id))
-    {
-        // Historical pure-execution releases used the ordered hypothesis IDs.
-        priors.clone_from(&legacy.probabilities);
     } else if state.execution_posterior.is_some() {
         return Err("RequiresCausalRefilter: retired execution identity cannot be matched to the requested support".into());
     }
