@@ -37,7 +37,7 @@ Learner 恢复在线 Hawkes 记忆时核对固定参数、时钟、统计水位�
 ## 当前权威交付与仍待验收
 
 - **独立 Learner（CodePresent）**：已有 `learner-evidence` 常驻进程入口、精确 Core WAL 游标/检查点、候选生成与重过滤、在线 Hawkes 固定律统计的状态恢复校验。Trader 仍有协调线程，`model-build` 仍是独立短命构建进程。**目标 Linux 双进程 systemd/ACL/cgroup/OOM 还未验收**。
-- **联合 QVI 续值（CodePresent）**：已发布可重算的 fixed-disposal 与 flat 区间、同一不可变 Release 的有界后缀缓存；`4297f572` 可从非平仓种子图选取至多 **8 个完整后验**，独立归零累计财富后求解，发布 `paired_continuation_v1` 并按完整身份精确匹配。**不等于任意带仓/未决订单的通用价值证书、真实命中率或 P99.9**。
+- **联合 QVI 续值（CodePresent）**：已发布可重算的 fixed-disposal 与 flat 区间、同一不可变 Release 的有界后缀缓存；从非平仓种子图按节点顺序逐个选取完整后验（数量由与单次求解相同的状态预算决定，不再固定为 8 个），独立归零累计财富后求解，发布 `paired_continuation_v1` 并按完整身份精确匹配。**不等于任意带仓/未决订单的通用价值证书、真实命中率或 P99.9**。
 - **手续费（CodePresent）**：旧的 `maker_fee_millibp==0` 硬门槛已移除。入口检查已绑定的有符号费率表，成交携带精确剩余费用与币种待核账处理；**真实账户 Funding、退出、完整库存周期未验收**。
 - **正式生命周期配置（CodePresent；Runtime NotVerified）**：`#260` 把公开无发送评估的 Core T 与模型 T 对齐，并拒绝 `PLACEHOLDER` 资本/库存及 `joint.reduce=null` 的完整生成式退出；这些是正确的前置拒绝，不是已经提供真实资本参数或 Reduce IOC Law。
 - **历史数值实验（LocalExecuted）**：2024-01-15 BTCUSDC 官方 aggTrades 留出 12 小时，冻结公共 Hawkes 占用 NLL `137297.0740178043`，同桶 Poisson `155441.1501084276`。同一序列的 `OnlineFilter` 中途序列化恢复与不中断终态一致。**没有重测 2026 生产联合 ModelRelease、自身订单执行或 net PnL**。

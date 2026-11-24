@@ -1790,10 +1790,15 @@ impl Artifact {
         };
         // Descendant scores are conditional on wealth accumulated on the way
         // there. Certify each selected key as an independent normalized root.
+        // How many states to re-root is a compute budget, not a count: the
+        // states every solve here holds together (the first graph and each
+        // re-rooted one) stay within the same state capacity one solve has
+        // (`options.maximum_states`, sized from the machine's memory).
         let mut table = BTreeMap::new();
         let mut attempted = std::collections::BTreeSet::new();
+        let mut spent = graph.nodes.len();
         for (index, node) in graph.nodes.iter().enumerate() {
-            if attempted.len() >= 8 { break; }
+            if spent >= contract.options.maximum_states { break; }
             if node.actions.is_empty() || policy.exit().resolved(&node.state)? { continue; }
             let mut normalized = node.state.clone();
             normalized.branches.reset_accrued_wealth();
@@ -1804,7 +1809,10 @@ impl Artifact {
                 &graph
             } else {
                 rerooted = match qvi::solve_sparse(&PairedContinuation(&policy), normalized.time, &normalized, &contract.options) {
-                    Ok(solution) => solution,
+                    Ok(solution) => {
+                        spent = spent.saturating_add(solution.nodes.len());
+                        solution
+                    }
                     Err(reason) if qvi::compute_deadline(&reason) || qvi::outside_value_support(&reason)
                         || reason == EXIT_TAIL_SCOPE => continue,
                     Err(reason) => return Err(reason),
