@@ -303,7 +303,7 @@ impl JointKernel<'_> {
                                 .iter()
                                 .any(|b| b.state.coordinates.get(axis) != Some(&value))
                     }) {
-                        return Err(qvi::OUTSIDE_SUPPORT.into());
+                        return Err(format!("{}: evolution:{}", qvi::OUTSIDE_SUPPORT, line!()).into());
                     }
                     self.refresh_known_quote_edges(p)?;
                     // Conditional on the selected mark variants, the payload is a point
@@ -348,7 +348,7 @@ impl JointKernel<'_> {
             .map(|v| v.0)
     }
 
-    fn latent_endpoint(
+    pub(super) fn latent_endpoint(
         &self,
         prior: &JointPosterior,
         flow: &str,

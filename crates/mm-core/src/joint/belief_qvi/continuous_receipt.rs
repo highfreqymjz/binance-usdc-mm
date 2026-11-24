@@ -17,6 +17,11 @@ fn unsupported() -> String {
     qvi::OUTSIDE_SUPPORT.into()
 }
 
+/// The same refusal with where and why, for the service's model record.
+fn unsupported_at(detail: impl std::fmt::Display) -> String {
+    format!("{}: {detail}", qvi::OUTSIDE_SUPPORT)
+}
+
 fn reset_axis_is(reset: &Reset, axis: usize, scale: f64, shift: f64) -> bool {
     reset.scale.get(axis) == Some(&scale)
         && reset.shift.get(axis) == Some(&shift)
@@ -165,23 +170,8 @@ impl JointKernel<'_> {
     where
         F: FnOnce(&mut JointTransition) -> Result<()>,
     {
-        let has_potential_diffusion = !observed.is_empty()
-            && self.model.modes.iter().flat_map(|m| &m.flows).any(|f| {
-                let dim = self.model.dimension;
-                f.variance
-                    .iter()
-                    .any(|v| constant_field(v, dim) != Some(0.0))
-                    || f.factors
-                        .iter()
-                        .any(|factor| match constant_field(&factor.variance, dim) {
-                            Some(0.0) => false,
-                            Some(v) if v > 0.0 => {
-                                factor.loadings.len() != dim
-                                    || factor.loadings.iter().any(|loading| *loading != 0.0)
-                            }
-                            _ => true,
-                        })
-            });
+        let has_potential_diffusion =
+            !observed.is_empty() && self.law.has_potential_diffusion(self.model);
         // Even an exactly Gaussian latent transition is not a measurement
         // contract for a rounded Binance wire price or derived L2 coordinate.
         // Only explicit exact-endpoint callers may request a Lebesgue score.
@@ -580,29 +570,47 @@ impl JointKernel<'_> {
     }
 }
 
-/// ln P(round(X) = y) for X ~ N(mean, sd²) and an integer tick cell
-/// [y − ½, y + ½]. A point law (sd = 0) is the cell indicator. Far tails
-/// whose difference of complementary error functions underflows use the
-/// density at the cell centre times its unit width.
-fn log_tick_cell(y: f64, mean: f64, sd: f64) -> f64 {
+/// ln P(cell), and the mean and variance of X ~ N(mean, sd^2) given that X
+/// lies in the tick cell [y - 1/2, y + 1/2]. A point law is the cell
+/// indicator with the point itself. Far in a tail, where the cell
+/// probability underflows, the truncated law is the cell's near end plus
+/// an exponential of rate |end - mean| / sd^2, cut at the cell width.
+fn tick_cell_moments(y: f64, mean: f64, sd: f64) -> (f64, f64, f64) {
     if sd == 0.0 {
-        return if (y - mean).abs() <= 0.5 { 0.0 } else { f64::NEG_INFINITY };
+        let hit = (y - mean).abs() <= 0.5;
+        return (if hit { 0.0 } else { f64::NEG_INFINITY }, mean, 0.0);
     }
     let r = std::f64::consts::SQRT_2;
-    let a = (y - 0.5 - mean) / sd;
-    let b = (y + 0.5 - mean) / sd;
-    let p = if a > 0.0 {
+    let (lo, hi) = (y - 0.5, y + 0.5);
+    let a = (lo - mean) / sd;
+    let b = (hi - mean) / sd;
+    let pdf = |z: f64| (-0.5 * z * z).exp() / (std::f64::consts::TAU).sqrt();
+    let z = if a > 0.0 {
         0.5 * (libm::erfc(a / r) - libm::erfc(b / r))
     } else if b < 0.0 {
         0.5 * (libm::erfc(-b / r) - libm::erfc(-a / r))
     } else {
         1.0 - 0.5 * libm::erfc(b / r) - 0.5 * libm::erfc(-a / r)
     };
-    if p > 1e-300 {
-        p.min(1.0).ln()
-    } else {
-        log_density(y, mean, sd)
+    if z > 1e-300 {
+        let (pa, pb) = (pdf(a), pdf(b));
+        let shift = (pa - pb) / z;
+        let m = mean + sd * shift;
+        let v = sd * sd * (1.0 + (a * pa - b * pb) / z - shift * shift);
+        return (z.min(1.0).ln(), m.clamp(lo, hi), v.clamp(0.0, 1.0 / 12.0 + 1e-12));
     }
+    // Tail: exponential approximation from the nearer end.
+    let (end, toward) = if mean < lo { (lo, 1.0) } else { (hi, -1.0) };
+    let rate = (end - mean).abs() / (sd * sd);
+    let width = 1.0_f64;
+    let e = (-rate * width).exp();
+    let tail_mean = 1.0 / rate - width * e / (1.0 - e);
+    let tail_var = (1.0 / (rate * rate) - width * width * e / ((1.0 - e) * (1.0 - e))).max(0.0);
+    (
+        log_density(y, mean, sd),
+        end + toward * tail_mean.clamp(0.0, width),
+        tail_var.min(1.0 / 12.0),
+    )
 }
 
 fn log_density(y: f64, mean: f64, sd: f64) -> f64 {
@@ -657,7 +665,7 @@ impl JointKernel<'_> {
         observed: &[(usize, f64)],
     ) -> Result<f64> {
         if posterior.branches.iter().any(|b| b.covariance.is_some()) {
-            return Err(unsupported());
+            return Err(unsupported_at("visible receipt on a Gaussian-covariance branch"));
         }
         // A receipt clock (the age of the source's own last packet) is set
         // by the receipt itself: a deterministic reset, not evidence.
@@ -698,7 +706,7 @@ impl JointKernel<'_> {
             diffusing.insert(axis);
         }
         if diffusing.iter().any(|&axis| axis < prefix) {
-            return Err(unsupported());
+            return Err(unsupported_at("visible receipt on a posterior simplex axis"));
         }
         // Continuous vector of a context: its diffusing axes, then wealth.
         let axes: Vec<usize> = diffusing.into_iter().collect();
@@ -709,7 +717,7 @@ impl JointKernel<'_> {
             .map(|&(axis, value)| {
                 position(axis)
                     .map(|i| (i, value, self.observation.tick_axes.contains(&axis)))
-                    .ok_or_else(unsupported)
+                    .ok_or_else(|| unsupported_at(format!("visible axis {axis} outside the diffusing axes")))
             })
             .collect::<Result<_>>()?;
         let vector = |branch: &JointBranch| -> Vec<f64> {
@@ -738,6 +746,7 @@ impl JointKernel<'_> {
         // Per context: its atoms with their continuous vectors, the gains
         // of the sequential conditioning and the log likelihood.
         let mut conditioned = Vec::new();
+        let mut first_failure: Option<String> = None;
         for (_, atoms) in contexts {
             let mass: f64 = atoms.iter().map(|b| b.mass).sum();
             let points: Vec<Vec<f64>> = atoms.iter().map(vector).collect();
@@ -756,27 +765,43 @@ impl JointKernel<'_> {
                     }
                 }
             }
-            // Sequential conditioning: the gain of each step and the
-            // likelihood of its axis given the axes before it.
-            let mut gains: Vec<(usize, f64, Vec<f64>)> = Vec::new();
+            // Sequential conditioning on each observed axis, given the axes
+            // before it. A tick axis reports the cell [y - 1/2, y + 1/2] of
+            // the latent coordinate: its likelihood is the cell probability,
+            // and the other coordinates are conditioned on the latent value
+            // lying in the cell (truncated-Gaussian moments m_t, v_t), while
+            // the visible coordinate itself becomes the reported fact y.
+            // Another axis is an exact observation (m_t = y, v_t = 0). Each
+            // step is a deterministic atom map
+            //   x' = x + K ((m_t - mu) + (alpha - 1)(x_X - mu)),
+            //   K = C_.X / sigma^2, alpha = sqrt(v_t / sigma^2),
+            // after which the atoms have mean mu + K (m_t - mu) and
+            // covariance C - K C_X. + K v_t K^T, the conditional moments.
+            let mut steps: Vec<(usize, f64, f64, f64, f64, Vec<f64>)> = Vec::new();
             let mut log_likelihood = 0.0;
             let mut current = mean.clone();
             for &(i, y, tick) in &observed_at {
                 let variance = cov[i * k + i];
                 let scale = 1e-24 * current[i].abs().max(1.0).powi(2);
                 let sd = if variance > scale { variance.sqrt() } else { 0.0 };
-                log_likelihood += if tick {
-                    log_tick_cell(y, current[i], sd)
+                let mu = current[i];
+                let (term, conditional_mean, conditional_variance) = if tick {
+                    let (term, m, v) = tick_cell_moments(y, mu, sd);
+                    (term, m, v)
                 } else if sd == 0.0 {
-                    if (y - current[i]).abs() <= 1e-12 * y.abs().max(1.0) {
-                        0.0
-                    } else {
-                        f64::NEG_INFINITY
-                    }
+                    let hit = (y - mu).abs() <= 1e-12 * y.abs().max(1.0);
+                    (if hit { 0.0 } else { f64::NEG_INFINITY }, y, 0.0)
                 } else {
-                    log_density(y, current[i], sd)
+                    (log_density(y, mu, sd), y, 0.0)
                 };
+                log_likelihood += term;
                 if !log_likelihood.is_finite() {
+                    if first_failure.is_none() {
+                        first_failure = Some(format!(
+                            "axis {} reported {y} against predicted mean {mu} sd {sd} ({} atoms)",
+                            axes[i], atoms.len()
+                        ));
+                    }
                     break;
                 }
                 let gain: Vec<f64> = if sd == 0.0 {
@@ -784,24 +809,31 @@ impl JointKernel<'_> {
                 } else {
                     (0..k).map(|j| cov[j * k + i] / variance).collect()
                 };
-                let innovation = y - current[i];
+                let alpha = if sd == 0.0 { 0.0 } else { (conditional_variance / variance).max(0.0).sqrt() };
                 for j in 0..k {
-                    current[j] += gain[j] * innovation;
+                    current[j] += gain[j] * (conditional_mean - mu);
                 }
+                current[i] = y;
                 if sd > 0.0 {
+                    let shrink = 1.0 - alpha * alpha;
                     let row: Vec<f64> = (0..k).map(|j| cov[i * k + j]).collect();
                     for a in 0..k {
                         for b in 0..k {
-                            cov[a * k + b] -= gain[a] * row[b];
+                            cov[a * k + b] -= shrink * gain[a] * row[b];
                         }
                     }
                 }
-                gains.push((i, y, gain));
+                // The visible coordinate is the reported fact.
+                for j in 0..k {
+                    cov[i * k + j] = 0.0;
+                    cov[j * k + i] = 0.0;
+                }
+                steps.push((i, y, mu, conditional_mean, alpha, gain));
             }
             if !log_likelihood.is_finite() {
                 continue;
             }
-            conditioned.push((mass, atoms, points, gains, log_likelihood));
+            conditioned.push((mass, atoms, points, steps, log_likelihood));
         }
         // Relative evidence in log space: a stale or badly predicted packet
         // can have a log likelihood far below the f64 range of exp, the
@@ -811,18 +843,21 @@ impl JointKernel<'_> {
             .map(|c| c.4)
             .fold(f64::NEG_INFINITY, f64::max);
         if !top.is_finite() {
-            return Err(unsupported());
+            return Err(unsupported_at(format!(
+                "no context supports the visible receipt; first: {}",
+                first_failure.as_deref().unwrap_or("no positive-mass context")
+            )));
         }
         let mut branches = Vec::new();
         let mut relative = 0.0_f64;
-        for (mass, atoms, points, gains, log_likelihood) in conditioned {
+        for (mass, atoms, points, steps, log_likelihood) in conditioned {
             let likelihood = (log_likelihood - top).exp();
             relative += mass / prior_mass * likelihood;
             for (mut atom, mut point) in atoms.into_iter().zip(points) {
-                for (i, y, gain) in &gains {
-                    let innovation = y - point[*i];
+                for (i, y, mu, conditional_mean, alpha, gain) in &steps {
+                    let shift = (conditional_mean - mu) + (alpha - 1.0) * (point[*i] - mu);
                     for j in 0..k {
-                        point[j] += gain[j] * innovation;
+                        point[j] += gain[j] * shift;
                     }
                     point[*i] = *y;
                 }
@@ -844,7 +879,7 @@ impl JointKernel<'_> {
         }
         let evidence_log = top + relative.ln();
         if branches.is_empty() || !(relative > 0.0) || !evidence_log.is_finite() {
-            return Err(unsupported());
+            return Err(unsupported_at(format!("visible receipt evidence {evidence_log} on {} atoms", branches.len())));
         }
         let mut measure = JointBranchMeasure::new(self.law.maximum_branches).at_stage("visible", posterior.time);
         for branch in branches {

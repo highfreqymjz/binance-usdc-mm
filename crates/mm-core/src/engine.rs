@@ -1894,7 +1894,7 @@ impl State {
         {
             return Err("directional exposure-time budget exhausted: no new risk".into());
         }
-        self.check_evaluation_horizon(now)?;
+        self.check_horizon(now, true)?;
         if let (Some(since), Some(limit)) = (self.position_since_ns, mandate.max_holding_ns)
             && now.saturating_sub(since) > limit
         {
@@ -1908,6 +1908,12 @@ impl State {
     /// grants no quote side, exposure, holding or exit authorization, which
     /// `check_risk_horizon` adds for an action that may be sent.
     pub(crate) fn check_evaluation_horizon(&self, now: u64) -> Result<()> {
+        self.check_horizon(now, false)
+    }
+    /// `through_t`: the server-clock proof must remain valid until T (an
+    /// action that may be sent). A valuation converts T with the current
+    /// valid proof's offset bound instead.
+    fn check_horizon(&self, now: u64, through_t: bool) -> Result<()> {
         let mandate = &self.config.mandate;
         if mandate.expires_ns.is_none_or(|t| now >= t) {
             return Err("risk mandate expired at its absolute T: no new risk".into());
@@ -1920,9 +1926,13 @@ impl State {
             .get("/fapi/v1/time")
             .filter(|proof| {
                 proof.receive_ns <= now
-                    && proof
-                        .valid_until_ns
-                        .is_some_and(|until| mandate.expires_ns.is_some_and(|t| t <= until))
+                    && proof.valid_until_ns.is_some_and(|until| {
+                        if through_t {
+                            mandate.expires_ns.is_some_and(|t| t <= until)
+                        } else {
+                            now <= until
+                        }
+                    })
                     && !self.authority_faults.contains_key("/fapi/v1/time")
             })
             .ok_or("funding deadline lacks a valid server-clock conversion through T")?;
