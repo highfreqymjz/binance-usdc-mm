@@ -69,7 +69,7 @@ fn frozen_release_join_preserves_distinct_units_and_overlap() {
             c.booked_fill_quantity_atoms_at_maturity,
             c.actively_censored_decisions
         ),
-        (1, 1, 2, Some(1))
+        (1, 1, 2, 1)
     );
     assert_eq!(report.groups[0].mature_fill_support, FillSupport::OwnSample);
     let unattempted = &report.groups[1];
@@ -139,17 +139,4 @@ fn tampered_summary_and_crossed_boundaries_refused() {
     let mut d = dataset();
     d.dispatch.remove(1);
     assert!(from_frozen(&d).is_err());
-}
-
-#[test]
-fn legacy_freeze_exposes_unknown_intervention_and_unscoped_dispatch() {
-    let mut d = dataset();
-    d.format = LEGACY.into();
-    d.p2_evidence = None;
-    d.decision_scopes = None;
-    d.observations[0].fills[0].booking = None;
-    let r = from_frozen(&d).unwrap();
-    assert_eq!(r.unscoped_dispatch_commands, 2);
-    assert_eq!(r.groups[0].counts.actively_censored_decisions, None);
-    assert_eq!(r.groups[0].mature_fill_support, FillSupport::Unidentified);
 }

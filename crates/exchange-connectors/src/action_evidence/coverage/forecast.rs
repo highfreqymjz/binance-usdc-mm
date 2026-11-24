@@ -163,7 +163,7 @@ impl<'a> ForecastHistory<'a> {
             .filter_map(|f| f.booking.as_ref().map(|b| b.wal_sequence))
             .collect();
         let mut clock_anchors = BTreeMap::new();
-        let (mut canonical, _) = export_through(
+        let (canonical, _) = export_through(
             core_wal,
             maximum_record_bytes,
             evidence_cut.sequence,
@@ -183,14 +183,6 @@ impl<'a> ForecastHistory<'a> {
                 Ok(())
             },
         )?;
-        if dataset.format == LEGACY {
-            canonical.decision_scopes = None;
-            for row in &mut canonical.observations {
-                for fill in &mut row.fills {
-                    fill.booking = None;
-                }
-            }
-        }
         let rows_hash = |d: &Dataset| {
             controller::fingerprint(&(
                 d.last_sequence,

@@ -1823,7 +1823,7 @@ pub(crate) fn score_release(
 type ObservationGroups<'a> =
     BTreeMap<(String, usize, String, String, String), Vec<&'a Observation>>;
 fn validated_groups(dataset: &Dataset) -> Result<ObservationGroups<'_>> {
-    if !matches!(dataset.format.as_str(), FORMAT | coverage::LEGACY)
+    if dataset.format != FORMAT
         || dataset.maturity_ns == 0
         || mm_core::journal::parse_hex(&dataset.wal_sha256).is_none()
     {

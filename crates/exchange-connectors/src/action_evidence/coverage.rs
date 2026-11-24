@@ -3,8 +3,6 @@
 use super::*;
 use mm_core::joint::market::OrderKey;
 
-pub(super) const LEGACY: &str = "mm-action-evidence-v8";
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Key {
@@ -83,8 +81,7 @@ pub struct Counts {
     /// booking. A later completion does not erase this fact.
     pub mature_partial_fill_decisions: u64,
     pub booked_fill_quantity_atoms_at_maturity: i64,
-    /// None for v8 which did not record the intervening command boundary.
-    pub actively_censored_decisions: Option<u64>,
+    pub actively_censored_decisions: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,8 +159,7 @@ pub(super) fn checked(dataset: &Dataset) -> Result<Report> {
 }
 
 pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
-    let legacy = dataset.format == LEGACY;
-    if legacy == dataset.decision_scopes.is_some() || legacy && dataset.p2_evidence.is_some() {
+    if dataset.format != FORMAT || dataset.decision_scopes.is_none() || dataset.p2_evidence.is_none() {
         return Err("incompatible P2 evidence schema".into());
     }
     let mature: BTreeMap<_, _> = dataset
@@ -174,16 +170,7 @@ pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
     if mature.len() != dataset.observations.len() {
         return Err("duplicate P2 maturity boundary".into());
     }
-    let fallback;
-    let scopes = if let Some(scopes) = &dataset.decision_scopes {
-        scopes
-    } else {
-        fallback = mature
-            .iter()
-            .map(|(&seq, row)| (seq, DecisionScope::from_mature(row)))
-            .collect();
-        &fallback
-    };
+    let scopes = dataset.decision_scopes.as_ref().ok_or("missing P2 decision scopes")?;
     let dispatch: BTreeMap<_, _> = dataset
         .dispatch
         .iter()
@@ -229,9 +216,7 @@ pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
                 }
             }
         }
-        if !legacy {
-            counts.actively_censored_decisions.get_or_insert(0);
-        }
+        counts.actively_censored_decisions = 0;
         if let Some(c) = &scope.first_active_censor {
             let post = dispatch
                 .get(&(seq, c.post_command_id))
@@ -246,7 +231,7 @@ pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
             {
                 return Err("invalid active censor boundary".into());
             }
-            *counts.actively_censored_decisions.get_or_insert(0) += 1;
+            counts.actively_censored_decisions += 1;
         }
         if let Some(row) = mature.get(&seq) {
             let d = DecisionScope::from_mature(row);
@@ -265,9 +250,8 @@ pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
             for fill in &row.fills {
                 let notified = fill.source.as_deref().and_then(private_fill_source)
                     == Some(PrivateFillSource::Notification);
-                let known = match (&fill.booking, legacy) {
-                    (None, true) => !row.unknown_interval,
-                    (Some(b), false) => {
+                let known = match &fill.booking {
+                    Some(b) => {
                         let post = dispatch
                             .get(&(seq, b.post_command_id))
                             .ok_or("booked Fill lacks original Post")?;
@@ -289,7 +273,7 @@ pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
                         }
                         b.original_exposure_known
                     }
-                    _ => return Err("incompatible Fill booking schema".into()),
+                    None => return Err("mature Fill lacks its booking boundary".into()),
                 };
                 direct |= notified && known;
             }
