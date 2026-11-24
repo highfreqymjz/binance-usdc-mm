@@ -480,6 +480,18 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
             "queue_level_lots".into(),
             serde_json::to_value(queue).map_err(|e| e.to_string())?,
         );
+        // The post price domain is every distance cell the measurement
+        // covers: the touch and each level behind it up to the measured
+        // depth (the last cell stands for every greater distance). A price
+        // beyond it would be valued with an unmeasured book.
+        if object.contains_key("post_offsets") {
+            return Err("lifecycle mandate must not give post_offsets: the post price domain is the measured book's distance cells".into());
+        }
+        let offsets: Vec<i64> = (0..=levels as i64).map(|k| -k).collect();
+        object.insert(
+            "post_offsets".into(),
+            serde_json::to_value(offsets).map_err(|e| e.to_string())?,
+        );
     } else {
         return Err("lifecycle mandate needs depth_ahead_levels: the book in front of and at an order's level is measured from the seed state".into());
     }

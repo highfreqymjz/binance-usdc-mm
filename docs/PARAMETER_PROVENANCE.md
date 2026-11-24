@@ -17,7 +17,7 @@
 | `sizing.capital_product_atoms`、`initial_cash`（20 USDC） | 种子状态已核账的账户权益与可用保证金（`AccountResources`） | 可行数量域、QVI 资源 | 已实现：数量域为最小合法量到账户可承担的最大持仓；公开 Shadow 没有账户，只取交易所最小合法订单做假设估值；域为空时无 Post 动作，继续学习 |
 | `maximum_loss_product_atoms`、`loss_budget`（10 USDC） | 明确的系统风险原则加交易授权，不由余额推出 | 风险资源 | 公开 Shadow 不设；Real 须另行授权 |
 | `max_absolute_quantity_atoms`、`maximum_inventory_lots`（1） | 授权上限与账户可承担保证金的交集；决策时按实时保证金和在途敞口过滤 | 数量域 | 已实现：构建时取交集并覆盖种子库存；决策时由 Core 过滤 |
-| `order_lots`、`levels`（2）、`post_offsets`（0…−3）、`maximum_commands`（4） | 当前合法价格与数量域，按需生成的执行状态 | 动作域、执行状态生成 | 待实现：动态物理核与动作搜索 |
+| `order_lots`、`levels`（2）、`post_offsets`（0…−3）、`maximum_commands`（4） | 当前合法价格与数量域，按需生成的执行状态 | 动作域、执行状态生成 | `order_lots` 已由账户推出；`post_offsets` 已改为实测盘口覆盖的每个距离格（0 到 −D 档，生命周期拒绝手填）；执行状态由动态物理核按需编译。`levels` 与 `maximum_commands` 是状态坐标的维度，须配合稀疏命令表示，待实现 |
 | `queue_ahead_lots`（200/400）、`depth_ahead_lots` | 种子状态已提交盘口的实测：订单前方各价位累计量，以及订单所在价位的挂单量（按距离格，两侧平均）；θ 的 `queue_multiplier` 表示实际队列位置的不确定性 | 成交强度 | 已实现：声明值 `queue_ahead_lots` 删除，改为实测 `queue_level_lots`，生命周期拒绝手填；队列位置作为在线状态坐标尚未实现 |
 | `receipt_seconds`（10 ms）、`activation_seconds`（5 ms）、私有通知速率（100/s） | 自身命令的真实回执；没有时，以实测网络往返为下界的不确定性 | 命令生效与回执 | 已标注：`own_execution` 与 `delivery.provenance` 为 NotIdentified，阻止新增风险；θ 网格表示其不确定性；以实测往返为下界的区间待自身订单拟合 |
 | 公开通知速率（20/s） | 交易所时间与本地接收时间的联合统计（已有时钟偏差估计） | 公开投递律 | 已有估计路径，须替换声明值 |

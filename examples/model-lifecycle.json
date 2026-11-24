@@ -148,12 +148,6 @@
   "levels": 2,
   "maximum_commands": 4,
   "order_lots": [],
-  "post_offsets": [
-   0,
-   -1,
-   -2,
-   -3
-  ],
   "edge_points": 3,
   "memory_points": 3,
   "imbalance_levels": 5,
