@@ -1771,7 +1771,7 @@ struct ModeAddresses {
 struct ReachableGraph {
     addresses: ModeAddresses,
     seed_map: Vec<usize>,
-    /// Drafts counted during eager graph closure, for the legacy artifact.
+    /// Drafts counted during release graph closure for build diagnostics.
     drafted: [usize; 4],
     /// Addresses below this are compiled; the rest are the frontier.
     expanded: usize,
