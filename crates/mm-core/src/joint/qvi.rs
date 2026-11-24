@@ -887,10 +887,17 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                         }
                     }
                 };
-                let Some(action) = action else {
+                let Some(mut action) = action else {
                     self.finish(frame)?;
                     continue;
                 };
+                // Value-ordered refinement: the outcomes are visited by
+                // decreasing probability, so when the budget ends at a leaf
+                // it is the tail of least probability — the least weight p
+                // on a successor's value range [L, U] in this action's
+                // expectation — that stays unrefined. A computation order
+                // only: the expectation and its error are order-free.
+                action.outcomes.sort_by(|a, b| b.probability.total_cmp(&a.probability));
                 let weights = SparseWeights::new(&action.outcomes)?;
                 let admitted =
                     self.model

@@ -513,6 +513,18 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
     );
     let mut generator: Generator =
         serde_json::from_value(value).map_err(|e| format!("lifecycle mandate: {e}"))?;
+    // The decision solver's state capacity is a machine budget, not a
+    // model term: the memory this process may still use, shared by the two
+    // consumers that can peak together (a decision's solve and a model's
+    // installation with its refilter), over the measured size of one
+    // solver state (the seed posterior as serialized). The mandate's value
+    // is replaced.
+    if let Some(states) = solver_state_budget(&seed)? {
+        if let Some(joint) = generator.joint.as_mut() {
+            joint.options.maximum_states = states;
+            joint.generated_exit.options.maximum_states = states;
+        }
+    }
     if generator.sizing.is_some() {
         let mark = state
             .official_mark
@@ -545,6 +557,46 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
         }
     }
     Ok(generator)
+}
+
+/// States the decision solver may hold: (memory limit − resident memory)
+/// / 2 / bytes per state. The limit is the process's cgroup `memory.max`,
+/// or the host's MemTotal without one; None where neither can be read
+/// (not Linux), when the mandate's capacity stands.
+fn solver_state_budget(seed: &impl Serialize) -> Result<Option<usize>> {
+    fn read(path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+    fn kib(field: &str, text: &str) -> Option<u64> {
+        text.lines()
+            .find(|line| line.starts_with(field))?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u64>()
+            .ok()
+            .map(|k| k * 1024)
+    }
+    let cgroup_limit = read("/proc/self/cgroup")
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .map(|path| path.trim().to_owned())
+        })
+        .and_then(|path| read(&format!("/sys/fs/cgroup{path}/memory.max")))
+        .and_then(|text| text.trim().parse::<u64>().ok());
+    let limit = match cgroup_limit {
+        Some(limit) => limit,
+        None => match read("/proc/meminfo").and_then(|t| kib("MemTotal:", &t)) {
+            Some(total) => total,
+            None => return Ok(None),
+        },
+    };
+    let resident = read("/proc/self/status")
+        .and_then(|t| kib("VmRSS:", &t))
+        .unwrap_or(0);
+    let per_state = serde_json::to_vec(seed).map_err(|e| e.to_string())?.len().max(1) as u64;
+    let states = limit.saturating_sub(resident) / 2 / per_state;
+    Ok(Some(usize::try_from(states).unwrap_or(usize::MAX).max(1)))
 }
 
 /// Displayed lots of the committed book at 0, 1, ..., `levels`−1 ticks
