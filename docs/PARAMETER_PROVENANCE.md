@@ -14,7 +14,7 @@
 | 生成器字段（旧研究配置值） | 唯一合法来源 | 消费者 | 状态 |
 |---|---|---|---|
 | 杠杆与初始保证金率（旧示例 1/10） | 唯一的账户政策 `contract.account_policy`：固定 5×、逐仓、单向、关闭自动追加；保证金率 1/5 由它派生 | 保证金、数量域 | 已实现：账户须与政策完全一致，否则停止新增风险；不发送账户修改请求 |
-| `sizing.capital_product_atoms`、`initial_cash`（20 USDC） | 种子状态已核账的账户权益与可用保证金（`AccountResources`） | 可行数量域、QVI 资源 | 已实现：数量域为最小合法量到账户可承担的最大持仓；公开 Shadow 没有账户，只取交易所最小合法订单做假设估值；域为空时无 Post 动作，继续学习 |
+| `sizing.capital_product_atoms`、`initial_cash`（20 USDC） | 种子状态已核账的账户权益与可用保证金（`AccountResources`） | 可行数量域、QVI 资源 | 已实现：构建时数量域为交易所合法域与授权域的交集，决策时按实时可用保证金和权益过滤（现有持仓的理论保证金不视为可复用）；公开 Shadow 没有账户，只取交易所最小合法订单做假设估值；域为空时无 Post 动作，继续学习 |
 | `maximum_loss_product_atoms`、`loss_budget`（10 USDC） | 明确的系统风险原则加交易授权，不由余额推出 | 风险资源 | 公开 Shadow 不设；Real 须另行授权 |
 | `max_absolute_quantity_atoms`、`maximum_inventory_lots`（1） | 授权上限与账户可承担保证金的交集；决策时按实时保证金和在途敞口过滤 | 数量域 | 已实现：构建时取交集并覆盖种子库存；决策时由 Core 过滤 |
 | `order_lots`、`levels`（2）、`post_offsets`（0…−3）、`maximum_commands`（4） | 当前合法价格与数量域，按需生成的执行状态 | 动作域、执行状态生成 | `order_lots` 已由账户推出；`post_offsets` 已改为实测盘口覆盖的每个距离格（0 到 −D 档，生命周期拒绝手填）；执行状态由动态物理核按需编译。`levels` 与 `maximum_commands` 是状态坐标的维度，须配合稀疏命令表示，待实现 |

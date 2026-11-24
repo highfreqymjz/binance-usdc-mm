@@ -3765,7 +3765,7 @@ impl Artifact {
             };
             let reachable = magnitude(lo)?.max(magnitude(hi)?);
             let contract = &state.config.contract;
-            margin.check(contract, contract.notional(price.max(*worst_price), reachable)?)
+            margin.check(contract, price.max(*worst_price), reachable)
         };
         // Amend specifies total size. The smallest valid lot-aligned total
         // must strictly exceed actual cumulative fills at this decision.

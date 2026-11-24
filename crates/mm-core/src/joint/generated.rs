@@ -147,62 +147,14 @@ pub struct QuoteSizing {
     pub reference_lot_range: Option<[i64; 2]>,
 }
 
-/// The largest inventory (lots, at most `ceiling`) whose margin the
-/// account can carry at `price`: the requirement of the whole inventory
-/// (initial or maintenance, plus the exit reserve) within equity above the
-/// protected floor, and its part beyond what the held position already
-/// allocates within free margin. Monotone in the lots, so bisected.
-fn marginable_lots(
-    contract: &crate::contracts::Contract,
-    account: &AccountResources,
-    protected: i128,
-    price: i64,
-    ceiling: i64,
-) -> Result<i64> {
-    let lot = contract.units().lot;
-    let held = account
-        .position_atoms
-        .checked_abs()
-        .ok_or("account position overflow")?;
-    let existing = if held == 0 {
-        0
-    } else {
-        contract.required_margin(contract.notional(price, held)?)?
-    };
-    let usable = account
-        .equity
-        .checked_sub(protected)
-        .ok_or("account equity overflow")?;
-    let fits = |lots: i64| -> Result<bool> {
-        if lots == 0 {
-            return Ok(true);
-        }
-        let quantity = lots.checked_mul(lot).ok_or("sizing quantity overflow")?;
-        let margin = contract.required_margin(contract.notional(price, quantity)?)?;
-        Ok(margin <= usable && margin.saturating_sub(existing) <= account.free_margin)
-    };
-    if !fits(0)? || usable < 0 {
-        return Ok(0);
-    }
-    let (mut lo, mut hi) = (0_i64, ceiling.max(0));
-    if fits(hi)? {
-        return Ok(hi);
-    }
-    // Invariant: fits(lo) and !fits(hi).
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if fits(mid)? {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(lo)
-}
-
 /// Resolve the Maker lot domain: every integer lot from the venue's
-/// minimum legal order up to the inventory the account can margin (and
-/// the mandate authorizes), at the recorded mark. With no account (public
+/// minimum legal order up to the venue's maximum and the mandate's
+/// authorized inventory, at the recorded mark. It is not cut at the
+/// margin the account had when the release was built: every decision
+/// filters the menu by the live account (`engine::AccountMargin`, free
+/// margin for every reachable increase, equity for the whole reachable
+/// quantity), so a larger balance admits larger orders at once and a
+/// smaller one removes them, with no rebuild. With no account (public
 /// Shadow) the domain is the minimum legal order alone. A domain with no
 /// legal Maker order is empty: the model then has no Post action and keeps
 /// observing and learning; it is not refused. The inventory bound is the
@@ -234,9 +186,7 @@ pub fn resolve_sizing(
         let ceiling = venue_maximum.min(authorized);
         let maximum = match &sizing.account {
             None => minimum.min(ceiling),
-            Some(account) => {
-                marginable_lots(contract, account, sizing.protected_product_atoms, price, ceiling)?
-            }
+            Some(_) => ceiling,
         };
         if minimum <= maximum {
             reference_lot_range = Some([minimum, maximum]);
