@@ -244,7 +244,7 @@
   },
   "own_execution": {
    "not_identified": {
-    "reason": "no own-order execution, markout or exit evidence has been fitted; receipt and activation delays, displacement and exit costs are a stated prior"
+    "reason": "no own-order fill, markout or exit evidence has been fitted; the post-fill displacement beyond the public markout, exit costs and level share are a stated prior"
    }
   }
  },

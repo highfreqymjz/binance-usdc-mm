@@ -1026,14 +1026,19 @@ pub struct Generator {
     /// venue, and the post-fill mark displacement (bp, positive in the
     /// order's favour).
     pub queue_level_lots: Vec<i64>,
-    /// Provenance of the own-execution and exit economics: the command
-    /// delays (`receipt_seconds`, `activation_seconds`), the post-fill
+    /// Provenance of the own-execution and exit economics: the post-fill
     /// displacement (`displacement_bp`), the exit costs (`exit_ticks`,
     /// `failed_exit_probability`, `failed_exit_ticks`, `reduce_cross_ticks`)
     /// and `maximum_level_share`. Public market data does not identify
     /// them; own-order evidence does. Until fitted they are a stated prior.
     #[serde(default = "own_execution_not_identified")]
     pub own_execution: crate::joint::belief_qvi::LawProvenance,
+    /// Provenance of the own command delays (`receipt_seconds`,
+    /// `activation_seconds`): fitted from the round trips of real own
+    /// commands, or NotIdentified (then their measured REST round trip sets
+    /// lower bounds at calibration).
+    #[serde(default = "command_delays_not_identified")]
+    pub command_delays: crate::joint::belief_qvi::LawProvenance,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
     /// Market volume (lots, nondecreasing) resting at the price levels
@@ -1195,6 +1200,11 @@ fn execution_coordinate(
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
+fn command_delays_not_identified() -> crate::joint::belief_qvi::LawProvenance {
+    crate::joint::belief_qvi::LawProvenance::NotIdentified {
+        reason: "no own command round trip has been fitted".into(),
+    }
+}
 fn own_execution_not_identified() -> crate::joint::belief_qvi::LawProvenance {
     crate::joint::belief_qvi::LawProvenance::NotIdentified {
         reason: "no own-order execution, markout or exit evidence has been fitted".into(),
@@ -1212,6 +1222,7 @@ impl Generator {
             }
         };
         note("own execution and exit economics", &self.own_execution);
+        note("own command delays", &self.command_delays);
         if let Some(joint) = &self.joint {
             note("notification delivery", &joint.delivery.provenance);
             if let Some(law) = &joint.terminal_target_receipts {
@@ -1247,6 +1258,7 @@ impl Generator {
 
     pub fn validate(&self) -> Result<()> {
         self.own_execution.validate()?;
+        self.command_delays.validate()?;
         let terminal_time =
             crate::joint::belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?;
         let mut ids = std::collections::BTreeSet::new();

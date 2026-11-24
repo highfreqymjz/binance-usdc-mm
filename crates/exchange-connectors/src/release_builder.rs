@@ -1000,8 +1000,17 @@ pub(crate) fn calibrate(
     // a measured round trip) nor be acknowledged before a full one. The
     // measured REST round trip sets these lower bounds; θ's delay
     // multipliers carry the uncertainty above them.
-    if !g.own_execution.identified() {
-        match rest_round_trip(dataset) {
+    let delays = if g.command_delays.identified() {
+        caveats.push(format!(
+            "own command delays: fitted from real own command round trips (receipt {:e} s, activation half)",
+            g.receipt_seconds
+        ));
+        Some((g.receipt_seconds, 0))
+    } else {
+        rest_round_trip(dataset)
+    };
+    {
+        match delays {
             Some((rtt, samples)) => {
                 physical_generator.receipt_seconds = rtt;
                 physical_generator.activation_seconds = rtt / 2.0;
@@ -1067,9 +1076,11 @@ pub(crate) fn calibrate(
                         }
                     }
                 }
-                caveats.push(format!(
-                    "own command delays: lower bounds from the measured REST round trip, median {rtt:e} s over {samples} server-time queries (receipt one round trip, activation half); still NotIdentified above them"
-                ));
+                if !g.command_delays.identified() {
+                    caveats.push(format!(
+                        "own command delays: lower bounds from the measured REST round trip, median {rtt:e} s over {samples} server-time queries (receipt one round trip, activation half); still NotIdentified above them"
+                    ));
+                }
             }
             None => caveats.push("own command delays: NotIdentified — the dataset has no server-time query to measure a round trip; the mandate's prior is kept".into()),
         }

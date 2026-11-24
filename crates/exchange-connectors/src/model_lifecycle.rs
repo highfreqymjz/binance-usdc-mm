@@ -559,6 +559,50 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
     Ok(generator)
 }
 
+/// The own command delays from real own commands: the attempt-to-receipt
+/// round trip of every complete single-command decision in the evidence
+/// (`Observation::notification_latency_ns`). Identified when the mean's
+/// lower confidence bound (z standard errors, the generator's z) is still
+/// positive; then the receipt delay is the mean round trip and the
+/// activation delay half of it (local timestamps alone do not separate the
+/// two legs), with the provenance naming the evidence. Otherwise the
+/// generator keeps its NotIdentified delays.
+fn fit_command_delays(
+    g: &mut Generator,
+    own: &crate::action_evidence::Dataset,
+) -> Result<()> {
+    let samples: Vec<f64> = own
+        .observations
+        .iter()
+        .filter(|o| o.attempted_commands == 1 && o.commands_resolved)
+        .filter_map(|o| o.notification_latency_ns)
+        .map(|ns| ns as f64 / 1e9)
+        .collect();
+    if samples.len() < 2 {
+        return Ok(());
+    }
+    let n = samples.len() as f64;
+    let mean = samples.iter().sum::<f64>() / n;
+    let variance = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let se = (variance / n).sqrt();
+    if !(mean.is_finite() && mean > 0.0 && mean - g.z * se > 0.0) {
+        return Ok(());
+    }
+    g.receipt_seconds = mean;
+    g.activation_seconds = mean / 2.0;
+    g.command_delays = mm_core::joint::belief_qvi::LawProvenance::Fitted {
+        evidence_sha256: mm_core::joint::controller::fingerprint(&(
+            "own-command-round-trip-v1",
+            &own.wal_sha256,
+            own.last_wal_sequence,
+            samples.len(),
+            mean,
+            se,
+        ))?,
+    };
+    Ok(())
+}
+
 /// States the decision solver may hold: (memory limit − resident memory)
 /// / 2 / bytes per state. The limit is the process's cgroup `memory.max`,
 /// or the host's MemTotal without one; None where neither can be read
@@ -773,6 +817,10 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
         dataset.sequences.iter().map(|s| s.received.len()).sum(),
     );
     mm_core::joint::build_stage::count("receipts", dataset.receipt_audit.len());
+    let mut generator = generator;
+    if let Some(own) = own_orders.as_ref() {
+        fit_command_delays(&mut generator, own)?;
+    }
     let plan = Plan {
         qualification: policy
             .own_orders
