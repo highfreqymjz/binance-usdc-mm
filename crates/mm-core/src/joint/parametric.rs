@@ -1166,8 +1166,6 @@ impl Catalog {
             || lots.len() != self.order_lots.len()
             || self.order_lots.iter().any(|l| *l <= 0 || *l > Self::MAX_SUPPORTED_ORDER_LOTS)
             || self.minimum_inventory_lots > self.maximum_inventory_lots
-            || self.minimum_inventory_lots < -1_000_000
-            || self.maximum_inventory_lots > 1_000_000
         {
             return Err("invalid execution mode catalog".into());
         }
