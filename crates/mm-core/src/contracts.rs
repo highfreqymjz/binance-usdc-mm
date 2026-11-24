@@ -24,6 +24,41 @@ pub struct Capabilities {
     pub reduce_only_limit: bool,
     pub reduce_only_market: bool,
 }
+/// The account's exchange-side operating policy: a fixed leverage chosen
+/// by the operator, isolated margin, one-way positions and no automatic
+/// margin top-up. It sets the venue's initial-margin rate and nothing
+/// else: order sizes, quote levels, inventory and capital use are decided
+/// by the joint value. The account is read and checked against it; a
+/// mismatch stops new risk and no request changes the account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountPolicy {
+    pub leverage: u32,
+    pub margin_mode: MarginMode,
+    pub position_mode: PositionMode,
+    pub auto_add_margin: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginMode {
+    Isolated,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionMode {
+    OneWay,
+}
+impl AccountPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.leverage == 0 {
+            return Err("account policy leverage must be positive".into());
+        }
+        if self.auto_add_margin {
+            return Err("account policy must disable automatic margin top-up".into());
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Contract {
     pub identity: Identity,
@@ -34,8 +69,10 @@ pub struct Contract {
     pub multiplier_denominator: i128,
     pub money_decimals: u8,
     pub capabilities: Capabilities,
-    pub initial_margin_numerator: i128,
-    pub initial_margin_denominator: i128,
+    /// The one source of the account's leverage, margin and position
+    /// modes; the initial-margin rate is derived from it
+    /// (`Contract::initial_margin_rate`), never configured separately.
+    pub account_policy: AccountPolicy,
     pub maintenance: Vec<crate::risk::Bracket>,
     /// Conservative account/rule supplied exit + fee reserve per notional.
     pub exit_reserve_numerator: i128,
@@ -51,6 +88,11 @@ pub struct Contract {
     pub price_band: Option<crate::rules::PriceBand>,
 }
 impl Contract {
+    /// Initial-margin rate 1/leverage of the account policy, as an exact
+    /// (numerator, denominator).
+    pub fn initial_margin_rate(&self) -> (i128, i128) {
+        (1, i128::from(self.account_policy.leverage))
+    }
     pub fn validate(&self) -> Result<()> {
         self.identity.validate()?;
         self.limits.validate()?;
@@ -59,13 +101,12 @@ impl Contract {
             || self.multiplier_numerator <= 0
             || self.multiplier_denominator <= 0
             || self.money_decimals > 18
-            || self.initial_margin_numerator <= 0
-            || self.initial_margin_denominator <= 0
             || self.exit_reserve_numerator < 0
             || self.exit_reserve_denominator <= 0
         {
             return Err("invalid exact linear-contract/account rules".into());
         }
+        self.account_policy.validate()?;
         if let Some(rules) = &self.market_limits {
             rules.validate()?;
             if rules.symbol != self.limits.symbol
@@ -163,11 +204,8 @@ impl Contract {
             .ok_or_else(|| "notional overflow".into())
     }
     pub fn required_margin(&self, notional: i128) -> Result<i128> {
-        let initial = ratio_ceil(
-            notional,
-            self.initial_margin_numerator,
-            self.initial_margin_denominator,
-        )?;
+        let (numerator, denominator) = self.initial_margin_rate();
+        let initial = ratio_ceil(notional, numerator, denominator)?;
         let maintenance = crate::risk::maintenance(notional, &self.maintenance)?;
         initial
             .max(maintenance)

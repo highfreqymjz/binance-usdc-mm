@@ -101,91 +101,185 @@ fn default_materialized_transitions() -> usize {
     8000
 }
 
-/// Capital and compact lot domain at the recorded reference mark.
-/// Actual price, inventory and margin are checked by Core at decision time.
+/// The verified account resources a lot domain is sized from: the seed
+/// state's reconciled account snapshot (`engine::AccountHealth`), in money
+/// and quantity atoms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountResources {
+    pub equity: i128,
+    pub free_margin: i128,
+    pub position_atoms: i64,
+    pub observed_ns: u64,
+}
+
+impl AccountResources {
+    pub fn of(health: &crate::engine::AccountHealth) -> Self {
+        Self {
+            equity: health.equity,
+            free_margin: health.free_margin,
+            position_atoms: health.reconciled_position,
+            observed_ns: health.observed_ns,
+        }
+    }
+}
+
+/// The lot domain at the recorded reference mark, sized from the account.
+/// Actual price, inventory and margin are checked again by Core at every
+/// decision (the action menu's margin and exposure filters).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteSizing {
-    pub capital_product_atoms: i128,
-    pub protected_product_atoms: i128,
-    /// Retained release-plan output: (catalog candidate, reference notional / capital).
+    /// The account the domain is sized from. None in public Shadow, which
+    /// has no account and so no capital fact: the domain is then the
+    /// venue's smallest legal order alone, a size the model values with no
+    /// economic qualification (it never sends).
     #[serde(default)]
-    pub resolved: Vec<(i64, f64)>,
+    pub account: Option<AccountResources>,
+    /// Equity the mandate protects: never committed as margin.
+    pub protected_product_atoms: i128,
+    /// Every integer Maker lot of the resolved domain.
+    #[serde(default)]
+    pub resolved: Vec<i64>,
     #[serde(default)]
     pub mark_price_atoms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_lot_range: Option<[i64; 2]>,
 }
 
-/// Seed the finite execution catalog at integer subdivisions of the legal
-/// domain. The catalog is model support, not a claim of quantity optimality.
-pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
+/// The largest inventory (lots, at most `ceiling`) whose margin the
+/// account can carry at `price`: the requirement of the whole inventory
+/// (initial or maintenance, plus the exit reserve) within equity above the
+/// protected floor, and its part beyond what the held position already
+/// allocates within free margin. Monotone in the lots, so bisected.
+fn marginable_lots(
+    contract: &crate::contracts::Contract,
+    account: &AccountResources,
+    protected: i128,
+    price: i64,
+    ceiling: i64,
+) -> Result<i64> {
+    let lot = contract.units().lot;
+    let held = account
+        .position_atoms
+        .checked_abs()
+        .ok_or("account position overflow")?;
+    let existing = if held == 0 {
+        0
+    } else {
+        contract.required_margin(contract.notional(price, held)?)?
+    };
+    let usable = account
+        .equity
+        .checked_sub(protected)
+        .ok_or("account equity overflow")?;
+    let fits = |lots: i64| -> Result<bool> {
+        if lots == 0 {
+            return Ok(true);
+        }
+        let quantity = lots.checked_mul(lot).ok_or("sizing quantity overflow")?;
+        let margin = contract.required_margin(contract.notional(price, quantity)?)?;
+        Ok(margin <= usable && margin.saturating_sub(existing) <= account.free_margin)
+    };
+    if !fits(0)? || usable < 0 {
+        return Ok(0);
+    }
+    let (mut lo, mut hi) = (0_i64, ceiling.max(0));
+    if fits(hi)? {
+        return Ok(hi);
+    }
+    // Invariant: fits(lo) and !fits(hi).
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+/// Resolve the Maker lot domain: every integer lot from the venue's
+/// minimum legal order up to the inventory the account can margin (and
+/// the mandate authorizes), at the recorded mark. With no account (public
+/// Shadow) the domain is the minimum legal order alone. A domain with no
+/// legal Maker order is empty: the model then has no Post action and keeps
+/// observing and learning; it is not refused. The inventory bound is the
+/// same domain, widened to the seed's own inventory, which must stay
+/// representable for disposal.
+pub fn resolve_sizing(
+    g: &mut Generator,
+    mark_price_atoms: i64,
+    account: Option<AccountResources>,
+) -> Result<()> {
     let Some(sizing) = g.sizing.as_mut() else {
         return Ok(());
     };
     if !g.order_lots.is_empty() {
         return Err("a sized mandate derives order_lots; leave them empty".into());
     }
-    let base = sizing
-        .capital_product_atoms
-        .checked_sub(sizing.protected_product_atoms)
-        .ok_or("sizing capital overflow")?
-        .max(0);
+    sizing.account = account;
     let contract = &g.contract;
     contract.validate()?;
     let tick = contract.units().tick;
     let price = mark_price_atoms - mark_price_atoms % tick;
+    if price <= 0 {
+        return Err("sizing needs a positive recorded mark".into());
+    }
     let lot = contract.units().lot;
+    let authorized = g.maximum_inventory_lots;
     let mut reference_lot_range = None;
     if let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? {
-        let per_lot = contract.notional(price, lot)?;
-        // Lots C_base can margin: notional ≤ C_base / initial-margin rate.
-        let marginable = base
-            .checked_mul(contract.initial_margin_denominator)
-            .ok_or("sizing overflow")?
-            / contract
-                .initial_margin_numerator
-                .checked_mul(per_lot)
-                .filter(|d| *d > 0)
-                .ok_or("invalid initial margin or notional")?;
-        let maximum = i128::from(venue_maximum)
-            .min(i128::from(g.maximum_inventory_lots))
-            .min(marginable);
-        if i128::from(minimum) <= maximum {
-            let maximum = i64::try_from(maximum).map_err(|_| "sizing overflow")?;
+        let ceiling = venue_maximum.min(authorized);
+        let maximum = match &sizing.account {
+            None => minimum.min(ceiling),
+            Some(account) => {
+                marginable_lots(contract, account, sizing.protected_product_atoms, price, ceiling)?
+            }
+        };
+        if minimum <= maximum {
             reference_lot_range = Some([minimum, maximum]);
         }
     }
-    let candidates = match reference_lot_range {
+    let candidates: Vec<i64> = match reference_lot_range {
         Some([minimum, maximum]) => {
-            // Keep every integer lot in the legal account and venue domain.
-            // The explicit state budget is a computation limit, not a
-            // quantity-model limit.
+            // The whole integer domain when the solver's root action budget
+            // can hold every lot at every released price on both sides;
+            // otherwise both ends and the bisection points between them, as
+            // many as the budget holds. The rest of the domain is reported
+            // unsearched with every decision (the reference range and the
+            // catalog lots), never claimed valued.
             let width = maximum
                 .checked_sub(minimum)
                 .and_then(|span| span.checked_add(1))
                 .ok_or("sizing lot-domain width overflow")?;
-            let budget = usize::try_from(width).map_err(|_| "sizing lot-domain width overflow")?;
-            let state_budget = g
+            let width = usize::try_from(width).map_err(|_| "sizing lot-domain width overflow")?;
+            let actions = g
                 .joint
                 .as_ref()
-                .map(|joint| joint.options.maximum_states)
+                .map(|joint| joint.options.maximum_actions)
                 .unwrap_or(usize::MAX);
-            if budget > state_budget {
-                return Err(
-                    "ComputeDeadline: sizing lot-domain exceeds configured state budget".into(),
-                );
+            let per_lot = 2 * g.post_offsets.len().max(1);
+            let budget = (actions / per_lot).max(2);
+            if width <= budget {
+                (minimum..=maximum).collect()
+            } else {
+                Catalog::maker_lot_seeds([minimum, maximum], budget)?
             }
-            Catalog::maker_lot_seeds([minimum, maximum], budget.max(2))?
         }
         None => Vec::new(),
     };
 
     let mut catalog_lots: std::collections::BTreeSet<_> = candidates.iter().copied().collect();
+    let mut held_lots = sizing
+        .account
+        .map_or(0, |account| account.position_atoms.unsigned_abs() / lot.unsigned_abs());
     if let Some(joint) = &g.joint {
         // The actual seed and independently identified reduce-only laws must
         // remain representable even when their sizes are not Maker candidates.
         for state in &joint.seed_catalog {
+            held_lots = held_lots.max(state.inventory_lots.unsigned_abs());
             for (_, side) in &state.sides {
                 if let SideState::Order {
                     total_lots,
@@ -219,22 +313,120 @@ pub fn resolve_sizing(g: &mut Generator, mark_price_atoms: i64) -> Result<()> {
     if catalog_lots.iter().any(|lots| *lots <= 0) {
         return Err("NoFeasibleModelOrder: seed or protection quantity is non-positive".into());
     }
-    if catalog_lots.is_empty() {
-        return Err(
-            "NoFeasibleModelOrder: no legal Maker seed or released protection quantity".into(),
-        );
-    }
-    sizing.resolved = candidates
-        .into_iter()
-        .map(|q| {
-            let quantity = q.checked_mul(lot).ok_or("sizing quantity overflow")?;
-            Ok((q, contract.notional(price, quantity)? as f64 / base as f64))
-        })
-        .collect::<Result<_>>()?;
+    let held_lots = i64::try_from(held_lots).map_err(|_| "seed inventory overflow")?;
+    g.maximum_inventory_lots = reference_lot_range.map_or(0, |[_, maximum]| maximum).max(held_lots);
+    sizing.resolved = candidates;
     sizing.mark_price_atoms = Some(price);
     sizing.reference_lot_range = reference_lot_range;
     g.order_lots = catalog_lots.into_iter().collect();
     Ok(())
+}
+
+/// The reduce-only IOC law of a generated mandate from the displayed book.
+///
+/// `levels[0]` and `levels[1]` are the displayed lots of the bid and ask
+/// side at 0, 1, ..., `reduce_cross_ticks` ticks behind each touch (the
+/// model lifecycle measures them from the committed seed book, rounded
+/// down: no fill is claimed on volume that is not there). For every
+/// supported inventory, the closing IOC takes the largest released lot
+/// size not above the inventory; limited `reduce_cross_ticks` beyond the
+/// closing side's touch, it takes the displayed volume up to its limit at
+/// its activation, and its fill price improves on the limit by the
+/// volume-weighted levels it reaches (rounded down). Activation and
+/// receipt rates are the generator's own command delays scaled by each
+/// θ. Latency movement of the book, hidden liquidity and venue rejection
+/// are not identified by a snapshot, so the law is NotIdentified.
+pub fn reduce_from_book(g: &Generator, levels: [&[i64]; 2]) -> Result<ReduceGeneration> {
+    use crate::joint::belief_qvi::{CompletionArrivalPolicy, LawProvenance};
+    let joint = g.joint.as_ref().ok_or("joint generation contract missing")?;
+    let phases = joint
+        .delivery
+        .hypotheses
+        .first()
+        .ok_or("IOC law requires explicit notification phases")?
+        .initial
+        .len();
+    let cross = usize::try_from(g.reduce_cross_ticks)
+        .map_err(|_| "reduce_cross_ticks must be nonnegative")?;
+    if levels.iter().any(|side| side.len() != cross + 1 || side.iter().any(|v| *v < 0)) {
+        return Err("reduce law needs the displayed lots of every level within the cross".into());
+    }
+    let activation: Vec<f64> = g
+        .hypotheses
+        .iter()
+        .map(|theta| 1.0 / (g.activation_seconds * theta.delay_multiplier))
+        .collect();
+    let receipt: Vec<Vec<f64>> = g
+        .hypotheses
+        .iter()
+        .map(|theta| vec![1.0 / (g.receipt_seconds * theta.delay_multiplier); phases])
+        .collect();
+    let mut scopes = Vec::new();
+    for inventory in (-g.maximum_inventory_lots..=g.maximum_inventory_lots).filter(|i| *i != 0) {
+        let Some(&order_lots) = g
+            .order_lots
+            .iter()
+            .filter(|lots| **lots <= inventory.abs())
+            .max()
+        else {
+            continue;
+        };
+        // A long position sells into the bids; a short one buys the asks.
+        let (side, book) = if inventory > 0 { (-1, levels[0]) } else { (1, levels[1]) };
+        let mut filled = 0i64;
+        let mut improvement = 0i128;
+        for (distance, &displayed) in book.iter().enumerate() {
+            let take = displayed.min(order_lots - filled);
+            filled += take;
+            improvement += i128::from(take) * (cross - distance) as i128;
+            if filled == order_lots {
+                break;
+            }
+        }
+        let (id, label) = if filled == order_lots {
+            ("filled", "FILLED")
+        } else if filled > 0 {
+            ("partial", "EXPIRED")
+        } else {
+            ("expired", "EXPIRED")
+        };
+        let price_improvement_ticks = if filled > 0 {
+            i64::try_from(improvement / i128::from(filled)).map_err(|_| "IOC improvement overflow")?
+        } else {
+            0
+        };
+        let probability = if filled > 0 { 1.0 } else { 0.0 };
+        scopes.push(ReduceScope {
+            inventory_lots: inventory,
+            side,
+            order_lots,
+            outcomes: vec![ReduceOutcome {
+                id: id.into(),
+                filled_lots: filled,
+                price_improvement_ticks,
+                intensity_per_second: activation.clone(),
+                receipt_label: label.into(),
+                arrival_policy: CompletionArrivalPolicy::AfterFillArrivals,
+                receipt_rates_per_second: receipt.clone(),
+                fill_probability: vec![vec![probability; phases]; g.hypotheses.len()],
+                public_label: None,
+            }],
+        });
+    }
+    let law = ReduceGeneration {
+        provenance: LawProvenance::NotIdentified {
+            reason: format!(
+                "reduce-only IOC outcomes from the seed book's displayed depth within {} ticks and the own-execution delay prior; book movement during activation, hidden liquidity and rejection are not identified",
+                g.reduce_cross_ticks
+            ),
+        },
+        scopes,
+    };
+    if law.scopes.is_empty() {
+        return Err("no supported inventory to reduce".into());
+    }
+    law.validate(g)?;
+    Ok(law)
 }
 
 /// Horizon and capacities of the generated disposal policy g.
@@ -621,15 +813,14 @@ fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalTargetReceipts {
-    pub evidence_sha256: String,
+    pub provenance: crate::joint::belief_qvi::LawProvenance,
     pub cancel_rejection_rates_per_theta: Vec<f64>,
     pub amend_rejection_rates_per_theta: Vec<f64>,
 }
 impl TerminalTargetReceipts {
     fn validate(&self, hypotheses: usize) -> Result<()> {
-        if self.evidence_sha256.len() != 64
-            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || [
+        self.provenance.validate()?;
+        if [
                 &self.cancel_rejection_rates_per_theta,
                 &self.amend_rejection_rates_per_theta,
             ]
@@ -650,7 +841,7 @@ impl TerminalTargetReceipts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AmendCancellationGeneration {
-    pub evidence_sha256: String,
+    pub provenance: crate::joint::belief_qvi::LawProvenance,
     pub activation_rates_per_theta: Vec<f64>,
     pub receipt_label: String,
     pub arrival_policy: crate::joint::belief_qvi::CompletionArrivalPolicy,
@@ -658,9 +849,8 @@ pub struct AmendCancellationGeneration {
 }
 impl AmendCancellationGeneration {
     fn validate(&self, hypotheses: usize, phases: usize) -> Result<()> {
-        if self.evidence_sha256.len() != 64
-            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.receipt_label.is_empty()
+        self.provenance.validate()?;
+        if self.receipt_label.is_empty()
             || self.activation_rates_per_theta.len() != hypotheses
             || self
                 .activation_rates_per_theta
@@ -684,7 +874,7 @@ impl AmendCancellationGeneration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReduceGeneration {
-    pub evidence_sha256: String,
+    pub provenance: crate::joint::belief_qvi::LawProvenance,
     pub scopes: Vec<ReduceScope>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,10 +904,8 @@ pub struct ReduceOutcome {
 }
 impl ReduceGeneration {
     fn validate(&self, g: &Generator) -> Result<()> {
-        if self.evidence_sha256.len() != 64
-            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.scopes.is_empty()
-        {
+        self.provenance.validate()?;
+        if self.scopes.is_empty() {
             return Err("incomplete explicit IOC outcome evidence or delivery scope".into());
         }
         let phases = g
@@ -875,13 +1063,27 @@ pub struct Generator {
     pub holdout_fraction: f64,
     /// Sampling scale (s) of the edges' mean-reverting fit.
     pub edge_sampling_seconds: f64,
-    /// Declared priors, not identified by public data: market volume ahead
-    /// of the order of each rank (lots, nondecreasing; own orders at better
-    /// ranks are added on top), command delays (s), the one-way delay
-    /// (s, at most the receipt delay) after which a sent command takes
-    /// effect at the venue, and the post-fill mark displacement (bp,
-    /// positive in the order's favour).
-    pub queue_ahead_lots: Vec<i64>,
+    /// Market volume resting at an own order's own price level, by the
+    /// order's distance cell behind its touch (0, 1, ..., D−1 ticks, then D
+    /// or more; D = `depth_ahead_lots.len()`): an order joins the back of
+    /// its level, so this volume is in front of it at that level (own
+    /// orders at better ranks are added on top). The service's model
+    /// lifecycle measures it from the committed book at the seed state
+    /// (`depth_ahead_levels`), the two sides averaged; θ's
+    /// `queue_multiplier` carries the uncertainty of the actual position.
+    /// Then the command delays (s), the one-way delay (s, at most the
+    /// receipt delay) after which a sent command takes effect at the
+    /// venue, and the post-fill mark displacement (bp, positive in the
+    /// order's favour).
+    pub queue_level_lots: Vec<i64>,
+    /// Provenance of the own-execution and exit economics: the command
+    /// delays (`receipt_seconds`, `activation_seconds`), the post-fill
+    /// displacement (`displacement_bp`), the exit costs (`exit_ticks`,
+    /// `failed_exit_probability`, `failed_exit_ticks`, `reduce_cross_ticks`)
+    /// and `maximum_level_share`. Public market data does not identify
+    /// them; own-order evidence does. Until fitted they are a stated prior.
+    #[serde(default = "own_execution_not_identified")]
+    pub own_execution: crate::joint::belief_qvi::LawProvenance,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
     /// Market volume (lots, nondecreasing) resting at the price levels
@@ -945,6 +1147,10 @@ pub struct Generator {
     /// funding cash flow falls inside the solved problem.
     pub next_funding_ns: u64,
     pub displacement_bp: f64,
+    /// The estimate `displacement_bp` was released from (the calibration's
+    /// public touch markout), or None for the mandate's own prior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_evidence_sha256: Option<String>,
     pub exit_ticks: f64,
     /// Declared failure branch of the terminal exit: its probability and
     /// the ticks from the mark the position is closed at after a failed or
@@ -1039,6 +1245,38 @@ fn execution_coordinate(
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
+fn own_execution_not_identified() -> crate::joint::belief_qvi::LawProvenance {
+    crate::joint::belief_qvi::LawProvenance::NotIdentified {
+        reason: "no own-order execution, markout or exit evidence has been fitted".into(),
+    }
+}
+impl Generator {
+    /// The laws this generator values with that real evidence has not
+    /// identified, each with its stated reason.
+    pub fn unidentified_laws(&self) -> Vec<String> {
+        use crate::joint::belief_qvi::LawProvenance;
+        let mut out = Vec::new();
+        let mut note = |name: &str, provenance: &LawProvenance| {
+            if let LawProvenance::NotIdentified { reason } = provenance {
+                out.push(format!("{name}: {reason}"));
+            }
+        };
+        note("own execution and exit economics", &self.own_execution);
+        if let Some(joint) = &self.joint {
+            note("notification delivery", &joint.delivery.provenance);
+            if let Some(law) = &joint.terminal_target_receipts {
+                note("terminal-target rejection", &law.provenance);
+            }
+            if let Some(law) = &joint.amend_cancellation {
+                note("amend effect and cancellation", &law.provenance);
+            }
+            if let Some(law) = &joint.reduce {
+                note("reduce-only IOC outcomes", &law.provenance);
+            }
+        }
+        out
+    }
+}
 fn unit_multiplier() -> f64 {
     1.0
 }
@@ -1053,11 +1291,12 @@ impl Generator {
         explicit.into_iter().flatten().chain(
             self.sizing
                 .iter()
-                .flat_map(|sizing| sizing.resolved.iter().map(|(lots, _)| lots)),
+                .flat_map(|sizing| sizing.resolved.iter()),
         )
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.own_execution.validate()?;
         let terminal_time =
             crate::joint::belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?;
         let mut ids = std::collections::BTreeSet::new();
@@ -1122,14 +1361,15 @@ impl Generator {
         let positive = |x: f64| x.is_finite() && x > 0.0;
         if self.levels == 0
             || self.maximum_commands == 0
-            || self.order_lots.is_empty()
+            // A sized domain may be empty: no legal Maker order fits.
+            || (self.order_lots.is_empty() && self.sizing.is_none())
             || self.order_lots.iter().any(|l| *l <= 0)
             || self.order_lots.windows(2).any(|w| w[0] >= w[1])
-            || self.maximum_inventory_lots <= 0
+            || self.maximum_inventory_lots < 0
+            || (self.maximum_inventory_lots == 0 && self.sizing.is_none())
             || self.post_offsets.is_empty()
-            || self.queue_ahead_lots.len() != self.levels
-            || self.queue_ahead_lots.windows(2).any(|w| w[0] > w[1])
-            || self.queue_ahead_lots.iter().any(|a| *a < 0)
+            || self.queue_level_lots.len() != self.depth_ahead_lots.len() + 1
+            || self.queue_level_lots.iter().any(|a| *a < 0)
             || self.depth_ahead_lots.iter().any(|a| *a < 0)
             || self.depth_ahead_lots.windows(2).any(|w| w[0] > w[1])
             || self.edge_points < 2
@@ -1267,7 +1507,10 @@ impl Generator {
     /// Identity of the declared post-fill displacement prior the release
     /// books its own fills with (`compile::AdverseSelection`).
     pub fn displacement_estimate_sha256(&self) -> Result<String> {
-        fingerprint(&("declared-displacement-prior", self.displacement_bp))
+        match &self.displacement_evidence_sha256 {
+            Some(evidence) => fingerprint(&("public-touch-markout", self.displacement_bp, evidence)),
+            None => fingerprint(&("declared-displacement-prior", self.displacement_bp)),
+        }
     }
     /// Validate the observed seed and report configured capacities without
     /// compiling the future execution graph.
@@ -1411,6 +1654,17 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
     Ok(sha256(
         &serde_json::to_vec(value).map_err(|e| e.to_string())?,
     ))
+}
+
+/// The rules a generated release was compiled from: its generator (with
+/// the fitted values it was built with), the fitted market law and the
+/// calibration identity. Compiling a state from these is deterministic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationRecipe {
+    pub generator: Generator,
+    pub market: MarketLaw,
+    pub calibration_version: String,
 }
 
 /// What the generator takes from the fits.
@@ -2639,7 +2893,7 @@ fn physical_drafts(
                                 quantity = quantity.min(reducible);
                                 reducible -= quantity;
                             }
-                            let volume = queue_ahead[rank]
+                            let volume = queue_ahead[cells[rank]]
                                 .checked_add(ahead)
                                 .and_then(|volume| volume.checked_add(depth_ahead(cells[rank])))
                                 .ok_or("queue volume overflow")?;
@@ -3104,7 +3358,7 @@ impl<'a> GeneratedOperator<'a> {
             .hypotheses
             .iter()
             .map(|theta| {
-                g.queue_ahead_lots
+                g.queue_level_lots
                     .iter()
                     .map(|&lots| (lots as f64 * theta.queue_multiplier).round() as i64)
                     .collect()
@@ -3636,6 +3890,104 @@ impl<'a> GeneratedOperator<'a> {
     }
 }
 
+impl GeneratedOperator<'_> {
+    /// A frontier row: the continuous dynamics and Hawkes memory of the
+    /// state, with no transition, action, activation or exit rule.
+    pub fn compile_frontier_row(&self, address: usize, state: &CatalogState) -> Result<GeneratedMode> {
+        use super::compile::mode::{Attachments, Compiler};
+        let g = self.generator;
+        let descriptor = self.describe(state)?;
+        let empty = ModeDrafts { actions: vec![], progress: vec![], physical: vec![], local: vec![] };
+        let row = self.emit(address, &descriptor, empty, true, |_| {
+            Err("a frontier row has no successor".into())
+        })?;
+        let features = g.features();
+        let compiler = Compiler {
+            dimension: g.dimension(),
+            hidden_states: g.hidden(),
+            features: &features,
+        };
+        let mut kernel = row.spec.into_mode();
+        compiler.compile(
+            &mut kernel,
+            Some(&g.contract),
+            Attachments {
+                wealth: vec![],
+                displacements: vec![],
+                memory: vec![&row.memory],
+            },
+            |_| Err("a frontier row has no destination".into()),
+        )?;
+        Ok(GeneratedMode { descriptor, kernel, bindings: row.bindings })
+    }
+
+    /// The committed quantity mass of each sweep row (`JointLaw::sweep_masses`).
+    pub fn sweep_masses(&self, rows: &[crate::joint::belief_qvi::PhysicalEventBinding]) -> Result<Vec<f64>> {
+        rows.iter()
+            .map(|event| match event.sweep {
+                None => Ok(0.0),
+                Some(sweep) => self.hawkes
+                    .channels
+                    .get(sweep.channel)
+                    .ok_or("sweep channel absent from the physical Hawkes")?
+                    .marks
+                    .quantity_interval_mass(0, sweep.lower, sweep.upper),
+            })
+            .collect()
+    }
+}
+
+/// The rows a set of frontier states compiles to under a release's recipe.
+pub struct FrontierExtension {
+    /// The requested frontier addresses, compiled.
+    pub compiled: Vec<(usize, GeneratedMode, Vec<f64>)>,
+    /// States first reached by those rows, appended at the next addresses
+    /// in order, as new frontier rows.
+    pub appended: Vec<GeneratedMode>,
+    /// The execution catalog with the appended states.
+    pub catalog: Catalog,
+}
+
+/// Compile `frontier` (addresses of `catalog`'s structured states) with
+/// the release's own generator and market law. Existing addresses keep
+/// their meaning: the structured states are re-interned in their order,
+/// and every new successor takes the next address.
+pub fn extend_frontier(
+    recipe: &GenerationRecipe,
+    catalog: &Catalog,
+    frontier: &[usize],
+    capacity: usize,
+) -> Result<FrontierExtension> {
+    let g = &recipe.generator;
+    let operator = GeneratedOperator::new(g, &recipe.market)?;
+    let lot = g.contract.units().lot;
+    let mut shell = catalog.clone();
+    let states = std::mem::take(&mut shell.structured_modes);
+    let mut addresses = ModeAddresses::new(shell, lot, capacity.max(states.len()));
+    for (index, state) in states.iter().enumerate() {
+        if addresses.intern(state)? != index {
+            return Err("release catalog repeats an execution state".into());
+        }
+    }
+    let base = addresses.modes.len();
+    let mut compiled = Vec::with_capacity(frontier.len());
+    for &address in frontier {
+        let state = states.get(address).ok_or("frontier address outside the catalog")?.clone();
+        let row = operator.compile_row(address, &state, |next| {
+            let id = addresses.intern(next)?;
+            Ok((id, addresses.modes[id].name.clone()))
+        })?;
+        let masses = operator.sweep_masses(&row.bindings.physical)?;
+        compiled.push((address, row, masses));
+    }
+    let mut appended = Vec::new();
+    for address in base..addresses.modes.len() {
+        let state = addresses.catalog.structured_modes[address].clone();
+        appended.push(operator.compile_frontier_row(address, &state)?);
+    }
+    Ok(FrontierExtension { compiled, appended, catalog: addresses.catalog })
+}
+
 /// Bounded store for a demand-driven consumer of the generated joint kernel.
 /// Visiting a row interns only its direct structural successors. Their
 /// kernels are compiled only when subsequently requested.
@@ -3934,16 +4286,16 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 request_headroom_axis: Some(g.request_axis()),
                 catalog: modes,
                 frontier: (expanded..mode_count).collect(),
-                other_events: others,
-                interventions,
+                other_events: others.into(),
+                interventions: interventions.into(),
                 schema: crate::joint::belief_qvi::JOINT_LAW_SCHEMA,
                 maximum_branches: joint.maximum_branches,
                 maximum_pending: joint.maximum_pending,
                 maximum_observations: joint.maximum_observations,
                 delivery: joint.delivery.clone(),
-                events: physical,
-                command_activations: activations,
-                local_execution,
+                events: physical.into(),
+                command_activations: activations.into(),
+                local_execution: local_execution.into(),
                 order_price_fields,
                 command_price_fields,
                 cache: Default::default(),
@@ -3996,6 +4348,11 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 seed,
                 minimum_review_seconds: g.minimum_review_seconds,
             },
+            recipe: Some(GenerationRecipe {
+                generator: g.clone(),
+                market: law.clone(),
+                calibration_version: calibration_version.into(),
+            }),
         }),
         execution: Some(Execution {
             maximum_slots: 2 * g.levels,
@@ -4084,7 +4441,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         }),
         edge_taper: vec![],
         action_support: Some(crate::joint::qvi_runtime::ActionSupportManifest {
-            maximum_order_lots: *g.order_lots.last().ok_or("no order sizes")?,
+            maximum_order_lots: g.maker_lots().copied().max().unwrap_or(0),
             kinds: if joint.reduce.is_some() {
                 vec![
                     "post".into(),
@@ -4103,7 +4460,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
     };
     program.risk_budgets = vec![RiskBudget {
         axis: g.loss_axis(),
-        terminal_loss: vec![vec![constant(0.0, d); h]; program.modes.len()],
+        terminal_loss: vec![terminal_loss(g); program.modes.len()],
         minimum: 0.0,
         maximum: g.loss_budget,
     }];
@@ -4120,6 +4477,12 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         program,
         fill_labels,
     })
+}
+/// The path-loss resource's terminal loss of a generated execution state:
+/// the generated contract charges no terminal path loss in any state, so
+/// every row (compiled at build or online) carries the same zero row.
+pub fn terminal_loss(g: &Generator) -> Vec<Affine> {
+    vec![constant(0.0, g.dimension()); g.hidden()]
 }
 /// An h × h matrix of affines with `f(i)` on the diagonal, 0 elsewhere.
 fn diagonal(h: usize, d: usize, f: impl Fn(usize) -> Affine) -> Vec<Vec<Affine>> {

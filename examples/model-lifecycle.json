@@ -4,7 +4,11 @@
    "seed_law": null,
    "path_risk": null,
    "terminal_target_receipts": {
-    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "provenance": {
+     "not_identified": {
+      "reason": "no own cancel or amend attempt on an already terminal order has been observed; rates are a stated prior"
+     }
+    },
     "cancel_rejection_rates_per_theta": [
      100.0,
      100.0,
@@ -17,7 +21,11 @@
     ]
    },
    "amend_cancellation": {
-    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "provenance": {
+     "not_identified": {
+      "reason": "no own post-only amendment has been observed; activation and receipt rates are a stated prior"
+     }
+    },
     "activation_rates_per_theta": [
      200.0,
      200.0,
@@ -39,7 +47,11 @@
    },
    "physical_hawkes": null,
    "delivery": {
-    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "provenance": {
+     "not_identified": {
+      "reason": "private notification phases are the Θ prior (no own-order evidence); the public rate is fitted from receive − exchange time at calibration"
+     }
+    },
     "private_echo_policy": "Reject",
     "physical_calibration_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "private_sizes": [
@@ -136,12 +148,6 @@
   "levels": 2,
   "maximum_commands": 4,
   "order_lots": [],
-  "post_offsets": [
-   0,
-   -1,
-   -2,
-   -3
-  ],
   "edge_points": 3,
   "memory_points": 3,
   "imbalance_levels": 5,
@@ -149,10 +155,6 @@
   "maximum_nodes": 50000000,
   "holdout_fraction": 0.3,
   "edge_sampling_seconds": 1.0,
-  "queue_ahead_lots": [
-   200,
-   400
-  ],
   "receipt_seconds": 0.01,
   "activation_seconds": 0.005,
   "depth_ahead_levels": 4,
@@ -239,6 +241,11 @@
     5
    ],
    "imbalance": []
+  },
+  "own_execution": {
+   "not_identified": {
+    "reason": "no own-order execution, markout or exit evidence has been fitted; receipt and activation delays, displacement and exit costs are a stated prior"
+   }
   }
  },
  "execution_latency_seconds": 0.005,

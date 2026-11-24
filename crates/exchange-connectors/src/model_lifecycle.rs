@@ -463,10 +463,37 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or("mandate depth_ahead_levels must be a positive level count")?;
+        // One level further than the depth in front, so the queue at an
+        // order's own level is measured for every distance cell 0..=D.
+        let cumulative = depth_ahead_lots(state, levels + 1)?;
+        let queue: Vec<i64> = std::iter::once(0)
+            .chain(cumulative.iter().copied())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1] - w[0]).max(0))
+            .collect();
         object.insert(
             "depth_ahead_lots".into(),
-            serde_json::to_value(depth_ahead_lots(state, levels)?).map_err(|e| e.to_string())?,
+            serde_json::to_value(&cumulative[..levels]).map_err(|e| e.to_string())?,
         );
+        object.insert(
+            "queue_level_lots".into(),
+            serde_json::to_value(queue).map_err(|e| e.to_string())?,
+        );
+        // The post price domain is every distance cell the measurement
+        // covers: the touch and each level behind it up to the measured
+        // depth (the last cell stands for every greater distance). A price
+        // beyond it would be valued with an unmeasured book.
+        if object.contains_key("post_offsets") {
+            return Err("lifecycle mandate must not give post_offsets: the post price domain is the measured book's distance cells".into());
+        }
+        let offsets: Vec<i64> = (0..=levels as i64).map(|k| -k).collect();
+        object.insert(
+            "post_offsets".into(),
+            serde_json::to_value(offsets).map_err(|e| e.to_string())?,
+        );
+    } else {
+        return Err("lifecycle mandate needs depth_ahead_levels: the book in front of and at an order's level is measured from the seed state".into());
     }
     object.insert(
         "contract".into(),
@@ -492,9 +519,68 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
             .as_ref()
             .ok_or("a capital-sized mandate needs the official mark")?
             .price_atoms;
-        crate::release_builder::resolve_sizing(&mut generator, mark)?;
+        // The account snapshot of the seed state: present only where an
+        // account is reconciled (Real). Public Shadow has none.
+        let account = state
+            .health
+            .as_ref()
+            .map(mm_core::joint::generated::AccountResources::of);
+        crate::release_builder::resolve_sizing(&mut generator, mark, account)?;
+    }
+    // A mandate without its own fitted reduce-only law gets the one the
+    // seed book implies (`reduce_from_book`, NotIdentified), so disposal of
+    // every supported inventory is valued from the market as it is.
+    let derive_reduce = generator
+        .joint
+        .as_ref()
+        .is_some_and(|joint| joint.reduce.is_none())
+        && generator.maximum_inventory_lots > 0;
+    if derive_reduce {
+        let cross = usize::try_from(generator.reduce_cross_ticks)
+            .map_err(|_| "reduce_cross_ticks must be nonnegative")?;
+        let [bids, asks] = side_levels(state, cross + 1)?;
+        let reduce = mm_core::joint::generated::reduce_from_book(&generator, [&bids, &asks])?;
+        if let Some(joint) = generator.joint.as_mut() {
+            joint.reduce = Some(reduce);
+        }
     }
     Ok(generator)
+}
+
+/// Displayed lots of the committed book at 0, 1, ..., `levels`−1 ticks
+/// behind each touch, bid side then ask side, rounded down to whole lots:
+/// what a crossing order can actually take there.
+fn side_levels(state: &State, levels: usize) -> Result<[Vec<i64>; 2]> {
+    let book = &state.book;
+    if book.invalid.is_some() {
+        return Err("book levels: the committed book is invalid".into());
+    }
+    let coverage = book
+        .coverage
+        .as_ref()
+        .ok_or("book levels: the book has no coverage bounds")?;
+    let units = state.config.contract.units();
+    let (tick, lot) = (units.tick, units.lot);
+    let best_bid = *book.bids.iter().next_back().ok_or("book levels: no bid")?.0;
+    let best_ask = *book.asks.iter().next().ok_or("book levels: no ask")?.0;
+    let mut bids = Vec::with_capacity(levels);
+    let mut asks = Vec::with_capacity(levels);
+    for k in 0..levels {
+        let reach = i64::try_from(k)
+            .ok()
+            .and_then(|k| k.checked_mul(tick))
+            .ok_or("book levels: level overflow")?;
+        let (bid, ask) = (best_bid - reach, best_ask + reach);
+        if bid <= coverage.bid_floor || ask >= coverage.ask_ceiling {
+            return Err(format!("book levels: coverage does not reach {k} ticks behind the touch"));
+        }
+        let lots = |volume: Option<&i64>| -> Result<i64> {
+            Ok(volume.copied().unwrap_or(0).max(0) / lot)
+        };
+        bids.push(lots(book.bids.get(&bid))?);
+        asks.push(lots(book.asks.get(&ask))?);
+    }
+    Ok([bids, asks])
 }
 
 /// Cumulative resting volume (lots) of the first 1..=`levels` price ticks of

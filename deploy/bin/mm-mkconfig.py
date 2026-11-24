@@ -337,8 +337,9 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
 
     The operator's policy file gives the model's structure and its declared
     priors. What the account's evaluation scope decides is never taken from
-    it: order sizes come from capital (`sizing`, never a lot table), the
-    inventory bound from the declared absolute quantity, the path-loss budget
+    it: order sizes come from the reconciled account (`sizing`, never a lot
+    table or a declared capital), the inventory ceiling from the declared
+    absolute quantity, the path-loss budget
     from the declared maximum loss, and the clock from the two explicit
     instants. A policy that fixes any of those, hand-enters the market volume
     in front of an order, supplies its own physical Hawkes law, or leaves out
@@ -353,8 +354,9 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
         raise Refused("lifecycle mandate must not give %s: they are derived from core.mandate and the explicit instants" % ", ".join(given))
     if m.get("order_lots") != []:
         raise Refused("lifecycle mandate order_lots must be []: quantities are derived from capital, never a fixed lot table")
-    if "depth_ahead_lots" in m or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1):
-        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots")
+    if ("depth_ahead_lots" in m or "queue_level_lots" in m or "queue_ahead_lots" in m or "post_offsets" in m
+            or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1)):
+        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots, queue_level_lots, queue_ahead_lots or post_offsets")
     if m.get("next_funding_ns") is not None:
         raise Refused("lifecycle mandate next_funding_ns must be null: the observed settlement time is used")
     joint = m.get("joint")
@@ -364,8 +366,8 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
         raise Refused("lifecycle mandate joint.physical_hawkes must be null: the law is fitted from the instance's own evidence")
     if joint.get("exit") is not None or not isinstance(joint.get("generated_exit"), dict):
         raise Refused("lifecycle mandate needs joint.generated_exit and a null joint.exit")
-    if joint.get("reduce") is None:
-        raise Refused("unidentified disposal: generated_exit reaches inventory but joint.reduce is null; provide an identified reduce-only IOC law, never synthetic fills")
+    # A null joint.reduce is derived by the model lifecycle from the seed
+    # book's displayed depth within reduce_cross_ticks (NotIdentified).
     hypotheses = m.get("hypotheses")
     if (not isinstance(hypotheses, list) or len(hypotheses) < 2
             or not any(h.get("intensity_standard_errors", 0) != 0 for h in hypotheses)):
@@ -385,8 +387,11 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     m = out["mandate"]
     m["time_origin_ns"] = origin_ns
     m["expires_ns"] = expires_ns
+    # Order sizes come from the account the seed state reconciled (the
+    # model build reads its equity and free margin); public Shadow has no
+    # account and values the venue's smallest legal order alone. Only the
+    # mandate's protected floor is taken from the operator.
     m["sizing"] = {
-        "capital_product_atoms": core_mandate["capital_product_atoms"],
         "protected_product_atoms": core_mandate["protected_product_atoms"],
     }
     m["maximum_inventory_lots"] = inventory

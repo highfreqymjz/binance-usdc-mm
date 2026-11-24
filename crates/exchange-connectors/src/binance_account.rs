@@ -332,8 +332,11 @@ pub(crate) fn account_mode(binding: &Binding, account_config_raw: &[u8]) -> Resu
     if account["canTrade"] != true {
         return Err("Binance account cannot trade".into());
     }
-    if account["dualSidePosition"] != false {
-        return Err("Binance hedge (dual-side) position mode unsupported".into());
+    let dual_side = match binding.contract.account_policy.position_mode {
+        mm_core::contracts::PositionMode::OneWay => false,
+    };
+    if account["dualSidePosition"] != dual_side {
+        return Err("account position mode differs from the account policy (one-way)".into());
     }
     if account["multiAssetsMargin"] != false {
         return Err("Binance multi-assets margin mode unsupported".into());
@@ -357,28 +360,29 @@ pub(crate) fn symbol_mode(binding: &Binding, symbol_config_raw: &[u8]) -> Result
     if rows.next().is_some() {
         return Err("duplicate symbol config".into());
     }
-    if row["marginType"] != "ISOLATED" {
-        return Err("bound symbol must use isolated margin".into());
+    // The account must be exactly as the account policy states; it sets
+    // the initial-margin rate every consumer derives. Re-read on every
+    // account-health grant, so an external change stops new risk at once.
+    // Nothing here (or anywhere) sends a request that changes the account.
+    let policy = &binding.contract.account_policy;
+    let margin = match policy.margin_mode {
+        mm_core::contracts::MarginMode::Isolated => "ISOLATED",
+    };
+    if row["marginType"] != margin {
+        return Err(format!("account policy requires {margin} margin on the bound symbol"));
     }
-    if row["isAutoAddMargin"] != false {
-        return Err("auto-add margin must be explicitly disabled".into());
+    if row["isAutoAddMargin"] != policy.auto_add_margin {
+        return Err("account auto-add margin differs from the account policy".into());
     }
-    // The account-selected leverage sets the actual initial-margin fraction.
-    // A conservative contract may reserve more than 1/leverage, but it must
-    // never reserve less. Re-read this on every account-health grant so an
-    // external leverage reduction cannot leave stale buying power usable.
     let leverage = row["leverage"]
         .as_u64()
         .filter(|value| *value > 0)
         .ok_or("missing or invalid symbol leverage")?;
-    if binding
-        .contract
-        .initial_margin_numerator
-        .checked_mul(i128::from(leverage))
-        .ok_or("initial margin/leverage comparison overflow")?
-        < binding.contract.initial_margin_denominator
-    {
-        return Err("contract initial margin understates account leverage requirement".into());
+    if leverage != u64::from(policy.leverage) {
+        return Err(format!(
+            "account leverage {leverage}x differs from the account policy {}x",
+            policy.leverage
+        ));
     }
     Ok(())
 }
