@@ -802,6 +802,14 @@ fn build_in_process(
             format!("model build process {ended}{sent}: {tail}")
         });
     }
+    // A finished build's stage record goes to the service log as well: its
+    // per-stage time and memory are the evidence for the host budget.
+    for line in String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("build-stage {"))
+    {
+        eprintln!("model build: {line}");
+    }
     sent?;
     let outcome: BuildOutcome = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("model build process answer: {e}"))?;

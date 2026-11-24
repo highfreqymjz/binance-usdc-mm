@@ -983,6 +983,11 @@ impl ModelRelease {
                 .find(|f| f.id == self.initial_flow)
                 .ok_or("release initial flow missing in a mode")?;
             let law = &self.artifact.joint.law;
+            // A frontier state receives nothing: the posterior is outside
+            // the materialized support before any receipt could arrive there.
+            if law.is_frontier(mode_index) {
+                continue;
+            }
             for (signature, label) in &self.batch_labels {
                 if joint_support::receipt_channel(
                     law,

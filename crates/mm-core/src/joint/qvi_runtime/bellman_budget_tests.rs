@@ -69,6 +69,7 @@ fn escaped_kernel_mass_changes_bellman_wealth_and_risk() -> Result<()> {
         truncated_axes: vec![],
     };
     let law = JointLaw {
+        frontier: vec![],
         maximum_sweep_jump_error: 1e-6,
         intensity_scales: vec![],
             sweep_masses: vec![],

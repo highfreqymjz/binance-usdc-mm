@@ -155,6 +155,7 @@ impl Fixture {
             schema: JOINT_LAW_SCHEMA,
             structural_event_references: false,
             catalog,
+            frontier: vec![],
             lot_atoms: LOT,
             maximum_branches,
             maximum_observations: 8,
