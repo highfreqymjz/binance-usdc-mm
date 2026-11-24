@@ -2028,6 +2028,20 @@ impl Artifact {
     /// so a journal replays it exactly. The catalog capacity is the
     /// generator's state budget; beyond it the extension is refused as a
     /// compute deadline.
+    /// The laws this artifact values with that real evidence has not
+    /// identified (`belief_qvi::LawProvenance::NotIdentified`): they value
+    /// in Shadow, and they block every risk-increasing action.
+    pub fn unidentified_laws(&self) -> Vec<String> {
+        match &self.joint.recipe {
+            Some(recipe) => recipe.generator.unidentified_laws(),
+            None => match &self.joint.law.delivery.provenance {
+                super::belief_qvi::LawProvenance::NotIdentified { reason } => {
+                    vec![format!("notification delivery: {reason}")]
+                }
+                super::belief_qvi::LawProvenance::Fitted { .. } => vec![],
+            },
+        }
+    }
     pub fn extend_frontier(&self, frontier: &[usize]) -> Result<Self> {
         use super::generated;
         let recipe = self
@@ -4380,7 +4394,15 @@ impl Artifact {
                     template.mode == information.mode && template.action_id == selected
                 })
         });
-        let action = if risk_increasing && !self.action_provenance_valid() {
+        let unidentified = if risk_increasing { self.unidentified_laws() } else { vec![] };
+        let action = if !unidentified.is_empty() {
+            ReadinessConclusion::Blocked {
+                reason: format!(
+                    "the release values with laws real evidence has not identified: {}",
+                    unidentified.join("; ")
+                ),
+            }
+        } else if risk_increasing && !self.action_provenance_valid() {
             ReadinessConclusion::Blocked {
                 reason:
                     "risk action lacks a validated execution domain and real own-order evidence"

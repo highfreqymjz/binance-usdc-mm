@@ -701,15 +701,14 @@ fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalTargetReceipts {
-    pub evidence_sha256: String,
+    pub provenance: crate::joint::belief_qvi::LawProvenance,
     pub cancel_rejection_rates_per_theta: Vec<f64>,
     pub amend_rejection_rates_per_theta: Vec<f64>,
 }
 impl TerminalTargetReceipts {
     fn validate(&self, hypotheses: usize) -> Result<()> {
-        if self.evidence_sha256.len() != 64
-            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || [
+        self.provenance.validate()?;
+        if [
                 &self.cancel_rejection_rates_per_theta,
                 &self.amend_rejection_rates_per_theta,
             ]
@@ -730,7 +729,7 @@ impl TerminalTargetReceipts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AmendCancellationGeneration {
-    pub evidence_sha256: String,
+    pub provenance: crate::joint::belief_qvi::LawProvenance,
     pub activation_rates_per_theta: Vec<f64>,
     pub receipt_label: String,
     pub arrival_policy: crate::joint::belief_qvi::CompletionArrivalPolicy,
@@ -738,9 +737,8 @@ pub struct AmendCancellationGeneration {
 }
 impl AmendCancellationGeneration {
     fn validate(&self, hypotheses: usize, phases: usize) -> Result<()> {
-        if self.evidence_sha256.len() != 64
-            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.receipt_label.is_empty()
+        self.provenance.validate()?;
+        if self.receipt_label.is_empty()
             || self.activation_rates_per_theta.len() != hypotheses
             || self
                 .activation_rates_per_theta
@@ -764,7 +762,7 @@ impl AmendCancellationGeneration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReduceGeneration {
-    pub evidence_sha256: String,
+    pub provenance: crate::joint::belief_qvi::LawProvenance,
     pub scopes: Vec<ReduceScope>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -794,10 +792,8 @@ pub struct ReduceOutcome {
 }
 impl ReduceGeneration {
     fn validate(&self, g: &Generator) -> Result<()> {
-        if self.evidence_sha256.len() != 64
-            || !self.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.scopes.is_empty()
-        {
+        self.provenance.validate()?;
+        if self.scopes.is_empty() {
             return Err("incomplete explicit IOC outcome evidence or delivery scope".into());
         }
         let phases = g
@@ -968,6 +964,14 @@ pub struct Generator {
     /// venue, and the post-fill mark displacement (bp, positive in the
     /// order's favour).
     pub queue_level_lots: Vec<i64>,
+    /// Provenance of the own-execution and exit economics: the command
+    /// delays (`receipt_seconds`, `activation_seconds`), the post-fill
+    /// displacement (`displacement_bp`), the exit costs (`exit_ticks`,
+    /// `failed_exit_probability`, `failed_exit_ticks`, `reduce_cross_ticks`)
+    /// and `maximum_level_share`. Public market data does not identify
+    /// them; own-order evidence does. Until fitted they are a stated prior.
+    #[serde(default = "own_execution_not_identified")]
+    pub own_execution: crate::joint::belief_qvi::LawProvenance,
     pub receipt_seconds: f64,
     pub activation_seconds: f64,
     /// Market volume (lots, nondecreasing) resting at the price levels
@@ -1125,6 +1129,38 @@ fn execution_coordinate(
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
+fn own_execution_not_identified() -> crate::joint::belief_qvi::LawProvenance {
+    crate::joint::belief_qvi::LawProvenance::NotIdentified {
+        reason: "no own-order execution, markout or exit evidence has been fitted".into(),
+    }
+}
+impl Generator {
+    /// The laws this generator values with that real evidence has not
+    /// identified, each with its stated reason.
+    pub fn unidentified_laws(&self) -> Vec<String> {
+        use crate::joint::belief_qvi::LawProvenance;
+        let mut out = Vec::new();
+        let mut note = |name: &str, provenance: &LawProvenance| {
+            if let LawProvenance::NotIdentified { reason } = provenance {
+                out.push(format!("{name}: {reason}"));
+            }
+        };
+        note("own execution and exit economics", &self.own_execution);
+        if let Some(joint) = &self.joint {
+            note("notification delivery", &joint.delivery.provenance);
+            if let Some(law) = &joint.terminal_target_receipts {
+                note("terminal-target rejection", &law.provenance);
+            }
+            if let Some(law) = &joint.amend_cancellation {
+                note("amend effect and cancellation", &law.provenance);
+            }
+            if let Some(law) = &joint.reduce {
+                note("reduce-only IOC outcomes", &law.provenance);
+            }
+        }
+        out
+    }
+}
 fn unit_multiplier() -> f64 {
     1.0
 }
@@ -1144,6 +1180,7 @@ impl Generator {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.own_execution.validate()?;
         let terminal_time =
             crate::joint::belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?;
         let mut ids = std::collections::BTreeSet::new();

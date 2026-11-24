@@ -1816,12 +1816,48 @@ pub enum CompletionArrivalPolicy {
     IndependentAfterExecution,
 }
 
+/// Where a law's numbers come from (docs/PARAMETER_PROVENANCE.md): a fit
+/// on real data, named by its evidence, or an explicit uncertainty that
+/// the available evidence does not identify. A NotIdentified law is used
+/// to value (its numbers are a stated prior domain), but it qualifies no
+/// risk-increasing action: the readiness certificate blocks new risk on
+/// a release that values with one (`Artifact::unidentified_laws`). A
+/// placeholder hash is neither and is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum LawProvenance {
+    Fitted { evidence_sha256: String },
+    NotIdentified { reason: String },
+}
+impl LawProvenance {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Fitted { evidence_sha256 } => {
+                if evidence_sha256.len() != 64
+                    || !evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    || evidence_sha256.bytes().all(|b| b == b'0')
+                {
+                    return Err("a fitted law must name its real evidence (a placeholder hash is not evidence)".into());
+                }
+            }
+            Self::NotIdentified { reason } => {
+                if reason.trim().is_empty() {
+                    return Err("a NotIdentified law must state why".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn identified(&self) -> bool {
+        matches!(self, Self::Fitted { .. })
+    }
+}
 /// Explicit phase transport. These parameters must be identified jointly with
 /// the physical-event law; no deadline or public-only fit implies this law.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationLaw {
-    pub evidence_sha256: String,
+    pub provenance: LawProvenance,
     /// Whether immutable same-order fields already received are ancillary
     /// echoes of a fresh private arrival. Never another independent hazard.
     pub private_echo_policy: PrivateEchoPolicy,
@@ -2630,12 +2666,7 @@ impl JointLaw {
             || self.maximum_branches == 0
             || self.maximum_pending == 0
             || self.maximum_observations == 0
-            || self.delivery.evidence_sha256.len() != 64
-            || !self
-                .delivery
-                .evidence_sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
+            || self.delivery.provenance.validate().is_err()
             || self.delivery.physical_calibration_sha256.len() != 64
             || !self
                 .delivery

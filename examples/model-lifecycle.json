@@ -4,7 +4,11 @@
    "seed_law": null,
    "path_risk": null,
    "terminal_target_receipts": {
-    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "provenance": {
+     "not_identified": {
+      "reason": "no own cancel or amend attempt on an already terminal order has been observed; rates are a stated prior"
+     }
+    },
     "cancel_rejection_rates_per_theta": [
      100.0,
      100.0,
@@ -17,7 +21,11 @@
     ]
    },
    "amend_cancellation": {
-    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "provenance": {
+     "not_identified": {
+      "reason": "no own post-only amendment has been observed; activation and receipt rates are a stated prior"
+     }
+    },
     "activation_rates_per_theta": [
      200.0,
      200.0,
@@ -39,7 +47,11 @@
    },
    "physical_hawkes": null,
    "delivery": {
-    "evidence_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "provenance": {
+     "not_identified": {
+      "reason": "private notification phases are the Θ prior (no own-order evidence); the public rate is fitted from receive − exchange time at calibration"
+     }
+    },
     "private_echo_policy": "Reject",
     "physical_calibration_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "private_sizes": [
@@ -235,6 +247,11 @@
     5
    ],
    "imbalance": []
+  },
+  "own_execution": {
+   "not_identified": {
+    "reason": "no own-order execution, markout or exit evidence has been fitted; receipt and activation delays, displacement and exit costs are a stated prior"
+   }
   }
  },
  "execution_latency_seconds": 0.005,

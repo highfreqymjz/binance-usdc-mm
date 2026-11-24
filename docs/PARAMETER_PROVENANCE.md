@@ -2,7 +2,7 @@
 
 依据：#mm-status 中 Jacky 2026-11-23 的「最终方案」，以及 2026-11-24 美东 08:51、09:06、10:33 的三篇审查。2026-11-24 起替代 `examples/research-20usdc` 研究配置（已删除）。
 
-规则：进入生产计算的每个数，只能有下面四种来源之一。
+规则：进入生产计算的每个数，只能有下面四种来源之一。律的来源写在 `LawProvenance` 里：`fitted`（带证据哈希，全零哈希被拒绝）或 `not_identified`（带原因）。只要发布用到未识别的律，就阻止一切新增风险的动作（`Artifact::unidentified_laws`），Shadow 照常估值。
 
 1. **交易所或账户事实**：合约规则、费率、余额、保证金、持仓、订单。
 2. **真实数据拟合**：带样本身份、留出检验和实际消费者。
@@ -19,11 +19,11 @@
 | `max_absolute_quantity_atoms`、`maximum_inventory_lots`（1） | 授权上限与账户可承担保证金的交集；决策时按实时保证金和在途敞口过滤 | 数量域 | 已实现：构建时取交集并覆盖种子库存；决策时由 Core 过滤 |
 | `order_lots`、`levels`（2）、`post_offsets`（0…−3）、`maximum_commands`（4） | 当前合法价格与数量域，按需生成的执行状态 | 动作域、执行状态生成 | 待实现：动态物理核与动作搜索 |
 | `queue_ahead_lots`（200/400）、`depth_ahead_lots` | 种子状态已提交盘口的实测：订单前方各价位累计量，以及订单所在价位的挂单量（按距离格，两侧平均）；θ 的 `queue_multiplier` 表示实际队列位置的不确定性 | 成交强度 | 已实现：声明值 `queue_ahead_lots` 删除，改为实测 `queue_level_lots`，生命周期拒绝手填；队列位置作为在线状态坐标尚未实现 |
-| `receipt_seconds`（10 ms）、`activation_seconds`（5 ms）、私有通知速率（100/s） | 自身命令的真实回执；没有时，以实测网络往返为下界的不确定性 | 命令生效与回执 | 待实现：NotIdentified 区间 |
+| `receipt_seconds`（10 ms）、`activation_seconds`（5 ms）、私有通知速率（100/s） | 自身命令的真实回执；没有时，以实测网络往返为下界的不确定性 | 命令生效与回执 | 已标注：`own_execution` 与 `delivery.provenance` 为 NotIdentified，阻止新增风险；θ 网格表示其不确定性；以实测往返为下界的区间待自身订单拟合 |
 | 公开通知速率（20/s） | 交易所时间与本地接收时间的联合统计（已有时钟偏差估计） | 公开投递律 | 已有估计路径，须替换声明值 |
-| `displacement_bp`（−0.5） | 自身成交的 Fill–Markout 联合分布 | 逆向选择 | NotIdentified 区间 |
+| `displacement_bp`（−0.5） | 自身成交的 Fill–Markout 联合分布 | 逆向选择 | 已标注 NotIdentified（`own_execution`），阻止新增风险 |
 | `exit_ticks`、`failed_exit_probability`、`failed_exit_ticks`、`reduce_cross_ticks`、Reduce 结果律（196/3/1 每秒，98%） | 实时盘口的可执行深度，加自身退出的真实统计 | 处置与带仓续值 | 待实现；`evidence_sha256` 全零的声明律删除 |
-| 终结目标与改单撤单速率（100/s、200/s） | 自身命令证据 | 命令竞态 | NotIdentified 区间 |
+| 终结目标与改单撤单速率（100/s、200/s） | 自身命令证据 | 命令竞态 | 已标注：`provenance: not_identified`，全零哈希的「已识别」声明一律拒绝 |
 | `maximum_level_share`（50%） | 真实市场冲击与风险约束 | 数量域 | 待实现 |
 | `minimum/maximum_review_seconds`（0.25/1 s） | 复核时刻作为优化变量；由信息有效期和计算时限确定搜索域 | QVI 动作 | 待实现 |
 | `drift_bound_ticks_per_second`（1） | 拟合的价格过程与有依据的模型域 | 边界误差 | 待实现 |
