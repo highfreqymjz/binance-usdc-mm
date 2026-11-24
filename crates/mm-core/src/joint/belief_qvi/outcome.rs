@@ -222,38 +222,108 @@ impl JointKernel<'_> {
             elapsed = next_elapsed;
             let end = if elapsed == duration { root.time + duration } else { root.time + elapsed };
             step_end_times.push(end);
-            let mut rows = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
-            let mut count = 0usize;
+            // The same uniformized physical row as the filter and first
+            // arrival (`Model::accumulate_joint_point_row`): per path group,
+            // sum_n Pois(n; Lambda dt) P^n, each jump advancing the order paths.
+            let mut starts = Vec::with_capacity(groups.len());
+            let mut uniform = 0.0_f64;
             for (path, branches) in groups {
                 let endpoint =
                     self.latent_continuous_endpoint(&known.with_branches(branches), flow, end, dt)?;
-                self.model.visit_joint_point_row(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    dt,
-                    end,
-                    false,
-                    |source, next| {
-                        if next.pending.len() > self.law.maximum_pending {
-                            return Err(qvi::COMPUTE_DEADLINE.into());
+                let (start, rate, escaped) =
+                    self.model.uniformization_start(self.law, &endpoint, flow, dt, false)?;
+                if escaped.upper > 0.0 {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                uniform = uniform.max(rate);
+                starts.push((path, start));
+            }
+            let index = step_end_times.len();
+            let mut rows = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
+            'restart: for _ in 0..16 {
+                rows.clear();
+                let mut count = 0usize;
+                let mut add = |rows: &mut BTreeMap<Vec<OrderPath>, JointBranchMeasure>,
+                               tag: Vec<OrderPath>,
+                               branch: JointBranch|
+                 -> Result<()> {
+                    let measure = rows
+                        .entry(tag)
+                        .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches));
+                    let before = measure.len();
+                    measure.insert(branch)?;
+                    count += measure.len() - before;
+                    if count > self.law.maximum_branches {
+                        return Err(qvi::COMPUTE_DEADLINE.into());
+                    }
+                    Ok(())
+                };
+                if uniform == 0.0 {
+                    for (path, start) in &starts {
+                        for branch in &start.branches {
+                            add(&mut rows, path.clone(), branch.clone())?;
                         }
-                        let mut tag = path.clone();
-                        for (p, o) in tag.iter_mut().zip(orders) {
-                            p.advance(self.law, &o.key, source, &next, step_end_times.len())?;
+                    }
+                    break 'restart;
+                }
+                let lambda_dt = positive_product(uniform, dt)?;
+                if lambda_dt > 700.0 {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
+                }
+                let mut current: Vec<(Vec<OrderPath>, JointPosterior)> = starts.clone();
+                let mut weight = (-lambda_dt).exp();
+                let mut cumulative = 0.0_f64;
+                let mut n = 0usize;
+                loop {
+                    for (path, posterior) in &current {
+                        for branch in &posterior.branches {
+                            let mut term = branch.clone();
+                            term.mass = positive_product(term.mass, weight)?;
+                            if term.mass > 0.0 {
+                                add(&mut rows, path.clone(), term)?;
+                            }
                         }
-                        let measure = rows
-                            .entry(tag)
-                            .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches));
-                        let before = measure.len();
-                        measure.insert(next)?;
-                        count += measure.len() - before;
-                        if count > self.law.maximum_branches {
-                            return Err(qvi::COMPUTE_DEADLINE.into());
+                    }
+                    cumulative += weight;
+                    if 1.0 - cumulative <= 1e-15 || current.is_empty() {
+                        break 'restart;
+                    }
+                    n += 1;
+                    if n > 4 * (lambda_dt.ceil() as usize) + 64 {
+                        return Err(qvi::COMPUTE_DEADLINE.into());
+                    }
+                    let mut next = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
+                    for (path, posterior) in &current {
+                        let visited = self.model.visit_joint_point_row_with(
+                            self.law, posterior, flow, 1.0 / uniform, dt, end, false,
+                            |source, branch| {
+                                if branch.pending.len() > self.law.maximum_pending {
+                                    return Err(qvi::COMPUTE_DEADLINE.into());
+                                }
+                                let mut tag = path.clone();
+                                for (p, o) in tag.iter_mut().zip(orders) {
+                                    p.advance(self.law, &o.key, source, &branch, index)?;
+                                }
+                                next.entry(tag)
+                                    .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches))
+                                    .insert(branch)
+                            },
+                        );
+                        match visited {
+                            Ok(()) => {}
+                            Err(reason) if reason == super::UNIFORMIZATION_BELOW_HAZARD => {
+                                uniform *= 2.0;
+                                continue 'restart;
+                            }
+                            Err(reason) => return Err(reason),
                         }
-                        Ok(())
-                    },
-                )?;
+                    }
+                    current = next
+                        .into_iter()
+                        .map(|(path, measure)| (path, known.with_branches(measure.into_belief())))
+                        .collect();
+                    weight *= lambda_dt / n as f64;
+                }
             }
             known.time = end;
             self.observation

@@ -1671,7 +1671,7 @@ impl JointKernel<'_> {
                     Ok(())
             };
             self.model.joint_hidden_jumps(
-                self.law, flow, &source, theta, 1.0, prior.time,
+                self.law, flow, &source, &source.state.coordinates, theta, 1.0, prior.time,
                 |next, _, rate, phase| add_edge(next, Interval::point(rate).mul(Interval::point(phase))?),
             )?;
             let mut arrival = [Interval::point(0.0); 3];
@@ -1723,7 +1723,7 @@ impl JointKernel<'_> {
                     continue;
                 }
                 if unobserved {
-                    self.model.immediate_mark_row(self.law, flow, &source, theta, mark, 1.0, |next, _| {
+                    self.model.immediate_mark_row(self.law, flow, &source, &source.state.coordinates, theta, mark, 1.0, |next, _| {
                         let rate = Interval::point(next.mass);
                         add_edge(next, rate)
                     })?;
