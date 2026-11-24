@@ -660,6 +660,54 @@ fn fit_own_markout(g: &mut Generator, own: &crate::action_evidence::Dataset) -> 
     Ok(())
 }
 
+/// The ordinary exit cost from real own disposal cycles: a cycle that began
+/// holding inventory with no open order and was closed by approved disposal
+/// decisions costs its marked-wealth change to flat, in ticks per lot held.
+/// Identified with at least two cycles and a finite standard error; the
+/// release takes the upper bound mean + z·se (never cheaper than the
+/// evidence) as `exit_ticks`, with the provenance naming it.
+fn fit_own_exit_cost(g: &mut Generator, own: &crate::action_evidence::Dataset) -> Result<()> {
+    let units = g.contract.units();
+    let tick_lot = g.contract.notional(units.tick, units.lot)? as f64;
+    if !(tick_lot > 0.0) {
+        return Ok(());
+    }
+    let samples: Vec<f64> = own
+        .settled_cycles
+        .iter()
+        .filter(|cycle| cycle.approved_disposal_decisions > 0 && !cycle.used_unbound_exit)
+        .filter_map(|cycle| {
+            let start = cycle.initial_exposure.as_ref()?;
+            let lots = (start.position_atoms.unsigned_abs() / units.lot.unsigned_abs()) as f64;
+            let change = cycle.observed_marked_wealth_change_atoms?;
+            (lots > 0.0 && start.open_orders.is_empty())
+                .then(|| -(change as f64) / (lots * tick_lot))
+        })
+        .collect();
+    if samples.len() < 2 {
+        return Ok(());
+    }
+    let n = samples.len() as f64;
+    let mean = samples.iter().sum::<f64>() / n;
+    let se = (samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+    let upper = mean + g.z * se;
+    if !(upper.is_finite() && se.is_finite()) {
+        return Ok(());
+    }
+    g.exit_ticks = upper.max(0.0);
+    g.exit_cost = mm_core::joint::belief_qvi::LawProvenance::Fitted {
+        evidence_sha256: mm_core::joint::controller::fingerprint(&(
+            "own-disposal-cost-v1",
+            &own.wal_sha256,
+            own.last_wal_sequence,
+            samples.len(),
+            mean,
+            se,
+        ))?,
+    };
+    Ok(())
+}
+
 /// States the decision solver may hold: (memory limit − resident memory)
 /// / 2 / bytes per state. The limit is the process's cgroup `memory.max`,
 /// or the host's MemTotal without one; None where neither can be read
@@ -878,6 +926,7 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     if let Some(own) = own_orders.as_ref() {
         fit_command_delays(&mut generator, own)?;
         fit_own_markout(&mut generator, own)?;
+        fit_own_exit_cost(&mut generator, own)?;
     }
     let plan = Plan {
         qualification: policy
