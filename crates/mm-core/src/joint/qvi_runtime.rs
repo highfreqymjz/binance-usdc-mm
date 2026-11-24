@@ -2042,6 +2042,93 @@ impl Artifact {
             },
         }
     }
+    /// The compiled rows an online artifact holds beyond the frontier.
+    pub fn compiled_rows(&self) -> usize {
+        self.model.modes.len() - self.joint.law.frontier.len()
+    }
+    /// The compute budget of compiled rows: the release's own materialized
+    /// state budget (`JointGeneration::materialized_states`), the number of
+    /// rows the build itself was sized to hold.
+    pub fn compiled_row_budget(&self) -> Option<usize> {
+        self.joint
+            .recipe
+            .as_ref()
+            .and_then(|recipe| recipe.generator.joint.as_ref())
+            .map(|joint| joint.materialized_states)
+    }
+    /// Return the compiled rows of `states` to frontier stubs: a cache
+    /// eviction. Their addresses and identities stay; no posterior mass may
+    /// be on them (the caller keeps every state the live posterior
+    /// occupies); `extend_frontier` recompiles the same rows from the recipe
+    /// when they are reached again. Deterministic in (artifact, states).
+    pub fn evict_rows(&self, states: &[usize]) -> Result<Self> {
+        use super::generated;
+        self.validate()?;
+        let recipe = self
+            .joint
+            .recipe
+            .as_ref()
+            .ok_or("artifact carries no generation recipe; its rows cannot be evicted")?;
+        let mut evicted = states.to_vec();
+        evicted.sort_unstable();
+        evicted.dedup();
+        let law = &self.joint.law;
+        if evicted.is_empty()
+            || evicted.iter().any(|&m| m >= law.catalog.len() || law.is_frontier(m))
+        {
+            return Err("eviction names a state that is not a compiled row".into());
+        }
+        let catalog = self
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.catalog.as_ref())
+            .ok_or("generated artifact lacks its execution catalog")?;
+        let stubs = generated::frontier_stubs(recipe, catalog, &evicted)?;
+        let (release_sha256, release_model_version) = self.identity()?;
+        let release_kernel_version = self.current_joint_kernel_version()?;
+        let gone = |mode: usize| evicted.binary_search(&mode).is_ok();
+        let mut data = self.data.clone();
+        let ArtifactData { joint, execution, model, lineage, .. } = &mut data;
+        let execution = execution.as_mut().ok_or("generated artifact lacks its execution")?;
+        let exit = joint.exit.as_mut().ok_or("generated artifact lacks its exit contract")?;
+        let law = &mut joint.law;
+        // Physical rows and their sweep masses stay aligned.
+        let (events, masses): (Vec<_>, Vec<_>) = law
+            .events
+            .iter()
+            .cloned()
+            .zip(law.sweep_masses.iter().copied())
+            .filter(|(event, _)| !gone(event.mode))
+            .unzip();
+        law.events = events.into();
+        law.sweep_masses = masses;
+        law.other_events.retain(|row| !gone(row.mode));
+        law.interventions.retain(|row| !gone(row.mode));
+        law.command_activations.retain(|row| !gone(row.mode));
+        law.local_execution.retain(|row| !gone(row.mode));
+        execution.templates.retain(|template| !gone(template.mode));
+        exit.rules.retain(|rule| !gone(rule.mode));
+        for (mode, stub) in stubs {
+            model.modes[mode] = stub.kernel.into();
+            law.order_price_fields[mode] = stub.bindings.order_price_fields;
+            law.command_price_fields[mode] = stub.bindings.command_price_fields;
+            execution.templates.extend(stub.bindings.templates);
+        }
+        law.frontier.extend(evicted.iter().copied());
+        law.frontier.sort_unstable();
+        law.frontier.dedup();
+        model.execution_hash = Some(controller::fingerprint(&*execution)?);
+        lineage.get_or_insert_with(|| ArtifactLineage {
+            release_sha256,
+            release_model_version,
+            release_kernel_version,
+            compiled: vec![],
+        });
+        let changed: std::collections::BTreeSet<usize> = evicted.iter().copied().collect();
+        let artifact = Self::with_data(data);
+        artifact.validate_extension(&changed)?;
+        Ok(artifact)
+    }
     pub fn extend_frontier(&self, frontier: &[usize]) -> Result<Self> {
         use super::generated;
         let recipe = self
@@ -2056,6 +2143,9 @@ impl Artifact {
             .ok_or("generation recipe lacks its joint contract")?
             .options
             .maximum_states;
+        // The extension validates only what it changes: the base must be
+        // valid as a whole (cached after the first check).
+        self.validate()?;
         let law = &self.joint.law;
         let mut requested = frontier.to_vec();
         requested.sort_unstable();
@@ -2137,8 +2227,14 @@ impl Artifact {
             compiled: vec![],
         });
         lineage.compiled.extend(&requested);
+        let first_appended = self.model.modes.len();
+        let changed: std::collections::BTreeSet<usize> = requested
+            .iter()
+            .copied()
+            .chain(first_appended..data.model.modes.len())
+            .collect();
         let artifact = Self::with_data(data);
-        artifact.validate()?;
+        artifact.validate_extension(&changed)?;
         Ok(artifact)
     }
     pub(crate) fn compile_disposal_continuation(&self) -> Result<Option<std::collections::BTreeMap<String, Interval>>> {
@@ -4618,6 +4714,37 @@ impl Artifact {
         self.validation_cache
             .get_or_init(|| self.validate_data())
             .clone()
+    }
+    /// The local invariants of an online extension of an artifact that
+    /// validated whole (`extend_frontier`): the rows of the `changed` modes
+    /// (model and law), their exit rules and baseline flow, the exit
+    /// contract and the execution identity. Every other part is unchanged
+    /// and was validated with the base; the verdict is cached as this
+    /// artifact's own.
+    fn validate_extension(&self, changed: &std::collections::BTreeSet<usize>) -> Result<()> {
+        let verdict = (|| -> Result<()> {
+            self.model.validate_modes(changed.iter().copied())?;
+            if self.binding.mode_signatures.len() != self.model.modes.len()
+                || self.joint.law.catalog.len() != self.model.modes.len()
+            {
+                return Err("extension: catalog, signatures and model disagree".into());
+            }
+            for &mode in changed {
+                if !self.model.modes[mode].flows.iter().any(|f| f.id == self.baseline_action) {
+                    return Err("extension: a compiled row lacks the released baseline flow".into());
+                }
+            }
+            self.joint.law.validate_extension(&self.model, changed)?;
+            self.validate_joint_exit_contract(&self.joint)?;
+            if self.model.execution_hash
+                != self.execution.as_ref().map(controller::fingerprint).transpose()?
+            {
+                return Err("extension: execution identity differs".into());
+            }
+            Ok(())
+        })();
+        let _ = self.validation_cache.set(verdict.clone());
+        verdict
     }
     fn validate_data(&self) -> Result<()> {
         self.model_time(self.expires_ns)?;

@@ -3988,6 +3988,28 @@ pub fn extend_frontier(
     Ok(FrontierExtension { compiled, appended, catalog: addresses.catalog })
 }
 
+/// Frontier stubs for `states` (addresses of `catalog`'s structured
+/// states) under a release's recipe: what an evicted row returns to. The
+/// state keeps its address and identity; its full row is recompiled by
+/// `extend_frontier` when it is reached again.
+pub fn frontier_stubs(
+    recipe: &GenerationRecipe,
+    catalog: &Catalog,
+    states: &[usize],
+) -> Result<Vec<(usize, GeneratedMode)>> {
+    let operator = GeneratedOperator::new(&recipe.generator, &recipe.market)?;
+    states
+        .iter()
+        .map(|&address| {
+            let state = catalog
+                .structured_modes
+                .get(address)
+                .ok_or("evicted address outside the catalog")?;
+            Ok((address, operator.compile_frontier_row(address, state)?))
+        })
+        .collect()
+}
+
 /// Bounded store for a demand-driven consumer of the generated joint kernel.
 /// Visiting a row interns only its direct structural successors. Their
 /// kernels are compiled only when subsequently requested.
