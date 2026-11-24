@@ -1935,10 +1935,7 @@ impl FiniteJointProof {
             // An exponential holding time has positive survival at every finite
             // settlement date. An absorbing embedded chain proves eventual exit
             // but cannot price that settlement without its cash-flow law.
-            // Legacy Binance USD-M releases also excluded funding at generation.
-            let has_funding_boundary = tail.first_unmodeled_funding_ns.is_some()
-                || policy.artifact.model.identity.venue.eq_ignore_ascii_case("binance");
-            if has_funding_boundary && state.branches.iter().any(|branch| {
+            if tail.first_unmodeled_funding_ns.is_some() && state.branches.iter().any(|branch| {
                 kernel.law.catalog[branch.state.mode].inventory_lots != 0
             }) {
                 return Ok(None);
@@ -2423,6 +2420,11 @@ impl Artifact {
             && self.model_deadline_ns(contract.dispose_until)? >= funding
         {
             return Err("finite disposal horizon reaches the first unmodeled funding settlement".into());
+        }
+        if self.model.identity.venue.eq_ignore_ascii_case("binance")
+            && contract.tail.as_ref().is_some_and(|tail| tail.first_unmodeled_funding_ns.is_none())
+        {
+            return Err("Binance exit tail lacks its first unmodeled funding settlement".into());
         }
         if contract.tail.as_ref().is_some_and(|tail| {
             tail.maximum_states == 0
