@@ -3864,6 +3864,12 @@ impl Model {
             .ok_or_else(|| "common joint flow absent in a physical branch".into())
     }
     fn joint_hazard(&self, law: &JointLaw, b: &JointBranch, flow: &str, i: usize) -> Result<f64> {
+        self.joint_hazard_at(law, b, flow, i, &b.state.coordinates)
+    }
+    /// The jump hazard of `b` with its intensity fields evaluated at
+    /// `rates_at` (the step-averaged coordinates, `Model::rate_coordinates`;
+    /// guards and resets stay at the state's own coordinates).
+    fn joint_hazard_at(&self, law: &JointLaw, b: &JointBranch, flow: &str, i: usize, rates_at: &[f64]) -> Result<f64> {
         // Mesh selection can pass a mixture; the row being bounded is the
         // one actually propagated at delta-i, not its mean diagnostic prefix.
         if b.theta
@@ -3873,7 +3879,7 @@ impl Model {
             .any(|(j, m)| j != i && *m > 0.0)
         {
             let point = self.joint_point(b, i, b.mass)?;
-            return self.joint_hazard(law, &point, flow, i);
+            return self.joint_hazard_at(law, &point, flow, i, rates_at);
         }
         let f = self.joint_flow(&b.state, flow)?;
         if f.scheduled.is_some() {
@@ -3882,7 +3888,7 @@ impl Model {
         let mut hazard = 0.0;
         for (j, v) in f.hidden_rates[i].iter().enumerate() {
             if i != j {
-                hazard += nonnegative_joint(v.at(&b.state.coordinates)?)?;
+                hazard += nonnegative_joint(v.at(rates_at)?)?;
             }
         }
         for mark in &f.observations {
@@ -3890,7 +3896,7 @@ impl Model {
                 continue;
             }
             for rate in &mark.kernel[i] {
-                hazard += nonnegative_joint(rate.at(&b.state.coordinates)?)?;
+                hazard += nonnegative_joint(rate.at(rates_at)?)?;
             }
         }
         for activation in law.activations_of(b.state.mode)
@@ -4663,6 +4669,38 @@ impl Model {
     /// Λ and the step is recomputed. The tail is cut where its mass is below
     /// the rounding of the measure's own sums (1e-15); on a bounded measure
     /// it is recorded as escaped mass.
+    /// The coordinates a step of length `step` that ends at `state` evaluates
+    /// its intensity fields at. On an axis the flow moves by pure exponential
+    /// decay (drift −β x, no diffusion, no common factor: the Hawkes memory),
+    /// the step-average of x over the step, x·(e^{βstep} − 1)/(β step),
+    /// since x(t) = x(end)·e^{β(end − t)}; intensity fields are affine in
+    /// the memory, so this evaluates the exact integrated Hawkes intensity
+    /// of the step. Every other axis keeps its endpoint value (the frozen-
+    /// coordinate splitting the adaptive step controls).
+    pub(super) fn rate_coordinates(&self, state: &State, flow: &str, step: f64) -> Result<Vec<f64>> {
+        let mut x = state.coordinates.clone();
+        if !(step.is_finite() && step > 0.0) {
+            return Ok(x);
+        }
+        let f = self.joint_flow(state, flow)?;
+        for (axis, value) in x.iter_mut().enumerate() {
+            let drift = &f.drift[axis];
+            let variance = &f.variance[axis];
+            let pure = drift.intercept == 0.0
+                && drift.nonlinear.is_empty()
+                && drift.coefficients.iter().enumerate().all(|(k, c)| k == axis || *c == 0.0)
+                && variance.intercept == 0.0
+                && variance.nonlinear.is_empty()
+                && variance.coefficients.iter().all(|c| *c == 0.0)
+                && f.factors.iter().all(|factor| factor.loadings[axis] == 0.0);
+            let beta = -drift.coefficients.get(axis).copied().unwrap_or(0.0);
+            if pure && beta > 0.0 && *value != 0.0 {
+                let z = beta * step;
+                *value *= z.exp_m1() / z;
+            }
+        }
+        Ok(x)
+    }
     /// The start of a uniformized step: per-θ atoms with the anonymous
     /// count law advanced over the whole step, the largest jump hazard among
     /// them (the first uniformization rate), and the mass the bounded
@@ -4685,7 +4723,8 @@ impl Model {
                 let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
                 let public_rate = law.delivery.hypotheses[i].public_rates[0];
                 source.advance_public_counts(public_rate, dt, observed_silence)?;
-                rate = rate.max(self.joint_hazard(law, &source, flow, i)?);
+                let rates_at = self.rate_coordinates(&source.state, flow, dt)?;
+                rate = rate.max(self.joint_hazard_at(law, &source, flow, i, &rates_at)?);
                 start.insert(source)?;
             }
         }
@@ -4750,7 +4789,7 @@ impl Model {
                 }
                 let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
                 let mut exceeded = false;
-                self.visit_joint_point_row_with(law, &current, flow, 1.0 / uniform, end, observed_silence, |_, next_branch| {
+                self.visit_joint_point_row_with(law, &current, flow, 1.0 / uniform, dt, end, observed_silence, |_, next_branch| {
                     if next_branch.pending.len() > law.maximum_pending {
                         return next.escape(qvi::cell_enclosure::Interval::point(next_branch.mass));
                     }
@@ -4805,7 +4844,7 @@ impl Model {
     /// refused with `UNIFORMIZATION_BELOW_HAZARD` (the caller raises Λ).
     #[allow(clippy::too_many_arguments)]
     fn visit_joint_point_row_with(
-        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, end: f64,
+        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, step: f64, end: f64,
         observed_silence: bool,
         mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
     ) -> Result<()> {
@@ -4816,11 +4855,12 @@ impl Model {
                     continue;
                 }
                 let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
+                let rates_at = self.rate_coordinates(&source.state, flow, step)?;
                 let mut emit =
                     |next: JointBranch, _: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
                         visit(&source, next)
                     };
-                let hazard = self.joint_hazard(law, &source, flow, i)?;
+                let hazard = self.joint_hazard_at(law, &source, flow, i, &rates_at)?;
                 let exit = positive_product(dt, hazard)?;
                 if exit > 1.0 {
                     return Err(UNIFORMIZATION_BELOW_HAZARD.into());
@@ -4834,7 +4874,7 @@ impl Model {
                     stay.mass = positive_product(stay.mass, remaining)?;
                     emit(stay, None)?;
                 }
-                self.joint_hidden_jumps(law, flow, &source, i, dt, end, |next, birth, _, _| {
+                self.joint_hidden_jumps(law, flow, &source, &rates_at, i, dt, end, |next, birth, _, _| {
                     emit(next, birth)
                 })?;
                 // No source coverage: emissions do not kill mass. Use the same
@@ -4875,7 +4915,7 @@ impl Model {
                     {
                         continue;
                     }
-                    self.immediate_mark_row(law, flow, &source, i, mark, dt, |next, _| {
+                    self.immediate_mark_row(law, flow, &source, &rates_at, i, mark, dt, |next, _| {
                         emit(next, None)
                     })?;
                 }
@@ -4892,6 +4932,7 @@ impl Model {
         law: &'l JointLaw,
         flow: &str,
         source: &JointBranch,
+        rates_at: &[f64],
         i: usize,
         dt: f64,
         end: f64,
@@ -4907,7 +4948,7 @@ impl Model {
             if i == j {
                 continue;
             }
-            let rate = nonnegative_joint(f.hidden_rates[i][j].at(&source.state.coordinates)?)?;
+            let rate = nonnegative_joint(f.hidden_rates[i][j].at(rates_at)?)?;
             if rate > 0.0 {
                 let wealth_delta = f.hidden_wealth[i][j].at(&source.state.coordinates)?;
                 let next = self.joint_hidden_switch(law, source, j,
@@ -4928,7 +4969,7 @@ impl Model {
                 .find(|m| m.label == binding.label)
                 .ok_or("physical mark missing")?;
             for j in 0..self.hidden_states {
-                let rate = nonnegative_joint(mark.kernel[i][j].at(&source.state.coordinates)?)?;
+                let rate = nonnegative_joint(mark.kernel[i][j].at(rates_at)?)?;
                 if rate > 0.0 {
                     for destination in self.joint_physical_path(
                         law,
@@ -5315,6 +5356,7 @@ impl Model {
         law: &JointLaw,
         flow: &str,
         source: &JointBranch,
+        rates_at: &[f64],
         i: usize,
         mark: &MarkedObservation,
         scale: f64,
@@ -5324,7 +5366,7 @@ impl Model {
             return Ok(());
         }
         for (j, field) in mark.kernel[i].iter().enumerate() {
-            let rate = nonnegative_joint(field.at(&source.state.coordinates)?)?;
+            let rate = nonnegative_joint(field.at(rates_at)?)?;
             if rate == 0.0 {
                 continue;
             }
@@ -5378,7 +5420,7 @@ impl Model {
                 if received.is_some_and(|(_, payload)| !matches_reset_payload(mark, payload)) {
                     continue;
                 }
-                self.immediate_mark_row(law, flow, &source, i, mark, 1.0, |next, delta| {
+                self.immediate_mark_row(law, flow, &source, &source.state.coordinates, i, mark, 1.0, |next, delta| {
                     emit(label, next, delta)
                 })?;
             }

@@ -295,7 +295,7 @@ impl JointKernel<'_> {
                     let mut next = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
                     for (path, posterior) in &current {
                         let visited = self.model.visit_joint_point_row_with(
-                            self.law, posterior, flow, 1.0 / uniform, end, false,
+                            self.law, posterior, flow, 1.0 / uniform, dt, end, false,
                             |source, branch| {
                                 if branch.pending.len() > self.law.maximum_pending {
                                     return Err(qvi::COMPUTE_DEADLINE.into());
