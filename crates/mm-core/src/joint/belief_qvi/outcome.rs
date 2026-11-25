@@ -244,7 +244,8 @@ impl JointKernel<'_> {
             let memo = super::SourceRowMemo::default();
             {
                 let mut count = 0usize;
-                let mut add = |rows: &mut BTreeMap<Vec<OrderPath>, JointBranchMeasure>,
+                let add = |rows: &mut BTreeMap<Vec<OrderPath>, JointBranchMeasure>,
+                               count: &mut usize,
                                tag: Vec<OrderPath>,
                                branch: JointBranch|
                  -> Result<()> {
@@ -253,8 +254,8 @@ impl JointKernel<'_> {
                         .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches));
                     let before = measure.len();
                     measure.insert(branch)?;
-                    count += measure.len() - before;
-                    if count > self.law.maximum_branches {
+                    *count += measure.len() - before;
+                    if *count > self.law.maximum_branches {
                         return Err(qvi::COMPUTE_DEADLINE.into());
                     }
                     Ok(())
@@ -262,7 +263,7 @@ impl JointKernel<'_> {
                 if uniform == 0.0 {
                     for (path, start) in &starts {
                         for branch in &start.branches {
-                            add(&mut rows, path.clone(), branch.clone())?;
+                            add(&mut rows, &mut count, path.clone(), branch.clone())?;
                         }
                     }
                 } else {
@@ -275,7 +276,7 @@ impl JointKernel<'_> {
                             let mut term = branch.clone();
                             term.mass = positive_product(term.mass, weight)?;
                             if term.mass > 0.0 {
-                                add(&mut rows, path.clone(), term)?;
+                                add(&mut rows, &mut count, path.clone(), term)?;
                             }
                         }
                     }
@@ -283,6 +284,7 @@ impl JointKernel<'_> {
                         break;
                     }
                     let mut next = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
+                    let mut next_count = 0;
                     for (path, posterior) in &current {
                         self.model.visit_joint_point_row_memo(
                             self.law, posterior, flow, uniform, end, false, &memo,
@@ -294,9 +296,7 @@ impl JointKernel<'_> {
                                 for (p, o) in tag.iter_mut().zip(orders) {
                                     p.advance(self.law, &o.key, source, &branch, index)?;
                                 }
-                                next.entry(tag)
-                                    .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches))
-                                    .insert(branch)
+                                add(&mut next, &mut next_count, tag, branch)
                             },
                         )?;
                     }
