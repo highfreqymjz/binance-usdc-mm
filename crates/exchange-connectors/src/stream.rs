@@ -161,7 +161,6 @@ impl AuthorityRecord {
             || self.raw_evidence_hash.as_ref().is_some_and(|hash| {
                 hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
-            || (self.endpoint == "/fapi/v1/time" && self.valid_until_ns.is_some())
             || (self.error.is_some() && self.valid_until_ns.is_some())
             || (self.error.is_none()
                 && (!self.request_dispatched
@@ -464,6 +463,16 @@ pub fn run_official(options: OfficialOptions) -> Result<()> {
             {
                 authority.error =
                     Some("official clock wall timestamps unavailable or backward".into());
+            }
+            // The clock proof is measured again every refresh cycle, like
+            // the rules, and holds for the same validity from the start of
+            // its request (the Real driver's `ClockCheck` bounds its proof
+            // the same way, by interval + admission + timeout). Without one,
+            // the engine has no valid server-clock conversion of T and every
+            // public Shadow valuation was refused (shadow-x, 2026-11-25).
+            if authority.error.is_none() && kind == "server_time" {
+                authority.valid_until_ns =
+                    options.policy.map(|p| p.expiry(started_ns)).transpose()?;
             }
             authority.validate(receive_ns)?;
             let record_kind = if authority.error.is_some() {
