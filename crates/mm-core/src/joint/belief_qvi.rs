@@ -6746,6 +6746,13 @@ impl JointMarkWealth {
 type QuantityCells =
     std::collections::BTreeMap<(String, i8), (usize, std::collections::BTreeSet<i64>)>;
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ArrivalMark {
+    Public(String, SweepQuantity),
+    Other(String),
+}
+type MarkedArrivals = std::collections::BTreeMap<ArrivalMark, Vec<JointBranch>>;
+
 /// Dynamic programming on the observable joint posterior. Hidden physical
 /// paths with the same observation are summed BEFORE the next maximization.
 pub struct JointKernel<'a> {
@@ -7187,15 +7194,16 @@ impl JointKernel<'_> {
         }
         Ok(duration)
     }
-    /// Partition the *observed* quantity axis at every live sweep boundary,
-    /// not by hidden row identity. Inside one cell the mark PMF is common:
-    /// for row I the conditional density is p(q)/M(I). Thus observing q
-    /// anywhere in the cell produces the same normalized branch weights.
-    /// The final cell integrates the unbounded tail without enumerating lots.
-    fn predictive_quantity_cells(&self, state: &JointPosterior) -> Result<QuantityCells> {
+    /// The observable partition must span all contributing hidden stages.
+    /// Within each cell the common mark PMF cancels on conditioning.
+    fn partition_arrivals(
+        &self,
+        absorbed: MarkedArrivals,
+    ) -> Result<std::collections::BTreeMap<String, Vec<JointBranch>>> {
         let mut cells = QuantityCells::default();
-        let mut register = |label: &str, sweep: Option<SweepQuantity>| -> Result<()> {
-            let Some(sweep) = sweep else { return Ok(()) };
+        for mark in absorbed.keys() {
+            qvi::check_decision_deadline()?;
+            let ArrivalMark::Public(label, sweep) = mark else { continue };
             let (channel, cuts) = cells
                 .entry((label.to_owned(), sweep.side))
                 .or_insert_with(|| (sweep.channel, std::collections::BTreeSet::new()));
@@ -7212,22 +7220,45 @@ impl JointKernel<'_> {
             if cuts.len().saturating_sub(1) > self.law.maximum_observations {
                 return Err(qvi::COMPUTE_DEADLINE.into());
             }
-            Ok(())
-        };
-        for branch in &state.branches {
-            for item in &branch.unnotified {
-                register(&item.label, item.sweep)?;
-            }
-            for pending in &branch.pending {
-                if !pending.public_received && !pending.public_lost {
-                    let event = self.law.resolve_event(&pending.event)?.1;
-                    if let Some(label) = &event.public_label {
-                        register(label, event.sweep)?;
+        }
+        let mut groups = std::collections::BTreeMap::<String, Vec<JointBranch>>::new();
+        for (mark, rows) in absorbed {
+            let (label, sweep) = match mark {
+                ArrivalMark::Other(label) => {
+                    groups.entry(label).or_default().extend(rows);
+                    if groups.len() > self.law.maximum_observations {
+                        return Err(qvi::COMPUTE_DEADLINE.into());
                     }
+                    continue;
+                }
+                ArrivalMark::Public(label, sweep) => (label, sweep),
+            };
+            let (_, cuts) = &cells[&(label.clone(), sweep.side)];
+            let mut bounds = cuts.range(sweep.lower..).copied().peekable();
+            while let Some(lo) = bounds.next() {
+                if sweep.upper.is_some_and(|hi| lo > hi) { break; }
+                let hi = bounds.peek().map(|b| *b - 1).or(sweep.upper);
+                let probability = sweep.conditional_mass(self.law, lo, hi)?;
+                if probability == 0.0 { continue; }
+                let key = serde_json::to_string(&("public-quantity", &label, sweep.side, lo, hi))
+                    .map_err(|e| e.to_string())?;
+                let group = groups.entry(key).or_default();
+                if lo == sweep.lower && hi == sweep.upper {
+                    group.extend(rows);
+                    break;
+                }
+                for row in &rows {
+                    qvi::check_decision_deadline()?;
+                    let mut branch = row.clone();
+                    branch.mass = positive_product(branch.mass, probability)?;
+                    group.push(branch);
                 }
             }
+            if groups.len() > self.law.maximum_observations {
+                return Err(qvi::COMPUTE_DEADLINE.into());
+            }
         }
-        Ok(cells)
+        Ok(groups)
     }
     /// Emission weights per second. The split step first races existing
     /// anonymous receipts, then propagates other channels conditional on no
@@ -7238,65 +7269,20 @@ impl JointKernel<'_> {
         flow: &str,
         step: Option<f64>,
         emitted: Emitted,
-    ) -> Result<Vec<(String, Vec<JointBranch>)>> {
+    ) -> Result<MarkedArrivals> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::Emissions);
-        let mut groups: std::collections::BTreeMap<String, Vec<JointBranch>> =
-            std::collections::BTreeMap::new();
-        let cells = self.predictive_quantity_cells(state)?;
+        let mut groups = MarkedArrivals::new();
         // Mixture atoms often share the same trial count. Build each positive
         // integration rule once for this emission, keeping its lifetime bounded
         // to this call and applying each atom's own capacity check.
         let mut arrival_rules = std::collections::BTreeMap::new();
-        let public = |groups: &mut std::collections::BTreeMap<String, Vec<JointBranch>>,
-                      label: &str,
-                      sweep: Option<SweepQuantity>,
-                      next: JointBranch|
-         -> Result<()> {
+        let public = |groups: &mut MarkedArrivals, label: &str, sweep: Option<SweepQuantity>, next: JointBranch| -> Result<()> {
             let sweep = sweep.ok_or("predicted public quantity lacks a physical mark law")?;
-            let (_, cuts) = cells
-                .get(&(label.to_owned(), sweep.side))
-                .ok_or("public quantity partition absent")?;
-            let key = |lo, hi| {
-                serde_json::to_string(&("public-quantity", label, sweep.side, lo, hi))
-                    .map_err(|e| e.to_string())
-            };
-            let mut bounds = cuts.range(sweep.lower..).copied().peekable();
-            // No competing boundary inside I: the quantity contributes no
-            // additional discrimination. Move the sole successor unchanged.
-            if bounds
-                .clone()
-                .nth(1)
-                .is_none_or(|b| sweep.upper.is_some_and(|hi| b > hi))
-            {
-                groups
-                    .entry(key(sweep.lower, sweep.upper)?)
-                    .or_default()
-                    .push(next);
-                if groups.len() > self.law.maximum_observations {
-                    return Err(qvi::COMPUTE_DEADLINE.into());
-                }
-                return Ok(());
-            }
-            while let Some(lo) = bounds.next() {
-                if sweep.upper.is_some_and(|hi| hi < lo) {
-                    break;
-                }
-                let hi = bounds.peek().map(|b| *b - 1).or(sweep.upper);
-                let prob = sweep.conditional_mass(self.law, lo, hi)?;
-                if prob == 0.0 {
-                    continue;
-                }
-                let mut row = next.clone();
-                row.mass = positive_product(row.mass, prob)?;
-                groups.entry(key(lo, hi)?).or_default().push(row);
-                if groups.len() > self.law.maximum_observations {
-                    return Err(qvi::COMPUTE_DEADLINE.into());
-                }
-            }
+            groups.entry(ArrivalMark::Public(label.to_owned(), sweep)).or_default().push(next);
             Ok(())
         };
         let emit_other = |branch: &JointBranch,
-                          groups: &mut std::collections::BTreeMap<String, Vec<JointBranch>>|
+                          groups: &mut MarkedArrivals|
          -> Result<()> {
             for (k, pending) in branch.pending.iter().enumerate() {
                 if !pending.public_received && !pending.public_lost {
@@ -7389,13 +7375,13 @@ impl JointKernel<'_> {
                         )?;
                     }
                     next.pending.retain(pending_notification_unresolved);
-                    groups.entry(key).or_default().push(next);
+                    groups.entry(ArrivalMark::Other(key)).or_default().push(next);
                 }
             }
             self.model
                 .immediate_emissions(self.law, branch, flow, None, |label, next, _| {
                     groups
-                        .entry(format!("other:{label}"))
+                        .entry(ArrivalMark::Other(format!("other:{label}")))
                         .or_default()
                         .push(next);
                     Ok(())
@@ -7529,7 +7515,7 @@ impl JointKernel<'_> {
             };
             emit_other(branch, &mut groups)?;
         }
-        Ok(groups.into_iter().collect())
+        Ok(groups)
     }
     /// Evaluate one explicitly selected policy action without constructing
     /// unrelated alternatives. This is used by fixed disposal g; ordinary
@@ -8292,8 +8278,7 @@ impl JointKernel<'_> {
                 // substep at its start (the PGF law); their arrivals are the
                 // mass that transform removes, placed by the same PGF.
                 let before = survival_mass;
-                let mut absorbed: std::collections::BTreeMap<String, Vec<JointBranch>> =
-                    std::collections::BTreeMap::new();
+                let mut absorbed = MarkedArrivals::new();
                 let mut measure = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
                 {
                     let mut sink = |current: &JointPosterior, weight: f64| -> Result<()> {
@@ -8342,6 +8327,7 @@ impl JointKernel<'_> {
                     }
                 }
                 let silent_mass = normalize_joint(&mut silent)?;
+                let mut absorbed = self.partition_arrivals(absorbed)?;
                 let absorbed_mass: f64 = absorbed.values().flatten().map(|b| b.mass).sum();
                 // Conservation is the check that every killed transition was
                 // absorbed: what is neither silent nor absorbed must be within
@@ -9111,7 +9097,7 @@ impl JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             "joint-complete-execution-support-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v52-substep-marked-arrivals",
+            "joint-source-theta-receipt-law-v53-shared-quantity-partition",
             "coupled-one-way-clock-envelope-v1",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
