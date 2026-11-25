@@ -7623,6 +7623,18 @@ impl JointKernel<'_> {
         flow: &str,
         review: f64,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
+        let dt = self.selected_review_duration(time, remaining, state, flow, review)?;
+        self.wait_action(state, flow, dt)
+    }
+
+    pub(super) fn selected_review_duration(
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        flow: &str,
+        review: f64,
+    ) -> Result<f64> {
         if time != state.time || !remaining.is_finite() || remaining <= 0.0 {
             return Err("joint review action clock mismatch".into());
         }
@@ -7648,9 +7660,9 @@ impl JointKernel<'_> {
         if state.time + dt <= state.time {
             return Err("joint control time underflow".into());
         }
-        self.wait_action(state, flow, dt)
+        Ok(dt)
     }
-    fn wait_action(
+    pub(super) fn wait_action(
         &self,
         state: &JointPosterior,
         flow: &str,

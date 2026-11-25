@@ -220,13 +220,13 @@ impl<'a> WindowPolicy<'a> {
             root && !state.known_commands.iter().any(|old| &old.identity == identity)
         }, |_| {})?;
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
-        let key = crate::joint::shared::Interner::key(&(time.to_bits(), remaining.to_bits(),
-            review.to_bits(), held, &next))?;
+        let duration = kernel.selected_review_duration(time, remaining, &next, held, review)?;
+        let key = crate::joint::shared::Interner::key(&(duration.to_bits(), held, &next))?;
         let cached = self.continuation_budget.borrow().reviews.get(&key).cloned();
         let mut row = if let Some(row) = cached {
             row
         } else {
-            let row = kernel.selected_review(time, remaining, &next, held, review)?;
+            let row = kernel.wait_action(&next, held, duration)?;
             let mut budget = self.continuation_budget.borrow_mut();
             if budget.reviews.len() < self.window.options.maximum_actions {
                 budget.reviews.insert(key, row.clone());
