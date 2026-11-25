@@ -360,6 +360,25 @@ enum Mode {
         #[arg(long)]
         note: String,
     },
+    /// Offline and read-only: replay one recorded Shadow decision at its
+    /// input cut of a real Core WAL and print where its wall time went, by
+    /// stage (`qvi::profile::Stage`). `--config` is the instance's own
+    /// config (its lifecycle mandate's support and market age), `--now-ns`
+    /// the decision record's `evaluated_ns`. No deadline is applied, so the
+    /// whole cost of every stage is measured.
+    #[cfg(feature = "offline-tools")]
+    ReplayDecision {
+        #[arg(long)]
+        core_wal: PathBuf,
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        chain_hash: String,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        now_ns: u64,
+    },
     /// Offline and read-only: verify a core WAL's hash chain and every
     /// checkpoint beside it, and print a JSON report. Exits non-zero when the
     /// state cannot be rebuilt or two rebuilds disagree.
@@ -528,6 +547,7 @@ fn offline_command(command: &Mode) -> bool {
             | Mode::ForecastOrderAction { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
+            | Mode::ReplayDecision { .. }
             | Mode::WalCheckpoint { .. }
             | Mode::EvidenceReport { .. }
             | Mode::LearningReport { .. }
@@ -1413,6 +1433,64 @@ fn run_cli(cli: Cli) -> Result<()> {
                 note,
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::ReplayDecision { core_wal, sequence, chain_hash, config, now_ns } => {
+            let hash = mm_core::journal::parse_hex(chain_hash).ok_or("invalid Core chain hash")?;
+            let started = std::time::Instant::now();
+            let mut state = mm_core::engine::Engine::inspect_history_through(
+                core_wal, cli.maximum_bytes, *sequence, hash, |_, _, _, _| Ok(()),
+            )?;
+            let replayed_ns = started.elapsed().as_nanos() as u64;
+            let config: serde_json::Value = serde_json::from_slice(&read_bounded(config, cli.maximum_bytes)?)
+                .map_err(|e| e.to_string())?;
+            let mandate = &config["model_lifecycle"]["mandate"];
+            let support: mm_core::contracts::SupportDomain = serde_json::from_value(mandate["support"].clone())
+                .map_err(|e| format!("instance config support: {e}"))?;
+            let maximum_market_age_ns = mandate["maximum_market_age_ns"].as_u64()
+                .ok_or("instance config lacks maximum_market_age_ns")?;
+            let artifact = state.continuous.clone().ok_or("no installed model at the cut")?;
+            let received = mm_core::contracts::delivered(
+                &state, artifact.time_origin_ns, *now_ns, &support, maximum_market_age_ns,
+            )?;
+            mm_core::joint::qvi::profile::reset();
+            mm_core::joint::qvi::profile::reset_stages();
+            let filter_started = std::time::Instant::now();
+            // As the session does: the silence up to the decision first.
+            if state.continuous_time.is_some_and(|last| last < received.time) {
+                let flow_id = artifact.evidence_flow(&state, "wait");
+                let coverage_complete = state.system_health.as_ref().is_some_and(|health| {
+                    health.book.is_healthy(*now_ns) && health.trade.is_healthy(*now_ns)
+                });
+                state.apply_joint_evidence(&mm_core::input::JointFrame {
+                    observation: mm_core::joint::belief_qvi::JointObservation::NoMessage {
+                        receive_ns: *now_ns,
+                        coverage_complete,
+                    },
+                    flow_id,
+                    support: support.clone(),
+                    maximum_market_age_ns,
+                }, *now_ns)?;
+            }
+            let filter_ns = filter_started.elapsed().as_nanos() as u64;
+            let decision_started = std::time::Instant::now();
+            let artifact = state.continuous.clone().ok_or("no installed model after the filter")?;
+            let proposal = artifact.propose_observation(&state, &received, *now_ns);
+            let decision_ns = decision_started.elapsed().as_nanos() as u64;
+            let report = serde_json::json!({
+                "replay_ns": replayed_ns,
+                "silence_filter_ns": filter_ns,
+                "decision_ns": decision_ns,
+                "outcome": if proposal.is_ok() { "proposal" } else { "refused" },
+                "reason": proposal.as_ref().err(),
+                "work": mm_core::joint::qvi::profile::take(),
+                "stages": mm_core::joint::qvi::profile::take_stages(),
+                "posterior_branches": state.continuous_joint.as_ref().map(|p| p.branches.len()),
+                "compiled_rows": artifact.compiled_rows(),
+                "frontier_rows": artifact.joint.law.frontier.len(),
+            });
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            Ok(())
         }
         #[cfg(feature = "offline-tools")]
         Mode::WalVerify { wal, full_replay } => {

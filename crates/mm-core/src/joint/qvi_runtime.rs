@@ -2063,6 +2063,7 @@ impl Artifact {
     /// occupies); `extend_frontier` recompiles the same rows from the recipe
     /// when they are reached again. Deterministic in (artifact, states).
     pub fn evict_rows(&self, states: &[usize]) -> Result<Self> {
+        let _timer = super::qvi::profile::stage(super::qvi::profile::Stage::RowEviction);
         use super::generated;
         self.validate()?;
         let recipe = self
@@ -2131,6 +2132,7 @@ impl Artifact {
         Ok(artifact)
     }
     pub fn extend_frontier(&self, frontier: &[usize]) -> Result<Self> {
+        let _timer = super::qvi::profile::stage(super::qvi::profile::Stage::FrontierExtension);
         use super::generated;
         let recipe = self
             .joint
@@ -3280,6 +3282,7 @@ impl Artifact {
         known_mode: usize,
         observed: &[(usize, f64)],
     ) -> Result<super::belief_qvi::JointTransition> {
+        let _timer = super::qvi::profile::stage(super::qvi::profile::Stage::FilterStep);
         let runtime = &self.joint;
         let record = state.continuous_likelihood.as_ref();
         // A support-odds ledger is not a posterior: it cannot reconstruct
@@ -4377,6 +4380,7 @@ impl Artifact {
         now_ns: u64,
         observation_only: bool,
     ) -> Result<ReadinessCertificate> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::Readiness);
         let risk_increasing = Self::adds_risk(plan);
         let selected = match &decision.choice {
             qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => physical_action_id(id)?,

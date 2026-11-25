@@ -175,6 +175,7 @@ impl JointKernel<'_> {
         horizon_ns: u64,
         price_atoms_per_tick: i64,
     ) -> Result<BundleOutcome> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::Forecast);
         self.validate_state(root.time, root)?;
         let tick = price_atoms_per_tick;
         if tick <= 0 || horizon_ns == 0 {

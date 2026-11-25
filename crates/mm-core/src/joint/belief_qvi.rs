@@ -4746,6 +4746,7 @@ impl Model {
         tail: f64,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::PointRows);
         // The Poisson series is cut where its tail is below the release's
         // numerical tolerance (`Propagation::tolerance`); the cut mass is
         // escaped on a bounded measure, in the step's error account.
@@ -4794,6 +4795,7 @@ impl Model {
                     }
                 }
                 cumulative += weight;
+                qvi::profile::tally(qvi::profile::Stage::UniformTerm);
                 if 1.0 - cumulative <= tail_bound || current.branches.is_empty() {
                     break;
                 }
@@ -4817,6 +4819,7 @@ impl Model {
                     }
                 })?;
                 if exceeded {
+                    qvi::profile::tally(qvi::profile::Stage::UniformRestart);
                     uniform *= 2.0;
                     continue 'restart;
                 }
@@ -4862,6 +4865,7 @@ impl Model {
         observed_silence: bool,
         mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
     ) -> Result<()> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::PointRowVisit);
         for branch in &prior.branches {
             let f = self.joint_flow(&branch.state, flow)?;
             for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
@@ -6955,6 +6959,7 @@ impl JointKernel<'_> {
         flow: &str,
         step: Option<f64>,
     ) -> Result<Vec<(String, Vec<JointBranch>)>> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::Emissions);
         let mut groups: std::collections::BTreeMap<String, Vec<JointBranch>> =
             std::collections::BTreeMap::new();
         let cells = self.predictive_quantity_cells(state)?;
@@ -7881,6 +7886,7 @@ impl JointKernel<'_> {
         escaped_mass: &mut f64,
         mesh: &[f64],
     ) -> Result<Vec<(String, JointPosterior)>> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::FirstArrival);
         if !dt.is_finite()
             || dt <= 0.0
             || !self.propagation.maximum_step.is_finite()

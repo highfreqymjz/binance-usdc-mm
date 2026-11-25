@@ -300,6 +300,7 @@ impl JointBranchMeasure {
     }
 
     pub(super) fn insert(&mut self, mut branch: JointBranch) -> Result<()> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::MeasureInsert);
         if !branch.mass.is_finite() || branch.mass < 0.0 {
             return Err("invalid joint branch mass".into());
         }

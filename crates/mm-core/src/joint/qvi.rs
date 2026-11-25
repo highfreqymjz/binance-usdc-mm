@@ -288,6 +288,7 @@ pub fn solve_sparse<M: SparseInformationModel>(
     initial: &M::State,
     options: &SparseOptions,
 ) -> Result<SparseSolution<M::State>> {
+    let _timer = profile::stage(profile::Stage::BellmanSolve);
     if !start.is_finite()
         || !options.end.is_finite()
         || start > options.end

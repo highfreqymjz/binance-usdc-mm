@@ -243,6 +243,7 @@ impl<'a> WindowPolicy<'a> {
     }
 
     fn paired_menu(&self, state: &JointPosterior, remaining: f64, root: bool) -> Result<Vec<String>> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::ActionMenu);
         let kernel = self.kernel();
         let mut menu = Vec::new();
         if root {
