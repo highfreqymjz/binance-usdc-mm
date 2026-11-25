@@ -4704,21 +4704,16 @@ impl Model {
     /// Λ and the step is recomputed. The tail is cut where its mass is below
     /// the rounding of the measure's own sums (1e-15); on a bounded measure
     /// it is recorded as escaped mass.
-    /// The coordinates a step of length `step` that ends at `state` evaluates
-    /// its intensity fields at. On an axis the flow moves by pure exponential
-    /// decay (drift −β x, no diffusion, no common factor: the Hawkes memory),
-    /// the step-average of x over the step, x·(e^{βstep} − 1)/(β step),
-    /// since x(t) = x(end)·e^{β(end − t)}; intensity fields are affine in
-    /// the memory, so this evaluates the exact integrated Hawkes intensity
-    /// of the step. Every other axis keeps its endpoint value (the frozen-
-    /// coordinate splitting the adaptive step controls).
-    pub(super) fn rate_coordinates(&self, state: &State, flow: &str, step: f64) -> Result<Vec<f64>> {
-        let mut x = state.coordinates.clone();
-        if !(step.is_finite() && step > 0.0) {
-            return Ok(x);
-        }
+    /// The largest step over which every pure exponential-decay axis of
+    /// `state`'s flow (the Hawkes memory: drift −β x, no diffusion, no common
+    /// factor) decays by at most e^{-1/2}: at most one half of its e-folding
+    /// time 1/β, the same one-half rule as the hazard bound. The point row
+    /// evaluates intensities at the step's endpoint; this keeps the memory's
+    /// move inside a step small. Infinite with no such axis.
+    pub(super) fn decay_step_bound(&self, state: &State, flow: &str) -> Result<f64> {
         let f = self.joint_flow(state, flow)?;
-        for (axis, value) in x.iter_mut().enumerate() {
+        let mut bound = f64::INFINITY;
+        for (axis, value) in state.coordinates.iter().enumerate() {
             let drift = &f.drift[axis];
             let variance = &f.variance[axis];
             let pure = drift.intercept == 0.0
@@ -4730,11 +4725,10 @@ impl Model {
                 && f.factors.iter().all(|factor| factor.loadings[axis] == 0.0);
             let beta = -drift.coefficients.get(axis).copied().unwrap_or(0.0);
             if pure && beta > 0.0 && *value != 0.0 {
-                let z = beta * step;
-                *value *= z.exp_m1() / z;
+                bound = bound.min(0.5 / beta);
             }
         }
-        Ok(x)
+        Ok(bound)
     }
     /// The start of a uniformized step: per-θ atoms with the anonymous
     /// count law advanced over the whole step, the largest jump hazard among
@@ -4758,8 +4752,7 @@ impl Model {
                 let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
                 let public_rate = law.delivery.hypotheses[i].public_rates[0];
                 source.advance_public_counts(public_rate, dt, observed_silence)?;
-                let rates_at = self.rate_coordinates(&source.state, flow, dt)?;
-                rate = rate.max(self.joint_hazard_at(law, &source, flow, i, &rates_at)?);
+                rate = rate.max(self.joint_hazard(law, &source, flow, i)?);
                 start.insert(source)?;
             }
         }
@@ -4890,7 +4883,11 @@ impl Model {
                     continue;
                 }
                 let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
-                let rates_at = self.rate_coordinates(&source.state, flow, step)?;
+                // Rates at the state's own coordinates, the ones its
+                // emissions and successors use: the step bound keeps the
+                // memory's decay inside one step small (`decay_step_bound`).
+                let _ = step;
+                let rates_at = source.state.coordinates.clone();
                 let mut emit =
                     |next: JointBranch, _: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
                         visit(&source, next)
@@ -7768,6 +7765,9 @@ impl JointKernel<'_> {
         let mut step = self.propagation.maximum_step;
         if hazard > 0.0 {
             step = step.min(0.5 / hazard);
+        }
+        for branch in state.branches.iter().filter(|b| b.mass > 0.0) {
+            step = step.min(self.model.decay_step_bound(&branch.state, flow)?);
         }
         Ok(step.min(self.diffusion_step_bound(state, flow)?))
     }
