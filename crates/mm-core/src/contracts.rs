@@ -203,6 +203,29 @@ impl Contract {
             .and_then(|n| n.checked_mul(self.notional_multiplier().ok()?))
             .ok_or_else(|| "notional overflow".into())
     }
+    /// Bound fees even if every remaining quantity atom executes separately.
+    /// Round each atom at the venue fee precision, then convert the total
+    /// upward to account money atoms. A rebate cannot fund an open order.
+    pub(crate) fn execution_fee_reserve(
+        &self, price: i64, quantity: i64, taker: bool, now_ns: u64,
+    ) -> Result<i128> {
+        let fees = self.fee_schedule.as_ref()
+            .filter(|fees| fees.usable_at(now_ns / 1_000_000))
+            .ok_or("missing eligible execution fee schedule")?;
+        let rate = if taker { fees.taker_fee_millibp } else { fees.maker_fee_millibp };
+        if rate <= 0 || quantity == 0 {
+            return Ok(0);
+        }
+        if quantity < 0 {
+            return Err("negative outstanding fee quantity".into());
+        }
+        let finer = 10_i128.pow(u32::from(fees.rounding_scale.saturating_sub(self.money_decimals)));
+        let coarser = 10_i128.pow(u32::from(self.money_decimals.saturating_sub(fees.rounding_scale)));
+        let fee_units = ratio_ceil(self.notional(price, 1)?,
+            i128::from(rate) * finer, FEE_RATE_DENOMINATOR * coarser)?;
+        let total = fee_units.checked_mul(i128::from(quantity)).ok_or("execution fee overflow")?;
+        ratio_ceil(total, coarser, finer)
+    }
     pub fn required_margin(&self, notional: i128) -> Result<i128> {
         let (numerator, denominator) = self.initial_margin_rate();
         let initial = ratio_ceil(notional, numerator, denominator)?;

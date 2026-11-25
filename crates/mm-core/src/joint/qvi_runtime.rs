@@ -3770,6 +3770,8 @@ impl Artifact {
                 hi.ok_or("direct-Post exposure overflow")?,
             )?;
             let contract = &state.config.contract;
+            let mut margin = *margin;
+            margin.reserve_fee(contract.execution_fee_reserve(price, quantity, false, now_ns)?)?;
             margin.check(contract, price.max(*worst_price), reachable)
         };
         // Amend specifies total size. The smallest valid lot-aligned total

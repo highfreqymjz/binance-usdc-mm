@@ -127,6 +127,7 @@ pub struct AccountHealth {
 /// would release. So every reachable quantity beyond the held one must have
 /// its whole requirement covered by free margin, and the requirement of the
 /// whole reachable quantity must stay within equity.
+#[derive(Clone, Copy)]
 pub(crate) struct AccountMargin {
     equity: i128,
     free_margin: i128,
@@ -142,6 +143,12 @@ impl AccountMargin {
             free_margin: health.free_margin.min(eligible),
             held_atoms: held_atoms.saturating_abs(),
         }
+    }
+
+    pub(crate) fn reserve_fee(&mut self, fee: i128) -> Result<()> {
+        self.equity = self.equity.checked_sub(fee).ok_or("fee reserve equity overflow")?;
+        self.free_margin = self.free_margin.checked_sub(fee).ok_or("fee reserve margin overflow")?;
+        Ok(())
     }
 
     /// `reachable_atoms`: the largest absolute position any execution
@@ -2100,6 +2107,28 @@ impl State {
         Ok((low, high))
     }
 
+    fn funded_margin(&self, health: &AccountHealth, now: u64) -> Result<AccountMargin> {
+        let contract = &self.config.contract;
+        let mut margin = AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
+        for (&id, managed) in self.orders.iter().filter(|(_, o)| !o.order.terminal) {
+            // Passive fills take their resting price. A sell IOC may execute
+            // above its limit, and a market order has no limit on either side.
+            let price = if managed.reduce_only {
+                match self.commands.get(&id).map(|intent| &intent.command.action) {
+                    Some(Action::Reduce { side: 1, limit: Some(_), .. }) => managed.price,
+                    _ => contract.limits.max_price,
+                }
+            } else {
+                managed.price
+            };
+            let fee = contract.execution_fee_reserve(
+                price, managed.order.remaining_bound(), managed.reduce_only, now,
+            )?;
+            margin.reserve_fee(fee)?;
+        }
+        Ok(margin)
+    }
+
     /// Marked account resources and the most expensive existing open price.
     /// Public Shadow has no private snapshot and uses its public scope.
     pub(crate) fn direct_post_margin(&self, now: u64) -> Result<Option<(AccountMargin, i64)>> {
@@ -2107,7 +2136,7 @@ impl State {
             return Ok(None);
         }
         let health = self.marked(self.reconciled(now)?)?;
-        let margin = AccountMargin::at_position(&health, self.ledger.position, &self.config.mandate);
+        let margin = self.funded_margin(&health, now)?;
         let worst_price = self.orders.values()
             .filter(|order| !order.order.terminal)
             .map(|order| order.price)
@@ -2130,7 +2159,7 @@ impl State {
                 .checked_abs()
                 .ok_or("position overflow")?,
         )?;
-        AccountMargin::at_position(&h, self.ledger.position, &self.config.mandate)
+        self.funded_margin(&h, now)?
             .check(&self.config.contract, price, quantity)?;
         let (own, needed) = self.position_margin(&h, position_notional)?;
         if own < needed {
