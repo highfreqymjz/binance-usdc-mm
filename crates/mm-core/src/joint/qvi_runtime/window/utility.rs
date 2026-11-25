@@ -12,31 +12,13 @@ impl Capital<'_> {
         self.utility.expected(self.equity, state, self.decimals)
     }
 
-    /// Frozen local Gaussian mark approximation used only for policy
-    /// improvement. Limit the fitted horizon to the released market window.
     fn inventory_value(
         &self,
         policy: &WindowPolicy<'_>,
         state: &JointPosterior,
     ) -> Result<Interval> {
-        let (Some(recipe), Some(mark)) = (&policy.runtime.recipe, &policy.runtime.mark_wealth)
-        else {
-            return self.value(state);
-        };
-        let horizon = (policy.business_end() - state.time).clamp(0.0, policy.window.seconds);
-        let variance = recipe.market.mark_variance * horizon;
-        if variance < 0.0 || !variance.is_finite() {
-            return Err(qvi::OUTSIDE_SUPPORT.into());
-        }
         policy.kernel().validate_state(state.time, state)?;
-        let tick_lot = mark.tick_lot_value * 10_f64.powi(i32::from(self.decimals));
-        let coefficient =
-            0.5 * self.utility.eta * variance / self.utility.reference_equity_product_atoms as f64;
-        self.utility
-            .expected_with_inventory(self.equity, state, self.decimals, |branch| {
-                let q = branch.inventory_lots(&policy.runtime.law)?;
-                Ok(-coefficient * (q as f64 * tick_lot).powi(2))
-            })
+        self.value(state)
     }
 }
 
@@ -158,7 +140,11 @@ pub(super) fn evaluate(
             let (continuation, _) = baseline(policy, capital, &state)?;
             result.value = result.value.add(weight.mul(continuation)?)?;
             result.approximated_mass = result.approximated_mass.add(weight)?;
-            result.risk = None;
+            if result.risk.is_some() {
+                // The unexpanded suffix carries unknown path-risk mass. Keep a
+                // conservative enclosure instead of dropping the certificate.
+                result.risk = Some(Interval { lower: 0.0, upper: 1.0 });
+            }
             continue;
         }
         if depth >= options.maximum_depth {
