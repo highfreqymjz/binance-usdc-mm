@@ -62,20 +62,17 @@ pub(super) fn withdraw_unsent_maker(
     }
 }
 
-/// Owned by one immutable release. Only certified suffixes strictly after the
-/// command-bound root and at or beyond W can be independent of that root.
-#[derive(Debug, Default)]
-pub(super) struct SuffixCache {
-    entries: std::collections::VecDeque<([u8; 32], bool, qvi::SparseTerminal, Option<Interval>)>,
-}
+
 
 #[derive(Default)]
 struct ContinuationBudget {
-    spent: bool,
+
+    #[cfg(test)]
     rows: BTreeMap<[u8; 32], (qvi::SparseTerminal, Option<Interval>)>,
     reviews: BTreeMap<[u8; 32], qvi::SparseAction<JointPosterior>>,
 }
 
+#[cfg(test)]
 fn suffix_key(state: &JointPosterior) -> Result<[u8; 32]> {
     crate::joint::shared::Interner::key(state)
 }
@@ -353,72 +350,7 @@ impl<'a> WindowPolicy<'a> {
     }
 }
 
-/// The same no-new-risk feedback before T and fixed g after T, with no
-/// recursive continuation solve. Outstanding claims stay in the posterior.
-struct PairedContinuation<'a, 'b>(&'a WindowPolicy<'b>);
 
-impl qvi::SparseInformationModel for PairedContinuation<'_, '_> {
-    type State = JointPosterior;
-
-    fn version(&self) -> Result<String> {
-        controller::fingerprint(&(self.0.version()?, "paired-continuation-v2"))
-    }
-
-    fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
-        self.0.state_key(time, state)
-    }
-
-    fn validate_state(&self, time: f64, state: &JointPosterior) -> Result<()> {
-        self.0.validate_state(time, state)
-    }
-
-    fn stopped(&self, time: f64, state: &JointPosterior) -> Result<bool> {
-        self.0.stopped(time, state)
-    }
-
-    fn terminal(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
-        self.0.terminal(time, state)
-    }
-
-    fn enclosed_suffix(&self, time: f64, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
-        self.0.enclosed_suffix(time, state)
-    }
-
-    fn actions(&self, time: f64, remaining: f64, state: &JointPosterior) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        self.0.actions(time, remaining, state)
-    }
-
-    fn action_ids(&self, time: f64, remaining: f64, state: &JointPosterior) -> Result<Option<Vec<String>>> {
-        self.0.action_ids(time, remaining, state)
-    }
-
-    fn expand_action(
-        &self, time: f64, remaining: f64, state: &JointPosterior, id: &str,
-    ) -> Result<qvi::SparseAction<JointPosterior>> {
-        self.0.expand_action(time, remaining, state, id)
-    }
-
-    fn budget_leaf(&self, time: f64, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
-        let suffix = if time < self.0.business_end() {
-            continuation_bound::paired_flat_leaf(&self.0.exit(), state)?
-        } else {
-            continuation_bound::disposal_leaf(&self.0.exit(), time, state)?
-        };
-        suffix.map(|leaf| self.0.value_leaf(state, leaf)).transpose()
-    }
-
-    fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
-        self.0.intervention_rank(state)
-    }
-
-    fn restricted_allows(&self, time: f64, state: &JointPosterior, action: &str) -> Result<Option<bool>> {
-        self.0.restricted_allows(time, state, action)
-    }
-
-    fn retain_edge_weights(&self) -> bool {
-        self.0.track_inventory
-    }
-}
 
 impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
@@ -674,106 +606,7 @@ fn root_requests_admitted(
     }
     requests.budget.admits_sequence(&commands, time)
 }
-/// Compute-exhaustion policy for reconciled flat states. The structural
-/// envelope covers future live feedback through the absolute T and fixed g,
-/// independently of the unbuilt diagnostic action graph.
-fn structural_wait_decision(
-    policy: &WindowPolicy<'_>,
-    state: &EngineState,
-    information: &qvi::State,
-    posterior: &JointPosterior,
-    rooted: &JointPosterior,
-    now_ns: u64,
-    reason: &str,
-) -> Result<Option<(qvi::Decision, Plan, String)>> {
-    if information.mode != rooted.known_mode
-        || information.coordinates != rooted.known_coordinates
-        || rooted.known_coordinates != posterior.known_coordinates
-    {
-        return Ok(None);
-    }
-    let flow = &policy.artifact.baseline_action;
-    let Some(binding) = policy.scope.bindings.get(flow) else {
-        return Ok(None);
-    };
-    if policy.scope.source_mode != information.mode
-        || !binding.plan.commands.is_empty()
-        || binding.successor.is_some()
-    {
-        return Ok(None);
-    }
-    let Some(bound) =
-        super::continuation_bound::flat_policy_bounds(&policy.exit(), state, rooted, now_ns)?
-            .filter(|bound| bound.covers_live_wait)
-    else {
-        return Ok(None);
-    };
-    let time = rooted.time;
-    let review = policy.kernel().review_duration(rooted, policy.end - time, flow)?;
-    let next_review = (time + review).min(policy.end);
-    if !next_review.is_finite() || next_review <= time {
-        return Err("structural wait review does not advance physical time".into());
-    }
-    let value = 0.5 * bound.value.lower + 0.5 * bound.value.upper;
-    let mut error_report = qvi::DecisionErrorReport::from_bounds(
-        qvi::DecisionContinuation::JointStructuralPolicy,
-        vec![qvi::DecisionCandidateBound {
-            key: flow.clone(),
-            estimate: Some(value),
-            upper: Some(bound.value.upper),
-            selectable: true,
-        }],
-        Some(flow.clone()),
-        Some(bound.value.lower),
-        vec![
-            format!("diagnostic sparse graph exhausted its capacity before a usable root decision was available ({reason})"),
-            "the compute-exhaustion policy selects the concrete command-free release baseline and reviews on the live scheduler; the structural interval covers future admitted flow switches, flat reconciliation modes and stopped accrual through fixed T/g".into(),
-            super::continuation_bound::flat_evidence(Some(&bound)).into(),
-            "unsearched intervention values, the full lawful-action optimum remain Unknown. Full-horizon physical risk requires its separate invariant-resource proof".into(),
-            policy.scope.evidence(),
-        ],
-    )?
-    .with_safe_policy_upper(bound.value.upper)?;
-    error_report.full_horizon_path_risk = super::continuation_bound::flat_path_risk_bound(
-        &policy.exit(), state, rooted, now_ns,
-    )?;
-    error_report.filtered_bellman = bound.filtered_bellman;
-    let plan = binding.plan.clone();
-    let choice = qvi::Choice::Wait(flow.clone());
-    let hash = controller::fingerprint(&(
-        ONLINE_POLICY_VERSION,
-        "structural-compute-exhaustion-wait",
-        policy.artifact.current_joint_kernel_version()?,
-        policy.contract,
-        policy.business_end().to_bits(),
-        state.sequence,
-        now_ns,
-        &policy.root,
-        &choice,
-        &plan,
-        next_review.to_bits(),
-        &error_report,
-    ))?;
-    Ok(Some((
-        qvi::Decision {
-            time,
-            state: information.clone(),
-            choice,
-            value,
-            continuation_value: value,
-            next_review,
-            advantage: None,
-            error_report,
-            unidentified: true,
-        },
-        plan,
-        hash,
-    )))
-}
 
-/// Candidate minus baseline, in the model's wealth units. A complete payoff
-/// range transports filtering error. It cannot stand in for a missing Bellman
-/// value at a cut where the inventory or disposal suffix was not valued.
 fn paired_value_bound(
     nominal: Option<Interval>,
     budget: Option<qvi::ConditionedBellmanBudget>,
@@ -1244,13 +1077,61 @@ fn paired_decision(
                 }
                 reviews.insert(id.clone(), review);
                 if let Some(risk) = result.risk { risks.insert(id.clone(), risk); }
-                rows.push(qvi::utility_action_value(id, result.value)?);
+                let mut row = qvi::utility_action_value(id.clone(), result.value)?;
+                if result.approximated_mass.upper > 0.0 || result.omitted_transition_mass {
+                    policy.root_omissions.borrow_mut().diagnostics.push(format!(
+                        "{id}: local inventory approximation mass {:?}, omitted transition mass {}; utility error unknown",
+                        result.approximated_mass, result.omitted_transition_mass));
+                    row.lower = None;
+                    row.upper = None;
+                    row.error = None;
+                    row.policy_error = None;
+                    if let Some(value) = &mut row.restricted {
+                        value.error = None;
+                        value.policy_error = None;
+                    }
+                }
+                rows.push(row);
             }
             Err(reason) => policy.root_omissions.borrow_mut().record_action(&id, &reason),
         }
     }
     if !menu.is_empty() {
         policy.root_omissions.borrow_mut().diagnostics.push(format!("unvalued root alternatives: {}", menu.join(", ")));
+    }
+    let keep_id = &policy.artifact.baseline_action;
+    if let Some(index) = rows.iter().position(|row| &row.id == keep_id)
+        && let Some(&base) = reviews.get(keep_id) {
+        use super::super::control::Action;
+        let mut earliest = base;
+        for (order_id, order) in &core.orders {
+            if order.order.terminal { continue; }
+            let competing = rows.iter().filter(|row| {
+                policy.prefix_checks.as_ref().is_some_and(|p| p.search_first(&row.id))
+                    && policy.scope.bindings.get(&row.id).is_some_and(|binding|
+                        binding.plan.commands.iter().any(|cmd| match &cmd.action {
+                            Action::Cancel { key } | Action::Amend { key, .. } =>
+                                key.id == *order_id && key.generation == order.generation,
+                            _ => false,
+                        }))
+            }).map(|row| row.value).max_by(f64::total_cmp);
+            if let Some(other) = competing {
+                let advantage = ((rows[index].value - other) * capital.utility.eta).max(0.0);
+                let duration = base * (1.0 - 0.5 / (1.0 + advantage));
+                earliest = earliest.min(duration);
+            }
+        }
+        if earliest < base && rooted.time + earliest > rooted.time
+            && let Ok(row) = policy.paired_row(rooted.time, policy.end - rooted.time,
+                rooted, keep_id, true, true, earliest)
+            && let Ok(evaluation) = utility::evaluate(policy, &capital, rooted, Some(row))
+            && evaluation.approximated_mass.upper == 0.0 && !evaluation.omitted_transition_mass
+            && evaluation.value.lower > rows[index].upper.unwrap_or(f64::INFINITY) {
+            rows[index] = qvi::utility_action_value(keep_id.clone(), evaluation.value)?;
+            reviews.insert(keep_id.clone(), earliest);
+            risks.remove(keep_id);
+            if let Some(risk) = evaluation.risk { risks.insert(keep_id.clone(), risk); }
+        }
     }
     let comparison = root_comparison(policy, core, current, rooted, &rows, &risks, &reviews, now_ns)?;
     let artifact = policy.artifact;
@@ -1451,6 +1332,7 @@ pub(super) fn decision(
     }
 }
 
+#[cfg(test)]
 fn fold_inventory_with_terminal(
     policy: &WindowPolicy<'_>, graph: &qvi::SparseSolution<JointPosterior>,
     boundary_risk: &mut [crate::joint::wealth::ForecastBoundaryRisk], unknown_risk_mass: &mut bool,
@@ -1558,6 +1440,7 @@ fn fold_inventory_with_terminal(
 /// Fold all root alternatives once. Each observable successor uses the same
 /// restricted Bellman choice as the wealth comparison. A budget leaf before
 /// resolution can still breach even when it has an enclosed cash value.
+#[cfg(test)]
 fn represented_root_risk(
     policy: &WindowPolicy<'_>,
     graph: &qvi::SparseSolution<JointPosterior>,
@@ -1625,6 +1508,7 @@ fn represented_root_risk(
     Ok(result)
 }
 
+#[cfg(test)]
 fn clamp_probability(p: Interval) -> Interval {
     Interval { lower: p.lower.max(0.0), upper: p.upper.min(1.0) }
 }
@@ -1786,13 +1670,13 @@ impl Artifact {
         Ok(ForecastEndpointValue {
             stage,
             incremental_estimate: 0.5 * incremental.lower + 0.5 * incremental.upper,
-            incremental_bound: Some(incremental),
+            incremental_bound: (result.approximated_mass.upper == 0.0 && !result.omitted_transition_mass).then_some(incremental),
             modeled_final_estimate: 0.5 * result.value.lower + 0.5 * result.value.upper,
             modeled_boundary_risk: Vec::new(),
             unsupported_reasons: vec!["represented policy utility; future boundary-specific path risk unverified".into()],
-            modeled_final_wealth: Some(result.wealth),
-            modeled_wealth_at_terminal: Some(result.at_terminal),
-            modeled_disposal_increment: Some(result.wealth.sub(result.at_terminal)?),
+            modeled_final_wealth: (result.approximated_mass.upper == 0.0).then_some(result.wealth),
+            modeled_wealth_at_terminal: (result.approximated_mass.upper == 0.0).then_some(result.at_terminal),
+            modeled_disposal_increment: (result.approximated_mass.upper == 0.0).then_some(result.wealth.sub(result.at_terminal)?),
             modeled_path_risk: result.risk,
         })
     }

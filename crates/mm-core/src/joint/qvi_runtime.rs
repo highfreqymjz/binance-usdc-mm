@@ -711,8 +711,6 @@ pub struct ArtifactLineage {
 pub struct Artifact {
     data: ArtifactData,
     #[serde(skip)]
-    continuation_cache: std::sync::Arc<std::sync::Mutex<window::SuffixCache>>,
-    #[serde(skip)]
     identity_cache: std::sync::OnceLock<(String, String)>,
     #[serde(skip)]
     propagation_cache: std::sync::OnceLock<Model>,
@@ -804,7 +802,6 @@ impl Artifact {
     fn bare(data: ArtifactData) -> Self {
         Self {
             data,
-            continuation_cache: Default::default(),
             identity_cache: std::sync::OnceLock::new(),
             propagation_cache: std::sync::OnceLock::new(),
             action_provenance_cache: std::sync::OnceLock::new(),
@@ -886,7 +883,6 @@ impl Artifact {
         Ok(artifact)
     }
     fn invalidate(&mut self) {
-        self.continuation_cache = Default::default();
         self.wire_cache.take();
         self.validation_cache.take();
         self.exit_identity_cache.take();

@@ -12,6 +12,15 @@ pub(super) fn propagate<S, Output>(
     mut collect: impl FnMut(&mut Output, &S, f64, f64, bool, f64) -> Result<()>,
     mut advance: impl FnMut(&mut Output, S, f64, f64) -> Result<Option<(S, f64)>>,
 ) -> Result<()> {
+    if !duration.is_finite() || duration < 0.0 {
+        return Err("invalid birth clock duration".into());
+    }
+    if !tail_limit.is_finite() || tail_limit < 0.0 {
+        return Err("invalid birth clock tail limit".into());
+    }
+    if duration == 0.0 {
+        return collect(output, &state, 1.0, 0.0, true, 0.0);
+    }
     if rate == 0.0 {
         return collect(output, &state, 1.0, 0.0, true, 0.0);
     }

@@ -133,8 +133,6 @@
       "expires_ns": null,
       "quote_sides": null,
       "max_gross_quantity_atoms": null,
-      "max_holding_ns": null,
-      "max_exposure_atom_ns": null,
       "exit_policy": null
     },
     "initial_cash": 10000000,

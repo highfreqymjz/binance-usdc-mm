@@ -429,12 +429,11 @@ impl JointKernel<'_> {
         };
         // Reconciliation without elapsed time maps the existing enclosure
         // directly. Across a gap the finite generator advances lost packets.
-        if (duration > 0.0 || !unobserved && fsp_seed.is_some())
-            && (fsp_seed.is_some()
-                || matches!(
-                    projection_mode,
-                    ProjectionMode::Strict | ProjectionMode::Bounded(None)
-                ))
+        // A finite FSP is an explicit multi-event input. Ordinary point
+        // posteriors, including strict projections, use the shared local
+        // BirthClock path below. Projection mode controls how that path
+        // records omitted mass and does not by itself justify a CME solve.
+        if (duration > 0.0 || !unobserved && fsp_seed.is_some()) && fsp_seed.is_some()
         {
             // A coupled-clock solve is reserved for an incoming finite FSP
             // measure. Ordinary point posteriors use the shared local row

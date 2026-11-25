@@ -36,6 +36,8 @@ pub(super) struct Evaluation {
     pub wealth: Interval,
     pub at_terminal: Interval,
     pub risk: Option<Interval>,
+    pub approximated_mass: Interval,
+    pub omitted_transition_mass: bool,
 }
 
 fn midpoint(value: Interval) -> f64 {
@@ -59,7 +61,7 @@ fn mass(row: &qvi::SparseAction<JointPosterior>) -> Result<Interval> {
 /// Select a reference using the observation shared by all physical branches.
 /// Compare one review of each supported protective policy at marked equity.
 fn baseline(policy: &WindowPolicy<'_>, capital: &Capital<'_>, state: &JointPosterior)
-    -> Result<qvi::SparseAction<JointPosterior>>
+    -> Result<(Interval, qvi::SparseAction<JointPosterior>)>
 {
     let remaining = policy.business_end() - state.time;
     let mut best = None;
@@ -75,12 +77,12 @@ fn baseline(policy: &WindowPolicy<'_>, capital: &Capital<'_>, state: &JointPoste
         for outcome in &row.outcomes {
             score = score.add(Interval::point(outcome.probability).mul(capital.inventory_value(policy, &outcome.state)?)?)?;
         }
-        let score = midpoint(score.div_positive(total)?);
-        if best.as_ref().is_none_or(|(incumbent, _)| score > *incumbent) {
+        let score = score.div_positive(total)?;
+        if best.as_ref().is_none_or(|(incumbent, _)| midpoint(score) > midpoint(*incumbent)) {
             best = Some((score, row));
         }
     }
-    best.map(|(_, row)| row).ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
+    best.ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
 }
 
 /// Propagate only the selected observable policy. All observation outcomes
@@ -91,7 +93,8 @@ pub(super) fn evaluate(policy: &WindowPolicy<'_>, capital: &Capital<'_>,
 ) -> Result<Evaluation> {
     let zero = Interval::point(0.0);
     let mut result = Evaluation { value: zero, wealth: zero, at_terminal: zero,
-        risk: policy.runtime.law.path_risk.as_ref().map(|_| zero) };
+        risk: policy.runtime.law.path_risk.as_ref().map(|_| zero), approximated_mass: zero,
+        omitted_transition_mass: false };
     let mut pending = vec![(state.clone(), Interval::point(1.0), first, 0usize)];
     let mut states = 1usize;
     let options = &policy.contract.options;
@@ -118,6 +121,14 @@ pub(super) fn evaluate(policy: &WindowPolicy<'_>, capital: &Capital<'_>,
             }
             continue;
         }
+        if first.is_none() && time < policy.business_end() &&
+            (depth >= options.maximum_depth || states >= options.maximum_states || time >= policy.end) {
+            let (continuation, _) = baseline(policy, capital, &state)?;
+            result.value = result.value.add(weight.mul(continuation)?)?;
+            result.approximated_mass = result.approximated_mass.add(weight)?;
+            result.risk = None;
+            continue;
+        }
         if depth >= options.maximum_depth {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
@@ -125,11 +136,13 @@ pub(super) fn evaluate(policy: &WindowPolicy<'_>, capital: &Capital<'_>,
             Some(row) => row,
             None if time >= policy.business_end() =>
                 policy.modeled_disposal_row(time, policy.contract.dispose_until - time, &state)?,
-            None => baseline(policy, capital, &state)?,
+            None => baseline(policy, capital, &state)?.1,
         };
         let total = mass(&row)?;
+        result.omitted_transition_mass |= row.first_arrival_numerical_error.is_some_and(|error| error > 0.0);
         states = states.saturating_add(row.outcomes.len());
-        if states > options.maximum_states || row.outcomes.len() > options.maximum_outcomes {
+        if row.outcomes.len() > options.maximum_outcomes ||
+            (states > options.maximum_states && time >= policy.business_end()) {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
         for outcome in row.outcomes {

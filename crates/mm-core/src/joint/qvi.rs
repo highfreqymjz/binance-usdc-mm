@@ -286,6 +286,7 @@ pub struct SparseSolution<S> {
 /// Only reachable states are retained. At capacity, the complete state is
 /// replaced by its certified fixed-horizon continuation when available.
 /// Missing continuation evidence remains an explicit capacity error.
+#[cfg(test)]
 pub fn solve_sparse<M: SparseInformationModel>(
     model: &M,
     start: f64,
@@ -347,6 +348,7 @@ pub fn solve_sparse<M: SparseInformationModel>(
         nodes,
     })
 }
+#[cfg(test)]
 fn sparse_successor_time<M: SparseInformationModel>(
     model: &M,
     now: f64,
@@ -367,11 +369,13 @@ fn sparse_successor_time<M: SparseInformationModel>(
 
 /// Action supplying the restricted value, including the solver's tie order.
 /// Risk propagation must follow the same action as the associated value.
+#[cfg(test)]
 pub(super) fn restricted_choice(actions: &[SparseActionValue]) -> Option<&SparseActionValue> {
     actions.iter().filter_map(|action| Some((action, action.restricted.as_ref()?.value)))
         .max_by(|a, b| a.1.total_cmp(&b.1)).map(|(action, _)| action)
 }
 
+#[cfg(test)]
 fn sparse_maximum(actions: &[SparseActionValue]) -> Result<(&SparseActionValue, Option<f64>, f64)> {
     let best = actions
         .iter()
@@ -387,6 +391,7 @@ fn sparse_maximum(actions: &[SparseActionValue]) -> Result<(&SparseActionValue, 
     Ok((best, error, reviews))
 }
 
+#[cfg(test)]
 struct SparseBuilder<'a, M: SparseInformationModel> {
     model: &'a M,
     options: &'a SparseOptions,
@@ -404,16 +409,19 @@ fn sparse_error(error: Option<f64>) -> Result<Option<f64>> {
 /// The nominal weights preserve the point solver's arithmetic. The bounds
 /// enclose normalization by the exact sum of the represented binary weights,
 /// not a missing probability branch or an error in the physical kernel.
+#[cfg(test)]
 pub(super) struct SparseWeights {
     sum: f64,
     lower: f64,
     upper: f64,
 }
 #[derive(Clone, Copy)]
+#[cfg(test)]
 struct SparseMass {
     nominal: f64,
     bounds: cell_enclosure::Interval,
 }
+#[cfg(test)]
 impl SparseWeights {
     pub(super) fn new<S>(outcomes: &[SparseOutcome<S>]) -> Result<Self> {
         let mut row = Self {
@@ -467,10 +475,12 @@ impl SparseWeights {
 /// Point update and the distance to the corresponding exact normalized step.
 /// The interval product uses both weight endpoints for signed continuation
 /// values. The propagated absolute error instead always uses the upper weight.
+#[cfg(test)]
 struct SparseBellmanStep {
     value: f64,
     roundoff: Result<f64>,
 }
+#[cfg(test)]
 impl SparseBellmanStep {
     fn new(
         previous: f64,
@@ -513,6 +523,7 @@ impl SparseBellmanStep {
     }
 }
 
+#[cfg(test)]
 struct SparseActionAccumulator {
     value: f64,
     error: Option<f64>,
@@ -521,6 +532,7 @@ struct SparseActionAccumulator {
     successors: Vec<usize>,
     edge_weights: Option<Vec<cell_enclosure::Interval>>,
 }
+#[cfg(test)]
 impl SparseActionAccumulator {
     fn new(local_error: Option<f64>, retain_edge_weights: bool) -> Result<Self> {
         let error = sparse_error(local_error)?;
@@ -634,6 +646,7 @@ fn sparse_interval(value: f64, error: Option<f64>) -> Result<(Option<f64>, Optio
 /// With large=max(a,b), sum-large is exact by Sterbenz's lemma: both lie
 /// within a factor of two. Comparing that difference with small determines
 /// the rounding direction, including subnormal operands.
+#[cfg(test)]
 fn sparse_nonnegative_sum(a: f64, b: f64, upward: bool) -> Result<f64> {
     if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
         return Err("invalid nonnegative sparse accumulation".into());
@@ -650,6 +663,7 @@ fn sparse_nonnegative_sum(a: f64, b: f64, upward: bool) -> Result<f64> {
     })
 }
 /// Upper bound for a nonnegative product, preserving exact zero and identity.
+#[cfg(test)]
 fn sparse_nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
     if a == 0.0 || b == 0.0 {
         Ok(0.0)
@@ -661,11 +675,13 @@ fn sparse_nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
         finite(finite(a * b)?.next_up())
     }
 }
+#[cfg(test)]
 enum SparseMenu<S> {
     Eager(std::vec::IntoIter<SparseAction<S>>),
     Lazy { ids: std::vec::IntoIter<String>, root: bool },
 }
 
+#[cfg(test)]
 struct SparseFrame<S> {
     index: usize,
     time: f64,
@@ -680,6 +696,7 @@ struct SparseFrame<S> {
     tracks_restricted: bool,
     restricted_incomplete: bool,
 }
+#[cfg(test)]
 struct SparseEvaluation<S> {
     /// Restricted accumulator when the action is admitted; None otherwise,
     /// or once a successor has no restricted value.
@@ -691,6 +708,7 @@ struct SparseEvaluation<S> {
     outcome: usize,
     accumulation: SparseActionAccumulator,
 }
+#[cfg(test)]
 impl<M: SparseInformationModel> SparseBuilder<'_, M> {
     fn begin(
         &mut self,
