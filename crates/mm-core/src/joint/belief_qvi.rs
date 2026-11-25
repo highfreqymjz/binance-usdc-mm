@@ -2205,7 +2205,7 @@ impl<K: Copy + Ord> RowIndex<K> {
 }
 
 #[derive(Debug)]
-struct JointRowIndex {
+pub(super) struct JointRowIndex {
     /// (mode, flow, label) → index of its physical event row: the lookup a
     /// guard check and a hazard sum make once per row and branch (a linear
     /// scan over the mode's rows made both quadratic in the row count).
@@ -2217,6 +2217,8 @@ struct JointRowIndex {
     local: RowIndex<usize>,
     structure: RowIndex<u64>,
     event_addresses: event_reference::AddressCache,
+    /// Row counts of the law the index was built from (`JointLaw::row_counts`).
+    counts: [usize; 6],
 }
 
 fn execution_state_hash(
@@ -2255,6 +2257,7 @@ impl JointRowIndex {
                 execution_state_hash(row.inventory_lots, &row.sides, &row.commands)
             })),
             event_addresses: event_reference::AddressCache::new(law),
+            counts: law.row_counts(),
         }
     }
 }
@@ -2605,6 +2608,29 @@ impl JointLaw {
         self.cache.rows.get_or_init(|| JointRowIndex::new(self));
     }
 
+    fn row_counts(&self) -> [usize; 6] {
+        [
+            self.events.len(),
+            self.other_events.len(),
+            self.interventions.len(),
+            self.command_activations.len(),
+            self.local_execution.len(),
+            self.catalog.len(),
+        ]
+    }
+
+    /// The row index of this law instance, built on first use. A clone
+    /// starts without one (`JointLawCache`), and a law that was cloned but
+    /// not validated again (a solver snapshot, an extended artifact) used to
+    /// scan every row of the law per lookup: on the 2026-11-25 Tokyo replay
+    /// of a live shadow-u decision, 77% of the decision's CPU. Rows are only
+    /// ever appended (`Artifact::extend_frontier`, on a fresh clone); an
+    /// index whose row counts differ from the law's is not used.
+    pub(super) fn row_index(&self) -> Option<&JointRowIndex> {
+        let index = self.cache.rows.get_or_init(|| JointRowIndex::new(self));
+        (index.counts == self.row_counts()).then_some(index)
+    }
+
     fn mode_rows<'a, T: Clone>(
         &'a self,
         rows: &'a imbl::Vector<T>,
@@ -2612,7 +2638,7 @@ impl JointLaw {
         select: fn(&JointRowIndex) -> &RowIndex<usize>,
         source: fn(&T) -> usize,
     ) -> impl Iterator<Item = (usize, &'a T)> + 'a {
-        let index = self.cache.rows.get();
+        let index = self.row_index();
         let cached = index.map(|index| select(index).get(mode));
         let scan = index.is_none().then_some(0..rows.len());
         cached.into_iter().flatten().map(|&(_, i)| i).chain(scan.into_iter().flatten())
@@ -2629,7 +2655,7 @@ impl JointLaw {
     pub(crate) fn physical_event(
         &self, mode: usize, flow: &str, label: &str,
     ) -> Option<(usize, &PhysicalEventBinding)> {
-        if let Some(index) = self.cache.rows.get() {
+        if let Some(index) = self.row_index() {
             return index
                 .event_rows
                 .get(&mode)
@@ -2680,7 +2706,7 @@ impl JointLaw {
         &'a self,
         state: &'a super::parametric::CatalogState,
     ) -> impl Iterator<Item = usize> + 'a {
-        let index = self.cache.rows.get();
+        let index = self.row_index();
         let cached = index.map(|index| {
             let key = execution_state_hash(state.inventory_lots, &state.sides, &state.commands);
             index.structure.get(key)
@@ -3985,12 +4011,48 @@ impl Model {
             .ok_or_else(|| "common joint flow absent in a physical branch".into())
     }
     fn joint_hazard(&self, law: &JointLaw, b: &JointBranch, flow: &str, i: usize) -> Result<f64> {
-        self.joint_hazard_at(law, b, flow, i, &b.state.coordinates)
+        self.joint_hazard_at(law, b, flow, i, &b.state.coordinates, None)
+    }
+    /// The hazard and row rates of point source `b` under θ = `i` at its
+    /// own coordinates, from `memo` when this step already evaluated them.
+    fn joint_source_row(
+        &self,
+        law: &JointLaw,
+        b: &JointBranch,
+        flow: &str,
+        i: usize,
+        memo: Option<&SourceRowMemo>,
+    ) -> Result<std::rc::Rc<SourceRow>> {
+        let key = memo.map(|_| SourceRowMemo::key(b, i)).transpose()?;
+        if let (Some(memo), Some(key)) = (memo, key.as_ref()) {
+            if let Some(row) = memo.rows.borrow().get(key) {
+                return Ok(std::rc::Rc::clone(row));
+            }
+        }
+        let mut rows = SourceRates::default();
+        let hazard = self.joint_hazard_at(law, b, flow, i, &b.state.coordinates, Some(&mut rows))?;
+        let row = std::rc::Rc::new(SourceRow { hazard, rows });
+        if let (Some(memo), Some(key)) = (memo, key) {
+            memo.rows.borrow_mut().insert(key, std::rc::Rc::clone(&row));
+        }
+        Ok(row)
     }
     /// The jump hazard of `b` with its intensity fields evaluated at
     /// `rates_at` (the step-averaged coordinates, `Model::rate_coordinates`;
     /// guards and resets stay at the state's own coordinates).
-    fn joint_hazard_at(&self, law: &JointLaw, b: &JointBranch, flow: &str, i: usize, rates_at: &[f64]) -> Result<f64> {
+    ///
+    /// `record`, when given, receives every row rate the hazard summed, so
+    /// the same source's jumps (`joint_hidden_jumps`, `immediate_mark_row`)
+    /// read them instead of evaluating the rows again.
+    fn joint_hazard_at(
+        &self,
+        law: &JointLaw,
+        b: &JointBranch,
+        flow: &str,
+        i: usize,
+        rates_at: &[f64],
+        mut record: Option<&mut SourceRates>,
+    ) -> Result<f64> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::Hazard);
         // Mesh selection can pass a mixture; the row being bounded is the
         // one actually propagated at delta-i, not its mean diagnostic prefix.
@@ -4001,24 +4063,39 @@ impl Model {
             .any(|(j, m)| j != i && *m > 0.0)
         {
             let point = self.joint_point(b, i, b.mass)?;
-            return self.joint_hazard_at(law, &point, flow, i, rates_at);
+            return self.joint_hazard_at(law, &point, flow, i, rates_at, record);
         }
         let f = self.joint_flow(&b.state, flow)?;
         if f.scheduled.is_some() {
             return Err("joint notification law requires event-time observations".into());
         }
+        if let Some(record) = record.as_deref_mut() {
+            record.theta = i;
+            record.hidden = vec![0.0; f.hidden_rates[i].len()];
+            record.marks = vec![None; f.observations.len()];
+        }
         let mut hazard = 0.0;
         for (j, v) in f.hidden_rates[i].iter().enumerate() {
             if i != j {
-                hazard += nonnegative_joint(v.at(rates_at)?)?;
+                let rate = nonnegative_joint(v.at(rates_at)?)?;
+                if let Some(record) = record.as_deref_mut() {
+                    record.hidden[j] = rate;
+                }
+                hazard += rate;
             }
         }
-        for mark in &f.observations {
+        for (index, mark) in f.observations.iter().enumerate() {
             if !self.joint_mark_enabled(law, b, flow, &mark.label)? {
                 continue;
             }
+            let mut rates = Vec::with_capacity(mark.kernel[i].len());
             for rate in &mark.kernel[i] {
-                hazard += nonnegative_joint(rate.at(rates_at)?)?;
+                let rate = nonnegative_joint(rate.at(rates_at)?)?;
+                rates.push(rate);
+                hazard += rate;
+            }
+            if let Some(record) = record.as_deref_mut() {
+                record.marks[index] = Some(rates);
             }
         }
         for activation in law.activations_of(b.state.mode)
@@ -4048,6 +4125,52 @@ impl Model {
             }
         }
         nonnegative_joint(hazard)
+    }
+}
+/// The row rates of one point source, as its hazard evaluated them
+/// (`Model::joint_hazard_at`): per hidden destination, and per observation of
+/// the flow (in the flow's order) whose mark is enabled for that source,
+/// `None` where it is not. Read by that same source's jumps only.
+#[derive(Debug, Default)]
+pub(super) struct SourceRates {
+    theta: usize,
+    hidden: Vec<f64>,
+    marks: Vec<Option<Vec<f64>>>,
+}
+/// A point source's jump hazard and the row rates it summed.
+#[derive(Debug)]
+pub(super) struct SourceRow {
+    hazard: f64,
+    rows: SourceRates,
+}
+/// Source rows already evaluated within one propagation step. A
+/// uniformized step revisits every state of its earlier terms (each term
+/// keeps the stay mass of the one before), and the successor pre-pass
+/// evaluates the hazards of the states the first term visits; the rows
+/// depend on neither the mass nor the accrued wealth, so each distinct
+/// source is evaluated once per step. Keyed by everything else the branch
+/// carries and by θ, so no row is ever read for a different state.
+#[derive(Debug, Default)]
+pub(super) struct SourceRowMemo {
+    rows: std::cell::RefCell<std::collections::HashMap<Vec<u8>, std::rc::Rc<SourceRow>>>,
+}
+impl SourceRowMemo {
+    fn key(b: &JointBranch, i: usize) -> Result<Vec<u8>> {
+        serde_json::to_vec(&(
+            i,
+            &b.theta,
+            &b.path_risk,
+            &b.state,
+            &b.pending,
+            &b.order_keys,
+            &b.commands,
+            &b.command_effects,
+            &b.order_priority,
+            b.next_priority,
+            &b.covariance,
+            &b.unnotified,
+        ))
+        .map_err(|e| format!("source row key: {e}"))
     }
 }
 fn pending_fill_price(fill: &PendingFillLeg) -> Result<Option<i64>> {
@@ -4888,12 +5011,14 @@ impl Model {
         // Start from the largest hazard over the start atoms and their
         // one-jump successors: exactness is the same at any bounding rate,
         // and a state two jumps away rarely exceeds it.
+        let memo = SourceRowMemo::default();
         let mut uniform = rate;
         if rate > 0.0 {
             let mut successor_rate = 0.0_f64;
-            self.visit_joint_point_row_with(law, &start, flow, 1.0 / rate, dt, end, observed_silence, |_, next| {
+            self.visit_joint_point_row_memo(law, &start, flow, 1.0 / rate, dt, end, observed_silence, Some(&memo), |_, next| {
                 if let Some(i) = next.theta.probabilities()?.iter().position(|p| *p > 0.0) {
-                    successor_rate = successor_rate.max(self.joint_hazard(law, &next, flow, i)?);
+                    successor_rate = successor_rate
+                        .max(self.joint_source_row(law, &next, flow, i, Some(&memo))?.hazard);
                 }
                 Ok(())
             })?;
@@ -4934,7 +5059,7 @@ impl Model {
                 }
                 let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
                 let mut exceeded = false;
-                self.visit_joint_point_row_with(law, &current, flow, 1.0 / uniform, dt, end, observed_silence, |_, next_branch| {
+                self.visit_joint_point_row_memo(law, &current, flow, 1.0 / uniform, dt, end, observed_silence, Some(&memo), |_, next_branch| {
                     if next_branch.pending.len() > law.maximum_pending {
                         return next.escape(qvi::cell_enclosure::Interval::point(next_branch.mass));
                     }
@@ -4995,6 +5120,17 @@ impl Model {
     fn visit_joint_point_row_with(
         &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, step: f64, end: f64,
         observed_silence: bool,
+        visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_joint_point_row_memo(law, prior, flow, dt, step, end, observed_silence, None, visit)
+    }
+    /// `visit_joint_point_row_with` reading and recording source rows in
+    /// the step's `memo`.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_joint_point_row_memo(
+        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, step: f64, end: f64,
+        observed_silence: bool,
+        memo: Option<&SourceRowMemo>,
         mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
     ) -> Result<()> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::PointRowVisit);
@@ -5016,8 +5152,9 @@ impl Model {
                     |next: JointBranch, _: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
                         visit(&source, next)
                     };
-                let hazard = self.joint_hazard_at(law, &source, flow, i, &rates_at)?;
-                let exit = positive_product(dt, hazard)?;
+                let row = self.joint_source_row(law, &source, flow, i, memo)?;
+                let rows = &row.rows;
+                let exit = positive_product(dt, row.hazard)?;
                 if exit > 1.0 {
                     return Err(UNIFORMIZATION_BELOW_HAZARD.into());
                 }
@@ -5030,7 +5167,7 @@ impl Model {
                     stay.mass = positive_product(stay.mass, remaining)?;
                     emit(stay, None)?;
                 }
-                self.joint_hidden_jumps(law, flow, &source, &rates_at, i, dt, end, |next, birth, _, _| {
+                self.joint_hidden_jumps(law, flow, &source, &rates_at, Some(rows), i, dt, end, |next, birth, _, _| {
                     emit(next, birth)
                 })?;
                 // No source coverage: emissions do not kill mass. Use the same
@@ -5066,12 +5203,12 @@ impl Model {
                         emit(emitted, None)?;
                     }
                 }
-                for mark in &f.observations {
+                for (index, mark) in f.observations.iter().enumerate() {
                     if law.physical_event(source.state.mode, flow, &mark.label).is_some()
                     {
                         continue;
                     }
-                    self.immediate_mark_row(law, flow, &source, &rates_at, i, mark, dt, |next, _| {
+                    self.immediate_mark_row_with(law, flow, &source, &rates_at, i, mark, Some(rows.marks[index].as_deref()), dt, |next, _| {
                         emit(next, None)
                     })?;
                 }
@@ -5089,6 +5226,7 @@ impl Model {
         flow: &str,
         source: &JointBranch,
         rates_at: &[f64],
+        rows: Option<&SourceRates>,
         i: usize,
         dt: f64,
         end: f64,
@@ -5101,11 +5239,21 @@ impl Model {
     ) -> Result<()> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::HiddenJumps);
         let f = self.joint_flow(&source.state, flow)?;
+        if rows.is_some_and(|rows| {
+            rows.theta != i
+                || rows.hidden.len() != self.hidden_states
+                || rows.marks.len() != f.observations.len()
+        }) {
+            return Err("source row rates of another source".into());
+        }
         for j in 0..self.hidden_states {
             if i == j {
                 continue;
             }
-            let rate = nonnegative_joint(f.hidden_rates[i][j].at(rates_at)?)?;
+            let rate = match rows {
+                Some(rows) => rows.hidden[j],
+                None => nonnegative_joint(f.hidden_rates[i][j].at(rates_at)?)?,
+            };
             if rate > 0.0 {
                 let wealth_delta = f.hidden_wealth[i][j].at(&source.state.coordinates)?;
                 let next = self.joint_hidden_switch(law, source, j,
@@ -5115,23 +5263,38 @@ impl Model {
         }
         // One label index of the flow's marks per visit (a find per row
         // made the visit quadratic in the mode's event rows).
-        let mut marks: std::collections::HashMap<&str, &MarkedObservation> =
+        let mut marks: std::collections::HashMap<&str, (usize, &MarkedObservation)> =
             std::collections::HashMap::with_capacity(f.observations.len());
-        for mark in &f.observations {
-            marks.entry(mark.label.as_str()).or_insert(mark);
+        for (index, mark) in f.observations.iter().enumerate() {
+            marks.entry(mark.label.as_str()).or_insert((index, mark));
         }
         for (event, binding) in law
             .events_of(source.state.mode)
             .filter(|(_, e)| e.flow == flow)
         {
             qvi::profile::tally(qvi::profile::Stage::EventRowScanned);
-            if !self.joint_mark_enabled(law, source, flow, &binding.label)? {
-                continue;
-            }
+            // The hazard recorded this label's rates exactly when its mark
+            // was enabled for this source.
+            let found = marks.get(binding.label.as_str()).copied();
+            let recorded = match (rows, found) {
+                (Some(rows), Some((index, _))) => match &rows.marks[index] {
+                    Some(rates) => Some(rates.as_slice()),
+                    None => continue,
+                },
+                _ => {
+                    if !self.joint_mark_enabled(law, source, flow, &binding.label)? {
+                        continue;
+                    }
+                    None
+                }
+            };
+            let (_, mark) = found.ok_or("physical mark missing")?;
             qvi::profile::tally(qvi::profile::Stage::EventRowEnabled);
-            let mark = *marks.get(binding.label.as_str()).ok_or("physical mark missing")?;
             for j in 0..self.hidden_states {
-                let rate = nonnegative_joint(mark.kernel[i][j].at(rates_at)?)?;
+                let rate = match recorded {
+                    Some(rates) => *rates.get(j).ok_or("source row rates dimension")?,
+                    None => nonnegative_joint(mark.kernel[i][j].at(rates_at)?)?,
+                };
                 if rate > 0.0 {
                     for destination in self.joint_physical_path(
                         law,
@@ -5522,13 +5685,45 @@ impl Model {
         i: usize,
         mark: &MarkedObservation,
         scale: f64,
+        emit: impl FnMut(JointBranch, f64) -> Result<()>,
+    ) -> Result<()> {
+        self.immediate_mark_row_with(law, flow, source, rates_at, i, mark, None, scale, emit)
+    }
+    /// `recorded` is `Some` when the source's hazard already evaluated this
+    /// mark: `Some(None)` where it was disabled, `Some(Some(rates))` its rates.
+    #[allow(clippy::too_many_arguments)]
+    fn immediate_mark_row_with(
+        &self,
+        law: &JointLaw,
+        flow: &str,
+        source: &JointBranch,
+        rates_at: &[f64],
+        i: usize,
+        mark: &MarkedObservation,
+        recorded: Option<Option<&[f64]>>,
+        scale: f64,
         mut emit: impl FnMut(JointBranch, f64) -> Result<()>,
     ) -> Result<()> {
-        if !self.joint_mark_enabled(law, source, flow, &mark.label)? {
-            return Ok(());
-        }
+        let recorded = match recorded {
+            Some(None) => return Ok(()),
+            Some(Some(rates)) => {
+                if rates.len() != mark.kernel[i].len() {
+                    return Err("source row rates dimension".into());
+                }
+                Some(rates)
+            }
+            None => {
+                if !self.joint_mark_enabled(law, source, flow, &mark.label)? {
+                    return Ok(());
+                }
+                None
+            }
+        };
         for (j, field) in mark.kernel[i].iter().enumerate() {
-            let rate = nonnegative_joint(field.at(rates_at)?)?;
+            let rate = match recorded {
+                Some(rates) => rates[j],
+                None => nonnegative_joint(field.at(rates_at)?)?,
+            };
             if rate == 0.0 {
                 continue;
             }
