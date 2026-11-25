@@ -1,5 +1,7 @@
 # 实时系统部署
 
+实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。经授权的账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`，密钥禁止提现和转账。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
+
 复用同一个目标、工具链和 `--target-dir` 保存增量编译缓存。本地保留带调试信息的可执行文件；打包脚本使用 LLVM 工具精简 staging 副本，再核验 ABI、计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。此构建配置的热路径性能仍待实机测量。
 
 最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Calibration/Learning Core 实时预热、校准、优化并发布；回放、诊断冻结及离线复算工具从部署包和预检依赖删除。现有脚本与最终合同之间的差异见[状态](../docs/IMPLEMENTATION_STATUS.md)。

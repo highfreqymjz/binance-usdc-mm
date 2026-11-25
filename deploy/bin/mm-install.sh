@@ -165,7 +165,7 @@ mkdir_if_missing 0755 "$prefix/share"
 for d in examples deploy docs; do
   mkdir_if_missing 0755 "$prefix/share/$d"
 done
-for f in binance-shadow.json model-lifecycle.json public-learning.json BINANCE_FIRST_CONNECT_CHECKLIST.md binance-real.env.example README.md; do
+for f in binance-shadow.json model-lifecycle.json public-learning.json README.md; do
   put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
@@ -214,8 +214,7 @@ if command -v systemctl >/dev/null 2>&1; then
     echo
     echo "mm-install: running instances keep the old binary until restarted:"
     echo "$running" | sed 's/^/  /'
-    echo "  Before restarting them read the upgrade section of $prefix/share/examples/README.md"
-    echo "  (a state version change needs wal-checkpoint first)."
+    echo "  Before restarting them verify recovery compatibility as described in $prefix/share/docs/OPERATIONS.md"
   fi
 fi
 

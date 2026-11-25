@@ -295,7 +295,7 @@ fn bundle_stage_counts_joint_mass_once_and_keeps_unknown_risk_mass() -> Result<(
 }
 
 fn risk_contract() -> crate::risk::PathRiskContract {
-    serde_json::from_value(json!({"mandate":{"capital_product_atoms":100,"protected_product_atoms":1,"maximum_loss_product_atoms":90,"max_absolute_quantity_atoms":10,"experiment_loss_product_atoms":1,"provenance":"fixture","expires_ns":500000000,"quote_sides":{"bid":true,"ask":true},"max_gross_quantity_atoms":10,"exit_policy":"close"},"time_origin_ns":0,"initial_cash_product_atoms":100,"money_decimals":0})).unwrap()
+    serde_json::from_value(json!({"mandate":{"capital_authorization":{"basis":"account_equity"},"protected_product_atoms":1,"maximum_loss_product_atoms":90,"max_absolute_quantity_atoms":10,"experiment_loss_product_atoms":1,"provenance":"fixture","expires_ns":500000000,"quote_sides":{"bid":true,"ask":true},"max_gross_quantity_atoms":10,"exit_policy":"close"},"time_origin_ns":0,"initial_cash_product_atoms":100,"money_decimals":0})).unwrap()
 }
 
 // A finite policy-fold counterexample. Both candidates reach the very same
@@ -606,7 +606,7 @@ fn fixed_disposal_value_does_not_require_identified_path_history() -> Result<()>
     let (mut artifact, mut state) = fixture()?;
     let risk: crate::risk::PathRiskContract = serde_json::from_value(json!({
         "mandate": {
-            "capital_product_atoms": 100,
+            "capital_authorization": {"basis": "account_equity"},
             "protected_product_atoms": 10,
             "maximum_loss_product_atoms": 90,
             "max_absolute_quantity_atoms": 4,

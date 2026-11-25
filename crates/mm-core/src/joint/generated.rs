@@ -189,7 +189,7 @@ pub fn resolve_sizing(
     let capital_authorization = g.joint.as_ref()
         .and_then(|joint| joint.path_risk.as_ref())
         .map(|risk| (
-            risk.mandate.capital_product_atoms,
+            risk.mandate.capital_authorization,
             risk.mandate.protected_product_atoms,
         ));
     let Some(sizing) = g.sizing.as_mut() else {
@@ -224,7 +224,7 @@ pub fn resolve_sizing(
                     return Err("sizing account has negative equity or free margin".into());
                 }
                 let authorized_capital = capital_authorization
-                    .map_or(account.equity, |(capital, _)| account.equity.min(capital));
+                    .map_or(account.equity, |(basis, _)| basis.eligible_equity(account.equity));
                 let eligible = authorized_capital
                     .saturating_sub(sizing.protected_product_atoms)
                     .max(0);
@@ -316,7 +316,7 @@ pub fn resolve_sizing(
     let capital_inventory = match (&sizing.account, reference_lot_range) {
         (Some(account), Some([_, maximum])) => {
             let authorized_capital = capital_authorization
-                .map_or(account.equity, |(capital, _)| account.equity.min(capital));
+                .map_or(account.equity, |(basis, _)| basis.eligible_equity(account.equity));
             let eligible = authorized_capital
                 .saturating_sub(sizing.protected_product_atoms)
                 .max(0);

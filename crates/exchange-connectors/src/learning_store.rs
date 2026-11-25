@@ -17,7 +17,6 @@ const MAXIMUM_INDEX_BYTES: u64 = 64 << 20;
 const MAXIMUM_PENDING_TRADES: usize = 65_536;
 const MAXIMUM_FILES: usize = 65_536;
 mod segment;
-#[cfg(feature = "offline-tools")]
 pub use segment::{CompactionReport, compact};
 
 const INDEX_FILE: &str = "pending_index.json";
@@ -479,7 +478,6 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
     index.validate()?;
     Ok(index)
 }
-#[cfg(feature = "offline-tools")]
 /// Validate complete batch lineage while exposing its semantic records to
 /// read-only reports. A repeated identical batch contributes no second copy.
 #[derive(Default)]
@@ -487,7 +485,6 @@ pub(crate) struct BatchReader {
     watermark: Option<CoreWatermark>,
     last_sha256: Option<String>,
 }
-#[cfg(feature = "offline-tools")]
 impl BatchReader {
     pub(crate) fn records(&mut self, record: serde_json::Value) -> Result<Vec<serde_json::Value>> {
         let batch: CoreBatch = serde_json::from_value(record).map_err(|e| e.to_string())?;
@@ -505,7 +502,6 @@ impl BatchReader {
         Ok(batch.records)
     }
 }
-#[cfg(feature = "offline-tools")]
 /// Bounded, read-only traversal of the retained learning archive. Each file is
 /// read only through its observed length; batch identity/lineage is checked
 /// before any semantic record is exposed. No pending index is trusted as data.
@@ -518,7 +514,6 @@ pub(crate) struct RecordReader {
     hash: Sha256,
     total_bytes: u64,
 }
-#[cfg(feature = "offline-tools")]
 impl RecordReader {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
         let paths = files(directory)?;

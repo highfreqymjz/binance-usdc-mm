@@ -136,7 +136,7 @@ pub(crate) struct AccountMargin {
 
 impl AccountMargin {
     fn at_position(health: &AccountHealth, held_atoms: i64, mandate: &RiskMandate) -> Self {
-        let eligible = health.equity.min(mandate.capital_product_atoms)
+        let eligible = mandate.capital_authorization.eligible_equity(health.equity)
             .saturating_sub(mandate.protected_product_atoms).max(0);
         Self {
             equity: eligible,

@@ -3408,7 +3408,10 @@ impl Model {
         Ok(p)
     }
     pub fn validate_joint(&self, law: &JointLaw, p: &JointPosterior) -> Result<()> {
-        self.validate_joint_support(law, p, Some(law.maximum_branches))
+        // `maximum_branches` is an execution-memory budget for callers that
+        // explicitly request bounded projection. It is not a theorem about
+        // the law's support and must not reject an otherwise valid posterior.
+        self.validate_joint_support(law, p, None)
     }
 
     fn validate_joint_support(
@@ -4863,12 +4866,15 @@ impl Model {
         dt: f64,
         end: f64,
         tail: f64,
-    ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("silence", end);
+    ) -> Result<(JointPosterior, qvi::cell_enclosure::Interval)> {
+        let mut measure = JointBranchMeasure::new(law.maximum_branches)
+            .retain_bounded()
+            .at_stage("silence", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, true, tail, &mut measure)?;
+        let escaped = measure.escaped();
         let mut result = prior.with_branches(measure.into_belief());
         result.time = end;
-        Ok(result)
+        Ok((result, escaped))
     }
 
     fn bounded_joint_point_step(
@@ -9832,12 +9838,15 @@ impl Model {
         dt: f64,
         end: f64,
         tail: f64,
-    ) -> Result<JointPosterior> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("gap", end);
+    ) -> Result<(JointPosterior, qvi::cell_enclosure::Interval)> {
+        let mut measure = JointBranchMeasure::new(law.maximum_branches)
+            .retain_bounded()
+            .at_stage("gap", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, false, tail, &mut measure)?;
+        let escaped = measure.escaped();
         let mut next = prior.with_branches(measure.into_belief());
         next.time = end;
-        Ok(next)
+        Ok((next, escaped))
     }
     /// A positive authoritative terminal query selects already-occurred
     /// physical outcomes. It does not assert stream delivery or an arrival

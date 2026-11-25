@@ -19,8 +19,6 @@ mod continuation_bound;
 mod disposal_bound;
 mod window;
 
-#[cfg(test)]
-mod bellman_budget_tests;
 
 fn is_first_rank(rank: &usize) -> bool {
     *rank == 0

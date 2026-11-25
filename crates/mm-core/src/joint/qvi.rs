@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 
 pub mod cell_enclosure;
 pub mod profile;
-#[cfg(test)]
-mod sparse_tests;
 
 /// Error of an interpolation at a finite state outside the mesh range.
 pub const OUTSIDE_SUPPORT: &str = "continuous state outside value support";

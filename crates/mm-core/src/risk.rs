@@ -64,7 +64,9 @@ impl Serialize for GrossQuantityLimit {
 pub struct RiskMandate {
     /// Normalized exponential utility and its authorization reference equity.
     pub utility: crate::joint::wealth::CapitalUtility,
-    pub capital_product_atoms: i128,
+    /// Selects whether operating capital follows reconciled account equity or
+    /// is capped by a separately authorized dedicated amount.
+    pub capital_authorization: CapitalAuthorization,
     pub protected_product_atoms: i128,
     pub maximum_loss_product_atoms: i128,
     /// Optional additional net exposure limit on migrated utility mandates.
@@ -100,6 +102,29 @@ pub struct RiskMandate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identification: Option<IdentificationScope>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "basis", content = "limit_product_atoms", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapitalAuthorization {
+    AccountEquity,
+    DedicatedAmount(i128),
+}
+
+impl CapitalAuthorization {
+    pub fn eligible_equity(self, account_equity: i128) -> i128 {
+        match self {
+            Self::AccountEquity => account_equity,
+            Self::DedicatedAmount(limit) => account_equity.min(limit),
+        }
+    }
+
+    fn dedicated_limit(self) -> Option<i128> {
+        match self {
+            Self::AccountEquity => None,
+            Self::DedicatedAmount(limit) => Some(limit),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentificationScope {
@@ -115,14 +140,14 @@ impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
         self.utility.validate()?;
         if self.provenance.is_empty()
-            || self.capital_product_atoms <= 0
+            || self.capital_authorization.dedicated_limit().is_some_and(|limit| limit <= 0)
             || self.protected_product_atoms < 0
             || self.maximum_loss_product_atoms <= 0
             || self.max_absolute_quantity_atoms.is_some_and(|net| net <= 0)
             || self.experiment_loss_product_atoms < 0
-            || self.protected_product_atoms > self.capital_product_atoms
-            || self.maximum_loss_product_atoms
-                > self.capital_product_atoms - self.protected_product_atoms
+            || self.capital_authorization.dedicated_limit().is_some_and(|limit|
+                self.protected_product_atoms > limit
+                    || self.maximum_loss_product_atoms > limit - self.protected_product_atoms)
             || self.experiment_loss_product_atoms > self.maximum_loss_product_atoms
             || self.expires_ns == Some(0)
             || self.max_gross_quantity_atoms.fixed()
@@ -408,6 +433,9 @@ impl PathRiskContract {
                 .mandate
                 .expires_ns
                 .is_none_or(|t| t <= self.time_origin_ns)
+            || self.initial_cash_product_atoms
+                .checked_sub(self.mandate.protected_product_atoms)
+                .is_none_or(|equity| equity < self.mandate.maximum_loss_product_atoms)
         {
             return Err("invalid physical path risk contract".into());
         }

@@ -124,7 +124,9 @@
       "exit_reserve_denominator": 100
     },
     "mandate": {
-      "capital_product_atoms": 10000000,
+      "capital_authorization": {
+        "basis": "account_equity"
+      },
       "protected_product_atoms": 0,
       "maximum_loss_product_atoms": 100000,
       "experiment_loss_product_atoms": 0,

@@ -293,7 +293,7 @@ def percent_price(f):
 
 
 MANDATE_VALUES = {
-    "capital_product_atoms", "protected_product_atoms", "maximum_loss_product_atoms",
+    "capital_authorization", "protected_product_atoms", "maximum_loss_product_atoms",
     "max_absolute_quantity_atoms", "experiment_loss_product_atoms", "provenance",
 }
 MANDATE_AUTHORIZATION = {
@@ -333,14 +333,29 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
         raise Refused("public Shadow evaluation T must equal the lifecycle T (or be null without lifecycle)")
     if not isinstance(value["provenance"], str) or not value["provenance"].strip():
         raise Refused("Shadow mandate requires explicit provenance")
-    for key in (MANDATE_VALUES & fields) - {"provenance"}:
+    for key in (MANDATE_VALUES & fields) - {"provenance", "capital_authorization"}:
         if isinstance(value[key], bool) or not isinstance(value[key], int):
             raise Refused("Shadow mandate requires an explicit integer for " + key)
-    capital = value["capital_product_atoms"]
+    capital = value["capital_authorization"]
     protected = value["protected_product_atoms"]
     loss = value["maximum_loss_product_atoms"]
-    if (capital <= 0 or protected < 0 or protected > capital
-            or not 0 < loss <= capital - protected
+    if not isinstance(capital, dict) or set(capital) not in (
+            {"basis"}, {"basis", "limit_product_atoms"}):
+        raise Refused("capital_authorization needs an explicit account_equity or dedicated_amount basis")
+    basis = capital.get("basis")
+    if basis == "account_equity":
+        if set(capital) != {"basis"}:
+            raise Refused("account_equity capital authorization has no fixed limit")
+        capital_limit = None
+    elif basis == "dedicated_amount":
+        capital_limit = capital.get("limit_product_atoms")
+        if type(capital_limit) is not int or capital_limit <= 0:
+            raise Refused("dedicated_amount capital authorization needs a positive explicit limit")
+    else:
+        raise Refused("unknown capital authorization basis")
+    if (protected < 0
+            or (capital_limit is not None and (protected > capital_limit or loss > capital_limit - protected))
+            or not 0 < loss
             or ("max_absolute_quantity_atoms" in value and value["max_absolute_quantity_atoms"] <= 0)
             or not 0 <= value["experiment_loss_product_atoms"] <= loss):
         raise Refused("invalid explicit Shadow mandate bounds")
@@ -552,9 +567,11 @@ def main(argv=None):
         scale = 10 ** (money - base)
         c["core"]["initial_cash"] *= scale
         mandate = c["core"]["mandate"]
-        for field in ("capital_product_atoms", "protected_product_atoms",
-                      "maximum_loss_product_atoms", "experiment_loss_product_atoms"):
+        for field in ("protected_product_atoms", "maximum_loss_product_atoms",
+                      "experiment_loss_product_atoms"):
             mandate[field] *= scale
+        if mandate["capital_authorization"]["basis"] == "dedicated_amount":
+            mandate["capital_authorization"]["limit_product_atoms"] *= scale
         if mandate.get("utility") is not None:
             mandate["utility"]["reference_equity_product_atoms"] *= scale
         for contract in (c["binding"]["contract"], c["core"]["contract"]):

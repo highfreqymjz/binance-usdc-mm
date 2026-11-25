@@ -12,11 +12,6 @@ live-orders = []
 # model lifecycle runs it in process (final design, adaptive lifecycle).
 offline-tools = []
 
-[[bin]]
-name = "exchange-offline"
-path = "src/bin/offline.rs"
-required-features = ["offline-tools"]
-
 [dependencies]
 mm-core = { path = "../mm-core", default-features = false, features = ["offline-model-tools"] }
 hmac = "0.12"

@@ -635,14 +635,14 @@ impl JointKernel<'_> {
                     self.propagation.tolerance,
                 )?
             } else {
-                let next = if unobserved {
+                let (next, escaped) = if unobserved {
                     self.model
                         .joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
                 } else {
                     self.model
                         .joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
                 };
-                (next, Interval::point(0.0))
+                (next, escaped)
             };
             let retained = represented_mass(&next.branches)?;
             // The missing continuous paths see a stochastic or killed point

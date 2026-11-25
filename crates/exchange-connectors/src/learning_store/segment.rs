@@ -6,9 +6,7 @@ const MAGIC: &[u8; 8] = b"MMLRNZ01";
 pub(super) struct Reader {
     pub(super) input: Box<dyn BufRead>,
     pub(super) logical_bytes: u64,
-    #[cfg(feature = "offline-tools")]
     pub(super) stored_bytes: u64,
-    #[cfg(feature = "offline-tools")]
     compressed: bool,
 }
 
@@ -32,9 +30,7 @@ impl Reader {
             return Ok(Self {
                 input: Box::new(input),
                 logical_bytes: stored_bytes,
-                #[cfg(feature = "offline-tools")]
                 stored_bytes,
-                #[cfg(feature = "offline-tools")]
                 compressed: false,
             });
         }
@@ -73,9 +69,7 @@ impl Reader {
         Ok(Self {
             input: Box::new(ByteCursor::new(decoded)),
             logical_bytes,
-            #[cfg(feature = "offline-tools")]
             stored_bytes,
-            #[cfg(feature = "offline-tools")]
             compressed: true,
         })
     }
@@ -99,7 +93,6 @@ pub(super) fn lock(directory: &Path) -> Result<File> {
     Ok(file)
 }
 
-#[cfg(feature = "offline-tools")]
 #[derive(Default, Serialize)]
 pub struct CompactionReport {
     pub segments_compacted: usize,
@@ -108,7 +101,6 @@ pub struct CompactionReport {
     pub through: Option<CoreWatermark>,
 }
 
-#[cfg(feature = "offline-tools")]
 pub fn compact(directory: &Path) -> Result<CompactionReport> {
     let _lock = lock(directory)?;
     let paths = files(directory)?;
@@ -145,7 +137,6 @@ pub fn compact(directory: &Path) -> Result<CompactionReport> {
     Ok(report)
 }
 
-#[cfg(feature = "offline-tools")]
 fn compact_segment(
     directory: &Path,
     path: &Path,
