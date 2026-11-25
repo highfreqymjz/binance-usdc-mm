@@ -12,7 +12,7 @@
 | joint/belief_qvi/posterior.rs | 利用已有条件结构，避免反复展开完整分支 |
 | joint/belief_qvi/evolution.rs | 简化连续状态，解析 Hawkes 和局部时间传播 |
 | joint/belief_qvi/cme_fsp.rs | 只保留最终模型真正需要的有限投影算法 |
-| joint/belief_qvi/birth_clock.rs | 保留并完成阶段权重和数值误差验证 |
+| joint/belief_qvi/birth_clock.rs | 移出热路径，仅在后台确有多事件传播需求时保留并验证 |
 | joint/belief_qvi/outcome.rs | 所有预测共享同一个执行与首达算子 |
 | joint/wealth.rs | 保留自融资账务，支持终点权益效用 |
 | joint/qvi.rs | 替换全量递归求解为局部续策和 Anytime 改进 |
@@ -41,7 +41,11 @@
 | 旧线性期望财富控制器 | CRRA 迁移完成后删除 |
 | 通用全维风险资源网格 | 由真实资源及必要风险预测代替 |
 | 单写者同步 QVI | 会阻塞行情与执行 |
-| 强制依赖 reduce-only IOC 的终点合同 | 与纯 Maker 授权冲突 |
+| 强制依赖 reduce-only IOC 的终点合同 | 终点允许在授权内比较主动与被动处置，禁止无条件 IOC |
+| 全 Hessian、逐对交互矩阵、逐单连续最优停止积分、固定 200 ms 心跳与每边 1–2 档上限 | 稀疏边际搜索、少量配对、事件及自适应时钟复核 |
+| 固定 reduce_cross_ticks、ReduceGeneration 全组合预生成 | 复用 reduce_from_book、TemplateAction::Reduce 与 GeneratedExit，按实时成本产生合法数量和限价 |
+| 全域 T−t 网格、强制在 Funding 前终止、默认低权益切线延拓 | 局部续值、真实授权期限、显式资金费及效用合同 |
+| SparseBuilder 完整递归图、solve_compiling_frontier 单写者调用、review_plans 固定菜单和 continuation_cut 线性续值 | 后台局部传播与稀疏改进，保留 ConditionalGroup 及必要的数值原语 |
 | 重复模型发布、预测及传播包装 | 统一为一个生产路径 |
 
 ## 混合模块的拆除边界
@@ -66,7 +70,7 @@
 | 历史行情注入、策略回测、虚拟撮合、合成 Fill/PnL、逐事件决策重建 | 小规模解析恒等式、进程故障边界检查、目标机实时 Shadow |
 | training_export 中重建交易引擎及临时 replay.wal，启动、校准、模型激活或重启时扫描并重新应用历史事件 | 原子持久状态、增量统计与已成熟自身标签；有缺口时通过当前交易所事实核账或重新在线预热 |
 | 依赖回放的 CLI 子命令、测试 fixture、基准、报告、诊断冻结工具及安装器/preflight 中的强制离线工件依赖 | 按在线生产消费者保留真实查询、状态完整性校验、版本检查和故障诊断 |
-| 自身冲击博弈、跨市场交易控制、独立 Taker 对冲、主动 IOC 到期回退 | 小型价格接受者域和被动处置授权 |
+| 自身冲击博弈、跨市场交易控制、Taker 增仓、反向开仓或无条件 IOC 到期回退 | 小型价格接受者域和 reduce-only 处置授权 |
 | 以固定后验分支、256 个状态、8000 条转移等预编译容量作为模型支持条件 | 共享资源预算、可量化逃逸质量和效用尾界；保留交易所及实际通信容量 |
 
 对应删除范围包括配置键、生成器、feature、序列化版本、调用者、安装脚本、CLI 帮助、告警和验收用例。撤销旧经营限制需要授权迁移。固定手数、档数、持仓时长与 TTL 不作为经营必填参数。

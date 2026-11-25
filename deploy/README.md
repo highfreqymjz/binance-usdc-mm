@@ -101,3 +101,5 @@ manifest 覆盖全部二进制、启动器、systemd、构建/ABI 记录与可�
 `EconomicWait` 本身不是故障；Shadow 无真实自有订单时出现 `ModelUnavailable` 可能是符合预期的状态；但 Real 持有未决订单且保护机制无法正常运行，必须按风险处理。
 
 [状态恢复与到期处置](../docs/OPERATIONS.md)
+
+Real 的处置授权需区分正常 post-only 报价、主动 reduce-only 与模型失效时的紧急减仓，绑定账户、合约、版本和时限。旧版仅被动处置的授权不能隐式扩大。
