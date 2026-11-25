@@ -1532,7 +1532,7 @@ fn paired_decision(
                 .into(),
         );
         if observation_only {
-            omissions.push("Shadow ranks executable prefixes by calibrated or transported value differences, or by represented differences when no complete payoff range is released. Represented differences leave filtering error untransported".into());
+            omissions.push("Shadow uses the same calibrated and transported economic qualification as Real. A candidate without a complete payoff range is not eligible".into());
         }
         if comparison.public_shadow_candidate.as_ref() == Some(&candidate.action) {
             omissions.push("Public Shadow choice assumes the modeled root without outstanding exposure. Venue lattice, current request capacity, quantity limits and any released visible-exit limit were checked. Private account eligibility is unknown".into());
