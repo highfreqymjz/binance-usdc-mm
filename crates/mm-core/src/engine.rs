@@ -2000,84 +2000,20 @@ impl State {
         // The explicit mandate first (§4.3): T, gross and holding limits.
         let mandate = &self.config.mandate;
         mandate.complete()?;
-        if mandate
-            .max_exposure_atom_ns
-            .is_some_and(|limit| self.exposure_atom_ns >= limit)
-        {
-            return Err("directional exposure-time budget exhausted: no new risk".into());
-        }
-        self.check_horizon(now, true)?;
-        if let (Some(since), Some(limit)) = (self.position_since_ns, mandate.max_holding_ns)
-            && now.saturating_sub(since) > limit
-        {
-            return Err("position held beyond the mandate's holding limit: no new risk".into());
-        }
+        self.check_horizon(now)?;
         Ok(())
     }
-    /// The valuation horizon alone: a finite absolute T, before the venue's
-    /// next funding settlement on a valid server-clock conversion. This is
+    /// The valuation horizon alone: a finite absolute T. This is
     /// what a no-send valuation of a hypothetical Maker action needs; it
-    /// grants no quote side, exposure, holding or exit authorization, which
+    /// grants no quote side, exposure or exit authorization, which
     /// `check_risk_horizon` adds for an action that may be sent.
     pub(crate) fn check_evaluation_horizon(&self, now: u64) -> Result<()> {
-        self.check_horizon(now, false)
+        self.check_horizon(now)
     }
-    /// `through_t`: the server-clock proof must remain valid until T (an
-    /// action that may be sent). A valuation converts T with the current
-    /// valid proof's offset bound instead.
-    fn check_horizon(&self, now: u64, through_t: bool) -> Result<()> {
+    fn check_horizon(&self, now: u64) -> Result<()> {
         let mandate = &self.config.mandate;
         if mandate.expires_ns.is_none_or(|t| now >= t) {
             return Err("risk mandate expired at its absolute T: no new risk".into());
-        }
-        // The release does not model funding cash flows: the authorization
-        // must end before the venue's next settlement (premiumIndex
-        // nextFundingTime), and an unknown schedule admits nothing.
-        let clock = self
-            .authority_sources
-            .get("/fapi/v1/time")
-            .filter(|proof| {
-                proof.receive_ns <= now
-                    && proof.valid_until_ns.is_some_and(|until| {
-                        if through_t {
-                            mandate.expires_ns.is_some_and(|t| t <= until)
-                        } else {
-                            now <= until
-                        }
-                    })
-                    && !self.authority_faults.contains_key("/fapi/v1/time")
-            })
-            .ok_or("funding deadline lacks a valid server-clock conversion through T")?;
-        let wall = clock
-            .wall_time_ns
-            .ok_or("funding deadline lacks received wall time")?;
-        let (_, upper_ms) = clock
-            .clock_offset_ms
-            .ok_or("funding deadline lacks server offset bound")?;
-        let terminal = mandate.expires_ns.ok_or("risk mandate has no T")?;
-        // The offset is server minus local wall time. Preserve nanoseconds;
-        // both serverTime and the recorded local wall sample were truncated
-        // to milliseconds. Their two rounding intervals are added upward.
-        let server_terminal_upper = i128::from(wall)
-            + i128::from(
-                terminal
-                    .checked_sub(clock.receive_ns)
-                    .ok_or("T predates clock proof")?,
-            )
-            + i128::from(upper_ms) * 1_000_000
-            + 2_000_000;
-        if server_terminal_upper <= 0 {
-            return Err("invalid server deadline conversion".into());
-        }
-        match &self.funding_forecast {
-            Some(f) if server_terminal_upper < i128::from(f.next_funding_ms) * 1_000_000 => {}
-            Some(_) => {
-                return Err(
-                    "authorization spans the next funding settlement, which the release does not model"
-                        .into(),
-                );
-            }
-            None => return Err("funding schedule unknown: no new risk".into()),
         }
         Ok(())
     }
@@ -3499,14 +3435,6 @@ impl State {
             self.exposure_atom_ns = exposure;
         } else {
             self.halted.insert(RISK_NUMERIC_HALT.into());
-        }
-        if self
-            .config
-            .mandate
-            .max_exposure_atom_ns
-            .is_some_and(|limit| self.exposure_atom_ns >= limit)
-        {
-            self.halted.insert(EXPOSURE_BUDGET_HALT.into());
         }
         if self.ledger.position != 0
             && let Some(h) = &self.health
@@ -5249,7 +5177,7 @@ impl State {
                 self.continuous_time = Some(delivered.time);
                 self.continuous_flow = Some(match &proposal.decision.choice {
                     crate::joint::qvi::Choice::Wait(id) => {
-                        crate::joint::qvi_runtime::physical_action_id(id)?.to_owned()
+                        id.to_owned()
                     },
                     crate::joint::qvi::Choice::Intervene(_) => artifact.baseline_action.clone(),
                     crate::joint::qvi::Choice::Boundary | crate::joint::qvi::Choice::Terminal => {
@@ -6480,7 +6408,7 @@ impl Refilter {
                     context.continuous_state = Some(projection);
                     context.continuous_flow = Some(match &proposal.decision.choice {
                         crate::joint::qvi::Choice::Wait(id) => {
-                        crate::joint::qvi_runtime::physical_action_id(id)?.to_owned()
+                        id.to_owned()
                     },
                         crate::joint::qvi::Choice::Intervene(_) => {
                             installed.baseline_action.clone()
@@ -8265,18 +8193,7 @@ impl Engine {
             // Demand left by evidence steps was compiled where it arose.
             artifact.joint.law.take_frontier_demand();
         }
-        // One deadline for the whole decision, every retry included: the
-        // earliest review the release can choose (`minimum_review_seconds`).
-        // Past it the last solve's result stands; the rows its demand
-        // compiled stay for the next decision.
         let started = std::time::Instant::now();
-        let deadline = self
-            .state
-            .continuous
-            .as_ref()
-            .map(|a| a.joint.rooted_window.minimum_review_seconds)
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map(std::time::Duration::from_secs_f64);
         // The whole decision's wall clock: its information is stale after
         // the release's longest review interval, so no part of it may run
         // longer (a 100 s decision on the single writer stopped the live
@@ -8294,14 +8211,11 @@ impl Engine {
             let result = solve(self);
             // Frontier expansion serves the next attempt. Do not start it
             // on the writer when this decision can no longer retry.
-            if deadline.is_some_and(|d| started.elapsed() >= d)
-                || wall.is_some_and(|d| std::time::Instant::now() >= d)
-            {
+            if wall.is_some_and(|d| std::time::Instant::now() >= d) {
                 break result;
             }
             match self.extend_demanded_frontier() {
-                Ok(true) if deadline.is_none_or(|d| started.elapsed() < d)
-                    && wall.is_none_or(|d| std::time::Instant::now() < d) => continue,
+                Ok(true) if wall.is_none_or(|d| std::time::Instant::now() < d) => continue,
                 Ok(true) => break Err(format!(
                     "{}: frontier changed after the final solve",
                     crate::joint::qvi::COMPUTE_DEADLINE

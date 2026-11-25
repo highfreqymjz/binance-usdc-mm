@@ -28,7 +28,7 @@ fn fixture() -> Result<(Artifact, JointPosterior)> {
         "other_events":[{"mode":0,"flow":"close","label":"settlement","destination_slots":[],"destination_commands":[],"effect_guard":[]}],
         "events":[{"sweep":null,"mode":1,"flow":"hold","label":"idle","public_label":null,"completion":null,"fill_legs":[],"destination_slots":[],"destination_commands":[],"effect_guard":[],"priority_guard":[],"price_guard":[]}],
         "maximum_branches":64,"maximum_pending":4,"maximum_observations":64,
-        "delivery":{"evidence_sha256":"a".repeat(64),"physical_calibration_sha256":"b".repeat(64),"private_echo_policy":"Reject","private_sizes":[{"quantity_atoms":null,"weight":1}],"hypotheses":[{"initial":[1],"transitions":[[0]],"public_rates":[0],"private_rates":[0]}]},
+        "delivery":{"provenance":{"not_identified":{"reason":"analytical fixture"}},"physical_calibration_sha256":"b".repeat(64),"private_echo_policy":"Reject","private_sizes":[{"quantity_atoms":null,"weight":1}],"hypotheses":[{"initial":[1],"transitions":[[0]],"public_rates":[0],"private_rates":[0]}]},
         "command_activations":[],"local_execution":[],"order_price_fields":[[field(10.)],[]],"command_price_fields":[[],[]],"interventions":[]})).unwrap();
     let mut p = model.joint_prior(
         &law,
@@ -63,6 +63,7 @@ fn fixture() -> Result<(Artifact, JointPosterior)> {
         maximum_depth: 16,
     };
     let artifact = Artifact::new(ArtifactData {
+        lineage: None,
             flat_continuation_v1: None,
             disposal_continuation_v1: None,
             paired_continuation_v1: None,
@@ -71,6 +72,7 @@ fn fixture() -> Result<(Artifact, JointPosterior)> {
         maximum_review_seconds: 0.5,
         baseline_action: "hold".into(),
         joint: JointRuntime {
+            recipe: None,
             source_axes: vec![b::JointSourceAxes {
                 label: "other:settlement".into(),
                 axes: vec![],
@@ -104,7 +106,6 @@ fn fixture() -> Result<(Artifact, JointPosterior)> {
             }),
             rooted_window: RootedWindowContract {
                 seconds: 0.125,
-                minimum_review_seconds: 0.5,
                 seed: p.clone(),
                 options,
             },
@@ -355,6 +356,7 @@ fn selected_row_weights_both_wealth_and_first_hit() -> Result<()> {
     let restricted = |value| {
         Some(qvi::SparseRestricted {
             value,
+            policy_error: Some(0.),
             error: Some(0.),
         })
     };
@@ -460,16 +462,25 @@ fn forced_flow_reoptimizes_at_visible_settlement_and_stops_at_t() -> Result<()> 
     let hash = a.value_hash()?;
     let k = a.current_joint_kernel_version()?;
     let value = a.forecast_action_value(&hash, &k, &p, "close", 750_000_000)?;
-    let dt = 0.125;
+    let dt = 0.125_f64;
+    let receipt = -(-dt).exp_m1();
     let mut expected = 0.;
     let mut silent = 1.;
     for i in 1..=4 {
         let t = i as f64 * dt;
-        expected += silent * dt * (-2. * t - 4. + 3. * (0.5 - t));
-        silent *= 1. - dt;
+        expected += silent * receipt * (-2. * t - 4. + 3. * (0.5 - t));
+        silent *= (-dt).exp();
     }
     expected += silent * (-1. - 6.);
     assert!((value.incremental_estimate - expected).abs() < 1e-10, "{value:?} vs {expected}");
+    // The cash function on receipt has slope -5. Endpoint settlement can
+    // lose at most 5 * dt per received path relative to its actual time.
+    let exact = -7.5 + 3.0 * (-0.5_f64).exp();
+    let timing_loss = exact - value.incremental_estimate;
+    assert!(timing_loss >= 0.0 && timing_loss <= 5.0 * dt * -(-0.5_f64).exp_m1());
+    if let Some(bound) = value.incremental_bound {
+        assert!(bound.lower <= exact && exact <= bound.upper);
+    }
     let total = expected + 12.;
     assert!((value.modeled_final_estimate - total).abs() < 1e-10);
     assert!(value.modeled_final_wealth.is_some_and(|w| w.lower <= total && total <= w.upper));
@@ -538,17 +549,14 @@ fn frozen_core_action_shares_partial_order_stage_and_fixed_exit() -> Result<()> 
 }
 
 #[test]
-fn markout_horizon_and_released_review_have_distinct_effects() -> Result<()> {
+fn markout_horizon_uses_the_adaptive_review_clock() -> Result<()> {
     let (mut artifact, posterior) = fixture()?;
     let mut slow = artifact.model.modes[0].flows[0].clone();
     slow.id = "slow".into();
     slow.wealth_rate[0].intercept = -2.;
     artifact.model.modes[0].flows.push(slow);
     artifact.joint.rooted_window.seconds = 0.5;
-    artifact.joint.rooted_window.minimum_review_seconds = 0.125;
-    artifact.joint.rooted_window.options.maximum_actions = 16;
-    // Three flows with up to three review choices must fit this fixture.
-    artifact.joint.rooted_window.options.maximum_actions = 9;
+    artifact.joint.rooted_window.options.maximum_actions = 3;
     let config: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../../examples/binance-shadow.json"
     )).unwrap();
@@ -559,14 +567,10 @@ fn markout_horizon_and_released_review_have_distinct_effects() -> Result<()> {
     let run = |id, h| super::super::action_outcome::forecast_order_action(&core, id, h);
     let a = run("slow", 125_000_000)?;
     let b = run("slow", 250_000_000)?;
-    let c = run("slow@review:2", 250_000_000)?;
-    assert_eq!((a.review_seconds, b.review_seconds, c.review_seconds), (0.5, 0.5, 0.125));
+    assert_eq!((a.review_seconds, b.review_seconds), (0.5, 0.5));
     assert_eq!(a.forecast?.outcome.step_end_times.last(), Some(&0.125));
     assert_eq!(b.forecast?.outcome.step_end_times.last(), Some(&0.25));
     assert_eq!(a.continuation?.modeled_final_estimate, b.continuation?.modeled_final_estimate);
-    // Initial 12, -2/s until review, +2/s until T, then disposal worth -6.
-    assert!((c.continuation?.modeled_final_estimate - 6.5).abs() < 1e-10);
-    assert!(run("slow@review:3", 125_000_000).is_err());
     Ok(())
 }
 

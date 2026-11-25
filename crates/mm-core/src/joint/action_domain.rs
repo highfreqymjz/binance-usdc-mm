@@ -8,6 +8,30 @@ use crate::{Result, rules::LimitRules};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Changes in the resting portfolio implied by a command prefix. Protocol
+/// ordering stays on the Plan and each candidate is revalued jointly.
+pub(super) fn portfolio_distance(a: &Plan, b: &Plan) -> (usize, u128, u128) {
+    fn legs(plan: &Plan) -> Vec<(i8, u64, i64, i64)> {
+        let mut legs: Vec<_> = plan.commands.iter().map(|cmd| match &cmd.action {
+            Action::Post { side, price, lots, .. } => (*side, 0, *price, *lots),
+            Action::Amend { key, price, total_lots } => (2, key.id, *price, *total_lots),
+            Action::Cancel { key } => (3, key.id, 0, 0),
+            Action::Reduce { side, lots, limit } => (4 * side, 0, *limit, *lots),
+        }).collect();
+        legs.sort_unstable();
+        legs
+    }
+    let (a, b) = (legs(a), legs(b));
+    let mut changed = a.len().abs_diff(b.len());
+    let (mut prices, mut quantities) = (0u128, 0u128);
+    for (left, right) in a.iter().zip(&b) {
+        changed += usize::from(left != right);
+        prices += u128::from(left.2.abs_diff(right.2));
+        quantities += u128::from(left.3.abs_diff(right.3));
+    }
+    (changed, prices, quantities)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Slot {

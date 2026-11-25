@@ -524,10 +524,6 @@ pub struct RootedWindowContract {
     /// The actual causal posterior the release was built from; activation
     /// refilters recorded history from it, it is never a fresh prior.
     pub seed: JointPosterior,
-    /// Shortest review plan δ the controller may choose (seconds, at least
-    /// the deployed receive-to-decision loop): wait flows are offered with
-    /// δ = D / 2^k >= this, D the release's maximum review.
-    pub minimum_review_seconds: f64,
 }
 /// Fixed observable disposal policy g under the same physical kernel K.
 /// This describes a model contract, not permission to send real commands.
@@ -1124,10 +1120,6 @@ pub struct PairedPathRiskEvidence {
     pub breach_probability: Interval,
 }
 
-pub(crate) fn physical_action_id(id: &str) -> Result<&str> {
-    window::split_review(id).map(|(physical, _)| physical)
-}
-
 impl qvi::RootComparison {
     fn qualified_improvement(&self, candidate: &qvi::RootActionComparison) -> Option<f64> {
         if self.protection_due || candidate.prefix_risk_refusal.is_some() {
@@ -1183,8 +1175,7 @@ impl ActionEvidenceSummary {
             if pair.policy_sha256.len() != 64
                 || !pair.policy_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
                 || pair.baseline.is_empty()
-                || pair.candidate.split_once("@review:").map_or(pair.candidate.as_str(), |p| p.0)
-                    != self.action_id
+                || pair.candidate != self.action_id
             {
                 return Err("invalid paired wealth evidence scope".into());
             }
@@ -2865,9 +2856,6 @@ impl Artifact {
             || window.options.maximum_actions == 0
             || window.options.maximum_outcomes == 0
             || window.options.maximum_depth == 0
-            || !window.minimum_review_seconds.is_finite()
-            || window.minimum_review_seconds <= 0.0
-            || window.minimum_review_seconds > self.maximum_review_seconds
             || !window.seed.time.is_finite()
             || window.seed.time >= runtime.options.end
         {
@@ -3320,18 +3308,8 @@ impl Artifact {
                         .execution
                         .as_ref()
                         .ok_or("joint observation lacks execution catalog")?;
-                    let released = execution.catalog.as_ref().is_some_and(|catalog| {
-                        runtime
-                            .law
-                            .catalog_is(catalog, state.config.contract.units().lot)
-                    });
                     let project = |next: &mut JointPosterior| {
-                        execution.bind_joint_execution_with(
-                            state,
-                            &self.binding.features,
-                            next,
-                            released.then_some(runtime.law.catalog.as_slice()),
-                        )?;
+                        execution.bind_joint_execution(state, &self.binding.features, next)?;
                         self.invalidate_unbounded_account_margin(runtime, state, next)
                     };
                     project(posterior)?;
@@ -4039,19 +4017,7 @@ impl Artifact {
             .ok_or("joint action lacks execution catalog")?;
         let law = &self.joint.law;
         let units = prepared.config.contract.units();
-        if !execution
-            .catalog
-            .as_ref()
-            .is_some_and(|catalog| law.catalog_is(catalog, units.lot))
-        {
-            return Err("Core action cannot bind to a different execution catalog".into());
-        }
-        execution.bind_joint_execution_with(
-            prepared,
-            &self.binding.features,
-            &mut posterior,
-            Some(law.catalog.as_slice()),
-        )?;
+        execution.bind_joint_execution(prepared, &self.binding.features, &mut posterior)?;
         // Validate the actual fields consumed by the transition and wealth
         // laws, not just their separately declared Feature::CommandPrice refs.
         let check_price = |field: &super::belief_qvi::Affine, atoms: i64| -> Result<()> {
@@ -4386,7 +4352,7 @@ impl Artifact {
         let _timer = qvi::profile::stage(qvi::profile::Stage::Readiness);
         let risk_increasing = Self::adds_risk(plan);
         let selected = match &decision.choice {
-            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => physical_action_id(id)?,
+            qvi::Choice::Wait(id) | qvi::Choice::Intervene(id) => id.as_str(),
             qvi::Choice::Boundary | qvi::Choice::Terminal => "terminal",
         };
         let observation = if state.public_sources.values().any(|s| s.identified_gap()) {
@@ -4447,7 +4413,7 @@ impl Artifact {
             decision.error_report.chosen_candidate.as_ref().and_then(|chosen| {
                 pair.candidates.iter().find(|candidate| {
                     &candidate.action == chosen && &candidate.plan == plan
-                        && physical_action_id(&candidate.action).ok() == Some(selected)
+                        && candidate.action == selected
                         && Artifact::adds_risk(&candidate.plan)
                 }).map(|row| (pair, row))
             })

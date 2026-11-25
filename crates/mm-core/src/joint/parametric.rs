@@ -1844,6 +1844,35 @@ fn known_terminal(state: &State, id: u64, order: &crate::engine::ManagedOrder) -
         .is_some_and(|report| report.order.id == id && report.order.generation == order.generation)
 }
 
+/// Immutable Core intents in creation order with their unresolved dependencies.
+fn unresolved_intents(state: &State) -> Result<Vec<(&crate::engine::Intent, Vec<usize>)>> {
+    let mut pending = Vec::new();
+    let mut indices = std::collections::BTreeMap::new();
+    for (&id, intent) in &state.commands {
+        match intent.status {
+            CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned => continue,
+            CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted
+                | CommandStatus::Unknown if id == intent.command.id => {}
+            _ => return Err("unresolved execution command outside supported phases".into()),
+        }
+        let mut dependencies = Vec::new();
+        for predecessor in &intent.command.after_ack {
+            let prior = state.commands.get(predecessor).ok_or("command dependency absent")?;
+            if prior.status != CommandStatus::Confirmed {
+                dependencies.push(*indices.get(predecessor).ok_or("dependency is failed or out of order")?);
+            }
+        }
+        dependencies.sort_unstable();
+        validate_dependencies(pending.len(), &dependencies)?;
+        if !dependencies.is_empty() && intent.status != CommandStatus::Waiting {
+            return Err("active command has an unconfirmed dependency".into());
+        }
+        indices.insert(id, pending.len());
+        pending.push((intent, dependencies));
+    }
+    Ok(pending)
+}
+
 impl Slot {
     pub fn order<'a>(&self, state: &'a State) -> Result<(u64, &'a crate::engine::ManagedOrder)> {
         if ![-1, 1].contains(&self.side) {
@@ -2555,21 +2584,7 @@ impl Execution {
     /// Only absolute identities are removed. Unknown execution phases remain
     /// an error; a missing or failed dependency is never treated as confirmed.
     pub fn pending_commands(state: &State) -> Result<Vec<(u64, CatalogCommand)>> {
-        let pending: Vec<_> = state
-            .commands
-            .iter()
-            .filter(|(_, c)| {
-                !matches!(
-                    c.status,
-                    CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-                )
-            })
-            .collect();
-        let indices: std::collections::BTreeMap<_, _> = pending
-            .iter()
-            .enumerate()
-            .map(|(index, (id, _))| (**id, index))
-            .collect();
+        let pending = unresolved_intents(state)?;
         let mut active = std::collections::BTreeMap::new();
         for side in [-1_i8, 1] {
             for (index, (id, _)) in state
@@ -2593,42 +2608,16 @@ impl Execution {
         // This remains computable when a fill removes an active order; numeric
         // interleaving between vanished orders and current ranks is irrelevant.
         let mut absent = std::collections::BTreeMap::new();
-        for (id, command) in &pending {
-            let target = order_id(**id, &command.command.action);
+        for (command, _) in &pending {
+            let target = order_id(command.command.id, &command.command.action);
             if !active.contains_key(&target) && !absent.contains_key(&target) {
                 absent.insert(target, absent.len());
             }
         }
         let mut result = Vec::with_capacity(pending.len());
-        for (index, (id, intent)) in pending.iter().enumerate() {
-            if intent.command.id != **id
-                || !matches!(
-                    intent.status,
-                    CommandStatus::Waiting
-                        | CommandStatus::Prepared
-                        | CommandStatus::Attempted
-                        | CommandStatus::Unknown
-                )
-            {
-                return Err("unresolved execution command outside supported phases".into());
-            }
-            let mut after_ack = Vec::new();
-            for dependency in &intent.command.after_ack {
-                let predecessor = state
-                    .commands
-                    .get(dependency)
-                    .ok_or("command dependency absent")?;
-                if predecessor.status == CommandStatus::Confirmed {
-                    continue;
-                }
-                after_ack.push(*indices.get(dependency).ok_or("command dependency failed")?);
-            }
-            after_ack.sort_unstable();
-            validate_dependencies(index, &after_ack)?;
-            if !after_ack.is_empty() && intent.status != CommandStatus::Waiting {
-                return Err("active command has an unconfirmed dependency".into());
-            }
-            let target = order_id(**id, &intent.command.action);
+        for (intent, after_ack) in pending {
+            let id = intent.command.id;
+            let target = order_id(id, &intent.command.action);
             let order = match active.get(&target) {
                 Some(order) => order.clone(),
                 None => CatalogOrderRef::Absent {
@@ -2685,7 +2674,7 @@ impl Execution {
                 },
             };
             result.push((
-                **id,
+                id,
                 CatalogCommand {
                     action,
                     status: intent.status,
@@ -2696,16 +2685,11 @@ impl Execution {
         Ok(result)
     }
     pub fn pending_command_price(state: &State, index: usize) -> Result<Option<f64>> {
-        let commands = Self::pending_commands(state)?;
-        let Some((id, _)) = commands.get(index) else {
+        let commands = unresolved_intents(state)?;
+        let Some((intent, _)) = commands.get(index) else {
             return Ok(None);
         };
-        let action = &state
-            .commands
-            .get(id)
-            .ok_or("pending command absent")?
-            .command
-            .action;
+        let action = &intent.command.action;
         let price = match action {
             Action::Post { price, .. } | Action::Amend { price, .. } => Some(*price),
             Action::Reduce { limit, .. } => *limit,
@@ -2942,68 +2926,36 @@ impl Execution {
 }
 
 impl Execution {
-    /// Canonical order keys in the exact catalog slot order. Accounted fills
-    /// and terminal orders are not invented from a physical posterior.
+    /// Read observable order identities and generations from the Core. The side
+    /// layout only determines the addresses used by the existing price fields.
     pub fn joint_order_bindings(
         &self,
         state: &State,
-        features: &[Feature],
+        _features: &[Feature],
     ) -> Result<Vec<Option<super::belief_qvi::JointOrderBinding>>> {
-        self.joint_order_bindings_with(state, features, None)
-    }
-    /// `released_modes` as in `bind_joint_execution_with`.
-    pub fn joint_order_bindings_with(
-        &self,
-        state: &State,
-        features: &[Feature],
-        released_modes: Option<&[CatalogMode]>,
-    ) -> Result<Vec<Option<super::belief_qvi::JointOrderBinding>>> {
-        let catalog = self
-            .catalog
-            .as_ref()
-            .ok_or("joint order binding requires execution catalog")?;
-        let (mode, _) = self
-            .catalog_mode(state, features)?
-            .ok_or("joint canonical catalog mode missing")?;
-        let computed;
-        let modes: &[CatalogMode] = match released_modes {
-            Some(modes) => modes,
-            None => {
-                computed = catalog.modes_shared(state.config.contract.units().lot)?;
-                &computed
+        let sides = &self.catalog.as_ref().ok_or("joint slot layout missing")?.sides;
+        let positions = |side| sides.iter().enumerate()
+            .filter_map(move |(index, &s)| (s == side).then_some(index));
+        let mut slots = [positions(-1), positions(1)];
+        let mut result = vec![None; sides.len()];
+        for (&id, order) in &state.orders {
+            if order.order.terminal || known_terminal(state, id, order) {
+                continue;
             }
-        };
-        let mut result = vec![None; modes[mode].sides.len()];
-        for side in [-1i8, 1] {
-            let orders: Vec<_> = state
-                .orders
-                .iter()
-                .filter(|(id, o)| {
-                    !o.order.terminal
-                        && !known_terminal(state, **id, o)
-                        && o.order.side == i64::from(side)
-                })
-                .collect();
-            let slots: Vec<_> = modes[mode]
-                .sides
-                .iter()
-                .enumerate()
-                .filter(|(_, (s, o))| *s == side && matches!(o, SideState::Order { .. }))
-                .map(|(slot, _)| slot)
-                .collect();
-            if orders.len() != slots.len() {
-                return Err("canonical joint slot cardinality mismatch".into());
-            }
-            for ((id, order), slot) in orders.into_iter().zip(slots) {
-                result[slot] = Some(super::belief_qvi::JointOrderBinding {
-                    key: super::belief_qvi::JointOrderIdentity::Canonical(OrderKey {
-                        id: *id,
-                        generation: order.generation,
-                    }),
-                    side,
-                    price_atoms: Some(known_order_price(state, *id)?),
-                });
-            }
+            let side = order.order.side;
+            let slot = match side {
+                -1 => slots[0].next(),
+                1 => slots[1].next(),
+                _ => return Err("invalid active order side".into()),
+            }.ok_or("active order exceeds physical slot layout")?;
+            result[slot] = Some(super::belief_qvi::JointOrderBinding {
+                key: super::belief_qvi::JointOrderIdentity::Canonical(OrderKey {
+                    id,
+                    generation: order.generation,
+                }),
+                side: side as i8,
+                price_atoms: Some(known_order_price(state, id)?),
+            });
         }
         Ok(result)
     }
@@ -3016,13 +2968,10 @@ impl Execution {
         use super::belief_qvi::{
             JointCommandBinding, JointCommandIdentity, JointOrderBinding, JointOrderIdentity,
         };
-        Self::pending_commands(state)?
+        unresolved_intents(state)?
             .into_iter()
-            .map(|(id, _)| {
-                let intent = state
-                    .commands
-                    .get(&id)
-                    .ok_or("joint command intent absent")?;
+            .map(|(intent, _)| {
+                let id = intent.command.id;
                 let price = |ticks: i64| {
                     ticks
                         .checked_mul(state.config.contract.units().tick)
@@ -3097,19 +3046,6 @@ impl Execution {
         features: &[Feature],
         posterior: &mut super::belief_qvi::JointPosterior,
     ) -> Result<()> {
-        self.bind_joint_execution_with(state, features, posterior, None)
-    }
-    /// `released_modes`: the catalog modes already materialized in the
-    /// released joint law, when the caller has verified they equal
-    /// `catalog.modes(lot)` (`JointLaw::catalog_is`). Rebuilding them cost
-    /// about 0.9 ms on every received frame.
-    pub fn bind_joint_execution_with(
-        &self,
-        state: &State,
-        features: &[Feature],
-        posterior: &mut super::belief_qvi::JointPosterior,
-        released_modes: Option<&[CatalogMode]>,
-    ) -> Result<()> {
         use super::belief_qvi::{JointCommandIdentity, JointOrderIdentity};
         let actual_commands = self.joint_command_bindings(state)?;
         if posterior.known_commands.len() != actual_commands.len() {
@@ -3166,6 +3102,26 @@ impl Execution {
                 }
             }
         }
+        let canonical = self.joint_order_bindings(state, features)?;
+        if canonical.len() != posterior.known_order_keys.len() {
+            return Err("known order layout differs from Core".into());
+        }
+        for (slot, prior) in posterior.known_order_keys.iter().enumerate() {
+            let Some(prior) = prior else { continue };
+            if matches!(prior.key, JointOrderIdentity::Planned { .. }) {
+                let actual = canonical[slot].as_ref().ok_or("prepared Core order absent")?;
+                if prior.side != actual.side {
+                    return Err("prepared Core order side differs".into());
+                }
+                match order_map.iter().find(|(key, _)| *key == prior.key) {
+                    Some((_, expected)) if expected != actual => {
+                        return Err("command and order bindings disagree".into());
+                    }
+                    Some(_) => {}
+                    None => order_map.push((prior.key.clone(), actual.clone())),
+                }
+            }
+        }
         let remap_order = |order: &mut super::belief_qvi::JointOrderBinding| {
             if let Some((_, actual)) = order_map.iter().find(|(key, _)| *key == order.key) {
                 *order = actual.clone();
@@ -3191,6 +3147,9 @@ impl Execution {
             }
             for order in branch.order_keys.iter_mut().flatten() {
                 remap_order(order);
+                if matches!(order.key, JointOrderIdentity::Planned { .. }) {
+                    return Err("physical planned order lacks a Core generation".into());
+                }
             }
             for notification in &mut branch.pending {
                 for fill in &mut notification.fills {
@@ -3205,7 +3164,6 @@ impl Execution {
             remap_order(&mut claim.order);
         }
         posterior.known_commands = actual_commands;
-        let canonical = self.joint_order_bindings_with(state, features, released_modes)?;
         for claim in &posterior.terminal_claims {
             let super::belief_qvi::JointOrderIdentity::Canonical(key) = &claim.order.key else {
                 return Err(
@@ -3248,67 +3206,7 @@ impl Execution {
                 return Err("unaccounted terminal report lacks a joint claim".into());
             }
         }
-        posterior.known_order_keys = canonical.clone();
-        let catalog = self
-            .catalog
-            .as_ref()
-            .ok_or("joint order binding requires catalog")?;
-        let computed;
-        let modes: &[CatalogMode] = match released_modes {
-            Some(modes) => modes,
-            None => {
-                computed = catalog.modes_shared(state.config.contract.units().lot)?;
-                &computed
-            }
-        };
-        for branch in &mut posterior.branches {
-            let mode = modes
-                .get(branch.state.mode)
-                .ok_or("unknown physical catalog mode")?;
-            if branch.order_keys.len() != mode.sides.len() {
-                return Err("physical binding and catalog slot mismatch".into());
-            }
-            for side in [-1i8, 1] {
-                let slots: Vec<_> = mode
-                    .sides
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (s, o))| *s == side && matches!(o, SideState::Order { .. }))
-                    .map(|(slot, _)| slot)
-                    .collect();
-                let existing: Vec<_> = branch
-                    .order_keys
-                    .iter()
-                    .flatten()
-                    .filter(|o| o.side == side)
-                    .cloned()
-                    .collect();
-                let candidates: Vec<_> = canonical
-                    .iter()
-                    .flatten()
-                    .filter(|o| {
-                        o.side == side
-                            && !existing.iter().any(|e| e.key == o.key)
-                            && !branch.pending.iter().any(|p| {
-                                p.fills.iter().any(|f| f.order.key == o.key)
-                                    || p.completion.as_ref().is_some_and(|c| c.order.key == o.key)
-                            })
-                    })
-                    .cloned()
-                    .collect();
-                let mut unused = candidates.into_iter();
-                for slot in slots {
-                    if branch.order_keys[slot].as_ref().is_none_or(|o| {
-                        matches!(o.key, super::belief_qvi::JointOrderIdentity::Planned { .. })
-                    }) {
-                        branch.order_keys[slot] =
-                            Some(unused.next().ok_or(
-                                "new physical order lacks authoritative prepared binding",
-                            )?);
-                    }
-                }
-            }
-        }
+        posterior.known_order_keys = canonical;
         Ok(())
     }
 }

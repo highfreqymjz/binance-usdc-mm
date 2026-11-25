@@ -580,7 +580,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let mut output = std::io::BufWriter::new(std::io::stdout().lock());
             output.write_all(b"{\"actions\":[").map_err(|e| e.to_string())?;
             for (index, id) in actions.into_iter().enumerate() {
-                let base_id = id.split_once("@review:").map_or(id, |(base, _)| base);
+                let base_id = id;
                 let group = groups.get(base_id).copied();
                 if let Some(group) = group { *evaluated.entry(group).or_insert(0usize) += 1; }
                 let mut row = serde_json::json!({"action": id, "economic_action": group});

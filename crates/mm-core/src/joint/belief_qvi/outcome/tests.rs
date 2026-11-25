@@ -68,7 +68,7 @@ impl Fixture {
             label: "sell-one".into(),
             kernel: vec![vec![rate]].into(),
             // Self-financing one-lot buy at 100 ticks, marked at 98 ticks.
-            wealth: vec![vec![field(-2.0)]],
+            wealth: vec![vec![field(-2.0)]].into(),
             reset: Reset {
                 mode: 1,
                 scale: vec![1.0; 2],
@@ -114,7 +114,7 @@ impl Fixture {
             hidden_states: 1,
             hypotheses: vec![],
             dimension: 2,
-            modes: vec![mode(vec![sweep]), mode(vec![])],
+            modes: vec![mode(vec![sweep]).into(), mode(vec![]).into()],
             risk_budgets: vec![],
             truncated_axes: vec![],
         };
@@ -192,10 +192,10 @@ impl Fixture {
                     .collect(),
                 priority_guard: vec![],
                 price_guard: vec![],
-            }],
-            other_events: vec![],
-            interventions: vec![],
-            local_execution: vec![],
+            }].into(),
+            other_events: Default::default(),
+            interventions: Default::default(),
+            local_execution: Default::default(),
             command_activations: (0..2)
                 .filter(|_| cancel_in_flight)
                 .map(|mode| CommandActivationBinding {
@@ -208,7 +208,7 @@ impl Fixture {
             order_price_fields: vec![vec![field(100.0)]; 2],
             command_price_fields: vec![vec![None; usize::from(cancel_in_flight)]; 2],
             delivery: NotificationLaw {
-                evidence_sha256: "a".repeat(64),
+                provenance: crate::joint::belief_qvi::LawProvenance::NotIdentified { reason: "analytical fixture".into() },
                 physical_calibration_sha256: "b".repeat(64),
                 private_echo_policy: PrivateEchoPolicy::Reject,
                 private_sizes: vec![NotificationSize {
@@ -309,13 +309,18 @@ impl Fixture {
     }
 }
 
+fn assert_mass(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() <= 1e-12, "{actual} vs {expected}");
+}
+
 #[test]
 fn keep_partial_sweep_joins_fill_mark_and_wealth() -> Result<()> {
     let f = Fixture::new(false, 8)?;
     let out = f.outcome(1)?;
     assert_eq!(out.step_end_times, [2.25]);
     assert_eq!(out.order, f.order);
-    assert_eq!(out.fill_probability, 1.0 / 8.0);
+    let fill = -(-0.125_f64).exp_m1();
+    assert_mass(out.fill_probability, fill);
     assert_eq!(out.conditional_markout_ticks, Some(-2.0));
     assert_eq!(out.numerical_error_upper, None);
     assert_eq!(out.cells.len(), 2);
@@ -335,23 +340,25 @@ fn keep_partial_sweep_joins_fill_mark_and_wealth() -> Result<()> {
     assert_eq!(hit.branch.order_keys, [Some(f.order.clone())]);
     assert_eq!(
         (
-            hit.branch.mass,
+
             hit.branch.state.coordinates[0],
             hit.inventory_lots,
             hit.branch.accrued_wealth
         ),
-        (0.125, 98.0, 1, -2.0)
+        (98.0, 1, -2.0)
     );
+    assert_mass(hit.branch.mass, fill);
     let miss = cell(None);
+    assert_mass(miss.branch.mass, 1.0 - fill);
     assert_eq!(miss.path, OrderPath::default());
     assert_eq!(
         (
-            miss.branch.mass,
+
             miss.branch.state.coordinates[0],
             miss.inventory_lots,
             miss.branch.accrued_wealth
         ),
-        (0.875, 103.0, 0, 0.0)
+        (103.0, 0, 0.0)
     );
     Ok(())
 }
@@ -366,19 +373,29 @@ fn pending_cancel_races_fill_until_physical_effect() -> Result<()> {
             .entry((cell.path.first_fill_step, cell.path.cancel_effect_step))
             .or_insert(0.0) += cell.branch.mass;
     }
-    // Per exposed bin: 1/8 fill, 1/4 cancel effect, 5/8 neither.
-    assert_eq!(
-        mass,
-        BTreeMap::from([
-            ((None, None), 25.0 / 64.0),
-            ((None, Some(1)), 0.25),
-            ((None, Some(2)), 5.0 / 32.0),
-            ((Some(1), None), 3.0 / 32.0),
-            ((Some(1), Some(2)), 1.0 / 32.0),
-            ((Some(2), None), 5.0 / 64.0),
-        ])
-    );
-    assert_eq!(out.fill_probability, 13.0 / 64.0);
+    // Before the first event the fill and cancel intensities are 0.5 and 1.
+    // A fill leaves the cancel clock running for the rest of the same bin.
+    let survive = (-1.5_f64 * 0.25).exp();
+    let cancel_first = (1.0 - survive) / 1.5;
+    let fill_first = 0.5 * cancel_first;
+    let cancel_survival = (-0.25_f64).exp();
+    let fill_only = cancel_survival * -(-0.125_f64).exp_m1();
+    let both = fill_first - fill_only;
+    let expected = BTreeMap::from([
+        ((None, None), survive * survive),
+        ((None, Some(1)), cancel_first),
+        ((None, Some(2)), survive * cancel_first),
+        ((Some(1), Some(1)), both),
+        ((Some(1), None), fill_only * cancel_survival),
+        ((Some(1), Some(2)), fill_only * (1.0 - cancel_survival)),
+        ((Some(2), Some(2)), survive * both),
+        ((Some(2), None), survive * fill_only),
+    ]);
+    assert_eq!(mass.len(), expected.len());
+    for (path, probability) in expected {
+        assert_mass(mass[&path], probability);
+    }
+    assert_mass(out.fill_probability, fill_first * (1.0 + survive));
     assert_eq!(out.conditional_markout_ticks, Some(-2.0));
     Ok(())
 }
@@ -474,7 +491,7 @@ fn bundle_fifo_sweep_preserves_joint_paths_and_conditional_price_changes() -> Re
         ..one.fill_legs[0].clone()
     });
     both.destination_slots.clear();
-    law.events.push(both);
+    law.events.push_back(both);
 
     model.modes.push(model.modes[1].clone());
     let marks = &mut model.modes[0].flows[0].observations;
@@ -484,7 +501,7 @@ fn bundle_fifo_sweep_preserves_joint_paths_and_conditional_price_changes() -> Re
     // For Q>=2 the Hawkes memory increment Q/(Q+1) lies in [2/3,1].
     large.reset.shift = vec![-9.0, 5.0 / 6.0];
     law.maximum_sweep_jump_error = 0.17;
-    large.wealth = vec![vec![field(-12.0)]]; // two lots marked at 94 vs 100
+    large.wealth = vec![vec![field(-12.0)]].into(); // two lots marked at 94 vs 100
     marks.push(large);
     model.validate()?;
     let bid = |id| JointOrderBinding {
@@ -535,15 +552,13 @@ fn bundle_fifo_sweep_preserves_joint_paths_and_conditional_price_changes() -> Re
     let [back_prediction, front_prediction] = out.predictions.as_slice() else {
         panic!("expected one prediction per bid")
     };
-    let summary = |p: &ConditionalPrediction| {
-        (
-            p.fill_probability,
-            p.conditional_price_change_ticks,
-            p.conditional_markout_ticks,
-        )
-    };
-    assert_eq!(summary(front_prediction), (0.25, Some(-7.0), Some(-4.0)));
-    assert_eq!(summary(back_prediction), (0.125, Some(-9.0), Some(-6.0)));
+    let fill = -(-0.25_f64).exp_m1();
+    assert_mass(front_prediction.fill_probability, fill);
+    assert_mass(back_prediction.fill_probability, fill / 2.0);
+    for (prediction, change, markout) in [(front_prediction, -7.0, -4.0), (back_prediction, -9.0, -6.0)] {
+        assert_eq!(prediction.conditional_price_change_ticks, Some(change));
+        assert_eq!(prediction.conditional_markout_ticks, Some(markout));
+    }
 
     let mut joint = BTreeMap::new();
     for cell in &out.cells {
@@ -566,13 +581,15 @@ fn bundle_fifo_sweep_preserves_joint_paths_and_conditional_price_changes() -> Re
             );
         }
     }
-    assert_eq!(
-        joint,
-        BTreeMap::from([
-            ((0, 0), (0.75, 0, 103.0, 0.0)),
-            ((0, LOT), (0.125, 1, 98.0, -2.0)),
-            ((LOT, LOT), (0.125, 2, 94.0, -12.0)),
-        ])
-    );
+    assert_eq!(joint.len(), 3);
+    for (lots, probability, inventory, price, wealth) in [
+        ((0, 0), 1.0 - fill, 0, 103.0, 0.0),
+        ((0, LOT), fill / 2.0, 1, 98.0, -2.0),
+        ((LOT, LOT), fill / 2.0, 2, 94.0, -12.0),
+    ] {
+        let (mass, lots_held, mark, cash) = joint[&lots];
+        assert_mass(mass, probability);
+        assert_eq!((lots_held, mark, cash), (inventory, price, wealth));
+    }
     Ok(())
 }

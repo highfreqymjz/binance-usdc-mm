@@ -436,7 +436,11 @@ impl JointKernel<'_> {
                     ProjectionMode::Strict | ProjectionMode::Bounded(None)
                 ))
         {
-            if exact_receipt_clock && duration > 0.0 && fsp_seed.is_none() && receipt.is_none()
+            // A coupled-clock solve is reserved for an incoming finite FSP
+            // measure. Ordinary point posteriors use the shared local row
+            // and BirthClock path below, so the most expensive continuous
+            // coupling is never the default propagation route.
+            if exact_receipt_clock && duration > 0.0 && fsp_seed.is_some() && receipt.is_none()
                 && let Some(fsp) = self.coupled_clock_endpoint(prior, flow, duration)?
                 && let Some(mut transition) = fsp.into_transition(prior, end, unobserved || retain_silence,
                     unobserved, false, true, receipt_time, crate::joint::controller::fingerprint(&(prior, fsp_seed))?, flow)?

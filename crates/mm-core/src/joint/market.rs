@@ -135,9 +135,53 @@ pub struct Fill {
     pub quantity: i64,
     pub time: f64,
 }
+/// Observable depth used by the price-taking market law after a sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicBook {
+    bids: BTreeMap<i64, i64>,
+    asks: BTreeMap<i64, i64>,
+}
+impl PublicBook {
+    fn from_queues(bids: &BTreeMap<i64, Level>, asks: &BTreeMap<i64, Level>) -> Result<Self> {
+        let external = |levels: &BTreeMap<i64, Level>| -> Result<BTreeMap<i64, i64>> {
+            let mut result = BTreeMap::new();
+            for (&price, level) in levels {
+                let quantity = level.external()?;
+                if quantity > 0 {
+                    result.insert(price, quantity);
+                }
+            }
+            Ok(result)
+        };
+        Ok(Self {
+            bids: external(bids)?,
+            asks: external(asks)?,
+        })
+    }
+
+    fn side_mut(&mut self, side: i8) -> &mut BTreeMap<i64, i64> {
+        if side > 0 {
+            &mut self.bids
+        } else {
+            &mut self.asks
+        }
+    }
+
+    fn best(&self) -> Result<(i64, i64)> {
+        let bid = self.bids.last_key_value().ok_or(UNKNOWN_DEPTH)?.0;
+        let ask = self.asks.first_key_value().ok_or(UNKNOWN_DEPTH)?.0;
+        if bid >= ask {
+            return Err("crossed external book".into());
+        }
+        Ok((*bid, *ask))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Market {
     pub time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_book: Option<PublicBook>,
     pub bids: BTreeMap<i64, Level>,
     pub asks: BTreeMap<i64, Level>,
     pub bid_floor: i64,
@@ -151,7 +195,7 @@ pub struct Market {
     pub initial_cumulative: BTreeMap<u64, i64>,
     #[serde(default)]
     pub known_orders: BTreeSet<OrderKey>,
-    /// Cumulative ordinary service executed at each price (including own fills).
+    /// Cumulative public service at each price.
     pub trades: BTreeMap<String, i64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +258,18 @@ impl Market {
                 }
             }
         }
+        if let Some(public) = &self.public_book {
+            for (&price, &lots) in &public.bids {
+                if price < self.bid_floor || lots <= 0 {
+                    return Err("public bid outside market support".into());
+                }
+            }
+            for (&price, &lots) in &public.asks {
+                if price <= 0 || price > self.ask_ceiling || lots <= 0 {
+                    return Err("public ask outside market support".into());
+                }
+            }
+        }
         self.best()?;
         Ok(())
     }
@@ -236,38 +292,45 @@ impl Market {
                 .flat_map(|l| &l.segments)
                 .any(|s| matches!(&s.owner,Owner::Own(k) if k==key))
     }
-    pub fn best(&self) -> Result<(i64, i64)> {
-        let bid = *self
-            .bids
-            .last_key_value()
-            .ok_or("unknown best bid after coverage exhaustion")?
-            .0;
-        let ask = *self
-            .asks
-            .first_key_value()
-            .ok_or("unknown best ask after coverage exhaustion")?
-            .0;
-        if bid >= ask {
-            return Err("crossed simulated book".into());
+    fn public_depth(&self) -> Result<std::borrow::Cow<'_, PublicBook>> {
+        match &self.public_book {
+            Some(book) => Ok(std::borrow::Cow::Borrowed(book)),
+            None => Ok(std::borrow::Cow::Owned(PublicBook::from_queues(
+                &self.bids, &self.asks,
+            )?)),
         }
-        Ok((bid, ask))
+    }
+    pub(super) fn normalize_public_depth(&mut self) -> Result<()> {
+        if let Some(public) = &self.public_book {
+            if *public == PublicBook::from_queues(&self.bids, &self.asks)? {
+                self.public_book = None;
+            }
+        }
+        Ok(())
+    }
+    fn public_depth_mut(&mut self) -> Result<&mut PublicBook> {
+        if self.public_book.is_none() {
+            self.public_book = Some(PublicBook::from_queues(&self.bids, &self.asks)?);
+        }
+        self.public_book
+            .as_mut()
+            .ok_or_else(|| "public depth missing".into())
+    }
+    pub fn best(&self) -> Result<(i64, i64)> {
+        self.public_depth()?.best()
     }
     pub fn mid(&self) -> Result<f64> {
         let (b, a) = self.best()?;
         Ok(b as f64 * 0.5 + a as f64 * 0.5)
     }
     pub fn features(&self) -> Result<Vec<f64>> {
-        let (b, a) = self.best()?;
-        let bq = self.bids[&b].quantity()? as f64;
-        let aq = self.asks[&a].quantity()? as f64;
-        let bd = self
-            .bids
-            .values()
-            .try_fold(0.0, |n, l| -> Result<f64> { Ok(n + l.quantity()? as f64) })?;
-        let ad = self
-            .asks
-            .values()
-            .try_fold(0.0, |n, l| -> Result<f64> { Ok(n + l.quantity()? as f64) })?;
+        let book = self.public_depth()?;
+        let (b, a) = book.best()?;
+        let bq = book.bids[&b] as f64;
+        let aq = book.asks[&a] as f64;
+        let bd: f64 = book.bids.values().map(|&q| q as f64).sum();
+        let ad: f64 = book.asks.values().map(|&q| q as f64).sum();
+        let mid = b as f64 * 0.5 + a as f64 * 0.5;
         Ok(vec![
             1.0,
             ((a - b) as f64).ln_1p(),
@@ -276,7 +339,7 @@ impl Market {
             (bq - aq) / (bq + aq),
             bd.ln_1p(),
             ad.ln_1p(),
-            (self.reference - self.mid()?) / self.mid()?,
+            (self.reference - mid) / mid,
         ])
     }
     pub fn depth(&self, side: i8, price: i64) -> Result<i64> {
@@ -299,7 +362,16 @@ impl Market {
             return Err("invalid simulated order".into());
         }
         let (b, a) = self.best()?;
-        if (side == 1 && price >= a) || (side == -1 && price <= b) {
+        let crosses_orders = if side == 1 {
+            self.asks
+                .first_key_value()
+                .is_some_and(|(&ask, _)| price >= ask)
+        } else {
+            self.bids
+                .last_key_value()
+                .is_some_and(|(&bid, _)| price <= bid)
+        };
+        if crosses_orders || (side == 1 && price >= a) || (side == -1 && price <= b) {
             return Err("GTX would take liquidity".into());
         }
         self.depth(side, price)?;
@@ -357,6 +429,31 @@ impl Market {
             .sum()
     }
     fn consume(&mut self, side: i8, quantity: i64) -> Result<()> {
+        let public = self.public_depth_mut()?.side_mut(side);
+        let mut left = quantity;
+        let mut trades = Vec::new();
+        while left > 0 {
+            let mut level = (if side > 0 {
+                public.last_entry()
+            } else {
+                public.first_entry()
+            })
+            .ok_or(UNKNOWN_DEPTH)?;
+            let consumed = left.min(*level.get());
+            if consumed <= 0 {
+                return Err("invalid public depth".into());
+            }
+            trades.push((*level.key(), consumed));
+            left -= consumed;
+            *level.get_mut() -= consumed;
+            if *level.get() == 0 {
+                level.remove();
+            }
+        }
+        for (price, consumed) in trades {
+            let total = self.trades.entry(format!("{side}:{price}")).or_default();
+            *total = total.checked_add(consumed).ok_or("trade total overflow")?;
+        }
         let mut served = 0;
         let prices: Vec<i64> = if side == 1 {
             self.bids.keys().rev().copied().collect()
@@ -370,7 +467,6 @@ impl Market {
         };
         for price in prices {
             let level = book.get_mut(&price).ok_or("missing queue")?;
-            let mut executed = 0_i64;
             for segment in &mut level.segments {
                 let n = fifo_fill_lots(quantity, served, segment.quantity);
                 if n == 0 {
@@ -387,10 +483,7 @@ impl Market {
                 }
                 served += n;
                 segment.quantity -= n;
-                executed = executed.checked_add(n).ok_or("service overflow")?;
             }
-            let total = self.trades.entry(format!("{side}:{price}")).or_default();
-            *total = total.checked_add(executed).ok_or("trade total overflow")?;
             level.segments.retain(|s| s.quantity > 0);
             if served == quantity {
                 break;
@@ -401,6 +494,21 @@ impl Market {
             return Err(UNKNOWN_DEPTH.into());
         }
         self.best()?;
+        Ok(())
+    }
+    pub(super) fn cancel_external(&mut self, side: i8, price: i64, count: i64) -> Result<()> {
+        let book = self.public_depth_mut()?.side_mut(side);
+        let mut entry = match book.entry(price) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry,
+            _ => return Err("cancellation outside public depth".into()),
+        };
+        if count <= 0 || count > *entry.get() {
+            return Err("cancellation exceeds public depth".into());
+        }
+        *entry.get_mut() -= count;
+        if *entry.get() == 0 {
+            entry.remove();
+        }
         Ok(())
     }
     pub fn event_branches(
@@ -436,8 +544,9 @@ impl Market {
             let count = mark.quantity;
             let outcomes = cancellation_splits(level, count, self.time, cancel, budget)?;
             let mut result = Vec::with_capacity(outcomes.len());
+            next.cancel_external(side, price, count)?;
             for (split, prob) in outcomes {
-                let mut state = self.clone();
+                let mut state = next.clone();
                 let target = if side == 1 {
                     &mut state.bids
                 } else {
@@ -465,6 +574,14 @@ impl Market {
                 if (side == 1 && price >= a) || (side == -1 && price <= b) {
                     return Err("addition mark crosses spread: unsupported event law".into());
                 }
+                let public = next
+                    .public_depth_mut()?
+                    .side_mut(side)
+                    .entry(price)
+                    .or_default();
+                *public = public
+                    .checked_add(mark.quantity)
+                    .ok_or("public depth overflow")?;
                 let book = if side == 1 {
                     &mut next.bids
                 } else {
@@ -523,7 +640,7 @@ pub fn cancellation_splits(
             .ok_or("queue sum overflow")?;
     }
     let mut states = vec![(vec![], count, 0.0)];
-    let total = level.quantity()? as f64;
+    let total = level.external()? as f64;
     let mut rank = 0.0;
     for (i, s) in level.segments.iter().enumerate() {
         let (max, odds) = match s.owner {
@@ -554,7 +671,7 @@ pub fn cancellation_splits(
             }
         }
         states = next;
-        rank += s.quantity as f64;
+        rank += max as f64;
     }
     let logs: Vec<f64> = states.iter().map(|x| x.2).collect();
     let (weights, _) = normalize_log(&logs)?;

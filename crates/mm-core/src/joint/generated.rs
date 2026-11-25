@@ -1008,10 +1008,6 @@ pub struct Generator {
     pub time_step_seconds: f64,
     pub maximum_steps: usize,
     pub maximum_review_seconds: f64,
-    /// Shortest review plan δ the online controller may choose (s): at least
-    /// the deployed receive-to-decision loop. Wait flows are offered with
-    /// δ = maximum_review_seconds / 2^k down to it (final design §8.1).
-    pub minimum_review_seconds: f64,
     /// Order slots per side.
     pub levels: usize,
     /// Independent unresolved-command capacity, including waiting DAG children.
@@ -1387,8 +1383,6 @@ impl Generator {
             || !positive(self.window_seconds)
             || !positive(self.time_step_seconds)
             || !positive(self.maximum_review_seconds)
-            || !positive(self.minimum_review_seconds)
-            || self.minimum_review_seconds > self.maximum_review_seconds
             || !positive(self.edge_sampling_seconds)
             || !positive(self.receipt_seconds)
             || !positive(self.activation_seconds)
@@ -2328,6 +2322,33 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             }
         }
     }
+    // Seed bilateral and adjacent-level adjustments without taking the
+    // Cartesian product of the two price/size lattices. Later reviews start
+    // from the resulting portfolio and can resize either leg independently.
+    if available >= 2 {
+        let lots: Vec<_> = g.maker_lots().iter().copied().collect();
+        for (index, &size) in lots.iter().enumerate() {
+            for side in [1, -1] {
+                let free = g.levels.saturating_sub(live(mode, side).len());
+                if free == 0 { continue; }
+                let levels: Vec<_> = prices(side).collect();
+                for (rank, price) in levels.iter().enumerate() {
+                    let first = cmd(TemplateAction::Post { side, price: price.clone(), lots: size });
+                    if free > 1 && let Some(next) = levels.get(rank + 1) {
+                        add_plan(vec![first.clone(), cmd(TemplateAction::Post {
+                            side, price: next.clone(), lots: size,
+                        })])?;
+                    }
+                    if live(mode, -side).len() < g.levels && let Some(other) = prices(-side).nth(rank) {
+                        let other_size = lots[lots.len() - 1 - index];
+                        add_plan(vec![first, cmd(TemplateAction::Post {
+                            side: -side, price: other, lots: other_size,
+                        })])?;
+                    }
+                }
+            }
+        }
+    }
     // Fixed g uses the largest executable passive cancellation prefix. Also
     // retain the corresponding prefix including resting reduce-only orders.
     for mut cancels in [quote_cancels, all_cancels] {
@@ -2615,11 +2636,34 @@ fn visit_priorities(
         }
     }
 }
+/// Enumerate the distance cells compatible with a fixed best-to-worst
+/// priority order. Distance from the same touch is monotone on either side,
+/// including after rounding to ticks and coalescing the last depth bucket.
+fn visit_sweep_distances(
+    orders: usize,
+    levels: usize,
+    mut visit: impl FnMut(&[usize]) -> Result<()>,
+) -> Result<()> {
+    let mut cells = vec![0; orders];
+    loop {
+        visit(&cells)?;
+        // Keep the catalog's previous ordering among the reachable rows.
+        let Some(at) = (0..orders).find(|&i| {
+            cells[i] < cells.get(i + 1).copied().unwrap_or(levels)
+        }) else {
+            return Ok(());
+        };
+        cells[..at].fill(0);
+        cells[at] += 1;
+    }
+}
+
 fn physical_quantity(
     mode: &CatalogMode,
     slot: usize,
-    guard: &[(usize, CommandEffect)],
-) -> Result<(i64, Option<usize>)> {
+    command: Option<usize>,
+    effective: bool,
+) -> (i64, Option<usize>) {
     let SideState::Order {
         total_lots,
         filled_lots,
@@ -2627,13 +2671,8 @@ fn physical_quantity(
         ..
     } = mode.sides[slot].1
     else {
-        return Ok((0, None));
+        return (0, None);
     };
-    let command = mode.commands.iter().enumerate().find(|(_, c)| {
-        c.status != CommandStatus::Waiting
-            && order_slot(&mode_state(mode), c.action.order()) == Some(slot)
-    });
-    let effective = command.is_some_and(|(i, _)| guard.contains(&(i, CommandEffect::Effective)));
     let (total, result) = match pending {
         OrderPending::Place(CommandStatus::Attempted | CommandStatus::Unknown) if effective => {
             (total_lots, None)
@@ -2643,11 +2682,11 @@ fn physical_quantity(
             (0, None)
         }
         OrderPending::Amend { new_total_lots, .. } if effective => {
-            (new_total_lots, command.map(|(i, _)| i))
+            (new_total_lots, command)
         }
         _ => (total_lots, None),
     };
-    Ok(((total - filled_lots).max(0), result))
+    ((total - filled_lots).max(0), result)
 }
 fn completion_binding(
     g: &Generator,
@@ -2770,6 +2809,17 @@ fn physical_drafts(
         .as_ref()
         .ok_or("physical-time Hawkes not calibrated: run calibrate on exchange-time evidence")?;
     let mut out = Vec::new();
+    // The order referenced by a command is a catalog fact shared by every
+    // hidden effectiveness context of this mode.
+    let state = mode_state(mode);
+    let mut slot_commands = vec![None; mode.sides.len()];
+    for (index, command) in mode.commands.iter().enumerate() {
+        if command.status != CommandStatus::Waiting
+            && let Some(slot) = order_slot(&state, command.action.order())
+        {
+            slot_commands[slot].get_or_insert(index);
+        }
+    }
     for (channel, name, side) in [(0, "tb", -1), (1, "ts", 1)] {
         let relevant: Vec<_> = mode
             .commands
@@ -2788,15 +2838,17 @@ fn physical_drafts(
             .filter(|regions| *regions <= limit)
             .ok_or("sparse command effect regions exceed construction capacity")?;
         let mut guard = Vec::with_capacity(relevant.len());
+        let mut effective = vec![false; mode.commands.len()];
         let orders = live(mode, side);
         for region in 0..regions {
             guard.clear();
             guard.extend(relevant.iter().enumerate().map(|(index, &command)| {
                 let bit = relevant.len() - 1 - index;
-                let effect = if region & (1 << bit) == 0 {
-                    CommandEffect::NotEffective
-                } else {
+                effective[command] = region & (1 << bit) != 0;
+                let effect = if effective[command] {
                     CommandEffect::Effective
+                } else {
+                    CommandEffect::NotEffective
                 };
                 (command, effect)
             }));
@@ -2804,7 +2856,9 @@ fn physical_drafts(
             let mut quantities = vec![(0, None); mode.sides.len()];
             let mut price_axes = vec![0; mode.sides.len()];
             for (rank, &(slot, _)) in orders.iter().enumerate() {
-                let (quantity, command) = physical_quantity(mode, slot, &guard)?;
+                let command = slot_commands[slot];
+                let (quantity, command) =
+                    physical_quantity(mode, slot, command, command.is_some_and(|i| effective[i]));
                 quantities[slot] = (quantity, command);
                 price_axes[slot] = command.map_or_else(|| g.price_axis(side, rank), |i| g.command_axis(i));
                 if quantity > 0 {
@@ -2819,24 +2873,13 @@ fn physical_drafts(
                 // cells is enabled at any state (`OrderBehindTouch`), and
                 // each carries its own complete partition of the trade size.
                 let cells_per_order = g.depth_ahead_lots.len() + 1;
-                let combinations = u32::try_from(priority.len())
-                    .ok()
-                    .and_then(|orders| cells_per_order.checked_pow(orders))
-                    .filter(|n| *n <= limit)
-                    .ok_or("order distance regions exceed construction capacity")?;
-                for combination in 0..combinations {
-                    let mut cells = Vec::with_capacity(priority.len());
-                    let mut rest = combination;
-                    for _ in priority {
-                        cells.push(rest % cells_per_order);
-                        rest /= cells_per_order;
-                    }
+                visit_sweep_distances(priority.len(), g.depth_ahead_lots.len(), |cells| {
                     let depth_ahead = |cell: usize| -> i64 {
                         cell.checked_sub(1).map_or(0, |i| g.depth_ahead_lots[i])
                     };
                     let mut distance_guard = Vec::new();
                     if cells_per_order > 1 {
-                        for (slot, cell) in priority.iter().zip(&cells) {
+                        for (slot, cell) in priority.iter().zip(cells) {
                             distance_guard.push(
                                 crate::joint::belief_qvi::JointPriceGuard::OrderBehindTouch {
                                     price_axis: price_axes[*slot],
@@ -2924,7 +2967,7 @@ fn physical_drafts(
                             let label = format!(
                                 "{base}:physical:{}",
                                 if cells_per_order > 1 {
-                                    fingerprint(&(&guard, &priority, &fills, lower, upper, &cells))?
+                                    fingerprint(&(&guard, &priority, &fills, lower, upper, cells))?
                                 } else {
                                     fingerprint(&(&guard, &priority, &fills, lower, upper))?
                                 }
@@ -2958,8 +3001,8 @@ fn physical_drafts(
                             )?;
                         }
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             })?;
         }
     }
@@ -4281,7 +4324,6 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 seconds: g.window_seconds,
                 options: joint.options.clone(),
                 seed,
-                minimum_review_seconds: g.minimum_review_seconds,
             },
             recipe: Some(GenerationRecipe {
                 generator: g.clone(),
@@ -4696,4 +4738,36 @@ pub fn joint_seed_from_state(
             commands: vec![],
         }],
     ))
+}
+
+#[cfg(test)]
+mod sweep_distance_tests {
+    use super::*;
+
+    #[test]
+    fn priority_cells_match_exhaustive_guard_intersection() -> Result<()> {
+        for slots in 0..=5 {
+            for levels in 0..=4 {
+                let radix = levels + 1usize;
+                let mut expected = Vec::new();
+                for mut code in 0..radix.pow(slots as u32) {
+                    let mut cells = Vec::new();
+                    for _ in 0..slots {
+                        cells.push(code % radix);
+                        code /= radix;
+                    }
+                    if cells.windows(2).all(|pair| pair[0] <= pair[1]) {
+                        expected.push(cells);
+                    }
+                }
+                let mut actual = Vec::new();
+                visit_sweep_distances(slots, levels, |cells| {
+                    actual.push(cells.to_vec());
+                    Ok(())
+                })?;
+                assert_eq!(actual, expected);
+            }
+        }
+        Ok(())
+    }
 }

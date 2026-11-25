@@ -6,12 +6,12 @@ use super::{
 use crate::{
     Result,
     joint::{
-        parametric::SideState,
+        parametric::{OrderPending, SideState},
         qvi::{SparseOutcome, cell_enclosure::Interval},
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v7-held-flow-scope";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v8-resting-inventory";
 mod mark_gain;
 
 struct DeterministicTimer {
@@ -1677,7 +1677,7 @@ impl JointKernel<'_> {
         Ok((encode(&timer.endpoint)? == encode(&outcome.state)?).then_some(0.0))
     }
 
-    /// No orders, commands, claims, risk resources or pending deliveries.
+    /// Resting orders and inventory are constant if every transition rate vanishes.
     /// The physical path stays fixed except on explicit unit-speed clocks.
     /// Check zero hazards over the whole swept box, not just the timer or
     /// the observed mesh row: either can miss an earlier physical event.
@@ -1700,14 +1700,12 @@ impl JointKernel<'_> {
             || duration <= 0.0
             || self.law.path_risk.is_some()
             || !self.model.risk_budgets.is_empty()
-            || mode.inventory_lots != 0
             || !mode.commands.is_empty()
             || !mode
                 .sides
                 .iter()
-                .all(|(_, side)| matches!(side, SideState::Empty))
+                .all(|(_, side)| matches!(side, SideState::Empty | SideState::Order { pending: OrderPending::Resting, .. }))
             || !state.known_commands.is_empty()
-            || state.known_order_keys.iter().any(Option::is_some)
             || !state.terminal_claims.is_empty()
             || branch.covariance.is_some()
             || !branch.unnotified.is_empty()
@@ -1802,7 +1800,10 @@ impl JointKernel<'_> {
             if tube[mark.mark_axis].lower <= 0.0 {
                 return Ok(None);
             }
-            // Flat inventory makes the continuous mark wealth increment zero.
+            // With inventory, a changing mark contributes to wealth even on a silent path.
+            if mode.inventory_lots != 0 && tube[mark.mark_axis].lower != tube[mark.mark_axis].upper {
+                return Ok(None);
+            }
         }
         // Empty commands/pending remove activation and delivery hazards.
         // Zero off-diagonal theta rates keep the point atom fixed; diagonal
@@ -1846,7 +1847,10 @@ impl JointKernel<'_> {
         let Some(running) = point_field(wealth_rate, &tube)? else {
             return Ok(None);
         };
-        let reward = Interval::point(duration).mul(Interval::point(running))?;
+        let Some(cash) = super::gaussian::exact_product(duration, running) else {
+            return Ok(None);
+        };
+        let reward = Interval::point(cash);
         let mut endpoint = state.clone();
         endpoint.time = end;
         for &axis in clocks {

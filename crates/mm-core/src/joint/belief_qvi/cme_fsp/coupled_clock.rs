@@ -262,7 +262,7 @@ mod tests {
         let model:Model=serde_json::from_value(json!({"identity":{"venue":"test","account":"test","instrument":"test","settlement_currency":"USDC","rules_version":1,"model_version":1,"mandate_version":1},"feature_version":"f","observation_version":"o","calibration_version":"c","hidden_states":2,"dimension":3,"modes":[{"resource_rank":0,"flows":[{"id":"wait","hidden_rates":rates,"hidden_wealth":reward,"drift":[z,z,field(1.0)],"variance":[z,field(1.0),z],"wealth_rate":[z,z],"observations":[mark]}],"interventions":[],"terminal":[z,z]}],"risk_budgets":[]})).unwrap();
         let phase =
             json!({"initial":[1],"transitions":[[0]],"public_rates":[1],"private_rates":[1]});
-        let law:JointLaw=serde_json::from_value(json!({"maximum_sweep_jump_error":0.1,"sweep_marks":[],"path_risk":null,"lot_atoms":1,"request_headroom_axis":null,"catalog":[{"name":"flat","signature":"flat","inventory_lots":0,"sides":[],"commands":[]}],"other_events":[],"interventions":[],"schema":JOINT_LAW_SCHEMA,"maximum_branches":cap,"maximum_pending":4,"maximum_observations":16,"delivery":{"evidence_sha256":"a".repeat(64),"private_echo_policy":"Reject","physical_calibration_sha256":"b".repeat(64),"private_sizes":[{"weight":1,"quantity_atoms":null}],"hypotheses":[phase,phase]},"events":[{"sweep":null,"mode":0,"flow":"wait","label":"idle","public_label":"idle","completion":null,"fill_legs":[],"destination_slots":[],"destination_commands":[],"effect_guard":[],"priority_guard":[],"price_guard":[]}],"command_activations":[],"local_execution":[],"order_price_fields":[[]],"command_price_fields":[[]]})).unwrap();
+        let law:JointLaw=serde_json::from_value(json!({"maximum_sweep_jump_error":0.1,"sweep_marks":[],"path_risk":null,"lot_atoms":1,"request_headroom_axis":null,"catalog":[{"name":"flat","signature":"flat","inventory_lots":0,"sides":[],"commands":[]}],"other_events":[],"interventions":[],"schema":JOINT_LAW_SCHEMA,"maximum_branches":cap,"maximum_pending":4,"maximum_observations":16,"delivery":{"provenance":{"not_identified":{"reason":"analytical fixture"}},"private_echo_policy":"Reject","physical_calibration_sha256":"b".repeat(64),"private_sizes":[{"weight":1,"quantity_atoms":null}],"hypotheses":[phase,phase]},"events":[{"sweep":null,"mode":0,"flow":"wait","label":"idle","public_label":"idle","completion":null,"fill_legs":[],"destination_slots":[],"destination_commands":[],"effect_guard":[],"priority_guard":[],"price_guard":[]}],"command_activations":[],"local_execution":[],"order_price_fields":[[]],"command_price_fields":[[]]})).unwrap();
         model.validate().unwrap();
         let prior = model
             .joint_prior(
@@ -468,16 +468,20 @@ mod tests {
         });
         model.validate().unwrap();
         law.validate(&model).unwrap();
-        let (projected, _) = model
-            .bounded_joint_point_step(&law, &prior, "wait", 0.25, 0.25, false)
+        let (projected, escaped) = model
+            .bounded_joint_point_step(&law, &prior, "wait", 0.25, 0.25, false, f64::EPSILON)
             .unwrap();
         let physical: Vec<_> = projected
             .branches
             .iter()
-            .filter(|b| b.accrued_wealth != 0.0)
+            .filter(|b| b.accrued_wealth == 3.0)
             .collect();
         assert_eq!(physical.len(), 1);
-        assert_eq!(physical[0].mass, 0.125);
+        // The frozen physical source is a Poisson clock of intensity 0.5.
+        // Condition on exactly one jump for this receipt check.
+        let mean = 0.125_f64;
+        assert!((physical[0].mass - mean * (-mean).exp()).abs() <= escaped.upper + 1e-12);
+        assert!(escaped.upper < 1e-8);
         assert_eq!(physical[0].state.coordinates[2], 0.00075);
         assert_eq!(physical[0].accrued_wealth, 3.0);
         let trade = crate::facts::PublicTrade {
@@ -490,7 +494,7 @@ mod tests {
         };
         let mut emitted = Vec::new();
         model
-            .joint_public_emission(&law, &projected, "idle", &trade, |b| {
+            .joint_public_emission(&law, &projected.with_branches(vec![physical[0].clone()]), "idle", &trade, |b| {
                 emitted.push(b);
                 Ok(())
             })
@@ -498,6 +502,6 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].accrued_wealth, 3.0);
         assert_eq!(emitted[0].state.coordinates, physical[0].state.coordinates);
-        assert_eq!(emitted[0].mass, 0.0625); // conditional quantity PMF 1/2 and delivery rate 1
+        assert_eq!(emitted[0].mass, physical[0].mass * 0.5); // conditional quantity PMF 1/2 and delivery rate 1
     }
 }

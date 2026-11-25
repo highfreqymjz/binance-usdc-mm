@@ -1718,8 +1718,7 @@ pub(crate) fn score_release(
     let paired = paired_coverage::summarize(dataset, plan)?;
     let paired_actions: BTreeSet<_> = paired.iter().map(|group| {
         let candidate = group.key.candidate.as_str();
-        let action = candidate.split_once("@review:").map_or(candidate, |(base, _)| base);
-        (group.key.artifact_sha256.as_str(), group.key.mode, action)
+        (group.key.artifact_sha256.as_str(), group.key.mode, candidate)
     }).collect();
     let mut scores = Vec::new();
     for ((source_artifact_sha256, mode, action_id, template_sha256, support_sha256), mut rows) in

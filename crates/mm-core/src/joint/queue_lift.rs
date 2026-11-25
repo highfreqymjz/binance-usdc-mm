@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub fn topology_key(market: &Market) -> Result<String> {
     let mut market = market.clone();
+    market.normalize_public_depth()?;
     market.time = 0.0;
     market.trades.clear();
     let ids: std::collections::BTreeSet<_> = market

@@ -13,6 +13,42 @@ pub struct CapitalUtility {
 }
 
 impl CapitalUtility {
+    /// Conditional expected utility on the represented physical paths. The
+    /// account anchor and every subsequent cash/mark increment use product atoms.
+    pub(super) fn expected(
+        &self, account: crate::risk::PathInterval,
+        posterior: &super::belief_qvi::JointPosterior, money_decimals: u8,
+    ) -> Result<super::qvi::cell_enclosure::Interval> {
+        self.expected_with_inventory(account, posterior, money_decimals, |_| Ok(0.0))
+    }
+
+    pub(super) fn expected_with_inventory(
+        &self, account: crate::risk::PathInterval,
+        posterior: &super::belief_qvi::JointPosterior, money_decimals: u8,
+        adjustment_atoms: impl Fn(usize) -> Result<f64>,
+    ) -> Result<super::qvi::cell_enclosure::Interval> {
+        use super::qvi::cell_enclosure::Interval;
+        let scale = crate::risk::integer_interval(10_i128.checked_pow(u32::from(money_decimals))
+            .ok_or("utility money scale overflow")?);
+        let mut value = Interval::point(0.0);
+        let mut mass = Interval::point(0.0);
+        for branch in posterior.branches.iter() {
+            if branch.wealth_is_mean || !branch.mass.is_finite() || branch.mass <= 0.0 {
+                return Err("utility outside support: unresolved conditional wealth distribution".into());
+            }
+            let accrued = branch.accrued_wealth_bounds;
+            let equity = account.add(accrued.mul(scale)?)?
+                .add(Interval::point(adjustment_atoms(branch.state.mode)?))?;
+            let payoff = self.terminal_bounds(equity)?;
+            let weight = Interval::point(branch.mass);
+            value = value.add(weight.mul(Interval { lower: payoff.lower, upper: payoff.upper })?)?;
+            mass = mass.add(weight)?;
+        }
+        if mass.upper < 1.0 - 1e-10 || mass.lower > 1.0 + 1e-10 {
+            return Err("incomplete represented utility measure".into());
+        }
+        value.div_positive(mass)
+    }
     pub fn validate(&self) -> Result<()> {
         if self.reference_equity_product_atoms <= 0 || !self.eta.is_finite() || self.eta <= 0.0 {
             return Err("utility needs positive reference equity and risk aversion".into());

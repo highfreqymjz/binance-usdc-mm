@@ -354,7 +354,6 @@ pub(super) fn arrival_rule(trials: usize, budget: usize) -> Result<Vec<(f64, f64
 }
 
 pub(super) struct PublicClock {
-    pub(super) no_receipt: f64,
     pub(super) some_receipt: f64,
 }
 
@@ -366,9 +365,6 @@ impl PublicClock {
         if no_receipt == 0.0 || exponent > 0.0 && some_receipt == 0.0 {
             return Err("anonymous public delivery clock loses positive support".into());
         }
-        Ok(Self {
-            no_receipt,
-            some_receipt,
-        })
+        Ok(Self { some_receipt })
     }
 }

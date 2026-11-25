@@ -280,8 +280,7 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
             if outcome.reconciliation_ns < outcome.terminal_ns
                 || outcome.reconciliation_ns > dataset.last_clock_ns
                 || outcome.money_decimals > mm_core::RESIDUAL_DECIMALS
-                || pair.selected.split_once("@review:").map_or(pair.selected.as_str(), |p| p.0)
-                    != outcome.action_id
+                || pair.selected != outcome.action_id
                 || outcome.initial_exposure.is_some() != outcome.observed_marked_wealth_change_atoms.is_some()
                 || outcome.initial_exposure.as_ref().is_some_and(|initial| initial.money_decimals != outcome.money_decimals)
                 || outcome.root_commands.windows(2).any(|ids| ids[0] >= ids[1])

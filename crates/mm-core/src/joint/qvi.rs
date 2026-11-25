@@ -260,6 +260,10 @@ pub struct SparseNode<S> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SparseRestricted {
     pub value: f64,
+    /// Error along the selected observable restricted policy. Numerical cuts
+    /// without an explicit policy can still bound the restricted optimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<f64>,
     pub error: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -591,7 +595,23 @@ impl SparseActionAccumulator {
         })
     }
 }
+pub(crate) fn utility_action_value(id: String, interval: cell_enclosure::Interval) -> Result<SparseActionValue> {
+    interval.validate()?;
+    let value = interval.lower * 0.5 + interval.upper * 0.5;
+    let error = Some((value - interval.lower).max(interval.upper - value).next_up());
+    Ok(SparseActionValue {
+        id, value, error, lower: Some(interval.lower), upper: Some(interval.upper),
+        policy_error: error, restricted: Some(SparseRestricted { value, policy_error: error, error }),
+        maximum_expected_reviews: 1.0, successors: Vec::new(), edge_weights: Vec::new(),
+    })
+}
+
 impl SparseRestricted {
+    pub(crate) fn policy_bounds(&self) -> Result<Option<cell_enclosure::Interval>> {
+        let (lower, upper) = sparse_interval(self.value, self.policy_error)?;
+        Ok(lower.zip(upper).map(|(lower, upper)| cell_enclosure::Interval { lower, upper }))
+    }
+
     /// Both sides of the same restricted Bellman value. Never interpret a
     /// missing local or successor error as zero at the root.
     pub(crate) fn bounds(&self) -> Result<Option<cell_enclosure::Interval>> {
@@ -824,6 +844,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
         finite(terminal.value)?;
         sparse_interval(terminal.value, terminal.error)?;
         let error = sparse_error(terminal.error)?;
+        let stopped = self.model.stopped(time, state)?;
         self.depths[index] = 0;
         self.nodes[index] = Some(SparseNode {
             time,
@@ -835,6 +856,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             maximum_expected_reviews: 0.0,
             restricted: Some(SparseRestricted {
                 value: terminal.value,
+                policy_error: error.filter(|_| time == self.options.end || stopped),
                 error,
             }),
         });
@@ -926,6 +948,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                     admitted: admitted == Some(true),
                     restricted: (admitted == Some(true)).then(|| SparseRestricted {
                         value: 0.0,
+                        policy_error: action.local_error,
                         error: action.local_error,
                     }),
                     accumulation: SparseActionAccumulator::new(
@@ -1012,10 +1035,12 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
                         mass,
                         outcome.reward,
                         next.value,
-                        own.error.is_some() && next.error.is_some(),
+                        (own.error.is_some() && next.error.is_some())
+                            || (own.policy_error.is_some() && next.policy_error.is_some()),
                     )?;
                     Some(SparseRestricted {
                         value: step.value,
+                        policy_error: step.propagate(own.policy_error, next.policy_error, mass)?,
                         error: step.propagate(own.error, next.error, mass)?,
                     })
                 }
@@ -1037,15 +1062,19 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
     ) -> Result<()> {
         if compute_deadline(&reason) {
             loop {
+                // A candidate can exhaust its own state or outcome allowance
+                // while independent root actions still fit the live deadline.
+                if frame.depth == 0 && check_decision_deadline().is_ok()
+                    && self.omit_failed_root_row(&mut frame, &reason)?
+                {
+                    stack.push(frame);
+                    return Ok(());
+                }
                 if frame.depth == 0 && !frame.values.is_empty() {
                     if self.finish_partial_root(frame)? {
                         return Ok(());
                     }
                     return Err(reason);
-                }
-                if frame.depth == 0 && self.omit_failed_root_row(&mut frame, &reason)? {
-                    stack.push(frame);
-                    return Ok(());
                 }
                 match self.model.budget_leaf(frame.time, &frame.state) {
                     Ok(Some(value)) if value.error.is_some() => {
@@ -1142,6 +1171,7 @@ impl<M: SparseInformationModel> SparseBuilder<'_, M> {
             restricted_choice(&frame.values).and_then(|action| action.restricted.as_ref())
                 .map(|best| SparseRestricted {
                     value: best.value,
+                    policy_error: best.policy_error,
                     error: frame.values.iter().filter_map(|action| action.restricted.as_ref())
                         .try_fold(0.0_f64, |bound, r| r.error.map(|e| bound.max(e)))
                         .filter(|_| frame.complete && !frame.restricted_incomplete),

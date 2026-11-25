@@ -19,7 +19,7 @@ pub struct BranchCovariance {
 
 /// A product too close to underflow can have a nonzero exact residual that
 /// rounds to zero even in an FMA. Exclude that range (two 53-bit operands).
-fn exact_product(a: f64, b: f64) -> Option<f64> {
+pub(super) fn exact_product(a: f64, b: f64) -> Option<f64> {
     let p = a * b;
     (p.is_finite()
         && (a == 0.0

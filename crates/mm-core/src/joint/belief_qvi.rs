@@ -2131,8 +2131,6 @@ pub struct JointLawCache {
     /// Anonymous public labels in the immutable receipt contract.
     anonymous_public_labels:
         std::sync::OnceLock<std::collections::BTreeSet<(String, Option<SweepQuantity>)>>,
-    /// Whether `catalog` equals the execution catalog's own modes at `lot`.
-    catalog_checked: std::sync::OnceLock<(usize, i64, bool)>,
     /// Per flow: the bounded diffusing axes and their supports, when every
     /// mode's variance field on the axis is the same function of that axis
     /// alone (computed once, not on the propagation's hot path).
@@ -2570,8 +2568,6 @@ pub struct JointTransition {
 /// Which observable arrivals `predicted_emissions` produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Emitted {
-    /// Every observable arrival.
-    All,
     /// Only the arrivals of anonymous public count cohorts (the PGF law the
     /// step's start transforms over the whole step).
     Counts,
@@ -2581,8 +2577,8 @@ enum Emitted {
     Notifications,
 }
 /// A state reached inside a uniformized step has a jump hazard above the
-/// step's uniformization rate (the caller raises the rate and recomputes).
-pub(super) const UNIFORMIZATION_BELOW_HAZARD: &str = "uniformization rate below a reached hazard";
+/// stage rate. The shared clock must select the rate before visiting a row.
+const UNIFORMIZATION_BELOW_HAZARD: &str = "uniformization rate below a reached hazard";
 /// Why a posterior on a frontier execution state has no modeled successor.
 /// The refusal names the states: `<FRONTIER_SUPPORT> at <m>,<m>,...`.
 pub const FRONTIER_SUPPORT: &str =
@@ -2725,21 +2721,6 @@ impl JointLaw {
             })
     }
 
-    /// Whether this law's materialized `catalog` equals `execution`'s modes
-    /// at `lot`, computed once per (law instance, catalog instance, lot).
-    pub fn catalog_is(&self, execution: &super::parametric::Catalog, lot: i64) -> bool {
-        let identity = execution as *const super::parametric::Catalog as usize;
-        let (owner, checked_lot, equal) = self.cache.catalog_checked.get_or_init(|| {
-            (
-                identity,
-                lot,
-                execution
-                    .modes(lot)
-                    .is_ok_and(|modes| modes == self.catalog),
-            )
-        });
-        *owner == identity && *checked_lot == lot && *equal
-    }
     /// The full structural validation, once per (law instance, model
     /// instance): both are immutable inside a released artifact, and this
     /// ran on every received frame (about 0.8 ms each on the Tokyo release).
@@ -4986,18 +4967,8 @@ impl Model {
         if start_escaped.upper > 0.0 {
             measure.escape(start_escaped)?;
         }
-        if rate == 0.0 {
-            for branch in start.branches.iter().cloned() {
-                measure.insert(branch)?;
-            }
-            return Ok(());
-        }
-        let mut clock = birth_clock::BirthClock::default();
-        let mut current = start;
-        let mut uniform = rate;
-        loop {
-            let (weight, tail_mass) = clock.weights(uniform, dt)?;
-            qvi::profile::tally(qvi::profile::Stage::UniformTerm);
+        birth_clock::propagate(start, rate, dt, tail_bound, measure,
+            |measure, current, weight, occupation, stop, departure_upper| {
             for branch in &current.branches {
                 let mut term = branch.clone();
                 term.mass = positive_product(term.mass, weight)?;
@@ -5005,19 +4976,20 @@ impl Model {
                     measure.insert(term)?;
                 }
             }
-            if let Some(sink) = absorb.as_mut() {
-                sink(&current, tail_mass / uniform)?;
+            if occupation > 0.0 && let Some(sink) = absorb.as_mut() {
+                sink(current, occupation)?;
             }
-            if tail_mass <= tail_bound {
-                let reach: f64 = current.branches.iter().map(|b| b.mass).sum();
-                if measure.bounded() {
-                    measure.escape(qvi::cell_enclosure::Interval {
+            if stop && departure_upper > 0.0 && measure.bounded() {
+                let reach = current.branches.iter().try_fold(0.0, |sum, branch| {
+                    super::numeric::nonnegative_add_upper(sum, branch.mass)
+                })?;
+                measure.escape(qvi::cell_enclosure::Interval {
                         lower: 0.0,
-                        upper: tail_mass * reach,
-                    })?;
-                }
-                return Ok(());
+                        upper: super::numeric::nonnegative_product_upper(departure_upper, reach)?,
+                })?;
             }
+            Ok(())
+        }, |measure, current, uniform, departure_upper| {
             let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
             self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, &memo, |_, branch| {
                 if branch.pending.len() > law.maximum_pending {
@@ -5027,14 +4999,15 @@ impl Model {
             })?;
             let omitted = next.escaped().upper;
             if omitted > 0.0 {
-                measure.escape(qvi::cell_enclosure::Interval { lower: 0.0, upper: omitted * tail_mass })?;
+                measure.escape(qvi::cell_enclosure::Interval { lower: 0.0, upper: super::numeric::nonnegative_product_upper(omitted, departure_upper)? })?;
             }
-            current = current.with_branches(next.into_belief());
-            if current.branches.is_empty() {
-                return Ok(());
+            let next = current.with_branches(next.into_belief());
+            if next.branches.is_empty() {
+                return Ok(None);
             }
-            uniform = self.reached_rate(law, &current, flow, &memo)?.max(uniform);
-        }
+            let rate = self.reached_rate(law, &next, flow, &memo)?;
+            Ok(Some((next, rate)))
+        })
     }
 
     fn reached_rate(&self, law: &JointLaw, prior: &JointPosterior, flow: &str, memo: &SourceRowMemo) -> Result<f64> {
@@ -7179,7 +7152,12 @@ impl JointKernel<'_> {
         Ok(())
     }
 
-    pub fn review_duration(&self, state: &JointPosterior, remaining: f64) -> Result<f64> {
+    pub fn review_duration(
+        &self,
+        state: &JointPosterior,
+        remaining: f64,
+        flow: &str,
+    ) -> Result<f64> {
         if !remaining.is_finite()
             || remaining <= 0.0
             || !self.maximum_review_seconds.is_finite()
@@ -7189,10 +7167,18 @@ impl JointKernel<'_> {
         {
             return Err("invalid joint review horizon".into());
         }
-        // A requested review is an information decision, not a numerical
-        // positivity step. Hidden-state rates may refine the internal mesh,
-        // but cannot create extra controller observation opportunities.
-        let duration = remaining.min(self.maximum_review_seconds);
+        // A market event reopens the decision immediately. In quiet periods,
+        // schedule the timer at the modeled mean time to the next transition,
+        // subject to the released maximum review horizon and authorization end.
+        // This timer is state- and action-dependent, while propagation's
+        // numerical step remains an independent concern.
+        let hazard = self.hazard_envelope(state, flow)?;
+        let event_review = if hazard > 0.0 {
+            1.0 / hazard
+        } else {
+            self.maximum_review_seconds
+        };
+        let duration = remaining.min(self.maximum_review_seconds).min(event_review);
         if !state.time.is_finite() || state.time + duration <= state.time {
             return Err("joint control time underflow".into());
         }
@@ -7455,11 +7441,6 @@ impl JointKernel<'_> {
                             }
                         }
                     }
-                    if emitted == Emitted::All {
-                        let mut silent = point;
-                        silent.advance_public_counts(rate, dt, true)?;
-                        emit_other(&silent, &mut groups)?;
-                    }
                 }
                 continue;
             }
@@ -7503,21 +7484,6 @@ impl JointKernel<'_> {
                     public(&mut groups, label, item.sweep, next)?;
                 }
             }
-            if emitted == Emitted::Counts {
-                continue;
-            }
-            let silent;
-            let branch = if clocks.is_empty() {
-                branch
-            } else {
-                let weights: Vec<_> = clocks.iter().map(|clock| clock.no_receipt).collect();
-                silent = self
-                    .model
-                    .joint_reweight(branch, &weights)?
-                    .ok_or("anonymous public silence lost support")?;
-                &silent
-            };
-            emit_other(branch, &mut groups)?;
         }
         Ok(groups)
     }
@@ -7539,7 +7505,7 @@ impl JointKernel<'_> {
         }
         let known = &self.model.modes[state.known_mode];
         if known.flows.iter().any(|flow| flow.id == id) {
-            return self.wait_action(state, id, self.review_duration(state, remaining)?);
+            return self.wait_action(state, id, self.review_duration(state, remaining, id)?);
         }
         let impulse = known
             .interventions

@@ -276,19 +276,6 @@ fn correction(
     Ok((error, train, holdout))
 }
 
-fn base_action(id: &str) -> Result<&str> {
-    if let Some((base, index)) = id.split_once("@review:") {
-        if !index
-            .parse::<usize>()
-            .is_ok_and(|index| (1..=64).contains(&index))
-        {
-            return Err("invalid paired calibration review id".into());
-        }
-        return Ok(base);
-    }
-    Ok(id)
-}
-
 pub(crate) fn qualify(
     plans: &[Plan],
     qualification: &QualificationPlan,
@@ -338,8 +325,8 @@ pub(crate) fn qualify(
         if plan.coordinates.len() != artifact.model.dimension {
             return Err("paired calibration scope has the wrong coordinate dimension".into());
         }
-        let action = base_action(&plan.candidate)?;
-        let baseline_id = base_action(&plan.baseline)?;
+        let action = plan.candidate.as_str();
+        let baseline_id = plan.baseline.as_str();
         if artifact.adds_risk_offline(plan.mode, baseline_id)? {
             return Err("paired calibration baseline must not add risk".into());
         }

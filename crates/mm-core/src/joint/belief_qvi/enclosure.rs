@@ -449,7 +449,7 @@ fn queue_probability(
             )
             .ok_or("queue sum overflow")?;
     }
-    let total = integer(level.quantity()?)?;
+    let total = integer(level.external()?)?;
     let mut rank = 0_i64;
     let mut states = vec![(Vec::<i64>::new(), count, Interval::point(0.0))];
     for (i, segment) in level.segments.iter().enumerate() {
@@ -492,7 +492,7 @@ fn queue_probability(
         }
         states = next;
         rank = rank
-            .checked_add(segment.quantity)
+            .checked_add(maximum)
             .ok_or("queue rank overflow")?;
     }
     if states.is_empty() {
@@ -518,6 +518,7 @@ fn queue_probability(
         };
         denominator = denominator.add(weight)?;
         let mut state = queue.source.clone();
+        state.cancel_external(side, price, count)?;
         let target = if side == 1 {
             &mut state.bids
         } else {

@@ -111,7 +111,7 @@ pub fn forecast_order_action(
     if information.mode != root.known_mode {
         return Err("forecast action binding mode differs from joint posterior".into());
     }
-    let (physical_id, review_index) = window::split_review(action)?;
+    let physical_id = action;
     let plan = artifact.compile_action_plan(root.known_mode, physical_id, information, core)?;
     let binding = artifact.bind_valuation_plan(core, &root, physical_id, plan, core.clock_ns)?;
     let runtime = &artifact.joint;
@@ -155,13 +155,7 @@ pub fn forecast_order_action(
     let value_hash = artifact.value_hash()?;
     let window = &artifact.joint.rooted_window;
     let end = (root.time + window.seconds).min(artifact.joint.options.end);
-    let review_seconds = window::released_review(
-        &kernel,
-        &root,
-        end - root.time,
-        window.minimum_review_seconds,
-        review_index,
-    )?;
+    let review_seconds = kernel.review_duration(&root, end - root.time, flow)?;
     let mut continuation = artifact.forecast_review_value(
         &value_hash,
         &artifact.current_joint_kernel_version()?,

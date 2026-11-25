@@ -300,7 +300,7 @@ impl Replay {
                         .ok_or_else(|| "settled cycle marked wealth overflow".to_string())
                 }).transpose()?;
                 let utility = cycle.utility.as_ref()
-                    .filter(|utility| after.config.mandate.utility.as_ref() == Some(*utility));
+                    .filter(|utility| after.config.mandate.utility.eq(*utility));
                 let (terminal_account_utility, terminal_account_utility_bounds) = if let Some(utility) = utility {
                     let (cash, denominator) = after.ledger.exact_cash_ratio(snapshot.money_decimals)?;
                     // Keep the cash outcome when a loss tail exceeds numeric support.
@@ -420,7 +420,7 @@ impl Replay {
             decision_wal_sequence: sequence,
             decision_ns: proposal.now_ns,
             terminal_ns: artifact.expires_ns,
-            utility: before.config.mandate.utility.clone(),
+            utility: Some(before.config.mandate.utility.clone()),
             start_cash: before.ledger.trading_cash(before.config.contract.money_decimals)?,
             initial_exposure,
             root_commands: proposal.plan.commands.iter().map(|c| c.id).collect(),

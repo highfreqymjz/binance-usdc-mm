@@ -3,6 +3,7 @@
 //! before the filtering measure compacts equivalent pending notification histories.
 use super::super::parametric::CatalogCommandAction;
 use super::*;
+use crate::joint::numeric;
 use qvi::SparseInformationModel;
 use std::collections::BTreeMap;
 
@@ -210,6 +211,7 @@ impl JointKernel<'_> {
         let mut elapsed = 0.0;
         let mut step_end_times = Vec::new();
         let mut known = root.clone();
+        let mut omitted_upper = 0.0_f64;
         // Each step's bound is recomputed from the whole current measure
         // (every path group): a hidden activation or fill on the way can
         // raise the hazard without any message.
@@ -234,55 +236,51 @@ impl JointKernel<'_> {
                     self.latent_continuous_endpoint(&known.with_branches(branches), flow, end, dt)?;
                 let (start, rate, escaped) =
                     self.model.uniformization_start(self.law, &endpoint, flow, dt, false, &memo)?;
-                if escaped.upper > 0.0 {
-                    return Err(qvi::COMPUTE_DEADLINE.into());
-                }
+                omitted_upper = numeric::nonnegative_add_upper(omitted_upper, escaped.upper)?;
                 uniform = uniform.max(rate);
                 starts.push((path, start));
             }
             let index = step_end_times.len();
             let mut rows = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
+            let omitted = std::cell::Cell::new(omitted_upper);
             {
                 let mut count = 0usize;
                 let add = |rows: &mut BTreeMap<Vec<OrderPath>, JointBranchMeasure>,
                                count: &mut usize,
                                tag: Vec<OrderPath>,
-                               branch: JointBranch|
+                               branch: JointBranch,
+                               omitted: &mut f64|
                  -> Result<()> {
                     let measure = rows
                         .entry(tag)
-                        .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches));
+                        .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches).retain_bounded());
                     let before = measure.len();
+                    let escaped_before = measure.escaped().upper;
                     measure.insert(branch)?;
+                    let escaped_after = measure.escaped().upper;
+                    *omitted = numeric::nonnegative_add_upper(
+                        *omitted,
+                        (escaped_after - escaped_before).max(0.0),
+                    )?;
                     *count += measure.len() - before;
-                    if *count > self.law.maximum_branches {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
-                    }
                     Ok(())
                 };
-                if uniform == 0.0 {
-                    for (path, start) in &starts {
-                        for branch in &start.branches {
-                            add(&mut rows, &mut count, path.clone(), branch.clone())?;
-                        }
-                    }
-                } else {
-                let mut clock = super::birth_clock::BirthClock::default();
-                let mut current = starts;
-                while !current.is_empty() {
-                    let (weight, remaining) = clock.weights(uniform, dt)?;
-                    for (path, posterior) in &current {
+                super::birth_clock::propagate(
+                    starts, uniform, dt, 1e-15, &mut rows,
+                    |rows, current, weight, _, _, _| {
+                    for (path, posterior) in current {
                         for branch in &posterior.branches {
                             let mut term = branch.clone();
                             term.mass = positive_product(term.mass, weight)?;
                             if term.mass > 0.0 {
-                                add(&mut rows, &mut count, path.clone(), term)?;
+                                let mut total = omitted.get();
+                                add(rows, &mut count, path.clone(), term, &mut total)?;
+                                omitted.set(total);
                             }
                         }
                     }
-                    if remaining <= 1e-15 {
-                        break;
-                    }
+                    Ok(())
+                }, |_, current, uniform, _| {
                     let mut next = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
                     let mut next_count = 0;
                     for (path, posterior) in &current {
@@ -290,32 +288,48 @@ impl JointKernel<'_> {
                             self.law, posterior, flow, uniform, end, false, &memo,
                             |source, branch| {
                                 if branch.pending.len() > self.law.maximum_pending {
-                                    return Err(qvi::COMPUTE_DEADLINE.into());
+                                    let total = numeric::nonnegative_add_upper(
+                                        omitted.get(),
+                                        branch.mass,
+                                    )?;
+                                    omitted.set(total);
+                                    return Ok(());
                                 }
                                 let mut tag = path.clone();
                                 for (p, o) in tag.iter_mut().zip(orders) {
                                     p.advance(self.law, &o.key, source, &branch, index)?;
                                 }
-                                add(&mut next, &mut next_count, tag, branch)
+                                let mut total = omitted.get();
+                                add(&mut next, &mut next_count, tag, branch, &mut total)?;
+                                omitted.set(total);
+                                Ok(())
                             },
                         )?;
                     }
-                    current = next
+                    let next: Vec<_> = next
                         .into_iter()
                         .map(|(path, measure)| (path, known.with_branches(measure.into_belief())))
                         .collect();
-                    for (_, posterior) in &current {
-                        uniform = uniform.max(self.model.reached_rate(self.law, posterior, flow, &memo)?);
+                    if next.is_empty() {
+                        return Ok(None);
                     }
-                }
-                }
+                    let mut rate = 0.0_f64;
+                    for (_, posterior) in &next {
+                        rate = rate.max(self.model.reached_rate(self.law, posterior, flow, &memo)?);
+                    }
+                    Ok(Some((next, rate)))
+                })?;
             }
+            omitted_upper = omitted.get();
             known.time = end;
             self.observation
                 .advance_known_clocks(self.model, &mut known, flow, dt)?;
             groups = rows
                 .into_iter()
-                .map(|(path, rows)| (path, rows.into_belief()))
+                .filter_map(|(path, rows)| {
+                    let belief = rows.into_belief();
+                    (!belief.is_empty()).then_some((path, belief))
+                })
                 .collect();
         }
         let mut cells = Vec::new();
@@ -340,8 +354,15 @@ impl JointKernel<'_> {
                 });
             }
         }
-        if !mass.is_finite() || (mass - 1.0).abs() > 1e-10 {
-            return Err("incomplete order forecast mass".into());
+        if !mass.is_finite() || !omitted_upper.is_finite() || mass < 0.0 {
+            return Err("invalid order forecast mass".into());
+        }
+        let represented_upper = numeric::nonnegative_add_upper(mass, omitted_upper)?;
+        if represented_upper < 1.0 - 1e-8 {
+            omitted_upper = numeric::nonnegative_add_upper(
+                omitted_upper,
+                (1.0_f64 - represented_upper).max(0.0_f64),
+            )?;
         }
         let predictions = moments
             .into_iter()
@@ -350,8 +371,8 @@ impl JointKernel<'_> {
                     return Err("invalid conditional price moment".into());
                 }
                 Ok(ConditionalPrediction {
-                    fill_probability: moment.fill_mass / mass,
-                    fill_and_adverse_probability: moment.joint_adverse_mass / mass,
+                    fill_probability: moment.fill_mass / mass.max(f64::MIN_POSITIVE),
+                    fill_and_adverse_probability: moment.joint_adverse_mass / mass.max(f64::MIN_POSITIVE),
                     conditional_markout_ticks: (moment.fill_mass > 0.0)
                         .then(|| moment.signed_markout / moment.fill_mass),
                     conditional_price_change_ticks: (moment.fill_mass > 0.0)
@@ -369,7 +390,7 @@ impl JointKernel<'_> {
             orders: orders.to_vec(),
             predictions,
             cells,
-            numerical_error_upper: None,
+            numerical_error_upper: Some(omitted_upper.min(1.0)),
         })
     }
 }
